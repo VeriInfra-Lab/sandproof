@@ -17,6 +17,7 @@ suite=controller-service/src/controller/checkpoint/tests.rs
 module=controller::checkpoint::tests::unload_revocation
 cleanup=$module::maintenance_commit_uncertainty_revokes_both_routes_before_unload_is_recorded
 publication=$module::publication::uncertain_root_publication_revokes_both_routes_before_unload_is_recorded
+refused=$module::refused_unload_preserves_both_routes_and_retry_revokes_only_the_target
 
 git init --quiet "$source_dir"
 cd "$source_dir"
@@ -35,4 +36,5 @@ cargo --config scripts/check-profiles.toml test --locked --offline \
   2>&1 | tee "$output/cargo.log"
 grep -Fxq "test $cleanup ... ok" "$output/cargo.log"
 grep -Fxq "test $publication ... ok" "$output/cargo.log"
-grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$output/cargo.log"
+grep -Fxq "test $refused ... ok" "$output/cargo.log"
+grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$output/cargo.log"

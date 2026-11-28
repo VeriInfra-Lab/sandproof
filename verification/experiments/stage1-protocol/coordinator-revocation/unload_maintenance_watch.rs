@@ -86,9 +86,11 @@ fn next_unload(create: &AcceptedLifecycleIntent) -> AcceptedLifecycleIntent {
 }
 
 fn stored_inbox(journal: &ControllerJournal) -> (Vec<u8>, Vec<u8>, i64) {
-    journal
-        .journal
-        .connection
+    read_inbox(&journal.journal.connection)
+}
+
+fn read_inbox(connection: &rusqlite::Connection) -> (Vec<u8>, Vec<u8>, i64) {
+    connection
         .query_row(
             "SELECT state_json,sha256,reserve_bytes FROM controller_lifecycle_inbox WHERE id=1",
             [],
@@ -213,4 +215,74 @@ fn maintenance_commit_uncertainty_revokes_both_routes_before_unload_is_recorded(
         let temp = tempfile::tempdir().unwrap();
         check_maintenance_failure(&temp.path().join("db"), durable);
     }
+}
+
+#[test]
+fn refused_unload_preserves_both_routes_and_retry_revokes_only_the_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("db");
+    let host = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        ..State::default()
+    }));
+    let app = lifecycle::application(&path, host, true);
+    let creates = start_sessions(&app);
+    let [target, peer] = creates.each_ref().map(|create| open_route(&app, create));
+    let database =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let before = read_inbox(&database);
+    let context = lifecycle::context();
+    let unload = next_unload(&creates[0]);
+
+    let mut wrong_source = unload.clone();
+    let LifecycleOperation::Unload {
+        source_incarnation, ..
+    } = &mut wrong_source.request.operation
+    else {
+        panic!("expected Unload")
+    };
+    *source_incarnation = source_incarnation.checked_next().unwrap();
+    let mut wrong_slot_and_source = wrong_source.clone();
+    assert_ne!(creates[0].retention.slot, creates[1].retention.slot);
+    wrong_slot_and_source.retention.slot = creates[1].retention.slot;
+    let record_rejected = |request: &AcceptedLifecycleIntent| {
+        request.validate(&context).unwrap();
+        let error = app.record_lifecycle_intent(request, &context).unwrap_err();
+        assert_eq!(read_inbox(&database), before);
+        for permit in [&target, &peer] {
+            assert!(!permit.revocation.has_changed().unwrap());
+            assert!(!*permit.revocation.borrow());
+        }
+        error
+    };
+    assert!(matches!(
+        record_rejected(&wrong_slot_and_source),
+        JournalError::Conflict
+    ));
+    assert!(matches!(
+        record_rejected(&wrong_source),
+        JournalError::UnsupportedInput
+    ));
+
+    let accepted = app.record_lifecycle_intent(&unload, &context).unwrap();
+    assert!(accepted.current);
+    assert_eq!(accepted.intent, unload);
+    assert!(target.revocation.has_changed().unwrap());
+    assert!(*target.revocation.borrow());
+    assert!(!peer.revocation.has_changed().unwrap());
+    assert!(!*peer.revocation.borrow());
+    assert_ne!(read_inbox(&database), before);
+    drop((target, peer, app, database));
+    let journal = lifecycle::open(&path);
+    assert_eq!(
+        journal.lifecycle_work_state(&unload, &context).unwrap(),
+        accepted
+    );
+    assert!(
+        journal
+            .lifecycle_work_state(&creates[1], &context)
+            .unwrap()
+            .current
+    );
 }
