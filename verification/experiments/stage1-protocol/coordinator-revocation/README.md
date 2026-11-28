@@ -242,6 +242,14 @@ cargo --config scripts/check-profiles.toml test --locked --offline -p sandproof-
 
 `InboxState.Values.inbox` 用于测试查找和状态投影。其配置有两个槽，槽记录却为空，`lookup_fixture_refused` 证明原完整校验会返回 `CorruptStore`。前面基于这个具体值的双版本定理以成功载入为前提。真实可载入的正例取自上述 SQLite 回归。
 
+### 成功载入的 Unload 一定有映射
+
+真实收件箱校验会扫描每个会话的全部条目。成功返回时，各条目的接受版本均小于等于所在会话的当前版本，每条 Unload 所在的会话都有本地映射。证明沿原载入器返回的同一收件箱倒推，不要求其它可能的解码结果可表示，也不要求编码器总是成功。首次写入继续使用原追加守卫给出的写前映射。[校验与公开回复定理](public-begin/ValidatedUnloadMapping.lean.in)
+
+因此公开 journal 成功时，回复里的完整 intent 等于入参。接受版本严格小于回复的会话版本时，且仅在此时，锁内选择无动作。两版本相等时选择该回复映射的 `sandbox`。单独调用撤销函数时可以构造的无映射工作状态，已经被这条公开成功路径排除。实际通知、SQLite 耐久性和网关事实沿用各提供方的验收分工。
+
+主控在 #1110 组合上应用[登记增量](validated-unload-mapping-integration-candidate.patch)。[定向原生测试](validated-unload-mapping-native-candidate.patch)从真实 Create、Unload、Resume 和第二个 Unload 取得同一 SQLite 会话。原校验接受该行，清除映射或将当前版本退回历史版本的两个内存副本均返回 `CorruptStore`。测试最后从只读连接重新载入整个收件箱。
+
 ### 首次 Unload 的保存更新和事务返回
 
 首次 Unload 通过追加、新收件箱校验和编码后，`bounded_save_result` 处理编码长度小于或等于配置预算的路径。配置预算上界保证这条路径落在现有 SHA 库合同的正常长度域。借用同一存活连接的标准保存方法把全部编码字节送给摘要方法。实际更新语句的两个 BLOB 参数依次为这些字节和完整的 32 字节摘要。在当前 SQLite 适配合同下，每次正常返回均带回此次写入后的读视图。对应定理保留 owner 的其余字段。[保存更新证明](public-begin/PublicUnloadSave.lean.in)
