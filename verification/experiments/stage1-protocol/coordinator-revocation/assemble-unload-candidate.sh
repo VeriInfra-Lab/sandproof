@@ -13,6 +13,8 @@ catalog() {
 1111 watch 4724777f1ca1cd60b9c8970c350740bfde9001da 6b3d80df414fe62ac7b08f127d0e2228370577e3
 1112 proof 7818bd16d654835a136542d177b7ac51302c8306 71a579e97e908cf0d19c0d002ffca538283b4519
 1112 watch 2d18bd8d06168e55a6035e3ec5d1817bdf15551b 0c41e7f8f50838e70fe7b51a329d89052e0a4e8e
+1113 proof e2fabe52a483fb2743e2e5d7e024b8b4450ef5e7 007cd8be748187f9a2a21a74ada12bcf72bcabfa
+1113 watch 49b6b976a2e8f7a513ccfccca6a7934bf0c2181c d0b23e1da9489a075adfe0b55fef0fad998e121e
 CANDIDATES
 }
 
@@ -31,7 +33,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --with-watch) variant=watch; shift ;;
     --through)
-      case ${2:-} in 1107|1110|1111|1112) through=$2 ;; *) usage ;; esac
+      case ${2:-} in 1107|1110|1111|1112|1113) through=$2 ;; *) usage ;; esac
       shift 2 ;;
     --) shift; break ;;
     --*) usage ;;
@@ -72,11 +74,13 @@ fi
 retained=d5c0c85fb74a8f29881248c9e180ae6b4d2b9a92
 mapped=9d9f575b265570851141f5c7334a285c29405626
 destroy=87a382ee9d1eefa10576113d54814ef1f6fa8e8f
+release_guard=7642636cc24dc62d61a38713f8f9b68e7312c5fc
 # Each proof tip already contains its preceding proof commits.
 case $through in
   1110) inputs+=("$retained") ;;
   1111) inputs+=("$mapped") ;;
   1112) inputs+=("$destroy") ;;
+  1113) inputs+=("$release_guard") ;;
 esac
 
 # Leave a partially assembled checkout available for inspection on failure.
@@ -175,6 +179,10 @@ fi
 if (( through >= 1112 )); then
   extend_stage 1112 2026-11-28T22:54:20Z 'Assemble the retained Destroy proof' \
     retained-destroy "$destroy" 10c8410b821b9db37ef4b4070e2a6b0b93637852
+fi
+if (( through >= 1113 )); then
+  extend_stage 1113 2026-11-28T23:38:00Z 'Assemble the Destroy release guard proof' \
+    destroy-release-guard "$release_guard"
 fi
 
 # The Stage1 archive reader also checks actual file bytes, kinds and owner
