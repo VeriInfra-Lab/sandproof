@@ -17,3 +17,11 @@ bash "$script" ../unload-proof
 | 上述候选加 #1105 | `43f185b1fcdf5a6496f7a8bae607e93f666c97c2` | `c32e64f89583a1f704bb6252823f2918574cb899` |
 
 这两个提交由脚本在本地生成。固定的提交元数据用于跨机比对。记录实际验收时间和机器时，使用相应检查器的回执。主控在所选干净候选上应用[证明工作流](../../../../docs/proof-workflow.md)，定向 Rust 用例按 [#1107](https://github.com/VeriInfra-Lab/sandproof/pull/1107) 的命令在同提交的独立检出中添加测试登记。正式原生封口、完整来源准入和网关实机各自记录。
+
+要在首次拒绝后一次列全来源差异，从持有脚本的干净工具检出执行下列命令。可将最后一个参数换成 `../unload-watch`。
+
+```bash
+bash scripts/python-entry.sh -B verification/experiments/stage1-protocol/coordinator-revocation/unload_input_impact.py ../unload-proof
+```
+
+[只读报告](unload_input_impact.py)使用工具基线的原默认登记范围，核对候选的提交和实际文件，再逐项比较同名来源。`direct` 列出当前已经失配的清单、字段和输入。`dependent_inventory_inputs` 列出采纳清单后需要重审的提供方引用，`provider_first` 给出提供方在前的顺序，`in_root_freeze` 给出根冻结清单内的受影响项。有直接失配时报告退出 1。正式来源准入、组件正反证明和 ning 原生回执各沿用原入口。
