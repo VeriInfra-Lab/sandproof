@@ -1,0 +1,58 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs b/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs
+index 6664f0c3..38bfefdd 100644
+--- a/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs
++++ b/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs
+@@ -377,3 +377,53 @@ fn late_receipt_cannot_settle_another_plan_after_reuse_and_restart() {
+         );
+     }
+ }
++
++#[test]
++fn validated_unloads_need_the_session_mapping_and_cannot_be_from_the_future() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("db");
++    let (mut journal, source, resume) = running_successor(&path);
++    let old_request = source.work.request();
++    let new_request = second_unload(&resume);
++    journal
++        .record_lifecycle_intent(&new_request, &v3::context(), &mut NeverCrash)
++        .unwrap();
++
++    let reader =
++        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
++            .unwrap();
++    let inbox = crate::controller::lifecycle_inbox::codec::load(&reader)
++        .unwrap()
++        .unwrap();
++    let (s, old) = inbox.find(old_request).unwrap().unwrap();
++    let (same, new) = inbox.find(&new_request).unwrap().unwrap();
++    assert_eq!(same, s);
++    assert_ne!(old, new);
++    let row = &inbox.sessions[s];
++    assert_eq!(row.entries[old].intent, *old_request);
++    assert_eq!(row.entries[new].intent, new_request);
++    assert_eq!(row.local.unwrap().sandbox, source.work.anchor.local.sandbox);
++    assert!(old_request.accepted_version < row.current_version);
++    assert_eq!(new_request.accepted_version, row.current_version);
++    inbox.validate().unwrap();
++
++    let mut unmapped = inbox.clone();
++    unmapped.sessions[s].local = None;
++    assert!(matches!(
++        unmapped.validate(),
++        Err(crate::JournalError::CorruptStore)
++    ));
++    let mut future = inbox.clone();
++    future.sessions[s].current_version = old_request.accepted_version;
++    assert!(new_request.accepted_version > future.sessions[s].current_version);
++    assert!(matches!(
++        future.validate(),
++        Err(crate::JournalError::CorruptStore)
++    ));
++    assert_eq!(
++        crate::controller::lifecycle_inbox::codec::load(&reader)
++            .unwrap()
++            .unwrap(),
++        inbox
++    );
++}
