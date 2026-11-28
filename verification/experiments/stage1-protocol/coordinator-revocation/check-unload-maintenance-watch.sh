@@ -40,9 +40,10 @@ fi
 export CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target"
 printf '%s\n' "$target" > "$output/cargo-target.txt"
 export CARGO_TERM_COLOR=never
-cargo --config scripts/check-profiles.toml test --locked --offline \
+cargo --config scripts/check-profiles.toml test --locked --offline --message-format=json-render-diagnostics \
   -p sandproof-controller-service --lib "${module}::" -- --test-threads=1 \
   2>&1 | tee "$output/cargo.log"
+bash scripts/python-entry.sh -B "$pkg/check_unload_watch_build.py" "$output/cargo.log" "$target"
 grep -Fxq "test $cleanup ... ok" "$output/cargo.log"
 grep -Fxq "test $publication ... ok" "$output/cargo.log"
 grep -Fxq "test $refused ... ok" "$output/cargo.log"
