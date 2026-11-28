@@ -19,13 +19,13 @@ import journal_decision
 from wiring import require
 
 RECORD = Path('verification/aeneas/actual-record/SandproofActualRecord')
-PAGE = str(RECORD/'ValidatedUnloadMapping.lean')
-MODULE = 'SandproofActualRecord.ValidatedUnloadMapping'
+PAGE = str(RECORD/'RetainedDestroy.lean')
+MODULE = 'SandproofActualRecord.RetainedDestroy'
 PKG = codec.PACKAGE/'public-begin'
 NEW = ('PublicHandle', 'PublicCalls', 'PublicBegin', 'PublicReplay', 'PublicLoaded', 'PublicUnload',
        'PublicUnloadRefusal', 'RecordCodecPorts', 'PublicUnloadSave', 'ValidationErrors', 'LoadValidation', 'LoadErrors',
        'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession',
-       'UnloadRetainedRoutes', 'ValidatedUnloadMapping')
+       'UnloadRetainedRoutes', 'ValidatedUnloadMapping', 'RetainedDestroy')
 AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
@@ -78,7 +78,10 @@ APPEND_WITNESSES = {
     str(journal_decision.PROTOCOL/(name+'.lean')): codec.AREA/'inbox-append'/(name+'.lean.in')
     for name in ('InboxAppendValues', 'InboxAppendSelections')
 }
-AUDITS.add('SandboxModel.Stage1Protocol.ValidatedUnload.validated_unloads_mapped')
+AUDITS.update('SandboxModel.Stage1Protocol.ValidatedUnload.'+n for n in (
+    'validated_session_summaries', 'validated_unloads_mapped'))
+AUDITS.add('SandboxModel.Stage1Protocol.RetainedDestroy.unique_terminal_destroy')
+AUDITS.update('SandproofActualRecordRust.RetainedDestroy.'+n for n in ('replay_without_commit', 'dispatch'))
 AUDITS.update('SandproofActualRecordRust.ValidatedUnloadMapping.'+n for n in (
     'loaded_unloads', 'successful_state', 'successful_dispatch', 'no_action_iff_older', 'target_iff_current'))
 

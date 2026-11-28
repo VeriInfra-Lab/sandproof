@@ -1,0 +1,109 @@
+diff --git a/controller-service/src/application/coordinator/lifecycle_intent.rs b/controller-service/src/application/coordinator/lifecycle_intent.rs
+index 35c2a9fe..a91fbd30 100644
+--- a/controller-service/src/application/coordinator/lifecycle_intent.rs
++++ b/controller-service/src/application/coordinator/lifecycle_intent.rs
+@@ -617,6 +617,104 @@ mod tests {
+     };
+     use std::sync::{Arc, Mutex};
+
++    #[test]
++    fn retained_destroy_keeps_its_version_and_only_notifies_its_mapping() {
++        struct NoCommit;
++        impl crate::CrashInjector for NoCommit {
++            fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
++                panic!("retained request reached crash hook {point:?}")
++            }
++        }
++
++        for mapped in [false, true] {
++            let dir = tempfile::tempdir().unwrap();
++            let path = dir.path().join("db");
++            let host = Arc::new(Mutex::new(State {
++                epoch: TestEpoch::Matching,
++                ..State::default()
++            }));
++            let app = fixture::application(&path, host, true);
++            let create = fixture::request();
++            let context = fixture::context();
++            app.record_lifecycle_intent(&create, &context).unwrap();
++            let local = mapped.then(|| {
++                app.establish_lifecycle_host_epoch().unwrap();
++                fixture::advance(&app).unwrap().local.unwrap()
++            });
++
++            let mut destroy = create;
++            destroy.accepted_version = 2;
++            destroy.request.binding.expected = ExpectedSession::Version(1);
++            destroy.request.binding.key.sequence = 2.try_into().unwrap();
++            destroy.request.operation = LifecycleOperation::Destroy {};
++            let first = app.record_lifecycle_intent(&destroy, &context).unwrap();
++            assert_eq!(first.intent, destroy);
++            assert_eq!(first.local, local);
++            assert!(first.terminal && first.current);
++            assert_eq!(first.current_session_version, destroy.accepted_version);
++
++            // Subscribe after the first Destroy to observe only the replay.
++            let watch = |id| {
++                let (sender, receiver) = tokio::sync::watch::channel(false);
++                app.inner
++                    .lock()
++                    .unwrap()
++                    .data_revocations
++                    .entry(id)
++                    .or_default()
++                    .push(sender);
++                receiver
++            };
++            let target = local.map(|binding| watch(binding.sandbox.0));
++            let unrelated = watch(local.map_or(1, |binding| binding.sandbox.0 + 1));
++            let reader = rusqlite::Connection::open_with_flags(
++                &path,
++                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
++            )
++            .unwrap();
++            let inbox_row = || {
++                reader.query_row(
++                    "SELECT state_json,sha256,reserve_bytes FROM controller_lifecycle_inbox WHERE id=1",
++                    [], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, i64>(2)?)),
++                ).unwrap()
++            };
++            let before = inbox_row();
++
++            // Change only the retention slot and keep the envelope valid.
++            let mut conflict = destroy.clone();
++            assert_eq!(conflict.retention.slot, 1);
++            conflict.retention.slot = 2;
++            conflict.validate(&context).unwrap();
++            assert!(matches!(
++                app.record_lifecycle_intent(&conflict, &context),
++                Err(JournalError::Conflict)
++            ));
++            assert!(!unrelated.has_changed().unwrap());
++            assert!(target.as_ref().is_none_or(|r| !r.has_changed().unwrap()));
++            assert_eq!(
++                app.record_lifecycle_intent(&destroy, &context).unwrap(),
++                first
++            );
++            assert_eq!(inbox_row(), before);
++
++            assert_eq!(
++                app.inner
++                    .lock()
++                    .unwrap()
++                    .journal
++                    .record_lifecycle_intent(&destroy, &context, &mut NoCommit)
++                    .unwrap(),
++                first
++            );
++            assert_eq!(inbox_row(), before);
++            assert!(!unrelated.has_changed().unwrap());
++            if let Some(receiver) = target {
++                assert!(receiver.has_changed().unwrap());
++                assert!(*receiver.borrow());
++            }
++        }
++    }
++
+     #[test]
+     fn uncertain_commit_selects_broadcast_only_for_access_ending_operations() {
+         let uncertain = Err(JournalError::CommitUncertain(rusqlite::Error::InvalidQuery));
