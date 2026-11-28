@@ -18,6 +18,12 @@
 
 该结论从本次事务成功开始和既有收件行成功载入算起。事务开始前的检查点维护、首次记录 Destroy 时的本地终止及网关断连各有单独的义务。[定向 Rust 回归候选](retained-destroy-native-candidate.patch)
 
+## 首次 Destroy 遇到正在释放的宿主槽
+
+认证成功、全库没有该操作键，且会话首个匹配行有本地映射时，实际录入函数先调用释放守卫。它读取本次事务的 World，遍历维护状态里的宿主槽。存在一个绑定到目标 sandbox 且阶段为 `Releasing` 的槽就返回 `UnresolvedAction`。槽号、其他 sandbox 的阶段以及同一 sandbox 上的 `Occupied` 或 `Free` 槽均不能单独触发该错误。映射缺失时守卫直接通过。读取 World 本身的失败或发散沿原调用传播。[扫描与首错证明](public-begin/DestroyReleaseGuard.lean.in)
+
+守卫拒绝时，录入体返回载入后的完整 holder，公开 journal 返回同一错误并保留任意故障钩子的原状态。应用协调器选择无撤销。该分支在收件版本检查、发起本地终止、保存及录入提交之前返回。证明从成功 BEGIN 和已载入的收件行开始，宿主物理释放事实由 V4/V5 提供。[SQLite 首错回归候选](destroy-release-guard-native-candidate.patch)
+
 ## 实际对应
 
 在包含 #1061 的 `integration@1f0f1b7e` 上，[#1095 的步骤](https://github.com/VeriInfra-Lab/sandproof/pull/1095)可重建调度及登记组合。引入本次检查器后，再由主控应用[检查点增量](parent-checkpoint-inputs-candidate.patch)。同一函数从两份实际 Charon 父方法重新计算锁、定向发送、广播及各自的检查器回归，并与原记录逐字段比较。读取器核对基线、候选提交和候选代码树。抽取和读回都从父方法及 `Inner::revoke_data` 的 Charon 声明找到各自的源文件，将文件路径和完整 Rust 源文同相应版本逐字核对。原记录缺少重构前的广播检查时，按原提交保留历史结果。

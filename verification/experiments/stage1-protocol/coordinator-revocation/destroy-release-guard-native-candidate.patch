@@ -1,0 +1,51 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs b/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs
+index 128402e5..d3de34c6 100644
+--- a/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs
++++ b/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs
+@@ -1233,6 +1233,13 @@ fn released_witness_recovery_rejects_wrong_generation_and_vm_after_public_unload
+
+ #[test]
+ fn public_destroy_waits_for_original_release_confirmation_without_recording_a_new_intent() {
++    struct NoCommit;
++    impl crate::CrashInjector for NoCommit {
++        fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
++            panic!("release guard reached a commit hook {point:?}");
++        }
++    }
++
+     let dir = tempfile::tempdir().unwrap();
+     let path = dir.path().join("db");
+     let (mut journal, _state, source) = sealed_before_end(&path);
+@@ -1260,10 +1267,17 @@ fn public_destroy_waits_for_original_release_confirmation_without_recording_a_ne
+     request.request.binding.expected = ExpectedSession::Version(2);
+     request.request.binding.key.sequence = 3.try_into().unwrap();
+     request.request.operation = LifecycleOperation::Destroy {};
+-    assert!(matches!(
+-        journal.record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash),
+-        Err(JournalError::UnresolvedAction)
+-    ));
++    // A previously unseen key and a valid envelope can still name an older version.
++    let mut stale = request.clone();
++    stale.request.binding.expected = ExpectedSession::Version(1);
++    stale.accepted_version = 2;
++    stale.validate(&v3::context()).unwrap();
++    for intent in [&request, &stale] {
++        assert!(matches!(
++            journal.record_lifecycle_intent(intent, &v3::context(), &mut NoCommit),
++            Err(JournalError::UnresolvedAction)
++        ));
++    }
+     assert_eq!(journal.world().unwrap(), before);
+     assert_eq!(
+         super::super::super::codec::load(&journal.journal.connection)
+@@ -1284,6 +1298,10 @@ fn public_destroy_waits_for_original_release_confirmation_without_recording_a_ne
+         )
+         .unwrap();
+     assert_eq!(releases, 1);
++    assert!(matches!(
++        journal.record_lifecycle_intent(&stale, &v3::context(), &mut NoCommit),
++        Err(JournalError::Conflict)
++    ));
+     let recorded = journal
+         .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+         .unwrap();
