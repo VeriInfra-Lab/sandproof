@@ -25,3 +25,5 @@ bash scripts/python-entry.sh -B verification/experiments/stage1-protocol/coordin
 ```
 
 [只读报告](unload_input_impact.py)使用工具基线的原默认登记范围，核对候选的提交和实际文件，再逐项比较同名来源。`direct` 列出当前已经失配的清单、字段和输入。`dependent_inventory_inputs` 列出采纳清单后需要重审的提供方引用，`provider_first` 给出提供方在前的顺序，`in_root_freeze` 给出根冻结清单内的受影响项。有直接失配时报告退出 1。正式来源准入、组件正反证明和 ning 原生回执各沿用原入口。
+
+如果主控采纳 `inbox-load/inventory.json`，Create 组件还有三处 `providers` 引用须按顺序复核。先在 [create-load-capacity](../create-load-capacity/support.py) 核对 `inbox-load`，再在 [create-high-water](../create-high-water/support.py) 核对新采纳的 `create-load-capacity` 和同一份 `inbox-load`。这两个组件的原生及形式入口均调用各自的 `support.inventory()`。
