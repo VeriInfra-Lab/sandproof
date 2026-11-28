@@ -77,11 +77,12 @@ private theorem entries_mapped (encode : UnloadResolution.Encoding) (inbox : Inb
         exact ⟨by omega, List.forall_mem_cons.mpr
           ⟨⟨lastBound, entry_mapped encode inbox row entry context kind read⟩, others⟩⟩
 
-private theorem session_mapped {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+private theorem session_summary {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
     (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
     (idx : Usize) (row : Session) (context : AuthenticatedCenterContext)
     (checked : sessionView saved terminal renewal unload inbox idx row context = .ok (.Ok ())) :
-    ∀ entry ∈ row.entries.val, Stored row entry := by
+    ∃ summary, entryScan unload inbox row context row.entries.val initialSummary = .ok (.Ok summary) ∧
+      SummaryFields inbox row summary := by
   unfold sessionView at checked
   obtain ⟨shape, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
   cases shape with
@@ -102,16 +103,16 @@ private theorem session_mapped {R T : Type} (saved : RetirementEncoding R) (term
           simp only [lineage] at done_
           split at done_
           · rename_i summary
-            intro entry member
-            obtain ⟨bound, mapped⟩ := (entries_mapped unload inbox row context _ _ final read).2 entry member
-            exact ⟨summary.1.symm ▸ bound, mapped⟩
+            exact ⟨final, read, summary⟩
           · simp [rejected] at done_
 
-private theorem sessions_mapped {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+private theorem sessions_summaries {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
     (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
     (context : AuthenticatedCenterContext) (rows : List Session) (idx : Usize)
     (checked : sessionsView saved terminal renewal unload inbox context rows idx = .ok (.Ok ())) :
-    ∀ row ∈ rows, ∀ entry ∈ row.entries.val, Stored row entry := by
+    ∀ row ∈ rows, ∃ summary,
+      entryScan unload inbox row context row.entries.val initialSummary = .ok (.Ok summary) ∧
+      SummaryFields inbox row summary := by
   induction rows generalizing idx with
   | nil => simp
   | cons row tail ih =>
@@ -121,15 +122,17 @@ private theorem sessions_mapped {R T : Type} (saved : RetirementEncoding R) (ter
     cases result with
     | Err err => simp at more
     | Ok accepted =>
-      exact List.forall_mem_cons.mpr ⟨session_mapped saved terminal renewal unload inbox idx row context read, ih next more⟩
+      exact List.forall_mem_cons.mpr ⟨session_summary saved terminal renewal unload inbox idx row context read, ih next more⟩
 
 /-- Invert the generated validator. Earlier guards may cut the traversal short,
 but a successful return has checked every entry of every session. -/
-theorem validated_unloads_mapped {R T N U B : Type} (saved : RetirementEncoding R)
+theorem validated_session_summaries {R T N U B : Type} (saved : RetirementEncoding R)
     (terminal : TerminalEncoding T) (renewal : RenewalEncoding N) (unload : UnloadEncoding U)
     (graphic : capture.GraphicBytes B) (inbox : Inbox)
     (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ())) :
-    ∀ row ∈ inbox.sessions.val, ∀ entry ∈ row.entries.val, Stored row entry := by
+    ∃ context, ∀ row ∈ inbox.sessions.val, ∃ summary,
+      entryScan unload.encode inbox row context row.entries.val initialSummary = .ok (.Ok summary) ∧
+      SummaryFields inbox row summary := by
   unfold Inbox.validate_using at passed
   obtain ⟨config, _, checked⟩ := InboxLoad.bind_success_value _ _ _ passed
   cases config
@@ -163,13 +166,26 @@ theorem validated_unloads_mapped {R T N U B : Type} (saved : RetirementEncoding 
     change sessionsLoop saved terminal renewal unload inbox context
       (RetiredIdentity.enumCursor (alloc.vec.Vec.deref inbox.sessions) 0#usize) = _ at afterHost
     rw [sessions_loop_refines] at afterHost
+    refine ⟨context, ?_⟩
     simpa [alloc.vec.Vec.deref] using
-      sessions_mapped saved terminal renewal.encode unload.encode inbox context _ _ afterHost
+      sessions_summaries saved terminal renewal.encode unload.encode inbox context _ _ afterHost
   · simp [owners] at afterHost
+
+theorem validated_unloads_mapped {R T N U B : Type} (saved : RetirementEncoding R)
+    (terminal : TerminalEncoding T) (renewal : RenewalEncoding N) (unload : UnloadEncoding U)
+    (graphic : capture.GraphicBytes B) (inbox : Inbox)
+    (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ())) :
+    ∀ row ∈ inbox.sessions.val, ∀ entry ∈ row.entries.val, Stored row entry := by
+  obtain ⟨context, rows⟩ := validated_session_summaries saved terminal renewal unload graphic inbox passed
+  intro row member entry retained
+  obtain ⟨summary, read, fields⟩ := rows row member
+  obtain ⟨bound, mapped⟩ := (entries_mapped unload.encode inbox row context _ _ summary read).2 entry retained
+  exact ⟨fields.1.symm ▸ bound, mapped⟩
 
 end
 end SandboxModel.Stage1Protocol.ValidatedUnload
 
+#audit_controller_proof SandboxModel.Stage1Protocol.ValidatedUnload.validated_session_summaries
 #audit_controller_proof SandboxModel.Stage1Protocol.ValidatedUnload.validated_unloads_mapped
 
 namespace SandproofActualRecordRust.ValidatedUnloadMapping

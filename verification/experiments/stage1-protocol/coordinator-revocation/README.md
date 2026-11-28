@@ -12,6 +12,12 @@
 | Unload、Destroy | 其余错误 | 无动作 |
 | Create、Resume、Renew | 任意结果 | 无动作 |
 
+## 已保留 Destroy 的再次送达
+
+原载入器成功返回后，对任一包含 Destroy 的会话，原条目扫描只允许一个 Destroy。会话终态检查把这个条目的接受版本绑定到当前版本。对已认证且完整匹配的请求，录入函数返回该条目的完整工作状态和载入后的事务持有者。外层 journal 直接返回该工作状态，传入的故障钩子保持原状态。锁内决策读取同一会话的可选映射，有映射时只选其中的沙箱，无映射时无动作。[Destroy 证明](public-begin/RetainedDestroy.lean.in)
+
+该结论从本次事务成功开始和既有收件行成功载入算起。事务开始前的检查点维护、首次记录 Destroy 时的本地终止及网关断连各有单独的义务。[定向 Rust 回归候选](retained-destroy-native-candidate.patch)
+
 ## 实际对应
 
 在包含 #1061 的 `integration@1f0f1b7e` 上，[#1095 的步骤](https://github.com/VeriInfra-Lab/sandproof/pull/1095)可重建调度及登记组合。引入本次检查器后，再由主控应用[检查点增量](parent-checkpoint-inputs-candidate.patch)。同一函数从两份实际 Charon 父方法重新计算锁、定向发送、广播及各自的检查器回归，并与原记录逐字段比较。读取器核对基线、候选提交和候选代码树。抽取和读回都从父方法及 `Inner::revoke_data` 的 Charon 声明找到各自的源文件，将文件路径和完整 Rust 源文同相应版本逐字核对。原记录缺少重构前的广播检查时，按原提交保留历史结果。
