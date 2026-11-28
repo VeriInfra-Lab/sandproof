@@ -238,7 +238,9 @@ cargo --config scripts/check-profiles.toml test --locked --offline -p sandproof-
 
 公开调用返回成功且锁内选择无动作，当且仅当本次 BEGIN 载入的收件箱通过认证、查到完整相等的 intent，且该条目接受版本与所在会话的当前版本不同，或会话没有本地映射。返回的全部工作状态取自实际命中的会话和条目，返回的 journal 保留本次 BEGIN 交还的连接。反向证明使用首次写入的原追加守卫排除新写入，它成功时总有当前映射。正常返回错误时，无动作恰好对应同一次 journal 返回该错误且其构造器有别于 `CommitUncertain`。该分类从已解码值和原调用观察开始，实际网关与 VM 的行为由对应提供方验收。[充要条件与见证](public-begin/UnloadRetainedRoutes.lean.in)
 
-同一次双条目载入下，旧版本命中满足成功保留连接的条件，当前版本命中并含有映射时则选择其沙箱。另一组值见证仅改变同一当前工作状态的映射，核对实际生成的决策分别返回定向撤销和无动作。主控可在首次 Unload 写前映射候选上试套[登记增量](unload-retained-routes-integration-candidate.patch)。
+对同一载入中任意两个命中同会话的 Unload，若它们都通过封套校验且会话仍有映射，则旧版本重放满足保留连接的条件，当前版本重放选择该映射中的沙箱。[配对原生回归](unload-retained-routes-native-candidate.patch)用实际 Create、Unload、Resume 和第二个 Unload 建立合法 SQLite 收件箱，从同一会话取出两个完整请求。在同一 watch 已收到首次撤销后，测试逐次检查重放送达的新通知及磁盘行。另一组值见证仅改变同一当前工作状态的映射，核对实际生成的决策分别返回定向撤销和无动作。主控可在首次 Unload 写前映射候选上试套[登记增量](unload-retained-routes-integration-candidate.patch)。
+
+`InboxState.Values.inbox` 用于测试查找和状态投影。其配置有两个槽，槽记录却为空，`lookup_fixture_refused` 证明原完整校验会返回 `CorruptStore`。前面基于这个具体值的双版本定理以成功载入为前提。真实可载入的正例取自上述 SQLite 回归。
 
 ### 首次 Unload 的保存更新和事务返回
 

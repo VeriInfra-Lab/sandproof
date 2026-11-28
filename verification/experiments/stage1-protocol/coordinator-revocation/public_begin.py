@@ -71,7 +71,8 @@ AUDITS.update('SandproofActualRecordRust.PublicSandboxTarget.'+n for n in (
 AUDITS.update('SandproofActualRecordRust.UnloadTargetSession.'+n for n in (
     'appended_frame', 'recorded_row_iff', 'fresh_state', 'fresh_binding', 'public_fresh_iff', 'mapping_witness'))
 AUDITS.update('SandproofActualRecordRust.UnloadRetainedRoutes.'+n for n in (
-    'retained_selection', 'success_none_iff', 'refusal_none_iff', 'none_iff', 'two_versions', 'mapping_witness'))
+    'retained_selection', 'success_none_iff', 'refusal_none_iff', 'none_iff', 'two_versions',
+    'lookup_fixture_refused', 'mapping_witness'))
 
 APPEND_WITNESSES = {
     str(journal_decision.PROTOCOL/(name+'.lean')): codec.AREA/'inbox-append'/(name+'.lean.in')

@@ -134,28 +134,71 @@ theorem none_iff (reply : JournalReply) :
   | Ok value => exact success_none_iff journal intent context unloading value returned
   | Err error => exact refusal_none_iff journal intent context unloading error returned
 
-open InboxState.Values in
-/-- A single loaded two-entry inbox separates an old exact replay from a
-current one with the same mapping, using the same public predicate for both. -/
-theorem two_versions (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
-    (afterLoad : StandardRecord Unit)
+/-- Compare two exact Unload hits in one loaded, mapped session. The inbox
+and both original entries are arbitrary, including additional retained rows. -/
+theorem two_versions (older newer : Intent) (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
+    (afterLoad : StandardRecord Unit) (inbox : model.Inbox) (s oldIndex newIndex : Nat) (row : Session)
+    (binding : SandproofStage1RequestRust.sandproof_controller_service.controller.internal_inbox.model.InternalLocalBinding)
     (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
     (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
-    (represented : InboxLoad.DecodedStringsRepresentable (ScopeTransport.recordEffects reads).codecInboxLoadEffectsInst)
-    (loaded : loadPrefix retirement terminal renewal unload reads (holder begun ns) =
-      .ok (.Ok (some InboxState.Values.inbox), afterLoad)) :
-    RetainedWithoutTarget journal older EnvelopeValues.context (InboxState.workState session oldEntry)
-      {journal with journal := ⟨after.base⟩} ∧
-    ¬ RetainedWithoutTarget journal newer EnvelopeValues.context (InboxState.workState session newEntry)
-      {journal with journal := ⟨after.base⟩} := by
-  obtain ⟨oldRun, newRun⟩ := mapped_unloads journal begun after ns started borrowed represented afterLoad loaded
-  constructor
-  · exact (success_none_iff journal older EnvelopeValues.context ⟨_, _, rfl⟩ _ _).mp oldRun
-  · intro retained
-    have wrong := (success_none_iff journal newer EnvelopeValues.context ⟨_, _, rfl⟩ _ _).mpr retained
-    dsimp only at newRun
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context)
+    (oldValid : Validation.ValidEnvelope older context) (newValid : Validation.ValidEnvelope newer context)
+    (oldOp : ∃ src cap, older.request.operation = .Unload src cap)
+    (newOp : ∃ src cap, newer.request.operation = .Unload src cap)
+    (oldHit : InboxLookup.inboxSpec older inbox.sessions.val 0 = .found s oldIndex)
+    (newHit : InboxLookup.inboxSpec newer inbox.sessions.val 0 = .found s newIndex)
+    (atRow : inbox.sessions.val[s]? = some row) (mapping : row.local = some binding)
+    (historical : older.accepted_version ≠ row.current_version)
+    (current : newer.accepted_version = row.current_version) :
+    ∃ oldEntry newEntry : Entry,
+      row.entries.val[oldIndex]? = some oldEntry ∧ row.entries.val[newIndex]? = some newEntry ∧
+      oldEntry.intent = older ∧ newEntry.intent = newer ∧
+      RetainedWithoutTarget journal older context (InboxState.workState row oldEntry)
+        {journal with journal := ⟨after.base⟩} ∧
+      journalDecision journal newer context = .ok ((.Ok (InboxState.workState row newEntry),
+        {journal with journal := ⟨after.base⟩}, ()), .Sandbox binding.sandbox) ∧
+      ¬ RetainedWithoutTarget journal newer context (InboxState.workState row newEntry)
+        {journal with journal := ⟨after.base⟩} := by
+  obtain ⟨first, oldEntry, hs, he, oldFull, oldRun⟩ := PublicLoaded.retained journal older context
+    begun after ns started borrowed afterLoad inbox loaded config oldValid s oldIndex oldHit
+  obtain ⟨second, newEntry, ht, hf, newFull, newRun⟩ := PublicLoaded.retained journal newer context
+    begun after ns started borrowed afterLoad inbox loaded config newValid s newIndex newHit
+  rw [atRow] at hs ht
+  cases hs
+  cases ht
+  obtain ⟨src, cap, operation⟩ := newOp
+  simp only [CoordinatorRevocation.selected, mapping, operation, CoordinatorRevocation.endsAccess,
+    current, decide_true, Bool.and_self, if_true] at newRun
+  refine ⟨oldEntry, newEntry, he, hf, oldFull, newFull,
+    (success_none_iff journal older context oldOp _ _).mp ?_, newRun, ?_⟩
+  · obtain ⟨src, cap, op⟩ := oldOp
+    simpa [CoordinatorRevocation.selected, mapping, historical, op, CoordinatorRevocation.endsAccess] using oldRun
+  · intro quiet
+    have wrong := (success_none_iff journal newer context ⟨src, cap, operation⟩ _ _).mpr quiet
     rw [newRun] at wrong
     simp at wrong
+
+omit [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls] in
+open InboxState.Values in
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.native_retirement (RetirementEncoding) in
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (TerminalEncoding) in
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation (RenewalEncoding) in
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.unload_resolution (UnloadEncoding) in
+/-- The lookup fixture has zero lanes for two configured slots, so the
+actual validator returns CorruptStore before scanning its sessions. -/
+theorem lookup_fixture_refused {R T N U : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) :
+    inbox.validate_using saved terminal renewal unload ComposedConfig.standardGraphic = .ok (.Err .CorruptStore) := by
+  have representable : ConfigValidation.Representable inbox.config := by
+    simp [ConfigValidation.Representable, inbox]
+  rw [InboxValidation.inbox_refines _ _ _ _ _ ComposedConfig.standard_graphic_contract _ representable]
+  have count : inbox.lanes.val.length ≠ inbox.config.max_sessions.val := by decide
+  by_cases valid : ConfigValidation.Valid inbox.config <;>
+    simp [InboxValidation.inboxView, InboxValidation.rejected, valid, count,
+      show ¬ inbox.sessions.val.length > inbox.config.max_sessions.val from by decide,
+      show ¬ inbox.owners.val.length > inbox.config.max_sessions.val from by decide]
 
 omit [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls] in
 open InboxState.Values in
@@ -178,4 +221,5 @@ end SandproofActualRecordRust.UnloadRetainedRoutes
 #audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.refusal_none_iff
 #audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.none_iff
 #audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.two_versions
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.lookup_fixture_refused
 #audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.mapping_witness

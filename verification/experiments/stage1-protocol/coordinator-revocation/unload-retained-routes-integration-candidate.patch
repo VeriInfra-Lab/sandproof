@@ -12,7 +12,7 @@ index 5b72acba..388245e4 100644
  | V5 SQLite 与编排 | 原事务已接 capture 授权/完成、唯一恢复、材料责任和精确终止；#712 的有限丢回执/重启代表已验收 | 实际 SQL、同事务快照、回调、提交未知、恢复/引用/退休以及原生动作的连接仍须证明；数据库行不自证物理效果 |
  | V6 真实宿主 | Full、旧 VMM 退出、LoadPaused、原候选激活、确定退出、精确回收均已接通；#693/#700/#712 提供有限真实 KVM 证据 | 文件/进程/围栏算法及实际调用的形式对应、未覆盖准备断点与其它 I/O 故障组合仍开放；不重复列为主体功能未开发 |
 diff --git a/verification/experiments/stage1-protocol/registered.py b/verification/experiments/stage1-protocol/registered.py
-index ba1082bf..eca7c4a1 100644
+index ba1082bf..0ced01b5 100644
 --- a/verification/experiments/stage1-protocol/registered.py
 +++ b/verification/experiments/stage1-protocol/registered.py
 @@ -393,8 +393,8 @@ NATIVE_DRIVERS = (
@@ -22,33 +22,37 @@ index ba1082bf..eca7c4a1 100644
 -AUDIT_TEMPLATE_COUNT = 696
 -AUDIT_DECLARATION_COUNT = 3060
 +AUDIT_TEMPLATE_COUNT = 697
-+AUDIT_DECLARATION_COUNT = 3066
++AUDIT_DECLARATION_COUNT = 3067
 
 
  def native_labels(profile='full'):
 diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
-index 1a0052e6..a05873ea 100644
+index 1a0052e6..c3ea75b9 100644
 --- a/verification/stage1-protocol-inputs.sha256
 +++ b/verification/stage1-protocol-inputs.sha256
-@@ -234,10 +234,11 @@ c5b015cbdcc080d5e266544ef3d6ab0125e22eb934d8bb7108617f521a90d05a  verification/e
+@@ -234,13 +234,15 @@ c5b015cbdcc080d5e266544ef3d6ab0125e22eb934d8bb7108617f521a90d05a  verification/e
  d5d5be5959369d9aa23c4bbf20ecff7a54ebb2aa23fccb88013a11cf099958d7  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/PublicUnloadSave.lean.in
  246edeb2af70cd61abd63a72cc3e70c6a650fea511cae0343ae882d05903ed51  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/RecordCodecPorts.lean.in
  167e36da158811c3254b86f22a7fa6c2784fe95bc15c7565f19ba17512416ee8  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/UnloadCommitOrigin.lean.in
-+8bbc6943e900da370ca0d3bef8708a32dd0fbbaf3b54a4d2364c7cd3b23713c5  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/UnloadRetainedRoutes.lean.in
++c959990dd9e0e7eb8f606f2a35cee5e9f707e88472a197d53669a5b88b2e03d8  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/UnloadRetainedRoutes.lean.in
  76d1b7cc360c60cb370cbecab100babb1702053f3bfc42aa6c3cddeed9fefadc  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/UnloadTargetSession.lean.in
  d4e229850903d465ec19f140488506f6564f1b402b99f846b2603a34c9aa1e48  verification/experiments/stage1-protocol/coordinator-revocation/public-begin/ValidationErrors.lean.in
  00b9c3d4a94d227d4a7ddec2a727f6ffa85d5e6feecea5165315e2ce0d714a30  verification/experiments/stage1-protocol/coordinator-revocation/public-journal-root.rs.in
 -2e229d0b773ee0556e5ff867ac9c07f0e626bd7f1b6f9f24ec34b857353604d3  verification/experiments/stage1-protocol/coordinator-revocation/public_begin.py
-+fb0a88174b72974832341fa0744a4996fc7f40acd7aa79f5b3e2bd10d0a5bf73  verification/experiments/stage1-protocol/coordinator-revocation/public_begin.py
++6fe3555cbf4a0795ad37e148aa22e504d55b88ce804a5b88dbf3102c4f6e8043  verification/experiments/stage1-protocol/coordinator-revocation/public_begin.py
  95b39faf6f366e8ccccd859476fb704a01392b44596e5b08c09cce24ed137d93  verification/experiments/stage1-protocol/coordinator-revocation/root.rs.in
  80bb1fbb55d7deb1fa60f8f2a3c1d4266caa87fc12a7ffcca7127e5bf12ebf4f  verification/experiments/stage1-protocol/coordinator-revocation/sender_binding.py
  b25117f600cc44be1951f668ecebbf125248280a86319c7eae2dd71cd76ed9b9  verification/experiments/stage1-protocol/coordinator-revocation/sender_binding_regressions.py
-@@ -913,7 +914,7 @@ b99e41ddf8777effe8089861034ee4d2eaf4f1b843cdb83b2b183e879a11abcf  verification/e
++fb35e762de94aa75f3b5b4b8bd1117f7f65c4842a872462246e6d38258eda7c5  verification/experiments/stage1-protocol/coordinator-revocation/unload-retained-routes-native-candidate.patch
+ ec2c686cafdc69221149d8e98a63aefb1e41bee1bb8fc9979d9f9011a3089d63  verification/experiments/stage1-protocol/coordinator-revocation/unload-target-session-native-candidate.patch
+ 6d7ddc10bdb29a2fe363fd4290e421b5dc300cdbffd376b55f4948f75db865fe  verification/experiments/stage1-protocol/coordinator-revocation/wiring.py
+ 86765ff58583c61d30943ee20cad551892276bf8fe75552f4f661675f60a17e8  verification/experiments/stage1-protocol/create-observation/Cargo.lock
+@@ -913,7 +915,7 @@ b99e41ddf8777effe8089861034ee4d2eaf4f1b843cdb83b2b183e879a11abcf  verification/e
  71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
  6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
  1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
 -d56d8d5c75af17a00933cd01a9e429170b1c91c74fd20c57014a8b6ec56ca583  verification/experiments/stage1-protocol/registered.py
-+570c3600642bf3946cf10b9ffc4f4c1877b750aa20fbb54ff3ecb920c15acd63  verification/experiments/stage1-protocol/registered.py
++de6f2788244b9fba6d52541644e23b78ba8383000027855fac7426cde0c97568  verification/experiments/stage1-protocol/registered.py
  397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
  a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
  fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
