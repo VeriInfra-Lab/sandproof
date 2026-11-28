@@ -1,29 +1,45 @@
-# 复现公开 Unload 验收候选
+# 复现应用协调器的验收候选
 
-ning 和 msra 可以从 [#1107](https://github.com/VeriInfra-Lab/sandproof/pull/1107) 已试装的输入生成同一个本地 Git 提交。脚本固定 `integration@1f0f1b7e`、证明、调度器和各登记补丁的原始提交。它在新目录内合并、应用登记并校验整棵 Git 文件树及 Stage1 冻结清单，使用 Stage1 的原归档读取器核对所有实际文件的内容、类型与可执行位，最后以 detached HEAD 留下干净检出。输出目录须尚不存在，失败后的内容可用于诊断。[组装脚本](assemble-unload-candidate.sh)
-
-在持有脚本的检出根目录执行以下命令，并为输出目录选一个新名称。
+ning 和 msra 可从同一组公开 Git 对象构造指定 PR 的验收提交。在持有工具的检出根目录执行下面的命令。每个输出目录都要使用新名称。
 
 ```bash
-script=verification/experiments/stage1-protocol/coordinator-revocation/assemble-unload-candidate.sh
-bash "$script" ../unload-proof
+pkg=verification/experiments/stage1-protocol/coordinator-revocation
+bash "$pkg/assemble-unload-candidate.sh" --through 1112 ../coordinator-proof
 ```
 
-要同时收取 [#1105 的真实 SQLite/watch 组件用例](https://github.com/VeriInfra-Lab/sandproof/pull/1105)，使用 `bash "$script" --with-watch ../unload-watch`。最后一个可选参数是持有所有固定提交的本地 Git 仓库路径，可供离线复演。默认从项目公开 Git 仓库读取固定对象。
+加上 `--with-watch` 可包含 [#1105 的 SQLite/watch 组件用例](https://github.com/VeriInfra-Lab/sandproof/pull/1105)。例如，要在另一目录重建同一阶段的 watch 候选，执行 `bash "$pkg/assemble-unload-candidate.sh" --through 1112 --with-watch ../coordinator-watch`。最后一个可选参数可以指定持有全部固定对象的本地 Git 仓库，供离线复演。
 
-| 两台机器选择的内容 | 输出提交 | Git 文件树 |
-| --- | --- | --- |
-| #1107 及其已试装登记 | `735eaf9748b2f23e3b30b6a3184a5c47861c8ae1` | `571e7253308ef4c0a2622d74d91e5ac4e8e68a09` |
-| 上述候选加 #1105 | `43f185b1fcdf5a6496f7a8bae607e93f666c97c2` | `c32e64f89583a1f704bb6252823f2918574cb899` |
+| `--through` | 包含的证明 | 证明候选 HEAD | 加 watch 的 HEAD |
+| --- | --- | --- | --- |
+| [1107](https://github.com/VeriInfra-Lab/sandproof/pull/1107)（默认） | 首次 Unload 按写前会话映射确定唯一撤销目标 | `735eaf97` | `43f185b1` |
+| [1110](https://github.com/VeriInfra-Lab/sandproof/pull/1110) | 成功的 Unload 保留连接时必为全文重放 | `d59516f1` | `18264396` |
+| [1111](https://github.com/VeriInfra-Lab/sandproof/pull/1111) | 成功的 Unload 仅对当前版本定向撤销 | `8460ede8` | `4724777f` |
+| [1112](https://github.com/VeriInfra-Lab/sandproof/pull/1112) | 已收录 Destroy 重放的版本与定向撤销 | `7818bd16d654835a136542d177b7ac51302c8306` | `2d18bd8d06168e55a6035e3ec5d1817bdf15551b` |
 
-这两个提交由脚本在本地生成。固定的提交元数据用于跨机比对。记录实际验收时间和机器时，使用相应检查器的回执。主控在所选干净候选上应用[证明工作流](../../../../docs/proof-workflow.md)，定向 Rust 用例按 [#1107](https://github.com/VeriInfra-Lab/sandproof/pull/1107) 的命令在同提交的独立检出中添加测试登记。正式原生封口、完整来源准入和网关实机各自记录。
+`bash "$pkg/assemble-unload-candidate.sh" --list` 列出八个候选的完整提交和文件树。脚本从 `integration@1f0f1b7e` 开始，按选定阶段应用固定提交和登记补丁，逐阶段核对树、父提交生成的提交号和 Stage1 冻结清单。最后，Stage1 原归档读取器核对实际文件的内容、类型和可执行位，留下干净的 detached HEAD。组装失败时保留现场。[组装脚本](assemble-unload-candidate.sh)
 
-要在首次拒绝后一次列全来源差异，从持有脚本的干净工具检出执行下列命令。可将最后一个参数换成 `../unload-watch`。
+主控在选定候选上执行[证明工作流](../../../../docs/proof-workflow.md)。定向 Rust 用例所需的测试登记及命令见表中对应 PR。检查器回执记录实际运行机器和时间。
+
+## 复核来源登记
+
+在持有工具的检出根目录执行以下命令。最后一个参数是待查候选的路径。
 
 ```bash
-bash scripts/python-entry.sh -B verification/experiments/stage1-protocol/coordinator-revocation/unload_input_impact.py ../unload-proof
+bash scripts/python-entry.sh -B "$pkg/unload_input_impact.py" ../coordinator-proof
 ```
 
-[只读报告](unload_input_impact.py)使用工具基线的原默认登记范围，核对候选的提交和实际文件，再逐项比较同名来源。`direct` 列出当前已经失配的清单、字段和输入。`dependent_inventory_inputs` 列出采纳清单后需要重审的提供方引用，`provider_first` 给出提供方在前的顺序，`in_root_freeze` 给出根冻结清单内的受影响项。有直接失配时报告退出 1。正式来源准入、组件正反证明和 ning 原生回执各沿用原入口。
+报告核对候选身份和实际文件，在工具基线原默认登记的范围内比较同名来源。`direct` 列出已失配的清单、字段和输入，`dependent_inventory_inputs` 列出采纳清单后需重审的提供方引用，`provider_first` 给出提供方在前的顺序，`in_root_freeze` 列出根冻结内的受影响项。有直接失配时，命令输出完整 JSON 后退出 1。候选身份或物理输入不合时退出 2。[只读报告](unload_input_impact.py)
+
+对 #1107，两种候选另可导出 `digest-uses` 的单项登记补丁。它只更新 `inventory.json` 里 `registered.py` 的提供方摘要。原摘要实现和两个实际错误版的形式复验使用了这份更新后的清单。以下命令在独立检出上验证补丁可应用。
+
+```bash
+set -e
+bash "$pkg/assemble-unload-candidate.sh" --through 1107 ../unload-proof
+patch="$PWD/../digest-1107.patch"
+bash scripts/python-entry.sh -B "$pkg/unload_input_impact.py" --digest-provider-patch ../unload-proof > "$patch"
+git -C ../unload-proof apply --check "$patch"
+```
+
+补丁供主控独立试装。两个 #1107 候选试装后，默认登记的下一处拒绝为 `inbox-entry-validation` 对生产协调器 `lifecycle_intent.rs` 的来源登记。较晚三个阶段使用各自的登记字节，导出命令对它们退出 2。正式来源准入、同候选的完整形式结果、ning 原生回执和网关实机各按原入口收取。
 
 如果主控采纳 `inbox-load/inventory.json`，Create 组件还有三处 `providers` 引用须按顺序复核。先在 [create-load-capacity](../create-load-capacity/support.py) 核对 `inbox-load`，再在 [create-high-water](../create-high-water/support.py) 核对新采纳的 `create-load-capacity` 和同一份 `inbox-load`。这两个组件的原生及形式入口均调用各自的 `support.inventory()`。

@@ -1,16 +1,43 @@
 #!/usr/bin/env bash
-# Materialize the two published, tested V3 candidate trees in a fresh checkout.
+# Materialize one of the published, tested V3 candidate trees in a fresh checkout.
 set -euo pipefail
 
+# Columns are the final proof PR, watch selection, assembled commit and tree.
+catalog() {
+  cat <<'CANDIDATES'
+1107 proof 735eaf9748b2f23e3b30b6a3184a5c47861c8ae1 571e7253308ef4c0a2622d74d91e5ac4e8e68a09
+1107 watch 43f185b1fcdf5a6496f7a8bae607e93f666c97c2 c32e64f89583a1f704bb6252823f2918574cb899
+1110 proof d59516f190315ae50d8a8571d51b79b3b35a9d1d bbad1b1ccdbab9c145b8aa60487731168adafe0a
+1110 watch 182643967340d1efcedd77e6a41090017b430d6b d37e03d3ae1192549fae0737635fa84a27d023cd
+1111 proof 8460ede86b33bf0a06cb450a055f466527f16952 fd91309888b7a957393141ca19cd69f2e8c9e273
+1111 watch 4724777f1ca1cd60b9c8970c350740bfde9001da 6b3d80df414fe62ac7b08f127d0e2228370577e3
+1112 proof 7818bd16d654835a136542d177b7ac51302c8306 71a579e97e908cf0d19c0d002ffca538283b4519
+1112 watch 2d18bd8d06168e55a6035e3ec5d1817bdf15551b 0c41e7f8f50838e70fe7b51a329d89052e0a4e8e
+CANDIDATES
+}
+
 usage() {
-  echo "usage: bash $0 [--with-watch] NEW_DIRECTORY [LOCAL_GIT_REPOSITORY]" >&2
+  echo "usage: bash $0 [--through PR] [--with-watch] NEW_DIRECTORY [LOCAL_GIT_REPOSITORY]" >&2
+  echo "       bash $0 --list" >&2
   exit 2
 }
-with_watch=false
-if [[ ${1:-} == --with-watch ]]; then
-  with_watch=true
-  shift
+if [[ $# == 1 && $1 == --list ]]; then
+  catalog
+  exit
 fi
+through=1107
+variant=proof
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --with-watch) variant=watch; shift ;;
+    --through)
+      case ${2:-} in 1107|1110|1111|1112) through=$2 ;; *) usage ;; esac
+      shift 2 ;;
+    --) shift; break ;;
+    --*) usage ;;
+    *) break ;;
+  esac
+done
 [[ $# -eq 1 || $# -eq 2 ]] || usage
 [[ -n $1 ]] || usage
 case $1 in /*) destination=$1 ;; *) destination=$PWD/$1 ;; esac
@@ -37,14 +64,20 @@ digest=865dab92cb8c8530a235ace815f1ba2e507f31e7
 lookup=c62a02e7fc86af2982d7796ee28fc2f684539469
 inputs=("$base" "$proof" "$scheduler" "$config" "$admission" "$append" "$coordinator" "$checkpoint" "$digest" "$lookup")
 parents=(-p "$base" -p "$proof" -p "$scheduler")
-expected_tree=571e7253308ef4c0a2622d74d91e5ac4e8e68a09
-expected_head=735eaf9748b2f23e3b30b6a3184a5c47861c8ae1
-if [[ $with_watch == true ]]; then
+if [[ $variant == watch ]]; then
   inputs+=("$watch")
   parents+=(-p "$watch")
-  expected_tree=c32e64f89583a1f704bb6252823f2918574cb899
-  expected_head=43f185b1fcdf5a6496f7a8bae607e93f666c97c2
 fi
+
+retained=d5c0c85fb74a8f29881248c9e180ae6b4d2b9a92
+mapped=9d9f575b265570851141f5c7334a285c29405626
+destroy=87a382ee9d1eefa10576113d54814ef1f6fa8e8f
+# Each proof tip already contains its preceding proof commits.
+case $through in
+  1110) inputs+=("$retained") ;;
+  1111) inputs+=("$mapped") ;;
+  1112) inputs+=("$destroy") ;;
+esac
 
 # Leave a partially assembled checkout available for inspection on failure.
 mkdir -- "$destination"
@@ -68,7 +101,7 @@ git fetch --quiet --no-tags -- "$source_repo" "${inputs[@]}"
 assembly_git switch --quiet --detach "$base"
 assembly_git merge --quiet --no-ff -m 'Assemble the pinned Unload proof' "$proof"
 assembly_git merge --quiet --no-ff -m 'Adopt the pinned scheduler proposal' "$scheduler"
-if [[ $with_watch == true ]]; then
+if [[ $variant == watch ]]; then
   assembly_git merge --quiet --no-ff -m 'Include the pinned application watch tests' "$watch"
 fi
 
@@ -99,21 +132,51 @@ adopt 8088bc70a8507f3181b4c378a644044ed1dbfbc3 public-unload-broadcast-integrati
 adopt ea1f3efa4693cd4b2b397eaf2110bad221b3b4ec public-sandbox-target-integration
 adopt "$proof" unload-target-session-integration
 
-git diff --cached --check
-tree=$(git write-tree)
-if [[ $tree != "$expected_tree" ]]; then
-  echo "assembled tree differs: expected $expected_tree, got $tree" >&2
-  exit 1
+# Check each intermediate tree and its fixed parents before using it as a base.
+finish_stage() {
+  local stage=$1 date=$2 subject=$3
+  shift 3
+  read -r expected_head expected_tree < <(catalog | awk -v pr="$stage" -v v="$variant" \
+    '$1 == pr && $2 == v {print $3, $4}')
+  git diff --cached --check
+  local tree head
+  tree=$(git write-tree)
+  if [[ $tree != "$expected_tree" ]]; then
+    echo "assembled tree differs at #$stage: expected $expected_tree, got $tree" >&2
+    exit 1
+  fi
+  shasum -a 256 --check --quiet verification/stage1-protocol-inputs.sha256
+  head=$(GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" assembly_git commit-tree "$tree" "$@" -m "$subject")
+  if [[ $head != "$expected_head" ]]; then
+    echo "candidate commit differs at #$stage: expected $expected_head, got $head" >&2
+    exit 1
+  fi
+  assembly_git update-ref --no-deref HEAD "$head" "$(git rev-parse HEAD)"
+}
+
+finish_stage 1107 "$GIT_AUTHOR_DATE" 'Assemble the fixed V3 Unload acceptance candidate' "${parents[@]}"
+
+extend_stage() {
+  local stage=$1 date=$2 subject=$3 patch=$4 tip=$5
+  shift 5
+  assembly_git cherry-pick --no-commit "$@" "$tip"
+  git apply --index "$pkg/$patch-integration-candidate.patch"
+  finish_stage "$stage" "$date" "$subject" -p HEAD -p "$tip"
+}
+
+if (( through >= 1110 )); then
+  extend_stage 1110 2026-11-28T22:04:42Z 'Assemble the Unload no-revocation proof' \
+    unload-retained-routes "$retained" ce735349f79210349c239df3478140d03de85993
 fi
-shasum -a 256 --check --quiet verification/stage1-protocol-inputs.sha256
-# The final parents are the fixed base and the heads merged in full. The
-# other providers contribute only their listed patches.
-head=$(assembly_git commit-tree "$tree" "${parents[@]}" -m 'Assemble the fixed V3 Unload acceptance candidate')
-if [[ $head != "$expected_head" ]]; then
-  echo "candidate commit differs: expected $expected_head, got $head" >&2
-  exit 1
+if (( through >= 1111 )); then
+  extend_stage 1111 2026-11-28T22:24:54Z 'Assemble the validated Unload mapping proof' \
+    validated-unload-mapping "$mapped"
 fi
-assembly_git update-ref --no-deref HEAD "$head" "$(git rev-parse HEAD)"
+if (( through >= 1112 )); then
+  extend_stage 1112 2026-11-28T22:54:20Z 'Assemble the retained Destroy proof' \
+    retained-destroy "$destroy" 10c8410b821b9db37ef4b4070e2a6b0b93637852
+fi
+
 # The Stage1 archive reader also checks actual file bytes, kinds and owner
 # executable bits against the committed blobs, independently of Git status.
 bash scripts/python-entry.sh -B -c '

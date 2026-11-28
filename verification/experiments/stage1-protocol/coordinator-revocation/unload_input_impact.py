@@ -1,6 +1,8 @@
-"""List source changes and dependent inventories on the two fixed Unload candidates."""
+"""List source changes and dependent inventories on the fixed coordinator candidates."""
 import argparse
+from difflib import unified_diff
 from graphlib import TopologicalSorter
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -12,17 +14,47 @@ from archive import committed_inputs
 import registered
 
 
-CANDIDATES = {
-    '735eaf9748b2f23e3b30b6a3184a5c47861c8ae1',
-    '43f185b1fcdf5a6496f7a8bae607e93f666c97c2',
-}
 FREEZE = 'verification/stage1-protocol-inputs.sha256'
 
 
-def source_impact(candidate):
+def candidate_inputs(candidate):
     record, contents = committed_inputs(candidate)
-    if record['commit'] not in CANDIDATES:
-        raise ValueError('expected one of the two assemble-unload-candidate.sh outputs')
+    assembler = Path(__file__).with_name('assemble-unload-candidate.sh')
+    catalog = subprocess.check_output(['bash', assembler, '--list'], text=True)
+    for line in catalog.splitlines():
+        stage, _, head, tree = line.split()
+        if (record['commit'], record['tree']) == (head, tree):
+            return stage, record, contents
+    raise ValueError('expected a fixed assemble-unload-candidate.sh output')
+
+
+def reviewed_digest_patch(candidate):
+    stage, record, contents = candidate_inputs(candidate)
+    if stage != '1107':
+        raise ValueError('the reviewed digest provider update applies only through #1107')
+    area = 'verification/experiments/stage1-protocol/'
+    inventory = area + 'digest-uses/inventory.json'
+    provider = area + 'registered.py'
+    # These are the two inventories measured before and after the original
+    # correct/input-empty/tail-zero component run on the assembled #1107.
+    before_sha = 'f0f7d2a571cdd460769cd79bb021d3f0466ff5677dda20e5a1297708fecb5801'
+    after_sha = 'e0fce2a2535871afac90befdba89d1d673368c4ec40ce12b989e97dbbe3a1c95'
+    before = contents[inventory]
+    if sha256(before).hexdigest() != before_sha:
+        raise ValueError('digest-uses inventory differs from the reviewed input')
+    original = json.loads(before)
+    old_hash = original['providers'][provider]
+    new_hash = record['files'][provider]['sha256']
+    after = before.replace(old_hash.encode(), new_hash.encode(), 1)
+    original['providers'][provider] = new_hash
+    if sha256(after).hexdigest() != after_sha or json.loads(after) != original:
+        raise ValueError('digest provider differs from the completed component run')
+    return ''.join(unified_diff(before.decode().splitlines(True), after.decode().splitlines(True),
+                                fromfile='a/' + inventory, tofile='b/' + inventory))
+
+
+def source_impact(candidate):
+    _, record, contents = candidate_inputs(candidate)
     # Take the field selection from the passing tool checkout's original full
     # registry. Historical fields such as original_inputs are outside this pass.
     groups = registered.validate_metadata_inputs()
@@ -60,8 +92,14 @@ def source_impact(candidate):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('candidate', type=Path)
+    parser.add_argument('--digest-provider-patch', action='store_true',
+                        help='emit the reviewed digest-uses input change for #1107')
+    args = parser.parse_args()
     try:
-        report = source_impact(parser.parse_args().candidate)
+        if args.digest_provider_patch:
+            sys.stdout.write(reviewed_digest_patch(args.candidate))
+            sys.exit(0)
+        report = source_impact(args.candidate)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(2, f'{error}\n')
     print(json.dumps(report, indent=2))
