@@ -27,7 +27,7 @@ index 7a29f915..e4b9e4ea 100644
 
  def native_labels(profile='full'):
 diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
-index 27506c37..46276e99 100644
+index 27506c37..736d974b 100644
 --- a/verification/stage1-protocol-inputs.sha256
 +++ b/verification/stage1-protocol-inputs.sha256
 @@ -234,15 +234,17 @@ c5b015cbdcc080d5e266544ef3d6ab0125e22eb934d8bb7108617f521a90d05a  verification/e
@@ -46,7 +46,7 @@ index 27506c37..46276e99 100644
  95b39faf6f366e8ccccd859476fb704a01392b44596e5b08c09cce24ed137d93  verification/experiments/stage1-protocol/coordinator-revocation/root.rs.in
  80bb1fbb55d7deb1fa60f8f2a3c1d4266caa87fc12a7ffcca7127e5bf12ebf4f  verification/experiments/stage1-protocol/coordinator-revocation/sender_binding.py
  b25117f600cc44be1951f668ecebbf125248280a86319c7eae2dd71cd76ed9b9  verification/experiments/stage1-protocol/coordinator-revocation/sender_binding_regressions.py
-+90643709c6704814ecc0d67f588c649fdc87187fb9f3212a1f6d371af97a14d7  verification/experiments/stage1-protocol/coordinator-revocation/retained-destroy-native-candidate.patch
++99cfee9394baad3de429800fe0aa63b4b91daa5d9b5b03bf548639b70b2c1355  verification/experiments/stage1-protocol/coordinator-revocation/retained-destroy-native-candidate.patch
  51370b335b4c6aa019b8c3115639f8a7c526b237aee7eddbfd2d08974aeb08e8  verification/experiments/stage1-protocol/coordinator-revocation/validated-unload-mapping-native-candidate.patch
  fb35e762de94aa75f3b5b4b8bd1117f7f65c4842a872462246e6d38258eda7c5  verification/experiments/stage1-protocol/coordinator-revocation/unload-retained-routes-native-candidate.patch
  ec2c686cafdc69221149d8e98a63aefb1e41bee1bb8fc9979d9f9011a3089d63  verification/experiments/stage1-protocol/coordinator-revocation/unload-target-session-native-candidate.patch

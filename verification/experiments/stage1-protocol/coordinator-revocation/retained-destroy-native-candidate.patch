@@ -1,13 +1,20 @@
 diff --git a/controller-service/src/application/coordinator/lifecycle_intent.rs b/controller-service/src/application/coordinator/lifecycle_intent.rs
-index 35c2a9fe..f30b95bd 100644
+index 35c2a9fe..a91fbd30 100644
 --- a/controller-service/src/application/coordinator/lifecycle_intent.rs
 +++ b/controller-service/src/application/coordinator/lifecycle_intent.rs
-@@ -617,6 +617,103 @@ mod tests {
+@@ -617,6 +617,104 @@ mod tests {
      };
      use std::sync::{Arc, Mutex};
 
 +    #[test]
 +    fn retained_destroy_keeps_its_version_and_only_notifies_its_mapping() {
++        struct NoCommit;
++        impl crate::CrashInjector for NoCommit {
++            fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
++                panic!("retained request reached crash hook {point:?}")
++            }
++        }
++
 +        for mapped in [false, true] {
 +            let dir = tempfile::tempdir().unwrap();
 +            let path = dir.path().join("db");
@@ -79,12 +86,6 @@ index 35c2a9fe..f30b95bd 100644
 +            );
 +            assert_eq!(inbox_row(), before);
 +
-+            struct NoCommit;
-+            impl crate::CrashInjector for NoCommit {
-+                fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
-+                    panic!("retained request reached crash hook {point:?}")
-+                }
-+            }
 +            assert_eq!(
 +                app.inner
 +                    .lock()
