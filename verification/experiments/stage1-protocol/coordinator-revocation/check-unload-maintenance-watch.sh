@@ -29,7 +29,16 @@ test "$(git diff --cached --name-only)" = "$suite"
 git diff --cached --check
 git diff --cached -- "$suite" > "$output/test-registration.diff"
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$output/target}"
+# Keep the test binary and its Cargo fingerprints private to this registration.
+# An explicit target root can still place large build outputs on another disk.
+target="$output/target"
+if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+  mkdir -p -- "$CARGO_TARGET_DIR"
+  target=$(mktemp -d -- "$CARGO_TARGET_DIR/unload-watch.XXXXXXXX")
+  target=$(cd -- "$target" && pwd -P)
+fi
+export CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target"
+printf '%s\n' "$target" > "$output/cargo-target.txt"
 export CARGO_TERM_COLOR=never
 cargo --config scripts/check-profiles.toml test --locked --offline \
   -p sandproof-controller-service --lib "${module}::" -- --test-threads=1 \
