@@ -211,6 +211,14 @@ SQLite 行、JSON 解码和编码以及摘要回调的实际结果构成本段�
 
 主控在 #1102 登记候选之后试套[公开入口登记候选](public-unload-broadcast-integration-candidate.patch)。ning 在同一候选的完整 `functional` 日志中核对已有的两个协调器用例和上述检查点维护用例。公共入口继续复用同一份原生封口。
 
+### 公开调用何时定向撤销一个沙箱
+
+对任意已解码操作，`sandbox_iff` 刻画了公开 journal 和协调器选择 `Sandbox id` 的充要条件。它要求操作结束访问、公开调用成功、返回状态的 `current` 为真，且返回状态的本地映射含有这个 `id`。同时给出本次成功 BEGIN、命名空间借用、录入结果与完整公开回复之间的关系。任何错误回复都排除了定向撤销。
+
+对 Unload，`unload_sandbox_iff` 进一步给出两条互斥的录入路径。原载入和认证都必须成功。重放时，实际查到的会话和条目索引对应完整相等的 intent，返回状态取自这条记录。首次录入时，查找先返回缺失，随后原追加给出新收件箱和索引，原保存收到这个新收件箱及载入交回的 holder，最后在保存返回的同一个事务上提交成功。公开回复保留 BEGIN 返回的连接。`two_versions` 在同一个双条目收件箱中表明，历史 Unload 重放没有任何可返回的定向目标，当前 Unload 重放的成功回复只对应沙箱 10。[定理及见证](public-begin/PublicSandboxTarget.lean.in)
+
+本段从已解码值和 V5 实际调用的返回观察出发。独立认证上下文来源、具体 JSON 编码字节、SQLite 物理耐久性及网关通知送达仍由各提供方验收。主控在 #1103 的登记之后试套[定向撤销登记候选](public-sandbox-target-integration-candidate.patch)。
+
 ### 首次 Unload 的保存更新和事务返回
 
 首次 Unload 通过追加、新收件箱校验和编码后，`bounded_save_result` 处理编码长度小于或等于配置预算的路径。配置预算上界保证这条路径落在现有 SHA 库合同的正常长度域。借用同一存活连接的标准保存方法把全部编码字节送给摘要方法。实际更新语句的两个 BLOB 参数依次为这些字节和完整的 32 字节摘要。在当前 SQLite 适配合同下，每次正常返回均带回此次写入后的读视图。对应定理保留 owner 的其余字段。[保存更新证明](public-begin/PublicUnloadSave.lean.in)
