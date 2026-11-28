@@ -1,0 +1,62 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs b/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs
+index 6664f0c3..4b405ab8 100644
+--- a/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs
++++ b/controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs
+@@ -55,11 +55,54 @@ fn historical_unload_keeps_resumed_route_current_unload_revokes_it() {
+         "historical Unload revoked the resumed data route"
+     );
+
+-    let current = app
+-        .record_lifecycle_intent(&second_unload(&resume), &context)
+-        .unwrap();
++    let new_request = second_unload(&resume);
++    let current = app.record_lifecycle_intent(&new_request, &context).unwrap();
+     assert!(current.current);
+     assert!(*permit.revocation.borrow());
++
++    // Both requests are now in the same valid, persisted session.
++    let reader =
++        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
++            .unwrap();
++    let raw = || -> (Vec<u8>, Vec<u8>, i64) {
++        reader
++            .query_row(
++                "SELECT state_json,sha256,reserve_bytes FROM controller_lifecycle_inbox WHERE id=1",
++                [],
++                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
++            )
++            .unwrap()
++    };
++    let before = raw();
++    let inbox = crate::controller::lifecycle_inbox::codec::load(&reader)
++        .unwrap()
++        .unwrap();
++    let (session, old_index) = inbox.find(old_request).unwrap().unwrap();
++    let (new_session, new_index) = inbox.find(&new_request).unwrap().unwrap();
++    assert_eq!(new_session, session);
++    assert_ne!(new_index, old_index);
++    let historical = inbox.state(session, old_index);
++    assert!(!historical.current);
++    assert_eq!(historical.local, current.local);
++    assert_eq!(current.local.unwrap().sandbox, sandbox);
++    assert_eq!(inbox.state(session, new_index), current);
++
++    // The flag is already true. Observe new notifications on this same receiver.
++    let mut notifications = permit.revocation.clone();
++    assert!(*notifications.borrow_and_update());
++    assert_eq!(
++        app.record_lifecycle_intent(old_request, &context).unwrap(),
++        historical
++    );
++    assert!(!notifications.has_changed().unwrap());
++    assert_eq!(raw(), before);
++    assert_eq!(
++        app.record_lifecycle_intent(&new_request, &context).unwrap(),
++        current
++    );
++    assert!(notifications.has_changed().unwrap());
++    assert!(*notifications.borrow_and_update());
++    assert_eq!(raw(), before);
+ }
+
+ #[test]
