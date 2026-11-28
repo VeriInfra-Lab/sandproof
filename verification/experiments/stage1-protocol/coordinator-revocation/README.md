@@ -219,6 +219,21 @@ SQLite 行、JSON 解码和编码以及摘要回调的实际结果构成本段�
 
 本段从已解码值和 V5 实际调用的返回观察出发。独立认证上下文来源、具体 JSON 编码字节、SQLite 物理耐久性及网关通知送达仍由各提供方验收。主控在 #1103 的登记之后试套[定向撤销登记候选](public-sandbox-target-integration-candidate.patch)。
 
+### 首次 Unload 成功时映射来自哪一行
+
+`public_fresh_iff` 从同次公开 BEGIN、命名空间借用、成功载入以及原查找未命中旧键开始。对于任意成功回复与撤销动作，它给出写入前的会话行、认证、追加、保存和提交的充要条件。原追加只能在第一个匹配请求会话 ID 的行成功。该行持有本地映射，来源执行代与请求一致，最后一项操作允许发起 Unload。新状态保留这一行的完整映射和拒绝信息，完整 intent 与入参相等，当前版本等于接受版本，`current` 为真。公开调用因此一定返回 `Sandbox`，目标就是写入前的映射。原查询命中旧键时沿用上一节的重放定理。[来源定理](public-begin/UnloadTargetSession.lean.in)
+
+`appended_frame` 同时给出新收件箱的完整值：仅选中行追加一条待处理的原意图，索引等于此前条目数，其他行和收件箱字段保留。配对见证使用同一合法 Unload；有映射时成功，单独移除映射后，原记录函数返回 `UnsupportedInput` 并保留整个收件箱。在其他前提下，原首错仍可能先于映射检查。实际数据库耐久状态和网关通知仍由提供方验收。
+
+主控在 #1106 试装后应用[公共登记候选](unload-target-session-integration-candidate.patch)。ning 可在同一候选的独立验收检出应用[测试登记补丁](unload-target-session-native-candidate.patch)，运行以下配对用例。退出码为零、完整测试名和 `1 passed` 都须匹配。原完整普通与 Stage1 验收继续使用未叠加测试补丁的选定源码。
+
+```bash
+git apply --check --index verification/experiments/stage1-protocol/coordinator-revocation/unload-target-session-native-candidate.patch
+git apply --index verification/experiments/stage1-protocol/coordinator-revocation/unload-target-session-native-candidate.patch
+cargo --config scripts/check-profiles.toml test --locked --offline -p sandproof-controller-service --lib \
+  controller::lifecycle_inbox::tests::proof_append::fresh_unload_needs_the_prewrite_mapping -- --exact
+```
+
 ### 首次 Unload 的保存更新和事务返回
 
 首次 Unload 通过追加、新收件箱校验和编码后，`bounded_save_result` 处理编码长度小于或等于配置预算的路径。配置预算上界保证这条路径落在现有 SHA 库合同的正常长度域。借用同一存活连接的标准保存方法把全部编码字节送给摘要方法。实际更新语句的两个 BLOB 参数依次为这些字节和完整的 32 字节摘要。在当前 SQLite 适配合同下，每次正常返回均带回此次写入后的读视图。对应定理保留 owner 的其余字段。[保存更新证明](public-begin/PublicUnloadSave.lean.in)

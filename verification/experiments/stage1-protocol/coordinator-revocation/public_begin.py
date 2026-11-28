@@ -19,12 +19,12 @@ import journal_decision
 from wiring import require
 
 RECORD = Path('verification/aeneas/actual-record/SandproofActualRecord')
-PAGE = str(RECORD/'PublicSandboxTarget.lean')
-MODULE = 'SandproofActualRecord.PublicSandboxTarget'
+PAGE = str(RECORD/'UnloadTargetSession.lean')
+MODULE = 'SandproofActualRecord.UnloadTargetSession'
 PKG = codec.PACKAGE/'public-begin'
 NEW = ('PublicHandle', 'PublicCalls', 'PublicBegin', 'PublicReplay', 'PublicLoaded', 'PublicUnload',
        'PublicUnloadRefusal', 'RecordCodecPorts', 'PublicUnloadSave', 'ValidationErrors', 'LoadValidation', 'LoadErrors',
-       'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget')
+       'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession')
 AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
@@ -66,6 +66,9 @@ AUDITS.update('SandproofActualRecordRust.PublicUnloadBroadcast.'+n for n in (
 AUDITS.update('SandproofActualRecordRust.PublicSandboxTarget.'+n for n in (
     'transaction_success_iff', 'journal_success_iff', 'sandbox_iff', 'recording_iff', 'unload_sandbox_iff',
     'replay_excludes_recorded', 'two_versions'))
+
+AUDITS.update('SandproofActualRecordRust.UnloadTargetSession.'+n for n in (
+    'appended_frame', 'recorded_row_iff', 'fresh_state', 'fresh_binding', 'public_fresh_iff', 'mapping_witness'))
 
 APPEND_WITNESSES = {
     str(journal_decision.PROTOCOL/(name+'.lean')): codec.AREA/'inbox-append'/(name+'.lean.in')
