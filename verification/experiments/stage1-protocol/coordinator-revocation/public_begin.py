@@ -19,12 +19,13 @@ import journal_decision
 from wiring import require
 
 RECORD = Path('verification/aeneas/actual-record/SandproofActualRecord')
-PAGE = str(RECORD/'UnloadTargetSession.lean')
-MODULE = 'SandproofActualRecord.UnloadTargetSession'
+PAGE = str(RECORD/'UnloadRetainedRoutes.lean')
+MODULE = 'SandproofActualRecord.UnloadRetainedRoutes'
 PKG = codec.PACKAGE/'public-begin'
 NEW = ('PublicHandle', 'PublicCalls', 'PublicBegin', 'PublicReplay', 'PublicLoaded', 'PublicUnload',
        'PublicUnloadRefusal', 'RecordCodecPorts', 'PublicUnloadSave', 'ValidationErrors', 'LoadValidation', 'LoadErrors',
-       'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession')
+       'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession',
+       'UnloadRetainedRoutes')
 AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
@@ -69,6 +70,8 @@ AUDITS.update('SandproofActualRecordRust.PublicSandboxTarget.'+n for n in (
 
 AUDITS.update('SandproofActualRecordRust.UnloadTargetSession.'+n for n in (
     'appended_frame', 'recorded_row_iff', 'fresh_state', 'fresh_binding', 'public_fresh_iff', 'mapping_witness'))
+AUDITS.update('SandproofActualRecordRust.UnloadRetainedRoutes.'+n for n in (
+    'retained_selection', 'success_none_iff', 'refusal_none_iff', 'none_iff', 'two_versions', 'mapping_witness'))
 
 APPEND_WITNESSES = {
     str(journal_decision.PROTOCOL/(name+'.lean')): codec.AREA/'inbox-append'/(name+'.lean.in')

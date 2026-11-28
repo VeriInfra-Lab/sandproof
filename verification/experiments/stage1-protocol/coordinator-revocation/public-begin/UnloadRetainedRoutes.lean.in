@@ -1,0 +1,181 @@
+import SandproofActualRecord.UnloadTargetSession
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+open SandproofStage1RequestRust.sandproof_controller_service.application.coordinator.lifecycle_intent
+open SandproofParentCommitRust.ErrorTransport
+
+namespace SandproofActualRecordRust.UnloadRetainedRoutes
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink UnloadCommitOrigin
+noncomputable section
+set_option autoImplicit false
+
+variable [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+    (unloading : ∃ src cap, intent.request.operation = .Unload src cap)
+
+local notation "admits" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.authenticated
+
+/-- An exact hit in the inbox returned by this BEGIN supplies the whole reply.
+The accepted version and the mapping are fields of that same retained row. -/
+def RetainedWithoutTarget (value : model.LifecycleWorkState) (returned : controller.ControllerJournal) : Prop :=
+  ∃ (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str) (inbox : model.Inbox)
+      (owner : StandardRecord Unit) (s e : Usize) (session : Session) (entry : Entry),
+    UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after) ∧
+    alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns ∧
+    PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner) ∧
+    admits inbox intent context = .ok (.Ok ()) ∧ inbox.find intent = .ok (.Ok (some (s,e))) ∧
+    inbox.sessions.val[s.val]? = some session ∧ session.entries.val[e.val]? = some entry ∧
+    entry.intent = intent ∧ value = InboxState.workState session entry ∧
+    returned = {journal with journal := ⟨after.base⟩} ∧
+    (intent.accepted_version ≠ session.current_version ∨ session.local = none)
+
+omit [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls] in
+theorem retained_selection (session : Session) (entry : Entry) (full : entry.intent = intent)
+    (op : ∃ src cap, intent.request.operation = .Unload src cap) :
+    CoordinatorRevocation.selected intent.request.operation (InboxState.workState session entry).current
+      session.local = .None ↔ intent.accepted_version ≠ session.current_version ∨ session.local = none := by
+  obtain ⟨src, cap, unload⟩ := op
+  cases h : session.local <;> by_cases same : intent.accepted_version = session.current_version <;>
+    simp [InboxState.workState, full, CoordinatorRevocation.selected, CoordinatorRevocation.endsAccess, unload, h, same]
+
+private theorem successful_decision (value : model.LifecycleWorkState) (returned : controller.ControllerJournal)
+    (action : DataRevocation) :
+    journalDecision journal intent context = .ok ((.Ok value, returned, ()), action) ↔
+      proof_public_journal hook journal intent context () = .ok (.Ok value, returned, ()) ∧
+      CoordinatorRevocation.selected intent.request.operation value.current value.local = action := by
+  constructor
+  · intro observed
+    unfold journalDecision at observed
+    obtain ⟨⟨result, ret, u⟩, called, rest⟩ := InboxLoad.bind_success_value _ _ _ observed
+    cases u
+    cases result with
+    | Err err =>
+      obtain ⟨_, _, impossible⟩ := InboxLoad.bind_success_value _ _ _ rest
+      simp at impossible
+    | Ok state =>
+      simp only [toRequestRustResult, CoordinatorRevocation.success, bind_tc_ok, Result.ok.injEq,
+        Prod.mk.injEq, core.result.Result.Ok.injEq, and_true] at rest
+      obtain ⟨⟨rfl, rfl⟩, rfl⟩ := rest
+      exact ⟨called, rfl⟩
+  · rintro ⟨called, rfl⟩
+    simp [journalDecision, called, toRequestRustResult, CoordinatorRevocation.success]
+
+include unloading in
+/-- A successful public Unload with no revocation is exactly a retained full
+replay. A newly recorded Unload always has a current pre-write target. -/
+theorem success_none_iff (value : model.LifecycleWorkState) (returned : controller.ControllerJournal) :
+    journalDecision journal intent context = .ok ((.Ok value, returned, ()), .None) ↔
+      RetainedWithoutTarget journal intent context value returned := by
+  rw [successful_decision, journal_success_iff]
+  constructor
+  · rintro ⟨⟨begun, after, ns, start, borrow, ⟨owner, hit | ⟨recorded, committed⟩⟩, rfl⟩, choice⟩
+    · cases (recording_iff intent context begun ns _ owner unloading).mp hit with
+      | replay inbox _ s e _ loaded admitted found read full =>
+        obtain ⟨session, entry, hs, he, eqIntent, rfl⟩ := full
+        exact ⟨begun, after, ns, inbox, owner, s, e, session, entry, start, borrow, loaded, admitted,
+          found, hs, he, eqIntent, rfl, rfl, (retained_selection intent session entry eqIntent unloading).mp choice⟩
+    · cases (recording_iff intent context begun ns _ owner unloading).mp recorded with
+      | recorded inbox next afterLoad _ s e _ loaded _ absent _ _ _ =>
+        obtain ⟨row, origin⟩ := (UnloadTargetSession.recorded_row_iff intent context begun ns inbox
+          afterLoad unloading loaded absent value owner).mp recorded
+        obtain ⟨_, _, active, _⟩ := UnloadTargetSession.fresh_state intent context inbox afterLoad value owner row origin
+        obtain ⟨src, cap, op⟩ := unloading
+        obtain ⟨_, _, binding, _, mapped⟩ := UnloadTargetSession.fresh_binding intent context inbox
+          afterLoad value owner row src cap op origin
+        simp [CoordinatorRevocation.selected, CoordinatorRevocation.endsAccess, op, active, mapped] at choice
+  · rintro ⟨begun, after, ns, inbox, owner, s, e, session, entry, start, borrow, loaded, admitted,
+      found, hs, he, full, rfl, rfl, quiet⟩
+    obtain ⟨actual, stored, as_, ae, _, read, _⟩ := CoordinatorRevocation.replay_decision inbox intent s e found
+    rw [hs] at as_
+    cases as_
+    rw [he] at ae
+    cases ae
+    have replay := (recording_iff intent context begun ns _ owner unloading).mpr
+      (.replay inbox owner s e _ loaded admitted found read ⟨session, entry, hs, he, full, rfl⟩)
+    exact ⟨⟨begun, after, ns, start, borrow, ⟨owner, Or.inl replay⟩, rfl⟩,
+      (retained_selection intent session entry full unloading).mpr quiet⟩
+
+include unloading in
+/-- On an ordinary Rust error the same journal and error payload return. Only
+the CommitUncertain constructor excludes the no-action outcome for Unload. -/
+theorem refusal_none_iff (error : JournalError) (returned : controller.ControllerJournal) :
+    journalDecision journal intent context = .ok ((.Err error, returned, ()), .None) ↔
+      proof_public_journal hook journal intent context () = .ok (.Err error, returned, ()) ∧
+      (∀ payload, error ≠ .CommitUncertain payload) := by
+  obtain ⟨src, cap, op⟩ := unloading
+  constructor
+  · intro decision
+    have observed := decision
+    unfold journalDecision at observed
+    obtain ⟨reply, called, rest⟩ := InboxLoad.bind_success_value _ _ _ observed
+    obtain ⟨action, _, done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+    simp only [Result.ok.injEq, Prod.mk.injEq] at done_
+    obtain ⟨rfl, rfl⟩ := done_
+    refine ⟨called, ?_⟩
+    rintro payload rfl
+    have actual := journal_error journal intent context (.CommitUncertain payload) returned called
+    simp [toRequest, op, CoordinatorRevocation.endsAccess, decision] at actual
+  · rintro ⟨called, ordinary⟩
+    have actual := journal_error journal intent context error returned called
+    cases error <;> simp_all [toRequest]
+
+include unloading in
+/-- Exhaust the two Rust return tags while preserving their payload and journal.
+An outer failure or divergence has no normal reply matching this relation. -/
+theorem none_iff (reply : JournalReply) :
+    journalDecision journal intent context = .ok (reply, .None) ↔
+      match reply.1 with
+      | .Ok value => RetainedWithoutTarget journal intent context value reply.2.1
+      | .Err error => proof_public_journal hook journal intent context () = .ok reply ∧
+          ∀ payload, error ≠ .CommitUncertain payload := by
+  obtain ⟨result, returned, ⟨⟩⟩ := reply
+  cases result with
+  | Ok value => exact success_none_iff journal intent context unloading value returned
+  | Err error => exact refusal_none_iff journal intent context unloading error returned
+
+open InboxState.Values in
+/-- A single loaded two-entry inbox separates an old exact replay from a
+current one with the same mapping, using the same public predicate for both. -/
+theorem two_versions (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
+    (afterLoad : StandardRecord Unit)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (represented : InboxLoad.DecodedStringsRepresentable (ScopeTransport.recordEffects reads).codecInboxLoadEffectsInst)
+    (loaded : loadPrefix retirement terminal renewal unload reads (holder begun ns) =
+      .ok (.Ok (some InboxState.Values.inbox), afterLoad)) :
+    RetainedWithoutTarget journal older EnvelopeValues.context (InboxState.workState session oldEntry)
+      {journal with journal := ⟨after.base⟩} ∧
+    ¬ RetainedWithoutTarget journal newer EnvelopeValues.context (InboxState.workState session newEntry)
+      {journal with journal := ⟨after.base⟩} := by
+  obtain ⟨oldRun, newRun⟩ := mapped_unloads journal begun after ns started borrowed represented afterLoad loaded
+  constructor
+  · exact (success_none_iff journal older EnvelopeValues.context ⟨_, _, rfl⟩ _ _).mp oldRun
+  · intro retained
+    have wrong := (success_none_iff journal newer EnvelopeValues.context ⟨_, _, rfl⟩ _ _).mpr retained
+    dsimp only at newRun
+    rw [newRun] at wrong
+    simp at wrong
+
+omit [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls] in
+open InboxState.Values in
+/-- At the generated decision a current exact intent alone cannot determine the
+action. The two work states differ only in their local mapping. -/
+theorem mapping_witness :
+    let state := InboxState.workState session newEntry
+    state.current = true ∧
+    data_revocation newer.request.operation (.Ok state) = .ok (.Sandbox 10#u64) ∧
+    data_revocation newer.request.operation (.Ok {state with «local» := none}) = .ok .None := by
+  dsimp only
+  rw [CoordinatorRevocation.success, CoordinatorRevocation.success]
+  exact ⟨rfl, rfl, rfl⟩
+
+end
+end SandproofActualRecordRust.UnloadRetainedRoutes
+
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.retained_selection
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.success_none_iff
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.refusal_none_iff
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.none_iff
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.two_versions
+#audit_controller_proof SandproofActualRecordRust.UnloadRetainedRoutes.mapping_witness

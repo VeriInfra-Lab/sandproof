@@ -133,7 +133,7 @@ BEGIN 成功后，`started_reply` 连接该次返回的原 owner、实际命名�
 
 ### 首次写入的 Unload
 
-同一次 BEGIN 和原 Rust 载入返回后，若认证通过、整个收件箱没有该键、首个同 ID 会话通过现有追加规则，`PublicUnload.fresh_unload` 给出原 `Inbox::record` 返回的新收件箱和索引。原 `state` 在该位置读出的完整 intent 与入参相等，当前版本就是本次接受版本，映射来自同一会话。原保存函数收到这份新收件箱和载入结束时的 holder。保存报错时可直接推出公开错误和撤销选择，无须提供提交观察。保存成功时，实际标准字典提交保存返回的那个事务对象。提交成功选择该会话映射的沙箱，缺少映射时无动作。提交不确定时选择广播，其余提交错误保留原载荷且无动作。[首次录入证明](public-begin/PublicUnload.lean.in)
+同一次 BEGIN 和原 Rust 载入返回后，若认证通过、整个收件箱没有该键、首个同 ID 会话通过现有追加规则，`PublicUnload.fresh_unload` 给出原 `Inbox::record` 返回的新收件箱和索引。原 `state` 在该位置读出的完整 intent 与入参相等，当前版本就是本次接受版本，映射来自同一会话。原保存函数收到这份新收件箱和载入结束时的 holder。保存报错时可直接推出公开错误和撤销选择，无须提供提交观察。保存成功时，实际标准字典提交保存返回的那个事务对象。写前缺少映射会被追加守卫拒绝。成功提交后，协调器选择该会话写前映射的沙箱。提交不确定时选择广播，其余提交错误保留原载荷且无动作。[首次录入证明](public-begin/PublicUnload.lean.in)
 
 正常见证复用原追加组件的合法 Unload、已有运行会话及映射到沙箱 10 的记录。证明给出实际追加后的状态。保存与提交的普通返回仍由 V5 提供，网关信号的送达仍由数据通路验收。ning 的同一原应用回归先检查旧请求重放，再首次录入后继 Unload。[原生交接](https://github.com/VeriInfra-Lab/sandproof/issues/635#issuecomment-7227746008)
 
@@ -149,7 +149,7 @@ BEGIN 成功后，`started_reply` 连接该次返回的原 owner、实际命名�
 
 `recorded_commit_dispatch` 从同一次真实录入返回的 `Recorded` 工作状态和完整 holder 开始。实际事务提交消费这个 holder 的父事务。提交正常返回时，公开 journal 保留其错误或工作状态，协调器把同一个结果和原操作交给 `data_revocation`。[证明与审计](public-begin/PublicUnload.lean.in)
 
-`fresh_sqlite_dispatch` 将上述连接用于已认证、原库无键、现有会话允许追加且已成功保存的首次 Unload。在 V5 的四项校验通过、提交状态单元可借用的条件下，底层 SQLite 调用正常报错会保留错误载荷并选择广播。成功还要求候选状态单元可借用，随后有本地映射就选择本会话的 sandbox，没有映射就选择 `None`。两条决定都可从当次返回推出。若底层调用在 Aeneas 语义中返回 `.fail err` 或 `.div`，公开 journal 与撤销选择的组合分别返回同一错误或发散，调用方取不到撤销动作。该分支无需候选单元的借用条件。原提交状态单元的物理读回继续使用 `fresh_sqlite_outcome` 的 V5 观察前提，实际数据库持久性和网关送达由各提供方验收。
+`fresh_sqlite_dispatch` 将上述连接用于已认证、原库无键、现有会话允许追加且已成功保存的首次 Unload。在 V5 的四项校验通过、提交状态单元可借用的条件下，底层 SQLite 调用正常报错会保留错误载荷并选择广播。成功还要求候选状态单元可借用。首次追加成功已保证会话持有写前映射，提交成功后选择该映射中的 sandbox。若底层调用在 Aeneas 语义中返回 `.fail err` 或 `.div`，公开 journal 与撤销选择的组合分别返回同一错误或发散，调用方取不到撤销动作。该分支无需候选单元的借用条件。原提交状态单元的物理读回继续使用 `fresh_sqlite_outcome` 的 V5 观察前提，实际数据库持久性和网关送达由各提供方验收。
 
 主控在已采用 #1090 登记的组合上使用[提交返回的增量登记](commit-dispatch-integration-candidate.patch)。同一页新增两项审计。ning 在最终共享提交沿用父事务、收件与应用回归的原生回执。
 
@@ -233,6 +233,12 @@ git apply --index verification/experiments/stage1-protocol/coordinator-revocatio
 cargo --config scripts/check-profiles.toml test --locked --offline -p sandproof-controller-service --lib \
   controller::lifecycle_inbox::tests::proof_append::fresh_unload_needs_the_prewrite_mapping -- --exact
 ```
+
+### Unload 何时保留现有连接
+
+公开调用返回成功且锁内选择无动作，当且仅当本次 BEGIN 载入的收件箱通过认证、查到完整相等的 intent，且该条目接受版本与所在会话的当前版本不同，或会话没有本地映射。返回的全部工作状态取自实际命中的会话和条目，返回的 journal 保留本次 BEGIN 交还的连接。反向证明使用首次写入的原追加守卫排除新写入，它成功时总有当前映射。正常返回错误时，无动作恰好对应同一次 journal 返回该错误且其构造器有别于 `CommitUncertain`。该分类从已解码值和原调用观察开始，实际网关与 VM 的行为由对应提供方验收。[充要条件与见证](public-begin/UnloadRetainedRoutes.lean.in)
+
+同一次双条目载入下，旧版本命中满足成功保留连接的条件，当前版本命中并含有映射时则选择其沙箱。另一组值见证仅改变同一当前工作状态的映射，核对实际生成的决策分别返回定向撤销和无动作。主控可在首次 Unload 写前映射候选上试套[登记增量](unload-retained-routes-integration-candidate.patch)。
 
 ### 首次 Unload 的保存更新和事务返回
 
