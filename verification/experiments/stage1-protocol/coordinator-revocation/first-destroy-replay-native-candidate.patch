@@ -1,0 +1,114 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/tests.rs b/controller-service/src/controller/lifecycle_inbox/tests.rs
+index e73fb20..35077d4 100644
+--- a/controller-service/src/controller/lifecycle_inbox/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/tests.rs
+@@ -404,6 +404,109 @@ pub(super) fn destroy(create: &AcceptedLifecycleIntent) -> AcceptedLifecycleInte
+     intent
+ }
+
++#[test]
++fn first_destroy_tombstone_only_replays_the_original_authenticated_intent() {
++    use sandproof_protocol::lifecycle::ContentDigest;
++
++    struct NoCommit;
++    impl crate::CrashInjector for NoCommit {
++        fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
++            panic!("a request against the retained tombstone reached {point:?}");
++        }
++    }
++
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("db");
++    let mut journal = initialize(&path);
++    let initial = create("alpha", "session-a");
++    let stop = destroy(&initial);
++    let mut other = create("alpha", "session-b");
++    other.request.binding.key.sequence = 3.try_into().unwrap();
++    journal
++        .record_lifecycle_intent(&other, &context(), &mut NeverCrash)
++        .unwrap();
++    let first = journal
++        .record_lifecycle_intent(&stop, &context(), &mut NeverCrash)
++        .unwrap();
++    assert_eq!(first.intent, stop);
++    assert!(first.terminal && first.current);
++    assert_eq!(first.current_session_version, stop.accepted_version);
++    assert!(first.local.is_none() && first.local_operation.is_none());
++    drop(journal);
++
++    let mut journal = open(&path);
++    let before = codec::load(&journal.journal.connection).unwrap().unwrap();
++    let world = journal.world().unwrap();
++    let mut foreign = config();
++    foreign.center.center = "secondary".try_into().unwrap();
++    assert!(matches!(
++        journal.record_lifecycle_intent(&stop, &foreign.context(), &mut NoCommit),
++        Err(JournalError::Conflict)
++    ));
++
++    let inc = IncarnationId::try_from(101).unwrap();
++    let capture = 7.try_into().unwrap();
++    let operations = [
++        initial.request.operation.clone(),
++        LifecycleOperation::Unload {
++            source_incarnation: inc,
++            capture,
++        },
++        LifecycleOperation::Resume {
++            source_incarnation: inc,
++            capture,
++            target_incarnation: 109.try_into().unwrap(),
++            manifest_digest: ContentDigest::from_sha256([13; 32]),
++        },
++        LifecycleOperation::Renew {
++            incarnation: inc,
++            end_at_ms: 5000,
++            extend_only: true,
++        },
++        LifecycleOperation::Destroy {},
++    ];
++    for operation in operations {
++        let mut attempt = if matches!(operation, LifecycleOperation::Create { .. }) {
++            initial.clone()
++        } else {
++            stop.clone()
++        };
++        attempt.request.operation = operation;
++        for sequence in [2, 3, 4] {
++            attempt.request.binding.key.sequence = sequence.try_into().unwrap();
++            attempt.validate(&context()).unwrap();
++            let reply = journal.record_lifecycle_intent(&attempt, &context(), &mut NoCommit);
++            if attempt == stop {
++                assert_eq!(reply.unwrap(), first);
++            } else {
++                assert!(matches!(reply, Err(JournalError::Conflict)));
++            }
++        }
++    }
++    // The envelope still validates when only the retained slot changes.
++    let mut changed = stop.clone();
++    changed.retention.slot += 1;
++    changed.validate(&context()).unwrap();
++    assert!(matches!(
++        journal.record_lifecycle_intent(&changed, &context(), &mut NoCommit),
++        Err(JournalError::Conflict)
++    ));
++    // The exact request remains replayable after every intervening refusal.
++    assert_eq!(
++        journal
++            .record_lifecycle_intent(&stop, &context(), &mut NoCommit)
++            .unwrap(),
++        first
++    );
++    drop(journal);
++    let recovered = open(&path);
++    assert_eq!(
++        codec::load(&recovered.journal.connection).unwrap(),
++        Some(before)
++    );
++    assert_eq!(recovered.world().unwrap(), world);
++}
++
+ fn export_closed_fixture(path: &std::path::Path) {
+     let Some(output) = std::env::var_os("SANDPROOF_V3_OLD_READER_FIXTURE") else {
+         return;

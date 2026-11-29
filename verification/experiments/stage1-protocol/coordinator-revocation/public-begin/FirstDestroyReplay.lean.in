@@ -1,0 +1,162 @@
+import SandproofActualRecord.LateCreate
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+
+namespace SandproofActualRecordRust.FirstDestroyReplay
+open controller.lifecycle_inbox recording PublicBegin PublicReplay SourceFlowLink PublicSandboxTarget
+open SandproofParentCommitRust.ErrorTransport
+open SandboxModel.Stage1Protocol.LateCreate InboxRecord
+open scoped Classical
+noncomputable section
+set_option autoImplicit false
+
+section
+variable [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (stop incoming : Intent) (context : Context) (begun : Begun) (ns : Str)
+    (inbox : model.Inbox) (owner : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner))
+    (same : incoming.request.binding.session = stop.request.binding.session)
+    (retained : freshSession stop true none ∈ inbox.sessions.val)
+
+local notation "guard" =>
+  SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy
+
+include loaded same retained
+/-- The sole entry of the first-Destroy row replays only in full. Both a
+collision and a miss return before save. Even an unseen Destroy cannot query
+a releasing slot because the selected tombstone has no local binding. -/
+theorem record_result :
+    record_using retirement terminal renewal unload graphic reads (holder begun ns) incoming context =
+      .ok ((if InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope incoming context ∧ incoming = stop
+            then .Ok (.Replay (DestroyFirstSession.tombstone stop)) else .Err .Conflict), owner) := by
+  obtain ⟨ids,rows⟩ := LateCreate.loaded_rows begun ns inbox owner loaded
+  let row := freshSession stop true none
+  have target : row.id = incoming.request.binding.session := same.symm
+  by_cases allowed : InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope incoming context
+  · have auth := (InboxAdmission.accepts_iff inbox incoming context).mpr allowed
+    by_cases full : incoming = stop
+    · subst incoming
+      have entry : pendingEntry stop ∈ row.entries.val := by simp [row,freshSession,freshEntries]
+      have unique := ((rows row retained).2.1 (pendingEntry stop) entry).2
+      obtain ⟨s,e,found,value⟩ := stored_replay inbox stop row (pendingEntry stop) retained entry rfl unique
+      have reply := (PublicLoaded.replay_return stop context begun ns owner inbox loaded s e _ auth found value).1
+      simpa [allowed.1,allowed.2,InboxState.workState,row,freshSession,pendingEntry,DestroyFirstSession.tombstone] using reply
+    · have unseen : ∀ e ∈ row.entries.val, e.intent ≠ incoming := by
+        intro e mem
+        have equal : e = pendingEntry stop := by simpa [row,freshSession,freshEntries] using mem
+        simpa [equal,pendingEntry] using Ne.symm full
+      have bindings := fun r hr e he => ((rows r hr).2.1 e he).1
+      have lookup := lookup_without_replay inbox row incoming ids bindings retained target unseen
+      have refused := record_conflict inbox row incoming ids bindings retained target rfl unseen
+      change liftResult transferOutcome (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+        (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+        (ScopeTransport.recordEffects reads) (holder begun ns) incoming context) = _
+      unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+      unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+      simp only [reads]
+      rw [loaded]
+      by_cases clear : ∀ r ∈ inbox.sessions.val, InboxLookup.NoKey incoming r.entries.val
+      · rw [if_pos clear] at lookup
+        obtain ⟨n,atRow,first⟩ := first_row _ row _ retained ids target
+        obtain ⟨bound,_⟩ := List.getElem?_eq_some_iff.mp atRow
+        let s := Usize.ofNatCore n (by scalar_tac)
+        have chosen : InboxAppend.ExistingSelection inbox incoming s := ⟨clear, first⟩
+        have passed : guard (ScopeTransport.recordEffects reads) owner inbox incoming = .ok (.Ok (),owner) := by
+          cases op : incoming.request.operation with
+          | Destroy => simpa only [row,freshSession] using
+              DestroyReleaseGuard.selected_guard inbox incoming s chosen row atRow op owner
+          | _ => simp [SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy,op]
+        simp only [reads] at passed
+        simp [full,auth,lookup,passed,refused,core.option.Option.ok_or,core.result.Result.Insts.CoreOpsTry.branch,
+          core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+          liftResult,transferOutcome,convertOutcome,fromRequest]
+      · rw [if_neg clear] at lookup
+        simp [full,auth,lookup,core.option.Option.ok_or,core.result.Result.Insts.CoreOpsTry.branch,
+          core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+          liftResult,transferOutcome,convertOutcome,fromRequest]
+  · have denied := (InboxAdmission.refuses_iff inbox incoming context).mpr (not_and_or.mp allowed)
+    change liftResult transferOutcome (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+      (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+      (ScopeTransport.recordEffects reads) (holder begun ns) incoming context) = _
+    unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+    have invalid : ¬ (InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope incoming context ∧ incoming = stop) :=
+      fun h => allowed ⟨h.1,h.2.1⟩
+    simp [reads,loaded,denied,invalid,core.option.Option.ok_or,core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+      liftResult,transferOutcome,convertOutcome,fromRequest]
+
+/-- Every operation on the retained first-Destroy tombstone stops before both commit
+hooks. The returned journal and hook state are identical in the two outcomes. -/
+theorem public_result [FileHandle] (journal : controller.ControllerJournal) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns) :
+    let result := if InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope incoming context ∧ incoming = stop
+      then .Ok (DestroyFirstSession.tombstone stop) else .Err .Conflict
+    (∀ {C : Type} (crash : CrashInjector C) (state : C), proof_public_journal crash journal incoming context state =
+      .ok (result, {journal with journal := ⟨after.base⟩}, state)) ∧
+    journalDecision journal incoming context = .ok ((result, {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  dsimp only
+  have recorded := record_result stop incoming context begun ns inbox owner loaded same retained
+  by_cases passed : InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope incoming context ∧ incoming = stop
+  · rw [if_pos passed] at recorded ⊢
+    have reply {C : Type} (crash : CrashInjector C) (state : C) := started_reply crash journal incoming context state begun after ns
+        started borrowed _ state (by
+          rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+          exact CallerBranches.actual_replay_return retirement terminal renewal unload graphic _ crash _ owner incoming context state _ recorded)
+    exact ⟨reply, by simp [journalDecision,reply hook (),toRequestRustResult,CoordinatorRevocation.success,
+      CoordinatorRevocation.selected,DestroyFirstSession.tombstone]⟩
+  · rw [if_neg passed] at recorded ⊢
+    have reply {C : Type} (crash : CrashInjector C) (state : C) :
+        proof_public_journal crash journal incoming context state = .ok (.Err .Conflict, {journal with journal := ⟨after.base⟩}, state) := by
+      apply started_reply crash journal incoming context state begun after ns started borrowed
+      rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+      simp [record_transaction_using,recorded,core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+    exact ⟨reply,journal_error journal incoming context .Conflict _ (reply hook ())⟩
+
+end
+
+/-- Connect two real public calls. The second load may reorder or change all other
+rows. V5 supplies the observation that it retained the first call's tombstone. -/
+theorem after_commit [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (journal : controller.ControllerJournal) (stop : Intent) (ctx : Context) (begun : Begun) (ns : Str)
+    (before : model.Inbox) (loadedOwner : StandardRecord Unit) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some before), loadedOwner))
+    (config : InboxAdmission.ContextMatches before ctx) (valid : Validation.ValidEnvelope stop ctx)
+    (fresh : NewSession before stop) (destroy : stop.request.operation = .Destroy)
+    (accepted : freshDecision before stop = .insert true none) :
+    let returned := {journal with journal := ⟨after.base⟩}
+    ∃ next : model.Inbox, next = {before with sessions := next.sessions} ∧
+      next.sessions.val = before.sessions.val ++ [freshSession stop true none] ∧
+      ∀ owner, PublicUnload.originalSave next loadedOwner = .ok (.Ok (), owner) →
+        SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) →
+        journalDecision journal stop ctx = .ok ((.Ok (DestroyFirstSession.tombstone stop), returned, ()), .None) ∧
+        ∀ (incoming : Intent) (context : Context) (second : Begun) (conn : UnloadWorldBegin.Conn)
+          (reloaded : model.Inbox) (afterLoad : StandardRecord Unit),
+          incoming.request.binding.session = stop.request.binding.session →
+          UnloadWorldBegin.begin (initial returned) returned.committed_world = .ok (.Ok second, conn) →
+          PublicLoaded.originalLoad second ns = .ok (.Ok (some reloaded), afterLoad) →
+          freshSession stop true none ∈ reloaded.sessions.val →
+          journalDecision returned incoming context = .ok
+            (((if InboxAdmission.ContextMatches reloaded context ∧ Validation.ValidEnvelope incoming context ∧ incoming = stop
+               then .Ok (DestroyFirstSession.tombstone stop) else .Err .Conflict),
+               {returned with journal := ⟨conn.base⟩}, ()), .None) := by
+  dsimp only
+  obtain ⟨next,frame,rows,finish⟩ := DestroyFirstSession.public_commit stop ctx begun ns before loadedOwner loaded
+    config valid fresh destroy journal after started borrowed accepted
+  refine ⟨next,frame,rows,?_⟩
+  intro owner saved committed
+  refine ⟨(finish owner saved).2.1 committed,?_⟩
+  intro incoming context second conn reloaded afterLoad same secondBegin secondLoad retained
+  exact (public_result stop incoming context second ns reloaded afterLoad secondLoad same retained
+    {journal with journal := ⟨after.base⟩} conn secondBegin borrowed).2
+
+end
+end SandproofActualRecordRust.FirstDestroyReplay
+
+#audit_controller_proof SandproofActualRecordRust.FirstDestroyReplay.record_result
+#audit_controller_proof SandproofActualRecordRust.FirstDestroyReplay.public_result
+#audit_controller_proof SandproofActualRecordRust.FirstDestroyReplay.after_commit

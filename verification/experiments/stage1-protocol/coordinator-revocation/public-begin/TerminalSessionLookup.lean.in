@@ -276,7 +276,8 @@ theorem stored_replay (inbox : Inbox) (intent : AcceptedLifecycleIntent) (row : 
   refine ⟨s,e,hit,?_⟩
   simpa only [eqRow,eqEntry] using InboxState.state_contract inbox s e sb (by simpa only [eqRow] using eb)
 
-private theorem first_row (rows : List Session) (row : Session) (id : sandproof_protocol.lifecycle.identity.SessionId)
+/-- A validated ID index selects the retained row, even when it is not first. -/
+theorem first_row (rows : List Session) (row : Session) (id : sandproof_protocol.lifecycle.identity.SessionId)
     (member : row ∈ rows) (ids : (rows.map Session.id).Nodup) (target : row.id = id) :
     ∃ n, rows[n]? = some row ∧ firstIndex (fun s => decide (s.id = id)) rows 0 = some n := by
   obtain ⟨before, after, rfl, prior⟩ := List.eq_append_cons_of_mem member
@@ -348,6 +349,7 @@ end SandboxModel.Stage1Protocol.LateCreate
 
 #audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.validated_rows
 #audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.lookup_without_replay
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.first_row
 #audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.record_conflict
 #audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.stored_replay
 #audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.same_key_and_unused_key
