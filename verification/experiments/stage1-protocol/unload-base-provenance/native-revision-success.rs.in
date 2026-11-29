@@ -1,0 +1,48 @@
+#[test]
+fn proof_selected_row_revision_changes_the_returned_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = running(&path);
+    drop(app);
+    let journal = v3::open(&path);
+    let world = journal.world().unwrap();
+    let intent = v3::request();
+    let context = v3::context();
+    let read = |tx: &rusqlite::Transaction<'_>| {
+        super::snapshot::base_snapshot(tx, &journal.namespace, &world, &intent, &context).unwrap()
+    };
+    let tx = journal.journal.connection.unchecked_transaction().unwrap();
+    let before = read(&tx);
+    let binding = before.view.local.unwrap();
+    assert!(before.view.native.is_some());
+    let key = journal.sandbox_id(binding.sandbox).unwrap();
+    let revision: i64 = tx
+        .query_row(
+            "SELECT revision FROM sandboxes WHERE sandbox_id=?1",
+            [key.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(revision > 0);
+    let update = |expected: i64, next: i64| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE sandboxes SET revision=?1 WHERE sandbox_id=?2 AND revision=?3",
+                rusqlite::params![next, key.as_str(), expected],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    let next = revision.checked_add(1).unwrap();
+    update(revision, next);
+    let after = read(&tx);
+    assert_eq!(after.view, before.view);
+    assert_ne!(
+        after, before,
+        "the selected row revision must change the candidate"
+    );
+    update(next, revision);
+    assert_eq!(read(&tx), before);
+    tx.rollback().unwrap();
+}
