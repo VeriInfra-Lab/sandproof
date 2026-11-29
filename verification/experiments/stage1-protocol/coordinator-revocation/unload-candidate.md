@@ -4,10 +4,10 @@ ning 和 msra 可从同一组公开 Git 对象构造指定 PR 的验收提交。
 
 ```bash
 pkg=verification/experiments/stage1-protocol/coordinator-revocation
-bash "$pkg/assemble-unload-candidate.sh" --through 1113 ../coordinator-proof
+bash "$pkg/assemble-unload-candidate.sh" --through 1114 ../coordinator-proof
 ```
 
-加上 `--with-watch` 可包含 [#1105 的 SQLite/watch 组件用例](https://github.com/VeriInfra-Lab/sandproof/pull/1105)。例如，要在另一目录重建同一阶段的 watch 候选，执行 `bash "$pkg/assemble-unload-candidate.sh" --through 1113 --with-watch ../coordinator-watch`。最后一个可选参数可以指定持有全部固定对象的本地 Git 仓库，供离线复演。
+加上 `--with-watch` 可包含 [#1105 的 SQLite/watch 组件用例](https://github.com/VeriInfra-Lab/sandproof/pull/1105)。例如，要在另一目录重建同一阶段的 watch 候选，执行 `bash "$pkg/assemble-unload-candidate.sh" --through 1114 --with-watch ../coordinator-watch`。最后一个可选参数可以指定持有全部固定对象的本地 Git 仓库，供离线复演。
 
 | `--through` | 包含的证明 | 证明候选 HEAD | 加 watch 的 HEAD |
 | --- | --- | --- | --- |
@@ -16,6 +16,7 @@ bash "$pkg/assemble-unload-candidate.sh" --through 1113 ../coordinator-proof
 | [1111](https://github.com/VeriInfra-Lab/sandproof/pull/1111) | 成功的 Unload 仅对当前版本定向撤销 | `8460ede8` | `4724777f` |
 | [1112](https://github.com/VeriInfra-Lab/sandproof/pull/1112) | 已收录 Destroy 重放的版本与定向撤销 | `7818bd16d654835a136542d177b7ac51302c8306` | `2d18bd8d06168e55a6035e3ec5d1817bdf15551b` |
 | [1113](https://github.com/VeriInfra-Lab/sandproof/pull/1113) | 首次 Destroy 遇到同一沙箱的释放中槽时先拒绝，协调器选择无撤销 | `e2fabe52a483fb2743e2e5d7e024b8b4450ef5e7` | `49b6b976a2e8f7a513ccfccca6a7934bf0c2181c` |
+| [1114](https://github.com/VeriInfra-Lab/sandproof/pull/1114) | Destroy 通过释放守卫后的会话准入、Conflict 首拒绝及终止后操作号的边界 | `675afdb2d0c8eebe7445369c10bfc31ba6c62061` | `2115b2c6e131150050932542b787af209d634cda` |
 
 `bash "$pkg/assemble-unload-candidate.sh" --list` 列出各候选的完整提交和文件树。脚本从 `integration@1f0f1b7e` 开始，按选定阶段应用固定提交和登记补丁，逐阶段核对树、父提交生成的提交号和 Stage1 冻结清单。最后，Stage1 原归档读取器核对实际文件的内容、类型和可执行位，留下干净的 detached HEAD。组装失败时保留现场。[组装脚本](assemble-unload-candidate.sh)
 
