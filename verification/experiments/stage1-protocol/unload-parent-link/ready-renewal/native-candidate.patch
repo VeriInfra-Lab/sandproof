@@ -1,0 +1,11 @@
+--- a/controller-service/src/controller/lifecycle_inbox/renewal_tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/renewal_tests.rs
+@@ -303,3 +303,8 @@
+             .is_empty()
+     );
+ }
++
++include!(concat!(
++    env!("CARGO_MANIFEST_DIR"),
++    "/../verification/experiments/stage1-protocol/unload-parent-link/ready-renewal/tests.rs.in"
++));
