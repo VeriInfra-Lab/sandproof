@@ -45,3 +45,18 @@ bash scripts/python-entry.sh -B "$pkg/check_ready.py" \
 ```
 
 主控先应用来源选择的登记候选，再应用本目录的登记候选。新增 `ready-origin` 进入原 `stage1-unload-parent-transaction` 的同一次捕获和原生准入，复用该次已经核对的父项目。原生回归与整批验收由 ning 在最终组合提交提供。[前置登记候选](../../before-admission-origin/registration-candidate.patch) · [本批登记候选](registration-candidate.patch)
+
+## Ready 候选的探测材料与操作首错
+
+`successful_base_probe_inputs` 量化任意输入、当前事务和世界，以及该生成视图的任意外部操作返回值。只要原 `base_snapshot` 返回候选，输入操作就必须是 Create 或 Resume。候选的 actions 与 receipts 都是空向量，continuation、source、credential、options 和 ready_fact 都是 None。结论包括已读到 native_revision 的分支。此前 `successful_snapshot` 对全文、当前项和 SQL 行的对应仍使用原来的读取和克隆前提。
+
+`unsupported_after_hit` 接在已有的空库、认证错误、查找错误和未命中引理后。对 Unload、Renew、Destroy，只要认证与全文查找成功，不论返回哪两个索引，原函数都会在读取会话行前返回 UnsupportedInput。这两条定理都在上面的原 `check_ready.py` 导入闭包和审计清单内。
+
+在干净的本提交上，可用以下入口运行四项受控应用与 SQLite 用例。每次传入新的输出目录。运行器从 Git 归档安装仅测试用挂接，并逐名检查编译后的实际断言。一次事务内的正常 Create 在基础快照阶段已读到行修订号，填充后保留该号，同时得到五个动作和五份回执。公开候选入口重读得到相同的完整值。其余断言覆盖单独缺少修订号或凭据，以及查询同一 Unload 在入库前后的首错。
+
+```sh
+pkg=verification/experiments/stage1-protocol/unload-parent-link/ready-origin
+bash scripts/python-entry.sh -B "$pkg/check_probe.py" "$NEW_NATIVE_DIRECTORY"
+```
+
+最后一个可选参数可取 `ignore-revision`、`ignore-credential`、`preseed-receipt`、`early-operation` 或 `allow-unload`，分别在归档副本中改变一个实际 Rust 条件或构造。每版仍运行同样的四项用例，要求准确到达对应断言。正式原生、真实 VM 与网关证据由 ning 验收。`fill_candidate` 任意输入的完整对应及当前 `can_probe` 的独立抽取与形式反例另行核对。

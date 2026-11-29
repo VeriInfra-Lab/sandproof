@@ -1,0 +1,121 @@
+use super::*;
+use crate::application::WorkEvidence;
+use crate::controller::tests_support::lifecycle_application as v3;
+use v3::fixture::TestHost;
+
+fn current_candidate() -> ReadyCandidate {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    drop(app);
+    let journal = v3::open(&path);
+    let candidate = journal
+        .lifecycle_ready_candidate::<<TestHost as WorkEvidence>::Evidence>(
+            &v3::request(),
+            &v3::context(),
+            10,
+        )
+        .unwrap();
+    assert!(candidate.can_probe());
+    assert!(candidate.native_revision.is_some() && candidate.credential.is_some());
+    assert_eq!(candidate.view.request, v3::request());
+    assert_eq!(candidate.view.current_request, v3::request());
+    candidate
+}
+
+#[test]
+fn probe_needs_the_selected_row_revision() {
+    let original = current_candidate();
+    let mut candidate = original.clone();
+    candidate.native_revision = None;
+    assert!(
+        !candidate.can_probe(),
+        "missing native row revision must preclude probing"
+    );
+    candidate.native_revision = original.native_revision;
+    assert_eq!(candidate, original);
+    assert!(candidate.can_probe());
+}
+
+#[test]
+fn probe_needs_the_observed_credential() {
+    let original = current_candidate();
+    let mut candidate = original.clone();
+    candidate.credential = None;
+    assert!(
+        !candidate.can_probe(),
+        "missing credential must preclude probing"
+    );
+    candidate.credential = original.credential;
+    assert_eq!(candidate, original);
+    assert!(candidate.can_probe());
+}
+
+#[test]
+fn native_row_revision_precedes_the_filled_probe_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    drop(app);
+    let journal = v3::open(&path);
+    let world = journal.world().unwrap();
+    let request = v3::request();
+    let context = v3::context();
+    let tx = journal.journal.connection.unchecked_transaction().unwrap();
+    let mut candidate = base_snapshot(&tx, &journal.namespace, &world, &request, &context).unwrap();
+    let revision = candidate.native_revision.unwrap();
+    assert!(candidate.view.native.is_some());
+    assert!(candidate.actions.is_empty());
+    assert!(
+        candidate.receipts.is_empty(),
+        "base snapshot contains probe receipts"
+    );
+    assert!(candidate.source.is_none() && candidate.credential.is_none());
+    assert!(candidate.continuation.is_none() && candidate.options.is_none());
+    assert!(candidate.ready_fact.is_none());
+    assert!(!candidate.can_probe());
+
+    fill_candidate::<<TestHost as WorkEvidence>::Evidence>(
+        &mut candidate,
+        &tx,
+        &journal.namespace,
+        &world,
+        10,
+    )
+    .unwrap();
+    assert_eq!(candidate.native_revision, Some(revision));
+    assert!(candidate.source.is_some() && candidate.credential.is_some());
+    assert_eq!(candidate.actions.len(), 5);
+    assert_eq!(candidate.receipts.len(), 5);
+    assert!(candidate.can_probe());
+    tx.commit().unwrap();
+
+    let reread = journal
+        .lifecycle_ready_candidate::<<TestHost as WorkEvidence>::Evidence>(&request, &context, 10)
+        .unwrap();
+    assert_eq!(reread, candidate);
+}
+
+#[test]
+fn missing_and_recorded_unload_have_distinct_first_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    let intent = super::super::tests::unload();
+    let context = v3::context();
+    let read = || {
+        let journal = v3::open(&path);
+        let world = journal.world().unwrap();
+        let tx = journal.journal.connection.unchecked_transaction().unwrap();
+        base_snapshot(&tx, &journal.namespace, &world, &intent, &context)
+    };
+    assert!(
+        matches!(read(), Err(JournalError::Conflict)),
+        "full lookup must reject the absent Unload first"
+    );
+    app.record_lifecycle_intent(&intent, &context).unwrap();
+    assert!(
+        matches!(read(), Err(JournalError::UnsupportedInput)),
+        "a full Unload hit must still reject the operation"
+    );
+}

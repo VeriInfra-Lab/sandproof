@@ -1,0 +1,30 @@
+--- a/controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs
++++ b/controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs
+@@ -747,3 +747,7 @@
+     }
+     Ok(true)
+ }
++
++#[cfg(test)]
++#[path = "../../../../../verification/experiments/stage1-protocol/unload-parent-link/ready-origin/native-probe.rs.in"]
++mod proof_probe_inputs;
+--- a/controller-service/src/controller/lifecycle_inbox/readiness/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/readiness/tests.rs
+@@ -27,7 +27,7 @@
+         boot_id: "fixture-boot".into(),
+     }
+ }
+-fn running(path: &Path) -> (App, Arc<Mutex<State>>) {
++pub(super) fn running(path: &Path) -> (App, Arc<Mutex<State>>) {
+     let state = Arc::new(Mutex::new(State {
+         epoch: TestEpoch::Matching,
+         source: Some(source()),
+@@ -40,7 +40,7 @@
+     v3::advance(&app).unwrap();
+     (app, state)
+ }
+-fn unload() -> sandproof_protocol::lifecycle::AcceptedLifecycleIntent {
++pub(super) fn unload() -> sandproof_protocol::lifecycle::AcceptedLifecycleIntent {
+     let mut request = v3::request();
+     request.accepted_version = 2;
+     request.request.binding.expected = ExpectedSession::Version(1);
