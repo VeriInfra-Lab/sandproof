@@ -1,0 +1,137 @@
+use super::*;
+use crate::application::WorkEvidence;
+use crate::controller::tests_support::lifecycle_application as v3;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+use rusqlite::{Connection, ErrorCode};
+use std::sync::{Arc, Mutex};
+use v3::fixture::TestHost;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Identity,
+    Begin,
+    Commit,
+    Rollback,
+}
+
+// Classify COMMIT using the locked rusqlite library and an independent connection.
+fn commit_verb() -> TransactionOperation {
+    let db = Connection::open_in_memory().unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let copy = Arc::clone(&observed);
+    db.authorizer(Some(move |event: AuthContext<'_>| {
+        if let AuthAction::Transaction { operation } = event.action {
+            copy.lock().unwrap().push(operation);
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    db.unchecked_transaction().unwrap().commit().unwrap();
+    let events = observed.lock().unwrap();
+    let [TransactionOperation::Begin, commit] = events.as_slice() else {
+        panic!("unexpected SQLite transaction verbs {events:?}")
+    };
+    assert!(!matches!(
+        commit,
+        TransactionOperation::Begin | TransactionOperation::Rollback
+    ));
+    *commit
+}
+
+fn read(
+    now: i64,
+    deny: Option<(Event, usize)>,
+) -> (Result<ReadyCandidate, JournalError>, Vec<Event>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    drop(app);
+    let journal = v3::open(&path);
+    journal.world().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let commit = commit_verb();
+    journal
+        .journal
+        .connection
+        .authorizer(Some(move |ctx: AuthContext<'_>| {
+            let event = match ctx.action {
+                AuthAction::Pragma {
+                    pragma_name: "data_version",
+                    pragma_value: None,
+                } => Event::Identity,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } => Event::Begin,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Event::Rollback,
+                AuthAction::Transaction { operation } if operation == commit => Event::Commit,
+                _ => return Authorization::Allow,
+            };
+            let mut observed = recorded.lock().unwrap();
+            observed.push(event);
+            if deny == Some((event, observed.iter().filter(|hit| **hit == event).count())) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .unwrap();
+    let value = journal.lifecycle_ready_candidate::<<TestHost as WorkEvidence>::Evidence>(
+        &v3::request(),
+        &v3::context(),
+        now,
+    );
+    assert!(journal.journal.connection.is_autocommit());
+    let actual = events.lock().unwrap().clone();
+    (value, actual)
+}
+
+fn denied(result: &Result<ReadyCandidate, JournalError>) -> bool {
+    matches!(result, Err(JournalError::Sqlite(error)) if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied))
+}
+
+#[test]
+fn negative_clock_precedes_the_world_read() {
+    let (result, trace) = read(-1, Some((Event::Identity, 1)));
+    assert!(matches!(result, Err(JournalError::UnsupportedInput)));
+    assert!(trace.is_empty());
+}
+
+#[test]
+fn successful_read_returns_the_filled_candidate() {
+    let (value, _) = read(10, None);
+    let candidate = value.unwrap();
+    assert!(
+        candidate.can_probe(),
+        "the reader must return the filled candidate"
+    );
+    assert!(candidate.credential.is_some());
+    assert_eq!(candidate.view.request, v3::request());
+}
+
+#[test]
+fn final_identity_error_precedes_commit() {
+    use Event::{Begin, Identity, Rollback};
+    let (value, trace) = read(10, Some((Identity, 3)));
+    assert!(
+        denied(&value),
+        "final identity rejection must reach the reader"
+    );
+    assert_eq!(trace, [Identity, Begin, Identity, Identity, Rollback]);
+}
+
+#[test]
+fn commit_error_discards_the_candidate() {
+    use Event::{Begin, Commit, Identity, Rollback};
+    let (value, trace) = read(10, Some((Commit, 1)));
+    assert!(
+        denied(&value),
+        "commit rejection must discard the candidate"
+    );
+    assert_eq!(
+        trace,
+        [Identity, Begin, Identity, Identity, Commit, Rollback]
+    );
+}
