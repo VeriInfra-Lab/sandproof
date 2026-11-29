@@ -32,6 +32,8 @@ done
 
 ## 交给 ning 和主控
 
-按 #1156、#1157、#1158、#1159、本包依次应用组件内的 `registration.patch`。补丁将两个完整形式 case 和一个原生探针接入已有 `stage1-unload-parent-transaction`。普通、原生及实机验收使用同一组合候选。复用原生父套件现有归档与 Cargo 缓存。
+按 #1156、#1157、#1158、#1159、本包依次应用组件内的 `registration.patch`。补丁将两个完整形式 case 和两个原生探针接入已有 `stage1-unload-parent-transaction`。普通、原生及实机验收使用同一组合候选。复用原生父套件现有归档与 Cargo 缓存。
 
 原生探针先在真实 SQLite 连接安装拒绝操作的 authorizer。它调用原读取器，断言返回空值且回调计数为零，再用 `SELECT 1` 确认 authorizer 生效。正常、忽略状态、恢复三版都新编译服务测试二进制并运行同一断言。错误版须在最后的 Pending 完成门断言处退出 101。形式入口核对探针的源码摘要与独立原抽取的实际 Rust 输入。完整协议字节、真实网关和数据库持久效果由相应提供方验收。
+
+第二个探针只通过公开 journal API 准备输入。Create 已接受并分配本地绑定，原生操作仍为 Starting/Pending。在首次派发前接受 Unload，关闭及重开 SQLite 后，探针核对当前条目、原始 intent、已建立的主机 epoch 和完整绑定。真实父调用和公开准备入口都返回 UnresolvedAction，再次重开时 World 保持相等，且没有观察工作。该用例在三版二进制中均应通过。Starting 已足以使完成门为假，前一个 Running/Pending 见证专门区分状态检查是否被遗漏。
