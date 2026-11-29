@@ -41,9 +41,12 @@ if [[ ${2:-} == commit-gate ]]; then
     )
 fi
 export CARGO_BUILD_BUILD_DIR="$output/build"
-cargo --config scripts/check-profiles.toml test --locked --offline \
+if ! cargo --config scripts/check-profiles.toml test --locked --offline \
     --target-dir "$output/target" -p sandproof-controller-service "${features[@]}" --lib \
-    -- --exact --test-threads=1 "${cases[@]}" 2>&1 | tee "$output/test.log"
+    -- --exact --test-threads=1 "${cases[@]}" 2>"$output/cargo.stderr" | tee "$output/test.log"; then
+    cat "$output/cargo.stderr" >&2
+    exit 1
+fi
 for test_name in "${cases[@]}"; do
     grep -Fxq "test $test_name ... ok" "$output/test.log"
 done
