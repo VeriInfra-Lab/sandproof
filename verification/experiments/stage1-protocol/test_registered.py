@@ -83,7 +83,7 @@ class CreateDelivery(OriginalReadPlanFixture):
         with patch.dict(os.environ, SANDPROOF_STAGE1_PROFILE='create-delivery',
                         SANDPROOF_STAGE1_ONLY='create-selection'):
             full = registered.formal_plan(Path('/unused'))
-            self.assertEqual(len(full), 168)
+            self.assertEqual(len(full), 169)
             self.assertEqual(len(registered.native_labels()), 79)
         jobs = self.plan()
         definition = registered.create_profile()
@@ -622,8 +622,13 @@ class Registration(OriginalReadPlanFixture):
     def test_full_independent_positive_and_negative_schedule(self):
         jobs = registered.formal_plan(Path('/unused'))
         names = {job['name'] for job in jobs}
-        self.assertEqual(len(jobs), 168)
+        self.assertEqual(len(jobs), 169)
         self.assertEqual(len(jobs), len(names))
+        coordinator, = [j for j in jobs if j['name'] == 'coordinator-revocation']
+        self.assertEqual(coordinator['native'], ['stage1-inbox-lookup', 'stage1-inbox-state', 'stage1-create-transaction-link'])
+        self.assertTrue(registered.requires_formal_cpu_slot(coordinator))
+        for profile in ('create-delivery', registered.CONVERGENCE.PROFILE):
+            self.assertNotIn(coordinator['name'], {j['name'] for j in registered.formal_plan(Path('/unused'), profile=profile)})
         self.assertLessEqual({'replay-replay', 'replay-validation', 'replay-envelope',
             'manifest-validation', 'access-identity', 'create-observation', 'create-conversion',
             'create-guard', 'envelope-writer-correct', 'envelope-writer-swallow-error',
@@ -640,6 +645,162 @@ class Registration(OriginalReadPlanFixture):
         self.assertEqual(parent['native'], ['stage1-unload-parent-transaction'])
         self.assertEqual(parent['cases'], [
             'begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link'])
+
+    def test_public_begin_binds_all_exit_audits_and_both_representation_pages(self):
+        root = registered.ROOT
+        public = registered.UNLOAD.journal_component(root, 'public_begin')
+        files = {str(public.RECORD/(n+'.lean')): registered._sha(root/public.PKG/(n+'.lean.in')) for n in public.NEW}
+        files.update({n: registered._sha(root/p) for n, p in public.APPEND_WITNESSES.items()})
+        files.update(public.journal_decision.PHYSICAL)
+        actual = dict(files=files, audits=sorted(public.AUDITS))
+        public.check_page(root, actual)
+        for page in files:
+            with self.subTest(page=page), patch.dict(files, {page: 'changed'}):
+                with self.assertRaisesRegex(ValueError, 'public BEGIN proof'):
+                    public.check_page(root, actual)
+        for declaration in public.AUDITS:
+            with self.subTest(declaration=declaration), patch.dict(actual, audits=sorted(public.AUDITS-{declaration})):
+                with self.assertRaisesRegex(ValueError, 'public BEGIN proof'):
+                    public.check_page(root, actual)
+
+    def test_begin_requires_its_own_recording_owner_proof(self):
+        root = registered.ROOT
+        joint = registered.UNLOAD.started_header(root)
+        actual = dict(files={joint.PAGE: registered._sha(root/joint.TEMPLATE)}, audits=sorted(joint.AUDITS))
+        joint.check_page(root, actual)
+        cases = {name: dict(actual) for name in registered.UNLOAD.PARENT_CASES}
+        result = dict(kind=registered.UNLOAD.PARENT_LABEL, cases=cases)
+        for stale in [dict(files={}), dict(files={joint.PAGE: '0'*64}),
+                      *(dict(audits=sorted(joint.AUDITS - {name})) for name in sorted(joint.AUDITS))]:
+            with self.subTest(stale=stale), patch.dict(cases['begin'], stale):
+                with self.assertRaisesRegex(ValueError, 'BEGIN-to-record page or audits'):
+                    registered.UNLOAD.check_parent_audits(root, result, None)
+
+    def test_transaction_requires_all_three_pages_in_the_transaction_case(self):
+        job = dict(name='v3-transaction-source', args=[], cases=['transaction', 'source-rows'], actual_files=True)
+        pkg = registered.ROOT/registered.HERE/'coordinator-revocation'
+        folder = 'verification/aeneas/actual-record/SandproofActualRecord/'
+        stems = ('JournalReplayState', 'JournalLoadExit', 'JournalHeaderReads')
+        files = {folder+stem+'.lean': registered._sha(pkg/(stem+'.lean.in')) for stem in stems}
+        audits = [line.split()[1] for stem in stems for line in (pkg/(stem+'.lean.in')).read_text().splitlines()
+                  if line.startswith('#audit_controller_proof ')]
+        actual = dict(complete=True, files=files, audits=audits, service_log_sha256='a'*64)
+        result = dict(complete=True, cases={'transaction': actual, 'source-rows': copy.deepcopy(actual)})
+        registered._check_actual(result, job)
+        for stem in stems:
+            target = folder+stem+'.lean'
+            for missing in [name for name in audits if f'.{stem}.' in name]:
+                with self.subTest(missing=missing), patch.dict(actual, audits=[name for name in audits if name != missing]):
+                    with self.assertRaisesRegex(ValueError, 'missing transaction page or audits: '+stem):
+                        registered._check_actual(result, job)
+            for stale in [files | {target: 'b'*64}, {k: v for k, v in files.items() if k != target}]:
+                with self.subTest(stem=stem), patch.dict(actual, files=stale):
+                    with self.assertRaisesRegex(ValueError, 'missing transaction page or audits: '+stem):
+                        registered._check_actual(result, job)
+
+    def test_coordinator_requires_identified_hook_and_joint_replay_audits(self):
+        name = 'coordinator-revocation'
+        hook = {'source': 'controller-service/src/lib.rs',
+                'source_sha256': registered._sha(registered.ROOT/'controller-service/src/lib.rs')}
+        result = {'kind': name, 'candidate': 'candidate', 'complete': True,
+                  'original_parent': {'journal_hook': hook},
+                  'candidate_parent': {'journal_hook': hook, 'rejected_hook_metadata': ['hook-argument', 'hook-dictionary']},
+                  'joint': {'journal_hook': hook, 'rejected_hook_metadata': ['hook-translation']},
+                  'physical': {'audits': ['SandboxModel.Stage1Protocol.CoordinatorRevocation.never_crash_hit']}}
+        with patch.object(registered.subprocess, 'check_output', return_value='candidate'):
+            with self.assertRaisesRegex(ValueError, 'incomplete coordinator journal hook evidence'):
+                registered._check_actual(result, {'name': name, 'cases': ['correct']})
+            hook.update(trait='sandproof_controller_service::CrashInjector',
+                        receiver='sandproof_controller_service::NeverCrash', method='hit')
+            with self.assertRaisesRegex(ValueError, 'missing joint coordinator replay audits'):
+                registered._check_actual(result, {'name': name, 'cases': ['correct']})
+
+    def test_decoder_requires_both_original_bodies_and_its_own_audits(self):
+        root = registered.ROOT
+        codec = registered._decoder_receipt(root)
+        pages = {str(codec.FOLDER/codec.LIB/(name+'.lean')): registered._sha(root/codec.TEMPLATES/(name+'.lean.in'))
+                 for name in codec.HANDWRITTEN}
+        selected = {name: codec.GENERATED_PREFIX+name for name in ('decode_inbox', 'decode_maintenance')}
+        row = dict(generated=dict(codec.RAW_PAGES), selected=selected,
+                   actual=dict(files=pages, audits=sorted(codec.AUDITS)))
+        codec.check_page(root, row)
+        with self.assertRaisesRegex(ValueError, 'concrete decoder page'):
+            codec.check_page(root, {})
+        for target, key in [(row['actual']['files'], codec.PAGE), (row['selected'], 'decode_inbox'),
+                            (row['generated'], codec.LIB+'/Funs.lean')]:
+            with self.subTest(key=key), patch.dict(target, {key: 'wrong'}):
+                with self.assertRaisesRegex(ValueError, 'concrete decoder page'):
+                    codec.check_page(root, row)
+        for name in codec.AUDITS:
+            with patch.dict(row['actual'], audits=sorted(codec.AUDITS-{name})):
+                with self.assertRaisesRegex(ValueError, 'concrete decoder page'):
+                    codec.check_page(root, row)
+
+    def test_coordinator_checkpoint_requires_the_original_parent_capture(self):
+        checker = registered.UNLOAD.journal_component(registered.ROOT, 'parent_checkpoint')
+        root = registered.ROOT
+        head, tree = registered.subprocess.check_output(
+            ['git', 'rev-parse', 'HEAD', 'HEAD^{tree}'], cwd=root, text=True).splitlines()
+        result = dict(original=checker.BASE, candidate=head, tree=tree)
+        job = dict(name='coordinator-revocation')
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            helper = SimpleNamespace(evidence_files=lambda *args, **kwargs: {})
+            with self.assertRaisesRegex(ValueError, 'missing coordinator parent capture: original'):
+                registered._checkpoint_evidence(helper, job, result, folder/'result.json', folder/'command.log')
+            with self.assertRaisesRegex(ValueError, 'coordinator checkpoint source differs'):
+                checker.check_parent_evidence(root, folder, dict(result, original='unrelated'), {})
+
+    def test_parent_declarations_must_carry_their_complete_original_rust_files(self):
+        root = registered.ROOT
+        checker = registered.UNLOAD.journal_component(root, 'parent_checkpoint')
+        methods = [(checker.PARENT, checker.CALLER),
+                   (checker.ONE, Path('controller-service/src/application/coordinator.rs'))]
+        files = []
+        functions = {}
+        for index, (method, path) in enumerate(methods):
+            name = [{'Impl': {}} if piece == '{impl}' else {'Ident': [piece, 0]} for piece in method.split('::')]
+            span = {'Untagged': {'data': {'file_id': index}}}
+            functions[index] = {'item_meta': {'name': name, 'span': span}}
+            files.append({'name': {'Local': str(path)}, 'contents': (root/path).read_text()})
+        view = SimpleNamespace(functions=functions, data={'files': files})
+
+        def sources():
+            return checker.parent_sources(view, lambda path: (root/path).read_bytes())
+
+        self.assertEqual(sources(), dict(caller=registered._sha(root/methods[0][1]),
+                                         coordinator=registered._sha(root/methods[1][1])))
+        for index, (_, path) in enumerate(methods):
+            for edit in ({'contents': None}, {'contents': files[index]['contents'][:-1]},
+                         {'name': files[1-index]['name']}):
+                with self.subTest(path=path, edit=next(iter(edit))), patch.dict(files[index], edit):
+                    with self.assertRaisesRegex(ValueError, 'coordinator declaration source differs'):
+                        sources()
+
+    def test_public_journal_refuses_old_receipt_and_missing_generated_body(self):
+        with self.assertRaisesRegex(ValueError, 'journal entry evidence'):
+            registered._coordinator_entry({'candidate_parent': {}})
+        with self.assertRaisesRegex(ValueError, 'public journal translation'):
+            registered._coordinator_generated(Path('/unused'), {'generated': {}}, {})
+
+    def test_coordinator_requires_three_exact_functional_successes(self):
+        first = ('test controller::lifecycle_inbox::source_work::tests::material_retirement::application::'
+                 'historical_unload_keeps_resumed_route_current_unload_revokes_it ... ok')
+        second = ('test application::coordinator::lifecycle_intent::tests::'
+                  'uncertain_commit_selects_broadcast_only_for_access_ending_operations ... ok')
+        third = ('test controller::checkpoint::tests::capacity_protocol::'
+                 'automatic_publication_unknown_commit_recovers_both_durable_roots ... ok')
+        lines = [first, second, third]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/'check-function.log'
+            log.write_text('\n'.join(lines)+'\n')
+            registered.check_coordinator_functional(log)
+            for line in lines:
+                for substitute in ('', line.replace('... ok', '... ignored'), line+' (filtered)'):
+                    with self.subTest(line=line, substitute=substitute):
+                        log.write_text('\n'.join(substitute if item == line else item for item in lines)+'\n')
+                        with self.assertRaisesRegex(ValueError, 'missing coordinator test'):
+                            registered.check_coordinator_functional(log)
 
     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -667,9 +828,14 @@ class Registration(OriginalReadPlanFixture):
     def test_full_cpu_budget_preserves_required_four_cpu_drivers_and_exhausts_sixty_four_slots(self):
         plan = registered.formal_plan(Path('/unused'))
         self.assertEqual([registered._formal_cpu_width(job) for job in plan].count(1), 126)
-        self.assertEqual([registered._formal_cpu_width(job) for job in plan].count(4), 42)
+        self.assertEqual([registered._formal_cpu_width(job) for job in plan].count(4), 43)
         four = [job for job in plan if registered.requires_formal_cpu_slot(job)]
-        self.assertEqual(len(four), 42)
+        self.assertEqual(len(four), 43)
+        coordinator = plan[-1]
+        self.assertEqual(coordinator['name'], 'coordinator-revocation')
+        self.assertIsNone(registered._take_formal_slot([coordinator], [60, 61, 62], budgeted=True))
+        self.assertEqual(registered._take_formal_slot([coordinator], [60, 61, 62, 63], budgeted=True),
+                         (0, (60, 61, 62, 63)))
         self.assertTrue(all(registered._formal_cpu_width(job) == 4 for job in four))
         unknown = dict(name='untested', driver='unreviewed.py')
         self.assertEqual(registered._formal_cpu_width(unknown), 4)
@@ -1907,6 +2073,17 @@ class CheckpointExecution(unittest.TestCase):
         sqlite_readback_inputs = (sqlite_result.parent, registered.ROOT, sqlite_packet,
                                   sqlite_commit, current_sqlite)
         def original_file(receipt, name):
+            if receipt['key']['label'] == 'functional':
+                self.assertEqual(name, 'check-function.log')
+                log = self.directory/name
+                log.write_text(
+                    'test controller::lifecycle_inbox::source_work::tests::material_retirement::application::'
+                    'historical_unload_keeps_resumed_route_current_unload_revokes_it ... ok\n'
+                    'test application::coordinator::lifecycle_intent::tests::'
+                    'uncertain_commit_selects_broadcast_only_for_access_ending_operations ... ok\n'
+                    'test controller::checkpoint::tests::capacity_protocol::'
+                    'automatic_publication_unknown_commit_recovers_both_durable_roots ... ok\n')
+                return log
             self.assertEqual(name, 'result.json')
             return sqlite_result if receipt['key']['label'] == 'stage1-sqlite-commit' else retained
         output = self.directory/'public'
