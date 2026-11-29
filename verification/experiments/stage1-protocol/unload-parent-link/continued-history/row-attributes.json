@@ -1,0 +1,16 @@
+{
+  "original_sha256": "8b10af65b38fe5f8502bcef87e02e87df2be45a361f4dc64f294066908e4fbfe",
+  "edits": [
+    {
+      "offset": 72136,
+      "before": "@[discriminant isize, rust_type \"sandproof_protocol::FailureCode\"]\n",
+      "after": "@[rust_type \"sandproof_protocol::FailureCode\"]\n"
+    },
+    {
+      "offset": 72744,
+      "before": "@[discriminant isize, rust_type \"sandproof_protocol::UnknownReason\"]\n",
+      "after": "@[rust_type \"sandproof_protocol::UnknownReason\"]\n"
+    }
+  ],
+  "isolated_sha256": "0f8a3a58ec5c2859223fba9ad64a401b9e9663f4ac492a6b39f5712d2407267d"
+}

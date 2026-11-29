@@ -1,0 +1,223 @@
+import PendingContinued
+import CompletionBinding
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Snapshot
+
+private def vecMap (f : α → β) (v : alloc.vec.Vec α) : alloc.vec.Vec β :=
+  alloc.vec.Vec.from (v.val.map f) (by simp [v.property])
+
+private def vecEquiv (e : α ≃ β) : alloc.vec.Vec α ≃ alloc.vec.Vec β where
+  toFun := vecMap e
+  invFun := vecMap e.symm
+  left_inv v := by
+    apply (alloc.vec.Vec.eq_iff _ _).mpr
+    simp [vecMap, List.map_map, Function.comp_def]
+  right_inv v := by
+    apply (alloc.vec.Vec.eq_iff _ _).mpr
+    simp [vecMap, List.map_map, Function.comp_def]
+
+def phase : SandproofNativeReadinessRust.sandbox_controller_core.model.Phase ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.Phase where
+  toFun := fun
+    | .Starting => .Starting
+    | .Running => .Running
+    | .Pausing => .Pausing
+    | .Paused => .Paused
+    | .Revoking => .Revoking
+    | .Destroyed => .Destroyed
+  invFun := fun
+    | .Starting => .Starting
+    | .Running => .Running
+    | .Pausing => .Pausing
+    | .Paused => .Paused
+    | .Revoking => .Revoking
+    | .Destroyed => .Destroyed
+  left_inv := fun x => by cases x <;> rfl
+  right_inv := fun x => by cases x <;> rfl
+
+def kind : SandproofNativeReadinessRust.sandbox_controller_core.model.OperationKind ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.OperationKind where
+  toFun := fun
+    | .Create => .Create
+    | .Pause => .Pause
+    | .Resume => .Resume
+    | .Kill => .Kill
+  invFun := fun
+    | .Create => .Create
+    | .Pause => .Pause
+    | .Resume => .Resume
+    | .Kill => .Kill
+  left_inv := fun x => by cases x <;> rfl
+  right_inv := fun x => by cases x <;> rfl
+
+def failure : SandproofNativeReadinessRust.sandbox_controller_core.model.FailureKind ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.FailureKind where
+  toFun := fun
+    | .Cancelled => .Cancelled
+    | .DeadlineExceeded => .DeadlineExceeded
+    | .ResourceFailure => .ResourceFailure
+    | .PolicyFailure => .PolicyFailure
+    | .StorageFailure => .StorageFailure
+    | .InternalFailure => .InternalFailure
+  invFun := fun
+    | .Cancelled => .Cancelled
+    | .DeadlineExceeded => .DeadlineExceeded
+    | .ResourceFailure => .ResourceFailure
+    | .PolicyFailure => .PolicyFailure
+    | .StorageFailure => .StorageFailure
+    | .InternalFailure => .InternalFailure
+  left_inv := fun x => by cases x <;> rfl
+  right_inv := fun x => by cases x <;> rfl
+
+def status : SandproofNativeReadinessRust.sandbox_controller_core.model.OperationStatus ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.OperationStatus where
+  toFun := fun
+    | .Pending => .Pending
+    | .OutcomeUnknown => .OutcomeUnknown
+    | .Compensating reason => .Compensating (failure reason)
+    | .Succeeded => .Succeeded
+    | .Failed reason => .Failed (failure reason)
+  invFun := fun
+    | .Pending => .Pending
+    | .OutcomeUnknown => .OutcomeUnknown
+    | .Compensating reason => .Compensating (failure.symm reason)
+    | .Succeeded => .Succeeded
+    | .Failed reason => .Failed (failure.symm reason)
+  left_inv := fun s => by cases s <;> simp
+  right_inv := fun s => by cases s <;> simp
+
+def operation : SandproofNativeReadinessRust.sandbox_controller_core.model.Operation ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.Operation where
+  toFun := fun op => ⟨op.id, op.epoch, kind op.kind, status op.status⟩
+  invFun := fun op => ⟨op.id, op.epoch, kind.symm op.kind, status.symm op.status⟩
+  left_inv := fun op => by
+    cases op
+    simp
+  right_inv := fun op => by
+    cases op
+    simp
+
+def protocol : SandproofNativeReadinessRust.sandbox_controller_core.model.Protocol ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.Protocol where
+  toFun := fun
+    | .Tcp => .Tcp
+    | .Udp => .Udp
+  invFun := fun
+    | .Tcp => .Tcp
+    | .Udp => .Udp
+  left_inv := fun x => by cases x <;> rfl
+  right_inv := fun x => by cases x <;> rfl
+
+def endpoint : SandproofNativeReadinessRust.sandbox_controller_core.model.Endpoint ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.Endpoint where
+  toFun := fun e => ⟨e.address, e.prefix_length, protocol e.protocol, e.port⟩
+  invFun := fun e => ⟨e.address, e.prefix_length, protocol.symm e.protocol, e.port⟩
+  left_inv := fun e => by
+    cases e
+    simp
+  right_inv := fun e => by
+    cases e
+    simp
+
+def cidr : SandproofNativeReadinessRust.sandbox_controller_core.model.Ipv4Cidr ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.Ipv4Cidr where
+  toFun := fun c => ⟨c.network, c.prefix_length⟩
+  invFun := fun c => ⟨c.network, c.prefix_length⟩
+  left_inv := fun _ => rfl
+  right_inv := fun _ => rfl
+
+def policy : SandproofNativeReadinessRust.sandbox_controller_core.model.NetworkPolicy ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.NetworkPolicy where
+  toFun := fun
+    | .DenyAll => .DenyAll
+    | .StaticAllowlist entries => .StaticAllowlist ((vecEquiv endpoint) entries)
+    | .Ipv4 enabled ingress egress => .Ipv4 enabled ((vecEquiv cidr) ingress) ((vecEquiv cidr) egress)
+  invFun := fun
+    | .DenyAll => .DenyAll
+    | .StaticAllowlist entries => .StaticAllowlist ((vecEquiv endpoint).symm entries)
+    | .Ipv4 enabled ingress egress => .Ipv4 enabled ((vecEquiv cidr).symm ingress) ((vecEquiv cidr).symm egress)
+  left_inv := fun p => by cases p <;> simp
+  right_inv := fun p => by cases p <;> simp
+
+def restore : SandproofNativeReadinessRust.sandbox_controller_core.model.RestoreSource ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.RestoreSource where
+  toFun := fun s => ⟨s.snapshot, ⟨s.manifest.digest⟩⟩
+  invFun := fun s => ⟨s.snapshot, ⟨s.manifest.digest⟩⟩
+  left_inv := fun _ => rfl
+  right_inv := fun _ => rfl
+
+def command : SandproofNativeReadinessRust.sandbox_controller_core.model.Command ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.Command where
+  toFun := fun
+    | .InstallFence s epoch enabled => .InstallFence s epoch enabled
+    | .PrepareVm s epoch gen vm slot source => .PrepareVm s epoch gen vm slot (source.map restore)
+    | .ConfigureNetwork s epoch gen vm slot rule => .ConfigureNetwork s epoch gen vm slot (policy rule)
+    | .ActivateVm s epoch gen vm => .ActivateVm s epoch gen vm
+    | .FreezeVm s epoch gen vm => .FreezeVm s epoch gen vm
+    | .ApplyFilePolicy s epoch gen fs rule => .ApplyFilePolicy s epoch gen fs ⟨rule.digest⟩
+    | .SealSnapshot s epoch gen vm fs snap manifest => .SealSnapshot s epoch gen vm fs snap ⟨manifest.digest⟩
+    | .CommitSnapshot s epoch gen snap manifest => .CommitSnapshot s epoch gen snap ⟨manifest.digest⟩
+    | .StopVm s epoch gen vm => .StopVm s epoch gen vm
+    | .AbortPrepare s epoch gen vm slot => .AbortPrepare s epoch gen vm slot
+    | .CleanupVm s epoch vm => .CleanupVm s epoch vm
+    | .CleanupSlot s epoch slot => .CleanupSlot s epoch slot
+  invFun := fun
+    | .InstallFence s epoch enabled => .InstallFence s epoch enabled
+    | .PrepareVm s epoch gen vm slot source => .PrepareVm s epoch gen vm slot (source.map restore.symm)
+    | .ConfigureNetwork s epoch gen vm slot rule => .ConfigureNetwork s epoch gen vm slot (policy.symm rule)
+    | .ActivateVm s epoch gen vm => .ActivateVm s epoch gen vm
+    | .FreezeVm s epoch gen vm => .FreezeVm s epoch gen vm
+    | .ApplyFilePolicy s epoch gen fs rule => .ApplyFilePolicy s epoch gen fs ⟨rule.digest⟩
+    | .SealSnapshot s epoch gen vm fs snap manifest => .SealSnapshot s epoch gen vm fs snap ⟨manifest.digest⟩
+    | .CommitSnapshot s epoch gen snap manifest => .CommitSnapshot s epoch gen snap ⟨manifest.digest⟩
+    | .StopVm s epoch gen vm => .StopVm s epoch gen vm
+    | .AbortPrepare s epoch gen vm slot => .AbortPrepare s epoch gen vm slot
+    | .CleanupVm s epoch vm => .CleanupVm s epoch vm
+    | .CleanupSlot s epoch slot => .CleanupSlot s epoch slot
+  left_inv := fun c => by cases c <;> simp [Option.map_map, Function.comp_def]
+  right_inv := fun c => by cases c <;> simp [Option.map_map, Function.comp_def]
+
+def effect : SandproofNativeReadinessRust.sandbox_controller_core.model.EffectId ≃
+    SandproofSourceOriginRust.sandbox_controller_core.model.EffectId where
+  toFun := fun e => ⟨⟨command e.logical.command⟩, e.attempt⟩
+  invFun := fun e => ⟨⟨command.symm e.logical.command⟩, e.attempt⟩
+  left_inv := fun e => by
+    cases e
+    simp
+  right_inv := fun e => by
+    cases e
+    simp
+
+def lifetime : SandproofNativeReadinessRust.sandproof_controller_service.controller.admission.Lifetime ≃
+    SandproofSourceOriginRust.controller.admission.Lifetime where
+  toFun l := ⟨l.started_at_ms, l.deadline_ms, l.max_deadline_ms, l.startup_deadline_ms, l.disk_bytes⟩
+  invFun l := ⟨l.started_at_ms, l.deadline_ms, l.max_deadline_ms, l.startup_deadline_ms, l.disk_bytes⟩
+  left_inv _ := rfl
+  right_inv _ := rfl
+
+/-- Complete native snapshot on the two original Rust extraction views, including
+every uncertain action, its attempt and its command payload in the same order. -/
+def native : NativeReadiness.Snapshot ≃ SourceOrigin.Native where
+  toFun s := ⟨s.owner, phase s.phase, s.terminal, s.epoch, s.generation, s.current_vm,
+    s.current_operation.map operation, s.lifetime.map lifetime, vecEquiv effect s.uncertain_actions⟩
+  invFun s := ⟨s.owner, phase.symm s.phase, s.terminal, s.epoch, s.generation, s.current_vm,
+    s.current_operation.map operation.symm, s.lifetime.map lifetime.symm, (vecEquiv effect).symm s.uncertain_actions⟩
+  left_inv s := by
+    cases s
+    simp [Option.map_map, Function.comp_def]
+  right_inv s := by
+    cases s
+    simp [Option.map_map, Function.comp_def]
+
+theorem native_both_ways :
+    (∀ s, native.symm (native s) = s) ∧ (∀ s, native (native.symm s) = s) :=
+  ⟨native.left_inv, native.right_inv⟩
+
+theorem observed_current (s : NativeReadiness.Snapshot) :
+    (native s).current_operation = s.current_operation.map operation := rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Snapshot
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Snapshot.native_both_ways
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Snapshot.observed_current

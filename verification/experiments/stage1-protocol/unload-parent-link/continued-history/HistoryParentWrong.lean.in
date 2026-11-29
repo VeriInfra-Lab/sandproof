@@ -1,0 +1,33 @@
+import PendingParentCase
+import CompletionWrongStatus
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+
+theorem pending_wrong (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) : ¬ PendingContract r c ops a other := by
+  intro contract
+  have wrong := NativeCompletion.pending_returns_true (base r) (withReader r c ops a other)
+  cases Result.ok_injective (wrong.symm.trans contract.1)
+
+/-- The original wrong gate skips the empty reader. With empty history it returns
+the same error at the history check, including when transaction dereference fails. -/
+theorem pending_wrong_without_history (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) :
+    letI : Representations := types r
+    letI : ParentCalls := calls r c ops a other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input),
+      rd.native = NativeCompletion.parentSnapshot (base r) NativeReadiness.pendingSnapshot →
+      rd.localValue = NativeCompletion.parentBinding (base r) NativeReadiness.sampleBinding →
+      rd.base.view.historical_result = none → Errors.NoQuestion h s tx ns intent now input .UnresolvedAction :=
+  NativeCompletion.pending_without_history (base r) (withReader r c ops a other)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.pending_wrong
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.pending_wrong_without_history

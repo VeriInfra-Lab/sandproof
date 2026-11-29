@@ -1,0 +1,127 @@
+#[test]
+fn proof_unload_between_create_admission_and_dispatch_returns_no_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let mut journal = v3::open(&path);
+    journal
+        .initialize_lifecycle_inbox(v3::config(), v3::source_limits(), &mut NeverCrash)
+        .unwrap();
+    let create = v3::request();
+    journal
+        .record_lifecycle_intent(&create, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    bootstrap(&mut journal);
+    let local = journal
+        .admit_lifecycle_create(
+            &create,
+            &v3::context(),
+            crate::InternalAdmission {
+                now_ms: 10,
+                limits: v3::limits(),
+                compute: v3::fixture::compute(),
+                template: v3::fixture::template(),
+                file_policy_digest: core::PolicyDigest(1),
+            },
+            &mut NeverCrash,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+    let request = unload();
+    journal
+        .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let before = journal.world().unwrap();
+    {
+        let active = journal.active_host_epoch.clone();
+        let tx = super::super::WorldTransaction::begin(
+            &mut journal.journal.connection,
+            &journal.committed_world,
+        )
+        .unwrap();
+        let world = tx.world();
+        let inbox = super::super::codec::load(&tx).unwrap().unwrap();
+        let sources = codec::load(&tx).unwrap().unwrap();
+        let (session, entry) = inbox.find(&request).unwrap().unwrap();
+        let state = inbox.state(session, entry);
+        assert!(state.current && !state.terminal);
+        assert_eq!(state.local, Some(local));
+        assert_eq!(inbox.host_epoch_observation, active);
+        assert!(active.is_some());
+        let origin = inbox.sessions[session].current_execution_origin().unwrap();
+        assert_eq!(origin.intent, create);
+        assert!(
+            inbox.sessions[session].entries[entry]
+                .unload_resolution
+                .is_none()
+        );
+        let base = super::super::readiness::snapshot::base_snapshot(
+            &tx,
+            &journal.namespace,
+            &world,
+            &origin.intent,
+            &v3::context(),
+        )
+        .unwrap();
+        let native = base.view.native.unwrap();
+        assert_eq!(native.phase, core::Phase::Starting);
+        assert_eq!(native.current_operation.unwrap().id, local.operation);
+        assert_eq!(
+            native.current_operation.unwrap().kind,
+            core::OperationKind::Create
+        );
+        assert_eq!(
+            native.current_operation.unwrap().status,
+            core::OperationStatus::Pending
+        );
+        assert!(!native.has_completed_original_execution(local));
+        assert!(
+            full::continued_ready_records::<Evidence>(
+                &tx,
+                &world,
+                &journal.namespace,
+                local,
+                &native
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            snapshot::current::<Evidence>(
+                &tx,
+                &journal.namespace,
+                &request,
+                10,
+                snapshot::CurrentSource {
+                    world: &world,
+                    inbox: &inbox,
+                    limits: &sources.config,
+                    active: active.as_ref(),
+                }
+            ),
+            Err(JournalError::UnresolvedAction)
+        ));
+    }
+    assert!(matches!(
+        journal.prepare_lifecycle_source_work::<Evidence>(
+            &request,
+            &v3::context(),
+            10,
+            &mut NeverCrash
+        ),
+        Err(JournalError::UnresolvedAction)
+    ));
+    drop(journal);
+    let journal = v3::open(&path);
+    assert_eq!(journal.world().unwrap(), before);
+    assert!(
+        journal
+            .lifecycle_source_work(&v3::config().node)
+            .unwrap()
+            .is_empty()
+    );
+}

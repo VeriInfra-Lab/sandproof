@@ -1,0 +1,48 @@
+import PendingParentCase
+import CompletionParent
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+
+/-- The arbitrary non-Pause branch in the actual parent. Its completion
+condition is supplied by the installed original native method and its contract. -/
+theorem incomplete_non_pause (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) :
+    letI : Representations := types r
+    letI : ParentCalls := calls r c ops a other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection) (op : NativeReadiness.Operation),
+      ¬ NativeReadiness.CompletedOriginal (NativeCompletion.snapshot (r := base r) rd.native)
+        (NativeCompletion.binding (r := base r) rd.localValue) →
+      rd.native.current_operation = some op → op.kind ≠ .Pause →
+      ParentCalls.transactionConnection tx = .ok conn → Errors.NoQuestion h s tx ns intent now input .UnresolvedAction := by
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  intro E h s tx ns intent now input rd conn op incomplete found kind deref
+  have gate : ParentCalls.hasCompletedOriginalExecution rd.native rd.localValue = .ok false := by
+    simpa [incomplete] using NativeCompletion.installed_contract (base r) (withReader r c ops a other) rd.native rd.localValue
+  exact Errors.continued_absent_skips_question ⟨rd, conn, gate, deref⟩
+    (non_pause_returns_none r c ops a other h s conn input.world ns rd.localValue rd.native op found kind)
+
+theorem pending_correct (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) : PendingContract r c ops a other := by
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  have gate := (NativeCompletion.installed_examples (base r) (withReader r c ops a other)).2.2
+  refine ⟨gate, ?_⟩
+  intro E h s tx ns intent now input rd conn native binding deref
+  have empty : ParentCalls.readContinuedRecords h s conn input.world ns rd.localValue rd.native = .ok (.Ok none) := by
+    rw [native]
+    exact pending_reader r c ops a other h s conn input.world ns rd.localValue
+  refine ⟨empty, Errors.continued_absent_skips_question ⟨rd, conn, ?_, deref⟩ empty⟩
+  rw [native, binding]
+  exact gate
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.incomplete_non_pause
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.pending_correct
