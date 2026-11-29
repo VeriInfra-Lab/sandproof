@@ -4,10 +4,10 @@ ning 和 msra 可从同一组公开 Git 对象构造指定 PR 的验收提交。
 
 ```bash
 pkg=verification/experiments/stage1-protocol/coordinator-revocation
-bash "$pkg/assemble-unload-candidate.sh" --through 1114 ../coordinator-proof
+bash "$pkg/assemble-unload-candidate.sh" --through 1115 ../coordinator-proof
 ```
 
-加上 `--with-watch` 可包含 [#1105 的 SQLite/watch 组件用例](https://github.com/VeriInfra-Lab/sandproof/pull/1105)。例如，要在另一目录重建同一阶段的 watch 候选，执行 `bash "$pkg/assemble-unload-candidate.sh" --through 1114 --with-watch ../coordinator-watch`。最后一个可选参数可以指定持有全部固定对象的本地 Git 仓库，供离线复演。
+加上 `--with-watch` 可包含 [#1105 的 SQLite/watch 组件用例](https://github.com/VeriInfra-Lab/sandproof/pull/1105)。例如，要在另一目录重建同一阶段的 watch 候选，执行 `bash "$pkg/assemble-unload-candidate.sh" --through 1115 --with-watch ../coordinator-watch`。最后一个可选参数可以指定持有全部固定对象的本地 Git 仓库，供离线复演。
 
 | `--through` | 包含的证明 | 证明候选 HEAD | 加 watch 的 HEAD |
 | --- | --- | --- | --- |
@@ -17,6 +17,7 @@ bash "$pkg/assemble-unload-candidate.sh" --through 1114 ../coordinator-proof
 | [1112](https://github.com/VeriInfra-Lab/sandproof/pull/1112) | 已收录 Destroy 重放的版本与定向撤销 | `7818bd16d654835a136542d177b7ac51302c8306` | `2d18bd8d06168e55a6035e3ec5d1817bdf15551b` |
 | [1113](https://github.com/VeriInfra-Lab/sandproof/pull/1113) | 首次 Destroy 遇到同一沙箱的释放中槽时先拒绝，协调器选择无撤销 | `e2fabe52a483fb2743e2e5d7e024b8b4450ef5e7` | `49b6b976a2e8f7a513ccfccca6a7934bf0c2181c` |
 | [1114](https://github.com/VeriInfra-Lab/sandproof/pull/1114) | Destroy 通过释放守卫后的会话准入、Conflict 首拒绝及终止后操作号的边界 | `675afdb2d0c8eebe7445369c10bfc31ba6c62061` | `2115b2c6e131150050932542b787af209d634cda` |
+| [1115](https://github.com/VeriInfra-Lab/sandproof/pull/1115) | 无会话 Destroy 的终态录入、保存拒绝与同一父事务的公开提交 | `f944653994f5cb1c192c31d2dff877a764fd01f7` | `c16499adac14b139b0fb3c3666a1041c13609371` |
 
 `bash "$pkg/assemble-unload-candidate.sh" --list` 列出各候选的完整提交和文件树。脚本从 `integration@1f0f1b7e` 开始，按选定阶段应用固定提交和登记补丁，逐阶段核对树、父提交生成的提交号和 Stage1 冻结清单。最后，Stage1 原归档读取器核对实际文件的内容、类型和可执行位，留下干净的 detached HEAD。组装失败时保留现场。[组装脚本](assemble-unload-candidate.sh)
 
@@ -42,6 +43,6 @@ bash scripts/python-entry.sh -B "$pkg/unload_input_impact.py" --digest-provider-
 git -C ../unload-proof apply --check "$patch"
 ```
 
-补丁供主控独立试装。两个 #1107 候选试装后，默认登记的下一处拒绝为 `inbox-entry-validation` 对生产协调器 `lifecycle_intent.rs` 的来源登记。较晚三个阶段使用各自的登记字节，导出命令对它们退出 2。正式来源准入、同候选的完整形式结果、ning 原生回执和网关实机各按原入口收取。
+补丁供主控独立试装。两个 #1107 候选试装后，默认登记的下一处拒绝为 `inbox-entry-validation` 对生产协调器 `lifecycle_intent.rs` 的来源登记。后续阶段使用各自的登记字节，导出命令对它们退出 2。正式来源准入、同候选的完整形式结果、ning 原生回执和网关实机各按原入口收取。
 
 如果主控采纳 `inbox-load/inventory.json`，Create 组件还有三处 `providers` 引用须按顺序复核。先在 [create-load-capacity](../create-load-capacity/support.py) 核对 `inbox-load`，再在 [create-high-water](../create-high-water/support.py) 核对新采纳的 `create-load-capacity` 和同一份 `inbox-load`。这两个组件的原生及形式入口均调用各自的 `support.inventory()`。
