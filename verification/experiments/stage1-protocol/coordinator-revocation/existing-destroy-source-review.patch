@@ -1,0 +1,384 @@
+From 8192200945533d51c65ad135ca24aaca05a4f9b6 Mon Sep 17 00:00:00 2001
+From: Sandproof candidate assembly <assembly@sandproof.invalid>
+Date: Sun, 29 Nov 2026 03:30:00 +0000
+Subject: [PATCH 1/4] Recheck digest inputs on the existing-session Destroy
+ candidate
+
+
+diff --git a/verification/experiments/stage1-protocol/digest-uses/inventory.json b/verification/experiments/stage1-protocol/digest-uses/inventory.json
+index 3f9c32c3b80a2624037d3fd5530982b29e6fb111..a6c84bf58b6c9de654380ef42164e4ecb567e68b 100644
+--- a/verification/experiments/stage1-protocol/digest-uses/inventory.json
++++ b/verification/experiments/stage1-protocol/digest-uses/inventory.json
+@@ -27,3 +27,3 @@
+     "verification/experiments/stage1-protocol/inbox-load/formal.py": "ed5b3bc7e4b93d7a0acdbd7e9dca40522c36dce0d088ef82becf42527b162e92",
+-    "verification/experiments/stage1-protocol/registered.py": "a452868cbfdaf80e212c9f165b87edcc72aa6a47d86e8516963daa3a1b636f5c",
++    "verification/experiments/stage1-protocol/registered.py": "b95f2e0b0fc45a1552032f25119b9b6178176849ff467355a9c90169f0e885c6",
+     "verification/experiments/stage1-protocol/serde-binding/binding.py": "2b73a06aa372aa09cedc19e13a043a60ed1e5768937093cbb572d6871fdeb013",
+
+From b19d7ff5427517ae516ea7fb66c4184609b464a0 Mon Sep 17 00:00:00 2001
+From: Sandproof candidate assembly <assembly@sandproof.invalid>
+Date: Sun, 29 Nov 2026 03:38:00 +0000
+Subject: [PATCH 2/4] Recheck lifetimes and lineage on the existing-session
+ Destroy trial
+
+
+diff --git a/verification/experiments/stage1-protocol/inbox-lifetimes/inventory.json b/verification/experiments/stage1-protocol/inbox-lifetimes/inventory.json
+index 24285e6f57169e533785ad5a1812b3eca796a8b8..7ee26a6ed27e7e04b9af61b347a3b1879cd9844f 100644
+--- a/verification/experiments/stage1-protocol/inbox-lifetimes/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-lifetimes/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-lineage/inventory.json b/verification/experiments/stage1-protocol/inbox-lineage/inventory.json
+index 05a1002e8916e304dcf0a3809dddde2524407e5d..4651d65641e4b3d7237c485f25be8ce1413f35e9 100644
+--- a/verification/experiments/stage1-protocol/inbox-lineage/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-lineage/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
+index fff798b1edfbe4cc7d10c130df6ea5a316be6d4a..d4c73edac8dbce9fcea0da521b6b2e4427dc65ba 100644
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -485,3 +485,3 @@ e81f6f84666927318f90336e623b96ef9ebda40e8e494b67c29a1a2d769c07f0  verification/e
+ db1aeb51c787d1d79f835193ff7e3711026920757d1dad913897ff4ec0cad11e  verification/experiments/stage1-protocol/inbox-lifetimes/formal.py
+-c451defac3ab518336e92041bf00b1b70188c367d68d68ba5ca9028c78016116  verification/experiments/stage1-protocol/inbox-lifetimes/inventory.json
++625decb7f28f9c43415deac365b6d73b607ec0c560873e6d2057715df2242d29  verification/experiments/stage1-protocol/inbox-lifetimes/inventory.json
+ 5c0b21e980d4c8028eb8e4910d5ad0a9810271d8a631147cd981a274b8650547  verification/experiments/stage1-protocol/inbox-lifetimes/library_binding.py
+@@ -507,3 +507,3 @@ b539ddcce079e26a696e98bb107c2c0273df3998b9884a68160add3ec9e7f335  verification/e
+ d40ec926ed1ca2fa3effc97b3daa746edd2890963b382b1ae7fe4945aec13f81  verification/experiments/stage1-protocol/inbox-lineage/formal.py
+-abde986543314a7d5b69d94a64688662a9a804a4f287719797da4f76290c0ca4  verification/experiments/stage1-protocol/inbox-lineage/inventory.json
++9c95b61f7903f57c8525efa9f288886f6ee9cd79ac57d776e7afd4c15fdc32db  verification/experiments/stage1-protocol/inbox-lineage/inventory.json
+ 6ba35d7567a67ad79720ddd1babd2d685cc6b50a655df804eb47684f1dc26c86  verification/experiments/stage1-protocol/inbox-lineage/library_binding.py
+
+From 7b410510662b06969c2b5ef2e1afa7663e408c6b Mon Sep 17 00:00:00 2001
+From: Sandproof candidate assembly <assembly@sandproof.invalid>
+Date: Sun, 29 Nov 2026 04:04:00 +0000
+Subject: [PATCH 3/4] Rehearse coordinator input registration across the
+ existing-session candidate
+
+
+diff --git a/verification/experiments/stage1-protocol/inbox-load/inventory.json b/verification/experiments/stage1-protocol/inbox-load/inventory.json
+index b3836f6f459c9efd9007a6e4bcc6cc589800ec92..301c7bd1a955b80caad8fd181a23c83026db2911 100644
+--- a/verification/experiments/stage1-protocol/inbox-load/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-load/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-origin-selection/inventory.json b/verification/experiments/stage1-protocol/inbox-origin-selection/inventory.json
+index 05ccb354ec02089c5a821a4dc1c23e9ffbfb99b8..d0d65d905f9136adaa6f9ad4307a189e151b1a8b 100644
+--- a/verification/experiments/stage1-protocol/inbox-origin-selection/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-origin-selection/inventory.json
+@@ -80,3 +80,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-position/inventory.json b/verification/experiments/stage1-protocol/inbox-position/inventory.json
+index d035556544253bc0aa2113280be3cf463162f68e..ea8dee2622a62b5832bda0c613c20f9578ff3ea4 100644
+--- a/verification/experiments/stage1-protocol/inbox-position/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-position/inventory.json
+@@ -77,3 +77,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-record-validation/inventory.json b/verification/experiments/stage1-protocol/inbox-record-validation/inventory.json
+index 9e4d936a69bd09649c42a5626ae4741628776c91..a2724fc68afb5ab49789b26f9ec01be80489717a 100644
+--- a/verification/experiments/stage1-protocol/inbox-record-validation/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-record-validation/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-record/inventory.json b/verification/experiments/stage1-protocol/inbox-record/inventory.json
+index a26e5071125001b120629061e5d8617e49319545..802b21918913e69afe1606501b1e41a42016e86f 100644
+--- a/verification/experiments/stage1-protocol/inbox-record/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-record/inventory.json
+@@ -84,3 +84,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-renewal-session/inventory.json b/verification/experiments/stage1-protocol/inbox-renewal-session/inventory.json
+index 43a4e4a4a6380227e816424abdf1c83e479ec748..3838b3f357fe33a01808bd525f93d9512f9f6244 100644
+--- a/verification/experiments/stage1-protocol/inbox-renewal-session/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-renewal-session/inventory.json
+@@ -144,3 +144,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-retained/inventory.json b/verification/experiments/stage1-protocol/inbox-retained/inventory.json
+index 9bd12579b5465e6dce97f3885b7c691ea872a7b5..2740e41cb14a0f3a537ad8248ea485e340957ca4 100644
+--- a/verification/experiments/stage1-protocol/inbox-retained/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-retained/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-retired-identities/inventory.json b/verification/experiments/stage1-protocol/inbox-retired-identities/inventory.json
+index e9892395e0350f0f5ffc4ff58ce80c4ce52cdfea..74f4bba14942016c41f340dd62c46e6fe28e3ed0 100644
+--- a/verification/experiments/stage1-protocol/inbox-retired-identities/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-retired-identities/inventory.json
+@@ -80,3 +80,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-save/inventory.json b/verification/experiments/stage1-protocol/inbox-save/inventory.json
+index 7e9e51c922ed84b3dd5f798890f7c8cb3e0cc380..fee772d1ffd1e8350707ef6fef29b9e1a14965ac 100644
+--- a/verification/experiments/stage1-protocol/inbox-save/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-save/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-state/inventory.json b/verification/experiments/stage1-protocol/inbox-state/inventory.json
+index 570d84bf46fa50901941c5867f832b9c70dd07ef..46238e0987ddca1adf3ab4372c60f271b88740b1 100644
+--- a/verification/experiments/stage1-protocol/inbox-state/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-state/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-unload-resolution/inventory.json b/verification/experiments/stage1-protocol/inbox-unload-resolution/inventory.json
+index 5a4659bdc9361a9e368c1525bab6520edd302f12..3ca8b84b83b87ed209971154d9162ef3c9c1cbf7 100644
+--- a/verification/experiments/stage1-protocol/inbox-unload-resolution/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-unload-resolution/inventory.json
+@@ -117,3 +117,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/inbox-validation/inventory.json b/verification/experiments/stage1-protocol/inbox-validation/inventory.json
+index 07a46d5b4e59737f136fc57a8499175b492e3dd5..d8e86b6f77393f8f4afe600603994ed750d897ea 100644
+--- a/verification/experiments/stage1-protocol/inbox-validation/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-validation/inventory.json
+@@ -78,3 +78,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/native-retirement/inventory.json b/verification/experiments/stage1-protocol/native-retirement/inventory.json
+index 7becdf55b76bbfc008f84a0ca1a9ad5e69e78cef..3c62a9d02b11abf4d9c928fbd2128f0629040c12 100644
+--- a/verification/experiments/stage1-protocol/native-retirement/inventory.json
++++ b/verification/experiments/stage1-protocol/native-retirement/inventory.json
+@@ -79,3 +79,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/protocol-record/inventory.json b/verification/experiments/stage1-protocol/protocol-record/inventory.json
+index 5d51fc85f5c4b58f565318a7d9792d50de47e76c..a74fe2edcbad54105b6fdf5813fb899ea5a51fd4 100644
+--- a/verification/experiments/stage1-protocol/protocol-record/inventory.json
++++ b/verification/experiments/stage1-protocol/protocol-record/inventory.json
+@@ -72,3 +72,3 @@
+     "controller-service/src/application/coordinator/lifecycle_continued_exit.rs": "8bd1986a603a971b78a057385cf28f6f27e4ed2a36c12016c7c1fe58faa51e26",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/lifecycle_material_retirement.rs": "e802c63b2a1eeba4c168d5faa4b7c46a0e80bac72fb7787cfd18858b3e1ffa5e",
+diff --git a/verification/experiments/stage1-protocol/retention-lane/inventory.json b/verification/experiments/stage1-protocol/retention-lane/inventory.json
+index 66681408af8f35af8785d5ba029ced221282e0f8..bc4226cc2cc5775595471de6fca21489927f0e5f 100644
+--- a/verification/experiments/stage1-protocol/retention-lane/inventory.json
++++ b/verification/experiments/stage1-protocol/retention-lane/inventory.json
+@@ -79,3 +79,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/session-shape/inventory.json b/verification/experiments/stage1-protocol/session-shape/inventory.json
+index bb56a45f9a6849c532654116013741a91a15aa21..5c77f83ec4a92184152aed560b48f7e3dedd156f 100644
+--- a/verification/experiments/stage1-protocol/session-shape/inventory.json
++++ b/verification/experiments/stage1-protocol/session-shape/inventory.json
+@@ -79,3 +79,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/experiments/stage1-protocol/terminal-binding/inventory.json b/verification/experiments/stage1-protocol/terminal-binding/inventory.json
+index 366143138ecd797c5a3d4aa5a9a0dbd2e3d40264..19d82e09382a599bb77e735c0589ae20c4f5942e 100644
+--- a/verification/experiments/stage1-protocol/terminal-binding/inventory.json
++++ b/verification/experiments/stage1-protocol/terminal-binding/inventory.json
+@@ -79,3 +79,3 @@
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
+index d4c73edac8dbce9fcea0da521b6b2e4427dc65ba..0a63f29cbfe5939135e249d6561765369f2312df 100644
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -553,3 +553,3 @@ ed5b3bc7e4b93d7a0acdbd7e9dca40522c36dce0d088ef82becf42527b162e92  verification/e
+ 895df96182beaaad2211e76585263877ae9adc7189fdbac13ca03e6125a0f76e  verification/experiments/stage1-protocol/inbox-load/generic-root.rs.in
+-e3bf8c163a13169892dda07687e8fc07b33f37122a912970e8ed740a19f08b60  verification/experiments/stage1-protocol/inbox-load/inventory.json
++00b41504e3c6c2565ef60fc1c5620aed533eafbdb19bd8f6398cf52f25c16557  verification/experiments/stage1-protocol/inbox-load/inventory.json
+ d64bbf1edef22226bddf91f3f9863e34abcfcca0b865eb6e8ef486ed4d8cee2a  verification/experiments/stage1-protocol/inbox-load/mutations.py
+@@ -593,3 +593,3 @@ e044362f15167157d7bdfbeb1785be4443595247491f0747174a9bb9a71e1f05  verification/e
+ 105bbbebb86b5eade2a3f390bd3a825e8be0139267f588952b75e65f17987788  verification/experiments/stage1-protocol/inbox-origin-selection/formal.py
+-21a682687255f58a1d78ff87b0f554fa891673e9487c1b9022eadc120dda774b  verification/experiments/stage1-protocol/inbox-origin-selection/inventory.json
++c8717b4c54ef5afbf4651a209d35587da15cd7af2992afa2f61a9d51df5a181e  verification/experiments/stage1-protocol/inbox-origin-selection/inventory.json
+ 4b4b0aa7bb58eac08888bed56afa6a089f66a54bfa61c673474e7025338c88ce  verification/experiments/stage1-protocol/inbox-origin-selection/library-sources.json
+@@ -614,3 +614,3 @@ e52da923f1808df6151fe0f5331699549af2ad56bb488169d67cd71d2d5174ed  verification/e
+ 71e25154864152fdc6f8a424f96713104d2392db79d3d78d75874492cb1e5c53  verification/experiments/stage1-protocol/inbox-position/formal.py
+-8de2f2a34b6146392389c61a9ebc726d5be6ebaf3458d27d41d48cad2450961e  verification/experiments/stage1-protocol/inbox-position/inventory.json
++d808844e7bd094f9933121668156e6b7c1a7577a0f95c12a6a1f9dfdec702f52  verification/experiments/stage1-protocol/inbox-position/inventory.json
+ 2f70c09817fa24af18201ad2db62a791ea7383688955cee27df1c3519a23be99  verification/experiments/stage1-protocol/inbox-position/native.py
+@@ -639,3 +639,3 @@ d6ee11e7fd26b68cb776b750dada47a971eef1004ffe3c0045eb335c951305ee  verification/e
+ 604111e6894200691627fea76a82f295634c888dbb74458ea851ba5928579bad  verification/experiments/stage1-protocol/inbox-record-validation/formal.py
+-c76125eb456edf88d127a576786d7ba6b63bcb1602db39f556c7dda7af436abe  verification/experiments/stage1-protocol/inbox-record-validation/inventory.json
++f6648bb97e91b858134f9f8dc9a598ffd47688dd1b90d3a558bf11ede02a3432  verification/experiments/stage1-protocol/inbox-record-validation/inventory.json
+ 876a4cbbc5e6d24e8b56d150e80a0fe4a5402946fe4b2d801592f32b0073540b  verification/experiments/stage1-protocol/inbox-record-validation/native.py
+@@ -665,3 +665,3 @@ bfa99b4e767222d1385bbdec1639f257f297dbacbb4f7adac12094d43a394679  verification/e
+ 388159ed9d94d410fc90271c03e69276d50221c41379f39e66d4912972ba2f0e  verification/experiments/stage1-protocol/inbox-record/formal.py
+-88af01fc75ab636705b8fe25dc2802a431fb8f5115a0738a4488d758415327b8  verification/experiments/stage1-protocol/inbox-record/inventory.json
++afd8a8894406cbe3062f0740780c291a2339e6acac19cb3a81b3a1211c03e52c  verification/experiments/stage1-protocol/inbox-record/inventory.json
+ 5979b781630c4ae9a4ecf120d135352309868d97aa117a928d870ef7457136c3  verification/experiments/stage1-protocol/inbox-record/lib.rs
+@@ -701,3 +701,3 @@ fedadf644ab42bbbebee2be6530ee0a5ac81a17e8418cbbbc5856ebaf25245d4  verification/e
+ f642b9b536ac3b1fab0000cd3b356dbd98b3e59cc8682d48ee02032596d4aa8f  verification/experiments/stage1-protocol/inbox-renewal-session/generic-root.rs.in
+-4b5c3ee811ee84fca069c8d329fa9ec704a3f0d062831c08da039db272dcf3ec  verification/experiments/stage1-protocol/inbox-renewal-session/inventory.json
++0324982fa7f421724eaa7b43958933696e1998b3e16546e6b6f0fedbd7fe3561  verification/experiments/stage1-protocol/inbox-renewal-session/inventory.json
+ 78f2431b11474b496e3f9bbe9f55601bca543f38c7de7b13972498253681d7ea  verification/experiments/stage1-protocol/inbox-renewal-session/library_binding.py
+@@ -719,3 +719,3 @@ ee990befbd4ab15385e32b5be61632db96e2f967950225e02c2ab1a5d9e80b71  verification/e
+ 6c549bda140635712d717034460009d4def9cb735ffcaf87f4ed049ab1fee1e3  verification/experiments/stage1-protocol/inbox-retained/formal.py
+-1623168746b99aedb58719bbaf4072fae0d97e22e911e4098854ce1d7ffe3f61  verification/experiments/stage1-protocol/inbox-retained/inventory.json
++8e2ad0652c01e8462280d764d49d2bdad6adb61751da8735621f8481305f8bc3  verification/experiments/stage1-protocol/inbox-retained/inventory.json
+ 7855ee98f94549b39e49b39cfd1b21e03a9c4f9ef7ede0997b2303d545d4d23b  verification/experiments/stage1-protocol/inbox-retained/native.py
+@@ -738,3 +738,3 @@ ef67f67d33c2864df85f9165d35534a0334a75a34c6f06ab94096ac41811ca02  verification/e
+ 4f28625c9312f62111a26a1dd9d7f1a7755b9299657bac7e885a28f35fdc1a30  verification/experiments/stage1-protocol/inbox-retired-identities/formal.py
+-a9bead84f6bacb94b3ae457ab3f2dcc5942d380738325066d968dfb3a49173b8  verification/experiments/stage1-protocol/inbox-retired-identities/inventory.json
++4e7d82f18223b9a8910ddfa8b0914fc336fc1b280a7e24d41009d3f72be322b2  verification/experiments/stage1-protocol/inbox-retired-identities/inventory.json
+ 90664021b46e2d014a378f1ae88057943c655b505fc87a2819b120bdd5a2248a  verification/experiments/stage1-protocol/inbox-retired-identities/library-sources.json
+@@ -762,3 +762,3 @@ e990282f71552acef72050cabaf37ffbdbe4d04803d5e700e73498240fdb9e4a  verification/e
+ 67d95713861120e3a063079e2037876f9caf94247a958cee87a4c92ef21c2be4  verification/experiments/stage1-protocol/inbox-save/generic-root.rs.in
+-5361825159b76f75180c45b6d6e41f4db025cb6b1a5bfc3ddb896c28e8c29310  verification/experiments/stage1-protocol/inbox-save/inventory.json
++4ec30b844e5aa5f297f67ea1f4a4dd1f86f5877543644ed2db49a334b10429cd  verification/experiments/stage1-protocol/inbox-save/inventory.json
+ e0984dbbdcbd312b69e60b2011430c9eeeba4b4bd9eee9edfc010ffd770b8b2e  verification/experiments/stage1-protocol/inbox-save/library_binding.py
+@@ -780,3 +780,3 @@ d5a228299d3c1f940f1eae28faa44a03a3956b40c773e4972c6d3f71e336889c  verification/e
+ 2dae55121d206c5613c50b2565caba7431387e196fb5a3d6dc8cf027f1f84073  verification/experiments/stage1-protocol/inbox-state/formal.py
+-5dd6e7a7678a52f7f3ae6a08df36c2400de5c218af9c554e456c93eb972ee84b  verification/experiments/stage1-protocol/inbox-state/inventory.json
++b8d5078d536773932f0aa1bfecc1c90e8db25766c0d2900f5a7374742a822a3c  verification/experiments/stage1-protocol/inbox-state/inventory.json
+ ae0dc133e0c7e16020898a29729ad4201e221f11cb70f4a60c6ad862d7d31ca2  verification/experiments/stage1-protocol/inbox-state/native.py
+@@ -801,3 +801,3 @@ c363d90d13fc4cd9fa92e18b73737f573af5fb668eed30533556405e3071cb3a  verification/e
+ 4c47c8bd66c5b59f822882301d87f0386570580aa2108a1eb49714471ffd696f  verification/experiments/stage1-protocol/inbox-unload-resolution/generic-root.rs.in
+-026e6040fe53ff38006ed069c09b48d64d80d507112c0aa541b1a37d9289ce3f  verification/experiments/stage1-protocol/inbox-unload-resolution/inventory.json
++67f76bcc34bdba8a9faed833ed1b4a0d9020b46c4b417af698e86aa5ec73db6f  verification/experiments/stage1-protocol/inbox-unload-resolution/inventory.json
+ d2694acb9befbc3a27c4771b7a4f0455005412d799116f3f12e198812b90510a  verification/experiments/stage1-protocol/inbox-unload-resolution/library_binding.py
+@@ -850,3 +850,3 @@ c720f9702b17a1983503c4c277ec66f3bcc63f8a3398dd2e45d34b64fb7abe32  verification/e
+ 5cc9d0b47a0de88b645f79e033b06de03d9890c95bcea9b8a0c3f5dd5460ad54  verification/experiments/stage1-protocol/inbox-validation/generic-root.rs.in
+-92b7e920160bc22b13fb8697b05ac588061f14aaf1ce26aaffac00222ad8d54f  verification/experiments/stage1-protocol/inbox-validation/inventory.json
++f481fa157c6f07258a85ba566195249d20d58bacd50812b274bc39e7e8e381e9  verification/experiments/stage1-protocol/inbox-validation/inventory.json
+ b0d074e4be4577a5a6f83beb11dbe297faa9831fffd66cbc6a615fef00f8622c  verification/experiments/stage1-protocol/inbox-validation/library_binding.py
+@@ -897,3 +897,3 @@ b6ea9ab147a2f2e61b6d8e79d0eb9d6132610c1c25e104d398dad45817bdadb7  verification/e
+ 50cbb709aad5426482a49ec1f7de5393a1c5c3069ebba7c1bc9efe1560399ad5  verification/experiments/stage1-protocol/native-retirement/generic-root.rs.in
+-e79f80ec257d67c8c6bfad6e7a2c9fbc2c1429f24eb7fa5e34ac2c2548dcc0b9  verification/experiments/stage1-protocol/native-retirement/inventory.json
++62db7d29d04ff566f75eb507d0798c4f06dc54cf1f3b7975055b21f9d88f7bf8  verification/experiments/stage1-protocol/native-retirement/inventory.json
+ a297757ec0f6b7ea72463e9fa5661e251a64f97dc5a512a8e1e458d20c646f20  verification/experiments/stage1-protocol/native-retirement/library_binding.py
+@@ -936,3 +936,3 @@ b99e41ddf8777effe8089861034ee4d2eaf4f1b843cdb83b2b183e879a11abcf  verification/e
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+-1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
++8ebe8edf682c983bce8e9aa3c65080c3885bc140cf725ed16895dd33839740cb  verification/experiments/stage1-protocol/protocol-record/inventory.json
+ b95f2e0b0fc45a1552032f25119b9b6178176849ff467355a9c90169f0e885c6  verification/experiments/stage1-protocol/registered.py
+@@ -995,3 +995,3 @@ a18494222b97270a727e94e97e50bf7b14c076ba8abca17dd73ed7b073db2849  verification/e
+ 6309818c534c6c20591a07c5dcb7801936337cba33841e002ac6501107bf3775  verification/experiments/stage1-protocol/retention-lane/generic-root.rs.in
+-837cf30c48494de79cb59dcb0c401011370b8664b3edc8a0b19d67529dcd792d  verification/experiments/stage1-protocol/retention-lane/inventory.json
++ccb7b7c5d8fc7cccd3068088350d3dbd176cc1a422562bbc58a844f2e6a71f6a  verification/experiments/stage1-protocol/retention-lane/inventory.json
+ 715ca8d1f7ac9d9fa58ace9d95c65bb9ebda729d683f8805c653f08928d31f73  verification/experiments/stage1-protocol/retention-lane/library_binding.py
+@@ -1043,3 +1043,3 @@ da240e6208e6c6f0b92289194387f64e03c2dbb8ddaa6935c0bea9184b45f04e  verification/e
+ eaa1d03f100bc4726057121354d72e19d9ce9c665d8f74fe435b1ff680e2d226  verification/experiments/stage1-protocol/session-shape/generic-root.rs.in
+-b35d9538ac0d75eea9d777d091479651e9bf7a608cc4b143d29ba6daa53a32dd  verification/experiments/stage1-protocol/session-shape/inventory.json
++f43a91bc6f1a2b285e7e80a417bc003462fe0c5400081f8d77895ff6d0799539  verification/experiments/stage1-protocol/session-shape/inventory.json
+ 01673e8628c0bddf0dbddb36f7e7113d3fa0c0bd3a64326482b52cb9c61aa982  verification/experiments/stage1-protocol/session-shape/library_binding.py
+@@ -1066,3 +1066,3 @@ dad609440c6290609ca9dcde3d241af48b2aee328c978bd173a8e901e52fda78  verification/e
+ 2f60f52ed6e5d44ef557081d9fefd99a3dcc68e68b6c36c06d9b6c6fdbae5ec4  verification/experiments/stage1-protocol/terminal-binding/formal.py
+-e3eb35a40d563a8c3037582cb8482d4efa4477995b74655b53907771681656fe  verification/experiments/stage1-protocol/terminal-binding/inventory.json
++5c948bbf1580d0e84fb9e3e65a2a0ad0da835edd7d8658dbd9632938d45123e7  verification/experiments/stage1-protocol/terminal-binding/inventory.json
+ 96f19204f7018674599cbd9752f546f5bcb92dafb6e3fd99b0e7a2d19637d537  verification/experiments/stage1-protocol/terminal-binding/native.py
+
+From 40bc2b1d06f84b6b4eec797f46e499a9a0304bb2 Mon Sep 17 00:00:00 2001
+From: Sandproof candidate assembly <assembly@sandproof.invalid>
+Date: Sun, 29 Nov 2026 04:14:00 +0000
+Subject: [PATCH 4/4] Rehearse remaining V3 provider declarations on the fixed
+ existing-session candidate
+
+
+diff --git a/verification/experiments/stage1-protocol/record-reply/inventory.json b/verification/experiments/stage1-protocol/record-reply/inventory.json
+index 9577d2b2da0d83111b1c4e71fd87d56e9745d7a4..bcd1a3702b596dfc68aa629ffd62140cadc304b3 100644
+--- a/verification/experiments/stage1-protocol/record-reply/inventory.json
++++ b/verification/experiments/stage1-protocol/record-reply/inventory.json
+@@ -76,3 +76,3 @@
+     "verification/experiments/stage1-protocol/formal_runtime.py": "3bdac2c82f25392752199c467935e95026c1d34214f9e10adb3b5afceb544bbf",
+-    "verification/experiments/stage1-protocol/registered.py": "0994ac7f02a522a58365c772e82675bbf94e0a0eabb0d901e3c39574898d6234",
++    "verification/experiments/stage1-protocol/registered.py": "b95f2e0b0fc45a1552032f25119b9b6178176849ff467355a9c90169f0e885c6",
+     "verification/experiments/stage1-protocol/schema-leaves/formal.py": "f89e407b5623f3e50dc5eef1760f5ffd3889f4320032fd42acc1fe3a47f5b42d",
+diff --git a/verification/experiments/stage1-protocol/standard-blob/inventory.json b/verification/experiments/stage1-protocol/standard-blob/inventory.json
+index a078fa8af1b5a70d01551bd11f9f8c8c6ab7da53..4475c8d81421c8e2a13770df108ddbd17b7472e7 100644
+--- a/verification/experiments/stage1-protocol/standard-blob/inventory.json
++++ b/verification/experiments/stage1-protocol/standard-blob/inventory.json
+@@ -155,3 +155,3 @@
+     "verification/experiments/stage1-protocol/formal.py": "59878b437b00bf4e2e36c32b315482e87147cf4f9255bebffbcf4a726697cc6d",
+-    "verification/experiments/stage1-protocol/registered.py": "0994ac7f02a522a58365c772e82675bbf94e0a0eabb0d901e3c39574898d6234",
++    "verification/experiments/stage1-protocol/registered.py": "b95f2e0b0fc45a1552032f25119b9b6178176849ff467355a9c90169f0e885c6",
+     "verification/experiments/stage1-protocol/formal_runtime.py": "3bdac2c82f25392752199c467935e95026c1d34214f9e10adb3b5afceb544bbf",
+diff --git a/verification/experiments/stage1-protocol/standard-digest/inventory.json b/verification/experiments/stage1-protocol/standard-digest/inventory.json
+index 1334534dabbe107249b524a73e4ad6b3a1ca6610..7dc2649d2bd621033dd438202901f2048a8639d6 100644
+--- a/verification/experiments/stage1-protocol/standard-digest/inventory.json
++++ b/verification/experiments/stage1-protocol/standard-digest/inventory.json
+@@ -73,3 +73,3 @@
+     "verification/experiments/stage1-protocol/standard-blob/coverage-candidate.patch": "4f6b744ee0ec089140bd44e7f146cfcba158c276fee03f0f26b42254e77f8255",
+-    "verification/experiments/stage1-protocol/standard-blob/inventory.json": "fd338e388ff4a0dc5433113c94b372d01cd7d1a8e10f1084533326519d2e763c",
++    "verification/experiments/stage1-protocol/standard-blob/inventory.json": "55702ff26fadedc5e8779bb537d6833be623f65c6664808192733dea1437af87",
+     "verification/experiments/stage1-protocol/standard-blob/function-inventory.json": "c2944b1aa91d4cf243d9b0cec65c5f50e46d976857bff53e34a44712ea8528e5",
+@@ -86,3 +86,3 @@
+     "verification/experiments/stage1-protocol/formal.py": "59878b437b00bf4e2e36c32b315482e87147cf4f9255bebffbcf4a726697cc6d",
+-    "verification/experiments/stage1-protocol/registered.py": "0994ac7f02a522a58365c772e82675bbf94e0a0eabb0d901e3c39574898d6234",
++    "verification/experiments/stage1-protocol/registered.py": "b95f2e0b0fc45a1552032f25119b9b6178176849ff467355a9c90169f0e885c6",
+     "verification/experiments/stage1-protocol/formal_runtime.py": "3bdac2c82f25392752199c467935e95026c1d34214f9e10adb3b5afceb544bbf",
+diff --git a/verification/experiments/stage1-protocol/standard-save-digest/inventory.json b/verification/experiments/stage1-protocol/standard-save-digest/inventory.json
+index 701e9909752d80312f8dcb61d2fe3544c3f6cfa4..a35d22c1646cab5499f568132daf07fbf6339247 100644
+--- a/verification/experiments/stage1-protocol/standard-save-digest/inventory.json
++++ b/verification/experiments/stage1-protocol/standard-save-digest/inventory.json
+@@ -71,3 +71,3 @@
+     "controller-service/src/application/coordinator/lifecycle_continue.rs": "0f55c0237a27c8a1a19f592087690f7017210b61e880f901e82dd808d0f97213",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/lifecycle_material_retirement.rs": "e802c63b2a1eeba4c168d5faa4b7c46a0e80bac72fb7787cfd18858b3e1ffa5e",
+@@ -358,3 +358,3 @@
+     "verification/experiments/stage1-protocol/inbox-save/generic-root.rs.in": "67d95713861120e3a063079e2037876f9caf94247a958cee87a4c92ef21c2be4",
+-    "verification/experiments/stage1-protocol/inbox-save/inventory.json": "5361825159b76f75180c45b6d6e41f4db025cb6b1a5bfc3ddb896c28e8c29310",
++    "verification/experiments/stage1-protocol/inbox-save/inventory.json": "4ec30b844e5aa5f297f67ea1f4a4dd1f86f5877543644ed2db49a334b10429cd",
+     "verification/experiments/stage1-protocol/inbox-save/prepare.py": "5b15c65052643549533c20aab715e7ffcccb2caadbc2838cb201eb75dae28c3e",
+@@ -393,3 +393,3 @@
+     "verification/experiments/stage1-protocol/native-retirement/SavedProofs.lean.in": "b67e5157f81c7199331e41f70c4b93b239cf7e3ac079bc72a75a482d33271291",
+-    "verification/experiments/stage1-protocol/registered.py": "0994ac7f02a522a58365c772e82675bbf94e0a0eabb0d901e3c39574898d6234",
++    "verification/experiments/stage1-protocol/registered.py": "b95f2e0b0fc45a1552032f25119b9b6178176849ff467355a9c90169f0e885c6",
+     "verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in": "178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1",
+@@ -444,3 +444,3 @@
+     "verification/experiments/stage1-protocol/standard-blob/generated-index.json": "51f89c15d3d0a7d5c60fc064f7eddcaa4da1e9ea18fbf9c6d87107b05e5f68cd",
+-    "verification/experiments/stage1-protocol/standard-blob/inventory.json": "fd338e388ff4a0dc5433113c94b372d01cd7d1a8e10f1084533326519d2e763c",
++    "verification/experiments/stage1-protocol/standard-blob/inventory.json": "55702ff26fadedc5e8779bb537d6833be623f65c6664808192733dea1437af87",
+     "verification/experiments/stage1-protocol/standard-blob/materialization.json": "a58a2967346bc9d2aec5a27ccd80f592c3de0562b27f6d26c191dfe8a6434efe",
+@@ -478,3 +478,3 @@
+     "verification/experiments/stage1-protocol/standard-digest/generated-index.json": "d7b32014911db6138c62ea9fcd53ad42ed24ae7805f88e8cd4033dc206b850d6",
+-    "verification/experiments/stage1-protocol/standard-digest/inventory.json": "2c4f0761a5464513fedb41eb948b5f70e5360d26516b484a433ea2e018a27395",
++    "verification/experiments/stage1-protocol/standard-digest/inventory.json": "3b1b4364b5e420a52adccde88b45f47358be75a59483ac6d67056079e3cd65f0",
+     "verification/experiments/stage1-protocol/standard-digest/mutations.json": "9fcfe366b597a790115b836f4559b85d6f47571fc6bfe0b7b8309b27ade5ca00",
+diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
+index 0a63f29cbfe5939135e249d6561765369f2312df..febb4a53d68f1bec24feb8cbbdd9e73bcad89da5 100644
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -1054,3 +1054,3 @@ c4143909b118a5d1414448c98cfdd686e9bc82f3a4479650e9bf38c51f3c1d04  verification/e
+ fc5a3d135c5c994a66c97393aa279932dedee64cbf696627942d10a2734f5bff  verification/experiments/stage1-protocol/src/lib.rs
+-74f3fcf699f173e74ac49a262e30253f0c64e7f031b033d167ee5ed96e0dddb7  verification/experiments/stage1-protocol/standard-save-digest/inventory.json
++aaf02e3218b76fee80ee0323133fdfbd94d680bdc9cca3d22f443140fd7c9327  verification/experiments/stage1-protocol/standard-save-digest/inventory.json
+ e885cd2140cd0367c83eec0b856a18ff3a62cad887d262a21bbb9ca4311b20b0  verification/experiments/stage1-protocol/terminal-binding/README.md

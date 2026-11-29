@@ -54,6 +54,36 @@ bash "$pkg/check-coordinator-watch-candidate.sh" ../v3-1120 ../v3-1120-tests
 
 完整 Linux 普通检查、Stage1 原生套件和网关实机仍由 ning 在选定提交按原入口验收。
 
+## 复建 #1120 的来源登记候选
+
+从工具检出目录运行。组装脚本先建立 #1120 的干净候选，随后在这份独立检出上应用四个候选提交。四个提交的顺序和身份与证明机试装一致。主控可用它审查 24 份收件及协议组件输入清单和一份根冻结的候选差异。[来源登记候选补丁](existing-destroy-source-review.patch)
+
+```bash
+set -euo pipefail
+pkg=verification/experiments/stage1-protocol/coordinator-revocation
+candidate=../v3-1120-source-review
+bash "$pkg/assemble-unload-candidate.sh" --through 1120 --with-refusal-watch "$candidate"
+test "$(git -C "$candidate" rev-parse HEAD)" = e92d058de3deca268519742f7d204de35343be76
+GIT_COMMITTER_NAME='Sandproof candidate assembly' GIT_COMMITTER_EMAIL='assembly@sandproof.invalid' \
+  git -C "$candidate" -c core.hooksPath=/dev/null -c commit.gpgSign=false am \
+    --committer-date-is-author-date "$PWD/$pkg/existing-destroy-source-review.patch"
+test "$(git -C "$candidate" rev-parse HEAD)" = 40bc2b1d06f84b6b4eec797f46e499a9a0304bb2
+(
+  cd "$candidate"
+  bash scripts/python-entry.sh -B - <<'PY'
+import os
+from pathlib import Path
+from tools.ci_promotion_acceptance import check_stage1_inputs
+
+output = Path("../v3-1120-source-check").resolve()
+output.mkdir(mode=0o700)
+check_stage1_inputs(Path.cwd(), output, dict(os.environ))
+PY
+)
+```
+
+两个输出目录均须尚不存在。默认来源预检查验 1,106 项冻结、90 组内的 10,944 个引用，并执行四个额外的组件来源检查。原候选和试装候选的有限配置另有冻结差异，`protocol-convergence` 有 225 处，`create-delivery` 有 148 处。当前同提交完整普通检查、正式原生收据和组件形式复验须分别收取。正式验收候选由主控指定。
+
 ## 复核来源登记
 
 在持有工具的检出根目录执行以下命令。最后一个参数是待查候选的路径。
