@@ -1,0 +1,66 @@
+#[test]
+fn before_admission_unload_becomes_historical_when_destroy_is_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, _) = ready(&path);
+    let request = unload();
+    let context = v3::context();
+    journal
+        .close_lifecycle_unload_before_admission(&request, &context, 10, &mut NeverCrash)
+        .unwrap();
+    let read_entry = |journal: &ControllerJournal| {
+        let inbox = super::super::codec::load(&journal.journal.connection)
+            .unwrap()
+            .unwrap();
+        let (s, e) = inbox.find(&request).unwrap().unwrap();
+        (s, e, inbox.sessions[s].entries[e].clone())
+    };
+    let stored = read_entry(&journal);
+    assert!(
+        stored
+            .2
+            .unload_resolution
+            .as_ref()
+            .unwrap()
+            .before_admission()
+    );
+    let active = journal.lifecycle_work_state(&request, &context).unwrap();
+    assert_eq!(active.intent, request);
+    assert!(active.current && !active.terminal);
+    assert_eq!(
+        journal
+            .lifecycle_unload_before_admission_origin(&request, &context)
+            .unwrap(),
+        Some(v3::request())
+    );
+
+    let mut destroy = material_quota::next_unload(&request, 3);
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    journal
+        .record_lifecycle_intent(&destroy, &context, &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+
+    let journal = v3::open(&path);
+    assert_eq!(read_entry(&journal), stored);
+    let current = journal.lifecycle_work_state(&destroy, &context).unwrap();
+    let past = journal.lifecycle_work_state(&request, &context).unwrap();
+    assert_eq!(current.intent, destroy);
+    assert!(current.current && current.terminal);
+    assert_eq!(past.intent, request);
+    assert_eq!(
+        past.current_session_version,
+        current.current_session_version
+    );
+    assert!(past.terminal);
+    assert!(
+        !past.current,
+        "an earlier Unload cannot be the terminal current request"
+    );
+    assert_eq!(
+        journal
+            .lifecycle_unload_before_admission_origin(&request, &context)
+            .unwrap(),
+        None
+    );
+}

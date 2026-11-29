@@ -35,6 +35,22 @@
 
 选择函数复用首次 Unload 已登记的抽取。物化时核对生成文件标出的三份完整 Rust 源码、五个值类型的构造子及所有字段；还原既有视图的导入和命名空间后，整个函数文件与原抽取逐字节相同。原选择证明和算术支撑页直接进入同一工程。新增定理只引用这一份 Session、Entry 和 intent 类型。[原抽取及视图](../unload-base-provenance/README.md) · [原选择合同](../inbox-origin-selection/README.md)
 
+## 当前 Unload 与终态会话
+
+原收件校验要求终态会话在最大接受版本处含有 Destroy。条目版本严格递增，因此处于当前版本的条目就是该 Destroy。`loaded_terminal_current_is_destroy` 从原 `load_using` 成功、完整 intent 命中、同一位置的 `Inbox.state` 返回值出发，对任意同时为 current 和 terminal 的结果给出这个操作种类。版本允许有空洞。[版本扫描与终态字段](CurrentUnloadOrigin.lean.in)
+
+若同一条目保存了 BeforeAdmission，条目校验推出请求为 Unload。`loaded_before_admission_state_guard` 因此证明真实状态上的 `current && !terminal` 恰等于 `current`。查询仍须检查保存的 resolution、读取来源、复查事务身份和提交。`closed_unload_then_destroy` 给出两个具体收件值，其中同一个带标记的完整 Unload 都由原查找命中同一位置；当前标志从真变假，终态标志从假变真。[原状态和来源查询](../../../../controller-service/src/controller/lifecycle_inbox/unload_resolution.rs)
+
+ning 可在本 PR 的独立干净工作树运行 SQLite 见证。先用真实收件入口保存 BeforeAdmission，再登记 Destroy、重开库，并核对同一索引和原条目所有字段。原查询先返回完整 Create，后返回 None。错误对照复用已登记的 `always-current` 单处 Rust 改动，在同一个历史 Unload 断言处检验。证明端的读取器、数据库实测和后续宿主观察各有各的范围。[见证](terminal-native.rs.in) · [测试挂接](terminal-native-candidate.patch) · [原错误版定义](../inbox-state/prepare.py)
+
+```sh
+pkg=verification/experiments/stage1-protocol/before-admission-origin
+git apply --check "$pkg/terminal-native-candidate.patch"
+git apply "$pkg/terminal-native-candidate.patch"
+cargo test --locked --offline -p sandproof-controller-service --lib -- --exact \
+  controller::lifecycle_inbox::source_work::tests::before_admission_unload_becomes_historical_when_destroy_is_current
+```
+
 ## 复现
 
 在仓库根运行。各输出目录须是新目录。第一条从仓库内的既有事务视图、原组件和本包证明页重建本地导入闭包，输出逐文件摘要。
