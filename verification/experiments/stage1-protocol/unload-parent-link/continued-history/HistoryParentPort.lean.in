@@ -1,0 +1,90 @@
+import HistorySnapshot
+import ParentErrors
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent
+open SandproofUnloadFirstObservation
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+
+/-- Both original calls receive the same generated World and SQLite connection. -/
+@[reducible] def base (r : Representations) : Representations :=
+  {r with rusqlite_Connection := SandproofSqliteSession.Connection
+          sandbox_controller_core_model_World := SourceOrigin.World}
+
+@[reducible] def types (r : Representations) : Representations :=
+  NativeCompletion.representations (base r)
+
+/-- Host/Serde evidence and the unrelated error and successful-item payloads
+are ports. On an absent continuation each of the output maps is bypassed. -/
+structure Adapters (r : Representations) (c : SandproofUnloadContinuedReady.Representations) where
+  host {E : Type} : @host_contract.HostEvidence (types r) E →
+    @SandproofUnloadContinuedReady.host_contract.HostEvidence (reps c) E
+  serde {E : Type} : serde_core.de.DeserializeOwned E → SandproofUnloadContinuedReady.serde_core.de.DeserializeOwned E
+  work : @SandproofUnloadContinuedReady.capture.continuation.OriginalContinueWorkRequest (reps c) →
+    @capture.continuation.OriginalContinueWorkRequest (types r)
+  action : @SandproofUnloadContinuedReady.sandproof_protocol.WorkAction (reps c)
+      (@SandproofUnloadContinuedReady.sandbox_controller_core.model.EffectId (reps c)) →
+    @sandproof_protocol.WorkAction (types r) (@sandbox_controller_core.model.EffectId (types r))
+  error : @SandproofUnloadContinuedReady.JournalError (reps c) → @JournalError (types r)
+
+/-- Install the real ready_records and the real historical_identity in the
+same parent dictionary as the original native completion method. -/
+@[reducible] def withReader (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) : @ParentCalls (types r) := by
+  letI : Representations := types r
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  letI : SandproofUnloadContinuedReady.Operations := install c ops
+  exact {other with readContinuedRecords := fun host serde conn world ns b v => do
+    let reply ← SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.full.continuation.ready_records
+      (a.host host) (a.serde serde) conn world ns ⟨b.sandbox, b.owner, b.operation⟩
+      (Snapshot.native (NativeCompletion.snapshot (r := base r) v))
+    match reply with
+    | .Ok val => Result.ok (.Ok (val.map fun (work, action, bytes) => (a.work work, a.action action, bytes)))
+    | .Err e => Result.ok (.Err (a.error e))}
+
+@[reducible] def calls (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) : @ParentCalls (types r) :=
+  NativeCompletion.install (base r) (withReader r c ops a other)
+
+/-- Every current non-Pause operation selects the absent result, for arbitrary
+World contents, connection, HostEvidence, Serde and remaining reader operations. -/
+theorem non_pause_returns_none (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) :
+    letI : Representations := types r
+    letI : ParentCalls := calls r c ops a other
+    ∀ {E : Type} (h : host_contract.HostEvidence E) (s : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : SourceOrigin.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding)
+      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot) (op : NativeReadiness.Operation),
+      v.current_operation = some op → op.kind ≠ .Pause →
+      ParentCalls.readContinuedRecords h s conn world ns b v = .ok (.Ok none) := by
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  letI : SandproofUnloadContinuedReady.Operations := install c ops
+  intro E h s conn world ns b v op found notPause
+  let localValue : SandproofUnloadContinuedReady.controller.internal_inbox.model.InternalLocalBinding :=
+    ⟨b.sandbox, b.owner, b.operation⟩
+  let view := Snapshot.native (NativeCompletion.snapshot (r := base r) v)
+  have selected : view.current_operation = some (Snapshot.operation op) := by
+    change v.current_operation.map Snapshot.operation = _
+    rw [found]
+    rfl
+  have kind : (Snapshot.operation op).kind ≠ .Pause := by
+    intro equal
+    apply notPause
+    exact Snapshot.kind.injective equal
+  have actual := non_pause_skips_sql c ops (a.host h) (a.serde s) conn world ns localValue view
+    (Snapshot.operation op) selected kind
+  change (SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.full.continuation.ready_records
+    (a.host h) (a.serde s) conn world ns localValue view >>= _) = _
+  rw [actual]
+  simp only [bind_tc_ok, Option.map_none]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.non_pause_returns_none
