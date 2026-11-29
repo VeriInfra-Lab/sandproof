@@ -48,7 +48,7 @@ fn directory_stamp(metadata: &fs::Metadata) -> (i64, i64, i64, i64) {
     )
 }
 
-fn inventory(
+pub(super) fn inventory(
     service: &PhysicalServiceData,
     device: u64,
     trusted: bool,

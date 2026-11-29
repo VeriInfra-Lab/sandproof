@@ -144,6 +144,29 @@ pub struct PhysicalServiceData {
     /// A single runtime's protected snapshot project has a separate hard quota.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_demand_capture: bool,
+    /// Separately provisioned Redis persistence, identified before activation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "redis_aof"
+    )]
+    pub redis_aof: Option<RedisAofStorage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisAofStorage {
+    pub root: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub peak_bytes: u64,
+    pub inode_budget: u64,
+}
+
+fn redis_aof<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<RedisAofStorage>, D::Error> {
+    RedisAofStorage::deserialize(input).map(Some)
 }
 
 impl PhysicalServiceData {
@@ -155,6 +178,21 @@ impl PhysicalServiceData {
             || i64::try_from(self.inode_budget).is_err()
         {
             return Err(JournalError::UnsupportedStore);
+        }
+        if let Some(aof) = &self.redis_aof {
+            if self.on_demand_capture
+                || self.owner_uid == 0
+                || !self.root.ends_with("redis")
+                || !aof.root.ends_with("redis-aof")
+                || aof.device == 0
+                || aof.inode == 0
+                || aof.peak_bytes == 0
+                || i64::try_from(aof.peak_bytes).is_err()
+                || aof.inode_budget == 0
+            {
+                return Err(JournalError::UnsupportedStore);
+            }
+            add(aof.inode_budget, aof.inode_budget)?;
         }
         Ok(())
     }
@@ -489,8 +527,16 @@ impl PhysicalStorageProfile {
             }
             roots.push(cache.root.as_path());
         }
+        let mut has_redis_aof = false;
         for service in &self.service_data {
             service.validate()?;
+            if let Some(aof) = &service.redis_aof {
+                if has_redis_aof {
+                    return Err(JournalError::UnsupportedStore);
+                }
+                has_redis_aof = true;
+                roots.push(aof.root.as_path());
+            }
             if service.on_demand_capture
                 && (self.pools.len() != 1
                     || service.owner_uid != 0
@@ -706,6 +752,7 @@ mod tests {
             peak_bytes: 4000,
             inode_budget: 4,
             on_demand_capture: false,
+            redis_aof: None,
         });
         assert_eq!(profile.activation_bytes().unwrap(), 9500);
         assert_eq!(
@@ -851,10 +898,64 @@ mod tests {
         assert!(profile.validate().is_err());
     }
     #[test]
+    fn redis_aof_has_one_separate_budget_and_cannot_alias_an_original_root() {
+        let mut profile = profile();
+        profile.service_data = vec![PhysicalServiceData {
+            root: "/host/redis".into(),
+            owner_uid: 64002,
+            peak_bytes: 4096,
+            inode_budget: 4,
+            on_demand_capture: false,
+            redis_aof: None,
+        }];
+        profile.filesystem_overhead_inodes += 4;
+        let original_peak = profile.peak_bytes().unwrap();
+        let legacy = serde_json::to_value(&profile).unwrap();
+        assert!(legacy["service_data"][0].get("redis_aof").is_none());
+        assert_eq!(
+            serde_json::from_value::<PhysicalStorageProfile>(legacy.clone()).unwrap(),
+            profile
+        );
+        let mut invalid = legacy;
+        invalid["service_data"][0]["redis_aof"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<PhysicalStorageProfile>(invalid).is_err());
+
+        profile.service_data[0].redis_aof = Some(RedisAofStorage {
+            root: "/protected/redis-aof".into(),
+            device: 9,
+            inode: 70,
+            peak_bytes: 10_000,
+            inode_budget: 15,
+        });
+        profile.validate().unwrap();
+        assert_eq!(profile.peak_bytes().unwrap(), original_peak);
+        let original = profile.service_data[0].clone();
+        profile.service_data[0].root = "/host/other".into();
+        assert!(profile.validate().is_err());
+        profile.service_data[0] = original.clone();
+        profile.service_data[0].owner_uid = 0;
+        assert!(profile.validate().is_err());
+        profile.service_data[0] = original.clone();
+        profile.service_data[0].redis_aof.as_mut().unwrap().root = "/host/redis/redis-aof".into();
+        assert!(profile.validate().is_err());
+        profile.service_data[0] = original.clone();
+        profile.service_data.push(PhysicalServiceData {
+            root: "/other/redis".into(),
+            redis_aof: original.redis_aof.clone().map(|aof| RedisAofStorage {
+                root: "/other/dedicated/redis-aof".into(),
+                ..aof
+            }),
+            ..original
+        });
+        assert!(profile.validate().is_err());
+    }
+
+    #[test]
     fn service_material_has_explicit_peak_and_inodes_not_filesystem_overhead_credit() {
         let mut profile = profile();
         profile.service_data = vec![PhysicalServiceData {
             on_demand_capture: false,
+            redis_aof: None,
             root: "/host/center-service".into(),
             owner_uid: 64001,
             peak_bytes: 4096,

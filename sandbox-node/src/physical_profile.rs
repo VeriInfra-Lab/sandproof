@@ -1,4 +1,5 @@
 //! Immutable physical-profile lease owned by the node adapter.
+mod redis_aof;
 mod service_data;
 use std::{error::Error, fs, os::unix::fs::MetadataExt, path::Path};
 
@@ -221,6 +222,7 @@ fn validate_placement(
         roots.push(&cache.root);
     }
     roots.extend(profile.service_data.iter().map(|service| &service.root));
+    roots.extend(redis_aof::declaration(profile).map(|(_, aof)| &aof.root));
     let identities = roots
         .iter()
         .map(|path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino())))
@@ -255,6 +257,7 @@ fn validate_placement(
     validate_registry_children(profile, &identities)?;
     validate_cache_locks(profile, owner)?;
     service_data::validate(profile, device, trusted)?;
+    redis_aof::validate_inventory(profile, device, trusted)?;
     Ok(())
 }
 fn validate_cache_locks(
@@ -399,6 +402,7 @@ impl PhysicalProfileLease {
                     file.set_len(0)?;
                     file.sync_all()?;
                 }
+                redis_aof::check_activation(profile, metadata.dev(), trusted, observe)?;
                 let space = observe(path)?;
                 let needed_inodes = profile
                     .filesystem_overhead_inodes
@@ -420,7 +424,8 @@ impl PhysicalProfileLease {
             file.unlock()?;
             file.try_lock_shared()?;
         }
-        // Recheck exact content while holding the lifetime shared lease.
+        // Recheck both placements while holding the lifetime shared lease.
+        redis_aof::validate_identity(profile, metadata.dev(), trusted)?;
         if read_marker(&file)? != marker {
             return Err("physical profile changed during activation".into());
         }
@@ -472,6 +477,7 @@ impl PhysicalProfileLease {
         {
             return Err("physical admission profile mismatch".into());
         }
+        redis_aof::validate_identity(profile, self.device, true)?;
         protected_file(&self.file, &self.path, 0)?;
         let metadata = self.file.metadata()?;
         if metadata.dev() != self.device
@@ -761,6 +767,7 @@ mod physical_tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         fixture.profile.service_data = vec![PhysicalServiceData {
             on_demand_capture: false,
+            redis_aof: None,
             root: root.clone(),
             owner_uid: fixture.owner,
             peak_bytes: 5,
