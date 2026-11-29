@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the named coordinator regressions together on the fixed #1116 + #1109 checkout.
+# Run the named coordinator regressions together on a published refusal-watch checkout.
 set -euo pipefail
 if [[ $# != 2 ]]; then
   echo "usage: bash $0 CANDIDATE NEW_OUTPUT_DIRECTORY" >&2
@@ -9,10 +9,10 @@ umask 077
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 candidate=$(cd -- "$1" && pwd -P)
 tool_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
-read -r head tree < <(bash "$tool_dir/assemble-unload-candidate.sh" --list |
-  awk '$1 == "1116" && $2 == "refusal-watch" {print $3, $4}')
-if [[ $(git -C "$candidate" rev-parse HEAD) != "$head" ]]; then
-  echo "expected the #1116 --with-refusal-watch candidate" >&2
+head=$(git -C "$candidate" rev-parse HEAD)
+if ! read -r stage tree < <(bash "$tool_dir/assemble-unload-candidate.sh" --list |
+    awk -v head="$head" '$2 == "refusal-watch" && $3 == head {print $1, $4}'); then
+  echo "expected a published --with-refusal-watch candidate" >&2
   exit 1
 fi
 mkdir -- "$2"
@@ -29,21 +29,6 @@ git fetch --quiet --no-tags --depth=1 "$candidate" "$head"
 git -c advice.detachedHead=false switch --quiet --detach "$head"
 [[ $(git rev-parse 'HEAD^{tree}') == "$tree" ]]
 pkg=verification/experiments/stage1-protocol/coordinator-revocation
-for patch in unload-maintenance-watch-registration unload-target-session-native \
-    unload-retained-routes-native validated-unload-mapping-native retained-destroy-native \
-    destroy-release-guard-native destroy-postguard-native destroy-first-session-native late-create-native; do
-  git apply --index "$pkg/$patch-candidate.patch"
-done
-git diff --cached --check
-registered=$(git write-tree)
-if [[ $registered != b0b0529be8417ccfdb3ecc6762eb118140fdb70f ]]; then
-  echo "combined test registration produced a different tree" >&2
-  exit 1
-fi
-printf '%s %s\n' "$head" "$tree" > "$out/source.txt"
-printf '%s\n' "$registered" > "$out/test-tree.txt"
-git diff --cached --binary > "$out/test-registration.diff"
-
 watch=controller::checkpoint::tests::unload_revocation
 inbox=controller::lifecycle_inbox
 application=$inbox::source_work::tests::material_retirement::application
@@ -63,6 +48,42 @@ tests=(
   "$inbox::tests::late_create_cannot_reopen_a_tombstone_or_replay_a_foreign_session_key"
   "$coordinator::uncertain_commit_selects_broadcast_only_for_access_ending_operations"
 )
+patches=(unload-maintenance-watch-registration unload-target-session-native
+    unload-retained-routes-native validated-unload-mapping-native retained-destroy-native
+    destroy-release-guard-native destroy-postguard-native destroy-first-session-native late-create-native)
+if (( stage >= 1118 )); then
+  patches+=(first-destroy-replay-native)
+  tests+=("$inbox::tests::first_destroy_tombstone_only_replays_the_original_authenticated_intent")
+fi
+if (( stage >= 1119 )); then
+  patches+=(other-session-frame-native)
+  tests+=("$inbox::tests::foreign_mapped_destroy_preserves_the_entire_tombstone_at_its_original_position")
+fi
+if (( stage >= 1120 )); then
+  patches+=(existing-destroy-native)
+  tests+=("$inbox::tests::pending_create_and_unmapped_destroy_survive_both_uncertain_commit_outcomes")
+fi
+for patch in "${patches[@]}"; do
+  git apply --index "$pkg/$patch-candidate.patch"
+done
+git diff --cached --check
+registered=$(git write-tree)
+case $stage in
+  1116) expected=b0b0529be8417ccfdb3ecc6762eb118140fdb70f ;;
+  1117) expected=ef14aa73dd003eea69e9d962ccce2cb115619188 ;;
+  1118) expected=5f3a2271a1dcfbcc7bcb55c00286c96f414a9b32 ;;
+  1119) expected=0d30305cbaec51d18b25fa75bf0c389fa06bb685 ;;
+  1120) expected=6ab4b6d6d20181edda981912f6c7f500b03b4e41 ;;
+  *) echo "missing test registration for #$stage" >&2; exit 1 ;;
+esac
+if [[ $registered != "$expected" ]]; then
+  echo "combined test registration produced a different tree" >&2
+  exit 1
+fi
+printf '%s %s\n' "$head" "$tree" > "$out/source.txt"
+printf '%s\n' "$registered" > "$out/test-tree.txt"
+git diff --cached --binary > "$out/test-registration.diff"
+
 cargo --config scripts/check-profiles.toml test --locked --offline --message-format=json-render-diagnostics \
   -p sandproof-controller-service --lib -- --exact --test-threads=1 "${tests[@]}" \
   2>&1 | tee "$out/cargo.log"

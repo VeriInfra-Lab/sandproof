@@ -36,6 +36,22 @@ bash "$pkg/check-coordinator-watch-candidate.sh" ../coordinator-combined ../coor
 
 候选提交为 `61ddc7b13c8dc95346b3984d2e8e45041f827684`。其父提交为 #1116 的 watch 候选 `4ed7cf62` 和 #1109 的 `298eaac1`。测试入口从该提交另建检出，依次应用九份既有测试补丁，并核对登记后的完整树。一次 Cargo 编译运行 12 个具名用例，覆盖提交不确定时的双路广播、普通拒绝后两路保持、重试后仅目标撤销，以及历史 Unload、首次和重放 Destroy、终态会话收到 Create。输出目录保留源码身份、测试登记 diff 和同次编译执行日志。设定 `CARGO_TARGET_DIR` 时，入口在其下创建本次专用目录。[定向测试入口](check-coordinator-watch-candidate.sh)
 
+#1117 至 #1120 使用已经包含 #1109 的同一条候选历史。用 `--through` 选择对应阶段，并指定 `--with-refusal-watch`。工具固定每一步的提交、树和冻结输入，同时执行原 SQLite 来源检查。
+
+| 阶段 | 新增范围 | 组装提交 | 同次运行的定向测试数 |
+| --- | --- | --- | ---: |
+| #1117 | 条目校验来源 | `277eece90bce22efb371c5c3174cdaed13673811` | 12 |
+| #1118 | 首次 Destroy 后墓碑的全文重放 | `111ba960395b3e326d6be40a54887e5afe22f934` | 13 |
+| #1119 | 另一会话写入后原墓碑的位置和内容 | `70eb4cfbfb07d3f3fd0931f9cf3b707aa0f064b3` | 14 |
+| #1120 | 既有会话 Destroy 的保存、提交与回复 | `e92d058de3deca268519742f7d204de35343be76` | 15 |
+
+从工具检出运行以下两条命令。第一份目录保留干净的完整 Git 历史。第二份目录使用独立检出和本次专用编译输出，逐名核对实际通过的测试。#1120 的新增用例覆盖 SQLite 提交结果不确定后，回滚和持久成功两种重开结果。
+
+```bash
+bash "$pkg/assemble-unload-candidate.sh" --through 1120 --with-refusal-watch ../v3-1120
+bash "$pkg/check-coordinator-watch-candidate.sh" ../v3-1120 ../v3-1120-tests
+```
+
 完整 Linux 普通检查、Stage1 原生套件和网关实机仍由 ning 在选定提交按原入口验收。
 
 ## 复核来源登记

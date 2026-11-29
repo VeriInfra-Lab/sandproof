@@ -22,6 +22,10 @@ catalog() {
 1116 proof 850c49a016b7595cd680422358b396df0fd70fdd 5b61a627ce73c9eadebec9010b9487caaa18d487
 1116 watch 4ed7cf621f853a7985df1cae52ff80ae12aeddfb b7c3c3038964c6b3c97250fc35ada8f56b0e5e14
 1116 refusal-watch 61ddc7b13c8dc95346b3984d2e8e45041f827684 f1e32061209b17664060b4cde28b1452032db3cb
+1117 refusal-watch 277eece90bce22efb371c5c3174cdaed13673811 d969e2a804e37c43824f8c0b1691aa2b562ebb3c
+1118 refusal-watch 111ba960395b3e326d6be40a54887e5afe22f934 a8bb8df064c54dc62f2c58162fe3fad2104b2b48
+1119 refusal-watch 70eb4cfbfb07d3f3fd0931f9cf3b707aa0f064b3 6a11a1fdfbfbffc86b4b869d526d0be336576c57
+1120 refusal-watch e92d058de3deca268519742f7d204de35343be76 8ffb23d02a7e862005c33d8217cd919e991c6dd1
 CANDIDATES
 }
 
@@ -42,14 +46,18 @@ while [[ $# -gt 0 ]]; do
     --with-watch) [[ $variant == proof ]] || usage; variant=watch; shift ;;
     --with-refusal-watch) [[ $variant == proof ]] || usage; variant=watch; include_refusal=true; shift ;;
     --through)
-      case ${2:-} in 1107|1110|1111|1112|1113|1114|1115|1116) through=$2 ;; *) usage ;; esac
+      case ${2:-} in 1107|1110|1111|1112|1113|1114|1115|1116|1117|1118|1119|1120) through=$2 ;; *) usage ;; esac
       shift 2 ;;
     --) shift; break ;;
     --*) usage ;;
     *) break ;;
   esac
 done
-if [[ $include_refusal == true && $through != 1116 ]]; then usage; fi
+if [[ $include_refusal == true ]] && (( through < 1116 )); then usage; fi
+if (( through >= 1117 )) && [[ $include_refusal != true ]]; then
+  echo "the published candidates from #1117 require --with-refusal-watch" >&2
+  usage
+fi
 [[ $# -eq 1 || $# -eq 2 ]] || usage
 [[ -n $1 ]] || usage
 case $1 in /*) destination=$1 ;; *) destination=$PWD/$1 ;; esac
@@ -90,6 +98,11 @@ release_guard=7642636cc24dc62d61a38713f8f9b68e7312c5fc
 postguard=b898d48ce44a33893e6a3f218c175587e5a8dc47
 first_session=17580a0b507b07ff7b5698a782b0ccd4ebc62c03
 late_create=b6dd0eaef1e9074563dff09b35559c5f8eac5940
+entry_reader=233ce0f53b86ef3cd88fbfa1313ef88faa0713bc
+first_replay=b7a44f91b102928d8810c3f4736e1718e7abcd1c
+other_session=faf143deba0d402f7230cfd6e7fedcb4ecf2ff95
+existing_destroy=2a53b03e6c7a5466fbc1667bfc84dcae5cf79599
+if (( through >= 1117 )); then inputs+=("$entry_reader"); fi
 # Each proof tip already contains its preceding proof commits.
 case $through in
   1110) inputs+=("$retained") ;;
@@ -98,7 +111,10 @@ case $through in
   1113) inputs+=("$release_guard") ;;
   1114) inputs+=("$postguard") ;;
   1115) inputs+=("$first_session") ;;
-  1116) inputs+=("$late_create") ;;
+  1116|1117) inputs+=("$late_create") ;;
+  1118) inputs+=("$first_replay") ;;
+  1119) inputs+=("$other_session") ;;
+  1120) inputs+=("$existing_destroy") ;;
 esac
 
 # Leave a partially assembled checkout available for inspection on failure.
@@ -225,6 +241,23 @@ if [[ $include_refusal == true ]]; then
     -p HEAD -p "$refusal_watch"
 fi
 
+if (( through >= 1117 )); then
+  adopt "$entry_reader" entry-validation-coordinator-input
+  finish_stage 1117 2026-11-29T01:45:00Z 'Recheck entry validation on the combined coordinator candidate' -p HEAD
+fi
+if (( through >= 1118 )); then
+  extend_stage 1118 2026-11-29T02:10:00Z 'Assemble the first-Destroy tombstone replay proof' \
+    first-destroy-replay "$first_replay"
+fi
+if (( through >= 1119 )); then
+  extend_stage 1119 2026-11-29T02:38:00Z 'Assemble the other-session recording frame proof' \
+    other-session-frame "$other_session"
+fi
+if (( through >= 1120 )); then
+  extend_stage 1120 2026-11-29T03:10:00Z 'Assemble the existing-session Destroy proof' \
+    existing-destroy "$existing_destroy"
+fi
+
 # The Stage1 archive reader also checks actual file bytes, kinds and owner
 # executable bits against the committed blobs, independently of Git status.
 bash scripts/python-entry.sh -B -c '
@@ -232,10 +265,13 @@ from pathlib import Path
 import sys
 sys.path.insert(0, "verification/experiments/stage1-protocol")
 from archive import committed_inputs
+if int(sys.argv[3]) >= 1117:
+    from sqlite_convergence import inventory
+    inventory(Path.cwd())
 record, _ = committed_inputs(Path.cwd())
-if (record["commit"], record["tree"]) != tuple(sys.argv[1:]):
+if (record["commit"], record["tree"]) != tuple(sys.argv[1:3]):
     raise ValueError("candidate identity changed during physical checkout verification")
 print("commit", record["commit"])
 print("tree  ", record["tree"])
 print("files ", len(record["files"]))
-' "$expected_head" "$expected_tree"
+' "$expected_head" "$expected_tree" "$through"
