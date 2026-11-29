@@ -1,0 +1,10 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/source_work/tests/continued_exit.rs b/controller-service/src/controller/lifecycle_inbox/source_work/tests/continued_exit.rs
+--- a/controller-service/src/controller/lifecycle_inbox/source_work/tests/continued_exit.rs
++++ b/controller-service/src/controller/lifecycle_inbox/source_work/tests/continued_exit.rs
+@@ -292,3 +292,6 @@
+         }
+     }
+ }
++
++#[path = "../../../../../../verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs"]
++mod before_admission_query;

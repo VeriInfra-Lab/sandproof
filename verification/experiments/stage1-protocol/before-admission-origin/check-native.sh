@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 1 ]]; then
+    echo "usage: bash check-native.sh NEW_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+umask 077
+mkdir -- "$1"
+output=$(cd -- "$1" && pwd -P)
+root=$(git -C "$(dirname -- "$0")" rev-parse --show-toplevel)
+area=verification/experiments/stage1-protocol/before-admission-origin
+head=$(git -C "$root" rev-parse HEAD)
+git -C "$root" rev-parse "$head" "$head^{tree}" > "$output/source-id"
+mkdir -- "$output/source"
+git -C "$root" archive "$head" | tar -x -C "$output/source"
+cd -- "$output/source"
+cmp "$root/$area/check-native.sh" "$area/check-native.sh"
+export GIT_CEILING_DIRECTORIES="$output"
+git apply --check "$area/native-candidate.patch"
+git apply "$area/native-candidate.patch"
+git apply --reverse --check "$area/native-candidate.patch"
+
+prefix=controller::lifecycle_inbox::source_work::tests::continued_exit::before_admission_query
+cases=(
+    "$prefix::before_admission_query_matches_the_whole_intent_and_returns_the_create"
+    "$prefix::before_admission_query_returns_the_latest_resume_only_while_current"
+    "$prefix::before_admission_query_skips_a_current_after_capture_result"
+    "$prefix::before_admission_query_reports_world_and_missing_inbox_before_bad_envelope"
+)
+export CARGO_BUILD_BUILD_DIR="$output/build"
+cargo --config scripts/check-profiles.toml test --locked --offline \
+    --target-dir "$output/target" -p sandproof-controller-service --lib \
+    -- --exact --test-threads=1 "${cases[@]}" 2>&1 | tee "$output/test.log"
+for test_name in "${cases[@]}"; do
+    grep -Fxq "test $test_name ... ok" "$output/test.log"
+done
+grep -Fq "test result: ok. ${#cases[@]} passed; 0 failed; 0 ignored;" "$output/test.log"
