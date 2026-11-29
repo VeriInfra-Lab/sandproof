@@ -20,6 +20,8 @@
 
 首次 Destroy 为尚无记录的会话建立墓碑时，条目只有原 Destroy，本地映射为空。再次 BEGIN 并载入该墓碑后，对同一会话的任意操作，只有通过上下文和封套校验且与原意图全文相等才能重放；返回原完整工作状态。其余请求均返回 `Conflict`，包括其他会话占用该键和全库缺键。两条路径都保留载入后的持有者和故障钩子状态，协调器选择无动作。两次事务之间保留墓碑的持久读回由 V5 提供。[公开调用与两次 BEGIN](public-begin/FirstDestroyReplay.lean.in) · [SQLite 对照](first-destroy-replay-native-candidate.patch)
 
+其他会话的新请求在公开 journal 中成功提交时，实际保存的收件箱在原下标保留墓碑整行。该结论同时覆盖首次插入、既有会话追加和有本地映射的 Destroy 在原终止回调后写入操作号。下次事务若从返回的 journal 读回这份保存值，原会话仍只接受通过认证的原 Destroy 全文重放，协调器选择无撤销。V5 提供提交后的物理读回，V7 提供认证来源。[跨会话证明](public-begin/OtherSessionFrame.lean.in) · [SQLite 回归](other-session-frame-native-candidate.patch)
+
 ## 首次 Destroy 遇到正在释放的宿主槽
 
 认证成功、全库没有该操作键，且会话首个匹配行有本地映射时，实际录入函数先调用释放守卫。它读取本次事务的 World，遍历维护状态里的宿主槽。存在一个绑定到目标 sandbox 且阶段为 `Releasing` 的槽就返回 `UnresolvedAction`。槽号、其他 sandbox 的阶段以及同一 sandbox 上的 `Occupied` 或 `Free` 槽均不能单独触发该错误。映射缺失时守卫直接通过。读取 World 本身的失败或发散沿原调用传播。[扫描与首错证明](public-begin/DestroyReleaseGuard.lean.in)

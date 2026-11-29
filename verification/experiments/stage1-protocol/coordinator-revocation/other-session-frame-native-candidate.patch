@@ -1,0 +1,81 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/tests.rs b/controller-service/src/controller/lifecycle_inbox/tests.rs
+index e73fb20c..2feb8362 100644
+--- a/controller-service/src/controller/lifecycle_inbox/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/tests.rs
+@@ -567,6 +567,76 @@ fn v3_destroy_first_and_late_create_never_allocate_and_mapped_destroy_is_one_tra
+     }
+ }
+
++#[test]
++fn foreign_mapped_destroy_preserves_the_entire_tombstone_at_its_original_position() {
++    for foreign_first in [false, true] {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("db");
++        let mut journal = initialize(&path);
++        let retry = create("alpha", "session-a");
++        let stop = destroy(&retry);
++        let mut foreign = create("alpha", "session-b");
++        foreign.request.binding.key.sequence = 3.try_into().unwrap();
++        let mut foreign_stop = destroy(&foreign);
++        foreign_stop.request.binding.key.sequence = 4.try_into().unwrap();
++
++        if foreign_first {
++            journal
++                .record_lifecycle_intent(&foreign, &context(), &mut NeverCrash)
++                .unwrap();
++        }
++        let tombstone = journal
++            .record_lifecycle_intent(&stop, &context(), &mut NeverCrash)
++            .unwrap();
++        let k = usize::from(foreign_first);
++        let snapshot = |j: &ControllerJournal| codec::load(&j.journal.connection).unwrap().unwrap();
++        let row = snapshot(&journal).sessions[k].clone();
++        assert_eq!(row.id, stop.request.binding.session);
++        assert!(row.terminal && row.local.is_none());
++        assert_eq!(row.entries.len(), 1);
++
++        journal
++            .record_lifecycle_intent(&foreign, &context(), &mut NeverCrash)
++            .unwrap();
++        assert_eq!(snapshot(&journal).sessions[k], row);
++        let mapped = journal
++            .admit_lifecycle_create(&foreign, &context(), admission(), &mut NeverCrash)
++            .unwrap()
++            .local
++            .unwrap();
++        assert_eq!(snapshot(&journal).sessions[k], row);
++        let destroyed = journal
++            .record_lifecycle_intent(&foreign_stop, &context(), &mut NeverCrash)
++            .unwrap();
++        assert_eq!(destroyed.local.as_ref(), Some(&mapped));
++        assert!(destroyed.terminal && destroyed.current);
++        assert!(destroyed.local_operation.is_some());
++        drop(journal);
++
++        let mut journal = open(&path);
++        let saved = snapshot(&journal);
++        assert_eq!(saved.sessions[k], row);
++        let changed = &saved.sessions[1 - k];
++        assert_eq!(changed.id, foreign_stop.request.binding.session);
++        assert_eq!(changed.entries.len(), 2);
++        assert_eq!(
++            changed.entries[1].local_operation,
++            destroyed.local_operation
++        );
++        assert_eq!(
++            journal
++                .record_lifecycle_intent(&stop, &context(), &mut NeverCrash)
++                .unwrap(),
++            tombstone
++        );
++        assert!(matches!(
++            journal.record_lifecycle_intent(&retry, &context(), &mut NeverCrash),
++            Err(JournalError::Conflict)
++        ));
++        assert_eq!(snapshot(&journal), saved);
++    }
++}
++
+ #[test]
+ fn v3_changed_full_request_foreign_context_and_old_native_admission_are_rejected() {
+     let dir = tempfile::tempdir().unwrap();
