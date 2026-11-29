@@ -1,4 +1,4 @@
-# Ready 基础快照的收件首错
+# Ready 基础快照的收件首错与当前条目
 
 从已解码的完整请求开始。原来源查询在第一次读取中全文命中一个接纳前关闭、仍是当前版本的 Unload。[来源选择证明](../../before-admission-origin/README.md) 给出同一会话中更早的 Create/Resume。观察器在自己的事务内再次载入收件库，按顺序执行 `authenticated`、`Inbox.find` 和操作分类。[生产读取](../../../../../controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs)
 
@@ -14,6 +14,12 @@
 见证固定同一个 Create。原库上的两个调用均成功。只改配置节点代时，全文查找单独求值仍能命中，真实快照在上下文处返回冲突。清空全部会话后，上下文通过，真实快照在全文查找处返回冲突。两个拒绝结论都以原事务解引用成功、原载入返回对应收件值为条件。
 
 V0 提供字符串、容器和标量操作合同，原收件读取提供解码及验证，SQLite 提供事务及载入结果，V7 提供认证上下文来源。越过快照的后续查询、外层应用锁、真实网关与物理 Ready 继续单列。
+
+## 同一次会话值里的来源和当前条目
+
+第二次载入与来源查询相同的已解码收件值时，`loaded_source_and_current` 把两个位置接到原 `base_snapshot` 的读取条件。全文查找仍命中较早的 Create 或 Resume。按会话当前版本从前向后查找，则命中原 Unload 的完整条目。原收件校验保证前面的版本均严格更小，允许版本编号有空洞。两处 intent 的 Clone 调用接到已证的 Rust 派生实现。[当前条目与实参证明](ReadyCurrentEntry.lean.in)
+
+会话没有本地映射，且 readiness 与计数器读取成功时，原快照把完整来源写入 `view.request`，把完整当前条目意图写入 `view.current_request`，并保留本次读取的 readiness 和计数器。`view.native` 与 `native_revision` 均为 None。对照使用两个候选的第二次收件值。两边都能全文找到同一个 Create，会话当前版本都是 2，原版本查找分别返回 Unload 和 Renew。两次读取的值是否相同仍由事务提供方确定。[原快照字段与读取顺序](../../../../../controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs)
 
 ## 核对精确输入
 
