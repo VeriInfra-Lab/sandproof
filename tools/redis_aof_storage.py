@@ -178,4 +178,3 @@ def retire_files(service, observed, evidence_root, *, host_lease):
     fsync_directory(path.parent)
     return dict(identity=identity, removed=True, files=len(originals),
                 logical_file_bytes=observed['last_stable']['logical_file_bytes'])
-
