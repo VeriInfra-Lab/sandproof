@@ -95,67 +95,64 @@ class BenchmarkCITests(unittest.TestCase):
         identity = bench.run_identity('a'*40, 'b'*40, {}, self.manifest, self.lock)
         self.assertNotEqual(identity, bench.run_identity('a'*40, 'c'*40, {}, self.manifest, self.lock))
 
+        direct = dict(source='integration', target='main')
+        old = dict(source='integration', target='test')
+        args = ('a'*40, 'b'*40, {}, self.manifest, self.lock)
+        self.assertNotEqual(bench.run_identity(*args, promotion=direct), identity)
+        self.assertNotEqual(bench.run_identity(*args, promotion=direct), bench.run_identity(*args, promotion=old))
+
     def test_promotion_authority_is_exact_and_only_legal_protected_directions(self):
-        for source, target in (('integration', 'test'), ('test', 'main'), ('main', 'test')):
+        for source, target in (('integration', 'main'), ('promotion/' + 'a'*40, 'main')):
             bench.authorize('a'*40, approved_commits=[], observed_promotion=(source, target, 'a'*40))
         for authority in (('feature', 'test', 'a'*40), ('main', 'integration', 'a'*40),
-                          ('integration', 'main', 'a'*40), ('test', 'main', 'b'*40),
+                          ('integration', 'test', 'a'*40), ('test', 'main', 'b'*40),
                           ['test', 'main', 'a'*40], ('test', 'main')):
             with self.subTest(authority=authority), self.assertRaises(ValueError):
                 bench.authorize('a'*40, approved_commits=[], observed_promotion=authority)
         supervisor = self.supervisor()
         with self.assertRaisesRegex(ValueError, 'not enabled'):
-            supervisor.begin('a'*40, 'b'*40, observed_promotion=('integration', 'test', 'a'*40))
+            supervisor.begin('a'*40, 'b'*40, observed_promotion=('integration', 'main', 'a'*40))
 
-    def test_promotion_selector_advances_both_gates_without_repeating_old_heads(self):
-        floor, integration, test, main = ('a'*40, 'b'*40, 'c'*40, 'd'*40)
-        refs = dict(integration=integration, test=test, main=main)
-        relationships = {(floor, integration), (test, integration), (main, test), (main, integration)}
-        ancestor = lambda parent, child: parent == child or (parent, child) in relationships
-        self.assertEqual(ci.select_promotion(refs, floor, ancestor),
-                         ('integration', 'test', integration, test))
-        promoted = 'e'*40
-        relationships.update({(floor, promoted), (integration, promoted), (main, promoted)})
-        self.assertEqual(ci.select_promotion(dict(refs, test=promoted), floor, ancestor),
-                         ('test', 'main', promoted, main))
-        finished = 'f'*40
-        relationships.update({(floor, finished), (integration, finished), (promoted, finished)})
-        self.assertIsNone(ci.select_promotion(dict(refs, test=promoted, main=finished), floor, ancestor,
-                                              ready=lambda candidate: False))
-
-    def test_promotion_selector_rejects_unrelated_base_and_unknown_policy(self):
-        refs = dict(integration='b'*40, test='c'*40, main='d'*40)
-        self.assertIsNone(ci.select_promotion(refs, 'a'*40, lambda parent, child: parent == 'a'*40))
-        self.assertIsNone(ci.select_promotion(refs, 'a'*40, lambda parent, child: False))
-        for values, floor in ((dict(refs, feature='e'*40), 'a'*40),
-                              ({'test':'c'*40, 'main':'d'*40}, 'a'*40),
-                              (dict(refs, integration='integration'), 'a'*40), (refs, 'main')):
-            with self.subTest(values=values), self.assertRaises(ValueError):
-                ci.select_promotion(values, floor, lambda parent, child: True)
-
-    def test_reverse_sync_and_ready_queue_do_not_deadlock_promotions(self):
-        floor, integration, test, main = ('a'*40, 'b'*40, 'c'*40, 'd'*40)
-        refs = dict(integration=integration, test=test, main=main)
-        pairs = {(floor, integration), (floor, test), (floor, main),
-                 (test, main)}  # integration diverged and needs the legal sync.
-        ancestor = lambda parent, child: parent == child or (parent, child) in pairs
-        self.assertEqual(ci.select_promotion(refs, floor, ancestor, ready=lambda candidate: candidate == main),
-                         ('main', 'test', main, test))
-        self.assertIsNone(ci.select_promotion(refs, floor, ancestor, ready=lambda candidate: False))
-        pairs = {(floor, integration), (test, integration), (floor, test), (main, test)}
-        ancestor = lambda parent, child: parent == child or (parent, child) in pairs
-        self.assertEqual(ci.select_promotion(refs, floor, ancestor, ready=lambda candidate: candidate == test),
-                         ('test', 'main', test, main))
+    def test_promotion_selector_requires_a_live_integrated_candidate(self):
+        floor, main, head, tip = [c * 40 for c in 'abcd']
+        refs = dict(integration=tip, main=main)
+        ancestors = {(floor, head), (main, head), (head, tip)}
+        ancestor = lambda a, b: a == b or (a, b) in ancestors
+        repo = dict(full_name=ci.REPOSITORY)
+        source = 'promotion/' + head
+        pr = dict(number=9, state='open', draft=False, head=dict(ref=source, sha=head, repo=repo),
+                  base=dict(ref='main', sha=main, repo=repo))
+        ready = Mock(return_value=True)
+        select = lambda rows: ci.select_promotion(refs, floor, rows, ancestor, ready)
+        self.assertEqual(select([pr]), (source, 'main', head, main))
+        ready.assert_called_once_with(head, 9, main)
+        with self.assertRaisesRegex(ValueError, 'multiple live'):
+            select([pr, dict(pr, number=10)])
+        for rejected in (dict(pr, draft=True), dict(pr, state='closed'),
+                         dict(pr, head=dict(pr['head'], ref='integration')),
+                         dict(pr, head=dict(pr['head'], repo=dict(full_name='unrelated/fork'))),
+                         dict(pr, base=dict(pr['base'], ref='test')),
+                         dict(pr, base=dict(pr['base'], sha=floor))):
+            self.assertIsNone(select([rejected]))
+        ready.return_value = False
+        self.assertIsNone(select([pr]))
+        ready.return_value = True
+        ancestors.remove((head, tip))
+        self.assertIsNone(select([pr]))
+        refs['integration'] = head
+        pr['head']['ref'] = 'integration'
+        self.assertEqual(select([pr]), ('integration', 'main', head, main))
+        self.assertIsNone(select([]))
 
     def test_promotion_ref_inventory_uses_fixed_repository_and_rejects_duplicates(self):
         lines = '\n'.join(sha*40 + '\trefs/heads/' + name for name, sha in
-                          (('integration', 'a'), ('test', 'b'), ('main', 'c')))
+                          (('integration', 'a'), ('main', 'c')))
         client = Mock()
         with patch.object(ci, 'git', return_value=lines) as query:
             refs = ci.promotion_heads(source_client=client, proxy='http://127.0.0.1:7897')
-        self.assertEqual(refs, dict(integration='a'*40, test='b'*40, main='c'*40))
+        self.assertEqual(refs, dict(integration='a'*40, main='c'*40))
         self.assertEqual(query.call_args.args, ('ls-remote', ci.REPO,
-                         'refs/heads/integration', 'refs/heads/main', 'refs/heads/test'))
+                         'refs/heads/integration', 'refs/heads/main'))
         for output in (lines + '\n' + lines.splitlines()[0], lines.splitlines()[0],
                        lines.replace('refs/heads/integration', 'refs/heads/feature'),
                        lines.replace('a'*40, 'not-a-sha')):
@@ -201,7 +198,7 @@ class BenchmarkCITests(unittest.TestCase):
         checks.ordinary_ready.return_value = False
         supervisor = self.supervisor(checks=checks, phase='waiting', batch_phase='new')
         supervisor.config['ordinary_check_app_id'] = 15368
-        supervisor.state['promotion'] = dict(source='integration', target='test')
+        supervisor.state['promotion'] = dict(source='integration', target='main')
         with patch.object(ci.HostLease, 'pause') as pause, patch.object(ci, 'launch') as launch:
             supervisor.tick()
         checks.ordinary_ready.assert_called_once_with('a'*40, 15368)

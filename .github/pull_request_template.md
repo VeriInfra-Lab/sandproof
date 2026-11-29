@@ -35,4 +35,4 @@
 - [ ] 跨模块或范围变更已与受影响负责人沟通（当前不强制非作者批准）
 - [ ] 后续证明影响已记录；未把未证明的新代码称为已验证
 
-统一规则见 CONTRIBUTING.md；任务 PR 用 Refs，完整交付进入 main 后再关闭 issue。晋级 PR 需列出本批任务与同一提交的验收证据，合并时保留 merge commit。
+统一规则见 CONTRIBUTING.md；任务 PR 用 Refs，完整交付进入 main 后再关闭 issue。晋升 main 的 PR 列出交付 issue、main 以来所有随行改动与采用范围，记录固定源提交、main 基线、GitHub 合并提交及树，附同候选完整 Linux Rust、Stage1 原生收据、受控 E2E 与专项回执。入队后回填队列提交、六项检查和最终 merge commit。

@@ -18,6 +18,7 @@ import sys
 import time
 import uuid
 
+from tools.promotion_source import is_integration_source
 from tools.benchmark_ci import (CHECK_NAME, aggregate, authorize, batch_result, check_name, cohort_policy, oracle_modes,
     instantiate_policy, private_path, remove_private_tree, run_identity, selection)
 from tools.benchmark_tasks import canonical, digest, verify, pin_for
@@ -163,7 +164,7 @@ def is_ancestor(base, candidate, *, cwd):
 
 
 def promotion_heads(*, source_client, proxy):
-    expected = {'refs/heads/' + name for name in ('integration', 'test', 'main')}
+    expected = {'refs/heads/' + name for name in ('integration', 'main')}
     output = git('ls-remote', REPO, *sorted(expected), source_client=source_client, proxy=proxy)
     refs = {}
     for line in output.splitlines():
@@ -177,21 +178,33 @@ def promotion_heads(*, source_client, proxy):
     return {name.removeprefix('refs/heads/'): sha for name, sha in refs.items()}
 
 
-def select_promotion(refs, floor, ancestor, ready=lambda candidate: True):
-    """Forward promotions and legal main→test sync; never task/fork heads."""
-    if (set(refs) != {'integration', 'test', 'main'}
-            or any(re.fullmatch('[0-9a-f]{40}', value or '') is None for value in (*refs.values(), floor))):
-        raise ValueError('invalid protected promotion policy')
-    for source, target in (('integration', 'test'), ('test', 'main'), ('main', 'test')):
-        candidate, base = refs[source], refs[target]
-        if not ancestor(floor, candidate):
-            continue  # Versions older than the reviewed gate implementation.
-        if candidate == base or ancestor(candidate, base):
-            continue  # Already promoted; do not rerun a completed old version.
-        if not ancestor(base, candidate):
-            continue  # Its gate stays absent; a legal reverse sync can run first.
-        if ready(candidate):
-            return source, target, candidate, base
+def select_promotion(refs, floor, pulls, ancestor, ready):
+    """Run KVM only for the exact integrated source of a live main promotion."""
+    if (set(refs) != {'integration', 'main'}
+            or any(re.fullmatch(r'[0-9a-f]{40}', value or '') is None for value in (*refs.values(), floor))
+            or not isinstance(pulls, list) or len(pulls) >= 100):
+        raise ValueError('invalid protected promotion inventory')
+    matches = []
+    for pr in pulls:
+        head, base = pr['head'], pr['base']
+        source, sha = head['ref'], head['sha']
+        if (re.fullmatch(r'[0-9a-f]{40}', sha or '') is None
+                or pr['state'] != 'open' or pr['draft'] is not False
+                or not is_integration_source(source, sha) or base['ref'] != 'main'
+                or base['sha'] != refs['main'] or sha == base['sha']
+                or any((side.get('repo') or {}).get('full_name') != REPOSITORY for side in (head, base))):
+            continue
+        if ((source == 'integration' and sha != refs['integration'])
+                or not ancestor(sha, refs['integration']) or not ancestor(floor, sha)
+                or not ancestor(base['sha'], sha)):
+            continue
+        matches.append((pr['number'], source, sha))
+    if len(matches) > 1:
+        raise ValueError('multiple live main promotions require operator selection')
+    if matches:
+        pull, source, head = matches[0]
+        if ready(head, pull, refs['main']):
+            return source, 'main', head, refs['main']
     return None
 
 
@@ -447,7 +460,9 @@ class Supervisor:
                 disk_budget_bytes=self.config['prepared_ci_disk_budget_bytes'])
         elif self.config['source_kind'] != manifest['source_kind']:
             raise ValueError('environment preparation differs from the frozen subset policy')
-        identity = run_identity(candidate, base, self.config, manifest, lock)
+        promotion = (dict(source=observed_promotion[0], target=observed_promotion[1])
+                     if observed_promotion else None)
+        identity = run_identity(candidate, base, self.config, manifest, lock, promotion=promotion)
         if self.state:
             if self.state.get('check_publish_pending'):
                 raise ValueError('original check completion receipt remains unresolved')
@@ -464,7 +479,7 @@ class Supervisor:
             candidate=candidate, base=base, phase='waiting', configuration=self.config,
             candidate_tree=git('rev-parse', 'HEAD^{tree}', cwd=checkout),
             dataset=dataset,
-            promotion=dict(source=observed_promotion[0], target=observed_promotion[1]) if observed_promotion else None,
+            promotion=promotion,
             dk=dict(phase='new'),
             batches=[dict(names=names, oracle_mode=modes[names[0]], phase='new') for names in batches],
             expected=[name for names in batches for name in names], check_id=None,
@@ -925,7 +940,7 @@ def checkout_candidate(config, candidate, source_client=None):
     return dict(config, checkout=str(root))
 
 
-def check_recovery_origin(supervisor, original, new, api):
+def check_recovery_origin(supervisor, original, new, api, *, previous_test=None):
     """A missing prepare unit never authorizes deleting or re-running the old candidate."""
     from tools.ci_promotion_acceptance import check_runs
 
@@ -946,7 +961,7 @@ def check_recovery_origin(supervisor, original, new, api):
             or state.get('check_publish_pending') is not False
             or result.get('candidate') != state['candidate'] or result.get('passed') is not False
             or result.get('tasks') != [] or result.get('executed_task_count') != 0
-            or state['candidate'] != new.base
+            or state['candidate'] != (previous_test if previous_test is not None else new.base)
             or state.get('dk') != {'phase': 'new'} or 'envd' in state
             or not state.get('batches')
             or any(batch.get('phase') != 'new' or set(batch) != {'names', 'oracle_mode', 'phase'}
@@ -995,17 +1010,34 @@ def recovery_ready(candidate, checks, config, source_client):
                                     pull=candidate.pull, base=candidate.base) is not None
 
 
+def check_previous_test_sync(previous, candidate, checkout, source_client, proxy):
+    """First main promotion after test merged that exact main without tree changes."""
+    if not isinstance(previous, str) or re.fullmatch(r'[0-9a-f]{40}', previous) is None:
+        raise ValueError('expected the approved former test commit')
+    ref = 'refs/heads/test'
+    live = git('ls-remote', REPO, ref, source_client=source_client, proxy=proxy)
+    parents = git('show', '-s', '--format=%P', previous, cwd=checkout).split()
+    if (live.split() != [previous, ref] or len(parents) != 2 or parents[1] != candidate.base
+            or git('rev-parse', previous + '^{tree}', cwd=checkout)
+            != git('rev-parse', candidate.base + '^{tree}', cwd=checkout)
+            or not is_ancestor(previous, candidate.head, cwd=checkout)):
+        raise ValueError('former test must be the live same-tree main sync in the approved source history')
+
+
 def recover_stopped_preparation(supervisor, approval, source_client):
     """Archive exact old state and save the one approved waiting candidate; launch nothing."""
     from dataclasses import asdict
     from tools.ci_promotion_acceptance import Candidate
 
-    if set(approval) != {'original', 'next_promotion'}:
+    if set(approval) not in ({'original', 'next_promotion'}, {'original', 'next_promotion', 'previous_test'}):
         raise ValueError('exact original state and next promotion approval required')
     config, checks = supervisor.config, supervisor.checks
     new = Candidate(**approval['next_promotion'])
     original = approval['original']
-    intent_sha = check_recovery_origin(supervisor, original, new, checks.api)
+    previous = approval.get('previous_test')
+    if 'previous_test' in approval and previous != original['candidate']:
+        raise ValueError('approved former test differs from the failed preparation')
+    intent_sha = check_recovery_origin(supervisor, original, new, checks.api, previous_test=previous)
     if not recovery_ready(new, checks, config, source_client):
         raise ValueError('approved next promotion has no successful ordinary checks')
     repository = private_path(config['repository'], directory=True)
@@ -1023,6 +1055,8 @@ def recover_stopped_preparation(supervisor, approval, source_client):
     ci_root = private_path(config['ci_state_root'], directory=True)
     with admission_guard(ci_root):
         require_stopped_preparation(original['prepare_unit'], ci_root)
+        if previous is not None:
+            check_previous_test_sync(previous, new, checkout, source_client, config.get('proxy'))
         # The supervisor lock excludes another state writer. A hard link keeps
         # the exact old bytes/inode while begin atomically changes state.json.
         state_file = private_path(supervisor.path)
@@ -1041,9 +1075,9 @@ def recover_stopped_preparation(supervisor, approval, source_client):
         if file_digest(private_path(archive)) != original['state_sha256']:
             raise ValueError('old failure archive already exists with a different identity')
         supervisor.config = prepared
-        supervisor.begin(new.head, new.base, observed_promotion=(new.source, 'test', new.head),
+        supervisor.begin(new.head, new.base, observed_promotion=(new.source, new.target, new.head),
                          recovery=dict(original=original, original_intent_sha256=intent_sha,
-                                       next_promotion=asdict(new)))
+                                       next_promotion=asdict(new), previous_test=previous))
 
 
 def main():
@@ -1053,7 +1087,7 @@ def main():
     parser.add_argument('--candidate')
     parser.add_argument('--base')
     parser.add_argument('--follow-promotions', action='store_true',
-                           help='protected promotions and legal main→test sync only')
+                           help='reviewed integration promotions to main only')
     parser.add_argument('--recover-stopped-preparation', type=Path,
                         help='operator-approved old failure and exact next promotion; queue only')
     parser.add_argument('--local-only', action='store_true', help='no GitHub check write; not automatic CI acceptance')
@@ -1126,12 +1160,14 @@ def main():
                     if git('remote', 'get-url', 'origin', cwd=repository) != REPO:
                         raise ValueError('promotion repository origin mismatch')
                     if heads != observed_refs:
-                        git('fetch', '--no-tags', 'origin', 'refs/heads/integration', 'refs/heads/test',
+                        git('fetch', '--no-tags', 'origin', 'refs/heads/integration',
                             'refs/heads/main', cwd=repository, source_client=source_client, proxy=config.get('proxy'))
                         observed_refs = heads
-                    proposal = select_promotion(heads, config['promotion_floor'],
+                    pulls = Transport(config.get('proxy'))('GET', PREFIX + 'pulls?state=open&base=main&per_page=100', None)
+                    proposal = select_promotion(heads, config['promotion_floor'], pulls,
                         lambda parent, child: is_ancestor(parent, child, cwd=repository),
-                        lambda candidate: checks.ordinary_ready(candidate, config['ordinary_check_app_id']))
+                        lambda sha, pull, base: checks.ordinary_receipts(
+                            sha, config['ordinary_check_app_id'], pull=pull, base=base) is not None)
                     if proposal is None:
                         time.sleep(15)
                         continue

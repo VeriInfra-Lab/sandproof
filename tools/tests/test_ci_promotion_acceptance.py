@@ -54,9 +54,9 @@ class PromotionTest(unittest.TestCase):
         self.path = Path(directory.name).resolve()
         self.observer = self.path/'installed-observer'
         self.observer.write_text('the tests override only host observation\n')
-        self.candidate = gate.Candidate(681, 'integration', sha('a'), sha('b'), sha('c'), sha('d'))
+        self.candidate = gate.Candidate(681, 'integration', sha('a'), sha('b'), sha('c'), sha('d'), target='main')
         self.api = GitHub()
-        self.group = gate.QueueGroup('refs/heads/gh-readonly-queue/test/known', sha('e'),
+        self.group = gate.QueueGroup('refs/heads/gh-readonly-queue/main/known', sha('e'),
                                     self.candidate.base)
         self.queue = dict(entry='queue-entry', pull=self.candidate.pull, source=self.candidate.source,
                           head=self.candidate.head, base=self.candidate.base, tree=self.candidate.tree)
@@ -66,7 +66,7 @@ class PromotionTest(unittest.TestCase):
             self.ordinary(job)
             self.api.check(self.group.sha, job, app=dict(id=self.actions_app))
         self.e2e = self.api.check(self.candidate.head, gate.E2E, output=dict(text=json.dumps(dict(
-            schema=1, source=self.candidate.source, target='test', head=self.candidate.head,
+            schema=1, source=self.candidate.source, target='main', head=self.candidate.head,
             base=self.candidate.base, tree=self.candidate.tree))))
 
     def ordinary(self, job, **overrides):
@@ -96,7 +96,7 @@ class PromotionTest(unittest.TestCase):
             return dict(ref=ref, sha=commit, repo=dict(full_name='VeriInfra-Lab/sandproof'))
         pull = Mock(return_value=dict(number=681, state='open', draft=False, mergeable=True,
             merge_commit_sha=self.candidate.merge, head=branch('integration', self.candidate.head),
-            base=branch('test', self.candidate.base)))
+            base=branch('main', self.candidate.base)))
         with (patch.object(gate, 'git', return_value=original) as remote,
               patch.object(gate, 'Transport', return_value=pull)):
             self.candidate.observe(source_client=None, proxy=None)
@@ -109,6 +109,31 @@ class PromotionTest(unittest.TestCase):
             pull.return_value['draft'] = True
             with self.assertRaisesRegex(ValueError, 'no longer an open protected promotion'):
                 self.candidate.observe(source_client=None, proxy=None)
+
+    def test_pinned_head_survives_integration_advance_only_with_provenance(self):
+        fields = dict(vars(self.candidate))
+        fields['source'] = 'promotion/' + self.candidate.head
+        candidate = gate.Candidate(**fields)
+        pairs = zip((candidate.head, candidate.base, candidate.merge), candidate.refs())
+        remote = '\n'.join(f'{sha} {ref}' for sha, ref in pairs)
+        repo = dict(full_name='VeriInfra-Lab/sandproof')
+        pull = dict(number=candidate.pull, state='open', draft=False, mergeable=True,
+                    merge_commit_sha=candidate.merge, head=dict(ref=candidate.source, sha=candidate.head, repo=repo),
+                    base=dict(ref='main', sha=candidate.base, repo=repo))
+        comparison = dict(status='ahead', merge_base_commit=dict(sha=candidate.head))
+        get = Mock(side_effect=[comparison, pull])
+        with patch.object(gate, 'Transport', return_value=get), patch.object(gate, 'git', return_value=remote):
+            candidate.observe(source_client=None, proxy=None)
+            self.assertIn(candidate.head + '...integration', get.call_args_list[0].args[1])
+            get.side_effect = [dict(comparison, status='diverged')]
+            with self.assertRaisesRegex(ValueError, 'outside protected'):
+                candidate.observe(source_client=None, proxy=None)
+        for changed in (dict(target='test'), dict(source='test'), dict(source='promotion/' + sha('e'))):
+            with self.assertRaises(ValueError):
+                gate.Candidate(**(fields | changed))
+        del fields['target']
+        with self.assertRaises(TypeError):
+            gate.Candidate(**fields)
 
     def test_no_gate_on_newer_pending_failed_or_wrong_app_ordinary(self):
         self.ordinary('sdk-contract', status='in_progress', conclusion=None)
@@ -180,17 +205,29 @@ class PromotionTest(unittest.TestCase):
             gate.publish_check(*args, name=gate.GATE, sha=self.candidate.merge)
         self.assertEqual([call.args[0] for call in api.request.call_args_list], ['GET', 'POST', 'GET'])
 
+    def test_publish_never_overwrites_a_failed_or_pending_receipt(self):
+        api = Mock(app_id=gate.GATE_APP)
+        record = {'source': 'observed'}
+        row = dict(id=42, name=gate.GATE, head_sha=self.group.sha, app=dict(id=gate.GATE_APP),
+                   external_id=gate.receipts.digest(record))
+        for status, conclusion in (('completed', 'failure'), ('completed', 'neutral'), ('in_progress', None)):
+            api.reset_mock()
+            api.request.return_value = dict(total_count=1, check_runs=[dict(row, status=status, conclusion=conclusion)])
+            with self.assertRaisesRegex(ValueError, 'no successful terminal receipt'):
+                gate.publish_check(api, self.path, record, name=gate.GATE, sha=self.group.sha)
+            self.assertEqual([c.args[0] for c in api.request.call_args_list], ['GET'])
+
     def test_only_exact_push_skips_workspace(self):
         self.admit()
         self.publish()
         actual_merge = sha('f')  # GitHub may give the final commit a new message/author.
         self.api.commits[actual_merge] = dict(sha=actual_merge, tree=dict(sha=self.candidate.tree),
             parents=[dict(sha=self.candidate.base), dict(sha=self.candidate.head)])
-        event = dict(ref='refs/heads/test', before=self.candidate.base, after=actual_merge,
+        event = dict(ref='refs/heads/main', before=self.candidate.base, after=actual_merge,
                      repository=dict(full_name='VeriInfra-Lab/sandproof'), forced=False, deleted=False)
         self.assertTrue(gate.equivalent_push(event, self.api))
         self.assertFalse(gate.equivalent_push(dict(event, before=sha('1')), self.api))
-        self.assertFalse(gate.equivalent_push(dict(event, ref='refs/heads/main'), self.api))
+        self.assertFalse(gate.equivalent_push(dict(event, ref='refs/heads/test'), self.api))
         self.assertFalse(gate.equivalent_push(dict(event, forced=True), self.api))
         self.api.commits[actual_merge]['tree']['sha'] = sha('2')
         self.assertFalse(gate.equivalent_push(event, self.api))
@@ -452,7 +489,7 @@ printf 'original formal executor log\n'
             self.assertEqual(env['SANDPROOF_STAGE1_RESUME_FROM'], str(prior))
             self.assertEqual(env['SANDPROOF_NATIVE_EVIDENCE'], str(native))
             rejected = gate.Candidate(682, 'integration', self.candidate.head,
-                                      self.candidate.base, self.candidate.merge, self.candidate.tree)
+                                      self.candidate.base, self.candidate.merge, self.candidate.tree, target='main')
             with self.assertRaisesRegex(ValueError, 'same PR'):
                 gate.previous_attempt(rejected, old)
             seal.write_text('{}')

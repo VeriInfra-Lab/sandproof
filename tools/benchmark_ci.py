@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 
+from tools.promotion_source import is_integration_source
 from tools.benchmark_tasks import PIN21, canonical, digest, InvalidInput, pin_for
 from tools.bounded_acceptance import bounded_acceptance_layout
 from tools.system_acceptance import json_file, private_path
@@ -106,12 +107,15 @@ def selection(lock, manifest, policy):
     return batches
 
 
-def run_identity(candidate, base, configuration, manifest, lock):
+def run_identity(candidate, base, configuration, manifest, lock, *, promotion=None):
     for value in (candidate, base):
         if not isinstance(value, str) or re.fullmatch('[0-9a-f]{40}', value) is None:
             raise ValueError('exact commit identity required')
-    return digest(canonical(dict(candidate=candidate, base=base,
-        config=configuration, subset=manifest, lock=digest(canonical(lock)))))
+    inputs = dict(candidate=candidate, base=base, config=configuration, subset=manifest,
+                  lock=digest(canonical(lock)))
+    if promotion is not None:
+        inputs["promotion"] = promotion
+    return digest(canonical(inputs))
 
 
 def authorize(candidate, *, approved_commits, observed_promotion=None):
@@ -119,11 +123,12 @@ def authorize(candidate, *, approved_commits, observed_promotion=None):
         raise ValueError('invalid candidate identity')
     if observed_promotion is not None:
         if (not isinstance(observed_promotion, tuple) or len(observed_promotion) != 3
-                or observed_promotion[:2] not in (('integration', 'test'), ('test', 'main'), ('main', 'test'))
+                or observed_promotion[1] != 'main'
+                or not is_integration_source(observed_promotion[0], candidate)
                 or observed_promotion[2] != candidate):
             raise ValueError('invalid protected promotion authority')
     if candidate not in approved_commits and observed_promotion is None:
-        raise ValueError('candidate is not an approved commit or trusted test head')
+        raise ValueError('candidate is not an approved commit or trusted integration source')
 
 
 def cohort_policy(template, job_count):

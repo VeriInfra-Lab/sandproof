@@ -70,8 +70,7 @@ class PullRequestPolicyTests(unittest.TestCase):
     def test_complete_branch_direction_matrix(self):
         branches = ("main", "test", "integration", "feat/4-transaction-store", "ci/2-workflow", "develop")
         allowed = {
-            ("integration", "test"), ("test", "main"),
-            ("main", "test"), ("test", "integration"),
+            ("integration", "main"), ("main", "integration"),
             ("feat/4-transaction-store", "integration"), ("ci/2-workflow", "integration"),
             ("feat/4-transaction-store", "ci/2-workflow"),
             ("ci/2-workflow", "feat/4-transaction-store"),
@@ -88,8 +87,7 @@ class PullRequestPolicyTests(unittest.TestCase):
     def test_shared_targets_reject_invalid_repository_identity(self):
         for head, base in (
             ("feat/4-transaction-store", "integration"),
-            ("integration", "test"), ("test", "main"),
-            ("main", "test"), ("test", "integration"),
+            ("integration", "main"), ("main", "integration"),
         ):
             for side in ("head", "base"):
                 for identity in (None, True, False, "1", 1.0, 0, -1):
@@ -112,8 +110,8 @@ class PullRequestPolicyTests(unittest.TestCase):
             self.assertIsNotNone(validate(event(base=base)))
 
     def test_fork_cannot_impersonate_long_lived_branch(self):
-        self.assertIsNotNone(validate(event("test", "main", head_repo=2)))
-        self.assertIsNotNone(validate(event("main", "test", head_repo=2)))
+        self.assertIsNotNone(validate(event("integration", "main", head_repo=2)))
+        self.assertIsNotNone(validate(event("main", "integration", head_repo=2)))
 
     def test_same_source_and_target(self):
         for branch in ("main", "test", "integration", "feat/4-transaction-store", "codex/ci/2-workflow"):
@@ -145,7 +143,7 @@ class PullRequestPolicyTests(unittest.TestCase):
 
     def test_missing_or_invalid_repository_identity(self):
         for identity in (None, True, "1", 0):
-            self.assertIsNotNone(validate(event("test", "main", head_repo=identity)))
+            self.assertIsNotNone(validate(event("integration", "main", head_repo=identity)))
         value = event("test", "main")
         value["pull_request"]["head"]["repo"] = None
         self.assertIsNotNone(validate(value))

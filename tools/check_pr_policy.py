@@ -10,19 +10,17 @@ import sys
 
 if __package__:
     from .pr_scope import checklist
+    from .promotion_source import is_integration_source
 else:
     from pr_scope import checklist
+    from promotion_source import is_integration_source
 
 
 TASK_BRANCH = re.compile(
     r"(?:codex/)?(?:feat|fix|refactor|test|docs|ci|chore|proof)/"
     r"[1-9][0-9]*-[a-z0-9]+(?:-[a-z0-9]+)*"
 )
-LONG_LIVED = {"integration", "test", "main"}
-RELEASE_FLOWS = {
-    ("integration", "test"), ("test", "main"),
-    ("main", "test"), ("test", "integration"),
-}
+LONG_LIVED = {"integration", "main"}
 
 
 def is_task_branch(branch):
@@ -43,11 +41,14 @@ def validate(event):
         return "Source and target branches must differ."
     task_target = is_task_branch(base)
     if base not in LONG_LIVED and not task_target:
-        return "Target integration, test, main, or a normally named task branch."
+        return "Target integration, main, or a normally named task branch."
 
-    if head in LONG_LIVED:
-        if (head, base) not in RELEASE_FLOWS:
-            return "Use integration -> test -> main; sync in the reverse direction."
+    if base == "main":
+        if not is_integration_source(head, pr["head"].get("sha")):
+            return "Promote the same repository integration commit to main."
+    elif head in LONG_LIVED:
+        if (head, base) != ("main", "integration"):
+            return "Use main -> integration for reverse synchronization."
     elif not is_task_branch(head):
         return "Expected [codex/]<type>/<issue>-<lowercase-slug>, at most 100 characters."
     elif base != "integration" and not task_target:

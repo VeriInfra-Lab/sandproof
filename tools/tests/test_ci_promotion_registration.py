@@ -15,7 +15,7 @@ class TestRegistration(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.registry = self.directory('registry')
         self.checkout = self.directory('checkout')
-        self.candidate = gate.Candidate(681, 'integration', *[c * 40 for c in 'abcd'])
+        self.candidate = gate.Candidate(681, 'integration', *[c * 40 for c in 'abcd'], target='main')
         for installed in (
                 patch.object(gate, 'MOUNT', self.root),
                 patch.object(gate, 'promotion_registry', return_value=self.registry),
