@@ -302,6 +302,12 @@ cargo --config scripts/check-profiles.toml test --locked --offline -p sandproof-
 
 准入时追加一行终态会话，首条目保留完整 intent，当前版本等于接受版本，本地绑定和本地操作号均为空。原 `attach_destroy` 因此跳过终止及操作查询。原保存函数接收本次载入的 holder 和完整新收件箱。保存成功后，公开 journal 在该次保存交回的父事务提交成功时且仅在此时返回该墓碑，协调器选择 `None`。提交错误保留原负载，提交状态不确定时选择广播。SQLite 重开及重放的开发对照见候选补丁，物理耐久、网关投递和实机验收分别由 V5、V7 和 ning 提供。[证明](public-begin/DestroyFirstSession.lean.in) · [原生验收候选](destroy-first-session-native-candidate.patch)
 
+### 终态会话收到迟到的 Create
+
+公开 BEGIN 成功并载入目标终态会话后，协调器处理 Create 成功，当且仅当配置与认证上下文相符、信封有效，且这行保留着完全相同的 intent。原载入校验保证会话 ID 唯一、每条记录属于所在行、完整操作键在全表只出现一次，行内接受版本也不重复。因此重放返回该条目的完整状态，保留终态和本地映射，`current` 为假。若没有相同 intent，撞键在全表查找处返回 `Conflict`；缺键时原录入选择该终态行，仍然返回 `Conflict`。两条路径均在保存和提交之前返回。重放与拒绝都保持故障钩子状态，协调器选择 `None`。[载入及查找不变量](public-begin/TerminalSessionLookup.lean.in) · [公开调用与决定](public-begin/LateCreate.lean.in)
+
+若第一次 Destroy 写入新会话，并由保存返回的父事务成功提交，第二个 BEGIN 使用第一次返回的 journal 和原命名空间。只要第二次载入仍包含那一行，针对该会话的 Create 必定冲突。其他行可以增删或重排。原生对照在真实 SQLite 中改变两行的插入顺序，覆盖未占用键、本行 Destroy 键、另一行的 Create 和 Destroy 键，并验证原来确实收录的 Create 能历史重放。V5 提供跨连接的持久读回，实际资源与网关分别由 V6 和 V7 验收。[SQLite 对照候选](late-create-native-candidate.patch)
+
 ## 复验与登记候选
 
 在证明机干净候选上使用固定工具和现有重锁，给出新的私有输出目录。

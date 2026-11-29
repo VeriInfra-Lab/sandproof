@@ -19,14 +19,14 @@ import journal_decision
 from wiring import require
 
 RECORD = Path('verification/aeneas/actual-record/SandproofActualRecord')
-PAGE = str(RECORD/'DestroyFirstSession.lean')
-MODULE = 'SandproofActualRecord.DestroyFirstSession'
+PAGE = str(RECORD/'LateCreate.lean')
+MODULE = 'SandproofActualRecord.LateCreate'
 PKG = codec.PACKAGE/'public-begin'
 NEW = ('PublicHandle', 'PublicCalls', 'PublicBegin', 'PublicReplay', 'PublicLoaded', 'PublicUnload',
        'PublicUnloadRefusal', 'RecordCodecPorts', 'PublicUnloadSave', 'ValidationErrors', 'LoadValidation', 'LoadErrors',
        'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession',
        'UnloadRetainedRoutes', 'ValidatedUnloadMapping', 'RetainedDestroy', 'DestroyReleaseGuard', 'DestroyPostguard',
-       'DestroyFirstSession')
+       'DestroyFirstSession', 'TerminalSessionLookup', 'LateCreate')
 AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
@@ -94,6 +94,11 @@ AUDITS.update('SandproofActualRecordRust.DestroyPostguard.'+n for n in (
 AUDITS.update('SandproofActualRecordRust.DestroyFirstSession.'+n for n in (
     'no_release_read', 'choices', 'append_tombstone', 'record_save', 'public_refusal', 'public_commit', 'version_witness',
     'lane_witness', 'public_save_error'))
+
+AUDITS.update('SandboxModel.Stage1Protocol.LateCreate.'+n for n in (
+    'validated_rows', 'lookup_without_replay', 'stored_replay', 'record_conflict', 'same_key_and_unused_key'))
+AUDITS.update('SandproofActualRecordRust.LateCreate.'+n for n in (
+    'loaded_rows', 'record_refusal', 'public_refusal', 'public_replay', 'success_iff_stored', 'after_first_destroy'))
 
 SHA = {'Types': '6c311fa06db63d48c43ca33fe50f096d186e65165a847fd2e7532df29aa05113',
        'Funs': '126609d05e094ecfa445c512bfccd4e11a85c2cc796a67df09b14a5d43f861af'}

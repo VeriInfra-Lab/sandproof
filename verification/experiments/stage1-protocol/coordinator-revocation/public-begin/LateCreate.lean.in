@@ -1,0 +1,212 @@
+import SandproofActualRecord.TerminalSessionLookup
+import SandproofActualRecord.DestroyFirstSession
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+
+namespace SandproofActualRecordRust.LateCreate
+open SandproofParentCommitRust.ErrorTransport
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+open SandboxModel.Stage1Protocol.LateCreate
+open controller.lifecycle_inbox recording PublicBegin PublicReplay SourceFlowLink PublicSandboxTarget
+noncomputable section
+set_option autoImplicit false
+
+variable [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (intent : Intent) (context : Context) (begun : Begun) (ns : Str) (inbox : model.Inbox) (owner : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner))
+
+include loaded
+/-- The journal load validates both the ID index and all entry bindings, including
+entries belonging to sessions other than the Create's target. -/
+theorem loaded_rows :
+    (inbox.sessions.val.map Session.id).Nodup ∧
+    ∀ row ∈ inbox.sessions.val, (row.entries.val.map fun e => e.intent.accepted_version).Nodup ∧
+      (∀ e ∈ row.entries.val, BoundEntry inbox row e) ∧
+      (row.terminal = true → ∃ last ∈ row.entries.val, last.intent.request.operation = .Destroy ∧
+        last.intent.accepted_version = row.current_version) := by
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad at loaded
+  rw [InboxLoad.load_control_flow_refines] at loaded
+  obtain ⟨_, _, body⟩ := InboxLoad.load_success_body _ _ _ _ _ _ loaded
+  rcases body with ⟨_, _, _, _, _, _, _, _, _, _, _, _, passed⟩
+  exact validated_rows _ _ _ _ _ inbox passed
+
+variable (create : ∃ payload target, intent.request.operation = .Create payload target)
+    (row : Session) (member : row ∈ inbox.sessions.val) (same : row.id = intent.request.binding.session)
+    (ended : row.terminal = true) (unseen : ∀ e ∈ row.entries.val, e.intent ≠ intent)
+include loaded create member same ended unseen
+
+/-- A terminal session cannot accept a Create that it does not already store in full.
+Authentication failure, a colliding key and an unused key all return before save. -/
+theorem record_refusal :
+    record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Err .Conflict, owner) := by
+  classical
+  obtain ⟨ids, rows⟩ := loaded_rows begun ns inbox owner loaded
+  have bindings := fun r hr e he => ((rows r hr).2.1 e he).1
+  have lookup := lookup_without_replay inbox row intent ids bindings member same unseen
+  have refused := record_conflict inbox row intent ids bindings member same ended unseen
+  obtain ⟨payload, target, op⟩ := create
+  change liftResult transferOutcome (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+    (ScopeTransport.recordEffects reads) (holder begun ns) intent context) = _
+  unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+  simp only [reads]
+  rw [loaded]
+  by_cases allowed : InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope intent context
+  · have auth := (InboxAdmission.accepts_iff inbox intent context).mpr allowed
+    by_cases clear : ∀ r ∈ inbox.sessions.val, InboxLookup.NoKey intent r.entries.val
+    · rw [if_pos clear] at lookup
+      simp [auth, lookup, refused, op, SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy,
+        core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        liftResult, transferOutcome, convertOutcome, fromRequest]
+    · rw [if_neg clear] at lookup
+      simp [auth, lookup, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        liftResult, transferOutcome, convertOutcome, fromRequest]
+  · have denied := (InboxAdmission.refuses_iff inbox intent context).mpr (not_and_or.mp allowed)
+    simp [denied, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+      liftResult, transferOutcome, convertOutcome, fromRequest]
+
+variable [FileHandle] (journal : controller.ControllerJournal) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+include started borrowed
+
+theorem public_refusal :
+    (∀ {C : Type} (crash : CrashInjector C) (state : C), proof_public_journal crash journal intent context state =
+      .ok (.Err .Conflict, {journal with journal := ⟨after.base⟩}, state)) ∧
+    journalDecision journal intent context = .ok ((.Err .Conflict, {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  have body := record_refusal intent context begun ns inbox owner loaded create row member same ended unseen
+  have reply {C : Type} (crash : CrashInjector C) (state : C) :
+      proof_public_journal crash journal intent context state = .ok (.Err .Conflict, {journal with journal := ⟨after.base⟩}, state) := by
+    apply started_reply crash journal intent context state begun after ns started borrowed
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    simp [record_transaction_using, body, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  exact ⟨reply, journal_error journal intent context .Conflict _ (reply hook ())⟩
+
+omit unseen same in
+/-- The complementary authenticated case uses the actual stored entry. A terminal
+Destroy owns the current version, so this Create replays as historical, with no commit. -/
+theorem public_replay (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (entry : Entry) (retained : entry ∈ row.entries.val) (full : entry.intent = intent) :
+    let value := InboxState.workState row entry
+    value.intent = intent ∧ value.current = false ∧ value.terminal = true ∧
+    (∀ {C : Type} (crash : CrashInjector C) (state : C), proof_public_journal crash journal intent context state =
+      .ok (.Ok value, {journal with journal := ⟨after.base⟩}, state)) ∧
+    journalDecision journal intent context = .ok ((.Ok value, {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  dsimp only
+  have facts := (loaded_rows begun ns inbox owner loaded).2 row member
+  obtain ⟨s,e,found,read⟩ := stored_replay inbox intent row entry member retained full
+    (by simpa only [full] using ((facts.2.1 entry retained).2))
+  obtain ⟨last,lastMem,stop,current⟩ := facts.2.2 ended
+  have older : entry.intent.accepted_version ≠ row.current_version := by
+    intro equal
+    have sameEntry := List.inj_on_of_nodup_map facts.1 retained lastMem (equal.trans current.symm)
+    obtain ⟨payload,target,op⟩ := create
+    rw [← sameEntry,full,op] at stop
+    contradiction
+  have recorded := (PublicLoaded.replay_return intent context begun ns owner inbox loaded s e _
+    ((InboxAdmission.accepts_iff inbox intent context).mpr ⟨config,valid⟩) found read).1
+  have reply {C : Type} (crash : CrashInjector C) (state : C) :
+      proof_public_journal crash journal intent context state =
+        .ok (.Ok (InboxState.workState row entry),{journal with journal := ⟨after.base⟩},state) := by
+    apply started_reply crash journal intent context state begun after ns started borrowed
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    exact CallerBranches.actual_replay_return retirement terminal renewal unload graphic _ crash _ owner intent context state _ recorded
+  refine ⟨full,by simp [InboxState.workState,older],ended,reply,?_⟩
+  obtain ⟨payload,target,op⟩ := create
+  simp [journalDecision,reply hook (),toRequestRustResult,CoordinatorRevocation.success,CoordinatorRevocation.selected,
+    CoordinatorRevocation.endsAccess,op]
+  cases (InboxState.workState row entry).local <;> rfl
+
+omit unseen in
+/-- At a terminal target the public Create returns success exactly for an authenticated,
+valid and fully retained intent. The successful reply always has the no-revocation action. -/
+theorem success_iff_stored :
+    (∃ value, journalDecision journal intent context = .ok ((.Ok value, {journal with journal := ⟨after.base⟩}, ()), .None)) ↔
+    InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope intent context ∧
+      ∃ entry ∈ row.entries.val, entry.intent = intent := by
+  classical
+  by_cases allowed : InboxAdmission.ContextMatches inbox context ∧ Validation.ValidEnvelope intent context
+  · obtain ⟨config,valid⟩ := allowed
+    by_cases found : ∃ entry ∈ row.entries.val, entry.intent = intent
+    · obtain ⟨entry,mem,full⟩ := found
+      have replay := public_replay intent context begun ns inbox owner loaded create row member ended journal after started borrowed
+        config valid entry mem full
+      exact ⟨fun _ => ⟨config,valid,entry,mem,full⟩, fun _ => ⟨_,replay.2.2.2.2⟩⟩
+    · have absent : ∀ entry ∈ row.entries.val, entry.intent ≠ intent := by simpa using found
+      have refused := (public_refusal intent context begun ns inbox owner loaded create row member same ended absent
+        journal after started borrowed).2
+      simp [refused,found]
+  · have refused := PublicLoaded.conflict journal intent context begun after ns started borrowed owner inbox loaded
+      (Or.inl (not_and_or.mp allowed))
+    constructor
+    · rintro ⟨value, completed⟩
+      rw [refused] at completed
+      simp at completed
+    · intro h
+      exact (allowed ⟨h.1,h.2.1⟩).elim
+
+end
+end SandproofActualRecordRust.LateCreate
+
+namespace SandproofActualRecordRust.LateCreate
+open controller.lifecycle_inbox recording PublicBegin PublicReplay SourceFlowLink PublicSandboxTarget InboxRecord
+noncomputable section
+set_option autoImplicit false
+
+/-- Compose two actual BEGIN calls on the returned journal and its namespace. V5 supplies
+the second load's observation that the tombstone survives. Other rows may have changed
+or moved; neither the new key nor a collision can reopen the first session. -/
+theorem after_first_destroy [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (journal : controller.ControllerJournal) (stop : Intent) (ctx : Context) (begun : Begun) (ns : Str)
+    (before : model.Inbox) (loadedOwner : StandardRecord Unit) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some before), loadedOwner))
+    (config : InboxAdmission.ContextMatches before ctx) (valid : Validation.ValidEnvelope stop ctx)
+    (fresh : NewSession before stop) (destroy : stop.request.operation = .Destroy)
+    (accepted : freshDecision before stop = .insert true none) :
+    let returned := {journal with journal := ⟨after.base⟩}
+    ∃ next : model.Inbox, next = {before with sessions := next.sessions} ∧
+      next.sessions.val = before.sessions.val ++ [freshSession stop true none] ∧
+      ∀ owner, PublicUnload.originalSave next loadedOwner = .ok (.Ok (), owner) →
+        SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) →
+        journalDecision journal stop ctx = .ok ((.Ok (DestroyFirstSession.tombstone stop), returned, ()), .None) ∧
+        ∀ (late : Intent) (lateCtx : Context) (second : Begun) (conn : UnloadWorldBegin.Conn)
+          (reloaded : model.Inbox) (afterLoad : StandardRecord Unit),
+          (∃ payload target, late.request.operation = .Create payload target) →
+          late.request.binding.session = stop.request.binding.session →
+          UnloadWorldBegin.begin (initial returned) returned.committed_world = .ok (.Ok second, conn) →
+          PublicLoaded.originalLoad second ns = .ok (.Ok (some reloaded), afterLoad) →
+          freshSession stop true none ∈ reloaded.sessions.val →
+          journalDecision returned late lateCtx = .ok ((.Err .Conflict, {returned with journal := ⟨conn.base⟩}, ()), .None) := by
+  dsimp only
+  obtain ⟨next,frame,rows,finish⟩ := DestroyFirstSession.public_commit stop ctx begun ns before loadedOwner loaded config valid fresh
+    destroy journal after started borrowed accepted
+  refine ⟨next,frame,rows,?_⟩
+  intro owner saved committed
+  refine ⟨(finish owner saved).2.1 committed, ?_⟩
+  intro late lateCtx second conn reloaded afterLoad create same secondBegin secondLoad retained
+  apply (public_refusal late lateCtx second ns reloaded afterLoad secondLoad create (freshSession stop true none) retained
+    same.symm rfl _ {journal with journal := ⟨after.base⟩} conn secondBegin borrowed).2
+  intro entry member full
+  have pending : entry = pendingEntry stop := by simpa [freshSession,freshEntries] using member
+  have sameIntent : stop = late := by simpa only [pending, pendingEntry] using full
+  obtain ⟨payload,target,op⟩ := create
+  rw [← sameIntent,destroy] at op
+  contradiction
+
+end
+end SandproofActualRecordRust.LateCreate
+
+#audit_controller_proof SandproofActualRecordRust.LateCreate.loaded_rows
+#audit_controller_proof SandproofActualRecordRust.LateCreate.record_refusal
+#audit_controller_proof SandproofActualRecordRust.LateCreate.public_refusal
+#audit_controller_proof SandproofActualRecordRust.LateCreate.public_replay
+#audit_controller_proof SandproofActualRecordRust.LateCreate.success_iff_stored
+#audit_controller_proof SandproofActualRecordRust.LateCreate.after_first_destroy
