@@ -1,0 +1,54 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs b/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs
+index 128402e5..1f0d9d55 100644
+--- a/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs
++++ b/controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs
+@@ -56,6 +56,49 @@ fn destroy(journal: &mut ControllerJournal) -> AcceptedLifecycleIntent {
+         .unwrap();
+     request
+ }
++#[test]
++fn fresh_mapped_destroy_records_the_operation_after_local_termination() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("db");
++    let (mut journal, _host) = running_source(&path);
++    let context = v3::context();
++    let created = journal
++        .record_lifecycle_intent(&v3::request(), &context, &mut NeverCrash)
++        .unwrap();
++    let local = created.local.unwrap();
++    let operation = |world: &core::World| {
++        world
++            .sandbox_record(local.sandbox)
++            .unwrap()
++            .current_operation
++            .unwrap()
++    };
++    let before = operation(&journal.world().unwrap());
++    assert_eq!(before.kind, core::OperationKind::Create);
++
++    let mut intent = unload();
++    intent.request.operation = LifecycleOperation::Destroy {};
++    let recorded = journal
++        .record_lifecycle_intent(&intent, &context, &mut NeverCrash)
++        .unwrap();
++    let after = operation(&journal.world().unwrap());
++    assert_eq!(after.kind, core::OperationKind::Kill);
++    assert_ne!(before.id, after.id);
++    assert!(recorded.current && recorded.terminal);
++    assert_eq!(recorded.local, Some(local));
++    assert_eq!(recorded.local_operation, Some(after.id));
++
++    drop(journal);
++    let mut recovered = v3::open(&path);
++    assert_eq!(operation(&recovered.world().unwrap()), after);
++    assert_eq!(
++        recovered
++            .record_lifecycle_intent(&intent, &context, &mut NeverCrash)
++            .unwrap(),
++        recorded
++    );
++}
++
+ fn finish_destroy(journal: &mut ControllerJournal, sandbox: core::SandboxId) {
+     for _ in 0..64 {
+         match workflow::next_step(&journal.world().unwrap(), sandbox) {
