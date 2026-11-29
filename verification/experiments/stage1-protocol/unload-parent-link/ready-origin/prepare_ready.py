@@ -24,7 +24,7 @@ AUDITS = {
 READY = 'SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready'
 
 
-def prepare(project, parent, identity):
+def prepare(project, parent, identity, tool_root):
     """Consume the admitted parent-link view and the original #1141 materializer."""
     parent_plan = json.loads((parent / 'plan.json').read_bytes())
     if (parent_plan['source_commit'], parent_plan['source_tree'], parent_plan['roots']) != (
@@ -82,6 +82,8 @@ def prepare(project, parent, identity):
         raise ValueError('a physical reader or ready proof page is outside the checked root')
     (project / '.lake').mkdir()
     (project / '.lake/packages').symlink_to((parent / '.lake/packages').resolve(strict=True))
-    (project / '.tools').symlink_to((parent / '.tools/lean-mcp').resolve(strict=True).parent)
+    if not (tool_root / 'lean-mcp').samefile(parent / '.tools/lean-mcp'):
+        raise ValueError('the snapshot and origin require the same Lean service')
+    (project / '.tools').symlink_to(tool_root.resolve(strict=True))
     write_json(project / 'plan.json', dict(root=MODULE, source=identity['head'],
                tree=identity['tree'], files=files))

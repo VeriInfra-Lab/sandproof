@@ -33,5 +33,5 @@
              materialize_current(project, output / 'revision' / 'project', identity)
 +        elif case == 'ready-origin':
 +            ready = load(PACKAGE / 'ready-origin/prepare_ready.py')
-+            ready.prepare(project, output / 'parent-link/project', identity)
++            ready.prepare(project, output / 'parent-link/project', identity, tools.parent)
          elif case.startswith('prefix'):

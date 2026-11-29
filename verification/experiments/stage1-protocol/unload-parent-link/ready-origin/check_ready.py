@@ -44,7 +44,7 @@ def main():
         parent_view = output / 'parent-link'
         materialize_current(parent_view, revision, identity)
         project = output / 'project'
-        ready.prepare(project, parent_view, identity)
+        ready.prepare(project, parent_view, identity, tools)
         files = json.loads((project / 'plan.json').read_bytes())['files']
         checker.check(output, project, files, source, module=ready.MODULE, kind='ready-origin-first-error')
 
