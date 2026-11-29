@@ -539,6 +539,7 @@ def restart_management_role(services, client, role, expected_processes, original
 
 
 def check_live_routes_after_restart(client, running, options, batches, witnesses, released):
+    import httpx
     from e2b import Sandbox
 
     assert client.query() == running
@@ -548,24 +549,38 @@ def check_live_routes_after_restart(client, running, options, batches, witnesses
     def check_witness(witness):
         original, path, contents = witness
         chosen = options | {"request_timeout": min(15, client.remaining())}
-        # Each command and file request runs once through the stock SDK. Any
-        # unknown result fails the check under the original operation deadline.
         current = (client.sdk() if original.sandbox_id == client.session
                    else Sandbox.connect(original.sandbox_id, **chosen))
         assert current.sandbox_id == original.sandbox_id
         assert current._envd_access_token == original._envd_access_token
+        # A durable route can be temporarily unavailable while the host
+        # observes its original listener. Poll only a read of the old marker.
+        retries = 0
+        with httpx.Client(base_url=client.base_url, trust_env=False) as http:
+            while True:
+                ready = http.get("/files", params={"path": path, "username": "root"},
+                                 headers={"X-Access-Token": original._envd_access_token},
+                                 timeout=min(10, client.remaining()))
+                if ready.status_code != 503:
+                    if ready.status_code != 200:
+                        raise PublicStatusMismatch(ready.status_code, 200)
+                    assert ready.text == contents
+                    break
+                retries += 1
+                time.sleep(min(.1, client.remaining()))
+        # Both stock SDK requests run once against the verified route.
         response = current.commands.run("cat " + shlex.quote(path), user="root",
                                         timeout=min(10, client.remaining()),
                                         request_timeout=min(15, client.remaining()))
         assert response.exit_code == 0 and response.stdout == contents
         assert current.files.read(path, user="root", request_timeout=min(15, client.remaining())) == contents
+        return retries
 
     with ThreadPoolExecutor(max_workers=len(witnesses), thread_name_prefix="hot-fanout-reopen") as pool:
         observations = [pool.submit(check_witness, witness) for witness in witnesses]
-        for observed in observations:
-            observed.result(timeout=client.remaining())
+        retries = sum(observed.result(timeout=client.remaining()) for observed in observations)
     check_sdk_not_found(released.sandbox_id, options | {"request_timeout": min(15, client.remaining())})
-    return check_stale_data_route(client, released)
+    return check_stale_data_route(client, released), retries
 
 
 def observe_automatic_destroy(client):
@@ -974,14 +989,15 @@ def run(args, receipt, report, *, prepared=None):
                 previous = expected_processes[role]
                 expected_processes = restart_management_role(
                     services, client, role, expected_processes, (slot_path, context, claim))
-                denied = check_live_routes_after_restart(
+                denied, readiness_retries = check_live_routes_after_restart(
                     client, running, owner, active_batches, witnesses, sandboxes[0])
                 restarts[role] = dict(previous_process=previous, new_process=expected_processes[role],
                                      redis_process=expected_processes["redis"],
                                      original_vm_pid=claim["pid"],
                                      original_vm_start_time_ticks=claim["start_time_ticks"],
                                      recovered_parent=True, recovered_branches=len(active_branches),
-                                     released_branch_token_status=denied)
+                                     released_branch_token_status=denied,
+                                     route_readiness_retries=readiness_retries)
         with phase(report, "parent_destroy", client):
             client.destroy(running)
             client.wait_cleaned()

@@ -1251,11 +1251,11 @@
     "verification/fixtures/tls-pin-native.rs": "60c92a5c062ef560c0463008b30175abb3324b927ac0e3137d78e7de3379b478",
     "verification/foundations-environment.json": "0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c",
     "controller-service/src/application/branching.rs": "f0fd28c534d0b81ebe95c9fb2ec48758d6224124f1d9d5b17080ebc32016927b",
-    "controller-service/src/application/coordinator/branching.rs": "86c656d0898d95fe89d697a4dfa0fa287c311403d791669c2acdd368ab7fd6a9",
+    "controller-service/src/application/coordinator/branching.rs": "a02c484f1fa2c18bbd6950c8ed30a1bb339f6614250c01a2fed65511d60452e5",
     "controller-service/src/controller/branching.rs": "74df2ce73bc26fe6484788fecc3b309d69e45df64d550a56ca2b40cf8a681ac3",
     "controller-service/src/controller/lifecycle_inbox/branching_tests.rs": "680fb08028af0cd43aaa8aa5de331944a0228af31b1389be075ea142eb09fdd5",
     "controller-service/tests/branching_contract.rs": "0c7b645460c539239b5189496e6d1444e75b9e6563c55141b79ea6d8e071d58b",
-    "controller-service/tests/lifecycle_application/branching.rs": "a00f6a792a5e3f8bb57b921e16ae4aa99704ffc3f13204498b4e49ef1a630e3c"
+    "controller-service/tests/lifecycle_application/branching.rs": "ba8dd3a507951c0490b3593d86f2c37223c701c2381c243c4f03d1fd7d3b7cea"
   },
   "providers": {
     "SandboxModel/Foundations/Cloning.lean": {

@@ -333,12 +333,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(route_error)?;
         let parent = route.parent().sandbox().0;
         let parent_drain = inner.data_drains.entry(parent).or_default().clone();
+        // The durable route has already matched. After a management restart
+        // it stays unavailable until the original guest listener is observed.
         let pins = inner
             .branch_data_pins
             .get(&parent)
             .and_then(|handles| handles.get(identity.selector.branch.as_str()))
-            .filter(|pins| pins.selector == identity.selector && !*pins.revoked.borrow())
-            .ok_or(ApplicationError::NotFound)?;
+            .ok_or(ApplicationError::Busy)?;
+        if pins.selector != identity.selector || *pins.revoked.borrow() {
+            return Err(ApplicationError::NotFound);
+        }
         let gate = inner
             .host
             .acquire_data_gate(

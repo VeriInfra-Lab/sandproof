@@ -124,7 +124,7 @@ async fn native_branch_data_selects_only_its_planned_credential_and_relay() {
         .unwrap();
     assert_eq!(
         branch_get(&client, &first).await.0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::SERVICE_UNAVAILABLE
     );
     app.observe_host_branch_data_ready(&first, &context, &planned[0])
         .unwrap();

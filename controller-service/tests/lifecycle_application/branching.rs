@@ -112,6 +112,12 @@ fn native_branch_dispatch_requires_live_observation_and_rechecks_revocation() {
     let sibling = identity(&planned[1]);
     assert!(matches!(
         app.lifecycle_branch_data_authorization(&first, &context, DataKind::Exec),
+        Err(ApplicationError::Busy)
+    ));
+    let mut stale = first.clone();
+    stale.selector.operation.sequence = 8.try_into().unwrap();
+    assert!(matches!(
+        app.lifecycle_branch_data_authorization(&stale, &context, DataKind::Exec),
         Err(ApplicationError::NotFound)
     ));
     assert_eq!(
@@ -144,6 +150,10 @@ fn native_branch_dispatch_requires_live_observation_and_rechecks_revocation() {
         .unwrap();
     assert!(*first.revocation().borrow());
     assert!(!*sibling.revocation().borrow());
+    assert!(matches!(
+        app.lifecycle_branch_data_authorization(&identity(&planned[0]), &context, DataKind::Exec),
+        Err(ApplicationError::NotFound)
+    ));
     assert_eq!(
         app.with_host_branch_dispatch::<()>(&first, |_, _| panic!("revoked data dispatched")),
         Err(ApplicationError::NotFound)
