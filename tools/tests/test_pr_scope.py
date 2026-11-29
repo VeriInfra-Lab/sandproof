@@ -26,7 +26,7 @@ class ScopedAcceptanceTests(unittest.TestCase):
         self.assertEqual(checklist(block), scope())
         with self.assertRaises(ValueError):
             checklist(block+'\n'+block)
-        promotion = event(head='integration', base='test')
+        promotion = event(head='integration', base='main')
         promotion['pull_request'].pop('body')
         self.assertIsNone(validate(promotion))
 

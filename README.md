@@ -31,7 +31,7 @@ Cross-host migration, fork, incremental snapshots, object storage, center high a
 Detailed documentation is currently primarily in Chinese. This English README is an entry point; it does not imply that all documents have English translations.
 
 - [Project plan and tasks](https://github.com/VeriInfra-Lab/sandproof/issues/1), [milestones](https://github.com/VeriInfra-Lab/sandproof/milestones)
-- [Contributing guide](CONTRIBUTING.md): branches, commits, PRs, testing, and documentation; task branch → integration → test → main
+- [Contributing guide](CONTRIBUTING.md): branches, commits, PRs, testing, and documentation; task branch → integration → main
 - [Documentation index for this branch](docs/README.md): integrated baseline documentation and tooling
 - [Current stage blueprint](docs/project-blueprint.md), [architecture](docs/ARCHITECTURE.md), and [module contracts](docs/module-contracts.md): current goals, responsibilities, and failure semantics
 - [Current verification design](docs/formal-verification-design.md), [proof coverage](docs/proof-coverage.md), and [acceptance plan](docs/testing-plan.md): target properties, applicability, and real-machine acceptance criteria

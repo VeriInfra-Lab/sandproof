@@ -15,7 +15,7 @@ class QueueMetadataTest(unittest.TestCase):
         repository = dict(nameWithOwner=queue.REPOSITORY, databaseId=queue.REPOSITORY_ID)
         pr = dict(number=681, title='chore(repo): Promote exact candidate', state='OPEN',
                   isDraft=False, isCrossRepository=False, headRefName='integration', headRefOid=self.head,
-                  baseRefName='test', baseRefOid=self.base, headRepository=repository, baseRepository=repository)
+                  baseRefName='main', baseRefOid=self.base, headRepository=repository, baseRepository=repository)
         self.entries = dict(totalCount=1, pageInfo={'hasNextPage': False},
             nodes=[dict(id='NODE', baseCommit={'oid': self.base}, pullRequest=pr)])
         self.repo = dict(**repository, group={'target': {'oid': self.sha}},
@@ -44,7 +44,7 @@ class QueueMetadataTest(unittest.TestCase):
             self.group.observe(self.lookup, self.commit)
         self.repo['integration']['target']['oid'] = self.head
         self.repo['base']['target']['oid'] = 'e'*40
-        with self.assertRaisesRegex(ValueError, 'current queue ref or test base differs'):
+        with self.assertRaisesRegex(ValueError, 'current queue ref or main base differs'):
             self.group.observe(self.lookup, self.commit)
         self.commit.assert_not_called()
 
@@ -62,7 +62,7 @@ class QueueMetadataTest(unittest.TestCase):
                                       base_ref=queue.TARGET))
         self.assertEqual(queue.QueueGroup.from_event(event), self.group)
         for field, bad in (('action', 'destroyed'), ('repository', {'id': 1})):
-            with self.assertRaisesRegex(ValueError, 'real test merge_group'):
+            with self.assertRaisesRegex(ValueError, 'real main merge_group'):
                 queue.QueueGroup.from_event(dict(event, **{field: bad}))
 
     def test_workflow_requires_original_title_and_policy_on_queue(self):
@@ -77,9 +77,9 @@ class QueueMetadataTest(unittest.TestCase):
         repository = dict(full_name=queue.REPOSITORY, id=queue.REPOSITORY_ID)
         pr = dict(number=681, title='chore(repo): Exact queue title', state='open', draft=False,
                   head=dict(ref='integration', sha=self.head, repo=repository),
-                  base=dict(ref='test', sha=self.base, repo=repository))
+                  base=dict(ref='main', sha=self.base, repo=repository))
         paths = {
-            queue.PREFIX+'pulls?state=open&base=test&per_page=100': [pr],
+            queue.PREFIX+'pulls?state=open&base=main&per_page=100': [pr],
         }
         for ref, obj in ((self.ref, self.sha), (queue.TARGET, self.base),
                          ('refs/heads/integration', self.head)):
@@ -96,9 +96,29 @@ class QueueMetadataTest(unittest.TestCase):
         self.assertEqual(reader.call_count, 4)
         self.lookup.assert_not_called()
 
+    def test_queue_preserves_fixed_integration_head_after_branch_advances(self):
+        paths, pr = self.rest_reader()
+        pinned = 'promotion/' + self.head
+        pr['head']['ref'] = pinned
+        paths[queue.PREFIX + 'git/ref/heads/' + pinned] = dict(
+            ref='refs/heads/' + pinned, object={'type': 'commit', 'sha': self.head})
+        self.repo['integration']['target']['oid'] = 'f' * 40
+        member = self.entries['nodes'][0]['pullRequest']
+        member['headRefName'] = pinned
+        observed = self.group.observe(self.lookup, self.commit)
+        row = queue.workflow_pr(self.group, paths.__getitem__, self.commit)
+        self.assertEqual(observed['source'], pinned)
+        self.assertIsNone(check_pr_policy.validate(queue.pr_event(row)))
+        for ref in ('test', 'main', 'promotion/' + 'e' * 40):
+            member['headRefName'] = pr['head']['ref'] = ref
+            with self.assertRaisesRegex(ValueError, 'exact protected promotion'):
+                self.group.observe(self.lookup, self.commit)
+            with self.assertRaisesRegex(ValueError, 'not a protected same-repository'):
+                queue.workflow_pr(self.group, paths.__getitem__, self.commit)
+
     def test_workflow_never_guesses_between_matching_prs_or_accepts_fork(self):
         paths, pr = self.rest_reader()
-        prs = paths[queue.PREFIX+'pulls?state=open&base=test&per_page=100']
+        prs = paths[queue.PREFIX+'pulls?state=open&base=main&per_page=100']
         other = copy.deepcopy(pr)
         other['number'] = 123
         other['head']['repo'] = dict(id=123, full_name='some/fork')
@@ -137,7 +157,7 @@ class QueueProtectionTest(unittest.TestCase):
         missing = copy.deepcopy(self.original)
         missing['required_status_checks']['checks'].pop()
         self.api.request.side_effect = [missing]
-        with self.assertRaisesRegex(ValueError, 'five native test checks'):
+        with self.assertRaisesRegex(ValueError, 'five native main checks'):
             gate.require_queue_policy(self.api, self.ident)
         for altered in (dict(self.ruleset, enforcement='disabled'),
                         dict(self.ruleset, bypass_actors=[{'actor_type': 'RepositoryRole'}]),
