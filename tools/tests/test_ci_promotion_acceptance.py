@@ -205,6 +205,18 @@ class PromotionTest(unittest.TestCase):
             gate.publish_check(*args, name=gate.GATE, sha=self.candidate.merge)
         self.assertEqual([call.args[0] for call in api.request.call_args_list], ['GET', 'POST', 'GET'])
 
+    def test_publish_never_overwrites_a_failed_or_pending_receipt(self):
+        api = Mock(app_id=gate.GATE_APP)
+        record = {'source': 'observed'}
+        row = dict(id=42, name=gate.GATE, head_sha=self.group.sha, app=dict(id=gate.GATE_APP),
+                   external_id=gate.receipts.digest(record))
+        for status, conclusion in (('completed', 'failure'), ('completed', 'neutral'), ('in_progress', None)):
+            api.reset_mock()
+            api.request.return_value = dict(total_count=1, check_runs=[dict(row, status=status, conclusion=conclusion)])
+            with self.assertRaisesRegex(ValueError, 'no successful terminal receipt'):
+                gate.publish_check(api, self.path, record, name=gate.GATE, sha=self.group.sha)
+            self.assertEqual([c.args[0] for c in api.request.call_args_list], ['GET'])
+
     def test_only_exact_push_skips_workspace(self):
         self.admit()
         self.publish()

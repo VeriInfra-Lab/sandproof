@@ -551,16 +551,16 @@ def publish_check(api, directory, record, *, name, sha):
                and (row.get('app') or {}).get('id') == api.app_id]
     if len(matches) > 1:
         raise ValueError('duplicate promotion GitHub check identity')
-    if matches and succeeded(matches[0]):
+    if matches:
+        # This publisher creates completed successes only. Preserve any other
+        # observed outcome for reconciliation by the operator.
+        if not succeeded(matches[0]):
+            raise ValueError('existing promotion publication has no successful terminal receipt')
         if json.loads(matches[0]['output']['summary']) != record:
             raise ValueError('existing promotion publication has different evidence')
         return
     title = '原 E2E 验收通过' if name == E2E else '完整 Rust 与 Stage1 验收通过'
     output = dict(title=title, summary=json.dumps(record, sort_keys=True))
-    if matches:
-        api.request('PATCH', PREFIX + 'check-runs/' + str(matches[0]['id']),
-                    dict(status='completed', conclusion='success', output=output))
-        return
     write_once(intent, dict(name=name, sha=sha, external_id=identity))
     observed = api.request('POST', PREFIX + 'check-runs', dict(
         name=name, head_sha=sha, external_id=identity, status='completed',
