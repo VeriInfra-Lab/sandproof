@@ -69,7 +69,7 @@ def main():
     body = variant(original.decode(), args.variant)
     if (body != original.decode()) != (args.variant != 'correct'):
         raise ValueError('expected a change only for a control')
-    tests = snapshot.parent.parent / 'readiness/tests.rs'
+    tests = snapshot.parent / 'tests.rs'
     tests.write_text(once(tests.read_text(), 'fn running(path: &Path)', 'pub(super) fn running(path: &Path)'))
     relative = os.path.relpath(src / area / 'native-transaction.rs.in', snapshot.parent)
     snapshot.write_text(body + f'\n#[cfg(test)]\n#[path = "{relative}"]\nmod proof_ready_transaction;\n')
@@ -87,8 +87,10 @@ def main():
             raise ValueError('missing or incorrect test outcome: ' + name)
         if name in failures:
             block = lines.index(f'---- {PREFIX}{name} stdout ----')
-            if failures[name] not in lines[block + 1:next((i for i in range(block + 1, len(lines))
-                                                            if lines[i].startswith('---- ') or lines[i] == 'failures:'), len(lines))]:
+            following = lines[block + 1:]
+            end = next((i for i, line in enumerate(following) if line.startswith('---- ') or line == 'failures:'),
+                       len(following))
+            if failures[name] not in following[:end]:
                 raise ValueError('control did not reach its own assertion: ' + name)
     summary = f'test result: {"FAILED" if failures else "ok"}. {len(TESTS)-len(failures)} passed; {len(failures)} failed; 0 ignored;'
     if code != (101 if failures else 0) or sum(line.startswith(summary) for line in lines) != 1:

@@ -86,5 +86,6 @@ def capture(repo, out, identity, parent_cfg, fixed, tools):
     checked_commands(out, rows, cfg, fixed['target'])
     if digest(raw) != ir_digest or digest(archive) != identity['source_archive_sha256']:
         raise ValueError('original source/IR changed during translation')
-    return dict(source=identity, ir=ir_digest, admission=admit(raw, generated, cfg, fixed['target']),
-                generated=generated_inventory(generated))
+    return dict(head=identity['head'], tree=identity['tree'], complete=True, commands=rows,
+                source_archive_sha256=identity['source_archive_sha256'], ir_sha256=ir_digest,
+                admission=admit(raw, generated, cfg, fixed['target']), generated=generated_inventory(generated))
