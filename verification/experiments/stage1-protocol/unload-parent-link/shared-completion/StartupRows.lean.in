@@ -1,0 +1,109 @@
+import StartupEffects
+import SharedParentCarriers
+import SandboxModel.Lifecycle.Protocol.NativeCompletionModel
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+
+def nativePhase : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Phase → SandproofNativeReadinessRust.sandbox_controller_core.model.Phase
+  | .Starting => .Starting
+  | .Running => .Running
+  | .Pausing => .Pausing
+  | .Paused => .Paused
+  | .Revoking => .Revoking
+  | .Destroyed => .Destroyed
+
+def rowPhase : SandproofNativeReadinessRust.sandbox_controller_core.model.Phase → SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Phase
+  | .Starting => .Starting
+  | .Running => .Running
+  | .Pausing => .Pausing
+  | .Paused => .Paused
+  | .Revoking => .Revoking
+  | .Destroyed => .Destroyed
+
+theorem phase_roundtrips : (∀ v, nativePhase (rowPhase v) = v) ∧ (∀ v, rowPhase (nativePhase v) = v) := by
+  constructor <;> intro v <;> cases v <;> rfl
+
+def nativeFailureKind : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.FailureKind → SandproofNativeReadinessRust.sandbox_controller_core.model.FailureKind
+  | .Cancelled => .Cancelled
+  | .DeadlineExceeded => .DeadlineExceeded
+  | .ResourceFailure => .ResourceFailure
+  | .PolicyFailure => .PolicyFailure
+  | .StorageFailure => .StorageFailure
+  | .InternalFailure => .InternalFailure
+
+def rowFailureKind : SandproofNativeReadinessRust.sandbox_controller_core.model.FailureKind → SandproofOriginalSourceRowsRust.sandbox_controller_core.model.FailureKind
+  | .Cancelled => .Cancelled
+  | .DeadlineExceeded => .DeadlineExceeded
+  | .ResourceFailure => .ResourceFailure
+  | .PolicyFailure => .PolicyFailure
+  | .StorageFailure => .StorageFailure
+  | .InternalFailure => .InternalFailure
+
+theorem failureKind_roundtrips : (∀ v, nativeFailureKind (rowFailureKind v) = v) ∧ (∀ v, rowFailureKind (nativeFailureKind v) = v) := by
+  constructor <;> intro v <;> cases v <;> rfl
+
+def nativeOperationKind : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.OperationKind → SandproofNativeReadinessRust.sandbox_controller_core.model.OperationKind
+  | .Create => .Create
+  | .Pause => .Pause
+  | .Resume => .Resume
+  | .Kill => .Kill
+
+def rowOperationKind : SandproofNativeReadinessRust.sandbox_controller_core.model.OperationKind → SandproofOriginalSourceRowsRust.sandbox_controller_core.model.OperationKind
+  | .Create => .Create
+  | .Pause => .Pause
+  | .Resume => .Resume
+  | .Kill => .Kill
+
+theorem operationKind_roundtrips : (∀ v, nativeOperationKind (rowOperationKind v) = v) ∧ (∀ v, rowOperationKind (nativeOperationKind v) = v) := by
+  constructor <;> intro v <;> cases v <;> rfl
+
+def nativeOperationStatus : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.OperationStatus → SandproofNativeReadinessRust.sandbox_controller_core.model.OperationStatus
+  | .Pending => .Pending
+  | .OutcomeUnknown => .OutcomeUnknown
+  | .Compensating reason => .Compensating (nativeFailureKind reason)
+  | .Succeeded => .Succeeded
+  | .Failed reason => .Failed (nativeFailureKind reason)
+
+def rowOperationStatus : SandproofNativeReadinessRust.sandbox_controller_core.model.OperationStatus → SandproofOriginalSourceRowsRust.sandbox_controller_core.model.OperationStatus
+  | .Pending => .Pending
+  | .OutcomeUnknown => .OutcomeUnknown
+  | .Compensating reason => .Compensating (rowFailureKind reason)
+  | .Succeeded => .Succeeded
+  | .Failed reason => .Failed (rowFailureKind reason)
+
+theorem operationStatus_roundtrips : (∀ v, nativeOperationStatus (rowOperationStatus v) = v) ∧ (∀ v, rowOperationStatus (nativeOperationStatus v) = v) := by
+  constructor <;> intro v <;> cases v <;> simp [rowOperationStatus, nativeOperationStatus, failureKind_roundtrips.1, failureKind_roundtrips.2]
+
+def nativeOperation (op : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Operation) : SandproofNativeReadinessRust.sandbox_controller_core.model.Operation :=
+  ⟨op.id, op.epoch, nativeOperationKind op.kind, nativeOperationStatus op.status⟩
+
+def rowOperation (op : SandproofNativeReadinessRust.sandbox_controller_core.model.Operation) : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Operation :=
+  ⟨op.id, op.epoch, rowOperationKind op.kind, rowOperationStatus op.status⟩
+
+theorem operation_roundtrips : (∀ v, nativeOperation (rowOperation v) = v) ∧
+    (∀ v, rowOperation (nativeOperation v) = v) := by
+  constructor <;> intro v <;> cases v <;>
+    simp [nativeOperation, rowOperation, operationKind_roundtrips.1, operationKind_roundtrips.2,
+          operationStatus_roundtrips.1, operationStatus_roundtrips.2]
+
+abbrev RowLifetime := SandproofSourceLiveRust.controller.admission.Lifetime
+abbrev NativeLifetime := SandproofNativeReadinessRust.sandproof_controller_service.controller.admission.Lifetime
+
+def nativeLifetime (v : RowLifetime) : NativeLifetime :=
+  ⟨v.started_at_ms, v.deadline_ms, v.max_deadline_ms, v.startup_deadline_ms, v.disk_bytes⟩
+
+def rowLifetime (v : NativeLifetime) : RowLifetime :=
+  ⟨v.started_at_ms, v.deadline_ms, v.max_deadline_ms, v.startup_deadline_ms, v.disk_bytes⟩
+
+theorem lifetime_roundtrips : (∀ v, nativeLifetime (rowLifetime v) = v) ∧
+    (∀ v, rowLifetime (nativeLifetime v) = v) := ⟨fun _ => rfl, fun _ => rfl⟩
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.phase_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.failureKind_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.operationKind_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.operationStatus_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.operation_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.lifetime_roundtrips

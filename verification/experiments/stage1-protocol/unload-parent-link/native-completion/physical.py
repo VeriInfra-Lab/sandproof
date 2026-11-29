@@ -16,10 +16,10 @@ from tools.proof_native_suite import load
 ROOTS = {'correct': 'CompletionParent', 'ignore-status': 'CompletionWrongStatus'}
 
 
-def check(project, variant, expected, output):
+def check(project, variant, expected, output, *, root=None):
     registered = load('completion_registered', STAGE / 'registered.py')
     formal = load('completion_service', STAGE / 'formal.py')
-    name = ROOTS[variant]
+    name = root or ROOTS[variant]
     output.mkdir(mode=0o700)
     commands = []
 

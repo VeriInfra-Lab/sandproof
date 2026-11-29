@@ -1,0 +1,81 @@
+import SandproofUnloadStartupJoint.Types
+import SandproofNativeReadiness.Funs
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std SandproofNativeReadinessRust
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+
+@[reducible] def startupTypes (base : SandproofUnloadStartupJoint.Representations) :
+    SandproofUnloadStartupJoint.Representations :=
+  { base with ty12 := sandbox_controller_core.model.NetworkPolicy
+              ty13 := sandbox_controller_core.model.RestoreSource
+              ty14 := sandbox_controller_core.model.SnapshotManifestRef
+              ty15 := sandbox_controller_core.model.FilePolicyRef
+              ty16 := sandbox_controller_core.ids.SnapshotId
+              ty17 := sandbox_controller_core.ids.FsId }
+
+abbrev SCommand (r : SandproofUnloadStartupJoint.Representations) :=
+  @SandproofUnloadStartupJoint.sandbox_controller_core.model.Command (startupTypes r)
+abbrev SEffect (r : SandproofUnloadStartupJoint.Representations) :=
+  @SandproofUnloadStartupJoint.sandbox_controller_core.model.EffectId (startupTypes r)
+abbrev NCommand := sandbox_controller_core.model.Command
+abbrev NEffect := sandbox_controller_core.model.EffectId
+
+def nativeCommand (r : SandproofUnloadStartupJoint.Representations) : SCommand r → NCommand :=
+  letI : SandproofUnloadStartupJoint.Representations := startupTypes r
+  fun
+  | .InstallFence s epoch enabled => .InstallFence s epoch enabled
+  | .PrepareVm s epoch gen vm slot restore => .PrepareVm s epoch gen vm slot restore
+  | .ConfigureNetwork s epoch gen vm slot policy => .ConfigureNetwork s epoch gen vm slot policy
+  | .ActivateVm s epoch gen vm => .ActivateVm s epoch gen vm
+  | .FreezeVm s epoch gen vm => .FreezeVm s epoch gen vm
+  | .ApplyFilePolicy s epoch gen fs policy => .ApplyFilePolicy s epoch gen fs policy
+  | .SealSnapshot s epoch gen vm fs snap manifest => .SealSnapshot s epoch gen vm fs snap manifest
+  | .CommitSnapshot s epoch gen snap manifest => .CommitSnapshot s epoch gen snap manifest
+  | .StopVm s epoch gen vm => .StopVm s epoch gen vm
+  | .AbortPrepare s epoch gen vm slot => .AbortPrepare s epoch gen vm slot
+  | .CleanupVm s epoch vm => .CleanupVm s epoch vm
+  | .CleanupSlot s epoch slot => .CleanupSlot s epoch slot
+
+def startupCommand (r : SandproofUnloadStartupJoint.Representations) : NCommand → SCommand r :=
+  letI : SandproofUnloadStartupJoint.Representations := startupTypes r
+  fun
+  | .InstallFence s epoch enabled => .InstallFence s epoch enabled
+  | .PrepareVm s epoch gen vm slot restore => .PrepareVm s epoch gen vm slot restore
+  | .ConfigureNetwork s epoch gen vm slot policy => .ConfigureNetwork s epoch gen vm slot policy
+  | .ActivateVm s epoch gen vm => .ActivateVm s epoch gen vm
+  | .FreezeVm s epoch gen vm => .FreezeVm s epoch gen vm
+  | .ApplyFilePolicy s epoch gen fs policy => .ApplyFilePolicy s epoch gen fs policy
+  | .SealSnapshot s epoch gen vm fs snap manifest => .SealSnapshot s epoch gen vm fs snap manifest
+  | .CommitSnapshot s epoch gen snap manifest => .CommitSnapshot s epoch gen snap manifest
+  | .StopVm s epoch gen vm => .StopVm s epoch gen vm
+  | .AbortPrepare s epoch gen vm slot => .AbortPrepare s epoch gen vm slot
+  | .CleanupVm s epoch vm => .CleanupVm s epoch vm
+  | .CleanupSlot s epoch slot => .CleanupSlot s epoch slot
+
+theorem command_roundtrips (r : SandproofUnloadStartupJoint.Representations) :
+    (∀ c, nativeCommand r (startupCommand r c) = c) ∧
+    (∀ c, startupCommand r (nativeCommand r c) = c) := by
+  constructor <;> intro c <;> cases c <;> rfl
+
+def nativeEffect (r : SandproofUnloadStartupJoint.Representations) (e : SEffect r) : NEffect :=
+  letI : SandproofUnloadStartupJoint.Representations := startupTypes r
+  ⟨⟨nativeCommand r e.logical.command⟩, e.attempt⟩
+
+def startupEffect (r : SandproofUnloadStartupJoint.Representations) (e : NEffect) : SEffect r :=
+  letI : SandproofUnloadStartupJoint.Representations := startupTypes r
+  ⟨⟨startupCommand r e.logical.command⟩, e.attempt⟩
+
+theorem effect_roundtrips (r : SandproofUnloadStartupJoint.Representations) :
+    (∀ e, nativeEffect r (startupEffect r e) = e) ∧
+    (∀ e, startupEffect r (nativeEffect r e) = e) := by
+  letI : SandproofUnloadStartupJoint.Representations := startupTypes r
+  constructor
+  · intro ⟨⟨c⟩, n⟩
+    simp [nativeEffect, startupEffect, (command_roundtrips r).1]
+  · intro ⟨⟨c⟩, n⟩
+    simp [nativeEffect, startupEffect, (command_roundtrips r).2]
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.command_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.effect_roundtrips

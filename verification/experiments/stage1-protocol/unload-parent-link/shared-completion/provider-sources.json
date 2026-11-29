@@ -1,0 +1,40 @@
+{
+  "controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs": {
+    "provider": "4d5c1db07c8f1b91504c2c7eb9efe5183b0f2421",
+    "original": "9f2c465608ce4366cb7ee907443ff1eb8c6f05249379937e4537c8e9c4808f20",
+    "current": "75a9b0c4564df9716b051c020a5aa5f34b64b0f532e90e2e1186d7596a5cd1a6",
+    "functions": [
+      "expected_commands",
+      "startup_command_index",
+      "accept_startup_row",
+      "accept_startup_rows",
+      "startup_records"
+    ]
+  },
+  "controller-service/src/controller/capture.rs": {
+    "provider": "10037e47c3f78f258eba4683c5b8db2eeab7e7e6",
+    "original": "5cf280bc3f564db53fc9a4f94c7cc9a0a06703a7abd7b15a1e8d637c0354a92e",
+    "current": "5cf280bc3f564db53fc9a4f94c7cc9a0a06703a7abd7b15a1e8d637c0354a92e",
+    "functions": [
+      "accept_original_rows",
+      "accept_original_source_row",
+      "original_source_using"
+    ]
+  },
+  "controller-service/src/controller/lifecycle_inbox/source_work/snapshot.rs": {
+    "provider": "2be04389e45482cb056c54e716dd097456d6168a",
+    "original": "072fd1304317567dd8b50e24665b9110b1c375a4f6ce9a28ba9e716e1e7e2fd2",
+    "current": "aa886d2cb586fa1e142bf3f6875f671634bd3b2de136e4bc2a3e89cf2c3bb288",
+    "functions": [
+      "live_native"
+    ]
+  },
+  "controller-service/src/controller/admission.rs": {
+    "provider": "97fc4a2984e12928ce59222f6d8cc5a1ec13ed95",
+    "original": "53f465862c4544281d7971cde42194a4962990bcbdd2f6b01011f90798e1faf1",
+    "current": "53f465862c4544281d7971cde42194a4962990bcbdd2f6b01011f90798e1faf1",
+    "functions": [
+      "read_create_options"
+    ]
+  }
+}
