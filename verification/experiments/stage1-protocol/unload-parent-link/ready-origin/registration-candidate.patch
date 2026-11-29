@@ -1,0 +1,37 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -395,4 +395,4 @@
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 683
+-AUDIT_DECLARATION_COUNT = 2975
++AUDIT_TEMPLATE_COUNT = 685
++AUDIT_DECLARATION_COUNT = 2984
+
+--- a/verification/experiments/stage1-protocol/unload_audits.py
++++ b/verification/experiments/stage1-protocol/unload_audits.py
+@@ -13,3 +13,3 @@
+ PARENT_DRIVER = HERE / 'unload_parent_transaction.py'
+-PARENT_CASES = ('begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link')
++PARENT_CASES = ('begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link', 'ready-origin')
+ PARENT_AUDIT_INPUTS = {
+@@ -20,2 +20,3 @@
+     'finish-reordered': {'finish/UnloadFinishInputs', 'finish/UnloadFinishReordered'},
++    'ready-origin': {'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding'},
+     'revision': {'revision-transport/RevisionReadyTransport', 'revision-call/RevisionReadErrors',
+@@ -43,3 +44,3 @@
+             expected = PARENT_AUDIT_INPUTS[case]
+-        if case not in ('revision', 'parent-link'):
++        if case not in ('revision', 'parent-link', 'ready-origin'):
+             expected = common | expected
+--- a/verification/experiments/stage1-protocol/unload_parent_transaction.py
++++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+@@ -25,2 +25,3 @@
+     'parent-link': 'UnloadParentLink',
++    'ready-origin': 'ReadyOriginBinding',
+ }
+@@ -186,2 +187,5 @@
+             materialize_current(project, output / 'revision' / 'project', identity)
++        elif case == 'ready-origin':
++            ready = load(PACKAGE / 'ready-origin/prepare_ready.py')
++            ready.prepare(project, output / 'parent-link/project', identity, tools.parent)
+         elif case.startswith('prefix'):
