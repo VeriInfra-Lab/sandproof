@@ -92,6 +92,46 @@ bash "$pkg/check-coordinator-watch-candidate.sh" "$candidate" ../v3-1120-source-
 
 所有输出目录均须尚不存在。默认来源预检查验 1,106 项冻结、90 组内的 10,944 个引用，并执行四个额外的组件来源检查。原候选和试装候选的有限配置另有冻结差异，`protocol-convergence` 有 225 处，`create-delivery` 有 148 处。当前同提交完整普通检查、正式原生收据和组件形式复验须分别收取。正式验收候选由主控指定。
 
+## 在 ning 复验两个下游 Create 组件
+
+在上一节生成的 `40bc2b1d` 上，两个 Create 组件读取 `inbox-load` 的来源登记时仍会拒绝。下面的补丁供主控单独审查，只更新 `create-load-capacity` 和 `create-high-water` 两份清单里的三处提供方引用。先克隆独立检出，可以保留上节十五项协调器回归使用的提交。[两份 Create 清单的候选补丁](create-consumers-source-review.patch)
+
+在同一工具检出目录执行，使用 ning 既有的私有验收工作目录及已配置的 `SANDPROOF_STAGE1_CREATE_SOURCE_ARCHIVE`。原读取器校验整包和六个文本成员。两个组件的 Rust 驱动各自重新编译，输出写到候选检出之外。[固定来源包及机器分工](../../../../docs/proof-workflow.md)
+
+```bash
+set -euo pipefail
+umask 077
+pkg=verification/experiments/stage1-protocol/coordinator-revocation
+parent=../v3-1120-source-review
+child=../v3-1120-create-review
+test "$(git -C "$parent" rev-parse HEAD)" = 40bc2b1d06f84b6b4eec797f46e499a9a0304bb2
+test ! -e "$child"
+git clone --quiet --no-local "$parent" "$child"
+test "$(git -C "$child" rev-parse HEAD)" = 40bc2b1d06f84b6b4eec797f46e499a9a0304bb2
+GIT_COMMITTER_NAME='Sandproof candidate assembly' GIT_COMMITTER_EMAIL='assembly@sandproof.invalid' \
+  git -C "$child" -c core.hooksPath=/dev/null -c commit.gpgSign=false am \
+    --committer-date-is-author-date "$PWD/$pkg/create-consumers-source-review.patch"
+test "$(git -C "$child" rev-parse HEAD)" = a4eb8527e3ca2eb9eef52837ef238a18d03f5e94
+(
+  cd "$child"
+  SANDPROOF_ACCEPTANCE_ROLE=native bash scripts/python-entry.sh -B - <<'PYTHON'
+from pathlib import Path
+from tools.proof_native_suite import load, trusted_checkout
+
+root = Path.cwd()
+trusted_checkout(root)
+registered = load("create_sources", root / "verification/experiments/stage1-protocol/registered.py")
+registered.prepare_create_sources(root)
+PYTHON
+  for component in create-load-capacity create-high-water; do
+    bash scripts/python-entry.sh -B "verification/experiments/stage1-protocol/$component/native.py" \
+      --output "../$component-native"
+  done
+)
+```
+
+每个组件在独立目录保存 `result.json` 和每个版本的实际编译、测试及 Clippy 日志。共七个 Rust 视图。两个原版和两个还原版各通过三项测试。容量错误版触发两项预期断言失败，高水位的错误种子和错误写入分别触发两项和一项。错误种子的 Clippy 日志还应包含登记的两项未使用变量诊断。正式原生与完整普通验收仍由 ning 在主控选定的提交执行。
+
 ## 复核来源登记
 
 在持有工具的检出根目录执行以下命令。最后一个参数是待查候选的路径。
