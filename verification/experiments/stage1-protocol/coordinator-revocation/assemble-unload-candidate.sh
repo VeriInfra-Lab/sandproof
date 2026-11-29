@@ -21,11 +21,12 @@ catalog() {
 1115 watch c16499adac14b139b0fb3c3666a1041c13609371 83e04b847d96b00d209f0e8d07ece5d4c407ce7d
 1116 proof 850c49a016b7595cd680422358b396df0fd70fdd 5b61a627ce73c9eadebec9010b9487caaa18d487
 1116 watch 4ed7cf621f853a7985df1cae52ff80ae12aeddfb b7c3c3038964c6b3c97250fc35ada8f56b0e5e14
+1116 refusal-watch 61ddc7b13c8dc95346b3984d2e8e45041f827684 f1e32061209b17664060b4cde28b1452032db3cb
 CANDIDATES
 }
 
 usage() {
-  echo "usage: bash $0 [--through PR] [--with-watch] NEW_DIRECTORY [LOCAL_GIT_REPOSITORY]" >&2
+  echo "usage: bash $0 [--through PR] [--with-watch | --with-refusal-watch] NEW_DIRECTORY [LOCAL_GIT_REPOSITORY]" >&2
   echo "       bash $0 --list" >&2
   exit 2
 }
@@ -35,9 +36,11 @@ if [[ $# == 1 && $1 == --list ]]; then
 fi
 through=1107
 variant=proof
+include_refusal=false
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --with-watch) variant=watch; shift ;;
+    --with-watch) [[ $variant == proof ]] || usage; variant=watch; shift ;;
+    --with-refusal-watch) [[ $variant == proof ]] || usage; variant=watch; include_refusal=true; shift ;;
     --through)
       case ${2:-} in 1107|1110|1111|1112|1113|1114|1115|1116) through=$2 ;; *) usage ;; esac
       shift 2 ;;
@@ -46,6 +49,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
+if [[ $include_refusal == true && $through != 1116 ]]; then usage; fi
 [[ $# -eq 1 || $# -eq 2 ]] || usage
 [[ -n $1 ]] || usage
 case $1 in /*) destination=$1 ;; *) destination=$PWD/$1 ;; esac
@@ -60,6 +64,7 @@ base=1f0f1b7efa4c5b415e54ad9e87f3d0628c3e61aa
 proof=17bd4a77b4878b34c1b1f873161e26b7a2a3c5e6
 scheduler=f5245e26cf7f6673b3efaacbfead627c3fd3e14e
 watch=ec966bbe5adc29c99ae6d27940fcf7955144b85a
+refusal_watch=298eaac112d4ff00d7585cf24717b1b3c7730f40
 pkg=verification/experiments/stage1-protocol/coordinator-revocation
 # These older patch providers are on independent branches. Fetch pinned objects
 # so moving branch tips do not change the selected inputs.
@@ -76,6 +81,7 @@ if [[ $variant == watch ]]; then
   inputs+=("$watch")
   parents+=(-p "$watch")
 fi
+if [[ $include_refusal == true ]]; then inputs+=("$refusal_watch"); fi
 
 retained=d5c0c85fb74a8f29881248c9e180ae6b4d2b9a92
 mapped=9d9f575b265570851141f5c7334a285c29405626
@@ -209,6 +215,14 @@ fi
 if (( through >= 1116 )); then
   extend_stage 1116 2026-11-29T01:10:00Z 'Assemble the terminal Create proof' \
     late-create "$late_create"
+fi
+
+if [[ $include_refusal == true ]]; then
+  git merge-base --is-ancestor "$watch" "$refusal_watch"
+  git diff --binary "$watch" "$refusal_watch" | git apply --index -
+  variant=refusal-watch
+  finish_stage 1116 2026-11-29T01:27:00Z 'Assemble the terminal Create proof with both-route Unload refusal tests' \
+    -p HEAD -p "$refusal_watch"
 fi
 
 # The Stage1 archive reader also checks actual file bytes, kinds and owner

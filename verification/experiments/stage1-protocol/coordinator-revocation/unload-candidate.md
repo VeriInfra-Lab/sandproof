@@ -24,6 +24,20 @@ bash "$pkg/assemble-unload-candidate.sh" --through 1116 ../coordinator-proof
 
 主控在选定候选上执行[证明工作流](../../../../docs/proof-workflow.md)。定向 Rust 用例所需的测试登记及命令见表中对应 PR。检查器回执记录实际运行机器和时间。
 
+## 一次运行 #1104 至 #1116 的定向回归
+
+ning 可选择同时包含 [#1109 普通拒绝场景](https://github.com/VeriInfra-Lab/sandproof/pull/1109) 的 #1116 候选。以下两条命令从工具检出目录执行，两个输出目录均须尚未创建。
+
+```bash
+pkg=verification/experiments/stage1-protocol/coordinator-revocation
+bash "$pkg/assemble-unload-candidate.sh" --through 1116 --with-refusal-watch ../coordinator-combined
+bash "$pkg/check-coordinator-watch-candidate.sh" ../coordinator-combined ../coordinator-tests
+```
+
+候选提交为 `61ddc7b13c8dc95346b3984d2e8e45041f827684`。其父提交为 #1116 的 watch 候选 `4ed7cf62` 和 #1109 的 `298eaac1`。测试入口从该提交另建检出，依次应用九份既有测试补丁，并核对登记后的完整树。一次 Cargo 编译运行 12 个具名用例，覆盖提交不确定时的双路广播、普通拒绝后两路保持、重试后仅目标撤销，以及历史 Unload、首次和重放 Destroy、终态会话收到 Create。输出目录保留源码身份、测试登记 diff 和同次编译执行日志。设定 `CARGO_TARGET_DIR` 时，入口在其下创建本次专用目录。[定向测试入口](check-coordinator-watch-candidate.sh)
+
+完整 Linux 普通检查、Stage1 原生套件和网关实机仍由 ning 在选定提交按原入口验收。
+
 ## 复核来源登记
 
 在持有工具的检出根目录执行以下命令。最后一个参数是待查候选的路径。
