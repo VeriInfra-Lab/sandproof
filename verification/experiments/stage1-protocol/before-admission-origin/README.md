@@ -13,15 +13,22 @@
 | `validated_lookup_has_origin` | 将原收件校验、全文查找、状态读取和来源选择连接到同一收件值和索引 |
 | `loaded_lookup_selects_execution` | 原 `load_using` 读出收件箱且全文命中 Unload 时，原 `current_execution_origin` 返回该会话最后一个 Create 或 Resume，派生的 `Clone` 返回其完整 intent |
 | `concrete_create_witness`、`concrete_unload_alone` | 真实选择函数分别返回原 Create 和空值。孤立 Unload 的封套合法，执行历史校验拒绝 |
+| `checked_session`、`full_lookup_reads` | 分别取回该会话在解码上下文下的成功校验，以及全文命中位置的完整条目 |
+| `checked_entry_resolution` | 已校验收件箱内的每一条实际存储条目都通过了原 Unload resolution 校验 |
+| `before_admission_fields` | 有接纳前记录且条目校验成功时，操作为 Unload，编码成功且至多 4096 字节，本地操作为空，保存的快照和可选结果满足原字段检查 |
+| `loaded_before_admission_origin` | 对任意全文命中的请求，从同一位置的 `BeforeAdmission` 记录推出请求为 Unload，并确定原来源选择及其完整 intent 的复制结果 |
+| `before_admission_witnesses` | 原接纳前 Unload 尚无结果时通过。相同记录改配 Create 或已附着的本地操作时拒绝，保存 Paused 的原反例也拒绝 |
 | `stale_unload_can_select_later_resume` | 在执行历史合法的非终态会话里，原查找仍命中旧 Unload；原状态给出 `current = false`，选择函数已返回随后尚未绑定本地操作的完整 Resume |
 
 读回定理从原生成函数 `load_using` 的成功结果推出解码和收件校验成功。在同一份收件箱上连接全文查找、状态、真实选择和复制。V0 提供 `FullGraphicContract`。读取及编解码使用 `InboxLoadEffects` 的逐操作结果，`DecodedStringsRepresentable` 只约束成功解码所得配置。退役、终局、续约与 Unload 使用原生成函数的编码参数。原查询如何使用接纳前关闭、当前且非终态三个条件，如何在同一事务的两次身份检查之间计算候选值并仅在提交成功后返回，仍需在调用处证明。V7 提供认证上下文来源，执行侧提供实际 Ready 观察。[依赖合同](../../../../docs/formal/dependencies.md) · [原查询](../../../../controller-service/src/controller/lifecycle_inbox/unload_resolution.rs)
+
+保存的快照需为 Running、非终态、已登记 VM、无不确定动作且有 lifetime。可选历史结果若存在则通过原时间字段检查。这些都是解码值上的事实；实际 VM 状态和当前 Ready 仍由执行侧观察。
 
 选择函数复用首次 Unload 已登记的抽取。物化时核对生成文件标出的三份完整 Rust 源码、五个值类型的构造子及所有字段；还原既有视图的导入和命名空间后，整个函数文件与原抽取逐字节相同。原选择证明和算术支撑页直接进入同一工程。新增定理只引用这一份 Session、Entry 和 intent 类型。[原抽取及视图](../unload-base-provenance/README.md) · [原选择合同](../inbox-origin-selection/README.md)
 
 ## 复现
 
-在仓库根运行。各输出目录须是新目录。第一条从仓库内的既有事务视图和四页证明来源重建本地导入闭包，输出逐文件摘要。
+在仓库根运行。各输出目录须是新目录。第一条从仓库内的既有事务视图、原组件和本包证明页重建本地导入闭包，输出逐文件摘要。
 
 ```sh
 pkg=verification/experiments/stage1-protocol/before-admission-origin
@@ -34,4 +41,4 @@ bash scripts/python-entry.sh "$pkg/formal.py" --prepare-only --output "$PREPARED
 bash scripts/python-entry.sh "$pkg/formal.py" --lock "$PROOF_LOCK" --output "$EVIDENCE"
 ```
 
-公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功且全文匹配 Unload 时，原选择函数返回同会话最后一个完整执行来源，复制保留完整 intent”。原查询的四个 SQLite 回归用例单独交 ning。[登记候选](registration-candidate.patch) · [原生测试 PR](https://github.com/VeriInfra-Lab/sandproof/pull/1134)
+公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功，任意请求全文命中已保存 BeforeAdmission 的位置时，请求必为 Unload，原选择函数返回同会话最后一个完整执行来源，复制保留完整 intent”。原查询的四个 SQLite 回归用例单独交 ning。[登记候选](registration-candidate.patch) · [原生测试 PR](https://github.com/VeriInfra-Lab/sandproof/pull/1134)

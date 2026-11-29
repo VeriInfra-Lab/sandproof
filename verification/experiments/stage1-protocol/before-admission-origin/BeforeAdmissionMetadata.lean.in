@@ -1,0 +1,169 @@
+import SandboxModel.Lifecycle.Protocol.LoadedOrigin
+import SandboxModel.Lifecycle.Protocol.UnloadValues
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service sandproof_controller_service.capture
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority sandproof_protocol.lifecycle.identity
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+open InboxLoad InboxValidation OriginSelection
+
+private theorem scan_checked_entry (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (session : Session) (ctx : AuthenticatedCenterContext) (entries : List Entry)
+    (initial final : EntrySummary)
+    (ok : entryScan unload inbox session ctx entries initial = .ok (.Ok final)) :
+    ∀ entry ∈ entries, UnloadResolution.validateView unload entry = .ok (.Ok ()) := by
+  induction entries generalizing initial with
+  | nil => simp
+  | cons head tail ih =>
+    unfold entryScan at ok
+    split at ok <;> try (solve | simp at ok)
+    split at ok <;> try (solve | simp at ok)
+    obtain ⟨kind, checked, afterKind⟩ := bind_success_value _ _ _ ok
+    cases kind with
+    | Err error => simp at afterKind
+    | Ok kind =>
+      obtain ⟨count, _, rest⟩ := bind_success_value _ _ _ afterKind
+      cases count with
+      | Err error => simp at rest
+      | Ok next =>
+        intro entry member
+        rcases List.mem_cons.mp member with rfl | later
+        · unfold InboxEntry.entryView at checked
+          obtain ⟨result, seen, continued⟩ := bind_success_value _ _ _ checked
+          cases result with
+          | Err error => simp at continued
+          | Ok value => cases value; exact seen
+        · exact ih next rest entry later
+
+/-- Validation visited this entry in the same inbox and ran its actual resolution check. -/
+theorem checked_entry_resolution {R T N U B : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (inbox : Inbox) (bounded : ConfigValidation.Representable inbox.config)
+    (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (session : Session) (member : session ∈ inbox.sessions.val)
+    (entry : Entry) (atEntry : entry ∈ session.entries.val) :
+    validate_entry_using unload entry = .ok (.Ok ()) := by
+  rw [inbox_refines saved terminal renewal unload graphic graphicLaw inbox bounded] at valid
+  obtain ⟨_, checked⟩ := checked_session _ _ _ _ _ valid session member
+  unfold sessionView at checked
+  obtain ⟨shape, _, afterShape⟩ := bind_success_value _ _ _ checked
+  cases shape with
+  | Err error => simp at afterShape
+  | Ok value =>
+    cases value
+    obtain ⟨renewed, _, afterRenewal⟩ := bind_success_value _ _ _ afterShape
+    cases renewed with
+    | Err error => simp at afterRenewal
+    | Ok value =>
+      cases value
+      obtain ⟨result, scanned, afterScan⟩ := bind_success_value _ _ _ afterRenewal
+      cases result with
+      | Err error => simp at afterScan
+      | Ok summary =>
+        rw [UnloadResolution.validate_entry_spec]
+        exact scan_checked_entry _ _ _ _ _ _ summary scanned entry atEntry
+
+/-- The saved snapshot contributed these precise values to an accepted BeforeAdmission
+entry. Its operation and successful encoding follow from validation. -/
+theorem before_admission_fields {U : Type} (unload : UnloadEncoding U)
+    (entry : Entry) (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (checked : validate_entry_using unload entry = .ok (.Ok ())) :
+    (∃ src cap, entry.intent.request.operation = .Unload src cap) ∧
+    (∃ bytes, unload.encode (.BeforeAdmission snapshot facts) = .ok (.Ok bytes) ∧ bytes.val.length ≤ 4096) ∧
+    entry.local_operation = none ∧ snapshot.phase = .Running ∧ snapshot.terminal = false ∧
+    snapshot.current_vm.isSome = true ∧ snapshot.uncertain_actions.val = [] ∧
+    snapshot.lifetime.isSome = true ∧ facts.any UnloadResolution.factsInvalid = false := by
+  rw [UnloadResolution.validate_entry_spec] at checked
+  have operation : UnloadResolution.unload entry = true := by
+    cases h : UnloadResolution.unload entry with
+    | true => rfl
+    | false => simp [UnloadResolution.validateView, present, h, UnloadResolution.corrupt] at checked
+  have original := checked
+  simp only [UnloadResolution.validateView, present, operation, ↓reduceIte] at checked
+  obtain ⟨encoded, encodedAt, rest⟩ := bind_success_value _ _ _ checked
+  cases encoded with
+  | Err error => simp at rest
+  | Ok bytes =>
+    have valid := (UnloadResolution.accepts_encoded_iff unload.encode entry _ bytes present operation encodedAt).mp
+      ((UnloadResolution.full_contract _ _).trans original)
+    obtain ⟨size, metadata, result⟩ := valid
+    have op : ∃ src cap, entry.intent.request.operation = .Unload src cap := by
+      cases h : entry.intent.request.operation <;> simp_all [UnloadResolution.unload]
+    simp [UnloadResolution.metadataInvalid, UnloadResolution.snapshotInvalid] at metadata
+    exact ⟨op, ⟨bytes, encodedAt, size⟩, by tauto⟩
+
+/-- With a recorded BeforeAdmission at the full lookup position, an arbitrary queried
+intent must itself be Unload. Selection and cloning use the same decoded session. -/
+theorem loaded_before_admission_origin {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts)) :
+    ∃ src cap selected, intent.request.operation = .Unload src cap ∧ entry.intent = intent ∧
+      entry.local_operation = none ∧ inbox.state s e = .ok (InboxState.workState session entry) ∧
+      session.current_execution_origin = .ok (some selected) ∧ LastOrigin session.entries.val selected ∧
+      AcceptedLifecycleIntent.Insts.CoreCloneClone.clone selected.intent = .ok selected.intent := by
+  have reading := loaded
+  rw [load_control_flow_refines] at reading
+  obtain ⟨_, _, bytes, _, afterBytes, afterDecode, _, _, _, decoded, _, _, _, _, validated⟩ :=
+    load_success_body io _ _ inbox before after reading
+  have checked := checked_entry_resolution saved terminal renewal unload graphic graphicLaw inbox
+    (represented afterBytes (alloc.vec.Vec.deref bytes) inbox afterDecode decoded) validated
+    session (List.mem_of_getElem? hs) entry (List.mem_of_getElem? he)
+  obtain ⟨⟨src, cap, op⟩, _, noLocal, _⟩ := before_admission_fields unload entry snapshot facts present checked
+  obtain ⟨found, row, hs', he', full⟩ := full_lookup_reads inbox intent s e hit
+  have atSession : found = session := Option.some.inj (hs'.symm.trans hs)
+  subst found
+  have atRow : row = entry := Option.some.inj (he'.symm.trans he)
+  subst row
+  rw [full] at op
+  obtain ⟨found, row, selected, hs', he', _, state, origin, last, cloned⟩ :=
+    loaded_lookup_selects_execution saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent src cap op s e hit
+  have atSession : found = session := Option.some.inj (hs'.symm.trans hs)
+  subst found
+  have atRow : row = entry := Option.some.inj (he'.symm.trans he)
+  subst row
+  exact ⟨src, cap, selected, op, full, noLocal, state, origin, last, cloned⟩
+
+open UnloadResolution.Values (encode beforeNoResult wrongPhase) in
+/-- Holding the stored BeforeAdmission fixed, a Create or an attached local
+operation is rejected. An Unload can have no saved result yet. -/
+theorem before_admission_witnesses :
+    UnloadResolution.run encode beforeNoResult = .ok (.Ok ()) ∧
+    UnloadResolution.run encode {beforeNoResult with intent := InboxAppend.Values.createEntry.intent} =
+      .ok (.Err .CorruptStore) ∧
+    UnloadResolution.run encode {beforeNoResult with local_operation := some 30#u64} =
+      .ok (.Err .CorruptStore) ∧
+    UnloadResolution.run encode wrongPhase = .ok (.Err .CorruptStore) := by
+  simp only [UnloadResolution.full_contract encode]
+  refine ⟨UnloadResolution.Values.expected_outcomes.2.2.1, ?_, ?_, UnloadResolution.Values.expected_outcomes.2.2.2.1⟩
+  · rfl
+  · simp [UnloadResolution.validateView, UnloadResolution.afterEncoding,
+      UnloadResolution.metadataInvalid, UnloadResolution.unload, beforeNoResult,
+      UnloadResolution.Values.before, UnloadResolution.Values.intent, EnvelopeValues.intent,
+      encode, UnloadResolution.Values.bytes, UnloadResolution.corrupt]
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.checked_entry_resolution
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.before_admission_fields
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_before_admission_origin
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.before_admission_witnesses
