@@ -786,12 +786,16 @@ def run(args, receipt, report, *, prepared=None):
                 parameters["timeout_ms"] = EXPIRY_TTL_MS
             client.create(parameters)
             report["parent"] = client.session
+            report["parent_acceptance"] = client.current_acceptance
             running = client.wait_running()
             owner = sdk_options(services.key, services.sdk_url, services.sdk_url)
             slot_path, context, claim = slot_and_claim(native)
-            [native_id] = capture_live_native_ids(native, [claim], original_json)
             if prepared is not None:
                 prepared.running = {"source": claim}
+            # A prepared deployment also has capacity for the ordinary template.
+            [native_id] = capture_live_native_ids(
+                native, [claim], original_json, allow_free=prepared is not None
+            )
             # Preserve the original accepted parent version for the keyed
             # operations below. Branch connections use the stock Connect API.
             parent = client.sdk()
