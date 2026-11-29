@@ -1,0 +1,40 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/tests.rs b/controller-service/src/controller/lifecycle_inbox/tests.rs
+index e73fb20c..43066221 100644
+--- a/controller-service/src/controller/lifecycle_inbox/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/tests.rs
+@@ -807,3 +807,6 @@ fn v3_epoch_provider_runs_without_an_open_sql_transaction_then_commits_original_
+     assert!(matches!(outcome, crate::DispatchResult::NoReadyAction));
+     assert_eq!(calls, 1);
+ }
++
++#[path = "../../../../verification/experiments/stage1-protocol/inbox-append/native_tests.rs"]
++mod proof_append;
+diff --git a/verification/experiments/stage1-protocol/inbox-append/native_tests.rs b/verification/experiments/stage1-protocol/inbox-append/native_tests.rs
+index f4e3fd45..f745f30f 100644
+--- a/verification/experiments/stage1-protocol/inbox-append/native_tests.rs
++++ b/verification/experiments/stage1-protocol/inbox-append/native_tests.rs
+@@ -224,3 +224,24 @@ fn retained_sdk_replay_precedes_current_guards() {
+     assert_eq!(inbox.record(&intent).unwrap(), (0, 1));
+     assert_eq!(inbox, before);
+ }
++
++#[test]
++fn fresh_unload_needs_the_prewrite_mapping() {
++    let request = unload();
++    let mut row = running();
++    let mapping = row.local.expect("mapped running session");
++    let mut inbox = with_session(row.clone());
++    let (s, e) = inbox.record(&request).expect("allow the fresh Unload");
++    assert_eq!((s, e), (0, row.entries.len()));
++    let state = inbox.state(s, e);
++    assert_eq!(state.intent, request);
++    assert!(state.current);
++    assert!(!state.terminal);
++    assert_eq!(state.current_session_version, request.accepted_version);
++    assert_eq!(state.refusal, row.refusal);
++    assert_eq!(state.local, Some(mapping));
++    assert_eq!(state.local_operation, None);
++
++    row.local = None;
++    assert_reject(with_session(row), &request, &JournalError::UnsupportedInput);
++}

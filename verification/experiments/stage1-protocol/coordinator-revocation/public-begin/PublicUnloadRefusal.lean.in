@@ -1,0 +1,207 @@
+import SandproofActualRecord.PublicUnload
+import SandboxModel.Lifecycle.Protocol.InboxRecordNewSession
+
+open Aeneas Aeneas.Std
+open SandboxModel.Stage1Protocol SandproofParentCommitRust.ErrorTransport
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session)
+namespace SandproofActualRecordRust.PublicUnloadRefusal
+open controller.lifecycle_inbox recording PublicBegin PublicReplay SourceFlowLink InboxAppend
+noncomputable section
+set_option autoImplicit false
+
+/-- The SDK-renewal gate is unreachable for an Unload. All earlier guards
+return Conflict, except the operation-shape guard which returns UnsupportedInput. -/
+theorem refusal_kind (inbox : model.Inbox) (session : Session) (intent : Intent) (error : RequestError)
+    (op : ∃ source capture, intent.request.operation = .Unload source capture)
+    (refused : existingDecision inbox session intent = .reject error) :
+    error = .Conflict ∨ error = .UnsupportedInput := by
+  obtain ⟨source, capture, operation⟩ := op
+  have terminal : isDestroy intent.request.operation = false := by simp [operation, isDestroy]
+  have sdk : InboxRecord.sdkRenewal intent = false := by simp [InboxRecord.sdkRenewal, operation]
+  simp only [existingDecision, terminal, sdk, Bool.false_and, Bool.not_false, Bool.true_and] at refused
+  split_ifs at refused <;> simp_all
+
+variable [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+    (begun : SandproofUnloadWorldBegin.controller.transaction.WorldTransaction)
+    (after : UnloadWorldBegin.Conn) (ns : Str)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+
+local notation "sourceRecord" =>
+  SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+
+include started borrowed
+private theorem record_refusal (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (op : ∃ source capture, intent.request.operation = .Unload source capture)
+    (miss : inbox.find intent = .ok (.Ok none)) (error : RequestError)
+    (answer : inbox.record intent = .ok (.Err error, inbox))
+    (kind : error = .Conflict ∨ error = .MaintenanceCapacity ∨ error = .UnsupportedInput) :
+    record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Err (fromRequest error), afterLoad) ∧
+    journalDecision journal intent context =
+      .ok ((.Err (fromRequest error), {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  have admitted := (InboxAdmission.accepts_iff inbox intent context).mpr ⟨config, valid⟩
+  obtain ⟨source, capture, operation⟩ := op
+  have recorded : record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Err (fromRequest error), afterLoad) := by
+    change liftResult transferOutcome (sourceRecord (oldRetirement retirement) (oldTerminal terminal)
+      (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic) (ScopeTransport.recordEffects reads)
+      (holder begun ns) intent context) = _
+    unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+    simp only [reads]
+    rw [loaded]
+    simp [admitted, miss, operation, answer, liftResult, transferOutcome, convertOutcome,
+      core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+      SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy]
+  have parent : proof_record_actual_parent retirement terminal renewal unload graphic codec hook
+      (holder begun ns).tx ns () intent context () = .ok (.Err (fromRequest error), ()) := by
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    simp [record_transaction_using, recorded, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  have decision := journal_error journal intent context (fromRequest error) _
+    (started_reply hook journal intent context () begun after ns started borrowed _ () parent)
+  refine ⟨recorded, ?_⟩
+  rcases kind with rfl | rfl | rfl <;> exact decision
+
+/-- A first Unload that fails an existing-session guard returns that guard's exact error.
+The original inbox and post-load holder are retained. The public decision needs no
+observation from attach, save, a crash hook or commit. -/
+theorem fresh_refusal (inbox : model.Inbox) (afterLoad : StandardRecord Unit) (s : Usize)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (op : ∃ source capture, intent.request.operation = .Unload source capture)
+    (selected : ExistingSelection inbox intent s) (error : RequestError)
+    (refused : existingDecision inbox (inbox.sessions.val[s.val]'(selected_bound inbox intent s selected))
+      intent = .reject error) :
+    inbox.record intent = .ok (.Err error, inbox) ∧
+    record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Err (fromRequest error), afterLoad) ∧
+    journalDecision journal intent context =
+      .ok ((.Err (fromRequest error), {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  obtain ⟨out, answer, post⟩ := WP.spec_imp_exists (record_existing_contract inbox intent s selected)
+  rw [refused] at post
+  change out = (.Err error, inbox) at post
+  subst out
+  have kind := refusal_kind inbox _ intent error op refused
+  exact ⟨answer, record_refusal journal intent context begun after ns started borrowed inbox afterLoad
+    loaded config valid op ((InboxLookup.find_none_iff inbox intent).mpr selected.1) error answer
+    (kind.elim Or.inl (fun h => Or.inr (Or.inr h)))⟩
+
+/-- No retained key and no matching session. The existing fresh-record contract supplies
+the first error even if several guards fail; Unload cannot create a new session. -/
+theorem missing_session (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (op : ∃ source capture, intent.request.operation = .Unload source capture)
+    (missing : InboxRecord.NewSession inbox intent) :
+    ∃ error : RequestError, InboxRecord.freshDecision inbox intent = .reject error ∧
+      (error = .Conflict ∨ error = .MaintenanceCapacity ∨ error = .UnsupportedInput) ∧
+      inbox.record intent = .ok (.Err error, inbox) ∧
+      record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+        .ok (.Err (fromRequest error), afterLoad) ∧
+      journalDecision journal intent context =
+        .ok ((.Err (fromRequest error), {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  obtain ⟨source, capture, operation⟩ := op
+  have first : ∃ error : RequestError, InboxRecord.freshDecision inbox intent = .reject error ∧
+      (error = .Conflict ∨ error = .MaintenanceCapacity ∨ error = .UnsupportedInput) := by
+    simp only [InboxRecord.freshDecision, operation]
+    repeat' first
+      | exact ⟨.Conflict, rfl, Or.inl rfl⟩
+      | exact ⟨.MaintenanceCapacity, rfl, Or.inr (Or.inl rfl)⟩
+      | exact ⟨.UnsupportedInput, rfl, Or.inr (Or.inr rfl)⟩
+      | split
+  obtain ⟨error, refused, kind⟩ := first
+  obtain ⟨out, answer, post⟩ := WP.spec_imp_exists (InboxRecord.record_new_session_contract inbox intent missing)
+  rw [refused] at post
+  change out = (.Err error, inbox) at post
+  subst out
+  exact ⟨error, refused, kind, answer, record_refusal journal intent context begun after ns started borrowed
+    inbox afterLoad loaded config valid ⟨source, capture, operation⟩
+    ((InboxLookup.find_none_iff inbox intent).mpr missing.1) error answer kind⟩
+
+/-- The accepted fixture with only its requested source incarnation changed. -/
+def otherIncarnation : Intent :=
+  {Values.unload with request := {Values.unload.request with operation := .Unload 2#u64 1#u64}}
+
+/-- Both observations use the original running session and the same request for a different
+incarnation. At capacity two the reserved slot refuses first. At capacity eight the
+operation check is reached. Neither result revokes the mapped sandbox. -/
+theorem mapped_guard_order (reserved : Bool) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some
+      (Values.withSession Values.runningSession
+        (if reserved then 2#u16 else 8#u16))), afterLoad)) :
+    Values.runningSession.local = some ⟨10#u64, 20#u64, 30#u64⟩ ∧
+    Validation.ValidEnvelope otherIncarnation EnvelopeValues.context ∧
+    journalDecision journal otherIncarnation EnvelopeValues.context =
+      .ok ((.Err (if reserved then .Conflict else .UnsupportedInput),
+        {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  let limit := if reserved then 2#u16 else 8#u16
+  let inbox := Values.withSession Values.runningSession limit
+  let error : RequestError := if reserved then .Conflict else .UnsupportedInput
+  have selected : ExistingSelection inbox otherIncarnation 0#usize := Values.unload_selection
+  have valid : Validation.ValidEnvelope otherIncarnation EnvelopeValues.context := Values.normal_unload_valid
+  have refused : existingDecision inbox Values.runningSession otherIncarnation = .reject error := by
+    cases reserved <;> simp [existingDecision, inbox, otherIncarnation, error, limit, Values.withSession,
+      Values.runningSession, InboxLookup.Witness.session, Values.createEntry, InboxRecord.pendingEntry,
+      InboxLookup.Witness.singleton, InboxLookup.Witness.inbox, Values.unload, Values.operationIntent,
+      EnvelopeValues.intent, isDestroy, operationAllowed, InboxRecord.Values.createIntent]
+  have result := fresh_refusal journal otherIncarnation EnvelopeValues.context begun after ns started borrowed
+    inbox afterLoad 0#usize loaded ⟨rfl,rfl⟩ valid ⟨_,_,rfl⟩ selected error refused
+  refine ⟨rfl, valid, ?_⟩
+  cases reserved <;> exact result.2.2
+
+/-- The same valid Unload with an unrepresented session ID. -/
+def unseen : Intent := {Values.unload with request := {Values.unload.request with
+  binding := {Values.unload.request.binding with session := "unseen"} }}
+
+/-- A single loaded lane, optionally occupied by the original mapped session. -/
+def laneInbox (openWindow occupied : Bool) : model.Inbox :=
+  {InboxRecord.Values.emptyInbox with
+    lanes := InboxLookup.Witness.singleton ⟨1#u16, 0#u64, some (if openWindow then 1#u64 else 2#u64), none⟩
+    sessions := if occupied then InboxLookup.Witness.singleton Values.runningSession else InboxLookup.Witness.empty _}
+
+/-- Hold the valid incoming Unload fixed and vary the lane in the loaded inbox. A foreign
+window wins even with the slot occupied. The open lane refuses an occupied slot before
+checking the operation, and an available slot reaches UnsupportedInput. -/
+theorem missing_session_guard_order (openWindow occupied : Bool) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some (laneInbox openWindow occupied)), afterLoad)) :
+    Validation.ValidEnvelope unseen EnvelopeValues.context ∧
+    journalDecision journal unseen EnvelopeValues.context =
+      .ok ((.Err (if openWindow then (if occupied then .MaintenanceCapacity else .UnsupportedInput) else .Conflict),
+        {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  classical
+  let inbox := laneInbox openWindow occupied
+  let error : RequestError := if openWindow then (if occupied then .MaintenanceCapacity else .UnsupportedInput)
+                             else .Conflict
+  have valid : Validation.ValidEnvelope unseen EnvelopeValues.context := Values.normal_unload_valid
+  have missing : InboxRecord.NewSession inbox unseen := by
+    cases occupied <;> simp [InboxRecord.NewSession, InboxLookup.NoKey, inbox, laneInbox, unseen,
+      InboxLookup.Witness.singleton, InboxLookup.Witness.empty, Values.runningSession, InboxLookup.Witness.session,
+      Values.createEntry, InboxRecord.pendingEntry, InboxRecord.Values.createIntent, Values.unload,
+      Values.operationIntent, EnvelopeValues.intent]
+  have order : InboxRecord.freshDecision inbox unseen = .reject error := by
+    cases openWindow <;> cases occupied <;> simp [InboxRecord.freshDecision, inbox, laneInbox, error, unseen,
+      InboxRecord.Values.emptyInbox, InboxLookup.Witness.inbox, InboxLookup.Witness.empty, InboxLookup.Witness.singleton,
+      InboxRecord.retiredMatch, InboxRecord.firstIndex, Values.runningSession, InboxLookup.Witness.session,
+      Values.unload, Values.operationIntent, EnvelopeValues.intent]
+  obtain ⟨actual, decision, _, _, _, reply⟩ :=
+    missing_session journal unseen EnvelopeValues.context begun after ns started borrowed inbox afterLoad
+      loaded ⟨rfl,rfl⟩ valid ⟨_,_,rfl⟩ missing
+  rw [order] at decision
+  cases decision
+  refine ⟨valid, ?_⟩
+  cases openWindow <;> cases occupied <;> exact reply
+
+end
+end SandproofActualRecordRust.PublicUnloadRefusal
+
+#audit_controller_proof SandproofActualRecordRust.PublicUnloadRefusal.refusal_kind
+#audit_controller_proof SandproofActualRecordRust.PublicUnloadRefusal.fresh_refusal
+#audit_controller_proof SandproofActualRecordRust.PublicUnloadRefusal.mapped_guard_order
+#audit_controller_proof SandproofActualRecordRust.PublicUnloadRefusal.missing_session
+#audit_controller_proof SandproofActualRecordRust.PublicUnloadRefusal.missing_session_guard_order
