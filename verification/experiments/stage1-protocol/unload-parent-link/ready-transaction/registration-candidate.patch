@@ -1,0 +1,185 @@
+diff --git a/verification/experiments/stage1-protocol/digest-uses/inventory.json b/verification/experiments/stage1-protocol/digest-uses/inventory.json
+index 21e820a1..c48f19b5 100644
+--- a/verification/experiments/stage1-protocol/digest-uses/inventory.json
++++ b/verification/experiments/stage1-protocol/digest-uses/inventory.json
+@@ -25,7 +25,7 @@
+     "verification/experiments/stage1-protocol/create-standard-adapter/TypesExternal.lean.in": "968be1eb530f48569c916d324596e04f7024882d35f27b636a4cc06a5b921ae8",
+     "verification/experiments/stage1-protocol/schema-leaves/formal.py": "f89e407b5623f3e50dc5eef1760f5ffd3889f4320032fd42acc1fe3a47f5b42d",
+     "verification/experiments/stage1-protocol/inbox-load/formal.py": "ed5b3bc7e4b93d7a0acdbd7e9dca40522c36dce0d088ef82becf42527b162e92",
+-    "verification/experiments/stage1-protocol/registered.py": "cbf96773b3b19a83259d25d60f2b7f803bea4f3f574dd0a9208c109ce4c2b881",
++    "verification/experiments/stage1-protocol/registered.py": "177e0b30cb1b8fd16e4df3f836e5b11e4622bcc9cb1b73841e5cba2317a674a6",
+     "verification/experiments/stage1-protocol/serde-binding/binding.py": "2b73a06aa372aa09cedc19e13a043a60ed1e5768937093cbb572d6871fdeb013",
+     "verification/aeneas/sqlite/SandproofSqlite/TypesExternal.lean": "4bd78eb7f545377f7fea06ccb5a89f2b2b10e9f0e2a2d171284c063fa338b673",
+     "verification/aeneas/sqlite-statements/SandproofSqliteStatements/TypesExternal.lean": "b22b9a544018ac114c7d992acfdc2ab28b0379cf4ddb82b59955abc92048e7ab",
+diff --git a/verification/experiments/stage1-protocol/registered.py b/verification/experiments/stage1-protocol/registered.py
+index 377035a5..a274190c 100644
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -393,8 +393,8 @@ NATIVE_DRIVERS = (
+ CRATE_CASES = ('schema-leaves', 'envelope-schema', 'envelope-bytes', 'json-wire')
+ NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 687
+-AUDIT_DECLARATION_COUNT = 2996
++AUDIT_TEMPLATE_COUNT = 688
++AUDIT_DECLARATION_COUNT = 3005
+
+
+ def native_labels(profile='full'):
+diff --git a/verification/experiments/stage1-protocol/test_registered.py b/verification/experiments/stage1-protocol/test_registered.py
+index 5ef271ac..01630031 100644
+--- a/verification/experiments/stage1-protocol/test_registered.py
++++ b/verification/experiments/stage1-protocol/test_registered.py
+@@ -643,7 +643,8 @@ class Registration(OriginalReadPlanFixture):
+             'ready-origin'])
+         self.assertEqual(registered.UNLOAD.PARENT_AUDIT_INPUTS['ready-origin'], {
+             'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding',
+-            'ready-origin/ReadyCurrentEntry', 'ready-origin/ReadyReturnedSnapshot'})
++            'ready-origin/ReadyCurrentEntry', 'ready-origin/ReadyReturnedSnapshot',
++            'ready-transaction/ReadyTransactionOrder'})
+
+     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
+         with tempfile.TemporaryDirectory() as directory:
+diff --git a/verification/experiments/stage1-protocol/unload_audits.py b/verification/experiments/stage1-protocol/unload_audits.py
+index f7064ea0..cd7f54bf 100644
+--- a/verification/experiments/stage1-protocol/unload_audits.py
++++ b/verification/experiments/stage1-protocol/unload_audits.py
+@@ -18,7 +18,8 @@ PARENT_AUDIT_INPUTS = {
+     'prefix-reordered': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontierReordered'},
+     'finish': {'finish/UnloadFinishInputs', 'finish/UnloadFinish'},
+     'finish-reordered': {'finish/UnloadFinishInputs', 'finish/UnloadFinishReordered'},
+-    'ready-origin': {'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding', 'ready-origin/ReadyCurrentEntry', 'ready-origin/ReadyReturnedSnapshot'},
++    'ready-origin': {'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding', 'ready-origin/ReadyCurrentEntry', 'ready-origin/ReadyReturnedSnapshot',
++                     'ready-transaction/ReadyTransactionOrder'},
+     'revision': {'revision-transport/RevisionReadyTransport', 'revision-call/RevisionReadErrors',
+                  'revision-call/RevisionReadSuccess', 'revision-call/RevisionParentCall',
+                  'ParentErrors', 'ParentRejects'},
+@@ -70,7 +71,7 @@ def check_parent_audits(root, result, folder):
+
+
+ def check_parent_captures(folder, result, evidence):
+-    captures = [('begin', 'result.json', 'head', 'tree', 'complete')]
++    captures = [(name, 'result.json', 'head', 'tree', 'complete') for name in ('begin', 'ready-transaction')]
+     captures += [('frontier-' + name, 'probe-result.json', 'source_commit', 'source_tree', 'generated')
+                  for name in ('prefix', 'parent', 'reordered')]
+     captures += [('finish-' + name, 'result.json', 'source_commit', 'source_tree', 'complete')
+diff --git a/verification/experiments/stage1-protocol/unload_parent_transaction.py b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+index e89f1caa..21fb94dd 100644
+--- a/verification/experiments/stage1-protocol/unload_parent_transaction.py
++++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+@@ -23,7 +23,7 @@ CASES = {
+     'finish-reordered': 'UnloadFinishReordered',
+     'revision': 'RevisionParentCall',
+     'parent-link': 'UnloadParentLink',
+-    'ready-origin': 'ReadyReturnedSnapshot',
++    'ready-origin': 'ReadyTransactionOrder',
+ }
+ AUTH_TEST = 'proof_first_unload_prepare_orders_inbox_authentication_and_source_decode'
+ COMMIT_TEST = 'proof_first_prepare_after_commit_error_preserves_original_durable_work'
+@@ -122,6 +122,14 @@ def run_native(output, result):
+                                             fixture_sha256=digest(target),
+                                             executable_sha256=executable_sha256)
+
++    outer = PACKAGE / 'ready-transaction/check_native.py'
++    result['ready_transaction'] = {}
++    for variant in ('correct', 'return-base', 'omit-final-identity', 'ignore-commit'):
++        directory = output / ('ready-' + variant)
++        command(result, env, ROOT, output, 'ready-check-' + variant,
++                [sys.executable, '-B', outer, directory, variant])
++        result['ready_transaction'][variant] = digest(directory / 'test.log')
++
+
+ def run_formal(output, result, identity, receipt_path, native_archive, native_manifest):
+     registered = load(ROOT / HERE / 'registered.py')
+@@ -153,6 +161,11 @@ def run_formal(output, result, identity, receipt_path, native_archive, native_ma
+     fixed = json.loads((ROOT / 'verification/foundations-environment.json').read_bytes())
+     pair = check_pair(revisions['base-revision'], revisions['parent'], identity, parent, fixed['target'])
+     write_json(captures / 'revision-pair.json', pair)
++    sys.path.insert(0, str(PACKAGE / 'ready-transaction'))
++    import capture_outer
++    from prepare_outer import extend
++    outer = captures / 'ready-transaction'
++    write_json(outer / 'result.json', capture_outer.capture(ROOT, outer, identity, parent, fixed, tools))
+     frontiers = {name: captures / ('frontier-' + name) for name in ('prefix', 'parent', 'reordered')}
+     for name, folder in frontiers.items():
+         if probe_prepare_iterators.probe('json-boundary', folder, tools, lock, False,
+@@ -188,6 +201,9 @@ def run_formal(output, result, identity, receipt_path, native_archive, native_ma
+         elif case == 'ready-origin':
+             ready = load(PACKAGE / 'ready-origin/prepare_ready.py')
+             ready.prepare(project, output / 'parent-link/project', identity, tools.parent)
++            extend(project, revisions['base-revision'] / 'generated' / prepare_revision_call.BASE,
++                   revisions['parent'] / 'generated' / prepare_revision_call.PARENT,
++                   outer / 'generated' / capture_outer.MODULE)
+         elif case.startswith('prefix'):
+             wrong = case.endswith('reordered')
+             prepare_unload_frontier.materialize(frontiers['reordered' if wrong else 'prefix'],
+@@ -196,7 +212,7 @@ def run_formal(output, result, identity, receipt_path, native_archive, native_ma
+             mode = 'reordered' if case.endswith('reordered') else 'tail'
+             prepare_unload_finish.materialize(finishes[mode], finishes['parent'],
+                 frontiers['prefix'], frontiers['parent'], begin, project, packages, mcp, mode, identity=identity)
+-        plan = json.loads((project / 'plan.json').read_bytes())
++        plan = json.loads((project / ('outer-plan.json' if case == 'ready-origin' else 'plan.json')).read_bytes())
+         if case in ('revision', 'parent-link'):
+             roots, source = plan['roots'], plan['source_commit']
+             expected_roots = [root, 'ParentRejects'] if case == 'revision' else [root]
+@@ -233,6 +249,11 @@ def validate_native_result(receipt, identity):
+             views['original'].get(key) != views['restored'].get(key)
+             for key in ('rust_sha256', 'fixture_sha256', 'tests')):
+         raise ValueError('missing parent transaction variants or original restoration')
++    expected = ('correct', 'return-base', 'omit-final-identity', 'ignore-commit')
++    if list(receipt.get('ready_transaction', {})) != list(expected) or any(
++            not re.fullmatch(r'[0-9a-f]{64}', digest)
++            for digest in receipt['ready_transaction'].values()):
++        raise ValueError('missing original ready transaction native variants')
+     for name, view in views.items():
+         tests = [REJECTIONS[name][0]] if name in REJECTIONS else list(TESTS)
+         if view['tests'] != tests or any(not re.fullmatch(r'[0-9a-f]{64}', view.get(key, ''))
+diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
+index 31872f49..d819625a 100644
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -229,6 +229,7 @@ f5e0af2f7a1c85845cf943ee689bc132960b605437454a91cc4ea23a269c3dee  verification/e
+ 4f8d46ef50a2e2c4ccb16cb769b9ee9a318fb3a305c3bbcdff19b9601eb9c539  verification/experiments/stage1-protocol/decode-assembly/public-registration-candidate.patch
+ fd30ddb55e69cb3a48148baa60a0430158976ea528179c0b49e589f1bb959980  verification/experiments/stage1-protocol/decode-assembly/support.py
+ 7367be6e96625ee2aefcfbd20b07b7049a939598ec5ba6d56bb874866e13d79a  verification/experiments/stage1-protocol/decode-assembly/test_binding.py
++4b2b33e55f8ba2709227ce2a1d45d17c932cbb2c22cc11112cac7c0e4fde235a  verification/experiments/stage1-protocol/digest-uses/inventory.json
+ 813addab538fcab4ed5d00f282c04182bb2f5d73ff0e549a8d4d9d12f6defb26  verification/experiments/stage1-protocol/envelope-budget/Cargo.lock
+ c299e03483546ad7742c129a19307cf1a29b458d076a841b50ac38e46597f89f  verification/experiments/stage1-protocol/envelope-budget/Cargo.toml
+ db488bba4334faceb41c75ca58e7ab89646b419836e6e8c6155952f2b291531d  verification/experiments/stage1-protocol/envelope-budget/EnvelopeBudget.lean.in
+@@ -861,7 +862,7 @@ b99e41ddf8777effe8089861034ee4d2eaf4f1b843cdb83b2b183e879a11abcf  verification/e
+ 71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+ 1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
+-cbf96773b3b19a83259d25d60f2b7f803bea4f3f574dd0a9208c109ce4c2b881  verification/experiments/stage1-protocol/registered.py
++177e0b30cb1b8fd16e4df3f836e5b11e4622bcc9cb1b73841e5cba2317a674a6  verification/experiments/stage1-protocol/registered.py
+ 397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
+ a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
+ fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
+@@ -996,7 +997,7 @@ e3eb35a40d563a8c3037582cb8482d4efa4477995b74655b53907771681656fe  verification/e
+ 46e1c1b071aaf03f5834cc3d03dd3e31d381b3d745510d26f8c3eef6e4ca5fa0  verification/experiments/stage1-protocol/terminal-binding/prepare.py
+ 4eb94c981d8bd6ec3cee2ea082195f0674c3310f09e4423e3b2f47c8a5ff0115  verification/experiments/stage1-protocol/terminal-binding/roots.rs.in
+ d17fe50c422ca1b425de04b2b3c5d2c4ece1e709db8c091bc19ad09d3529002b  verification/experiments/stage1-protocol/test_manifest_validation_formal.py
+-13ffe46d510a67a52a7c04fccec0fbb5ddc378a915d71dfef76ae6ef9fef3a2f  verification/experiments/stage1-protocol/test_registered.py
++194c46ebe355ee0fbd16e27bb43073210bbc59281a4ba04ab193922d3c61da75  verification/experiments/stage1-protocol/test_registered.py
+ efd023b98a9b795b4fa2d6a268f314917f376a6b39cd57d1802e81b1993973c9  verification/experiments/stage1-protocol/test_replay_formal.py
+ 63954d49c5951541c853e6bb87d8a280652076484a4e7164363537fe3b607782  verification/experiments/stage1-protocol/test_source_views.py
+ 503754f5a4eba7b399076d00887e51596eacd9c4a32b85e34fe0cf76d0259ff7  verification/experiments/stage1-protocol/unload-current-captures.json
+@@ -1014,7 +1015,17 @@ be87b690a322072a800c3dadfab0223a1bbec2025f8ca0d65d34da2ca4c918ac  verification/e
+ 0d81ab3e6e327e79430b943bd55b467dd3496f06ecd6dfd9ab02bbb800841c4b  verification/experiments/stage1-protocol/unload-observation/src/lib.rs
+ 284f8453a17451f153cae997ed232f6315e8070b0d6caaa93590ec81c072fc40  verification/experiments/stage1-protocol/unload-observation/test_drivers.py
+ 7ebb902f46ac7ba31b82b9496091b1305a97ee096c0dc01ec14c428d18c15448  verification/experiments/stage1-protocol/unload-observation/tests/contract.rs
++0df011ce975d6b7f2e6eef21d0a0752721f04316d0a1a6d692f89959cb0d3b5d  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/Calls.lean.in
++64a8f69bc313a62e0a3b7d694f81effa7b0f7698fb8c6e0ee5d5fad715e448d7  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/Carriers.lean.in
++ffd49b88dd950b6c513bf84b530db7c538acfa3f73e9744cdc877a2c20924376  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/ReadyTransactionOrder.lean.in
++176235b06a0e2d58b7b265e7c85340dd19b9a7e7bf71d5af0a2faa0eb4ee9213  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/capture_outer.py
++ba209805bc0bf05073936d5bd6957cb1b00b782e9b73187fa5d79530ef17875d  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/check_native.py
++8cd012e1b24edbe506740af52621e6b0f236350d08cf3c2aa4d019860fc61b10  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/check_outer.py
++27eb5991791763ec2e3f412a68a48cb6d8411934c496b01490cd9ff9fa3c000c  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/generated-inputs.json
++66fd87ba8bd5c340b1189efc50225535953a0001397b345d6fad1338af187715  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/native-transaction.rs.in
++334d91d6b81e436680cdce7af937d11ad3627572be12dab4b0c5cfdbc31bdedc  verification/experiments/stage1-protocol/unload-parent-link/ready-transaction/prepare_outer.py
+ 621b3e78e670107e2b7c88fbc7e1eaca69e50e430b0d99ca524e3e2af3d991cb  verification/experiments/stage1-protocol/unload_audit_driver.py
+-eca5c60b6f094da9b04b1e0c179b63ddae77094dba80ef1836adffb239ebcbee  verification/experiments/stage1-protocol/unload_audits.py
++3b4cf38a5f9208968b2e71b27f16d9dc9401a9461c0a722524f863b21a42419e  verification/experiments/stage1-protocol/unload_audits.py
+ 81b12c9a303fe4293b00a85271950f6c7c40380847a2bb7a759f47f2d716d835  verification/experiments/stage1-protocol/unload_current_capture.py
++fe66a3cfcfac281c5bcc6b420c967d1d74a0b6c8e677006bdc54ac0f6f30286e  verification/experiments/stage1-protocol/unload_parent_transaction.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json

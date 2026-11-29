@@ -1,0 +1,26 @@
+
+variable [SandproofUnloadFirstObservation.Representations]
+
+/-- Replies of the six named calls left external by the original outer capture. -/
+class JournalCalls [Representations] [Lease] [SandproofUnloadFirstObservation.Representations] where
+  readWorld : controller.ControllerJournal → Result (core.result.Result sandbox_controller_core.model.World JournalError)
+  beginRead : rusqlite.Connection → Result (core.result.Result rusqlite.transaction.Transaction rusqlite.error.Error)
+  checkIdentity : controller.transaction.CommittedWorld → rusqlite.Connection → Result (core.result.Result Unit JournalError)
+  validateInbox : rusqlite.Connection → sandbox_controller_core.model.World → Result (core.result.Result Unit JournalError)
+  fill : ∀ {E : Type}, host_contract.HostEvidence E → serde_core.de.DeserializeOwned E →
+    controller.lifecycle_inbox.readiness.snapshot.ReadyCandidate → rusqlite.transaction.Transaction →
+    Str → sandbox_controller_core.model.World → I64 →
+    Result ((core.result.Result Unit JournalError) × controller.lifecycle_inbox.readiness.snapshot.ReadyCandidate)
+  commitRead : rusqlite.transaction.Transaction → Result (core.result.Result Unit rusqlite.error.Error)
+
+variable [calls : JournalCalls]
+abbrev controller.ControllerJournal.world := calls.readWorld
+abbrev rusqlite.transaction.Connection.unchecked_transaction := calls.beginRead
+abbrev controller.transaction.CommittedWorld.check_identity := calls.checkIdentity
+abbrev controller.lifecycle_inbox.codec.validate := calls.validateInbox
+abbrev controller.lifecycle_inbox.readiness.snapshot.fill_candidate {E : Type} := @JournalCalls.fill _ _ _ calls E
+abbrev rusqlite.transaction.Transaction.commit := calls.commitRead
+abbrev alloc.string.String.Insts.CoreOpsDerefDerefStr.deref :=
+  SandproofFoundationsRust.alloc.string.String.Insts.CoreOpsDerefDerefStr.deref
+
+variable [Operations]

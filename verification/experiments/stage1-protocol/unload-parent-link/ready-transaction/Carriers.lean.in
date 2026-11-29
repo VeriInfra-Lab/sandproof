@@ -1,0 +1,19 @@
+import ReadyReturnedSnapshot
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+
+namespace SandproofReadyTransaction
+
+/-- The journal owns an external lease. The reader never examines its value. -/
+class Lease where
+  Carrier : Type
+
+abbrev controller.ControllerLease [lease : Lease] := lease.Carrier
+abbrev core.cell.RefCell := SandproofStage1RequestRust.CellBeforeBorrow
+abbrev host_contract.HostEvidence [SandproofUnloadFirstObservation.Representations] (E : Type) :=
+  SandproofUnloadFirstObservation.host_contract.HostEvidence E
+abbrev serde_core.de.DeserializeOwned (E : Type) :=
+  SandproofUnloadFirstObservation.serde_core.de.DeserializeOwned E
+
+variable [Representations] [Lease]
