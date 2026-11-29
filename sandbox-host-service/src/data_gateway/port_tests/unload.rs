@@ -292,7 +292,7 @@ async fn original_unload_sender_closes_the_live_gateway_response() {
     tokio::select! {
         biased;
         _ = body.frame() => panic!("the fixture must hold the original gateway response open"),
-        _ = std::future::ready(()) => {}
+        () = std::future::ready(()) => {}
     }
 
     let unload = prepare_unload(&app, &state, &create, &context);
