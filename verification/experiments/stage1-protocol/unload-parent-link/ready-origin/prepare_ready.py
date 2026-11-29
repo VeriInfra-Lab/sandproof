@@ -13,15 +13,16 @@ from tools.acceptance_receipts import sha, write_json
 from tools.proof_batch import closure
 from tools.proof_native_suite import load
 
-MODULE = 'ReadyCurrentEntry'
+MODULE = 'ReadyReturnedSnapshot'
 PROVIDERS = ['BaseInboxView.lean', 'InboxParentCarriers.lean']
 ISOLATED = {'SandproofStage1Request.Types', 'SandproofStandardRecord.Types'}
 AUDITS = {
     'ReadyReadGates': ('empty_store', 'authentication_error', 'lookup_error', 'missing_intent'),
     'ReadyOriginBinding': ('same_calls', 'base_rejects', 'context_leaf', 'loaded_source_first_error',
                            'source_gate_witnesses'),
-    MODULE: ('reader_clone', 'first_at_current', 'reads_current', 'loaded_source_and_current',
-             'absent_local_returns_pair', 'equal_version_witnesses'),
+    'ReadyCurrentEntry': ('reader_clone', 'first_at_current', 'reads_current', 'loaded_source_and_current',
+                          'absent_local_returns_pair', 'equal_version_witnesses'),
+    MODULE: ('successful_snapshot', 'selected_snapshot', 'loaded_snapshot_returns', 'distinct_return_witnesses'),
 }
 READY = 'SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready'
 
