@@ -1667,7 +1667,8 @@ class UnloadRuntime:
             # The lease still excludes other users of the fixed test Redis UID.
             if processes_in_uid_range(service['owner_uid'], service['owner_uid']):
                 raise RuntimeError('original Redis UID domain not empty; retain AOF storage')
-            report['redis_aof_retirement'] = retire_files(service, observed, self.root)
+            report['redis_aof_retirement'] = retire_files(service, observed, self.root,
+                                                         host_lease=self.lease.identity)
         report['cleanup']='product-gc-settled-exact-runtime-free-managers-exited'
         # Actual host audit calls original observe_position_free, including
         # exact retirement of VMM/helpers/network. Product material references

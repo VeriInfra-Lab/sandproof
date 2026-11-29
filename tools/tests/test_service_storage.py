@@ -378,21 +378,44 @@ class ServiceStorageTests(unittest.TestCase):
                         budget=dict(logical_file_bytes=512, entries=8),
                         last_stable=dict(entries=4, logical_file_bytes=total))
         # Files and cleanup are real. A component temp dir has one filesystem.
-        with patch.object(aof, 'check_directory'), patch.object(aof, 'redis_aof', return_value=extent):
+        with (patch.object(aof, 'check_directory'), patch.object(aof, 'redis_aof', return_value=extent),
+              patch('tools.check_kvm_host.trusted_path', side_effect=lambda path: path),
+              patch('tools.ci_retention.reject_mounts')):
             with self.assertRaisesRegex(ValueError, 'differs'):
-                aof.retire_files(record, dict(observed, identity=[info.st_dev, info.st_ino+1]), self.root)
+                aof.retire_files(record, dict(observed, identity=[info.st_dev, info.st_ino+1]),
+                                 self.root, host_lease='a'*64)
             unknown = subdir/'leftover'
             unknown.touch(mode=0o600)
             with self.assertRaisesRegex(ValueError, 'unknown file'):
-                aof.retire_files(record, observed, self.root)
+                aof.retire_files(record, observed, self.root, host_lease='a'*64)
             self.assertTrue(unknown.exists())
             self.assertFalse((self.root/'redis-aof-files.json').exists())
             unknown.unlink()
-            result = aof.retire_files(record, observed, self.root)
+            retain = subdir/'appendonly.aof.1.incr.aof'
+            def interrupt(*_args, **_kwargs):
+                (subdir/'appendonly.aof.manifest').unlink()
+                raise OSError('operator interrupted')
+            with patch('tools.benchmark_ci.remove_private_tree', side_effect=interrupt), self.assertRaises(OSError):
+                aof.retire_files(record, observed, self.root, host_lease='a'*64)
+            self.assertTrue(retain.exists())
+            # Reintroducing a removed filename with identical bytes is still a
+            # different file. Reject it before mutating any surviving segment.
+            replaced = subdir/'appendonly.aof.manifest'
+            replaced.write_bytes(contents[replaced.name])
+            replaced.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'remaining Redis AOF contents'):
+                aof.retire_files(record, observed, self.root, host_lease='a'*64)
+            self.assertTrue(replaced.exists())
+            self.assertTrue(retain.exists())
+            replaced.unlink()
+            with self.assertRaisesRegex(ValueError, 'original trial'):
+                aof.retire_files(record, observed, self.root, host_lease='b'*64)
+            result = aof.retire_files(record, observed, self.root, host_lease='a'*64)
+            self.assertEqual(aof.retire_files(record, observed, self.root, host_lease='a'*64), result)
         self.assertFalse(stage.exists())
         self.assertTrue(result['removed'])
         receipt = json.loads((self.root/'redis-aof-files.json').read_text())
-        self.assertEqual(receipt['observation'], observed)
+        self.assertEqual(receipt['binding']['observation'], observed)
         self.assertEqual({r['name']: r['sha256'] for r in receipt['files']},
                          {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()})
 
