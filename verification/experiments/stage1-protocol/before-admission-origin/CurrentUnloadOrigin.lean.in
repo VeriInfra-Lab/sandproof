@@ -57,9 +57,7 @@ private theorem scan_last (encode : UnloadResolution.Encoding) (inbox : Inbox)
           exact ⟨head :: front, last, by simp [eqTail], maximum, lt_trans increased higher,
             fun x member => (List.mem_cons.mp member).elim (fun eq => eq ▸ higher) (earlier x)⟩
 
-/-- On the actual validated inbox, a current entry is the last one. Every entry before
-it has a strictly smaller accepted version. Version numbers may have gaps. -/
-theorem current_entry_is_last {R T N U B : Type}
+private theorem current_history {R T N U B : Type}
     (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
     (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
     (graphicLaw : ComposedConfig.FullGraphicContract graphic)
@@ -69,7 +67,8 @@ theorem current_entry_is_last {R T N U B : Type}
     (entry : Entry) (atEntry : entry ∈ session.entries.val)
     (current : entry.intent.accepted_version = session.current_version) :
     ∃ prior, session.entries.val = prior ++ [entry] ∧
-      ∀ x ∈ prior, x.intent.accepted_version < entry.intent.accepted_version := by
+      (∀ x ∈ prior, x.intent.accepted_version < entry.intent.accepted_version) ∧
+      (session.terminal = true → entry.intent.request.operation = .Destroy) := by
   rw [inbox_refines saved terminal renewal unload graphic graphicLaw inbox bounded] at valid
   obtain ⟨_, checked⟩ := checked_session _ _ _ _ _ valid session member
   unfold sessionView at checked
@@ -104,7 +103,89 @@ theorem current_entry_is_last {R T N U B : Type}
           · exact False.elim ((ne_of_lt (earlier entry inside)) equal)
           · have same : entry = last := by simpa using singleton
             subst last
-            exact ⟨prior, all, maximum ▸ earlier⟩
+            refine ⟨prior, all, maximum ▸ earlier, ?_⟩
+            intro stopped
+            obtain inactive | ⟨destroy, member, op, version⟩ := fields.2.2.2.2.1
+            · simp [stopped] at inactive
+            · rw [all] at member
+              rcases List.mem_append.mp member with inside | singleton
+              · exact False.elim ((ne_of_lt (earlier destroy inside)) version)
+              · have same : destroy = entry := by simpa using singleton
+                simpa only [same] using op
+
+/-- On the actual validated inbox, a current entry is the last one. Every entry before
+it has a strictly smaller accepted version. Version numbers may have gaps. -/
+theorem current_entry_is_last {R T N U B : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (inbox : Inbox) (bounded : ConfigValidation.Representable inbox.config)
+    (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (session : Session) (member : session ∈ inbox.sessions.val)
+    (entry : Entry) (atEntry : entry ∈ session.entries.val)
+    (current : entry.intent.accepted_version = session.current_version) :
+    ∃ prior, session.entries.val = prior ++ [entry] ∧
+      ∀ x ∈ prior, x.intent.accepted_version < entry.intent.accepted_version := by
+  obtain ⟨prior, entries, smaller, _⟩ := current_history saved terminal renewal unload graphic
+    graphicLaw inbox bounded valid session member entry atEntry current
+  exact ⟨prior, entries, smaller⟩
+
+/-- A current terminal state returned for a full lookup in a successfully loaded inbox
+belongs to the actual Destroy at the session maximum. -/
+theorem loaded_terminal_current_is_destroy {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state)
+    (current : state.current = true) (stopped : state.terminal = true) :
+    intent.request.operation = .Destroy := by
+  obtain ⟨session, entry, hs, he, full⟩ := full_lookup_reads inbox intent s e hit
+  have ⟨sbound, same⟩ := List.getElem?_eq_some_iff.mp hs
+  have ebound := (List.getElem?_eq_some_iff.mp he).choose
+  have read := InboxState.state_contract inbox s e sbound (by simpa [same] using ebound)
+  rw [atState] at read
+  have work : state = InboxState.workState session entry := by
+    simpa [same, (List.getElem?_eq_some_iff.mp he).choose_spec] using read
+  subst state
+  rw [load_control_flow_refines] at loaded
+  obtain ⟨_, _, bytes, _, afterBytes, afterDecode, _, _, _, decoded, _, _, _, _, valid⟩ :=
+    load_success_body io _ _ inbox before after loaded
+  obtain ⟨_, _, _, lastKind⟩ := current_history saved terminal renewal unload graphic graphicLaw
+    inbox (represented afterBytes (alloc.vec.Vec.deref bytes) inbox afterDecode decoded) valid
+    session (List.mem_of_getElem? hs) entry (List.mem_of_getElem? he)
+    (by simpa [InboxState.workState] using current)
+  rw [← full]
+  exact lastKind stopped
+
+/-- For a stored BeforeAdmission hit, the first two Rust query guards together have
+exactly the value of the actual current flag, including a historical hit. -/
+theorem loaded_before_admission_state_guard {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state) :
+    (state.current && !state.terminal) = state.current := by
+  cases cur : state.current <;> cases ended : state.terminal <;> try rfl
+  have destroy := loaded_terminal_current_is_destroy saved terminal renewal unload graphic graphicLaw
+    io represented before after inbox loaded intent s e hit state atState cur ended
+  obtain ⟨_, _, _, op, _⟩ := loaded_before_admission_origin saved terminal renewal unload graphic graphicLaw
+    io represented before after inbox loaded intent s e hit session entry hs he snapshot facts present
+  rw [destroy] at op
+  contradiction
 
 /-- When the actual returned state is current, the selected full intent is the last
 execution in the history strictly before this Unload. -/
@@ -169,8 +250,67 @@ theorem current_and_historical_versions :
   rw [full]
   decide
 
+section
+open InboxAppend.Values
+
+private def markedUnload : Entry := { InboxRecord.pendingEntry unload with
+  unload_resolution := some (.BeforeAdmission UnloadResolution.Values.snapshot none) }
+
+private def exampleSession (destroyed : Bool) : Session := { afterUnload with
+  terminal := destroyed, current_version := if destroyed then 3#u64 else 2#u64,
+  entries := if destroyed then
+    alloc.vec.Vec.from [createEntry, markedUnload, InboxRecord.pendingEntry destroy] (by scalar_tac)
+  else alloc.vec.Vec.from [createEntry, markedUnload] (by scalar_tac) }
+
+private theorem find_marked (destroyed : Bool) :
+    (withSession (exampleSession destroyed)).find unload = .ok (.Ok (some (0#usize, 1#usize))) := by
+  have different : createEntry.intent.request.binding.key ≠ unload.request.binding.key := by
+    intro same
+    have seq := congrArg (·.sequence) same
+    exact (by decide : (1#u64 : U64) ≠ 2#u64) seq
+  have found : InboxLookup.entrySpec unload (exampleSession destroyed).entries.val 0 = .found 1 := by
+    have prefix_hits (tail : List Entry) :
+        InboxLookup.entrySpec unload (createEntry :: markedUnload :: tail) 0 = .found 1 := by
+      rw [InboxLookup.entrySpec, if_neg different, InboxLookup.entrySpec]
+      simp [show markedUnload.intent = unload from rfl]
+    cases destroyed
+    · exact prefix_hits []
+    · exact prefix_hits [InboxRecord.pendingEntry destroy]
+  have atInbox : InboxLookup.inboxSpec unload (withSession (exampleSession destroyed)).sessions.val 0 =
+      .found 0 1 := by
+    change InboxLookup.inboxSpec _ [exampleSession destroyed] 0 = .found 0 1
+    simp only [InboxLookup.inboxSpec, found]
+  have hit := InboxLookup.find_outcome (withSession (exampleSession destroyed)) unload
+  rw [atInbox] at hit
+  obtain ⟨s, e, hs, he, hit⟩ := hit
+  have si : s = 0#usize := by scalar_tac
+  have ei : e = 1#usize := by scalar_tac
+  simpa only [si, ei] using hit
+
+/-- Both full lookups find the same marked Unload at the same position. Appending Destroy
+makes that position historical and the session terminal. -/
+theorem closed_unload_then_destroy :
+    ∃ (active ended : Inbox) (entry : Entry) (before after : LifecycleWorkState),
+      entry.intent = unload ∧ entry.unload_resolution = some (.BeforeAdmission UnloadResolution.Values.snapshot none) ∧
+      (active.sessions.val[0]?.bind fun s => s.entries.val[1]?) = some entry ∧
+      (ended.sessions.val[0]?.bind fun s => s.entries.val[1]?) = some entry ∧
+      active.find unload = .ok (.Ok (some (0#usize, 1#usize))) ∧
+      ended.find unload = .ok (.Ok (some (0#usize, 1#usize))) ∧
+      active.state 0#usize 1#usize = .ok before ∧ ended.state 0#usize 1#usize = .ok after ∧
+      before.current = true ∧ before.terminal = false ∧ after.current = false ∧ after.terminal = true := by
+  refine ⟨withSession (exampleSession false), withSession (exampleSession true), markedUnload,
+    InboxState.workState (exampleSession false) markedUnload, InboxState.workState (exampleSession true) markedUnload,
+    rfl, rfl, rfl, rfl, find_marked false, find_marked true, ?_, ?_, rfl, rfl, rfl, rfl⟩
+  · exact InboxState.state_contract (withSession (exampleSession false)) 0#usize 1#usize (by decide) (by decide)
+  · exact InboxState.state_contract (withSession (exampleSession true)) 0#usize 1#usize (by decide) (by decide)
+
+end
+
 end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
 
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.current_entry_is_last
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_current_origin_precedes
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.current_and_historical_versions
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_terminal_current_is_destroy
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_before_admission_state_guard
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.closed_unload_then_destroy

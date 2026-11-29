@@ -5,7 +5,7 @@
 -AUDIT_TEMPLATE_COUNT = 676
 -AUDIT_DECLARATION_COUNT = 2952
 +AUDIT_TEMPLATE_COUNT = 683
-+AUDIT_DECLARATION_COUNT = 2975
++AUDIT_DECLARATION_COUNT = 2978
 
 --- a/verification/experiments/create-transaction-link/current/formal.py
 +++ b/verification/experiments/create-transaction-link/current/formal.py

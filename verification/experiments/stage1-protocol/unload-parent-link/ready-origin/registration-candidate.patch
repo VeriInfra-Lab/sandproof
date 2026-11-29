@@ -3,9 +3,9 @@
 @@ -395,4 +395,4 @@
      'stage1-protocol-'+name for name in CRATE_CASES)
 -AUDIT_TEMPLATE_COUNT = 683
--AUDIT_DECLARATION_COUNT = 2975
+-AUDIT_DECLARATION_COUNT = 2978
 +AUDIT_TEMPLATE_COUNT = 687
-+AUDIT_DECLARATION_COUNT = 2994
++AUDIT_DECLARATION_COUNT = 2997
 
 --- a/verification/experiments/stage1-protocol/unload_audits.py
 +++ b/verification/experiments/stage1-protocol/unload_audits.py
