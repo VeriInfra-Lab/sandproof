@@ -55,3 +55,11 @@ done
 ```
 
 主控在 #1152 的公共登记组合上先应用 [#1153 分类器登记](classifier-registration.patch)，再应用[见证登记增量](classifier-witness-registration.patch)，然后按最终集成树统一复验。已经登记 #1153 的组合只需应用第二份补丁。
+
+三组新增原生用例还会重开原 SQLite 会话，调用 `first_entry_at_version`，并把所选条目直接传给 `base_snapshot_readiness`。它们覆盖 `rejects_wrong_result` 使用的三个判断条件。每组均不给分类器传入 native 快照。
+
+- 已提交的 Create 先返回 `Pending(NoLocalMapping)`。在已解码会话中设置容量拒绝后，相同的完整请求返回该拒绝。
+- 真实记录同一目标代、期限为 100 的 SDK Renew，随后在读出的当前行设置已应用期限 100。缺少 native 期限时返回 `NotCurrent`。
+- 真实记录 Unload，随后在当前行设置 `AfterCapture` 和本地操作。原历史 Create 完整匹配时返回 `Pending(NoLocalMapping)`，仅改变请求键的序号后返回 `NotCurrent`。
+
+这三处内存赋值构造分类器的已解码输入。夹具中的节点、代和 Create 载荷取自原应用测试环境。正常版须六项全部通过，每个错误版须在原有断言和自己的新断言分别失败，并从新断言读回实际的 `Pending(NoLocalMapping)` 及合同要求的返回。上面的四条原生命令仍为复验入口。主控在见证登记增量之后应用[原生见证输入登记](classifier-native-witness-registration.patch)。

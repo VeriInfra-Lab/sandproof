@@ -2,8 +2,19 @@ use super::*;
 use crate::application::WorkEvidence;
 use crate::controller::lifecycle_inbox::unload_resolution::UnloadResolution;
 use crate::controller::tests_support::lifecycle_application as v3;
-use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, CreateRefusalReason};
+use sandproof_protocol::lifecycle::{
+    AcceptedLifecycleIntent, CreateRefusalReason, CurrentReadyFacts,
+};
 use v3::fixture::TestHost;
+
+fn reopen(path: &std::path::Path, next: Option<&AcceptedLifecycleIntent>) -> ControllerJournal {
+    let (app, _) = super::super::tests::running(path);
+    if let Some(intent) = next {
+        app.record_lifecycle_intent(intent, &v3::context()).unwrap();
+    }
+    drop(app);
+    v3::open(path)
+}
 
 fn recorded_values() -> (
     AcceptedLifecycleIntent,
@@ -13,11 +24,7 @@ fn recorded_values() -> (
 ) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let (app, _) = super::super::tests::running(&path);
-    app.record_lifecycle_intent(&super::super::tests::unload(), &v3::context())
-        .unwrap();
-    drop(app);
-    let journal = v3::open(&path);
+    let journal = reopen(&path, Some(&super::super::tests::unload()));
     let create = v3::request();
     let result = journal
         .lifecycle_ready_candidate::<<TestHost as WorkEvidence>::Evidence>(
@@ -127,5 +134,101 @@ fn resolved_unload_requires_the_full_latest_execution() {
     assert_eq!(
         base_snapshot_readiness(&create, &unload.intent, &unload, &session, &native),
         CreateReadiness::NotCurrent
+    );
+}
+
+fn session_after(next: Option<&AcceptedLifecycleIntent>) -> Session {
+    let create = v3::request();
+    let current = next.unwrap_or(&create);
+    let dir = tempfile::tempdir().unwrap();
+    let journal = reopen(&dir.path().join("db"), next);
+    let inbox = codec::load(&journal.journal.connection).unwrap().unwrap();
+    let (s, e) = inbox.find(current).unwrap().unwrap();
+    let session = &inbox.sessions[s];
+    assert_eq!(session.entries[e].intent, *current);
+    assert_eq!(session.current_version, current.accepted_version);
+    session.clone()
+}
+
+fn classify_selected(
+    request: &AcceptedLifecycleIntent,
+    current: &AcceptedLifecycleIntent,
+    session: &Session,
+) -> CreateReadiness {
+    let entry = first_entry_at_version(&session.entries, session.current_version).unwrap();
+    assert_eq!(&entry.intent, current);
+    base_snapshot_readiness(request, &entry.intent, entry, session, &None)
+}
+
+#[test]
+fn selected_create_with_capacity_refusal() {
+    let create = v3::request();
+    let mut session = session_after(None);
+    assert_eq!(classify_selected(&create, &create, &session), pending());
+    session.refusal = Some(CreateRefusalReason::Capacity);
+    assert_eq!(
+        classify_selected(&create, &create, &session),
+        CreateReadiness::Refused {
+            reason: CreateRefusalReason::Capacity
+        },
+        "selected Create must return its stored refusal"
+    );
+}
+
+#[test]
+fn selected_renew_without_native_snapshot() {
+    let create = v3::request();
+    let LifecycleOperation::Create {
+        target_incarnation, ..
+    } = create.request.operation
+    else {
+        unreachable!()
+    };
+    let mut renew = super::super::tests::unload();
+    renew.request.binding.key.window = 2.try_into().unwrap();
+    renew.request.binding.key.sequence = 1.try_into().unwrap();
+    renew.request.operation = LifecycleOperation::Renew {
+        incarnation: target_incarnation,
+        end_at_ms: 100,
+        extend_only: false,
+    };
+    let mut session = session_after(Some(&renew));
+    assert_eq!(session.entries.len(), 2);
+    assert_eq!(session.entries[0].intent, create);
+    assert_eq!(session.entries[1].intent, renew);
+    session.entries[1].applied_deadline = Some(100);
+    assert_eq!(
+        classify_selected(&create, &renew, &session),
+        CreateReadiness::NotCurrent,
+        "selected Renew with an applied deadline requires a matching native deadline"
+    );
+}
+
+#[test]
+fn selected_resolved_unload_compares_the_origin_key() {
+    let mut request = v3::request();
+    let unload = super::super::tests::unload();
+    let mut session = session_after(Some(&unload));
+    assert_eq!(session.entries.len(), 2);
+    assert_eq!(session.entries[1].intent, unload);
+    session.entries[1].local_operation = Some(core::OperationId(30));
+    session.entries[1].unload_resolution = Some(UnloadResolution::AfterCapture {
+        facts: CurrentReadyFacts {
+            started_at_ms: 0,
+            end_at_ms: 10,
+            max_end_at_ms: 20,
+            startup_deadline_ms: 3,
+            observed_at_ms: 1,
+        },
+    });
+    let origin = session.current_execution_origin().unwrap();
+    assert_eq!(origin.intent, request);
+    assert_eq!(classify_selected(&request, &unload, &session), pending());
+    request.request.binding.key.sequence = 99.try_into().unwrap();
+    assert_eq!(request.accepted_version, origin.intent.accepted_version);
+    assert_eq!(
+        classify_selected(&request, &unload, &session),
+        CreateReadiness::NotCurrent,
+        "selected resolved Unload must compare the complete historical intent"
     );
 }
