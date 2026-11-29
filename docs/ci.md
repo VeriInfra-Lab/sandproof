@@ -4,7 +4,29 @@
 
 普通 CI 与产品沙箱的高权限系统验收分开。宿主为 Linux x86_64，需支持 QEMU、systemd 与 cgroup v2；可用内存和磁盘须满足实际任务预算及管理余量。普通 CI 来宾不暴露 KVM；产品实机验收另要求可访问的 `/dev/kvm`（API 12）及固定 Firecracker/jailer、来宾内核与镜像摘要。部署机器、SSH 配置、代理订阅及管理凭据由运维在仓库外配置，公共仓库只保留通用示例。
 
-### 晋升前的完整验收
+#
+## ning 上的 PR 定向验收
+
+任务 PR 的正文是本次选择的唯一清单。负责的 agent 根据实际 diff、Rust 调用方、Lean 导入、共享接口及持久化格式选择检查。现有 pr-policy 检查要求同仓任务进入 integration 时有一个合法的 JSON 块。CI 只解析数据；维护者审查同仓代码后在 ning 启动命令。编辑范围后，核对新清单与证据中的清单一致；有新增选择时补验。
+
+```sandproof-scope
+{"change":"调整 Store 写入已有键时的查找","impact":"涉及 Store 替换行为；该例没有变更已登记的实现证明","rust":["sandbox-controller-core/lib store::tests::put_replaces_without_duplicating_a_key"],"lean":[],"other":[]}
+```
+
+Rust 格式为 `包/lib 完整测试名`，集成测试用 `包/test:目标名 完整测试名`，二进制单测用 `包/bin:目标名 完整测试名`。同一目标只编译一次，每个名称须实际通过一个用例。Lean 示例为 `SandboxModel/Boundaries/BoundedWriter/Model.lean`，入口先按 Lake 库名增量构建，再用真实内核逐页检查。两个队列同时准备、各最多 8 个独立用例或页面，跨批次共用 ning 的手动租约。原始抽取、生成视图、同性质反例、定理审计、带特殊 feature 的测试和实机检查保留各自入口；在 `other` 写明命令或文档位置，在 PR 的验证证据中逐项给出结果。两队列为空时无需启动；入口退出 2 表示没有执行 Rust 或 Lean。
+
+在有 GitHub 读取权限的开发机取得 PR 对象（如 `gh api repos/VeriInfra-Lab/sandproof/pulls/123 > pr.json`），将文件放在 ning 的检出目录外。在 `/data2/sandproof` 下检出其精确 head、取齐 base 对象，使用专属干净工作树。从根目录执行：
+
+```sh
+bash scripts/ning-pr-checks.sh run /absolute/path/to/pr.json
+bash scripts/ning-pr-checks.sh closeout /data2/sandproof/runs/pr-scope-EXAMPLE
+```
+
+第一条打印私有运行目录。保留 `invocation.json` 的 PR、base、head、树和清单，`result.json` 的逐项日志摘要、耗时和错误，以及 `formal-build-closeout/retired.json` 的回收字节。第二条仅在收尾未完成时使用，读取原退出记录。没有真实退出记录时保留现场。Cargo 依赖和 Lake 包使用宿主缓存，单批使用一个启动前登记的私有 Cargo target；结束时沿用既有进程、挂载观察和可续办回收。每个工作树使用自己的 Lake 构建目录，共享开发编译缓存。按工作区配置的 2048 GiB 启动额度、热证据额度及磁盘余量准入。离线缓存缺项时由宿主补齐固定材料。
+
+宿主安装一次只读观察器。从已审查的提交用 `sudo install -d -o root -g root -m 0755 /opt/sandproof-pr-scope` 创建目录，将 `tools/native_observer.py` 以 0644、`scripts/ning-pr-observe.sh` 以 0755 分别安装为该目录下的 `native_observer.py`、`observe`，均由 root 所有。PR 检出与缓存由普通账号操作；观察器固定检查 `/data2/sandproof/runs`。晋升沿用本页原有 msra 完整入口。
+
+## 晋升前的完整验收
 
 普通任务 PR 进入 `integration` 前保留四项 GitHub CI，并按[开发规则](../CONTRIBUTING.md#3-测试规则)运行受影响检查。准备就绪的改动按主题汇集后，用预计实际合到 `test` 的源提交、目标基线和 GitHub 合并代码树登记一轮完整验收。不要为同一候选重复启动 Rust、Stage1 或 E2E。
 
@@ -225,7 +247,7 @@ SDK 来宾使用 8 vCPU、6 GiB 内存和 4 路 Cargo 编译。普通 PR 四个�
 
 定时实例每天收集一次：保留最新两份退休材料，其余已退休材料至少保留一天，之后按三天、最新五份、25 GiB 三个条件回收，任一条件超出即可选中较旧材料。该额度按账号独立计算，只是保留策略，不是硬配额；最新两份、在途任务和退休不足一天的材料可能使占用暂时更高。安装须核对实际路径、权限和精确源码，运行隔离回归及 `systemd-analyze verify`，并实际验证收集后原始证据、在途和未知目录仍在。服务使用独立非阻塞锁和有限 CPU/内存/期限，不持普通 CI 准入锁，不创建暂停标记或停止任务。不得将组件测试或计时器已启用说成所有历史目录已回收。
 
-同一宿主上的重负载任务按实际资源占用排队。ning 执行隔离 CI，msra 执行手动验收和形式证明，两台主机可以同时运行各自的任务。原生构建锁只协调使用该锁的进程，不能隔离 QEMU 内的 CI。不要取消在途任务来腾窗口；需要排他窗口时沿用原准入租约，等待在途任务完成并在退出时恢复准入。普通组件套件保留原并行度、真实 Redis 的持久化设置和操作期限。CAS 超时仍是未知结果，不能改成成功、自动重试或提高期限以掩盖负载问题。日志应区分代理等待上游超时、主动丢回复和业务拒绝；仅凭重跑成功不能宣称已定位历史失败的根因。
+同一宿主上的重负载任务按实际资源占用排队。ning 执行隔离 CI 及已审查任务 PR 的定向验收。msra 执行完整晋升验收和需要该宿主的原组件入口。原生构建锁只协调使用该锁的进程，不能隔离 QEMU 内的 CI。不要取消在途任务来腾窗口；需要排他窗口时沿用原准入租约，等待在途任务完成并在退出时恢复准入。普通组件套件保留原并行度、真实 Redis 的持久化设置和操作期限。CAS 超时仍是未知结果，不能改成成功、自动重试或提高期限以掩盖负载问题。日志应区分代理等待上游超时、主动丢回复和业务拒绝；仅凭重跑成功不能宣称已定位历史失败的根因。
 
 实机部署若已取得存储等待超出配置的直接证据，可按[验收清单](testing-plan.md)显式记录该环境的 Redis 等待预算；这与普通组件中延长期限掩盖失败不同。持久化与未知结果的断言、原始失败证据以及外层请求/场景期限继续保留，不据单次成功关闭未定位的历史故障。
 
