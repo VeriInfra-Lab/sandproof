@@ -94,7 +94,7 @@ class UnloadSequenceTests(unittest.TestCase):
             children={name: process for name in ('host-0', 'center', 'redis')}))
         runtime = NS(services=services, arm_data_drain=events.arm, lease=NS(identity='test-only'))
         drain = NS(_hold_original_route=events.hold, wait_held=events.wait_held,
-                   _release_relay=events.release, report={})
+                   _release_relay=events.release, _relay_control={}, report={})
         with (patch.object(connections, 'OriginalCommandStream', side_effect=streams),
               patch.object(connections, 'InflightDataDrain', return_value=drain)):
             probe = connections.UnloadConnections(runtime, client, streams[0].running,
@@ -109,7 +109,7 @@ class UnloadSequenceTests(unittest.TestCase):
                          body=dict(request, expected_version=3)),
             call.target_progress('after-altered-replay'), call.peer_progress('after-altered-replay'),
             call.hold(), call.unload(running), call.wait_held(new_reply), call.release(),
-            call.target_observe_revoked(), call.peer_progress('after-current-unload'),
+            call.peer_progress('after-current-unload'), call.target_observe_revoked(),
         ])
         self.assertEqual(drain.marker, 'marker-0')
         self.assertEqual(drain.route, streams[0].route)

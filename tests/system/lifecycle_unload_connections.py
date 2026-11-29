@@ -16,6 +16,32 @@ from lifecycle_unload_runtime import open_original_candidate_pidfd, original_jso
 from tools.template_build_guest import equal
 
 
+
+def interrupted_stream(error):
+    """Classify the pinned SDK's closure without counting a deadline as exit."""
+    from connectrpc.code import Code
+    from connectrpc.errors import ConnectError
+    from e2b.envd.rpc import is_transport_failure
+    from e2b.exceptions import TimeoutException
+
+    chain = []
+    pending = [error]
+    while pending:
+        cause = pending.pop()
+        if cause is None or any(cause is original for original in chain):
+            continue
+        chain.append(cause)
+        pending.extend((cause.__context__, cause.__cause__))
+    codes = {cause.code for cause in chain if isinstance(cause, ConnectError)}
+    diagnostic = dict(sdk_error=type(error).__name__, rpc_codes=sorted(code.value for code in codes))
+    if Code.DEADLINE_EXCEEDED in codes or any(isinstance(cause, TimeoutError) for cause in chain):
+        return None, diagnostic
+    if any(is_transport_failure(cause) for cause in chain):
+        return 'transport-closed', diagnostic
+    if isinstance(error, TimeoutException) and codes & {Code.CANCELED, Code.UNAVAILABLE}:
+        return 'sdk-reported-interruption', diagnostic
+    return None, diagnostic
+
 class OriginalCommandStream:
     def __init__(self, runtime, client, running, deadline, report):
         self.client, self.deadline, self.report = client, deadline, report
@@ -67,7 +93,6 @@ class OriginalCommandStream:
 
     def observe_revoked(self):
         remaining(self.deadline)
-        from e2b.envd.rpc import is_transport_failure
         if not pidfd_exited(self.pidfd):
             raise ValueError('original target relay must exit before reading its stream closure')
         try:
@@ -84,10 +109,11 @@ class OriginalCommandStream:
                 raise ValueError('target command finished normally instead of losing its stream')
             outcome = 'closed-without-guest-end'
         except Exception as error:
-            if not (is_transport_failure(error) or (
-                    error.__context__ is not None and is_transport_failure(error.__context__))):
+            outcome, diagnostic = interrupted_stream(error)
+            self.report['stream_error'] = diagnostic
+            remaining(self.deadline)
+            if outcome is None:
                 raise
-            outcome = 'transport-closed'
         else:
             raise ValueError('target stream produced output after its original relay exited')
         remaining(self.deadline)
@@ -134,6 +160,7 @@ class UnloadConnections:
         self.drain = InflightDataDrain(client, self.target.running,
             self.runtime.services.native_pools[0], self.runtime.services.host_configs[0],
             gate, self.runtime.lease.identity)
+        self.drain.report = dict(completed=False, relay_control=self.drain._relay_control)
         # A planned Host audit also restarts it and would discard the arm.
         # Keep these exact manager instances from before Connect through exit.
         children = self.runtime.services.processes.children
@@ -199,10 +226,10 @@ class UnloadConnections:
         report['current']['revocation_gate_monotonic'] = time.monotonic()
         self.drain._release_relay()
         report['current']['relay_exit_monotonic'] = time.monotonic()
-        self.target.observe_revoked()
         self.peer.progress('after-current-unload')
         if not equal(control.query(), peer_running):
             raise ValueError('current Unload changed peer lifecycle authority')
+        self.target.observe_revoked()
         self._before_expiry('after-target-exit-and-peer-progress')
         self.drain.report['completed'] = True
 
