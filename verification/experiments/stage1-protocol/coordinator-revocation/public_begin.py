@@ -19,14 +19,15 @@ import journal_decision
 from wiring import require
 
 RECORD = Path('verification/aeneas/actual-record/SandproofActualRecord')
-PAGE = str(RECORD/'OtherSessionFrame.lean')
-MODULE = 'SandproofActualRecord.OtherSessionFrame'
+PAGE = str(RECORD/'ExistingDestroy.lean')
+MODULE = 'SandproofActualRecord.ExistingDestroy'
 PKG = codec.PACKAGE/'public-begin'
 NEW = ('PublicHandle', 'PublicCalls', 'PublicBegin', 'PublicReplay', 'PublicLoaded', 'PublicUnload',
        'PublicUnloadRefusal', 'RecordCodecPorts', 'PublicUnloadSave', 'ValidationErrors', 'LoadValidation', 'LoadErrors',
        'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession',
        'UnloadRetainedRoutes', 'ValidatedUnloadMapping', 'RetainedDestroy', 'DestroyReleaseGuard', 'DestroyPostguard',
-       'DestroyFirstSession', 'TerminalSessionLookup', 'LateCreate', 'FirstDestroyReplay', 'OtherSessionFrame')
+       'DestroyFirstSession', 'TerminalSessionLookup', 'LateCreate', 'FirstDestroyReplay', 'OtherSessionFrame',
+       'ExistingDestroyAppend', 'ExistingDestroy')
 AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
@@ -104,6 +105,10 @@ AUDITS.update('SandproofActualRecordRust.FirstDestroyReplay.'+n for n in ('recor
 
 AUDITS.update('SandproofActualRecordRust.OtherSessionFrame.'+n for n in (
     'record_frame', 'attach_frame', 'recording_path', 'public_saved_frame', 'after_foreign_commit'))
+
+AUDITS.update('SandproofActualRecordRust.ExistingDestroy.'+n for n in (
+    'Append.at_row', 'append_exists', 'append_states', 'attached_state', 'attach_result', 'pending_create_witness',
+    'record_suffix', 'unmapped_save', 'mapped_record', 'public_unmapped', 'public_mapped', 'retained_create'))
 
 SHA = {'Types': '6c311fa06db63d48c43ca33fe50f096d186e65165a847fd2e7532df29aa05113',
        'Funs': '126609d05e094ecfa445c512bfccd4e11a85c2cc796a67df09b14a5d43f861af'}

@@ -36,6 +36,10 @@
 
 要接通有映射且成功终止的分支，V4/V5 需给出同一事务、命名空间和绑定上的终止结果及调用后的候选 World，并将后续操作号读取和提交接到这份状态。V3 现有的通用附加定理已按调用次序使用终止返回的效果状态。物理终止仍由 V6 验收。[V3 附加合同](../protocol-record/InboxProtocolAttach.lean.in)
 
+已有会话收到首次 Destroy 后，原录入函数将完整意图追加到旧条目之后，并保留会话已有的拒绝原因和本地绑定。有绑定时，原终止调用出错即返回。成功后只在其返回的持有者上查询该 sandbox 的当前操作，缺少操作号返回 `CorruptStore`。查询成功时，实际保存函数收到更新了该条操作号的收件箱和查询交回的持有者。提交成功时工作状态包含该操作号，协调器选择原映射的 sandbox。V4/V5 提供它与真实终止后 World 的对应。[追加位置与附加回调](public-begin/ExistingDestroyAppend.lean.in)
+
+Create 已录入且尚无本地绑定时，两道 Destroy 专用检查均直接通过。保存失败先于提交钩子。保存成功后，公开 journal 成功当且仅当同一持有者的父提交成功；成功无撤销，提交不确定则广播。若下次事务从返回的 journal 读回本次保存值，原 Create 可按完整意图重放，返回历史、终态、无映射的工作状态。V5 提供这次读回，V7 提供认证来源。[公开录入、提交与重放](public-begin/ExistingDestroy.lean.in) · [两种提交不确定结果的 SQLite 对照](existing-destroy-native-candidate.patch)
+
 ## 实际对应
 
 在包含 #1061 的 `integration@1f0f1b7e` 上，[#1095 的步骤](https://github.com/VeriInfra-Lab/sandproof/pull/1095)可重建调度及登记组合。引入本次检查器后，再由主控应用[检查点增量](parent-checkpoint-inputs-candidate.patch)。同一函数从两份实际 Charon 父方法重新计算锁、定向发送、广播及各自的检查器回归，并与原记录逐字段比较。读取器核对基线、候选提交和候选代码树。抽取和读回都从父方法及 `Inner::revoke_data` 的 Charon 声明找到各自的源文件，将文件路径和完整 Rust 源文同相应版本逐字核对。原记录缺少重构前的广播检查时，按原提交保留历史结果。

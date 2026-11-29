@@ -1,0 +1,285 @@
+import SandproofActualRecord.ExistingDestroyAppend
+import SandproofActualRecord.OtherSessionFrame
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+open SandproofParentCommitRust.ErrorTransport
+namespace SandproofActualRecordRust.ExistingDestroy
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink
+open InboxRecord InboxAppend
+noncomputable section
+set_option autoImplicit false
+
+local notation "attach" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.attach_destroy
+local notation "guard" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy
+
+variable {inbox : model.Inbox} {intent : Intent} {s : Usize} {row : Session}
+
+open UnloadCommitOrigin
+section
+variable [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (context : Context) (begun : Begun) (ns : Str) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox),afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (chosen : ExistingSelection inbox intent s) (atRow : inbox.sessions.val[s.val]? = some row)
+    (destroy : intent.request.operation = .Destroy)
+
+include loaded config valid chosen
+/-- The original recorder executes the attachment on the actual indices. A successful
+attachment supplies both inputs to save. Any attachment error returns before save. -/
+theorem record_suffix (a : Append inbox intent s row) (afterGuard : StandardRecord Unit)
+    (passed : guard (ScopeTransport.recordEffects reads) afterLoad inbox intent = .ok (.Ok (),afterGuard)) :
+    originalRecording intent context begun ns =
+      (do let (attached,beforeSave,final) ← attach (ScopeTransport.recordEffects reads) afterGuard a.next intent s a.e
+          match attached with
+          | .Err err => .ok (.Err (fromRequest err),beforeSave)
+          | .Ok () =>
+            let (saved,owner) ← PublicUnload.originalSave final beforeSave
+            match saved with
+            | .Err err => .ok (.Err (fromRequest err),owner)
+            | .Ok () =>
+              let value ← final.state s a.e
+              .ok (.Ok (.Recorded value),owner)) := by
+  have auth := (InboxAdmission.accepts_iff inbox intent context).mpr ⟨config,valid⟩
+  have miss := (InboxLookup.find_none_iff inbox intent).mpr chosen.1
+  change liftResult transferOutcome (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+    (ScopeTransport.recordEffects reads) (holder begun ns) intent context) = _
+  unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+  simp only [reads] at passed ⊢
+  rw [loaded]
+  simp only [auth,miss,passed,a.recorded,uncurry_apply_pair,bind_tc_ok,core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch,liftResult]
+  change Bind.bind (Bind.bind (attach (ScopeTransport.recordEffects reads) afterGuard a.next intent s a.e) _) _ = _
+  rw [bind_assoc_eq]
+  apply congrArg (Bind.bind _)
+  funext out
+  rcases out with ⟨result,beforeSave,final⟩
+  simp only [uncurry_apply_pair]
+  cases result with
+  | Err err => simp [transferOutcome,convertOutcome,core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  | Ok u =>
+    cases u
+    simp only [bind_tc_ok]
+    change Bind.bind (Bind.bind (PublicUnload.originalSave final beforeSave) _) _ = _
+    rw [bind_assoc_eq]
+    apply congrArg (Bind.bind _)
+    funext saved
+    rcases saved with ⟨r,owner⟩
+    cases r with
+    | Err err => simp [transferOutcome,convertOutcome,core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+    | Ok u =>
+      cases u
+      simp only [uncurry_apply_pair,bind_tc_ok,bind_assoc_eq]
+      apply congrArg (Bind.bind (final.state s a.e))
+      funext value
+      simp [transferOutcome,convertOutcome,ScopeTransport.outcomeFromSource]
+
+include atRow destroy
+/-- A session awaiting its local mapping requires neither a releasing-slot lookup
+nor a local termination. The unmodified loader holder goes directly to save. -/
+theorem unmapped_save (a : Append inbox intent s row) (unmapped : row.local = none) :
+    originalRecording intent context begun ns =
+      (do let (saved,owner) ← PublicUnload.originalSave a.next afterLoad
+          match saved with
+          | .Err err => .ok (.Err (fromRequest err),owner)
+          | .Ok () => .ok (.Ok (.Recorded (reply row intent none)),owner)) := by
+  have passed := DestroyReleaseGuard.selected_guard inbox intent s chosen row atRow destroy afterLoad
+  simp only [unmapped] at passed
+  rw [record_suffix context begun ns afterLoad loaded config valid chosen a afterLoad passed,
+    attach_result _ _ a destroy, unmapped]
+  simp only [uncurry_apply_pair,bind_tc_ok]
+  apply congrArg (Bind.bind (PublicUnload.originalSave a.next afterLoad))
+  funext out
+  rcases out with ⟨result,owner⟩
+  cases result with
+  | Err err => rfl
+  | Ok u => cases u; simp [(append_states a).1]
+
+/-- The original mapped write reads the operation on the holder returned by
+termination. Its two early exits do not evaluate save. Success saves the exact
+updated entry and returns its read-back operation, mapping and refusal fields. -/
+theorem mapped_record (a : Append inbox intent s row) (binding : SandproofStage1RequestRust.sandproof_controller_service.controller.internal_inbox.model.InternalLocalBinding)
+    (mapped : row.local = some binding) (world : SandproofParentCommitRust.World)
+    (observed : controller.transaction.WorldTransaction.world afterLoad.tx = .ok world)
+    (clear : DestroyReleaseGuard.hasRelease world binding.sandbox = false) :
+    let io := ScopeTransport.recordEffects reads
+    originalRecording intent context begun ns =
+      (do let (terminated,afterTerminate) ← io.terminate_local afterLoad binding
+          match terminated with
+          | .Err err => .ok (.Err (fromRequest err),afterTerminate)
+          | .Ok () =>
+            let (op,afterRead) ← io.current_operation afterTerminate binding.sandbox
+            match op with
+            | none => .ok (.Err .CorruptStore,afterRead)
+            | some id =>
+              let (saved,owner) ← PublicUnload.originalSave (a.withOperation id) afterRead
+              match saved with
+              | .Err err => .ok (.Err (fromRequest err),owner)
+              | .Ok () => .ok (.Ok (.Recorded (reply row intent (some id))),owner)) := by
+  dsimp only
+  have passed := DestroyReleaseGuard.selected_guard inbox intent s chosen row atRow destroy afterLoad
+  simp only [mapped,observed,bind_tc_ok,clear, Bool.false_eq_true,if_false] at passed
+  rw [record_suffix context begun ns afterLoad loaded config valid chosen a afterLoad passed,
+    attach_result _ _ a destroy,mapped,bind_assoc_eq]
+  apply congrArg (Bind.bind _)
+  funext terminated
+  rcases terminated with ⟨r,afterTerminate⟩
+  cases r with
+  | Err err => simp [uncurry_apply_pair]
+  | Ok u =>
+    cases u
+    simp only [uncurry_apply_pair,bind_assoc_eq]
+    apply congrArg (Bind.bind _)
+    funext observedOp
+    rcases observedOp with ⟨op,afterRead⟩
+    cases op with
+    | none => simp [fromRequest]
+    | some id =>
+      simp only [uncurry_apply_pair,bind_tc_ok]
+      apply congrArg (Bind.bind _)
+      funext saved
+      rcases saved with ⟨r,owner⟩
+      cases r with
+      | Err err => rfl
+      | Ok u => cases u; simp [attached_state]
+
+variable [FileHandle] (journal : controller.ControllerJournal) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun,after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+include started borrowed
+
+/-- The two boundaries are distinct. A save error skips the commit hooks. A
+successful save commits its own owner, and only an uncertain commit broadcasts. -/
+theorem public_unmapped (unmapped : row.local = none) (eligible : DestroyPostguard.Eligible inbox row intent) :
+    let returned := {journal with journal := ⟨after.base⟩}
+    ∃ a : Append inbox intent s row, ∀ owner,
+      (∀ err, PublicUnload.originalSave a.next afterLoad = .ok (.Err err,owner) →
+        (∀ {C : Type} (crash : CrashInjector C) (state : C), proof_public_journal crash journal intent context state =
+          .ok (.Err (fromRequest err),returned,state)) ∧
+        journalDecision journal intent context = .ok ((.Err (fromRequest err),returned,()),.None)) ∧
+      (PublicUnload.originalSave a.next afterLoad = .ok (.Ok (),owner) →
+        (proof_public_journal hook journal intent context () = .ok (.Ok (reply row intent none),returned,()) ↔
+          SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ())) ∧
+        ∀ result, SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok result →
+          journalDecision journal intent context = .ok
+            (((match result with | .Ok () => .Ok (reply row intent none) | .Err err => .Err err),returned,()),
+              match result with
+              | .Ok () => .None
+              | .Err err => match toRequest err with | .CommitUncertain _ => .All | _ => .None)) := by
+  dsimp only
+  obtain ⟨a⟩ := append_exists chosen atRow destroy eligible
+  refine ⟨a,?_⟩
+  intro owner
+  have body := unmapped_save context begun ns afterLoad loaded config valid chosen atRow destroy a unmapped
+  constructor
+  · intro err saved
+    rw [saved] at body
+    simp only [bind_tc_ok] at body
+    have stopped {C : Type} (crash : CrashInjector C) (state : C) :
+        proof_public_journal crash journal intent context state =
+          .ok (.Err (fromRequest err),{journal with journal := ⟨after.base⟩},state) := by
+      apply started_reply crash journal intent context state begun after ns started borrowed
+      rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+      unfold originalRecording at body
+      simp [record_transaction_using,body,core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+    refine ⟨stopped,?_⟩
+    have kind := UnloadCommitOrigin.save_errors a.next afterLoad
+    unfold UnloadCommitOrigin.Replies InboxLoadErrors.Returns at kind
+    rw [saved] at kind
+    change UnloadCommitOrigin.SaveError err at kind
+    have action := journal_error journal intent context _ _ (stopped hook ())
+    cases err <;> first | exact action | contradiction
+  · intro saved
+    rw [saved] at body
+    simp only [bind_tc_ok] at body
+    have finish := PublicUnload.commit_reply journal intent context begun after ns started borrowed owner _ body
+    refine ⟨⟨?_,finish (.Ok ())⟩,?_⟩
+    · intro success
+      obtain ⟨b,conn,scope,beg,brw,⟨own,path⟩,_⟩ := (journal_success_iff journal intent context _ _).mp success
+      rw [started] at beg
+      obtain ⟨rfl,rfl⟩ : begun = b ∧ after = conn := by simpa using beg
+      rw [borrowed] at brw
+      obtain rfl := Result.ok_injective brw
+      rcases path with replay | ⟨recorded,committed⟩
+      · simp [body] at replay
+      · rw [body] at recorded
+        have same : owner = own := congrArg Prod.snd (Result.ok_injective recorded)
+        exact same.symm ▸ committed
+    · intro result committed
+      cases result with
+      | Ok unitVal =>
+        cases unitVal
+        simp [journalDecision,finish (.Ok ()) committed,toRequestRustResult,CoordinatorRevocation.success,
+          CoordinatorRevocation.selected, reply, unmapped]
+      | Err err =>
+        have action := journal_error journal intent context err _ (finish (.Err err) committed)
+        have ends : CoordinatorRevocation.endsAccess intent.request.operation = true := by
+          simp [destroy,CoordinatorRevocation.endsAccess]
+        cases tag : toRequest err <;> simpa only [tag,ends,if_true] using action
+
+/-- A successful public mapped Destroy revokes the sandbox in the loaded
+binding. Its work state uses the ID returned by the post-termination query.
+V4/V5 must relate that observation to the production transaction's new World. -/
+theorem public_mapped (a : Append inbox intent s row)
+    (binding : SandproofStage1RequestRust.sandproof_controller_service.controller.internal_inbox.model.InternalLocalBinding)
+    (mapped : row.local = some binding) (world : SandproofParentCommitRust.World)
+    (observed : controller.transaction.WorldTransaction.world afterLoad.tx = .ok world)
+    (clear : DestroyReleaseGuard.hasRelease world binding.sandbox = false)
+    (afterTerminate afterRead owner : StandardRecord Unit) (id : sandbox_controller_core.ids.OperationId)
+    (ended : (ScopeTransport.recordEffects reads).terminate_local afterLoad binding = .ok (.Ok (),afterTerminate))
+    (queried : (ScopeTransport.recordEffects reads).current_operation afterTerminate binding.sandbox = .ok (some id,afterRead))
+    (saved : PublicUnload.originalSave (a.withOperation id) afterRead = .ok (.Ok (),owner))
+    (committed : SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ())) :
+    journalDecision journal intent context =
+      .ok ((.Ok (reply row intent (some id)),{journal with journal := ⟨after.base⟩},()),.Sandbox binding.sandbox) := by
+  have body := mapped_record context begun ns afterLoad loaded config valid chosen atRow destroy a binding mapped world observed clear
+  simp only [ended,queried,saved,uncurry_apply_pair,bind_tc_ok] at body
+  have done_ := PublicUnload.commit_reply journal intent context begun after ns started borrowed owner _ body (.Ok ()) committed
+  simp [journalDecision,done_,toRequestRustResult,CoordinatorRevocation.success,CoordinatorRevocation.selected,
+    CoordinatorRevocation.endsAccess,reply,mapped,destroy]
+
+/-- The old Create was recorded before this Destroy and survives the actual save.
+Reading that saved inbox on the returned journal makes the Create historical. -/
+theorem retained_create (unmapped : row.local = none) (eligible : DestroyPostguard.Eligible inbox row intent)
+    (old : Entry) (prior : old ∈ row.entries.val)
+    (create : ∃ payload target, old.intent.request.operation = .Create payload target) :
+    let returned := {journal with journal := ⟨after.base⟩}
+    ∃ a : Append inbox intent s row, ∀ owner,
+      PublicUnload.originalSave a.next afterLoad = .ok (.Ok (),owner) →
+      SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) →
+      journalDecision journal intent context = .ok ((.Ok (reply row intent none),returned,()),.None) ∧
+      ∀ (second : Begun) (conn : UnloadWorldBegin.Conn) (ctx : Context) (holderOut : StandardRecord Unit),
+        UnloadWorldBegin.begin (initial returned) returned.committed_world = .ok (.Ok second,conn) →
+        PublicLoaded.originalLoad second ns = .ok (.Ok (some a.next),holderOut) →
+        InboxAdmission.ContextMatches a.next ctx → Validation.ValidEnvelope old.intent ctx →
+        let value := InboxState.workState a.updated old
+        value.current = false ∧ value.terminal = true ∧ value.local = none ∧
+        (∀ {C : Type} (crash : CrashInjector C) (state : C), proof_public_journal crash returned old.intent ctx state =
+          .ok (.Ok value,{returned with journal := ⟨conn.base⟩},state)) ∧
+        journalDecision returned old.intent ctx = .ok ((.Ok value,{returned with journal := ⟨conn.base⟩},()),.None) := by
+  dsimp only
+  obtain ⟨a,conclusion⟩ := public_unmapped context begun ns afterLoad loaded config valid chosen atRow destroy
+    journal after started borrowed unmapped eligible
+  refine ⟨a,?_⟩
+  intro owner saved committed
+  refine ⟨((conclusion owner).2 saved).2 (.Ok ()) committed,?_⟩
+  intro second conn ctx holderOut begins reloaded cfg allowed
+  have member : old ∈ a.updated.entries.val := by simp [Append.updated, appendedSession,a.contents,prior]
+  have replay := LateCreate.public_replay old.intent ctx second ns a.next holderOut reloaded create a.updated
+    (List.mem_of_getElem? a.at_row) rfl _ conn begins borrowed cfg allowed old member rfl
+  exact ⟨replay.2.1,replay.2.2.1,unmapped,replay.2.2.2⟩
+
+end
+
+end
+end SandproofActualRecordRust.ExistingDestroy
+
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.record_suffix
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.unmapped_save
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.mapped_record
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.public_unmapped
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.public_mapped
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.retained_create
