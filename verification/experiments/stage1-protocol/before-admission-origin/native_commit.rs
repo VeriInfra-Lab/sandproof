@@ -1,4 +1,4 @@
-//! Real read transactions, with a connection-local SQLite authorizer and an observed clock.
+//! Real read transactions, with a connection-local `SQLite` authorizer and an observed clock.
 use super::*;
 use crate::application::{ApplicationError, Clock, ControllerApplication};
 use rusqlite::{
