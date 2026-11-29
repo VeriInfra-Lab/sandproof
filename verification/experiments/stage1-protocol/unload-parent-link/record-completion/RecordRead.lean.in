@@ -1,0 +1,135 @@
+import RecordCarriers
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+def projectedBase (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    (SandproofUnloadNativeSnapshot.JournalError → BaseSnapshotLink.BError Record ready) →
+    Record → Option SandproofUnloadNativeSnapshot.controller.admission.Lifetime →
+    alloc.vec.Vec SandproofUnloadNativeSnapshot.sandbox_controller_core.model.EffectId → BaseNative ready :=
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  fun errorView record lifetime effects =>
+    let repr := leafViews v base ready errorView
+    baseNativeView (carriers v) repr (NativeSnapshotFields.projected (recordToNative repr record) lifetime effects)
+
+def RecordContract (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type)
+    (parent : @SandproofUnloadFirstObservation.ParentCalls (shared (views v))) : Prop :=
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  ∀ errorView record lifetime effects b,
+    let value := BaseSnapshotLink.fromBaseNative Record ready (projectedBase v base ready errorView record lifetime effects)
+    parent.hasCompletedOriginalExecution value b =
+      .ok (by classical exact decide (NativeReadiness.CompletedOriginal (snapshot (views v) value) (binding (views v) b)))
+
+/-- The original native reader projects this record and exactly the lifetime and uncertain actions
+returned on this transaction and World. Its actual base adapter passes that same row to completion. -/
+theorem record_read (v : Views)
+    (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    ∀ (ops : NativeOps base),
+    letI : SandproofUnloadNativeSnapshot.Calls := ownerOps v base ops
+    ∀ (errorView : SandproofUnloadNativeSnapshot.JournalError → BaseSnapshotLink.BError Record ready)
+      (tx : SandproofUnloadNativeSnapshot.rusqlite.transaction.Transaction) (ns : Str)
+      (world : SandproofUnloadNativeSnapshot.sandbox_controller_core.model.World)
+      (localValue : ParentLocal (views v)) (record : Record)
+      (conn : SandproofUnloadNativeSnapshot.rusqlite.Connection)
+      (lifetime : Option SandproofUnloadNativeSnapshot.controller.admission.Lifetime)
+      (effects : alloc.vec.Vec SandproofUnloadNativeSnapshot.sandbox_controller_core.model.EffectId),
+    let repr := leafViews v base ready errorView
+    let b := readBinding v base localValue
+    record.owner = localValue.owner →
+    SandproofUnloadNativeSnapshot.rusqlite.transaction.Transaction.Insts.CoreOpsDerefDerefConnection.deref tx = .ok conn →
+    SandproofUnloadNativeSnapshot.controller.admission.read_lifetime conn ns b.sandbox b.owner = .ok (.Ok lifetime) →
+    SandproofUnloadNativeSnapshot.controller.lifecycle_inbox.readiness.snapshot.native_uncertain_actions world b = .ok effects →
+    actualNativeRead (carriers v) repr (ownerOps v base ops) tx ns world (baseLocalFromParent ready localValue) record =
+      .ok (.Ok (projectedBase v base ready errorView record lifetime effects)) := by
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  intro ops
+  letI : SandproofUnloadNativeSnapshot.Calls := ownerOps v base ops
+  intro errorView tx ns world localValue record conn lifetime effects repr b same deref lifetimeRead effectRead
+  let row := recordToNative repr record
+  have owner : (ownerOps v base ops).ownerEq row.owner b.owner = .ok true := by
+    change (ownerOps v base ops).ownerEq record.owner localValue.owner = .ok true
+    simpa [same] using owner_contract v base ops record.owner localValue.owner
+  have returned := NativeSnapshotFields.actual_native_after_reads tx ns world b row conn lifetime effects
+    owner deref lifetimeRead effectRead
+  change (do
+    let result ← SandproofUnloadNativeSnapshot.controller.lifecycle_inbox.readiness.snapshot.native_snapshot
+      tx ns world b row
+    match result with
+    | .Ok value => Result.ok (core.result.Result.Ok (baseNativeView (carriers v) repr value))
+    | .Err err => Result.ok (core.result.Result.Err (repr.errorToBase err))) = _
+  simp [returned, projectedBase, repr, row]
+
+/-- The owner guard returns before either lifetime or uncertain-action reads. The base adapter
+preserves the CorruptStore constructor and returns no native snapshot. -/
+theorem owner_mismatch_has_no_snapshot (v : Views)
+    (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    ∀ (ops : NativeOps base),
+    letI : SandproofUnloadNativeSnapshot.Calls := ops
+    ∀ (errorView : SandproofUnloadNativeSnapshot.JournalError → BaseSnapshotLink.BError Record ready)
+      (tx : SandproofUnloadNativeSnapshot.rusqlite.transaction.Transaction) (ns : Str)
+      (world : SandproofUnloadNativeSnapshot.sandbox_controller_core.model.World)
+      (localValue : ParentLocal (views v)) (record : Record),
+    let repr := leafViews v base ready errorView
+    let row := recordToNative repr record
+    let b := readBinding v base localValue
+    SandproofUnloadNativeSnapshot.sandbox_controller_core.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq
+      row.owner b.owner = .ok false →
+    actualNativeRead (carriers v) repr ops tx ns world (baseLocalFromParent ready localValue) record =
+      .ok (.Err (@SandproofUnloadBaseSnapshot.JournalError.CorruptStore (BaseReps ready))) := by
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  intro ops
+  letI : SandproofUnloadNativeSnapshot.Calls := ops
+  intro errorView tx ns world localValue record repr row b mismatch
+  have rejected := NativeSnapshotFields.actual_native_rejects_wrong_owner tx ns world b row mismatch
+  change (do
+    let result ← SandproofUnloadNativeSnapshot.controller.lifecycle_inbox.readiness.snapshot.native_snapshot
+      tx ns world b row
+    match result with
+    | .Ok value => Result.ok (core.result.Result.Ok (baseNativeView (carriers v) repr value))
+    | .Err err => Result.ok (core.result.Result.Err (repr.errorToBase err))) = _
+  simp [rejected, repr, leafViews]
+
+theorem different_record_owner_rejects (v : Views)
+    (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    ∀ (ops : NativeOps base)
+      (errorView : SandproofUnloadNativeSnapshot.JournalError → BaseSnapshotLink.BError Record ready)
+      (tx : SandproofUnloadNativeSnapshot.rusqlite.transaction.Transaction) (ns : Str)
+      (world : SandproofUnloadNativeSnapshot.sandbox_controller_core.model.World)
+      (localValue : ParentLocal (views v)) (record : Record),
+    record.owner ≠ localValue.owner →
+    actualNativeRead (carriers v) (leafViews v base ready errorView) (ownerOps v base ops)
+      tx ns world (baseLocalFromParent ready localValue) record = .ok (.Err (@SandproofUnloadBaseSnapshot.JournalError.CorruptStore (BaseReps ready))) := by
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  intro ops errorView tx ns world localValue record different
+  apply owner_mismatch_has_no_snapshot v base ready (ownerOps v base ops) errorView tx ns world localValue record
+  change (ownerOps v base ops).ownerEq record.owner localValue.owner = .ok false
+  simpa [different] using owner_contract v base ops record.owner localValue.owner
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.record_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.owner_mismatch_has_no_snapshot
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.different_record_owner_rejects
