@@ -18,7 +18,8 @@ mkdir -- "$2"
 cd -- "$2"
 git init --quiet --template= --object-format=sha1 .
 git config core.autocrlf false
-git fetch --quiet --no-tags --depth=1 "$source_repo" "$base"
+# SQLite admission follows the reviewed capture through the combined candidate’s Git parents.
+git fetch --quiet --no-tags -- "$source_repo" "$base"
 git -c core.hooksPath=/dev/null switch --quiet --detach "$base"
 git apply --index "$patch_dir/entry-validation-coordinator-input-candidate.patch"
 git diff --cached --check
@@ -37,6 +38,8 @@ from pathlib import Path
 import sys
 sys.path.insert(0, "verification/experiments/stage1-protocol")
 from archive import committed_inputs
+from sqlite_convergence import inventory
+inventory(Path.cwd())
 record, _ = committed_inputs(Path.cwd())
 if (record["commit"], record["tree"]) != tuple(sys.argv[1:]):
     raise ValueError("physical checkout differs from the entry-validation trial")
