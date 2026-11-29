@@ -1,0 +1,78 @@
+import SandboxModel.Lifecycle.Protocol.InboxLineage
+import SandboxModel.Lifecycle.Protocol.InboxOriginModel
+import SandboxModel.Lifecycle.Protocol.InboxAppendValues
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_protocol.lifecycle.identity
+open SandboxModel.Stage1Protocol.InboxLineage SandboxModel.Stage1Protocol.OriginSelection
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+private theorem only_destroy_without_origin (entries : List Entry) (expected : Option IncarnationId)
+    (state : LineageState) (empty : state.incarnation = none)
+    (absent : ∀ entry ∈ entries, origin entry = false)
+    (valid : scan expected entries state = .ok ()) :
+    ∀ entry ∈ entries, entry.intent.request.operation = .Destroy := by
+  induction entries generalizing state with
+  | nil => simp
+  | cons head tail ih =>
+    have skipped := absent head (by simp)
+    cases op : head.intent.request.operation with
+    | Create _ _ | Resume _ _ _ _ => simp [origin, op] at skipped
+    | Unload _ _ | Renew _ _ _ => simp [scan, step, op, empty] at valid
+    | Destroy =>
+      have rest : scan expected tail {state with previous := some head} = .ok () := by
+        simpa [scan, step, op] using valid
+      intro entry member
+      rcases List.mem_cons.mp member with rfl | later
+      · exact op
+      · exact ih {state with previous := some head} empty
+          (fun e he => absent e (List.mem_cons_of_mem _ he)) rest entry later
+
+/-- A successfully validated execution history containing this Unload has a
+last Create or Resume. The selected entry retains its entire accepted intent. -/
+theorem validated_unload_has_last_origin (session : Session) (unload : Entry)
+    (member : unload ∈ session.entries.val) (src : IncarnationId) (cap : CaptureId)
+    (operation : unload.intent.request.operation = .Unload src cap)
+    (valid : session.validate_execution_lineage = .ok (.Ok ())) :
+    ∃ selected, selection session.entries.val = some selected ∧
+      LastOrigin session.entries.val selected := by
+  cases result : selection session.entries.val with
+  | none =>
+    have destroyed := only_destroy_without_origin session.entries.val session.incarnation initial rfl
+      ((no_origin_iff _).mp result) ((accepts_iff session).mp valid) unload member
+    simp [operation] at destroyed
+  | some selected =>
+    exact ⟨selected, rfl, (selection_some_iff _ _).mp result⟩
+
+theorem selector_returns_last_origin (run : Session → Result (Option Entry))
+    (contract : FullOriginContract run) (session : Session) (entry : Entry)
+    (member : entry ∈ session.entries.val) (src : IncarnationId) (cap : CaptureId)
+    (operation : entry.intent.request.operation = .Unload src cap)
+    (valid : session.validate_execution_lineage = .ok (.Ok ())) :
+    ∃ selected, run session = .ok (some selected) ∧ LastOrigin session.entries.val selected := by
+  obtain ⟨selected, chosen, last⟩ :=
+    validated_unload_has_last_origin session entry member src cap operation valid
+  exact ⟨selected, by rw [contract session, chosen], last⟩
+
+theorem create_unload_selects_create :
+    InboxAppend.Values.afterUnload.validate_execution_lineage = .ok (.Ok ()) ∧
+    selection InboxAppend.Values.afterUnload.entries.val = some InboxAppend.Values.createEntry := by
+  exact ⟨(accepts_iff _).2 (by decide), rfl⟩
+
+/-- This one-entry Unload has a valid envelope, but it has no prior execution. -/
+theorem unload_alone_needs_lineage :
+    Validation.ValidEnvelope (InboxLookup.Witness.entry 1#u64).intent EnvelopeValues.context ∧
+    (InboxLookup.Witness.session 1#u64).validate_execution_lineage = .ok (.Err .CorruptStore) ∧
+    selection (InboxLookup.Witness.session 1#u64).entries.val = none := by
+  refine ⟨InboxLookup.Witness.normal_shape.1, ?_, rfl⟩
+  rw [candidate_validate_contract]
+  rfl
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.validated_unload_has_last_origin
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.selector_returns_last_origin
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.create_unload_selects_create
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.unload_alone_needs_lineage

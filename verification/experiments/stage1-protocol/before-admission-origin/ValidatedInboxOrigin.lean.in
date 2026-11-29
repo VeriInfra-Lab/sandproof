@@ -1,0 +1,117 @@
+import SandboxModel.Lifecycle.Protocol.ValidatedOrigin
+import SandboxModel.Lifecycle.Protocol.InboxCompositionProofs
+import SandboxModel.Lifecycle.Protocol.InboxPositionLookup
+import SandboxModel.Lifecycle.Protocol.InboxState
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service sandproof_controller_service.capture
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority sandproof_protocol.lifecycle.identity
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+open InboxValidation InboxLineage OriginSelection
+
+private theorem bind_passed {α β : Type} (first : Result α) (next : α → Result β) (out : β)
+    (success : (first >>= next) = .ok out) : ∃ a, first = .ok a ∧ next a = .ok out := by
+  cases first <;> simp_all
+
+private theorem unit_check_passed (check next : Check)
+    (success : (do let v ← check
+                   match v with
+                   | .Err error => Result.ok (core.result.Result.Err error)
+                   | .Ok () => next) = .ok (.Ok ())) :
+    check = .ok (.Ok ()) ∧ next = .ok (.Ok ()) := by
+  obtain ⟨v, first, rest⟩ := bind_passed _ _ _ success
+  cases v with
+  | Err error => simp at rest
+  | Ok value => cases value; exact ⟨first, rest⟩
+
+private theorem session_lineage {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (index : Usize) (session : Session) (context : AuthenticatedCenterContext)
+    (ok : sessionView saved terminal renewal unload inbox index session context = .ok (.Ok ())) :
+    session.validate_execution_lineage = .ok (.Ok ()) := by
+  unfold sessionView at ok
+  obtain ⟨_, renewed⟩ := unit_check_passed _ _ ok
+  obtain ⟨_, ordered⟩ := unit_check_passed _ _ renewed
+  obtain ⟨order, _, lineage⟩ := bind_passed _ _ _ ordered
+  rw [candidate_validate_contract]
+  cases order with
+  | Err error => simp at lineage
+  | Ok summary =>
+    cases h : expectedResult session with
+    | Ok v => cases v; rfl
+    | Err error => simp [h] at lineage
+
+private theorem scanned_lineage {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (context : AuthenticatedCenterContext) (sessions : List Session) (index : Usize)
+    (ok : sessionsView saved terminal renewal unload inbox context sessions index = .ok (.Ok ())) :
+    ∀ session ∈ sessions, session.validate_execution_lineage = .ok (.Ok ()) := by
+  induction sessions generalizing index with
+  | nil => simp
+  | cons head tail ih =>
+    unfold sessionsView at ok
+    obtain ⟨next, _, checked⟩ := bind_passed _ _ _ ok
+    obtain ⟨head_ok, rest⟩ := unit_check_passed _ _ checked
+    intro session member
+    rcases List.mem_cons.mp member with rfl | later
+    · exact session_lineage _ _ _ _ _ _ _ _ head_ok
+    · exact ih next rest session later
+
+private theorem inbox_lineage {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (ok : inboxView saved terminal renewal unload inbox = .ok (.Ok ())) :
+    ∀ session ∈ inbox.sessions.val, session.validate_execution_lineage = .ok (.Ok ()) := by
+  unfold inboxView at ok
+  split at ok <;> try (solve | simp [rejected] at ok)
+  split at ok <;> try (solve | simp [rejected] at ok)
+  split at ok <;> try (solve | simp [rejected] at ok)
+  split at ok <;> try (solve | simp [rejected] at ok)
+  obtain ⟨lanes, _, rest⟩ := bind_passed _ _ _ ok
+  cases lanes with
+  | false => simp [rejected] at rest
+  | true =>
+    simp only [Bool.true_eq_false, ↓reduceIte] at rest
+    split at rest <;> try (solve | simp [rejected] at rest)
+    split at rest <;> try (solve | simp [rejected] at rest)
+    split at rest <;> try (solve | simp [rejected] at rest)
+    exact scanned_lineage _ _ _ _ _ _ _ _ rest
+
+/-- The matching Unload, its returned state, and its last eligible execution
+all come from the same session in the validated decoded inbox. -/
+theorem validated_lookup_has_origin {R T N U B : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (inbox : Inbox) (bounded : ConfigValidation.Representable inbox.config)
+    (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (intent : AcceptedLifecycleIntent) (src : IncarnationId) (cap : CaptureId)
+    (operation : intent.request.operation = .Unload src cap) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e)))) :
+    ∃ (session : Session) (entry selected : Entry),
+      inbox.sessions.val[s.val]? = some session ∧ session.entries.val[e.val]? = some entry ∧
+      entry.intent = intent ∧ inbox.state s e = .ok (InboxState.workState session entry) ∧
+      selection session.entries.val = some selected ∧ LastOrigin session.entries.val selected := by
+  rw [inbox_refines saved terminal renewal unload graphic graphicLaw inbox bounded] at valid
+  obtain ⟨actual, returned, observed⟩ := WP.spec_imp_exists (InboxLookup.find_spec inbox intent)
+  rw [hit] at returned
+  have same : actual = .Ok (some (s, e)) := by simpa using returned.symm
+  have found : InboxLookup.inboxSpec intent inbox.sessions.val 0 = .found s.val e.val := by
+    simpa [same, InboxLookup.observeInbox] using observed.symm
+  obtain ⟨session, entry, hs, he, full⟩ := InboxPosition.inbox_found_reads _ _ _ _ found
+  obtain ⟨selected, chosen, last⟩ := validated_unload_has_last_origin session entry
+    (List.mem_of_getElem? he) src cap (by rw [full, operation])
+    (inbox_lineage _ _ _ _ _ valid session (List.mem_of_getElem? hs))
+  refine ⟨session, entry, selected, hs, he, full, ?_, chosen, last⟩
+  obtain ⟨sb, sameSession⟩ := List.getElem?_eq_some_iff.mp hs
+  subst session
+  obtain ⟨eb, sameEntry⟩ := List.getElem?_eq_some_iff.mp he
+  subst entry
+  exact InboxState.state_contract inbox s e sb eb
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.validated_lookup_has_origin
