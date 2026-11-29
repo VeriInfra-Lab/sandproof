@@ -1,0 +1,195 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -393,8 +393,8 @@
+ CRATE_CASES = ('schema-leaves', 'envelope-schema', 'envelope-bytes', 'json-wire')
+ NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 692
+-AUDIT_DECLARATION_COUNT = 2999
++AUDIT_TEMPLATE_COUNT = 700
++AUDIT_DECLARATION_COUNT = 3015
+
+
+ def native_labels(profile='full'):
+--- a/verification/experiments/stage1-protocol/unload_audits.py
++++ b/verification/experiments/stage1-protocol/unload_audits.py
+@@ -13,7 +13,12 @@
+ PARENT_DRIVER = HERE / 'unload_parent_transaction.py'
+ PARENT_CASES = ('begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link',
+                 'completion-correct', 'completion-ignore-status', 'shared-completion-correct', 'shared-completion-ignore-status',
+-                'record-completion-correct', 'record-completion-ignore-status')
++                'record-completion-correct', 'record-completion-ignore-status',
++                'ledger-result-correct', 'ledger-result-ignore-status')
++LEDGER_RESULT = {
++    'ledger-result/' + name for name in
++    ('LedgerResultPorts', 'LedgerQueryErrors', 'LedgerFallback', 'LedgerParentFallback', 'LedgerExamples')
++}
+ RECORD_COMPLETION = {
+     'record-completion/' + name for name in ('RecordCarriers', 'RecordRead', 'RecordWitness', 'RecordParent', 'RecordFailure')
+ }
+@@ -28,6 +33,8 @@
+     'shared-completion-ignore-status': SHARED_COMPLETION | {'shared-completion/SharedWrongStatus'},
+     'record-completion-correct': RECORD_COMPLETION | {'record-completion/RecordCorrect'},
+     'record-completion-ignore-status': RECORD_COMPLETION | {'record-completion/RecordWrong'},
++    'ledger-result-correct': LEDGER_RESULT | {'ledger-result/LedgerParentReturn', 'ledger-result/LedgerCorrect'},
++    'ledger-result-ignore-status': LEDGER_RESULT | {'ledger-result/LedgerWrong'},
+     'begin': {'started-transaction/UnloadStartedTransaction', 'world-begin/UnloadWorldBegin'},
+     'prefix': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontier'},
+     'prefix-reordered': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontierReordered'},
+--- a/verification/experiments/stage1-protocol/test_registered.py
++++ b/verification/experiments/stage1-protocol/test_registered.py
+@@ -642,7 +642,8 @@
+             'begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link',
+             'completion-correct', 'completion-ignore-status',
+             'shared-completion-correct', 'shared-completion-ignore-status',
+-            'record-completion-correct', 'record-completion-ignore-status'])
++            'record-completion-correct', 'record-completion-ignore-status',
++            'ledger-result-correct', 'ledger-result-ignore-status'])
+
+     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
+         with tempfile.TemporaryDirectory() as directory:
+--- a/verification/experiments/stage1-protocol/unload_parent_transaction.py
++++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+@@ -26,7 +26,9 @@
+ }
+ AUTH_TEST = 'proof_first_unload_prepare_orders_inbox_authentication_and_source_decode'
+ COMMIT_TEST = 'proof_first_prepare_after_commit_error_preserves_original_durable_work'
+-TESTS = (AUTH_TEST, 'proof_first_unload_prepare_save_error_follows_construction_without_durable_work',
++RETAINED_TEST = ('controller::lifecycle_inbox::window::tests::'
++                 'retired_create_history_survives_reopen_only_for_the_original_request_until_expiry')
++TESTS = (RETAINED_TEST, AUTH_TEST, 'proof_first_unload_prepare_save_error_follows_construction_without_durable_work',
+          COMMIT_TEST, 'proof_first_prepare_commit_uncertain_can_hide_either_sqlite_outcome')
+ TEST_ROOT = 'controller::lifecycle_inbox::source_work::tests::'
+ REJECTIONS = {
+@@ -106,14 +108,15 @@
+         expected_failure = REJECTIONS.get(name)
+         names = (expected_failure[0],) if expected_failure else TESTS
+         for test in names:
+-            text = command(result, env, project, view, test,
+-                           [executable, TEST_ROOT + test, '--exact', '--nocapture', '--test-threads=1'],
++            qualified = test if test == RETAINED_TEST else TEST_ROOT + test
++            text = command(result, env, project, view, test.rsplit('::', 1)[-1],
++                           [executable, qualified, '--exact', '--nocapture', '--test-threads=1'],
+                            expected=101 if expected_failure else 0)
+             if expected_failure:
+                 if (expected_failure[1] not in text or 'test result: FAILED. 0 passed; 1 failed;' not in text
+-                        or f'\n    {TEST_ROOT}{test}\n' not in text):
++                        or f'\n    {qualified}\n' not in text):
+                     raise ValueError('wrong parent did not reach the original rejection: ' + test)
+-            elif f'test {TEST_ROOT}{test} ... ok' not in text or 'test result: ok. 1 passed; 0 failed;' not in text:
++            elif f'test {qualified} ... ok' not in text or 'test result: ok. 1 passed; 0 failed;' not in text:
+                 raise ValueError('missing original parent result: ' + test)
+         if digest(executable) != executable_sha256 or business.read_text() != bodies[name]:
+             raise ValueError('parent transaction test executable or source changed: ' + name)
+@@ -265,6 +268,18 @@
+         checked = json.loads((folder/'physical/checked.json').read_bytes())
+         result['commands'].extend(checked['commands'])
+         result['cases'][case] = dict(checked['actual'], complete=True)
++    command(result, env, ROOT, captures, 'ledger-result-input-regressions',
++            [sys.executable, PACKAGE/'ledger-result/test_inputs.py'])
++    for variant in ('correct', 'ignore-status'):
++        case = 'ledger-result-' + variant
++        folder = output/case
++        command(result, env, ROOT, captures, case + '-check', [sys.executable,
++            PACKAGE/'ledger-result/check.py', '--variant', variant, '--base', revisions['base-revision'],
++            '--parent', revisions['parent'], '--native', captures/('completion-' + variant), '--output', folder,
++            '--packages', packages, '--lean-mcp', mcp, '--aeneas', tools/'bin/aeneas'])
++        checked = json.loads((folder/'physical/checked.json').read_bytes())
++        result['commands'].extend(checked['commands'])
++        result['cases'][case] = dict(checked['actual'], complete=True)
+     check_parent_audits(ROOT, result, output)
+
+
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2769,3 +2769,12 @@
+ 在已选中的完成分支，历史结果缺失首先返回 UnresolvedAction，并跳过最终观察封套编码。
+ 完整 Create、Resume 和 Pending 记录在正常及真实错误版上使用同一个完成合同。
+ 读取行、前缀及修订号条件见[定理与原件说明](../verification/experiments/stage1-protocol/unload-parent-link/record-completion/README.md)。
++
++### #635 · 首次 Unload 从操作账本到历史结果
++
++在同一个已选父调用和已解码 World 内，详细操作行的完整结果穿过账本与原生快照。
++缺行时以同一个 tenant、sandbox、operation 查询。QueryOperation 返回其中的可选结果，
++ResultExpired、SandboxNotFound、OperationUnavailable 映射为缺失，其他返回在
++readiness、修订号和最终观察编码之前产生 CorruptStore。Pending 门的正常及错误版
++共用同一值见证和合同。查询、continuation、SQLite 与比较器的提供方及范围见
++[定理和复现入口](../verification/experiments/stage1-protocol/unload-parent-link/ledger-result/README.md)。
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -861,7 +861,7 @@
+ 71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+ 1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
+-243336691eeaf2c14df58548f66732d687e998ef6673105d8aa59cf83886e28a  verification/experiments/stage1-protocol/registered.py
++1e9e42bf07bf0b06acec7caed8943d209881c3040ba3d0b6c17012dc2f94b397  verification/experiments/stage1-protocol/registered.py
+ 397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
+ a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
+ fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
+@@ -996,7 +996,7 @@
+ 46e1c1b071aaf03f5834cc3d03dd3e31d381b3d745510d26f8c3eef6e4ca5fa0  verification/experiments/stage1-protocol/terminal-binding/prepare.py
+ 4eb94c981d8bd6ec3cee2ea082195f0674c3310f09e4423e3b2f47c8a5ff0115  verification/experiments/stage1-protocol/terminal-binding/roots.rs.in
+ d17fe50c422ca1b425de04b2b3c5d2c4ece1e709db8c091bc19ad09d3529002b  verification/experiments/stage1-protocol/test_manifest_validation_formal.py
+-c8509cf952aa3cf2063b747c3d95bc32640589a27bc03af4be060de620e2812f  verification/experiments/stage1-protocol/test_registered.py
++b42c8a140134c1540ce4e396a49a5c5f2e73b4094f1155b398711e14768b87fb  verification/experiments/stage1-protocol/test_registered.py
+ efd023b98a9b795b4fa2d6a268f314917f376a6b39cd57d1802e81b1993973c9  verification/experiments/stage1-protocol/test_replay_formal.py
+ 63954d49c5951541c853e6bb87d8a280652076484a4e7164363537fe3b607782  verification/experiments/stage1-protocol/test_source_views.py
+ 503754f5a4eba7b399076d00887e51596eacd9c4a32b85e34fe0cf76d0259ff7  verification/experiments/stage1-protocol/unload-current-captures.json
+@@ -1015,7 +1015,7 @@
+ 284f8453a17451f153cae997ed232f6315e8070b0d6caaa93590ec81c072fc40  verification/experiments/stage1-protocol/unload-observation/test_drivers.py
+ 7ebb902f46ac7ba31b82b9496091b1305a97ee096c0dc01ec14c428d18c15448  verification/experiments/stage1-protocol/unload-observation/tests/contract.rs
+ 621b3e78e670107e2b7c88fbc7e1eaca69e50e430b0d99ca524e3e2af3d991cb  verification/experiments/stage1-protocol/unload_audit_driver.py
+-51d9df9fd2b7820e33ba5bee38bf8edb6fde9629ecabd07aa4449c592470fb4f  verification/experiments/stage1-protocol/unload_audits.py
++4a7ada89945f6d5531d37f5efc798db51487321e8dc0866c9250fbca1343fe11  verification/experiments/stage1-protocol/unload_audits.py
+ 81b12c9a303fe4293b00a85271950f6c7c40380847a2bb7a759f47f2d716d835  verification/experiments/stage1-protocol/unload_current_capture.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ bfe39b44a5bbcd38f44ec479443a7456c2c7d2cdf85b8678259f343f25865656  controller-core/Cargo.toml
+@@ -1082,7 +1082,7 @@
+ 2fafbfa1abdabf6bab24e0cb34e738c718bfc1c2ff1817e079fbf757dee30ca6  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/ParentSuccess.lean.in
+ 0ae766305b253556e247543c5555e2d52c5702535bca374aaa12edd1e9fc3b73  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/FunsExternal.lean.in
+ f2c08705c6aa17c04427671ce4c6e0ad2e10bc81465e809b0f51425b0a8bfd60  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/TypesExternal.lean.in
+-089ca3f99099baf82a05fd9b268ef46965f0be093f5d7dd8740351ea5a256c70  verification/experiments/stage1-protocol/unload_parent_transaction.py
++ea23bc114be756f102dac7e12bb2512d4536ba2589feed4ba61a6b11d96ec16c  verification/experiments/stage1-protocol/unload_parent_transaction.py
+ 506d1b9f1a2b487bfe821ba8075fbf39a69f9f4a472195f177f828fb90b42090  SandboxModel/Foundations/Cloning.lean
+ ef3cfe1fd47e444a87e44fb9aac092954823bca5a19abedff69ddfdf1553b70a  SandboxModel/Lifecycle/Protocol/SourceLive/Core.lean
+ b5e9d71c71c45ace75616eb2948c9f8e6ad9997d6cb0362081d60dfb9740f3e5  SandboxModel/Lifecycle/Protocol/SourceLive/Guard.lean
+@@ -1276,3 +1276,19 @@
+ 29943dcf8f2d40e084deca487e26ed44e5f5e7f908317678277b8fe69329f140  verification/experiments/stage1-protocol/unload-parent-link/revision-call/RevisionReadSuccess.lean.in
+ da60a6bcaa315c5b9fe5cc555928518ec6d4663461ade284a17d7cc6b64ddcfa  verification/experiments/stage1-protocol/unload-parent-link/revision-call/RevisionSqlOperations.lean.in
+ e82eb23b5098853292dc5e767d73235829104fef61be8aaa28b37657a1683b5c  verification/experiments/stage1-protocol/unload-parent-link/revision-transport/RevisionReadyTransport.lean.in
++0051c304a4048b4a8cea1050a06ebad230bbd06b76b4ab80ec9c9d8f75830102  controller-service/src/controller/lifecycle_inbox/window_tests.rs
++7f0bbe79191cd7723a78c9a4276a23e12f37f3d434be6953e3210c4d88b68107  verification/experiments/stage1-protocol/unload-base-provenance/extraction/ledger/SandproofUnloadOriginalLedger/Funs.lean
++99661ab9e5fcc363dd24131ba7e7288680cb1122b2d0e37febebf261839f67ea  verification/experiments/stage1-protocol/unload-base-provenance/extraction/ledger/SandproofUnloadOriginalLedger/FunsExternal_Template.lean
++9fff2dd3830526ef98b468ab126b538be8cfd4b4379ff66d83a49d85e4aa1618  verification/experiments/stage1-protocol/unload-base-provenance/extraction/ledger/SandproofUnloadOriginalLedger/Types.lean
++915217c22504839cb4ef60df3996b7318e00c88dd8e54a319e8f96566cad9104  verification/experiments/stage1-protocol/unload-base-provenance/extraction/ledger/SandproofUnloadOriginalLedger/TypesExternal_Template.lean
++3477ca4ab3194d88374c8f017369c86592622eb2eb94e94232d84565fa7423ae  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerCorrect.lean.in
++28b44b8a412853a144f8e5c20ba80c4520de85fdf118ce6c692a10b0e7eacc7a  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerExamples.lean.in
++09f1afbfcee10b32f78670e037da20f84c6810b5a07cc12f725a574996202bb6  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerFallback.lean.in
++d2932eeaf9b9e677a2ea3016bcd70a6f043cd6890046aaf5ea015abeb0e6a0a9  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerParentFallback.lean.in
++10ccd26fd3a78d049d4ca280598b1fddf312911a7a55382b67b1932dd0f6a8de  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerParentReturn.lean.in
++2127c5b811d3523e896fd817e63d07747c6e87d71eb73ecd14d7285e8eaeb269  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerQueryErrors.lean.in
++d92b890f75faf62f0727c3c6b465cf8567953eef45c41137fc575c32ab626e38  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerResultPorts.lean.in
++b0981b03dd47fe34560e5f54f183957f2a2813772698b302d058ef1915de7abd  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/LedgerWrong.lean.in
++56bff13b50b91d7b3fe40270f214f1b845f0a5215b27c7ade4504362f32356d1  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/check.py
++94df9eff1337a87ab6cd80727d4ed65d5215f9ba82228819d7676c130f411356  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/source.py
++f1b36a786664f38a6e69e6203b2cd15b5f4d161a40b01cc741f6df703a5d7bc9  verification/experiments/stage1-protocol/unload-parent-link/ledger-result/test_inputs.py
+--- a/verification/v3-transaction-source-inputs.sha256
++++ b/verification/v3-transaction-source-inputs.sha256
+@@ -342,7 +342,7 @@
+ 0750324493f8f67e15ef16b22f40ec7b766f8713b07cb2ad0cd7e8d814fe757c  verification/experiments/stage1-protocol/protocol-record/standard-read/TypesExternal.lean.in
+ c57b890e1f5eee5827316279b76e4cf8d7f8f16b34c6f5bf01015eb6f993a472  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Funs.lean
+ c3d0a193cba91a5aa663cb257ce7902162f2f4128afe49f0fa3eddff674f6e2f  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Types.lean
+-243336691eeaf2c14df58548f66732d687e998ef6673105d8aa59cf83886e28a  verification/experiments/stage1-protocol/registered.py
++1e9e42bf07bf0b06acec7caed8943d209881c3040ba3d0b6c17012dc2f94b397  verification/experiments/stage1-protocol/registered.py
+ 178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1  verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in
+ b1f5519d7696c27e1b5779234d5bbfaefdd04a29471ab923f26291a19bebcc1d  verification/experiments/stage1-protocol/retention-lane/LaneModel.lean.in
+ 3f8771a4d4f4ac647bcc0c44ca6e30f2ea919f7f20e51fa4a12304480e055343  verification/experiments/stage1-protocol/retention-lane/LaneProofs.lean.in
+@@ -359,7 +359,7 @@
+ c58afadae676c43611cb3c2add28d3ab16689edf4fd8f39ae15c65b5dc196a9a  verification/experiments/stage1-protocol/standard-blob/external/TypesExternal.lean.in
+ 6981041caf19b6337b4f8d698f7c89fdc0a07001fc47d2f8d339d33809769a10  verification/experiments/stage1-protocol/terminal-binding/TerminalModel.lean.in
+ 4eab7a6b86efb3a29c0fb238123aa9076d831e6e7687191782f7ba62c38f2678  verification/experiments/stage1-protocol/terminal-binding/TerminalProofs.lean.in
+-51d9df9fd2b7820e33ba5bee38bf8edb6fde9629ecabd07aa4449c592470fb4f  verification/experiments/stage1-protocol/unload_audits.py
++4a7ada89945f6d5531d37f5efc798db51487321e8dc0866c9250fbca1343fe11  verification/experiments/stage1-protocol/unload_audits.py
+ 17c85107a0cd1cfc480053649eb76562b4bf559a81bf9708ad3ab0803193872f  verification/experiments/stage1-protocol/v3-transaction-source.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ 5dc493724618578053b3a838c39153279ba80fcadd605d909e79040d04c8298b  verification/sqlite-inputs.sha256

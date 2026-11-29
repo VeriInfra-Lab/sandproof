@@ -1,0 +1,41 @@
+import OriginalLedgerResult
+
+open Aeneas Aeneas.Std SandproofUnloadOriginalLedger
+open sandbox_controller_core.model sandbox_controller_core.request
+open controller.lifecycle_inbox.readiness.snapshot (original_result)
+open controller.internal_inbox.model (InternalLocalBinding)
+
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+variable [Representations] [Calls]
+
+def absentReject (r : Reject) : Prop :=
+  r = .ResultExpired ∨ r = .SandboxNotFound ∨ r = .OperationUnavailable
+
+/-- All three lookup rejections in the Rust match yield an absent result;
+every other rejection maps to the original CorruptStore constructor. -/
+theorem missing_row_query_rejection (world : World) (b : InternalLocalBinding) (r : Reject)
+    (missing : World.operation_record world (OriginalLedgerResult.localKey b) = .ok none)
+    (rejected : handle_query world (OriginalLedgerResult.localQuery b) = .ok (.Err r)) :
+    (original_result world b = .ok (.Ok none) ↔ absentReject r) ∧
+    (original_result world b = .ok (.Err .CorruptStore) ↔ ¬ absentReject r) := by
+  simp only [OriginalLedgerResult.localKey] at missing
+  simp only [OriginalLedgerResult.localQuery] at rejected
+  cases r <;> simp [original_result, missing, rejected, absentReject, bind_tc_ok]
+
+/-- The Rust match reads only the event constructor and extracts its whole
+optional result. It does not compare the returned event's actor or key. -/
+theorem missing_row_query_event (world : World) (b : InternalLocalBinding) (d : Decision)
+    (missing : World.operation_record world (OriginalLedgerResult.localKey b) = .ok none)
+    (queried : handle_query world (OriginalLedgerResult.localQuery b) = .ok (.Ok d)) :
+    (∀ value, original_result world b = .ok (.Ok value) ↔
+      ∃ actor sandbox operation status, d.event = .QueryOperation actor sandbox operation status value) ∧
+    (original_result world b = .ok (.Err .CorruptStore) ↔
+      ¬ ∃ actor sandbox operation status value, d.event = .QueryOperation actor sandbox operation status value) := by
+  simp only [OriginalLedgerResult.localKey] at missing
+  simp only [OriginalLedgerResult.localQuery] at queried
+  cases event : d.event <;> simp [original_result, missing, queried, event, bind_tc_ok]
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.missing_row_query_rejection
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.missing_row_query_event
