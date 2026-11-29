@@ -74,14 +74,10 @@ fn planned_branches() -> [BranchTarget; 2] {
     ]
 }
 
-#[test]
-fn native_branch_dispatch_requires_live_observation_and_rechecks_revocation() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, parent, mut destroy, host_state) = running(&directory.path().join("db"));
-    let context = context();
+fn branch_batch_key(parent: &LifecycleAccessIdentity) -> HostBranchBatchKey {
     let mut operation = parent.operation.clone();
     operation.sequence = 9.try_into().unwrap();
-    let key = HostBranchBatchKey {
+    HostBranchBatchKey {
         operation,
         batch: BranchBatchIdentity {
             parent: parent.session.clone(),
@@ -89,7 +85,15 @@ fn native_branch_dispatch_requires_live_observation_and_rechecks_revocation() {
             checkpoint: "checkpoint".try_into().unwrap(),
             batch: "batch".try_into().unwrap(),
         },
-    };
+    }
+}
+
+#[test]
+fn native_branch_dispatch_requires_live_observation_and_rechecks_revocation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, parent, mut destroy, host_state) = running(&directory.path().join("db"));
+    let context = context();
+    let key = branch_batch_key(&parent);
     let planned = planned_branches();
     app.configure_host_branching(HostBranchLimits {
         max_batches: 2,
