@@ -11,10 +11,11 @@ MODULE = 'proof_ready_classifier'
 PREFIX = 'controller::lifecycle_inbox::readiness::snapshot::' + MODULE + '::'
 TESTS = ('refusal_precedes_full_equality', 'renewal_deadline_must_be_present_and_equal_on_the_target_incarnation',
          'resolved_unload_requires_the_full_latest_execution')
+ASSERT_EQ = "assertion `left == right` failed: "
 CONTROLS = {
-    'prefer-equality': {TESTS[0]: 'refusal must take precedence over complete intent equality'},
-    'different-deadline': {TESTS[1]: 'the applied native deadline for this incarnation must qualify'},
-    'version-only-origin': {TESTS[2]: 'the origin must match the full intent at equal accepted version'},
+    'prefer-equality': {TESTS[0]: ASSERT_EQ + 'refusal must take precedence over complete intent equality'},
+    'different-deadline': {TESTS[1]: ASSERT_EQ + 'the applied native deadline for this incarnation must qualify'},
+    'version-only-origin': {TESTS[2]: ASSERT_EQ + 'the origin must match the full intent at equal accepted version'},
 }
 
 
