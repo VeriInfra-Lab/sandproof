@@ -30,15 +30,18 @@ def candidate_inputs(candidate):
 
 def reviewed_digest_patch(candidate):
     stage, record, contents = candidate_inputs(candidate)
-    if stage != '1107':
-        raise ValueError('the reviewed digest provider update applies only through #1107')
+    # Each digest identifies the exact inventory used by the registered
+    # component after checking the original program and both Rust mutations.
+    reviewed = {
+        '1107': 'e0fce2a2535871afac90befdba89d1d673368c4ec40ce12b989e97dbbe3a1c95',
+        '1112': '4c9b0c4aecf904f345f89e82575da95155484bb4bb19f4d698633ad80f07e723',
+    }
+    if stage not in reviewed:
+        raise ValueError(f'no reviewed digest provider update for #{stage}')
     area = 'verification/experiments/stage1-protocol/'
     inventory = area + 'digest-uses/inventory.json'
     provider = area + 'registered.py'
-    # These are the two inventories measured before and after the original
-    # correct/input-empty/tail-zero component run on the assembled #1107.
     before_sha = 'f0f7d2a571cdd460769cd79bb021d3f0466ff5677dda20e5a1297708fecb5801'
-    after_sha = 'e0fce2a2535871afac90befdba89d1d673368c4ec40ce12b989e97dbbe3a1c95'
     before = contents[inventory]
     if sha256(before).hexdigest() != before_sha:
         raise ValueError('digest-uses inventory differs from the reviewed input')
@@ -47,7 +50,7 @@ def reviewed_digest_patch(candidate):
     new_hash = record['files'][provider]['sha256']
     after = before.replace(old_hash.encode(), new_hash.encode(), 1)
     original['providers'][provider] = new_hash
-    if sha256(after).hexdigest() != after_sha or json.loads(after) != original:
+    if sha256(after).hexdigest() != reviewed[stage] or json.loads(after) != original:
         raise ValueError('digest provider differs from the completed component run')
     return ''.join(unified_diff(before.decode().splitlines(True), after.decode().splitlines(True),
                                 fromfile='a/' + inventory, tofile='b/' + inventory))
@@ -93,7 +96,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--digest-provider-patch', action='store_true',
-                        help='emit the reviewed digest-uses input change for #1107')
+                        help='emit the reviewed digest-uses input change for #1107 or #1112')
     args = parser.parse_args()
     try:
         if args.digest_provider_patch:

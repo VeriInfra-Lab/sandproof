@@ -64,16 +64,32 @@ bash scripts/python-entry.sh -B "$pkg/unload_input_impact.py" ../coordinator-pro
 
 报告核对候选身份和实际文件，在工具基线原默认登记的范围内比较同名来源。`direct` 列出已失配的清单、字段和输入，`dependent_inventory_inputs` 列出采纳清单后需重审的提供方引用，`provider_first` 给出提供方在前的顺序，`in_root_freeze` 列出根冻结内的受影响项。有直接失配时，命令输出完整 JSON 后退出 1。候选身份或物理输入不合时退出 2。[只读报告](unload_input_impact.py)
 
-对 #1107，两种候选另可导出 `digest-uses` 的单项登记补丁。它只更新 `inventory.json` 里 `registered.py` 的提供方摘要。原摘要实现和两个实际错误版的形式复验使用了这份更新后的清单。以下命令在独立检出上验证补丁可应用。
+#1107 和 #1112 的证明候选及对应的 watch 候选可以导出单项补丁，供主控复核。补丁只更新 `digest-uses/inventory.json` 对 `registered.py` 的一项引用。以下命令以 #1112 为例，输出目录须尚不存在。
 
 ```bash
 set -e
-bash "$pkg/assemble-unload-candidate.sh" --through 1107 ../unload-proof
-patch="$PWD/../digest-1107.patch"
-bash scripts/python-entry.sh -B "$pkg/unload_input_impact.py" --digest-provider-patch ../unload-proof > "$patch"
-git -C ../unload-proof apply --check "$patch"
+bash "$pkg/assemble-unload-candidate.sh" --through 1112 ../digest-proof
+patch="$PWD/../digest-1112.patch"
+bash scripts/python-entry.sh -B "$pkg/unload_input_impact.py" --digest-provider-patch ../digest-proof > "$patch"
+git -C ../digest-proof apply --check "$patch"
+git -C ../digest-proof apply --index "$patch"
 ```
 
-补丁供主控独立试装。两个 #1107 候选试装后，默认登记的下一处拒绝为 `inbox-entry-validation` 对生产协调器 `lifecycle_intent.rs` 的来源登记。后续阶段使用各自的登记字节，导出命令对它们退出 2。正式来源准入、同候选的完整形式结果、ning 原生回执和网关实机各按原入口收取。
+要在 #1112 复建实际运行 `digest-uses` 的提交，在同一 shell 中继续。Git 身份和时间用于复现该试验提交。
+
+```bash
+(
+  cd ../digest-proof
+  export GIT_AUTHOR_NAME='Local development check' GIT_AUTHOR_EMAIL='local@localhost'
+  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+  export GIT_AUTHOR_DATE=2026-11-28T22:54:20Z GIT_COMMITTER_DATE=2026-11-28T22:54:20Z
+  git -c core.hooksPath=/dev/null -c commit.gpgSign=false commit -qm 'Recheck digest provider on the fixed Unload candidate'
+  test "$(git rev-parse HEAD)" = abd7b686bc1109d0ade235ad33657f7f754f11e1
+)
+```
+
+该提交的正确版检查了 21 份 Lean 文件、35 项审计。`input-empty` 和 `tail-zero` 两个真实 Rust 错误版分别检查了 20 份文件、29 和 28 项审计，均在同一完整合同上到达反例。#1112 的 watch 候选与证明候选有四个测试相关文件不同。四次抽取各自编译的 185 份 Rust 输入及本组件提供方、模板和驱动均相同。watch 候选仅试装并检查了来源登记。
+
+上述两个阶段试装补丁后，默认登记的下一处拒绝都是 `inbox-entry-validation` 对生产协调器 `lifecycle_intent.rs` 的来源登记。其余阶段导出补丁时退出 2。完整来源准入仍由主控协调，正式原生和网关实机验收交给 ning。
 
 如果主控采纳 `inbox-load/inventory.json`，Create 组件还有三处 `providers` 引用须按顺序复核。先在 [create-load-capacity](../create-load-capacity/support.py) 核对 `inbox-load`，再在 [create-high-water](../create-high-water/support.py) 核对新采纳的 `create-load-capacity` 和同一份 `inbox-load`。这两个组件的原生及形式入口均调用各自的 `support.inventory()`。
