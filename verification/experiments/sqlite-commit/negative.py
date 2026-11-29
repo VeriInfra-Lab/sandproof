@@ -10,8 +10,6 @@ import subprocess
 import sys
 import time
 
-from prepare import HERE, prepare
-
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -58,7 +56,7 @@ def consume_current_replay(root, replay, readback):
     return baseline
 
 
-def native_runtime_matches(runtime, *, current):
+def matches_native_runtime(runtime, *, current):
     """Use the original UID for the archive and the parent runtime for a fresh run."""
     uid = runtime.get("uid")
     if runtime.get("platform") != "linux" or type(uid) is not int:
@@ -71,14 +69,15 @@ def native_runtime_matches(runtime, *, current):
     cache = Path(cache_name)
     path = cache / "runtime.json"
     if path.is_symlink() or not path.is_file():
-        return False
-    expected = json.loads(path.read_bytes())
+        raise ValueError("missing or linked SQLite native batch runtime")
+    from tools.check_sqlite_extraction import read_json
+    expected = read_json(path)
     role = os.environ.get("SANDPROOF_ACCEPTANCE_ROLE")
     if role == "native":
         return runtime == expected and uid == os.getuid() and runtime.get("gid") == os.getgid()
     if role == "formal":
         from tools.acceptance_receipts import validate_native
-        scope = json.loads((cache / "complete.json").read_bytes()).get("scope")
+        scope = read_json(cache / "complete.json").get("scope")
         if scope not in ("all", "stage1-protocol", "stage1-protocol-convergence"):
             return False
         return runtime == expected == validate_native(cache, scope=scope)["runtime"]
@@ -124,7 +123,7 @@ def consume_native_fault(root, source, directory, output, profile, command):
             or key.get("command") != command or key.get("options") != {}
             or key.get("rust") != rust_inputs(source)
             or key.get("rules", {}).get("verification/experiments/sqlite-commit/negative.py") != driver_sha
-            or not native_runtime_matches(runtime, current=current)
+            or not matches_native_runtime(runtime, current=current)
             or runtime.get("rustc", {}).get("version", "").splitlines()[:1] != [compiler]
             or load_success(directory, key) != receipt
             or receipt.get("expected") != 101 or receipt.get("actual_exit") != 101
@@ -145,6 +144,8 @@ def consume_native_fault(root, source, directory, output, profile, command):
 
 
 def main():
+    from prepare import HERE, prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-base", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)

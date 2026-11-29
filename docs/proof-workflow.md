@@ -4,7 +4,8 @@
 
 本文用于证明开发批次。当前 V1 功能开发按[项目蓝图](project-blueprint.md)
 与[测试计划](testing-plan.md)推进，不要求新增功能逐项先完成证明。
-既有证明的适用版本和后续缺口必须准确记录；进入证明批次时仍执行下述完整验收。
+PR 作者在正文列出受影响的 Rust、Lean 源文件和原抽取、正反例入口，依[ning 定向验收](ci.md#ning-上的-pr-定向验收)执行。逐页检查的结果仅覆盖所列文件；实现对应、共享合同和反例仍按各模块原验收标准取证。
+既有证明的适用版本和后续缺口必须准确记录。任务 PR 按影响范围验收，晋升前执行登记范围内的完整验收。
 
 ## 证明批次的组织顺序
 
@@ -135,25 +136,35 @@
 默认构建成功不代表所有探索中的模块已通过，也不代表所有控制器输入已覆盖。
 不修改检查脚本来排除失败模块，不以占位证明、自定义假设或调试开关绕过检查。
 
-### 普通测试机与证明机的分工及证据交接
+### 手动 Rust 和 Lean 验收的环境及证据交接
 
-普通 CI 继续使用现有 ning 上的隔离 runner。普通 Rust/Python 测试、格式、
-Clippy、SDK、组件回归和错误实现的原生断言也都在 ning 执行。
-证明机（如 msra）仅运行证明所需的编译/MIR 捕获、固定 Charon/Aeneas 抽取、Lean 构建、
-形式反例、真实文件诊断和依赖审计；不在证明机安装或复制另一套 CI 环境。
+GitHub CI 使用现有的隔离 runner。手动验收宿主执行 Rust/Python 测试、Clippy、
+组件回归、错误实现的原生断言，以及固定 Charon/Aeneas 抽取、Lean 构建、形式反例、
+真实文件诊断和依赖审计。宿主的实际目录和设备配置由[运行环境](ci.md)约定。
 
-一次完整证明批次先在 ning 的确定提交上运行：
+模块验收先核对生产入口、Rust 和配置输入、抽取根、Lean 导入及下游合同。
+原生测试和使用独立固定输入的 Lean 检查可并行，写目录各自隔离。
+某条证明需要本次新抽取或原生结果时，等对应的前置任务通过后再运行。
+晋升所需的完整原生验收和登记范围内的 Stage1 使用同一个固定候选。
+
+晋升整批先在 msra 的数据盘准备原生证据，再运行登记的 Lean 任务。
+宿主入口分别设置独立 Rust 组件、轻量工具测试和正式证明的并发上限，
+具体配置、CPU 分配和可并行的条件见[分阶段验收](ci.md#stage1-手动分阶段验收)。
+
+以下示例是全项目原生入口。Stage1 晋升使用 `--scope stage1-protocol`。
 
 ```sh
-# 使用现有的固定 Rust、Python、离线 Cargo 和真实 Redis 环境。
+# 在原协调锁下使用固定 Rust、Python、离线 Cargo 和真实 Redis。
 export CARGO_NET_OFFLINE=true
 export SANDPROOF_REDIS_SERVER=/path/to/fixed/redis-server
 export SANDPROOF_SQLITE_STATEMENTS_SOURCE_ARCHIVE=/private/acceptance/sqlite-original.tar
 export SANDPROOF_CHILD_OBSERVATION_SOURCE_ARCHIVE=/private/acceptance/child-original.tar
 export SANDPROOF_WRITER_SOURCE_ARCHIVE=/private/acceptance/writer-original.tar.gz
 export SANDPROOF_LIBRARY_SOURCE_ARCHIVE=/private/acceptance/library-original.tar
-bash scripts/python-entry.sh tools/proof_native_suite.py run \
-  --output /private/acceptance/native-evidence
+bash scripts/python-entry.sh tools/native_task.py run \
+  --candidate "$(git rev-parse HEAD)" --scope all \
+  --output /private/acceptance/native-evidence \
+  --observer "$SANDPROOF_NATIVE_OBSERVER"
 ```
 
 这个入口包含完整 Linux `check-function.sh`，并运行原证明入口中的独立抽取
@@ -165,18 +176,22 @@ crate 测试/Clippy、任务持额、撤销、持额消息、Notify、JoinSet、
 移除错误版包缓存，保留其它依赖。原 Child 入口同样绑定实际同 crate 的业务测试程序，
 检查 package/manifest/src/fresh，并只清理 sandbox-runtime 自有包的变体缓存。源码时间较旧不能作为复用前一变体库的依据。
 SDK、Harbor、分布式合同继续由现有 CI 原入口检查，不能用这份证明批次记录替代。
-涉及整文件 CoW 的 ning 普通测试须把 `TMPDIR` 配在已具备 XFS 条件的安全父目录；
+涉及整文件 CoW 的手动普通测试须把 `TMPDIR` 配在已具备 XFS 条件的安全父目录；
 入口保留该文件系统并新建 0700 私有子目录，逐级核对属主、模式和非符号链接，非法显式配置直接拒绝。
-稳定的父目录身份参与原生缓存判断，随机子目录名不参与；这项 XFS 要求不适用于 msra 的 Lean 编译。
+稳定的父目录身份参与原生缓存判断，随机子目录名每轮独立。Lean 编译使用自己的私有构建目录。
 不放宽真实文件的属主、符号链接或祖先写权限检查。普通功能验收绑定全部跟踪输入，文档变化也必须重新检查，
 但这份文档检查的更新不会单独使未变化的 Lean 模块结果失效。
 源码副本应在 `umask 077` 下建立；入口只核对其祖先及跟踪目录，不自动 chmod
 工作区或共享父目录。权限不符合原用例要求时，在昂贵测试前失败。
 
-原始工作目录、二进制摘要和日志留在 ning。将完整的 `commands/`、`runtime.json`
-和 `complete.json` 交给证明机；不传 Cargo target。只有全部子检查成功后才写
+原始工作目录、二进制摘要和日志保存在验收证据目录。形式检查消费完整的 `commands/`、
+`runtime.json` 和 `complete.json`。Cargo target 按私有构建规则回收。宿主从已安装的原生环境提供
+`SANDPROOF_NATIVE_OBSERVER`。回收失败后沿用同一路径，以该命令的 `resume` 续办，
+先查原退出记录和收据再决定是否启动新验收。只有全部子检查成功后才写
 `complete.json`。证明机必须检查完整记录及其所有日志摘要，缺一个、被修改或
 未完成都拒绝入场，不能只信文件名或一个 `success` 字段。
+正式登记入口在同一批次共享已完整核对的原生封口。每个证明仍重新核对其输入键、
+收据摘要、适用范围和原始文件，正反版本的原验收条件保持。整批结束再次完整核对。
 
 V3 的独立交付使用显式 `--scope stage1-protocol`，仍执行完整 Linux 基础检查、
 原协议组件和已登记的全部 V3 原生正确/错误版。记录必须标明范围；任何必需组件缺失、
@@ -211,13 +226,13 @@ Charon 或 Aeneas。原生入口在完整 `functional` 前核对整包和每个�
 不同均拒绝。原四份边界归档不改签；第五包沿原 `source_archives` 键进入本批四份
 原生封口，所以三个旧有限范围也保守地携带它，两机须设置同一变量/原字节。
 
-只有显式 Create profile 允许 `SANDPROOF_STAGE1_JOBS=8` 或 `12`；允许值为
+Create 及 protocol-convergence 的形式并行度允许值为
 1、2、4、8、12，默认仍为 1。父进程按实际获准 CPU 分成互不重叠的四核组，
 12 路须有 48 核、8 路须有 32 核；预算不足直接拒绝。每任务用新 Python 子进程
 设置并读回自己的四核组，再执行原驱动；多线程父进程不改自身 affinity，
 不使用 `preexec_fn`。同一锁 FD 继续贯穿，实际 CPU 准入记录进入原证据。
 每任务仍有独立构建、缓存和日志；首个失败后不再派发新任务，已启动任务保留结果。
-`full` 保留原 1、2、4 路及默认一路，不因机器核数自动增并行或缩减检查。
+`full` 允许 1、2、4、8、64 路；64 路模式使用恰好 64 个获准逻辑 CPU。
 
 当前捕获调用方的独立入口使用固定 `--scope capture-caller`，只包含完整 Linux 基础检查
 `functional` 和原 `capture-caller` 组件。组件仍运行其最终清单中的正确/错误版、实际编译
@@ -226,9 +241,11 @@ Charon 或 Aeneas。原生入口在完整 `functional` 前核对整包和每个�
 并纳入此组件一次。形式入口只接当前六字段的真实 caller，不调用历史四字段值层 replay：
 
 ```sh
-# ning：同一干净提交及本节固定普通环境。
-bash scripts/python-entry.sh tools/proof_native_suite.py run \
-  --scope capture-caller --output /private/acceptance/capture-caller-native
+# 同一手动验收宿主、同一干净提交及本节固定普通环境。
+bash scripts/python-entry.sh tools/native_task.py run \
+  --candidate "$(git rev-parse HEAD)" --scope capture-caller \
+  --output /private/acceptance/capture-caller-native \
+  --observer "$SANDPROOF_NATIVE_OBSERVER"
 # 证明机：保留全部原 commands、runtime、complete 和 source.tar/源清单；不传 target。
 export SANDPROOF_ACCEPTANCE_ROLE=formal
 export SANDPROOF_NATIVE_EVIDENCE=/private/acceptance/capture-caller-native
@@ -278,7 +295,7 @@ bash scripts/verify-capture-caller.sh
 并纳入此组件一次。本有限封口不能替代全 V3、事务来源、异步或物理资源验收。
 
 V3 原正式入口的登记子任务可通过 `SANDPROOF_STAGE1_JOBS=2` 并行执行；允许值为
-`1`、`2`、`4`，默认仍为 `1`，按宿主实际预算选择，不因 CPU 空闲自动增加。
+`1`、`2`、`4`、`8`、`64`，底层入口默认值为 `1`，按宿主实际预算选择，不因 CPU 空闲自动增加。
 每个任务使用独立进程、输出、Cargo target 和形式缓存，保留原清单、负例和汇总审计。
 入口接受的并行度、默认值和实际通过的并行资格分别记录；两任务/两路小样不能写成
 四路或全部登记任务已通过。操作者须同时核对外层 CPU 亲和性、内层 Lean 线程、内存
@@ -357,7 +374,7 @@ bash scripts/verify-controller.sh --recompute
 
 MIR 捕获须通过 `v0_use_inventory.py check-published`；已有捕获仍适用于当前输入时
 不重做十组编译。清单是防漏证据，不能解释成全部调用或异步行为已经证明。
-各单模块入口仍可单独运行，原生步骤同样要求上述 ning 证据；不经批次协调时，
+各单模块入口仍可单独运行，原生步骤同样要求上述原生验收证据；不经批次协调时，
 公共抽取步骤会正常重新执行，不存在无凭据的“跳过检查”开关。
 
 ### 一批去重与跨批复用
@@ -410,6 +427,27 @@ BTreeSet 插入、Metadata 目录判断和 Tokio Mutex 各有独立原生 case�
 不得从外部 PR 或其它未知来源导入成功记录。共享缓存写入加锁；并行分支使用
 独立工作区和 `.lake/build`，不能共写一个构建目录。Lake 原有增量缓存继续保留，
 不删除 `.lake`，也不通过修改工具版本或内核检查选项换取通过。
+
+## 收件查找的定向验收
+
+从提交干净的检出运行[定向入口](../verification/experiments/stage1-protocol/inbox-lookup/module_acceptance.py)，用 `--base <基线提交> --plan` 查看变更和下游。计划允许局部验收时，用 `--output <新建私有证据路径>`、`--formal-lock <现有证明锁路径>` 替代 `--plan`。入口执行原 Rust 测试和两份原 Lean 检查，`module-result.json` 记录实际候选、执行和复用范围。共享生产入口、合同或未知输入变化时，按计划扩展验收。计划本身只列检查项。
+
+只修改没有下游消费者的 `InboxLookupWrong.lean.in` 以及其派生摘要时，可以复用独立的原生收据。用同一入口从干净基线运行 `--prepare-native --base HEAD --output <新建私有证据路径>`，实际执行四个原 Rust 变体并写入 `lookup-native-receipt.json`。再从后继提交用 `--base <原收据提交>`、`--reuse-native <收据路径>` 和 `--reuse-native-sha256 <收据摘要>` 运行，保留原结果及命令日志。复用限于已登记的固定工具与配置。后继仍实际运行原 Lean 正确版和错误版检查，所产收据只覆盖这个模块。
+
+使用宿主已安装的观察器时，独立验收可用[托管入口](../tools/ci_lookup_acceptance.py)直接运行。运行前登记两个抽取 `extract-target`。如果本轮新跑原生检查，也登记它创建的四个 Cargo `target`，复用原生收据时只处理本轮的两个抽取目录。原模块输出位于 `$run/module`，保留收据、源码、LLBC、日志和 `.lake`。收尾待办时，在相同候选上执行 `closeout`，只读回原证据并续办回收。
+
+```sh
+bash scripts/python-entry.sh -m tools.ci_lookup_acceptance run \
+  --base "$base" --formal-lock "$formal_lock" --output "$run" --observer "$observer"
+bash scripts/python-entry.sh -m tools.ci_lookup_acceptance closeout \
+  --output "$run" --observer "$observer"
+```
+
+若从升级后的收尾工具恢复旧工作，使用 `closeout --checkout <原候选检出>`。入口读回原候选提交、代码树、待清理目录及真实终态。
+
+如果计划列出 `registered_impact`，可用 `--registered-native <同一候选的原生证据目录>` 运行列出的登记证明。目前这些作业仍按原入口要求同一代码树的完整原生封印和 `functional` 收据。该路径可以省去未受影响的 Lean 作业，原生封印无法用单个 crate 的测试记录代替。
+
+正确版证明页或共享模型的证明段发生变化时，可以先用 `--lookup-only` 加上述复用参数检查 Lookup 本身和原错误版。共享模型的定义与完整查找合同须保持原字节一致。`lookup-local-result.json` 列出待检查的下游，即使这两份证明通过也返回 `2`，直至另行完成所有必需检查。
 
 ## 局部证明经验
 
