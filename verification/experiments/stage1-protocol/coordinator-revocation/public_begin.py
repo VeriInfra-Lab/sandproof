@@ -19,14 +19,14 @@ import journal_decision
 from wiring import require
 
 RECORD = Path('verification/aeneas/actual-record/SandproofActualRecord')
-PAGE = str(RECORD/'FirstDestroyReplay.lean')
-MODULE = 'SandproofActualRecord.FirstDestroyReplay'
+PAGE = str(RECORD/'OtherSessionFrame.lean')
+MODULE = 'SandproofActualRecord.OtherSessionFrame'
 PKG = codec.PACKAGE/'public-begin'
 NEW = ('PublicHandle', 'PublicCalls', 'PublicBegin', 'PublicReplay', 'PublicLoaded', 'PublicUnload',
        'PublicUnloadRefusal', 'RecordCodecPorts', 'PublicUnloadSave', 'ValidationErrors', 'LoadValidation', 'LoadErrors',
        'UnloadCommitOrigin', 'PublicUnloadBroadcast', 'PublicSandboxTarget', 'UnloadTargetSession',
        'UnloadRetainedRoutes', 'ValidatedUnloadMapping', 'RetainedDestroy', 'DestroyReleaseGuard', 'DestroyPostguard',
-       'DestroyFirstSession', 'TerminalSessionLookup', 'LateCreate', 'FirstDestroyReplay')
+       'DestroyFirstSession', 'TerminalSessionLookup', 'LateCreate', 'FirstDestroyReplay', 'OtherSessionFrame')
 AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
@@ -70,7 +70,7 @@ AUDITS.update('SandproofActualRecordRust.PublicSandboxTarget.'+n for n in (
     'replay_excludes_recorded', 'two_versions'))
 
 AUDITS.update('SandproofActualRecordRust.UnloadTargetSession.'+n for n in (
-    'appended_frame', 'recorded_row_iff', 'fresh_state', 'fresh_binding', 'public_fresh_iff', 'mapping_witness'))
+    'first_matches', 'appended_frame', 'recorded_row_iff', 'fresh_state', 'fresh_binding', 'public_fresh_iff', 'mapping_witness'))
 AUDITS.update('SandproofActualRecordRust.UnloadRetainedRoutes.'+n for n in (
     'retained_selection', 'success_none_iff', 'refusal_none_iff', 'none_iff', 'two_versions',
     'lookup_fixture_refused', 'mapping_witness'))
@@ -101,6 +101,9 @@ AUDITS.update('SandproofActualRecordRust.LateCreate.'+n for n in (
     'loaded_rows', 'record_refusal', 'public_refusal', 'public_replay', 'success_iff_stored', 'after_first_destroy'))
 
 AUDITS.update('SandproofActualRecordRust.FirstDestroyReplay.'+n for n in ('record_result', 'public_result', 'after_commit'))
+
+AUDITS.update('SandproofActualRecordRust.OtherSessionFrame.'+n for n in (
+    'record_frame', 'attach_frame', 'recording_path', 'public_saved_frame', 'after_foreign_commit'))
 
 SHA = {'Types': '6c311fa06db63d48c43ca33fe50f096d186e65165a847fd2e7532df29aa05113',
        'Funs': '126609d05e094ecfa445c512bfccd4e11a85c2cc796a67df09b14a5d43f861af'}

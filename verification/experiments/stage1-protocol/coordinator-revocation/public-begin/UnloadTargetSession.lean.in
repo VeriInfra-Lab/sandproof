@@ -9,7 +9,7 @@ open InboxRecord InboxAppend
 noncomputable section
 set_option autoImplicit false
 
-private theorem first_matches {α : Type} (predicate : α → Bool) (xs : List α) (start offset : Nat)
+theorem first_matches {α : Type} (predicate : α → Bool) (xs : List α) (start offset : Nat)
     (found : firstIndex predicate xs start = some (start + offset)) :
     ∃ row, xs[offset]? = some row ∧ predicate row = true := by
   induction xs generalizing start offset with
@@ -277,6 +277,7 @@ theorem mapping_witness :
 end
 end SandproofActualRecordRust.UnloadTargetSession
 
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.first_matches
 #audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.appended_frame
 #audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.recorded_row_iff
 #audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.fresh_state
