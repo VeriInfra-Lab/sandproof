@@ -32,3 +32,5 @@ for variant in correct return-base omit-final-identity ignore-commit; do
   bash scripts/python-entry.sh -B "$pkg/check_native.py" "$RUN/$variant" "$variant" || exit 1
 done
 ```
+
+主控在 #1150 已核对的公共登记组合上应用 [registration-candidate.patch](registration-candidate.patch)。该候选将既有 Ready 任务的 Lean 根接到父调用，加入外层原件回读、九个审计和四个原生变体。合并同批其他证明时应根据实际工作树重算登记总数及冻结输入。单独运行本目录的定向检查只覆盖本包。
