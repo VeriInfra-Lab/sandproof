@@ -1,0 +1,176 @@
+import SandproofActualRecord.DestroyPostguard
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+open SandproofParentCommitRust.ErrorTransport
+namespace SandproofActualRecordRust.ExistingDestroy
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink
+open InboxRecord InboxAppend
+noncomputable section
+set_option autoImplicit false
+
+local notation "effects" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.RecordEffects
+local notation "attach" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.attach_destroy
+
+/-- Operands selected by the existing-row branch of the actual recorder. -/
+structure Append (inbox : model.Inbox) (intent : Intent) (s : Usize) (row : Session) where
+  entries : alloc.vec.Vec Entry
+  e : Usize
+  contents : entries.val = row.entries.val ++ [pendingEntry intent]
+  position : e.val = row.entries.val.length
+  bounded : s.val < inbox.sessions.val.length
+  recorded : inbox.record intent = .ok (.Ok (s,e), replaceSession inbox s (appendedSession row intent true entries))
+
+variable {inbox : model.Inbox} {intent : Intent} {s : Usize} {row : Session}
+
+abbrev Append.updated (a : Append inbox intent s row) := appendedSession row intent true a.entries
+abbrev Append.next (a : Append inbox intent s row) := replaceSession inbox s a.updated
+
+theorem Append.at_row (a : Append inbox intent s row) : a.next.sessions.val[s.val]? = some a.updated := by
+  simp [Append.next, replaceSession, a.bounded]
+
+private theorem Append.at_entry (a : Append inbox intent s row) : a.updated.entries.val[a.e.val]? = some (pendingEntry intent) := by
+  simp [Append.updated, appendedSession, a.contents, a.position]
+
+/-- Other fields, including a prior refusal, come from the stored row. -/
+def reply (row : Session) (intent : Intent) (operation : Option sandbox_controller_core.ids.OperationId) :
+    model.LifecycleWorkState := ⟨intent, intent.accepted_version, true, true, row.refusal, row.local, operation⟩
+
+theorem append_exists (selected : ExistingSelection inbox intent s) (atRow : inbox.sessions.val[s.val]? = some row)
+    (destroy : intent.request.operation = .Destroy) (eligible : DestroyPostguard.Eligible inbox row intent) :
+    Nonempty (Append inbox intent s row) := by
+  obtain ⟨entries,e,items,pos,added⟩ := (DestroyPostguard.record_choice inbox intent s selected row atRow destroy).2 eligible
+  exact ⟨⟨entries,e,items,pos,selected_bound inbox intent s selected,added⟩⟩
+
+private theorem indexed_state (box : model.Inbox) (i j : Usize) (r : Session) (entry : Entry)
+    (hs : box.sessions.val[i.val]? = some r) (he : r.entries.val[j.val]? = some entry) :
+    box.state i j = .ok (InboxState.workState r entry) := by
+  obtain ⟨sb,same⟩ := List.getElem?_eq_some_iff.mp hs
+  obtain ⟨eb,item⟩ := List.getElem?_eq_some_iff.mp he
+  rw [InboxState.state_contract box i j sb (by simpa only [same] using eb)]
+  simp only [same,item]
+
+theorem append_states (a : Append inbox intent s row) :
+    a.next.state s a.e = .ok (reply row intent none) ∧
+    ∀ (j : Usize) (entry : Entry), row.entries.val[j.val]? = some entry →
+      a.next.state s j = .ok (InboxState.workState a.updated entry) := by
+  constructor
+  · simpa [reply, InboxState.workState, Append.updated, appendedSession, pendingEntry] using
+      indexed_state _ _ _ _ _ a.at_row a.at_entry
+  · intro j entry stored
+    obtain ⟨bound,_⟩ := List.getElem?_eq_some_iff.mp stored
+    apply indexed_state _ _ _ _ _ a.at_row
+    simpa [Append.updated, appendedSession, a.contents, List.getElem?_append_left bound] using stored
+
+def Append.withOperation (a : Append inbox intent s row) (id : sandbox_controller_core.ids.OperationId) :=
+  replaceSession a.next s {a.updated with entries := a.entries.set a.e {(pendingEntry intent) with local_operation := some id}}
+
+theorem attached_state (a : Append inbox intent s row) (id : sandbox_controller_core.ids.OperationId) :
+    (a.withOperation id).state s a.e = .ok (reply row intent (some id)) := by
+  let entry := {(pendingEntry intent) with local_operation := some id}
+  let updated := {a.updated with entries := a.entries.set a.e entry}
+  obtain ⟨eb,_⟩ := List.getElem?_eq_some_iff.mp a.at_entry
+  have hs : (a.withOperation id).sessions.val[s.val]? = some updated := by
+    simp [Append.withOperation, replaceSession, updated, entry, a.bounded, Append.next]
+  have he : updated.entries.val[a.e.val]? = some entry := by
+    simp [updated, show a.e.val < a.entries.val.length from eb]
+  simpa [updated,entry,reply,InboxState.workState,Append.updated,appendedSession,pendingEntry] using
+    indexed_state _ _ _ _ _ hs he
+
+/-- When the selected row has a mapping, the current operation comes from a query
+on the state returned by terminate_local. A failed termination skips that query.
+A missing ID preserves the just-appended inbox and returns CorruptStore. -/
+theorem attach_result {E : Type} (io : effects E) (before : E) (a : Append inbox intent s row)
+    (destroy : intent.request.operation = .Destroy) :
+    attach io before a.next intent s a.e =
+      (match row.local with
+      | none => .ok (.Ok (),before,a.next)
+      | some binding => do
+        let (terminated,afterTerminate) ← io.terminate_local before binding
+        match terminated with
+        | .Err err => .ok (.Err err,afterTerminate,a.next)
+        | .Ok () =>
+          let (op,afterRead) ← io.current_operation afterTerminate binding.sandbox
+          match op with
+          | none => .ok (.Err .CorruptStore,afterRead,a.next)
+          | some id => .ok (.Ok (),afterRead,a.withOperation id)) := by
+  obtain ⟨sb,same⟩ := List.getElem?_eq_some_iff.mp a.at_row
+  obtain ⟨eb,item⟩ := List.getElem?_eq_some_iff.mp a.at_entry
+  obtain ⟨_,atSession,eqSession⟩ := WP.spec_imp_exists (alloc.vec.Vec.index_usize_spec a.next.sessions s sb)
+  obtain ⟨_,atEntry,eqEntry⟩ := WP.spec_imp_exists (alloc.vec.Vec.index_usize_spec a.updated.entries a.e eb)
+  rw [eqSession,same] at atSession
+  rw [eqEntry,item] at atEntry
+  rw [ProtocolRecord.attach_refines_total]
+  simp only [ProtocolRecord.attachView, ProtocolRecord.destroy, destroy, ↓reduceIte]
+  change (alloc.vec.Vec.index_usize a.next.sessions s >>= _) = _
+  rw [atSession]
+  simp only [bind_tc_ok]
+  cases mapping : row.local with
+  | none => simp only [Append.updated, appendedSession, mapping]
+  | some binding =>
+    simp only [Append.updated,appendedSession,mapping]
+    apply congrArg (Bind.bind (io.terminate_local before binding))
+    funext outcome
+    rcases outcome with ⟨r,state⟩
+    cases r with
+    | Err err => rfl
+    | Ok u =>
+      cases u
+      apply congrArg (Bind.bind (io.current_operation state binding.sandbox))
+      funext query
+      rcases query with ⟨op,after⟩
+      cases op with
+      | none => rfl
+      | some id =>
+        change (alloc.vec.Vec.index_usize a.updated.entries a.e >>= _) = _
+        rw [atEntry]
+        simp only [bind_tc_ok]
+        simp [Append.withOperation,Append.updated,appendedSession,mapping]
+
+/-- A pending Create and the same valid Destroy at the last two capacities.
+Two slots accept the Destroy with its version gap; one slot rejects it. -/
+theorem pending_create_witness (room : Bool) :
+    let start := InboxRecord.Values.createIntent
+    let stop := InboxAppend.Values.destroy
+    let row := freshSession start false (some 1#u64)
+    let box := InboxAppend.Values.withSession row (if room then 2#u16 else 1#u16)
+    Validation.ValidEnvelope start EnvelopeValues.context ∧ Validation.ValidEnvelope stop EnvelopeValues.context ∧
+    (if room then ∃ (a : Append box stop 0#usize row),
+       a.next.state 0#usize a.e = .ok (reply row stop none) ∧
+       a.next.state 0#usize 0#usize = .ok (⟨start,stop.accepted_version,false,true,none,none,none⟩ : model.LifecycleWorkState)
+     else box.record stop = .ok (.Err .Conflict,box)) := by
+  dsimp only
+  refine ⟨InboxRecord.Values.both_inputs_valid.1,InboxAppend.Values.renewal_and_destroy_valid.2.2,?_⟩
+  let start := InboxRecord.Values.createIntent
+  let stop := InboxAppend.Values.destroy
+  let row := freshSession start false (some 1#u64)
+  let box := InboxAppend.Values.withSession row (if room then 2#u16 else 1#u16)
+  have selected : ExistingSelection box stop 0#usize := by
+    simp [box,row,start,stop,ExistingSelection, InboxLookup.NoKey,firstIndex,InboxAppend.Values.withSession,
+      InboxAppend.Values.destroy,InboxAppend.Values.operationIntent,InboxRecord.Values.createIntent,EnvelopeValues.intent,
+      freshSession,freshEntries,pendingEntry,InboxLookup.Witness.singleton]
+  have atRow : box.sessions.val[(0#usize).val]? = some row := by simp [box,InboxAppend.Values.withSession,InboxLookup.Witness.singleton]
+  have choice : DestroyPostguard.Eligible box row stop ↔ room = true := by
+    cases room <;> simp [DestroyPostguard.Eligible,box,row,start,stop,InboxAppend.Values.withSession,
+      freshSession,freshEntries,InboxAppend.Values.destroy,InboxAppend.Values.operationIntent,
+      InboxRecord.Values.createIntent,EnvelopeValues.intent]
+  cases room with
+  | false => exact (DestroyPostguard.record_choice box stop 0#usize selected row atRow rfl).1 (fun h => by cases choice.mp h)
+  | true =>
+    obtain ⟨a⟩ := append_exists selected atRow (by rfl) (choice.mpr rfl)
+    refine ⟨a,(append_states a).1,?_⟩
+    have stored : row.entries.val[(0#usize).val]? = some (pendingEntry start) := by simp [row,freshSession,freshEntries]
+    refine ((append_states a).2 0#usize (pendingEntry start) stored).trans ?_
+    apply congrArg Result.ok
+    simp [Append.updated,appendedSession,row,start,stop,freshSession,pendingEntry,InboxState.workState,
+      InboxAppend.Values.destroy,InboxAppend.Values.operationIntent,InboxRecord.Values.createIntent,EnvelopeValues.intent]
+
+end
+end SandproofActualRecordRust.ExistingDestroy
+
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.Append.at_row
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.append_exists
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.append_states
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.attached_state
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.attach_result
+#audit_controller_proof SandproofActualRecordRust.ExistingDestroy.pending_create_witness

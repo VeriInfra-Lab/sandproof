@@ -1,0 +1,113 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/tests.rs b/controller-service/src/controller/lifecycle_inbox/tests.rs
+index e73fb20c..50bb27e3 100644
+--- a/controller-service/src/controller/lifecycle_inbox/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/tests.rs
+@@ -480,6 +480,108 @@ fn v3_original_create_admission_full_replay_and_restart_keep_distinct_roles_and_
+     export_closed_fixture(&path);
+ }
+
++#[test]
++fn pending_create_and_unmapped_destroy_survive_both_uncertain_commit_outcomes() {
++    #[derive(Default)]
++    struct CommitHooks(Vec<crate::CrashPoint>);
++
++    impl crate::CrashInjector for CommitHooks {
++        fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
++            self.0.push(point);
++            Ok(())
++        }
++    }
++
++    for durable in [false, true] {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("db");
++        let mut journal = initialize(&path);
++        let start = create("alpha", "session-a");
++        let mut stop = destroy(&start);
++        stop.request.binding.expected = ExpectedSession::Version(6);
++        stop.accepted_version = 7;
++        stop.validate(&context()).unwrap();
++        let pending = journal
++            .record_lifecycle_intent(&start, &context(), &mut NeverCrash)
++            .unwrap();
++        assert!(pending.current && !pending.terminal && pending.local.is_none());
++        let snapshot = |j: &ControllerJournal| codec::load(&j.journal.connection).unwrap().unwrap();
++        let initial = snapshot(&journal);
++        let initial_world = journal.world().unwrap();
++        let mut hooks = CommitHooks::default();
++        super::super::transaction::fail_next_commit(durable);
++        assert!(matches!(
++            journal.record_lifecycle_intent(&stop, &context(), &mut hooks),
++            Err(JournalError::CommitUncertain(_))
++        ));
++        assert_eq!(hooks.0, [crate::CrashPoint::BeforeCommit]);
++        drop(journal);
++
++        let mut journal = open(&path);
++        let recovered = snapshot(&journal);
++        if durable {
++            assert_eq!(recovered.sessions[0].entries.len(), 2);
++            assert!(recovered.sessions[0].terminal);
++            assert_eq!(recovered.sessions[0].current_version, stop.accepted_version);
++        } else {
++            assert_eq!(recovered, initial);
++            assert_eq!(
++                journal.lifecycle_work_state(&start, &context()).unwrap(),
++                pending
++            );
++        }
++        hooks.0.clear();
++        let stopped = journal
++            .record_lifecycle_intent(&stop, &context(), &mut hooks)
++            .unwrap();
++        if durable {
++            assert!(hooks.0.is_empty());
++        } else {
++            assert_eq!(
++                hooks.0,
++                [
++                    crate::CrashPoint::BeforeCommit,
++                    crate::CrashPoint::AfterCommit
++                ]
++            );
++        }
++        assert_eq!(stopped.intent, stop);
++        assert_eq!(stopped.current_session_version, 7);
++        assert!(stopped.current && stopped.terminal);
++        assert!(stopped.local.is_none() && stopped.local_operation.is_none());
++        let saved = snapshot(&journal);
++        let mut expected = initial.clone();
++        let row = &mut expected.sessions[0];
++        row.terminal = true;
++        row.current_version = stop.accepted_version;
++        let mut entry = row.entries[0].clone();
++        entry.intent = stop.clone();
++        row.entries.push(entry);
++        assert_eq!(saved, expected);
++        if durable {
++            assert_eq!(recovered, saved);
++        }
++
++        hooks.0.clear();
++        let historical = journal
++            .record_lifecycle_intent(&start, &context(), &mut hooks)
++            .unwrap();
++        assert_eq!(historical.intent, start);
++        assert_eq!(historical.current_session_version, 7);
++        assert!(!historical.current && historical.terminal);
++        assert!(historical.local.is_none() && historical.local_operation.is_none());
++        assert_eq!(
++            journal
++                .admit_lifecycle_create(&start, &context(), admission(), &mut hooks)
++                .unwrap(),
++            historical
++        );
++        assert!(hooks.0.is_empty());
++        assert_eq!(snapshot(&journal), saved);
++        assert_eq!(journal.world().unwrap(), initial_world);
++    }
++}
++
+ #[test]
+ fn v3_create_lost_commit_reply_retries_the_same_native_mapping() {
+     for durable in [false, true] {
