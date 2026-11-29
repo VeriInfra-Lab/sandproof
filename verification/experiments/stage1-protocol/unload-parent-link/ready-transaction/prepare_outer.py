@@ -65,7 +65,7 @@ def extend(project, base, parent, outer):
     proofs = {
         ORDER: AUDITS,
         ROOT_MODULE: ('first_selected', 'successful_selection', 'missing_current', 'parent_rows',
-                      'reader_clone_all', 'actual_parent_rows', 'duplicate_version_witness'),
+                      'reader_clone_all', 'actual_parent_rows', 'duplicate_version_witness', 'first_missing'),
     }
     for name, declarations in proofs.items():
         proof = (HERE / (name + '.lean.in')).read_text()

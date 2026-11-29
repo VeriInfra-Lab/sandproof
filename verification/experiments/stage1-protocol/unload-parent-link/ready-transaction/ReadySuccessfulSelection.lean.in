@@ -49,6 +49,22 @@ theorem first_selected (session : Session) (entry : Entry) :
           exact ⟨versionEq, tail, later, (List.cons.inj items).2,
             fun e h => noneEarlier e (List.mem_cons_of_mem _ h)⟩
 
+/-- No entry in the actual session has the current version exactly when the scan returns none. -/
+theorem first_missing (session : Session) :
+    first_entry_at_version (alloc.vec.Vec.deref session.entries) session.current_version = .ok none ↔
+      ∀ e ∈ session.entries.val, e.intent.accepted_version ≠ session.current_version := by
+  rw [firstEntryOrdered, Result.ok.injEq]
+  have entries : (alloc.vec.Vec.deref session.entries).val = session.entries.val := by simp [alloc.vec.Vec.deref]
+  rw [entries]
+  generalize session.entries.val = xs
+  induction xs with
+  | nil => simp [firstMatching]
+  | cons head rest ih =>
+    by_cases hit : head.intent.accepted_version = session.current_version
+    · simp [firstMatching, hit]
+    · simp only [firstMatching, if_neg hit, List.forall_mem_cons]
+      exact ⟨fun absent => ⟨hit, ih.mp absent⟩, fun all => ih.mpr all.2⟩
+
 omit [Representations] in
 private theorem bind_return {α β : Type} {action : Result α} {next : α → Result β} {value : β}
     (returned : (action >>= next) = .ok value) : ∃ x, action = .ok x ∧ next x = .ok value := by
@@ -115,8 +131,9 @@ theorem missing_current (conn : rusqlite.Connection) (db : Inbox) (s e : Usize) 
     (hit : ops.findIntent db intent = .ok (.Ok (some (s, e))))
     (indexed : alloc.vec.Vec.index_usize db.sessions s = .ok session)
     (operation : SupportsBaseRead intent.request.operation)
-    (absent : first_entry_at_version (alloc.vec.Vec.deref session.entries) session.current_version = .ok none) :
+    (noVersion : ∀ e ∈ session.entries.val, e.intent.accepted_version ≠ session.current_version) :
     base_snapshot tx ns world intent ctx = .ok (.Err .CorruptStore) := by
+  have absent := (first_missing session).mpr noVersion
   cases op : intent.request.operation <;> simp only [op, SupportsBaseRead] at operation
   all_goals simp [base_snapshot, deref, load, auth, hit, op, indexed, absent, core.option.Option.ok_or,
     core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
@@ -246,3 +263,4 @@ end SandboxModel.Stage1Protocol.ReadySuccessfulSelection
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.reader_clone_all
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.actual_parent_rows
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.duplicate_version_witness
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.first_missing
