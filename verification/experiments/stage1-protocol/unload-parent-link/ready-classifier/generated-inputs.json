@@ -1,0 +1,10 @@
+{
+  "classifier": {
+    "Types.lean": "dbc4e345e56442cdcf7b6d77000721c1132a6a69e7559d100dd104018f875d3f",
+    "Funs.lean": "195b58cb9f64f139d90754daec311dc212d15840b63397068896094e75694a95"
+  },
+  "base": {
+    "Types.lean": "b1f0707525c659d68d9102083a2db9c1ae3b7d1ddc18b40c282284eccb355aa5",
+    "Funs.lean": "ab180e01714d71c63ac6402e3b2146c96c6f292f54d863afae360b8db6292437"
+  }
+}

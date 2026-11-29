@@ -20,10 +20,10 @@ def chunks(directory, name, pins):
     return re.split(r'(?=^/--|^end Sandproof)', page.read_text(), flags=re.M)
 
 
-def additions(full, base, namespace):
+def additions(full, base, namespace, source_module=MODULE):
     # Only imports and module delimiters may change namespace in the common declarations.
     def shared(chunk):
-        return re.sub(r'^(import |namespace |end )' + MODULE + r'\b', r'\g<1>' + namespace, chunk, flags=re.M)
+        return re.sub(r'^(import |namespace |end )' + source_module + r'\b', r'\g<1>' + namespace, chunk, flags=re.M)
     common = iter(base)
     expected = next(common, None)
     added = []

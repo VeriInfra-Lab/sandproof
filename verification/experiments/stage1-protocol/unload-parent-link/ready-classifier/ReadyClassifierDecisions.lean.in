@@ -1,0 +1,57 @@
+import ReadyClassifierSource
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+open SandproofReadyClassifier (Parent Inputs protocolIntent)
+open SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot (base_snapshot_readiness)
+open controller.lifecycle_inbox.model (Entry Session)
+open controller.lifecycle_inbox.readiness (NativeCreateSnapshot CreateReadiness CreateReadinessPending)
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent)
+open sandproof_protocol.lifecycle.request (LifecycleOperation)
+open sandproof_protocol.lifecycle.observation (CreateRefusalReason)
+
+namespace SandboxModel.Stage1Protocol.ReadyClassifier
+variable [Parent] [input : Inputs]
+
+private theorem intent_map_injective : Function.Injective (protocolIntent (inputs := input)) := by
+  intro a b same
+  have recovered (value : sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) :
+      BeforeAdmissionOrigin.Ready.baseIntent input.record input.ready input.carriers (protocolIntent value) = value := by
+    unfold protocolIntent BeforeAdmissionOrigin.Ready.baseIntent
+    rw [InboxOriginBinding.ParentBridge.from_to_Intent]
+    rcases value with ⟨⟨binding,op⟩,version,center,retention⟩
+    cases op <;> rfl
+  exact (recovered a).symm.trans ((congrArg _ same).trans (recovered b))
+
+theorem intent_compare (a b : AcceptedLifecycleIntent) :
+    SandproofReadyClassifier.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent.Insts.CoreCmpPartialEqAcceptedLifecycleIntent.eq a b =
+      .ok (by classical exact decide (a = b)) := by
+  classical
+  rw [SandproofReadyClassifier.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent.Insts.CoreCmpPartialEqAcceptedLifecycleIntent.eq,
+    Replay.accepted_eq]
+  simp only [intent_map_injective.eq_iff]
+
+def NotRenew : LifecycleOperation → Prop
+  | .Renew .. => False
+  | _ => True
+
+/-- With no renewal or resolved unload shortcut, a stored refusal has priority;
+otherwise the classifier uses equality of the entire requested intent. -/
+theorem plain_classification (request current : AcceptedLifecycleIntent)
+    (entry : Entry) (session : Session) (native : Option NativeCreateSnapshot)
+    (plain : NotRenew current.request.operation) (openEntry : entry.unload_resolution = none) :
+    base_snapshot_readiness request current entry session native = .ok (by classical exact
+      match session.refusal with
+      | some reason => CreateReadiness.Refused reason
+      | none => if current = request then .Pending .NoLocalMapping else .NotCurrent) := by
+  classical
+  cases h : current.request.operation <;> simp only [h, NotRenew] at plain
+  all_goals
+    simp only [base_snapshot_readiness, h, bind_tc_ok]
+    cases why : session.refusal <;> by_cases same : current = request <;>
+      simp [intent_compare, same, openEntry, core.option.Option.is_some]
+
+end SandboxModel.Stage1Protocol.ReadyClassifier
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.intent_compare
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.plain_classification

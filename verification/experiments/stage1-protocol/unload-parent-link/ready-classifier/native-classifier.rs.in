@@ -1,0 +1,131 @@
+use super::*;
+use crate::application::WorkEvidence;
+use crate::controller::lifecycle_inbox::unload_resolution::UnloadResolution;
+use crate::controller::tests_support::lifecycle_application as v3;
+use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, CreateRefusalReason};
+use v3::fixture::TestHost;
+
+fn recorded_values() -> (
+    AcceptedLifecycleIntent,
+    Entry,
+    Session,
+    NativeCreateSnapshot,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    app.record_lifecycle_intent(&super::super::tests::unload(), &v3::context())
+        .unwrap();
+    drop(app);
+    let journal = v3::open(&path);
+    let create = v3::request();
+    let result = journal
+        .lifecycle_ready_candidate::<<TestHost as WorkEvidence>::Evidence>(
+            &create,
+            &v3::context(),
+            10,
+        )
+        .unwrap();
+    assert_eq!(result.view.readiness, CreateReadiness::NotCurrent);
+    let inbox = codec::load(&journal.journal.connection).unwrap().unwrap();
+    let (s, e) = inbox.find(&result.view.current_request).unwrap().unwrap();
+    let session = inbox.sessions[s].clone();
+    (
+        create,
+        session.entries[e].clone(),
+        session,
+        result.view.native.unwrap(),
+    )
+}
+
+fn pending() -> CreateReadiness {
+    CreateReadiness::Pending(CreateReadinessPending::NoLocalMapping)
+}
+
+#[test]
+fn refusal_precedes_full_equality() {
+    let (create, _, mut session, native) = recorded_values();
+    let first = session.entries[0].clone();
+    assert_eq!(first.intent, create);
+    session.refusal = Some(CreateRefusalReason::Capacity);
+    assert_eq!(
+        base_snapshot_readiness(&create, &first.intent, &first, &session, &Some(native)),
+        CreateReadiness::Refused {
+            reason: CreateRefusalReason::Capacity
+        },
+        "refusal must take precedence over complete intent equality"
+    );
+}
+
+#[test]
+fn renewal_deadline_must_be_present_and_equal_on_the_target_incarnation() {
+    let (create, mut entry, session, native) = recorded_values();
+    let LifecycleOperation::Create {
+        target_incarnation, ..
+    } = create.request.operation
+    else {
+        unreachable!()
+    };
+    let deadline = native.lifetime.unwrap().deadline_ms;
+    let mut outcome = |incarnation, applied, current_native| {
+        entry.intent.request.operation = LifecycleOperation::Renew {
+            incarnation,
+            end_at_ms: deadline,
+            extend_only: true,
+        };
+        entry.applied_deadline = applied;
+        base_snapshot_readiness(&create, &entry.intent, &entry, &session, &current_native)
+    };
+    assert_eq!(
+        outcome(target_incarnation, Some(deadline), Some(native.clone())),
+        pending(),
+        "the applied native deadline for this incarnation must qualify"
+    );
+    assert_eq!(
+        outcome(target_incarnation, Some(deadline - 1), Some(native.clone())),
+        CreateReadiness::NotCurrent
+    );
+    let other = (if target_incarnation == 1.try_into().unwrap() {
+        2
+    } else {
+        1
+    })
+    .try_into()
+    .unwrap();
+    assert_eq!(
+        outcome(other, Some(deadline), Some(native)),
+        CreateReadiness::NotCurrent
+    );
+    assert_eq!(
+        outcome(target_incarnation, None, None),
+        CreateReadiness::NotCurrent
+    );
+}
+
+#[test]
+fn resolved_unload_requires_the_full_latest_execution() {
+    let (create, mut unload, mut session, native) = recorded_values();
+    unload.unload_resolution = Some(UnloadResolution::BeforeAdmission {
+        original: Box::new(native.clone()),
+        result: None,
+    });
+    let native = Some(native);
+    assert_eq!(
+        base_snapshot_readiness(&create, &unload.intent, &unload, &session, &native),
+        pending()
+    );
+    let mut other = create.clone();
+    other.request.binding.key.sequence = 99.try_into().unwrap();
+    assert_eq!(
+        base_snapshot_readiness(&other, &unload.intent, &unload, &session, &native),
+        CreateReadiness::NotCurrent,
+        "the origin must match the full intent at equal accepted version"
+    );
+    let mut later = session.entries[0].clone();
+    later.intent = other;
+    session.entries.push(later);
+    assert_eq!(
+        base_snapshot_readiness(&create, &unload.intent, &unload, &session, &native),
+        CreateReadiness::NotCurrent
+    );
+}

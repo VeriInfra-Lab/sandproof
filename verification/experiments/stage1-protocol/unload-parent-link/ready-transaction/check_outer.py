@@ -17,7 +17,7 @@ from tools.acceptance_receipts import write_json
 from tools.proof_native_suite import load
 
 
-def main():
+def main(*, extra_view=None, module=ROOT_MODULE, kind='ready-candidate-transaction'):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('base', 'parent', 'lock', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
@@ -49,7 +49,9 @@ def main():
         materialize_current(linked, revision, identity)
         ready.prepare(project, linked, identity, tools)
         files = extend(project, base_pages, parent_pages, outer / 'generated' / MODULE)
-        checker.check(out, project, files, source, module=ROOT_MODULE, kind='ready-candidate-transaction')
+        if extra_view is not None:
+            files = extra_view(project, out, identity, cfg, fixed, tools / 'aeneas', base_pages)
+        checker.check(out, project, files, source, module=module, kind=kind)
 
 
 if __name__ == '__main__':

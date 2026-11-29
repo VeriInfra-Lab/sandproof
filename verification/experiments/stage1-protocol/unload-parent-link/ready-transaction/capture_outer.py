@@ -47,7 +47,11 @@ def admit(raw, generated, cfg, target):
 
 
 def capture(repo, out, identity, parent_cfg, fixed, tools):
-    cfg = profile(parent_cfg)
+    return capture_view(repo, out, identity, profile(parent_cfg), fixed, tools,
+                        {REVISION_SOURCE: REVISION_SOURCE_SHA256}, admit)
+
+
+def capture_view(repo, out, identity, cfg, fixed, tools, source_inputs, admission):
     out.mkdir(mode=0o700)
     archive = out / 'source.tar'
     with archive.open('xb') as stream:
@@ -57,8 +61,9 @@ def capture(repo, out, identity, parent_cfg, fixed, tools):
     source = out / 'source'
     with tarfile.open(archive) as tar:
         tar.extractall(source, filter='data')
-    if digest(source / REVISION_SOURCE) != REVISION_SOURCE_SHA256:
-        raise ValueError('original readiness source changed')
+    for path, expected in source_inputs.items():
+        if digest(source / path) != expected:
+            raise ValueError('original readiness source changed: ' + str(path))
     raw, generated = out / 'actual.llbc', out / 'generated'
     selectors = [token for flag, key in (('--start-from', 'roots'), ('--start-from-if-exists', 'retained_roots'),
                                         ('--include', 'include'), ('--opaque', 'opaque'))
@@ -68,7 +73,7 @@ def capture(repo, out, identity, parent_cfg, fixed, tools):
          '--sysroot', 'default', *selectors, '--dest-file', raw, '--', '--manifest-path',
          'controller-service/Cargo.toml', '--lib', '--locked', '--offline', '--target', fixed['target']]),
         ('aeneas', tools / 'bin/aeneas', 120, ['-backend', 'lean', '-abort-on-error', '-warnings-as-errors',
-         '-split-files', '-emit-json', '-namespace', MODULE, '-subdir', MODULE, '-dest', generated, raw])]
+         '-split-files', '-emit-json', '-namespace', cfg['namespace'], '-subdir', cfg['subdir'], '-dest', generated, raw])]
     env = dict(os.environ, CARGO_NET_OFFLINE='true', CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS='4',
                CARGO_TARGET_DIR=str(out / 'target'))
     for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS'):
@@ -88,4 +93,4 @@ def capture(repo, out, identity, parent_cfg, fixed, tools):
         raise ValueError('original source/IR changed during translation')
     return dict(head=identity['head'], tree=identity['tree'], complete=True, commands=rows,
                 source_archive_sha256=identity['source_archive_sha256'], ir_sha256=ir_digest,
-                admission=admit(raw, generated, cfg, fixed['target']), generated=generated_inventory(generated))
+                admission=admission(raw, generated, cfg, fixed['target']), generated=generated_inventory(generated))
