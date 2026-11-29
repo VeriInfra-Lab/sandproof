@@ -9,6 +9,9 @@
 | `validated_unload_has_last_origin` | 任意 lineage 合法且含 Unload 的会话都有最后一个 Create 或 Resume |
 | `selector_returns_last_origin` | 满足已有 `FullOriginContract` 的选择函数返回相同的完整 Entry |
 | `create_unload_selects_create` | 原 Create、Unload 正例 |
+| `current_entry_is_last` | 原校验接受时，当前版本的条目是会话末项，之前所有条目的接受版本都严格更小 |
+| `loaded_current_origin_precedes` | 全文命中接纳前关闭的 Unload 且原状态仍为当前时，选择器取该条目之前最后一个 Create 或 Resume，复制所得完整 intent 的接受版本严格早于该 Unload |
+| `current_and_historical_versions` | 同一个 Unload 作为当前请求时选到版本 1 的 Create，成为历史请求后仍能全文命中，此时选择器取到版本 3 的 Resume |
 | `unload_alone_needs_lineage` | 单条 Unload 的封套通过、历史拒绝 |
 | `validated_lookup_has_origin` | 将原收件校验、全文查找、状态读取和来源选择连接到同一收件值和索引 |
 | `loaded_lookup_selects_execution` | 原 `load_using` 读出收件箱且全文命中 Unload 时，原 `current_execution_origin` 返回该会话最后一个 Create 或 Resume，派生的 `Clone` 返回其完整 intent |
@@ -41,4 +44,4 @@ bash scripts/python-entry.sh "$pkg/formal.py" --prepare-only --output "$PREPARED
 bash scripts/python-entry.sh "$pkg/formal.py" --lock "$PROOF_LOCK" --output "$EVIDENCE"
 ```
 
-公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功，任意请求全文命中已保存 BeforeAdmission 的位置时，请求必为 Unload，原选择函数返回同会话最后一个完整执行来源，复制保留完整 intent”。原查询的四个 SQLite 回归用例单独交 ning。[登记候选](registration-candidate.patch) · [原生测试 PR](https://github.com/VeriInfra-Lab/sandproof/pull/1134)
+公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功，全文命中已保存 BeforeAdmission 的位置时，请求必为 Unload。若同位置的 `Inbox.state` 返回 `current = true`，该 Unload 是会话末项，原选择器返回它之前最后一个 Create 或 Resume，复制保留完整 intent，其接受版本严格小于 Unload 的接受版本”。来源查询和 SQLite 事务故障的原生复验由 ning 执行。[登记候选](registration-candidate.patch) · [查询测试](https://github.com/VeriInfra-Lab/sandproof/pull/1134) · [事务故障测试](https://github.com/VeriInfra-Lab/sandproof/pull/1139)
