@@ -1,0 +1,110 @@
+import RecordParent
+
+open Aeneas Aeneas.Std
+
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+section
+open SandproofUnloadBaseSnapshot
+open controller.lifecycle_inbox.readiness.snapshot (base_snapshot)
+variable [Representations] [ops : Operations]
+
+/-- Stop at the native read. No premise about the ledger, readiness,
+revision SQL, request clone or allocator is needed on this branch. -/
+theorem base_stops_at_native {tx ns world intent ctx}
+    (earlier : RevisionReadErrors.BeforeLocalRead tx ns world intent ctx) (b record error)
+    (localFound : earlier.session.«local» = some b)
+    (found : ops.sandboxRecord world b.sandbox = .ok (some record))
+    (rejected : ops.nativeSnapshot tx ns world b record = .ok (.Err error)) :
+    base_snapshot tx ns world intent ctx = .ok (.Err error) := by
+  rcases earlier.createOrResume with ⟨binding, incarnation, operation⟩ | ⟨source, capture, target, digest, operation⟩
+  all_goals
+    simp [base_snapshot, earlier.derefOk, earlier.loaded, earlier.authOk, earlier.found,
+      earlier.indexed, earlier.entryFound, earlier.cloneOk, localFound, found, rejected, operation,
+      core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+end
+
+section
+open SandproofUnloadNativeSnapshot
+open controller.lifecycle_inbox.readiness.snapshot (native_snapshot)
+variable [Representations] [ops : Calls]
+
+/-- The reader maps every admission error to CorruptStore before calling uncertain_actions. -/
+theorem native_lifetime_error {tx ns world b record conn err}
+    (owner : ops.ownerEq record.owner b.owner = .ok true)
+    (deref : ops.deref tx = .ok conn)
+    (failed : ops.readLifetime conn ns b.sandbox b.owner = .ok (.Err err)) :
+    native_snapshot tx ns world b record = .ok (.Err .CorruptStore) := by
+  simp [native_snapshot, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    owner, deref, failed, core.result.Result.map_err, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    controller.lifecycle_inbox.readiness.snapshot.native_snapshot.closure.Insts.CoreOpsFunctionFnOnceTupleAdmissionErrorJournalError.call_once]
+end
+
+open SandproofUnloadFirstObservation
+
+/-- Two disjoint failures of the original record producer, before ledger and
+revision reads, return the same CorruptStore at the real parent. -/
+theorem corrupt_record_skips_question (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadStartupJoint.Operations := p.startup
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    letI : SandproofUnloadNativeSnapshot.Calls := ownerOps v base stores.native
+    letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+    letI : SandproofUnloadBaseSnapshot.Operations := baseCalls v p stores
+    letI : ParentCalls := parent v p stores
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (s : Errors.Selected host serde tx ns intent now input),
+    let b := s.localValue
+    let lb := baseLocalFromParent ready b
+    let origin := BaseSnapshotLink.toBaseIntent Record ready s.originEntry.intent
+    ∀ (earlier : RevisionReadErrors.BeforeLocalRead tx ns input.world origin s.context) (record : Record),
+      earlier.session.«local» = some lb →
+      SandproofUnloadStartupJoint.sandbox_controller_core.model.World.sandbox_record input.world b.sandbox = .ok (some record) →
+      (record.owner ≠ b.owner ∨ (record.owner = b.owner ∧ ∃ conn err,
+        SandproofUnloadNativeSnapshot.rusqlite.transaction.Transaction.Insts.CoreOpsDerefDerefConnection.deref tx = .ok conn ∧
+        SandproofUnloadNativeSnapshot.controller.admission.read_lifetime conn ns b.sandbox b.owner = .ok (.Err err))) →
+      Errors.NoQuestion host serde tx ns intent now input
+        .CorruptStore := by
+  letI : Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  letI native : SandproofUnloadNativeSnapshot.Calls := ownerOps v base stores.native
+  letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+  letI baseOps : SandproofUnloadBaseSnapshot.Operations := baseCalls v p stores
+  letI : ParentCalls := parent v p stores
+  intro E host serde tx ns intent now input s b lb origin earlier record localFound found bad
+  let repr := leafViews v base ready stores.errorView
+  have reached : baseOps.sandboxRecord input.world lb.sandbox = .ok (some record) := found
+  have stopped : baseOps.nativeSnapshot tx ns input.world lb record = .ok (.Err .CorruptStore) := by
+    rcases bad with different | ⟨same, conn, err, deref, failed⟩
+    · exact different_record_owner_rejects v base ready stores.native stores.errorView tx ns input.world b record different
+    · let row := recordToNative repr record
+      let binding := readBinding v base b
+      have owner : native.ownerEq row.owner binding.owner = .ok true := by
+        change native.ownerEq record.owner b.owner = .ok true
+        simpa [same] using owner_contract v base stores.native record.owner b.owner
+      have rejected := native_lifetime_error (world := input.world) (record := row) (b := binding) owner deref failed
+      change (do
+        let result ← SandproofUnloadNativeSnapshot.controller.lifecycle_inbox.readiness.snapshot.native_snapshot
+          tx ns input.world binding row
+        match result with
+        | .Ok value => Result.ok (core.result.Result.Ok (baseNativeView (carriers v) repr value))
+        | .Err error => Result.ok (core.result.Result.Err (repr.errorToBase error))) = _
+      simp [rejected, repr, leafViews]
+  apply Errors.base_error_skips_question s
+  exact BaseSnapshotLink.parentCallError Record ready stores.readyView tx ns input.world
+    s.originEntry.intent s.context .CorruptStore rfl (base_stops_at_native earlier lb record _ localFound reached stopped)
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.base_stops_at_native
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.native_lifetime_error
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.corrupt_record_skips_question

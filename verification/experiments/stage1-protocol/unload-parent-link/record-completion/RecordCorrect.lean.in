@@ -1,0 +1,48 @@
+import RecordFailure
+import SharedCompletion
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+theorem record_contract (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) : RecordContract v base ready (parent v p stores) :=
+  fun _ _ _ _ b => completion_contract (views v) p _ b
+
+theorem record_examples (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    let check := fun r => (parent v p stores).hasCompletedOriginalExecution
+      (witnessNative v base ready stores.errorView r) (parentBinding (views v) NativeReadiness.sampleBinding)
+    check (witnessRecord v .Create .Succeeded 1#u64) = .ok true ∧
+      check (witnessRecord v .Resume .Succeeded 2#u64) = .ok true ∧
+      check (witnessRecord v .Create .Pending 1#u64) = .ok false :=
+  completion_examples (views v) p
+
+/-- On the selected record's completed branch the absent ledger result is the
+parent's first error, independently of every final observation encoder. -/
+theorem completed_record_without_history (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : ParentCalls := parent v p stores
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (s : Errors.Selected host serde tx ns intent now input) (value : Native) (candidate : Ready),
+      OnCompleted v p stores tx ns input.world s.localValue s.originEntry.intent s.context value candidate →
+      NativeReadiness.CompletedOriginal (snapshot (views v) value) (binding (views v) s.localValue) →
+      candidate.view.historical_result = none →
+      Errors.NoQuestion host serde tx ns intent now input .UnresolvedAction := by
+  letI : Representations := shared (views v)
+  letI : ParentCalls := parent v p stores
+  intro E host serde tx ns intent now input s value candidate atGate completed missing
+  apply atGate s rfl rfl rfl rfl _ missing
+  change (combined (views v) p).hasCompletedOriginalExecution value s.localValue = .ok true
+  simpa [completed] using completion_contract (views v) p value s.localValue
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.record_contract
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.record_examples
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.completed_record_without_history

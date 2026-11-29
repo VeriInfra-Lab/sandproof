@@ -1,0 +1,48 @@
+import RecordRead
+import SandboxModel.Lifecycle.Protocol.NativeCompletionValues
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+/-- Complete startup World records with the same owner, local identity and VM as the
+original completion examples. These are decoded values and carry no database existence premise. -/
+def witnessRecord (v : Views) :
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    SandproofUnloadStartupJoint.sandbox_controller_core.model.OperationKind →
+    SandproofUnloadStartupJoint.sandbox_controller_core.model.OperationStatus → U64 → Record :=
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  fun kind status generation =>
+    let authority : SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Authority :=
+      .Running 1#u64 generation 4#u64 6#u64 .ManagedReadWrite 7#u64 .DenyAll
+    { owner := 2#u64, phase := .Running, terminal := false, epoch := 5#u64, generation := generation
+      current_vm := some 4#u64, workspace := 6#u64, workspace_access := .ManagedReadWrite,
+      file_policy := ⟨8#u64⟩, durable_snapshot := none, restore_from := none, net_slot := some 7#u64
+      policy := .DenyAll, desired := authority, effective := authority
+      current_operation := some ⟨3#u64, 5#u64, kind, status⟩ }
+
+def witnessNative (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    (SandproofUnloadNativeSnapshot.JournalError → BaseSnapshotLink.BError Record ready) → Record → ParentNative (views v) :=
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  fun errorView record => BaseSnapshotLink.fromBaseNative Record ready
+    (projectedBase v base ready errorView record none (.from [] (by simp)))
+
+theorem witness_projections (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    ∀ errorView,
+    let observed := witnessNative v base ready errorView
+    observed (witnessRecord v .Create .Succeeded 1#u64) = parentSnapshot (views v) NativeReadiness.sampleCreate ∧
+    observed (witnessRecord v .Resume .Succeeded 2#u64) = parentSnapshot (views v) NativeReadiness.sampleResume ∧
+    observed (witnessRecord v .Create .Pending 1#u64) = parentSnapshot (views v) NativeReadiness.pendingSnapshot :=
+  fun _ => ⟨rfl, rfl, rfl⟩
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.witness_projections
