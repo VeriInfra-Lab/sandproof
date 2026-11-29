@@ -45,11 +45,11 @@ private theorem session_lineage {R T : Type} (saved : RetirementEncoding R) (ter
     | Ok v => cases v; rfl
     | Err error => simp [h] at lineage
 
-private theorem scanned_lineage {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+private theorem scanned_sessions {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
     (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
     (context : AuthenticatedCenterContext) (sessions : List Session) (index : Usize)
     (ok : sessionsView saved terminal renewal unload inbox context sessions index = .ok (.Ok ())) :
-    ∀ session ∈ sessions, session.validate_execution_lineage = .ok (.Ok ()) := by
+    ∀ session ∈ sessions, ∃ i, sessionView saved terminal renewal unload inbox i session context = .ok (.Ok ()) := by
   induction sessions generalizing index with
   | nil => simp
   | cons head tail ih =>
@@ -58,13 +58,15 @@ private theorem scanned_lineage {R T : Type} (saved : RetirementEncoding R) (ter
     obtain ⟨head_ok, rest⟩ := unit_check_passed _ _ checked
     intro session member
     rcases List.mem_cons.mp member with rfl | later
-    · exact session_lineage _ _ _ _ _ _ _ _ head_ok
+    · exact ⟨index, head_ok⟩
     · exact ih next rest session later
 
-private theorem inbox_lineage {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+/-- Every session passed its own check under the context decoded from this inbox. -/
+theorem checked_session {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
     (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
     (ok : inboxView saved terminal renewal unload inbox = .ok (.Ok ())) :
-    ∀ session ∈ inbox.sessions.val, session.validate_execution_lineage = .ok (.Ok ()) := by
+    ∀ session ∈ inbox.sessions.val, ∃ i,
+      sessionView saved terminal renewal unload inbox i session (decodedContext inbox.config) = .ok (.Ok ()) := by
   unfold inboxView at ok
   split at ok <;> try (solve | simp [rejected] at ok)
   split at ok <;> try (solve | simp [rejected] at ok)
@@ -78,7 +80,19 @@ private theorem inbox_lineage {R T : Type} (saved : RetirementEncoding R) (termi
     split at rest <;> try (solve | simp [rejected] at rest)
     split at rest <;> try (solve | simp [rejected] at rest)
     split at rest <;> try (solve | simp [rejected] at rest)
-    exact scanned_lineage _ _ _ _ _ _ _ _ rest
+    exact scanned_sessions _ _ _ _ _ _ _ _ rest
+
+/-- A successful lookup supplies the full entry at its actual indices, for every operation. -/
+theorem full_lookup_reads (inbox : Inbox) (intent : AcceptedLifecycleIntent) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e)))) :
+    ∃ (session : Session) (entry : Entry), inbox.sessions.val[s.val]? = some session ∧
+      session.entries.val[e.val]? = some entry ∧ entry.intent = intent := by
+  obtain ⟨actual, returned, observed⟩ := WP.spec_imp_exists (InboxLookup.find_spec inbox intent)
+  rw [hit] at returned
+  have same : actual = .Ok (some (s, e)) := by simpa using returned.symm
+  have found : InboxLookup.inboxSpec intent inbox.sessions.val 0 = .found s.val e.val := by
+    simpa [same, InboxLookup.observeInbox] using observed.symm
+  exact InboxPosition.inbox_found_reads _ _ _ _ found
 
 /-- The matching Unload, its returned state, and its last eligible execution
 all come from the same session in the validated decoded inbox. -/
@@ -96,15 +110,11 @@ theorem validated_lookup_has_origin {R T N U B : Type}
       entry.intent = intent ∧ inbox.state s e = .ok (InboxState.workState session entry) ∧
       selection session.entries.val = some selected ∧ LastOrigin session.entries.val selected := by
   rw [inbox_refines saved terminal renewal unload graphic graphicLaw inbox bounded] at valid
-  obtain ⟨actual, returned, observed⟩ := WP.spec_imp_exists (InboxLookup.find_spec inbox intent)
-  rw [hit] at returned
-  have same : actual = .Ok (some (s, e)) := by simpa using returned.symm
-  have found : InboxLookup.inboxSpec intent inbox.sessions.val 0 = .found s.val e.val := by
-    simpa [same, InboxLookup.observeInbox] using observed.symm
-  obtain ⟨session, entry, hs, he, full⟩ := InboxPosition.inbox_found_reads _ _ _ _ found
+  obtain ⟨session, entry, hs, he, full⟩ := full_lookup_reads inbox intent s e hit
+  obtain ⟨_, checked⟩ := checked_session _ _ _ _ _ valid session (List.mem_of_getElem? hs)
   obtain ⟨selected, chosen, last⟩ := validated_unload_has_last_origin session entry
     (List.mem_of_getElem? he) src cap (by rw [full, operation])
-    (inbox_lineage _ _ _ _ _ valid session (List.mem_of_getElem? hs))
+    (session_lineage _ _ _ _ _ _ _ _ checked)
   refine ⟨session, entry, selected, hs, he, full, ?_, chosen, last⟩
   obtain ⟨sb, sameSession⟩ := List.getElem?_eq_some_iff.mp hs
   subst session
@@ -114,4 +124,6 @@ theorem validated_lookup_has_origin {R T N U B : Type}
 
 end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
 
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.checked_session
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.full_lookup_reads
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.validated_lookup_has_origin

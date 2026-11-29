@@ -20,12 +20,14 @@ from tools.proof_batch import closure
 from tools.proof_native_suite import load
 
 PAGES = Path('SandboxModel/Lifecycle/Protocol')
-MODULE = 'SandboxModel.Lifecycle.Protocol.LoadedOrigin'
-SEED = str(PAGES / 'LoadedOrigin.lean')
+MODULE = 'SandboxModel.Lifecycle.Protocol.BeforeAdmissionMetadata'
+SEED = str(PAGES / 'BeforeAdmissionMetadata.lean')
 AUDITS = {
     'ValidatedOrigin': ('validated_unload_has_last_origin', 'selector_returns_last_origin',
                         'create_unload_selects_create', 'unload_alone_needs_lineage'),
-    'ValidatedInboxOrigin': ('validated_lookup_has_origin',),
+    'ValidatedInboxOrigin': ('checked_session', 'full_lookup_reads', 'validated_lookup_has_origin'),
+    'BeforeAdmissionMetadata': ('checked_entry_resolution', 'before_admission_fields',
+                                'loaded_before_admission_origin', 'before_admission_witnesses'),
     'LoadedOrigin': ('loaded_lookup_selects_execution', 'concrete_create_witness', 'concrete_unload_alone',
                      'stale_unload_can_select_later_resume'),
 }
@@ -34,7 +36,8 @@ AUDITS = {
 def add_pages(project):
     """Extend the existing transaction view; use its original generated declarations."""
     load('concrete_origin_selector', HERE / 'selector.py').install(project, PAGES)
-    extras = {'InboxAppendValues': HERE.parent / 'inbox-append',
+    extras = {'UnloadValues': HERE.parent / 'inbox-unload-resolution',
+              'InboxAppendValues': HERE.parent / 'inbox-append',
               'InboxOriginModel': HERE.parent / 'inbox-origin-selection',
               **dict.fromkeys(AUDITS, HERE)}
     for name, directory in extras.items():
