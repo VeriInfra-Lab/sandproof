@@ -20,15 +20,17 @@ from tools.proof_batch import closure
 from tools.proof_native_suite import load
 
 PAGES = Path('SandboxModel/Lifecycle/Protocol')
-MODULE = 'SandboxModel.Lifecycle.Protocol.CurrentUnloadOrigin'
-SEED = str(PAGES / 'CurrentUnloadOrigin.lean')
+MODULE = 'SandboxModel.Lifecycle.Protocol.ObservationOrigin'
+SEED = str(PAGES / 'ObservationOrigin.lean')
 AUDITS = {
+    'ObservationOrigin': ('loaded_observation_origin', 'observation_origin_witnesses'),
+    'StoredOriginLookup': ('stored_envelope_and_key', 'find_unique_entry'),
     'CurrentUnloadOrigin': ('current_entry_is_last', 'loaded_current_origin_precedes',
                             'current_and_historical_versions'),
     'ValidatedOrigin': ('validated_unload_has_last_origin', 'selector_returns_last_origin',
                         'create_unload_selects_create', 'unload_alone_needs_lineage'),
     'ValidatedInboxOrigin': ('checked_session', 'full_lookup_reads', 'validated_lookup_has_origin'),
-    'BeforeAdmissionMetadata': ('checked_entry_resolution', 'before_admission_fields',
+    'BeforeAdmissionMetadata': ('checked_entry_kind', 'checked_entry_resolution', 'before_admission_fields',
                                 'loaded_before_admission_origin', 'before_admission_witnesses'),
     'LoadedOrigin': ('loaded_lookup_selects_execution', 'concrete_create_witness', 'concrete_unload_alone',
                      'stale_unload_can_select_later_resume'),

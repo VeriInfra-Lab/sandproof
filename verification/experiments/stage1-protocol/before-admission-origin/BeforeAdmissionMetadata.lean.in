@@ -17,7 +17,7 @@ private theorem scan_checked_entry (unload : UnloadResolution.Encoding) (inbox :
     (session : Session) (ctx : AuthenticatedCenterContext) (entries : List Entry)
     (initial final : EntrySummary)
     (ok : entryScan unload inbox session ctx entries initial = .ok (.Ok final)) :
-    ∀ entry ∈ entries, UnloadResolution.validateView unload entry = .ok (.Ok ()) := by
+    ∀ entry ∈ entries, ∃ kind, InboxEntry.entryView unload inbox session entry ctx = .ok (.Ok kind) := by
   induction entries generalizing initial with
   | nil => simp
   | cons head tail ih =>
@@ -34,15 +34,11 @@ private theorem scan_checked_entry (unload : UnloadResolution.Encoding) (inbox :
       | Ok next =>
         intro entry member
         rcases List.mem_cons.mp member with rfl | later
-        · unfold InboxEntry.entryView at checked
-          obtain ⟨result, seen, continued⟩ := bind_success_value _ _ _ checked
-          cases result with
-          | Err error => simp at continued
-          | Ok value => cases value; exact seen
+        · exact ⟨kind, checked⟩
         · exact ih next rest entry later
 
-/-- Validation visited this entry in the same inbox and ran its actual resolution check. -/
-theorem checked_entry_resolution {R T N U B : Type}
+/-- Validation ran the actual per-entry checker on every member under this inbox's decoded context. -/
+theorem checked_entry_kind {R T N U B : Type}
     (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
     (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
     (graphicLaw : ComposedConfig.FullGraphicContract graphic)
@@ -50,7 +46,7 @@ theorem checked_entry_resolution {R T N U B : Type}
     (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
     (session : Session) (member : session ∈ inbox.sessions.val)
     (entry : Entry) (atEntry : entry ∈ session.entries.val) :
-    validate_entry_using unload entry = .ok (.Ok ()) := by
+    ∃ kind, Inbox.entry_kind_using unload inbox session entry (decodedContext inbox.config) = .ok (.Ok kind) := by
   rw [inbox_refines saved terminal renewal unload graphic graphicLaw inbox bounded] at valid
   obtain ⟨_, checked⟩ := checked_session _ _ _ _ _ valid session member
   unfold sessionView at checked
@@ -68,8 +64,27 @@ theorem checked_entry_resolution {R T N U B : Type}
       cases result with
       | Err error => simp at afterScan
       | Ok summary =>
-        rw [UnloadResolution.validate_entry_spec]
-        exact scan_checked_entry _ _ _ _ _ _ summary scanned entry atEntry
+        simpa only [InboxEntry.entry_kind_refines] using
+          scan_checked_entry _ _ _ _ _ _ summary scanned entry atEntry
+
+/-- Validation visited this entry in the same inbox and ran its actual resolution check. -/
+theorem checked_entry_resolution {R T N U B : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (inbox : Inbox) (bounded : ConfigValidation.Representable inbox.config)
+    (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (session : Session) (member : session ∈ inbox.sessions.val)
+    (entry : Entry) (atEntry : entry ∈ session.entries.val) :
+    validate_entry_using unload entry = .ok (.Ok ()) := by
+  obtain ⟨_, checked⟩ := checked_entry_kind saved terminal renewal unload graphic graphicLaw
+    inbox bounded valid session member entry atEntry
+  rw [InboxEntry.entry_kind_refines] at checked
+  unfold InboxEntry.entryView at checked
+  obtain ⟨result, seen, continued⟩ := bind_success_value _ _ _ checked
+  cases result with
+  | Err error => simp at continued
+  | Ok value => cases value; exact (UnloadResolution.validate_entry_spec unload entry).trans seen
 
 /-- The saved snapshot contributed these precise values to an accepted BeforeAdmission
 entry. Its operation and successful encoding follow from validation. -/
@@ -163,6 +178,7 @@ theorem before_admission_witnesses :
 
 end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
 
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.checked_entry_kind
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.checked_entry_resolution
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.before_admission_fields
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_before_admission_origin

@@ -4,8 +4,8 @@
      'stage1-protocol-'+name for name in CRATE_CASES)
 -AUDIT_TEMPLATE_COUNT = 676
 -AUDIT_DECLARATION_COUNT = 2952
-+AUDIT_TEMPLATE_COUNT = 681
-+AUDIT_DECLARATION_COUNT = 2970
++AUDIT_TEMPLATE_COUNT = 683
++AUDIT_DECLARATION_COUNT = 2975
 
 --- a/verification/experiments/create-transaction-link/current/formal.py
 +++ b/verification/experiments/create-transaction-link/current/formal.py

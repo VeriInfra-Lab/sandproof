@@ -12,6 +12,10 @@
 | `current_entry_is_last` | 原校验接受时，当前版本的条目是会话末项，之前所有条目的接受版本都严格更小 |
 | `loaded_current_origin_precedes` | 全文命中接纳前关闭的 Unload 且原状态仍为当前时，选择器取该条目之前最后一个 Create 或 Resume，复制所得完整 intent 的接受版本严格早于该 Unload |
 | `current_and_historical_versions` | 同一个 Unload 作为当前请求时选到版本 1 的 Create，成为历史请求后仍能全文命中，此时选择器取到版本 3 的 Resume |
+| `checked_entry_kind`、`stored_envelope_and_key` | 原收件校验对每条成员记录执行原条目校验。完整封套对库中配置的中心与节点有效，完整操作键在全部会话中恰好出现一次 |
+| `find_unique_entry` | 在给定会话和条目位置，唯一完整键排除了较早的冲突；原全文查找返回原会话下标和实际条目偏移 |
+| `loaded_observation_origin` | 对通过原上下文检查的当前 Unload，选择器返回的完整来源在同一次读出的会话中能再次全文命中，且条目下标更小。在任意另读出的收件值上，同一来源和上下文的 `authenticated` 结果恰等于该库的中心、完整节点匹配结果 |
+| `observation_origin_witnesses` | 同一 Create 在原值上通过上下文检查与查找；清空会话后通过上下文检查但查找为空；只改库的节点代则上下文拒绝，而单独执行全文查找仍命中 |
 | `unload_alone_needs_lineage` | 单条 Unload 的封套通过、历史拒绝 |
 | `validated_lookup_has_origin` | 将原收件校验、全文查找、状态读取和来源选择连接到同一收件值和索引 |
 | `loaded_lookup_selects_execution` | 原 `load_using` 读出收件箱且全文命中 Unload 时，原 `current_execution_origin` 返回该会话最后一个 Create 或 Resume，派生的 `Clone` 返回其完整 intent |
@@ -26,6 +30,8 @@
 读回定理从原生成函数 `load_using` 的成功结果推出解码和收件校验成功。在同一份收件箱上连接全文查找、状态、真实选择和复制。V0 提供 `FullGraphicContract`。读取及编解码使用 `InboxLoadEffects` 的逐操作结果，`DecodedStringsRepresentable` 只约束成功解码所得配置。退役、终局、续约与 Unload 使用原生成函数的编码参数。原查询如何使用接纳前关闭、当前且非终态三个条件，如何在同一事务的两次身份检查之间计算候选值并仅在提交成功后返回，仍需在调用处证明。V7 提供认证上下文来源，执行侧提供实际 Ready 观察。[依赖合同](../../../../docs/formal/dependencies.md) · [原查询](../../../../controller-service/src/controller/lifecycle_inbox/unload_resolution.rs)
 
 保存的快照需为 Running、非终态、已登记 VM、无不确定动作且有 lifetime。可选历史结果若存在则通过原时间字段检查。这些都是解码值上的事实；实际 VM 状态和当前 Ready 仍由执行侧观察。
+
+给观察器的输入定理从原 `load_using` 的成功结果和原查询的上下文检查出发。来源的索引、唯一完整键和再次全文命中都属于这次读取。`base_snapshot` 在自己的事务内另读收件值并先执行 `authenticated`，随后才全文查找。定理对该次读取的任意收件值给出上下文检查结果。第二次查找是否命中取决于第二次读取的条目，事务接线、调用方首错、独立认证及实际探测分别验收。[观察器读取](../../../../controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs) · [原父调用及 revision 读取](../unload-parent-link/README.md)
 
 选择函数复用首次 Unload 已登记的抽取。物化时核对生成文件标出的三份完整 Rust 源码、五个值类型的构造子及所有字段；还原既有视图的导入和命名空间后，整个函数文件与原抽取逐字节相同。原选择证明和算术支撑页直接进入同一工程。新增定理只引用这一份 Session、Entry 和 intent 类型。[原抽取及视图](../unload-base-provenance/README.md) · [原选择合同](../inbox-origin-selection/README.md)
 
@@ -44,4 +50,4 @@ bash scripts/python-entry.sh "$pkg/formal.py" --prepare-only --output "$PREPARED
 bash scripts/python-entry.sh "$pkg/formal.py" --lock "$PROOF_LOCK" --output "$EVIDENCE"
 ```
 
-公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功，全文命中已保存 BeforeAdmission 的位置时，请求必为 Unload。若同位置的 `Inbox.state` 返回 `current = true`，该 Unload 是会话末项，原选择器返回它之前最后一个 Create 或 Resume，复制保留完整 intent，其接受版本严格小于 Unload 的接受版本”。来源查询和 SQLite 事务故障的原生复验由 ning 执行。[登记候选](registration-candidate.patch) · [查询测试](https://github.com/VeriInfra-Lab/sandproof/pull/1134) · [事务故障测试](https://github.com/VeriInfra-Lab/sandproof/pull/1139)
+公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功，全文命中已保存 BeforeAdmission 的位置时，请求必为 Unload。若同位置的 `Inbox.state` 返回 `current = true`，该 Unload 是会话末项，原选择器返回它之前最后一个 Create 或 Resume，复制保留完整 intent，其接受版本严格小于 Unload 的接受版本。通过原上下文检查时，来源在同一会话中再次全文命中且下标更早；另一次读取上的来源封套检查恰取决于配置的中心和完整节点”。来源查询和 SQLite 事务故障的原生复验由 ning 执行。[登记候选](registration-candidate.patch) · [查询测试](https://github.com/VeriInfra-Lab/sandproof/pull/1134) · [事务故障测试](https://github.com/VeriInfra-Lab/sandproof/pull/1139)
