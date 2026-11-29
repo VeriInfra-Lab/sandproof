@@ -117,7 +117,8 @@ def main():
         parser.error('the installed host launcher must provide privileged process visibility')
     runs_root = args.runs_root.resolve(strict=True)
     uid = int(os.environ['SUDO_UID'])
-    if not runs_root.is_relative_to('/mnt') or runs_root.stat().st_uid != uid:
+    ning_root = runs_root == Path('/data2/sandproof/runs') and Path('/data2').is_mount()
+    if (not runs_root.is_relative_to('/mnt') and not ning_root) or runs_root.stat().st_uid != uid:
         parser.error('runs root must be the caller-owned directory on data storage')
     roots = {accept_path(path, runs_root, uid) for path in args.paths}
     report = scan(roots)

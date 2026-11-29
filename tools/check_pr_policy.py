@@ -8,6 +8,12 @@ import re
 import sys
 
 
+if __package__:
+    from .pr_scope import checklist
+else:
+    from pr_scope import checklist
+
+
 TASK_BRANCH = re.compile(
     r"(?:codex/)?(?:feat|fix|refactor|test|docs|ci|chore|proof)/"
     r"[1-9][0-9]*-[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -59,6 +65,11 @@ def validate(event):
         or head_repo != base_repo
     ):
         return "Integration, promotion and task stacks require the same repository."
+    if base == 'integration' and head not in LONG_LIVED:
+        try:
+            checklist(pr.get('body'))
+        except (TypeError, ValueError) as error:
+            return f'Invalid PR verification scope: {error}'
     return None
 
 

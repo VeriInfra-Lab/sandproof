@@ -10,6 +10,7 @@ from tools.check_pr_policy import validate
 
 def event(head="feat/4-transaction-store", base="integration", head_repo=1, base_repo=1):
     return {"pull_request": {
+        "body": '```sandproof-scope\n{"change":"docs","impact":"documentation only","rust":[],"lean":[],"other":["links"]}\n```',
         "head": {"ref": head, "repo": {"id": head_repo}},
         "base": {"ref": base, "repo": {"id": base_repo}},
     }}
