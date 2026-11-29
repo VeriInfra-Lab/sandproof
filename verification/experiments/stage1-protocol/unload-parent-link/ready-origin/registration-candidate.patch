@@ -4,8 +4,8 @@
      'stage1-protocol-'+name for name in CRATE_CASES)
 -AUDIT_TEMPLATE_COUNT = 683
 -AUDIT_DECLARATION_COUNT = 2975
-+AUDIT_TEMPLATE_COUNT = 686
-+AUDIT_DECLARATION_COUNT = 2990
++AUDIT_TEMPLATE_COUNT = 687
++AUDIT_DECLARATION_COUNT = 2994
 
 --- a/verification/experiments/stage1-protocol/unload_audits.py
 +++ b/verification/experiments/stage1-protocol/unload_audits.py
@@ -16,7 +16,7 @@
  PARENT_AUDIT_INPUTS = {
 @@ -20,2 +20,3 @@
      'finish-reordered': {'finish/UnloadFinishInputs', 'finish/UnloadFinishReordered'},
-+    'ready-origin': {'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding', 'ready-origin/ReadyCurrentEntry'},
++    'ready-origin': {'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding', 'ready-origin/ReadyCurrentEntry', 'ready-origin/ReadyReturnedSnapshot'},
      'revision': {'revision-transport/RevisionReadyTransport', 'revision-call/RevisionReadErrors',
 @@ -43,3 +44,3 @@
              expected = PARENT_AUDIT_INPUTS[case]
@@ -27,7 +27,7 @@
 +++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
 @@ -25,2 +25,3 @@
      'parent-link': 'UnloadParentLink',
-+    'ready-origin': 'ReadyCurrentEntry',
++    'ready-origin': 'ReadyReturnedSnapshot',
  }
 @@ -186,2 +187,5 @@
              materialize_current(project, output / 'revision' / 'project', identity)

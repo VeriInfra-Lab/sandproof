@@ -21,6 +21,18 @@ V0 提供字符串、容器和标量操作合同，原收件读取提供解码�
 
 会话没有本地映射，且 readiness 与计数器读取成功时，原快照把完整来源写入 `view.request`，把完整当前条目意图写入 `view.current_request`，并保留本次读取的 readiness 和计数器。`view.native` 与 `native_revision` 均为 None。对照使用两个候选的第二次收件值。两边都能全文找到同一个 Create，会话当前版本都是 2，原版本查找分别返回 Unload 和 Renew。两次读取的值是否相同仍由事务提供方确定。[原快照字段与读取顺序](../../../../../controller-service/src/controller/lifecycle_inbox/readiness/snapshot.rs)
 
+## 有本地映射和原生记录时的返回值
+
+`loaded_snapshot_returns` 从第一次解码校验通过、全文命中且仍为当前的接纳前 Unload 开始。第二次载入同一份收件值且原 `base_snapshot` 成功返回时，所有分支都把较早的完整 Create/Resume 写入 `request`，把当前 Unload 写入 `current_request`。返回的本地映射来自对应会话。readiness 回调收到同一来源、当前条目、会话与实际原生快照，计数器来自同一事务解引用得到的连接。[成功返回与逐项读取](ReadyReturnedSnapshot.lean.in)
+
+| 本地映射与 World 查找 | 成功候选对应的读取 |
+| --- | --- |
+| 无本地映射 | 历史结果、原生快照和原生修订号均为空。 |
+| 有本地映射，World 无对应行 | 以该映射查询历史结果。原生快照和修订号为空。 |
+| 有本地映射，World 有对应行 | 原生快照使用同一事务、命名空间、World、映射和找到的行。原修订查询使用该 sandbox 标识转换得到的键及同一连接，返回非负有符号行值，其无符号转换恰为候选修订号。 |
+
+两个见证都带有本地映射，全文命中同一个 Create，当前版本均为 2。给定相同的 World 缺行、历史结果、readiness 和计数器响应，两次真实生成的快照函数都返回成功，完整当前意图分别为 Unload 和 Renew。见证中的外部读取是显式给定的。SQLite 的物理行、事务间读到相同值以及宿主 Ready 的事实由各提供方验收。
+
 ## 核对精确输入
 
 在 msra 的干净候选上，使用现有固定工具、依赖目录和共享证明锁。输入是同一候选上原 `unload-parent-link/capture.py` 的 `base-revision` 和 `parent` 完整产物。入口先核对两份归档、LLBC、生成体、命令和日志，再物化原修订版快照与来源提供方，逐页检查完整导入闭包。共享类型采用来源证明的原视图，并用已有的可逆属性隔离清单核对父视图的两处类型模块。[修订版捕获准入](../check_revision_pair.py) · [物化入口](prepare_ready.py)
