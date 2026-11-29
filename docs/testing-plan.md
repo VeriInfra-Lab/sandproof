@@ -188,6 +188,17 @@ SQLite/Redis 责任、实际 VM/文件/网络及额度。产品收尾通过之�
 
 E14 的显式 `--scenario command-disconnect` 保留同一正常链的两 owner、实际位置复用、三轮保存/恢复、源文件核对、旧代材料回收与最终 Destroy/结算，实际执行与收尾结果按对应候选的 issue/PR 记录。它只对原 RAM witness 的唯一公开 PID 调用固定 SDK 2.51.0 的 `commands.connect`，在首个 Start 事件返回后由同一线程单次 `handle.disconnect`；不并发关闭正在执行的生成器，不调用 kill/close_stdin，也不重发未知 Connect 或改用 Start。首次 Unload 前及每次 Resume 后各执行一次，并用原受保护 helper route 和原 pidfd 确认对应 host relay 的内核退出，再经独立有限命令确认原 guest PID/start ticks/RAM nonce 不变、RAM counter 与磁盘标记继续进展。每轮恢复仍先由原场景核对新元数据/激活 RAM 与旧凭据拒绝，再用新授权连接原 PID。客户端关闭返回不等于内核退出，relay 退出也不表示 guest 退出或全部服务端登记已退休。报告不保存 bearer 或原 RAM nonce。这一静默命令订阅代表不覆盖任意 stdout/stderr 中断、卸载撤销时仍持有的命令流或网络连接连续性；普通自测的 SDK/受保护 route 提供方是受控输入，真实 Linux 子进程与 pidfd 检查也不代替 KVM 验收。
 
+E14 的 [`unload-replay-connections` 见证](../tests/system/lifecycle_unload_connections.py)采用原受控部署、
+固定 SDK 2.51.0 和原命令 Connect。首次 Resume 后，在目标与独立同伴各开一条订阅并记录原
+session、运行代、VM、relay 身份和 pidfd。每次进展向原来宾进程提交新的随机挑战，只在预先
+打开的订阅上接收对应输出，并前后核对原 relay。公开旧 Unload 返回原接受，同键改文返回
+409，两路原订阅均须继续工作。中心命中公开重放时直接返回历史接受。当前 Unload 则经过
+Host 收件和原 watch 撤销，原调试门和 Busy 回执把目标 relay 绑定到当前请求并检查 Freeze 尚未
+派发。放行后观察该 relay 的内核退出、目标原流中断及同伴原流继续输出，再销毁和核对两会话
+的物理资源、配额和测试环境收尾。观察窗口内不续期、重开服务或主动断开订阅，且须早于两会话
+实际到期和 SDK 流期限。该场景使用受控宿主和镜像，实际回执按精确候选登记。范围为有限命令流、
+一次恢复及公开重放，Host 直接历史收件由独立协调器检查覆盖。
+
 正常链复现与收尾按下列顺序记录，不能用测试环境卸载工作卷来代替产品回收：
 
 1. 固定干净源码提交和实际 Center/Host 二进制清单；保留优化构建的调试断言及溢出检查。
@@ -380,6 +391,7 @@ Activate。分别核对显式 Destroy 与到期补偿，以及来源摘要/代�
 | 选择值 | 实际到达点与接续要求 |
 |---|---|
 | `data-drain` | 首次卸载前持有实际上传中继；原驱动已经尝试推进但尚未排空，不得派发 Freeze；结束后按正常链恢复前缀 |
+| `unload-replay-connections` | 在首次 Resume 后保持两个独立租户的原 SDK 命令流。旧 Unload 原文重放和同键改文拒绝后两路继续工作。当前 Unload 触发原目标 relay 的撤销与排空门，同伴原流继续响应 |
 | `capture-freeze-receipt` | 原 Pause 已返回、SQL 尚未收到回执；重开原管理服务，保留同一 VM 与原卸载责任（E3） |
 | `capture-freeze-receipt-destroy` | 原 Pause 已返回、SQL 尚未收到 Freeze 回执时，公开接受 Destroy；用同一 SQLite 读快照核对原 Kill、待回执 Freeze 和原材料责任。在持久接受原 Kill 后恢复同一 VMM 应答，并观察终止围栏、同源 Stop、原进程退出、旧请求重放、同伴继续及最终 GC（E8） |
 | `capture-freeze-receipt-expiry` | 保留原到期期限，由仍在运行的 Center 自动接受终止。审计重启后先确认原进程的监听端口，按原截止时间观察实际到期，再沿同一 Kill、围栏、Stop 和 GC 路径验收（E8/E15 的一个窗口） |

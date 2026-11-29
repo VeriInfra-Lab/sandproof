@@ -12,6 +12,7 @@ use sandproof_protocol::{
     },
 };
 
+#[cfg(all(target_os = "linux", debug_assertions))]
 #[path = "unload/debug_busy.rs"]
 mod debug_busy;
 
@@ -220,4 +221,99 @@ async fn original_unload_waits_for_both_gateway_body_and_actual_relay_before_fir
         ));
         assert!(state.lock().unwrap().released_slots.is_empty());
     }
+}
+
+#[tokio::test]
+async fn original_unload_sender_closes_the_live_gateway_response() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let app = Arc::new(lifecycle::application(
+        &directory.path().join("db"),
+        Arc::clone(&state),
+        true,
+    ));
+    let create = lifecycle::request();
+    let context = lifecycle::context();
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    lifecycle::advance(&app).unwrap();
+
+    let native = NativeDataPort {
+        application: Arc::clone(&app),
+        identity: current_identity(&create),
+        context: context.clone(),
+    };
+    let (permit, credential) = native.data_permit(DataKind::Exec).unwrap();
+    let coordinator_drain = permit.drain().clone();
+
+    // The shell stands in for the namespace relay and guest HTTP endpoint.
+    // It emits one complete body chunk, then waits with its original pipes
+    // open. The gateway drives this connection with the application's permit.
+    let reaper = RelayReaper::new().unwrap();
+    let child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            concat!(
+                "cr=$(printf '\\r'); while IFS= read -r line; do ",
+                "[ \"$line\" = \"$cr\" ] && break; done; ",
+                "printf 'HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n6\\r\\nactive\\r\\n'; ",
+                "IFS= read -r pending",
+            ),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut request = request("/process.Process/Connect", false, Body::empty());
+    replace_guest_credential(&mut request, credential.as_deref().unwrap()).unwrap();
+    let bounded = Duration::from_secs(5);
+    let response = tokio::time::timeout(
+        bounded,
+        forward_via_relay(
+            permit,
+            drain::RelayProcess::new(reaper.attach(child)),
+            request,
+            None,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(bounded, body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.into_data().unwrap(), "active");
+    assert!(!coordinator_drain.drained());
+    drop(coordinator_drain);
+    tokio::select! {
+        biased;
+        _ = body.frame() => panic!("the fixture must hold the original gateway response open"),
+        _ = std::future::ready(()) => {}
+    }
+
+    let unload = prepare_unload(&app, &state, &create, &context);
+    assert!(app.lifecycle_work_state(&unload, &context).unwrap().current);
+    let interrupted = tokio::time::timeout(bounded, body.frame())
+        .await
+        .expect("the coordinator's own watch sender must cancel this gateway connection");
+    assert!(interrupted.is_some_and(|frame| frame.is_err()));
+    drop(body);
+    tokio::time::timeout(bounded, async {
+        loop {
+            match app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node) {
+                Err(PortError::Busy) => tokio::task::yield_now().await,
+                result => {
+                    assert_eq!(result, Ok(false));
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("original relay exit must release its independent gateway drain pin");
+    assert_eq!(capture_dispatches(&directory.path().join("db")).len(), 1);
 }

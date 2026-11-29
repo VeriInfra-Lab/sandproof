@@ -100,6 +100,11 @@ while True:
                 marker.write('disk-counter:'+str(counter))
                 marker.flush()
                 os.fsync(marker.fileno())
+        elif command.startswith(b'emit:'):
+            challenge=command[5:]
+            if len(challenge)!=32 or any(c not in b'0123456789abcdef' for c in challenge):
+                raise RuntimeError('invalid stream challenge')
+            os.write(1,b'sandproof-stream:'+challenge+b'\n')
         elif command!=b'read':
             raise RuntimeError('unknown witness command')
         connection.sendall(json.dumps(dict(nonce=nonce,activation_nonce=activation_nonce,
@@ -857,6 +862,7 @@ def exercise(args):
     prepare_fault = args.scenario in ('restore-prepare-receipt', 'restore-prepare-destroy') or expiry_prepare
     data_drain = args.scenario == 'data-drain'
     command_disconnect = args.scenario == 'command-disconnect'
+    unload_connections = args.scenario == 'unload-replay-connections'
     retirement_restart = args.scenario == 'material-retirement-restart'
     retirement_late_receipt = args.scenario == 'material-retirement-late-receipt'
     late_stop_delete = args.scenario == 'slot-reuse-late-stop-delete'
@@ -868,7 +874,8 @@ def exercise(args):
     if expired_window_replay and args.scenario != 'normal':
         raise ValueError('expired-window replay extends only the original complete normal scenario')
     if not normal_chain and not (restore_fault or continued_exit or capture_stage or prepare_fault or data_drain
-            or retirement_restart or expiry_case or retirement_late_receipt or late_stop_delete or freeze_terminal):
+            or retirement_restart or expiry_case or retirement_late_receipt or late_stop_delete or freeze_terminal
+            or unload_connections):
         raise ValueError('one explicit existing lifecycle scenario required')
     if args.scenario!='normal' and (type(args.activation_gate_timeout_ms) is not int
             or not 1000<=args.activation_gate_timeout_ms<=120000):
@@ -889,7 +896,7 @@ def exercise(args):
     client = control = None
     window_successors = []
     capture_probe = data_probe = cow_probe = retirement_probe = receipt_probe = None
-    expiry_probe = command_probe = None
+    expiry_probe = command_probe = connection_probe = None
     terminal_destroy_done = False
     failed = False
     try:
@@ -1006,7 +1013,7 @@ def exercise(args):
             'another session did not actually reuse the old running slot'
         report['slot_reuse']=dict(occupant_session=control.session,
             position=control_physical['context']['position'])
-        if activation_destroy or freeze_terminal:
+        if activation_destroy or freeze_terminal or unload_connections:
             report['slot_reuse']['peer_workload']=control.run_public_workload(control_running)
         report['cycles']=[]
         if resume_receipt_restart:
@@ -1304,6 +1311,27 @@ def exercise(args):
                 report['slot_reuse']['occupant_after_resume']=runtime.confirm_running(
                     control.session,control_physical,deadline)
                 report['slot_reuse']['restored_position']=physical_running['context']['position']
+                if unload_connections:
+                    from lifecycle_unload_connections import UnloadConnections
+                    report['phase'] = 'historical-and-current-unload-original-streams'
+                    report['unload_connections'] = {}
+                    connection_probe = UnloadConnections(runtime, client, physical_running,
+                        control, control_physical, report['unload_connections'])
+                    connection_probe.observe(resumed, control_running)
+                    report['unload_connections']['close'] = connection_probe.close()
+                    if report['unload_connections']['close']['cleanup_unknown']:
+                        raise RuntimeError('original stream observer close remains unknown')
+                    report['phase'] = 'current-unload-physical-evidence'
+                    resumed = client.wait_unloaded()
+                    current_physical = runtime.unload_evidence(
+                        client.session, deadline, client.unload_acceptance['key'])
+                    client.assert_unloaded_facts(resumed, current_physical['facts'])
+                    client.operation_evidence_completed()
+                    cycle_report.update(unloaded=resumed, physical_unloaded=current_physical)
+                    report['phase'] = 'unload-connections-peer-cleanup'
+                    runtime.confirm_running(control.session, control_physical, deadline)
+                    finish_slot_occupant(control, control_running, runtime, deadline, report)
+                    break
                 if not (freeze_terminal or retirement_late_receipt):
                     finish_slot_occupant(control, control_running, runtime, deadline, report)
             if cycle == 1 and freeze_terminal:
@@ -1585,6 +1613,13 @@ def exercise(args):
                 'E14':'old execution tokens remain closed; peer retains its original authorization',
                 'other_cases':'one frozen Unload expiry order; no explicit Destroy, reset clock, full expiry matrix or new formal proof',
             }
+        if connection_probe is not None:
+            report['unload_connections']['gate_cleanup'] = connection_probe.cleanup_after_success(runtime)
+            report['acceptance_cases']['E12'] = 'two owners, two sessions and one complete restore observed'
+            report['acceptance_cases']['E14'] = (
+                'two pre-opened SDK streams delivered fresh outputs after historical replay and '
+                'altered replay refusal; current Unload reached the target revocation/drain gate, '
+                'the target relay exited and the original peer stream delivered another output')
         if data_probe is not None:
             report['data_drain_gate_cleanup'] = data_probe.cleanup_after_success(runtime)
         if command_probe is not None:
@@ -1651,6 +1686,10 @@ def exercise(args):
                 cow_probe = None
             if retirement_probe is not None:
                 retirement_probe.close()
+            if connection_probe is not None and 'close' not in report['unload_connections']:
+                report['unload_connections']['close'] = connection_probe.close()
+                if report['unload_connections']['close']['cleanup_unknown']:
+                    report['complete'] = False
             if command_probe is not None:
                 report['command_disconnect_close'] = command_probe.close()
                 if report['command_disconnect_close']['cleanup_unknown']:
@@ -1702,7 +1741,7 @@ def main():
         help='extend complete normal with natural window retirement/replay; original deadline retained')
     parser.add_argument('--scenario',choices=('normal','restore-activation-loss','restore-candidate-exit','restore-activation-destroy',
         'continued-after-capture-exit','continued-before-admission-exit',
-        'data-drain','command-disconnect','capture-freeze-receipt','capture-freeze-receipt-destroy',
+        'data-drain','command-disconnect','unload-replay-connections','capture-freeze-receipt','capture-freeze-receipt-destroy',
         'capture-freeze-receipt-expiry','capture-measurement-partial','capture-seal-receipt',
         'capture-stop-receipt','restore-prepare-receipt','restore-prepare-destroy',
         'material-retirement-restart','material-retirement-late-receipt',
