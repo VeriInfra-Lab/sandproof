@@ -1,0 +1,78 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/tests.rs b/controller-service/src/controller/lifecycle_inbox/tests.rs
+index e73fb20c..52219c73 100644
+--- a/controller-service/src/controller/lifecycle_inbox/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/tests.rs
+@@ -524,8 +524,18 @@ fn v3_create_lost_commit_reply_retries_the_same_native_mapping() {
+ }
+
+ #[test]
+ fn v3_destroy_first_and_late_create_never_allocate_and_mapped_destroy_is_one_transaction() {
++    #[derive(Default)]
++    struct CommitTrace(Vec<crate::CrashPoint>);
++
++    impl crate::CrashInjector for CommitTrace {
++        fn hit(&mut self, point: crate::CrashPoint) -> Result<(), crate::JournalError> {
++            self.0.push(point);
++            Ok(())
++        }
++    }
++
+     for admitted in [false, true] {
+         let dir = tempfile::tempdir().unwrap();
+         let path = dir.path().join("db");
+         let mut j = initialize(&path);
+@@ -536,12 +546,22 @@ fn v3_destroy_first_and_late_create_never_allocate_and_mapped_destroy_is_one_tra
+                 .unwrap();
+             j.admit_lifecycle_create(&request, &context(), admission(), &mut NeverCrash)
+                 .unwrap();
+         }
++        let mut trace = CommitTrace::default();
+         let result = j
+-            .record_lifecycle_intent(&stop, &context(), &mut NeverCrash)
++            .record_lifecycle_intent(&stop, &context(), &mut trace)
+             .unwrap();
+-        assert!(result.terminal);
++        assert_eq!(
++            trace.0,
++            [
++                crate::CrashPoint::BeforeCommit,
++                crate::CrashPoint::AfterCommit
++            ]
++        );
++        assert_eq!(result.intent, stop);
++        assert_eq!(result.current_session_version, stop.accepted_version);
++        assert!(result.current && result.terminal);
+         if admitted {
+             let retry = j
+                 .admit_lifecycle_create(&request, &context(), admission(), &mut NeverCrash)
+                 .unwrap();
+@@ -554,17 +574,27 @@ fn v3_destroy_first_and_late_create_never_allocate_and_mapped_destroy_is_one_tra
+                     .unwrap()
+                     .terminal
+             );
+         } else {
++            assert_eq!(result.local, None);
++            assert_eq!(result.local_operation, None);
++            assert_eq!(result.refusal, None);
+             assert!(
+                 j.record_lifecycle_intent(&request, &context(), &mut NeverCrash)
+                     .is_err()
+             );
+             assert!(j.world().unwrap().sandbox_records().is_empty());
+         }
+         drop(j);
+-        let j = open(&path);
+-        assert!(j.lifecycle_work_state(&stop, &context()).unwrap().terminal);
++        let mut j = open(&path);
++        assert_eq!(j.lifecycle_work_state(&stop, &context()).unwrap(), result);
++        trace.0.clear();
++        assert_eq!(
++            j.record_lifecycle_intent(&stop, &context(), &mut trace)
++                .unwrap(),
++            result
++        );
++        assert!(trace.0.is_empty());
+     }
+ }
+
+ #[test]
