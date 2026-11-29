@@ -24,6 +24,14 @@
 
 守卫拒绝时，录入体返回载入后的完整 holder，公开 journal 返回同一错误并保留任意故障钩子的原状态。应用协调器选择无撤销。该分支在收件版本检查、发起本地终止、保存及录入提交之前返回。证明从成功 BEGIN 和已载入的收件行开始，宿主物理释放事实由 V4/V5 提供。[SQLite 首错回归候选](destroy-release-guard-native-candidate.patch)
 
+## 首次 Destroy 通过释放守卫之后
+
+对通过认证、全库无该操作键且首个匹配会话已存在的 Destroy，收件箱可以使用最后一个预留位置。当且仅当请求 owner 和 retention 与会话相符、会话尚未终止、接受版本严格大于当前版本、现有条目数小于容量时，内存录入才追加一条 pending 条目并将该会话标为终态，同时保留原映射和全部旧条目。释放守卫通过后，这五项条件任一不满足均在本地终止、保存和提交之前返回 `Conflict`。公共 journal 保留故障钩子原状态，协调器选择无撤销。这里允许已经验证的 Destroy 跳过本地未见的会话版本。[现有会话准入及公开首错证明](public-begin/DestroyPostguard.lean.in)
+
+真实 SQLite 回归从已运行的 Create 发起首次 Destroy，检查收件条目引用新 Kill 的操作号，随后重开数据库并全文重放。原 Rust 的 `storage::apply` 会经 `WorldTransaction::advance` 写入候选 World。当前生成视图的 `TerminateObservation` 只携带返回值，Lean 的 `return_only_boundary` 证明在这个视图中，成功终止后对同一事务的查询无法从旧操作号变成另一个操作号。[SQLite 回归候选](destroy-postguard-native-candidate.patch) · [原写入](../../../../controller-service/src/controller/storage.rs) · [事务候选槽](../../../../controller-service/src/controller/transaction.rs)
+
+要接通有映射且成功终止的分支，V4/V5 需给出同一事务、命名空间和绑定上的终止结果及调用后的候选 World，并将后续操作号读取和提交接到这份状态。V3 现有的通用附加定理已按调用次序使用终止返回的效果状态。物理终止仍由 V6 验收。[V3 附加合同](../protocol-record/InboxProtocolAttach.lean.in)
+
 ## 实际对应
 
 在包含 #1061 的 `integration@1f0f1b7e` 上，[#1095 的步骤](https://github.com/VeriInfra-Lab/sandproof/pull/1095)可重建调度及登记组合。引入本次检查器后，再由主控应用[检查点增量](parent-checkpoint-inputs-candidate.patch)。同一函数从两份实际 Charon 父方法重新计算锁、定向发送、广播及各自的检查器回归，并与原记录逐字段比较。读取器核对基线、候选提交和候选代码树。抽取和读回都从父方法及 `Inner::revoke_data` 的 Charon 声明找到各自的源文件，将文件路径和完整 Rust 源文同相应版本逐字核对。原记录缺少重构前的广播检查时，按原提交保留历史结果。
