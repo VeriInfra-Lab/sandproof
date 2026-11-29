@@ -1,0 +1,83 @@
+diff --git a/controller-service/src/controller/lifecycle_inbox/tests.rs b/controller-service/src/controller/lifecycle_inbox/tests.rs
+index e73fb20c..d7968c2d 100644
+--- a/controller-service/src/controller/lifecycle_inbox/tests.rs
++++ b/controller-service/src/controller/lifecycle_inbox/tests.rs
+@@ -425,8 +425,78 @@ fn export_closed_fixture(path: &std::path::Path) {
+     )
+     .unwrap();
+ }
+
++#[test]
++fn late_create_cannot_reopen_a_tombstone_or_replay_a_foreign_session_key() {
++    struct NoCommit;
++    impl crate::CrashInjector for NoCommit {
++        fn hit(&mut self, point: crate::CrashPoint) -> Result<(), JournalError> {
++            panic!("unexpected commit hook {point:?}");
++        }
++    }
++
++    for foreign_first in [false, true] {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("db");
++        let mut journal = initialize(&path);
++        let late = create("alpha", "session-a");
++        let stop = destroy(&late);
++        let mut other = create("alpha", "session-b");
++        other.request.binding.key.sequence = 3.try_into().unwrap();
++        let mut other_stop = destroy(&other);
++        other_stop.request.binding.key.sequence = 4.try_into().unwrap();
++        let order = if foreign_first {
++            [&other, &other_stop, &stop]
++        } else {
++            [&stop, &other, &other_stop]
++        };
++        for intent in order {
++            journal
++                .record_lifecycle_intent(intent, &context(), &mut NeverCrash)
++                .unwrap();
++        }
++        drop(journal);
++
++        let mut journal = open(&path);
++        let before = codec::load(&journal.journal.connection).unwrap().unwrap();
++        let world = journal.world().unwrap();
++        for sequence in [1, 2, 3, 4] {
++            let mut attempt = late.clone();
++            attempt.request.binding.key.sequence = sequence.try_into().unwrap();
++            assert!(matches!(
++                journal.record_lifecycle_intent(&attempt, &context(), &mut NoCommit),
++                Err(JournalError::Conflict)
++            ));
++            assert!(matches!(
++                journal.admit_lifecycle_create(&attempt, &context(), admission(), &mut NoCommit),
++                Err(crate::AdmissionError::Journal(JournalError::Conflict))
++            ));
++        }
++        // The other terminal session really did record this Create before Destroy.
++        let replay = journal
++            .record_lifecycle_intent(&other, &context(), &mut NoCommit)
++            .unwrap();
++        assert_eq!(replay.intent, other);
++        assert!(replay.terminal && !replay.current);
++        assert_eq!(replay.current_session_version, other_stop.accepted_version);
++        assert_eq!(
++            journal
++                .admit_lifecycle_create(&other, &context(), admission(), &mut NoCommit)
++                .unwrap(),
++            replay
++        );
++
++        drop(journal);
++        let recovered = open(&path);
++        assert_eq!(
++            codec::load(&recovered.journal.connection).unwrap(),
++            Some(before)
++        );
++        assert_eq!(recovered.world().unwrap(), world);
++    }
++}
++
+ #[test]
+ fn v3_original_create_admission_full_replay_and_restart_keep_distinct_roles_and_owners() {
+     let dir = tempfile::tempdir().unwrap();
+     let path = dir.path().join("db");
