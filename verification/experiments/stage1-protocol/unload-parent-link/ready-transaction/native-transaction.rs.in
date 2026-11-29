@@ -135,3 +135,67 @@ fn commit_error_discards_the_candidate() {
         [Identity, Begin, Identity, Identity, Commit, Rollback]
     );
 }
+
+#[test]
+fn historical_lookup_and_current_entry_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    let create = v3::request();
+    let unload = super::super::tests::unload();
+    app.record_lifecycle_intent(&unload, &v3::context())
+        .unwrap();
+    drop(app);
+    let journal = v3::open(&path);
+    let inbox = codec::load(&journal.journal.connection).unwrap().unwrap();
+    let (s, e) = inbox.find(&create).unwrap().unwrap();
+    let session = &inbox.sessions[s];
+    assert_eq!(session.entries[e].intent, create);
+    assert_ne!(
+        session.entries[e].intent.accepted_version,
+        session.current_version
+    );
+    let candidate = journal
+        .lifecycle_ready_candidate::<<TestHost as WorkEvidence>::Evidence>(
+            &create,
+            &v3::context(),
+            10,
+        )
+        .unwrap();
+    assert_eq!(candidate.view.request, create);
+    assert!(
+        candidate.view.current_request == unload,
+        "the current entry must come from the version scan"
+    );
+    assert_eq!(candidate.view.readiness, CreateReadiness::NotCurrent);
+}
+
+#[test]
+fn equal_versions_select_the_first_full_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (app, _) = super::super::tests::running(&path);
+    let unload = super::super::tests::unload();
+    app.record_lifecycle_intent(&unload, &v3::context())
+        .unwrap();
+    drop(app);
+    let journal = v3::open(&path);
+    let inbox = codec::load(&journal.journal.connection).unwrap().unwrap();
+    let (s, e) = inbox.find(&v3::request()).unwrap().unwrap();
+    let original = &inbox.sessions[s].entries[e];
+    let (s, e) = inbox.find(&unload).unwrap().unwrap();
+    let second = &inbox.sessions[s].entries[e];
+    let version = second.intent.accepted_version;
+    let mut first = original.clone();
+    first.intent.accepted_version = version;
+    assert_ne!(first.intent, second.intent);
+    // Exercise the raw scanner with a duplicate version after a nonmatching prefix.
+    for (early, late) in [(&first, second), (second, &first)] {
+        let history = [original.clone(), early.clone(), late.clone()];
+        assert!(
+            first_entry_at_version(&history, version).is_some_and(|found| found == early),
+            "the first full entry at the requested version must win"
+        );
+        assert!(first_entry_at_version(&history, version + 1).is_none());
+    }
+}

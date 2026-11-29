@@ -8,6 +8,7 @@ from tools.acceptance_receipts import write_json
 from tools.proof_batch import closure
 
 ORDER = 'ReadyTransactionOrder'
+ROOT_MODULE = 'ReadySuccessfulSelection'
 AUDITS = ('transaction_order', 'success_iff', 'successful_fill_input', 'negative_clock', 'world_first_error',
           'final_identity_error', 'commit_error', 'base_first_error', 'fill_first_error')
 
@@ -61,17 +62,25 @@ def extend(project, base, parent, outer):
         raise ValueError('expected the unchanged admitted base reader proof')
     with (project / 'ReadyTransaction.lean').open('x') as stream:
         stream.write(generated_page(base, parent, outer))
-    proof = (HERE / (ORDER + '.lean.in')).read_text()
-    if re.findall(r'^#audit_controller_proof (\S+)$', proof, re.M) != [
-            'SandboxModel.Stage1Protocol.ReadyTransactionOrder.' + n for n in AUDITS]:
-        raise ValueError('outer proof declarations differ')
-    with (project / (ORDER + '.lean')).open('x') as stream:
-        stream.write(proof)
+    proofs = {
+        ORDER: AUDITS,
+        ROOT_MODULE: ('first_selected', 'successful_selection', 'missing_current', 'parent_rows',
+                      'reader_clone_all', 'actual_parent_rows', 'duplicate_version_witness'),
+    }
+    for name, declarations in proofs.items():
+        proof = (HERE / (name + '.lean.in')).read_text()
+        if re.findall(r'^#audit_controller_proof (\S+)$', proof, re.M) != [
+                f'SandboxModel.Stage1Protocol.{name}.{decl}' for decl in declarations]:
+            raise ValueError('proof declarations differ: ' + name)
+        with (project / (name + '.lean')).open('x') as stream:
+            stream.write(proof)
+    modules = ('ReadyTransaction', *proofs)
     with (project / 'lakefile.toml').open('a') as lake:
-        for module in ('ReadyTransaction', ORDER):
+        for module in modules:
             lake.write(f'\n[[lean_lib]]\nname = "{module}"\n')
-    files = closure(project, [ORDER + '.lean'], active_view='lakefile.toml')
-    if files != prior['files'] | {n: digest(project / n) for n in ('ReadyTransaction.lean', ORDER + '.lean')}:
-        raise ValueError('the complete closure must add precisely two pages')
-    write_json(project / 'outer-plan.json', dict(root=ORDER, source=prior['source'], tree=prior['tree'], files=files))
+    files = closure(project, [ROOT_MODULE + '.lean'], active_view='lakefile.toml')
+    added = {name + '.lean': digest(project / (name + '.lean')) for name in modules}
+    if files != prior['files'] | added:
+        raise ValueError('the complete closure must add the generated reader and both proof pages')
+    write_json(project / 'outer-plan.json', dict(root=ROOT_MODULE, source=prior['source'], tree=prior['tree'], files=files))
     return files

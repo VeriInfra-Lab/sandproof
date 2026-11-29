@@ -1,0 +1,248 @@
+import ReadyTransactionOrder
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+open controller.lifecycle_inbox.model (Inbox Session Entry)
+open controller.lifecycle_inbox.readiness.snapshot (ReadyCandidate base_snapshot first_entry_at_version)
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+open sandbox_controller_core.model (World)
+
+namespace SandboxModel.Stage1Protocol.ReadySuccessfulSelection
+
+variable [Representations]
+
+/-- The original scan returns the earliest matching version, even on histories with duplicates. -/
+theorem first_selected (session : Session) (entry : Entry) :
+    first_entry_at_version (alloc.vec.Vec.deref session.entries) session.current_version = .ok (some entry) ↔
+      entry.intent.accepted_version = session.current_version ∧
+      ∃ earlier later, session.entries.val = earlier ++ entry :: later ∧
+        ∀ e ∈ earlier, e.intent.accepted_version ≠ session.current_version := by
+  rw [firstEntryOrdered, Result.ok.injEq]
+  generalize vEq : session.current_version = version
+  have entries : (alloc.vec.Vec.deref session.entries).val = session.entries.val := by simp [alloc.vec.Vec.deref]
+  rw [entries]
+  generalize session.entries.val = entries
+  induction entries with
+  | nil => simp [firstMatching]
+  | cons head rest ih =>
+    by_cases hit : head.intent.accepted_version = version
+    · simp only [firstMatching, hit, if_true, Option.some.injEq]
+      constructor
+      · rintro rfl
+        exact ⟨hit, [], rest, rfl, by simp⟩
+      · rintro ⟨_, earlier, later, items, noneEarlier⟩
+        cases earlier with
+        | nil => exact (List.cons.inj items).1
+        | cons first tail =>
+          have same := (List.cons.inj items).1
+          exact False.elim (noneEarlier first (by simp) (same ▸ hit))
+    · rw [firstMatching, if_neg hit]
+      constructor
+      · intro found
+        obtain ⟨versionEq, earlier, later, items, noneEarlier⟩ := ih.mp found
+        exact ⟨versionEq, head :: earlier, later, by simp [items], by simpa using And.intro hit noneEarlier⟩
+      · rintro ⟨versionEq, earlier, later, items, noneEarlier⟩
+        apply ih.mpr
+        cases earlier with
+        | nil => exact False.elim (hit ((List.cons.inj items).1 ▸ versionEq))
+        | cons first tail =>
+          exact ⟨versionEq, tail, later, (List.cons.inj items).2,
+            fun e h => noneEarlier e (List.mem_cons_of_mem _ h)⟩
+
+omit [Representations] in
+private theorem bind_return {α β : Type} {action : Result α} {next : α → Result β} {value : β}
+    (returned : (action >>= next) = .ok value) : ∃ x, action = .ok x ∧ next x = .ok value := by
+  cases action <;> simp_all
+
+variable [ops : Operations]
+variable {tx : rusqlite.transaction.Transaction} {ns : Str} {world : World}
+  {intent : AcceptedLifecycleIntent} {ctx : AuthenticatedCenterContext}
+
+/-- Any returned base candidate required these replies from the very same loaded inbox.
+The lookup returns both indices. Only its session index is used by the current-entry scan. -/
+theorem successful_selection (candidate : ReadyCandidate)
+    (returned : base_snapshot tx ns world intent ctx = .ok (.Ok candidate)) :
+    ∃ conn db s e session entry, ops.deref tx = .ok conn ∧
+      ops.loadInbox conn = .ok (.Ok (some db)) ∧ ops.authenticate db intent ctx = .ok (.Ok ()) ∧
+      ops.findIntent db intent = .ok (.Ok (some (s, e))) ∧
+      alloc.vec.Vec.index_usize db.sessions s = .ok session ∧
+      first_entry_at_version (alloc.vec.Vec.deref session.entries) session.current_version = .ok (some entry) := by
+  have supported := (BeforeAdmissionOrigin.Ready.successful_base_probe_inputs candidate returned).1
+  unfold base_snapshot at returned
+  obtain ⟨conn, deref, returned⟩ := bind_return returned
+  obtain ⟨loaded, load, returned⟩ := bind_return returned
+  cases loaded with
+  | Err error => simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at returned
+  | Ok possible =>
+    cases possible with
+    | none => simp [core.result.Result.Insts.CoreOpsTry.branch, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at returned
+    | some db =>
+      simp only [core.result.Result.Insts.CoreOpsTry.branch, core.option.Option.ok_or, bind_tc_ok] at returned
+      obtain ⟨answer, auth, returned⟩ := bind_return returned
+      cases answer with
+      | Err error => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at returned
+      | Ok accepted =>
+        cases accepted
+        simp only [bind_tc_ok] at returned
+        obtain ⟨found, lookup, returned⟩ := bind_return returned
+        cases found with
+        | Err error => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at returned
+        | Ok possible =>
+          cases possible with
+          | none => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at returned
+          | some pair =>
+            obtain ⟨s, e⟩ := pair
+            simp only [bind_tc_ok] at returned
+            cases op : intent.request.operation <;>
+              simp only [op, BeforeAdmissionOrigin.Ready.SupportsBaseRead] at supported <;>
+              simp only [op] at returned
+            all_goals
+              obtain ⟨session, indexed, returned⟩ := bind_return returned
+              obtain ⟨option, scan, returned⟩ := bind_return returned
+              cases option with
+              | none => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at returned
+              | some entry => exact ⟨conn, db, s, e, session, entry, deref, load, auth, lookup, indexed, scan⟩
+
+open BeforeAdmissionOrigin.Ready (successful_base_probe_inputs SupportsBaseRead Unfilled SnapshotRows successful_snapshot)
+
+/-- After a full lookup hit and valid session index, the absence of the current version
+is CorruptStore. No clone, local mapping, World lookup or SQL reply is needed. -/
+theorem missing_current (conn : rusqlite.Connection) (db : Inbox) (s e : Usize) (session : Session)
+    (deref : ops.deref tx = .ok conn) (load : ops.loadInbox conn = .ok (.Ok (some db)))
+    (auth : ops.authenticate db intent ctx = .ok (.Ok ()))
+    (hit : ops.findIntent db intent = .ok (.Ok (some (s, e))))
+    (indexed : alloc.vec.Vec.index_usize db.sessions s = .ok session)
+    (operation : SupportsBaseRead intent.request.operation)
+    (absent : first_entry_at_version (alloc.vec.Vec.deref session.entries) session.current_version = .ok none) :
+    base_snapshot tx ns world intent ctx = .ok (.Err .CorruptStore) := by
+  cases op : intent.request.operation <;> simp only [op, SupportsBaseRead] at operation
+  all_goals simp [base_snapshot, deref, load, auth, hit, op, indexed, absent, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+private theorem returned_prefix (clone : ∀ value, ops.cloneIntent value = .ok value)
+    (candidate : ReadyCandidate) (returned : base_snapshot tx ns world intent ctx = .ok (.Ok candidate)) :
+    Nonempty (RevisionReadErrors.BeforeLocalRead tx ns world intent ctx) := by
+  obtain ⟨conn, db, s, e, session, entry, deref, load, auth, lookup, index, scan⟩ := successful_selection candidate returned
+  have supported := (successful_base_probe_inputs candidate returned).1
+  refine ⟨⟨conn, db, session, entry, s, e, ?_, deref, load, auth, lookup, index, scan, clone _⟩⟩
+  cases op : intent.request.operation <;> simp [op, SupportsBaseRead] at supported ⊢
+
+open SandproofReadyTransaction
+open SandproofReadyTransaction.controller.lifecycle_inbox.readiness.snapshot.ControllerJournal (lifecycle_ready_candidate)
+open SandboxModel.Stage1Protocol.ReadyTransactionOrder (success_iff)
+
+variable [Lease] [SandproofUnloadFirstObservation.Representations] [calls : JournalCalls]
+
+/-- The evidence behind the *input* of this particular fill. Post-fill fields belong to the fill provider. -/
+def FilledFromRows {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (self : SandproofReadyTransaction.controller.ControllerJournal) (intent : AcceptedLifecycleIntent)
+    (ctx : AuthenticatedCenterContext) (now : I64) (output : ReadyCandidate) : Prop :=
+  ∃ world tx ns base, ∃ reads : RevisionReadErrors.BeforeLocalRead tx ns world intent ctx,
+    calls.readWorld self = .ok (.Ok world) ∧
+    calls.beginRead self.journal.connection = .ok (.Ok tx) ∧
+    calls.checkIdentity self.committed_world reads.connection = .ok (.Ok ()) ∧
+    calls.validateInbox reads.connection world = .ok (.Ok ()) ∧
+    SandproofFoundationsRust.alloc.string.String.Insts.CoreOpsDerefDerefStr.deref self.namespace = .ok ns ∧
+    base_snapshot tx ns world intent ctx = .ok (.Ok base) ∧
+    calls.fill host serde base tx ns world now = .ok (.Ok (), output) ∧ calls.commitRead tx = .ok (.Ok ()) ∧
+    Unfilled base ∧ base.view.request = intent ∧ base.view.current_request = reads.entry.intent ∧
+    base.view.«local» = reads.session.«local» ∧ base.native_revision.isSome = base.view.native.isSome ∧
+    ops.readiness intent reads.entry.intent reads.entry reads.session base.view.native = .ok base.view.readiness ∧
+    ops.inputHighWater reads.connection = .ok (.Ok base.view.native_input_high_water) ∧
+    SnapshotRows tx ns world reads.connection base ∧ reads.entry.intent.accepted_version = reads.session.current_version ∧
+    ∃ earlier later, reads.session.entries.val = earlier ++ reads.entry :: later ∧
+      ∀ e ∈ earlier, e.intent.accepted_version ≠ reads.session.current_version
+
+theorem parent_rows {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (self : SandproofReadyTransaction.controller.ControllerJournal) (intent : AcceptedLifecycleIntent)
+    (ctx : AuthenticatedCenterContext) (now : I64) (output : ReadyCandidate)
+    (clone : ∀ value, ops.cloneIntent value = .ok value)
+    (success : lifecycle_ready_candidate host serde self intent ctx now = .ok (.Ok output)) :
+    FilledFromRows host serde self intent ctx now output := by
+  obtain ⟨_, world, tx, conn, ns, base, readWorld, beginRead, deref, identity, valid, nsRead, read, filled, commit⟩ :=
+    (success_iff host serde self intent ctx now output).mp success
+  obtain ⟨reads⟩ := returned_prefix clone base read
+  have same : conn = reads.connection := by simpa only [Result.ok.injEq] using deref.symm.trans reads.derefOk
+  subst conn
+  obtain ⟨request, current, localBinding, presence, readiness, high, rows⟩ := successful_snapshot reads (clone _) base read
+  obtain ⟨version, first⟩ := (first_selected reads.session reads.entry).mp reads.entryFound
+  exact ⟨world, tx, ns, base, reads, readWorld, beginRead, identity, valid, nsRead, read, filled, commit,
+    (successful_base_probe_inputs base read).2, request, current, localBinding, presence, readiness, high, rows, version, first⟩
+
+end SandboxModel.Stage1Protocol.ReadySuccessfulSelection
+
+namespace SandboxModel.Stage1Protocol.ReadySuccessfulSelection
+open BeforeAdmissionOrigin.Ready (PContext baseIntent reader_clone readerOperations)
+open SandboxModel.Stage1Protocol.InboxOriginBinding.ParentBridge
+open SandboxModel.Stage1Protocol.UnloadFirstObservation.Parent.BaseInboxView
+open SandproofReadyTransaction
+open SandproofReadyTransaction.controller.lifecycle_inbox.readiness.snapshot.ControllerJournal (lifecycle_ready_candidate)
+
+variable [SandproofUnloadFirstObservation.Representations] (record ready : Type) (c : Carriers)
+  (eqCtx : PContext = SandproofStage1RequestRust.sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext)
+  (ops : BaseOperations record ready)
+
+/-- The original field-by-field Rust Clone supplies the needed equation for *every*
+intent in the base representation, including the entry returned by an arbitrary scan. -/
+theorem reader_clone_all (value : BaseSnapshotLink.BIntent record ready) :
+    (readerOperations record ready c eqCtx ops).cloneIntent value = .ok value := by
+  let other := toIntent c (BaseSnapshotLink.fromBaseIntent record ready value)
+  have same : baseIntent record ready c other = value := by
+    dsimp only [other, baseIntent]
+    rw [from_to_Intent]
+    rcases value with ⟨⟨binding, operation⟩, version, center, retention⟩
+    cases operation <;> rfl
+  simpa only [same] using reader_clone record ready c eqCtx ops other
+
+/-- Two distinct full entries with version 2. Swapping only their order changes the
+actual scanner's return. These slices exercise the helper independently of inbox validation. -/
+theorem duplicate_version_witness :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    let a := BeforeAdmissionOrigin.Ready.baseEntry record ready c (InboxRecord.pendingEntry InboxAppend.Values.unload)
+    let b := BeforeAdmissionOrigin.Ready.baseEntry record ready c (InboxRecord.pendingEntry InboxAppend.Values.firstRenew)
+    let ab := alloc.vec.Vec.deref (alloc.vec.Vec.from [a, b] (by simp; scalar_tac))
+    let ba := alloc.vec.Vec.deref (alloc.vec.Vec.from [b, a] (by simp; scalar_tac))
+    a ≠ b ∧ first_entry_at_version ab 2#u64 = .ok (some a) ∧
+      first_entry_at_version ba 2#u64 = .ok (some b) := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  let a := BeforeAdmissionOrigin.Ready.baseEntry record ready c (InboxRecord.pendingEntry InboxAppend.Values.unload)
+  let b := BeforeAdmissionOrigin.Ready.baseEntry record ready c (InboxRecord.pendingEntry InboxAppend.Values.firstRenew)
+  have different : a ≠ b := by
+    intro same
+    have operation := congrArg (fun (e : Entry) => e.intent.request.operation) same
+    cases operation
+  have aVersion : a.intent.accepted_version = 2#u64 := rfl
+  have bVersion : b.intent.accepted_version = 2#u64 := rfl
+  dsimp only
+  refine ⟨different, ?_, ?_⟩
+  · rw [firstEntryOrdered]
+    simp [alloc.vec.Vec.deref, firstMatching, aVersion, a]
+  · rw [firstEntryOrdered]
+    simp [alloc.vec.Vec.deref, firstMatching, bVersion, b]
+
+/-- For the existing decoded-inbox adapter, an arbitrary successful outer read itself
+supplies the session, current entry and SQL evidence for the candidate passed to fill. -/
+theorem actual_parent_rows [Lease] :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    letI : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+    ∀ [JournalCalls] {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (self : SandproofReadyTransaction.controller.ControllerJournal) (intent : AcceptedLifecycleIntent)
+      (ctx : AuthenticatedCenterContext) (now : I64) (output : ReadyCandidate),
+      lifecycle_ready_candidate host serde self intent ctx now = .ok (.Ok output) →
+      FilledFromRows host serde self intent ctx now output := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  letI : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+  intro journal E host serde self intent ctx now output returned
+  exact parent_rows host serde self intent ctx now output (reader_clone_all record ready c eqCtx ops) returned
+
+end SandboxModel.Stage1Protocol.ReadySuccessfulSelection
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.first_selected
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.successful_selection
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.missing_current
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.parent_rows
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.reader_clone_all
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.actual_parent_rows
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadySuccessfulSelection.duplicate_version_witness

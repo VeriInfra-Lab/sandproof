@@ -9,7 +9,7 @@ import sys
 from capture_outer import HERE, MODULE, capture
 sys.path.insert(0, str(HERE.parent / 'ready-origin'))
 import prepare_ready as ready
-from prepare_outer import ORDER, extend
+from prepare_outer import ROOT_MODULE, extend
 from check_revision_pair import check_pair, source_identity
 from prepare import materialize_current
 from prepare_revision_call import BASE, PARENT, prepare_call
@@ -49,7 +49,7 @@ def main():
         materialize_current(linked, revision, identity)
         ready.prepare(project, linked, identity, tools)
         files = extend(project, base_pages, parent_pages, outer / 'generated' / MODULE)
-        checker.check(out, project, files, source, module=ORDER, kind='ready-candidate-transaction')
+        checker.check(out, project, files, source, module=ROOT_MODULE, kind='ready-candidate-transaction')
 
 
 if __name__ == '__main__':

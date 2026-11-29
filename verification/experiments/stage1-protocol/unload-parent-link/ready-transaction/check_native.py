@@ -1,4 +1,4 @@
-"""Run the same real journal tests on the candidate and three compiled controls."""
+"""Run the same real journal tests on the candidate and compiled controls."""
 import argparse
 import hashlib
 import os
@@ -13,8 +13,11 @@ sys.path.insert(0, str(HERE.parent))
 from revision_capture import REVISION_SOURCE, REVISION_SOURCE_SHA256
 
 TESTS = ('negative_clock_precedes_the_world_read', 'successful_read_returns_the_filled_candidate',
-         'final_identity_error_precedes_commit', 'commit_error_discards_the_candidate')
+         'final_identity_error_precedes_commit', 'commit_error_discards_the_candidate',
+         'historical_lookup_and_current_entry_are_distinct', 'equal_versions_select_the_first_full_entry')
 CONTROLS = {
+    'use-hit-entry': {TESTS[4]: 'the current entry must come from the version scan'},
+    'use-last-version': {TESTS[5]: 'the first full entry at the requested version must win'},
     'return-base': {TESTS[1]: 'the reader must return the filled candidate'},
     'omit-final-identity': {TESTS[2]: 'final identity rejection must reach the reader',
                             TESTS[3]: 'assertion `left == right` failed'},
@@ -30,6 +33,14 @@ def once(text, before, after):
 
 
 def variant(text, name):
+    if name == 'use-last-version':
+        return once(text, 'for entry in entries {\n        if entry.intent.accepted_version == version',
+                    'for entry in entries.iter().rev() {\n        if entry.intent.accepted_version == version')
+    if name == 'use-hit-entry':
+        text = once(text, 'let (s, _) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;',
+                    'let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;')
+        return once(text, 'let current_entry = first_entry_at_version(&session.entries, session.current_version)',
+                    'let current_entry = session.entries.get(e)')
     first = text.index('    pub(crate) fn lifecycle_ready_candidate<')
     end = text.index('    pub(crate) fn finish_lifecycle_ready<', first)
     body = text[first:end]
@@ -70,7 +81,8 @@ def main():
     if (body != original.decode()) != (args.variant != 'correct'):
         raise ValueError('expected a change only for a control')
     tests = snapshot.parent / 'tests.rs'
-    tests.write_text(once(tests.read_text(), 'fn running(path: &Path)', 'pub(super) fn running(path: &Path)'))
+    helpers = once(tests.read_text(), '\nfn running(path: &Path)', '\npub(super) fn running(path: &Path)')
+    tests.write_text(once(helpers, '\nfn unload()', '\npub(super) fn unload()'))
     relative = os.path.relpath(src / area / 'native-transaction.rs.in', snapshot.parent)
     snapshot.write_text(body + f'\n#[cfg(test)]\n#[path = "{relative}"]\nmod proof_ready_transaction;\n')
     env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(out), CARGO_BUILD_BUILD_DIR=str(out / 'build'))
