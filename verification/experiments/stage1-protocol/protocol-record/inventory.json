@@ -841,7 +841,7 @@
     "sandbox-host-service/src/data_gateway/drain.rs": "6a2d0b035e53b18c9e31e9f3e40f71864fa1185c210734870dc646caaebef9ae",
     "sandbox-host-service/src/data_gateway/drain/test_gate.rs": "f6411c3e8b1d2be46003c5077225aa9f7a86026ce6a0a4877b9b95c2b55d1f92",
     "sandbox-host-service/src/data_gateway/port_tests.rs": "a14a54aac7011e06a9aa047ec1cc996201938fc676912a000243e250ed19c8d4",
-    "sandbox-host-service/src/data_gateway/port_tests/unload.rs": "755e5003d5430533ffbfaf1a2b2c4cca96bdb9c326b8b5e14fa849a432f0c339",
+    "sandbox-host-service/src/data_gateway/port_tests/unload.rs": "097a60d4706701c0b4d4a5d6091fc8a0ab3f76e29c3892427dd667ec518d859e",
     "sandbox-host-service/src/data_gateway/port_tests/unload/debug_busy.rs": "f0e346d16a500276d7900b9a9aaaaf14cbd36d015eed98298f325034a0ff4fc0",
     "sandbox-host-service/src/data_gateway/relay_stdio.rs": "7c68e02a4a8e70234831ad1a78779073ed319d2fd5b0c98bf5232d8d9159f34f",
     "sandbox-host-service/src/data_gateway/sdk_tests.rs": "4dbe25cd409484c480951c8e519aaa0632ee99d83becb28ad1d2f1b1f6c390e7",
