@@ -11,8 +11,13 @@
 | `create_unload_selects_create` | 原 Create、Unload 正例 |
 | `unload_alone_needs_lineage` | 单条 Unload 的封套通过、历史拒绝 |
 | `validated_lookup_has_origin` | 将原收件校验、全文查找、状态读取和来源选择连接到同一收件值和索引 |
+| `loaded_lookup_selects_execution` | 原 `load_using` 读出收件箱且全文命中 Unload 时，原 `current_execution_origin` 返回该会话最后一个 Create 或 Resume，派生的 `Clone` 返回其完整 intent |
+| `concrete_create_witness`、`concrete_unload_alone` | 真实选择函数分别返回原 Create 和空值。孤立 Unload 的封套合法，执行历史校验拒绝 |
+| `stale_unload_can_select_later_resume` | 在执行历史合法的非终态会话里，原查找仍命中旧 Unload；原状态给出 `current = false`，选择函数已返回随后尚未绑定本地操作的完整 Resume |
 
-沿用 V0 字符串字节检查的 `FullGraphicContract` 和配置的 `Representable` 前提。退役、终局、续约与 Unload 使用原生成函数的编码参数。接纳前关闭、当前且非终态、复制所选 intent、同一事务中的两次身份检查及提交成功，需在 `ControllerJournal::lifecycle_unload_before_admission_origin` 的调用处另证。从观察请求到实际 VM 状态由执行侧提供。认证上下文的外部来源由 V7 提供。[依赖合同](../../../../docs/formal/dependencies.md) · [原查询](../../../../controller-service/src/controller/lifecycle_inbox/unload_resolution.rs)
+读回定理从原生成函数 `load_using` 的成功结果推出解码和收件校验成功。在同一份收件箱上连接全文查找、状态、真实选择和复制。V0 提供 `FullGraphicContract`。读取及编解码使用 `InboxLoadEffects` 的逐操作结果，`DecodedStringsRepresentable` 只约束成功解码所得配置。退役、终局、续约与 Unload 使用原生成函数的编码参数。原查询如何使用接纳前关闭、当前且非终态三个条件，如何在同一事务的两次身份检查之间计算候选值并仅在提交成功后返回，仍需在调用处证明。V7 提供认证上下文来源，执行侧提供实际 Ready 观察。[依赖合同](../../../../docs/formal/dependencies.md) · [原查询](../../../../controller-service/src/controller/lifecycle_inbox/unload_resolution.rs)
+
+选择函数复用首次 Unload 已登记的抽取。物化时核对生成文件标出的三份完整 Rust 源码、五个值类型的构造子及所有字段；还原既有视图的导入和命名空间后，整个函数文件与原抽取逐字节相同。原选择证明和算术支撑页直接进入同一工程。新增定理只引用这一份 Session、Entry 和 intent 类型。[原抽取及视图](../unload-base-provenance/README.md) · [原选择合同](../inbox-origin-selection/README.md)
 
 ## 复现
 
@@ -29,4 +34,4 @@ bash scripts/python-entry.sh "$pkg/formal.py" --prepare-only --output "$PREPARED
 bash scripts/python-entry.sh "$pkg/formal.py" --lock "$PROOF_LOCK" --output "$EVIDENCE"
 ```
 
-公共登记候选把这两页接入原 `v3-transaction-source` 的事务项目，在原抽取一致性核对后扩展其构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“已解码收件校验成功且全文匹配 Unload 时，同一会话存在最后一个完整执行来源”。原查询的四个 SQLite 回归用例单独交 ning。[登记候选](registration-candidate.patch) · [原生测试 PR](https://github.com/VeriInfra-Lab/sandproof/pull/1134)
+公共登记候选把读回及其导入的证明接入原 `v3-transaction-source` 事务项目，在原抽取一致性核对后扩展构建根和物理页检查，复用同一批次及原生凭据。主控组合时需连同输入清单、总审计和覆盖记录一起验收。覆盖记录候选范围为“参数化收件读取成功且全文匹配 Unload 时，原选择函数返回同会话最后一个完整执行来源，复制保留完整 intent”。原查询的四个 SQLite 回归用例单独交 ning。[登记候选](registration-candidate.patch) · [原生测试 PR](https://github.com/VeriInfra-Lab/sandproof/pull/1134)
