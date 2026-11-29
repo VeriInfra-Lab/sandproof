@@ -20,17 +20,20 @@ from tools.proof_batch import closure
 from tools.proof_native_suite import load
 
 PAGES = Path('SandboxModel/Lifecycle/Protocol')
-MODULE = 'SandboxModel.Lifecycle.Protocol.ValidatedInboxOrigin'
-SEED = str(PAGES / 'ValidatedInboxOrigin.lean')
+MODULE = 'SandboxModel.Lifecycle.Protocol.LoadedOrigin'
+SEED = str(PAGES / 'LoadedOrigin.lean')
 AUDITS = {
     'ValidatedOrigin': ('validated_unload_has_last_origin', 'selector_returns_last_origin',
                         'create_unload_selects_create', 'unload_alone_needs_lineage'),
     'ValidatedInboxOrigin': ('validated_lookup_has_origin',),
+    'LoadedOrigin': ('loaded_lookup_selects_execution', 'concrete_create_witness', 'concrete_unload_alone',
+                     'stale_unload_can_select_later_resume'),
 }
 
 
 def add_pages(project):
     """Extend the existing transaction view; use its original generated declarations."""
+    load('concrete_origin_selector', HERE / 'selector.py').install(project, PAGES)
     extras = {'InboxAppendValues': HERE.parent / 'inbox-append',
               'InboxOriginModel': HERE.parent / 'inbox-origin-selection',
               **dict.fromkeys(AUDITS, HERE)}
