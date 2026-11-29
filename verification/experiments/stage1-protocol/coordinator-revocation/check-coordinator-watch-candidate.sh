@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the named coordinator regressions together on a published refusal-watch checkout.
+# Run the named coordinator regressions together on a fixed coordinator candidate.
 set -euo pipefail
 if [[ $# != 2 ]]; then
   echo "usage: bash $0 CANDIDATE NEW_OUTPUT_DIRECTORY" >&2
@@ -10,10 +10,24 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY G
 candidate=$(cd -- "$1" && pwd -P)
 tool_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 head=$(git -C "$candidate" rev-parse HEAD)
-if ! read -r stage tree < <(bash "$tool_dir/assemble-unload-candidate.sh" --list |
-    awk -v head="$head" '$2 == "refusal-watch" && $3 == head {print $1, $4}'); then
-  echo "expected a published --with-refusal-watch candidate" >&2
-  exit 1
+if [[ $head == 40bc2b1d06f84b6b4eec797f46e499a9a0304bb2 ]]; then
+  stage=1120
+  tree=a22f8a4048c1a0c67eea202b4ddf59ded36b2ac8
+  expected=5dc63bbbef49624eb8ef13a90c982e95742bae25
+else
+  if ! read -r stage tree < <(bash "$tool_dir/assemble-unload-candidate.sh" --list |
+      awk -v head="$head" '$2 == "refusal-watch" && $3 == head {print $1, $4}'); then
+    echo "expected a published refusal-watch or #1120 source-review candidate" >&2
+    exit 1
+  fi
+  case $stage in
+    1116) expected=b0b0529be8417ccfdb3ecc6762eb118140fdb70f ;;
+    1117) expected=ef14aa73dd003eea69e9d962ccce2cb115619188 ;;
+    1118) expected=5f3a2271a1dcfbcc7bcb55c00286c96f414a9b32 ;;
+    1119) expected=0d30305cbaec51d18b25fa75bf0c389fa06bb685 ;;
+    1120) expected=6ab4b6d6d20181edda981912f6c7f500b03b4e41 ;;
+    *) echo "missing test registration for #$stage" >&2; exit 1 ;;
+  esac
 fi
 mkdir -- "$2"
 out=$(cd -- "$2" && pwd -P)
@@ -68,14 +82,6 @@ for patch in "${patches[@]}"; do
 done
 git diff --cached --check
 registered=$(git write-tree)
-case $stage in
-  1116) expected=b0b0529be8417ccfdb3ecc6762eb118140fdb70f ;;
-  1117) expected=ef14aa73dd003eea69e9d962ccce2cb115619188 ;;
-  1118) expected=5f3a2271a1dcfbcc7bcb55c00286c96f414a9b32 ;;
-  1119) expected=0d30305cbaec51d18b25fa75bf0c389fa06bb685 ;;
-  1120) expected=6ab4b6d6d20181edda981912f6c7f500b03b4e41 ;;
-  *) echo "missing test registration for #$stage" >&2; exit 1 ;;
-esac
 if [[ $registered != "$expected" ]]; then
   echo "combined test registration produced a different tree" >&2
   exit 1

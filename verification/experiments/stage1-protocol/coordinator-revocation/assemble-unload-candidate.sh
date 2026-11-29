@@ -118,6 +118,8 @@ case $through in
 esac
 
 # Leave a partially assembled checkout available for inspection on failure.
+# The native suite checks directory ownership and write permissions before building.
+umask 077
 mkdir -- "$destination"
 cd -- "$destination"
 # Ignore caller repository state when invoked from a worktree or a Git hook.
