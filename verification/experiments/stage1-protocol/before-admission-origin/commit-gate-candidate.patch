@@ -1,0 +1,21 @@
+diff --git a/controller-service/src/application/coordinator/lifecycle_continue.rs b/controller-service/src/application/coordinator/lifecycle_continue.rs
+--- a/controller-service/src/application/coordinator/lifecycle_continue.rs
++++ b/controller-service/src/application/coordinator/lifecycle_continue.rs
+@@ -264,3 +264,7 @@
+         Ok(Some(true))
+     }
+ }
++
++#[cfg(test)]
++#[path = "../../../../verification/experiments/stage1-protocol/before-admission-origin/app_test_access.rs"]
++mod before_admission_test_access;
+diff --git a/verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs b/verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs
+--- a/verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs
++++ b/verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs
+@@ -129,3 +129,6 @@
+         Err(JournalError::Conflict)
+     ));
+ }
++
++#[path = "native_commit.rs"]
++mod commit_gate;

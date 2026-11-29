@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 1 ]]; then
-    echo "usage: bash check-native.sh NEW_OUTPUT_DIRECTORY" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != commit-gate ) ]]; then
+    echo "usage: bash check-native.sh NEW_OUTPUT_DIRECTORY [commit-gate]" >&2
     exit 2
 fi
 umask 077
@@ -28,10 +28,25 @@ cases=(
     "$prefix::before_admission_query_skips_a_current_after_capture_result"
     "$prefix::before_admission_query_reports_world_and_missing_inbox_before_bad_envelope"
 )
+features=()
+if [[ ${2:-} == commit-gate ]]; then
+    git apply --check "$area/commit-gate-candidate.patch"
+    git apply "$area/commit-gate-candidate.patch"
+    git apply --reverse --check "$area/commit-gate-candidate.patch"
+    features=(--features rusqlite/hooks)
+    cases=(
+        "$prefix::commit_gate::query_propagates_final_identity_and_commit_errors_for_both_outcomes"
+        "$prefix::commit_gate::coordinator_stops_before_observation_on_none_and_late_query_failure"
+        "$prefix::commit_gate::full_intent_conflict_precedes_final_identity_commit_and_observation"
+    )
+fi
 export CARGO_BUILD_BUILD_DIR="$output/build"
-cargo --config scripts/check-profiles.toml test --locked --offline \
-    --target-dir "$output/target" -p sandproof-controller-service --lib \
-    -- --exact --test-threads=1 "${cases[@]}" 2>&1 | tee "$output/test.log"
+if ! cargo --config scripts/check-profiles.toml test --locked --offline \
+    --target-dir "$output/target" -p sandproof-controller-service "${features[@]}" --lib \
+    -- --exact --test-threads=1 "${cases[@]}" 2>"$output/cargo.stderr" | tee "$output/test.log"; then
+    cat "$output/cargo.stderr" >&2
+    exit 1
+fi
 for test_name in "${cases[@]}"; do
     grep -Fxq "test $test_name ... ok" "$output/test.log"
 done
