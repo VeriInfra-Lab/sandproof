@@ -1,0 +1,26 @@
+diff --git a/verification/experiments/stage1-protocol/inbox-entry-validation/inventory.json b/verification/experiments/stage1-protocol/inbox-entry-validation/inventory.json
+index 18c4bcb3..14b213d2 100644
+--- a/verification/experiments/stage1-protocol/inbox-entry-validation/inventory.json
++++ b/verification/experiments/stage1-protocol/inbox-entry-validation/inventory.json
+@@ -156,7 +156,7 @@
+     "controller-service/src/template_registry/state/tests.rs": "4ae3c8c1585f1196059c3053b17204d56b50eaba306a76516314e9a0649e3c11",
+     "controller-service/src/application/coordinator/lifecycle_unload.rs": "43637bd1f494d159d527a9fa91ad3e581fdaf892038eb6577ef775410cc2f89f",
+     "controller-service/src/application/coordinator/physical_storage.rs": "c151aeb9fa668b54bc4e40390ae448178c8612be3d5894a4c3ae40aee173e1d6",
+-    "controller-service/src/application/coordinator/lifecycle_intent.rs": "2277e296f74dfaa340423bdc5b62427e32f42e2a6d354045b6227e36c832d5dd",
++    "controller-service/src/application/coordinator/lifecycle_intent.rs": "ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897",
+     "controller-service/src/application/coordinator/template_commands.rs": "db7288cc67fffbeba3f15f0d286cc3436c244ffc5b7cc6a39824e1ffd0dab901",
+     "controller-service/src/application/coordinator/data_access.rs": "ecd49e57f260934b9e03a00a0de610df42714e27d1d1a4ac42ce782dcb6913e1",
+     "controller-service/src/application/coordinator/recovery.rs": "ce6878321cfe02f614dcf2f1e3edb48b8dcdff8f431fca357a439a64a26ff0fe",
+diff --git a/verification/stage1-protocol-inputs.sha256 b/verification/stage1-protocol-inputs.sha256
+index 7d856f5d..0cad196b 100644
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -425,7 +425,7 @@ c80c2d624a776647486d8341377d7ac0613f01d073dd53aab8039d29dcf81381  verification/e
+ a5e134743bf3390509d831c29d9a6d52ad2215b8b0246929ab0fa9e80b8db8e3  verification/experiments/stage1-protocol/inbox-entry-validation/callback_tests.rs
+ 6b26bed461783becd5b9272ba445e59b50ec0807f3f03e6f9241d8b8c36a9e5c  verification/experiments/stage1-protocol/inbox-entry-validation/formal.py
+ e12aedebf23f3a5e0bd05b749751ef75bf8a55c0afa4293ea5da8741f30d38e0  verification/experiments/stage1-protocol/inbox-entry-validation/generic-root.rs.in
+-46bcbc7d223277b8744de36b6ff653b53083d38da37ca2e866b8205a62b64da4  verification/experiments/stage1-protocol/inbox-entry-validation/inventory.json
++ba220a53921f7c6df3ccc133bd3ab76875c0ab1fe1b28249d63db9afdd6e7968  verification/experiments/stage1-protocol/inbox-entry-validation/inventory.json
+ a986b3ad59c4903f37b99c844df477f56dc02ed6c1fc12d265e737785d74e3ce  verification/experiments/stage1-protocol/inbox-entry-validation/library-sources.json
+ 539156a0dc700e4a1778f95923d52afef8dda06a345b2e2eb30c6bac03eeb2fe  verification/experiments/stage1-protocol/inbox-entry-validation/library_binding.py
+ 836c7d0fd900840bde4f9b49fb7ab6f4a3bbfdc8d0b369efd0c72ebef0f9bfb5  verification/experiments/stage1-protocol/inbox-entry-validation/native.py
