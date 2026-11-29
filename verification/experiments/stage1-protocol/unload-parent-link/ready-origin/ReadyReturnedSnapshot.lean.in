@@ -45,6 +45,81 @@ private theorem checked_revision (row : I64)
       base_snapshot.closure_3.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorJournalError.call_once] at mapped
   exact ⟨valid, mapped.symm⟩
 
+/-- The two operations for which the base reader may produce a Ready candidate. -/
+def SupportsBaseRead (op : sandproof_protocol.lifecycle.request.LifecycleOperation) : Prop :=
+  match op with
+  | .Create .. | .Resume .. => True
+  | _ => False
+
+/-- Probe material immediately before the separate Rust fill step. -/
+def Unfilled (candidate : ReadyCandidate) : Prop :=
+  candidate.actions.val = [] ∧ candidate.receipts.val = [] ∧
+    candidate.continuation = none ∧ candidate.source = none ∧ candidate.credential = none ∧
+    candidate.options = none ∧ candidate.ready_fact = none
+
+private def EveryReturn (post : ReadyCandidate → Prop)
+    (action : Result (core.result.Result ReadyCandidate JournalError)) : Prop :=
+  ∀ candidate, action = .ok (.Ok candidate) → post candidate
+
+omit ops in
+private theorem bind_returns {α : Type} {post : ReadyCandidate → Prop} (action : Result α)
+    (next : α → Result (core.result.Result ReadyCandidate JournalError))
+    (rest : ∀ value, EveryReturn post (next value)) : EveryReturn post (action >>= next) := by
+  intro candidate returned
+  obtain ⟨value, _, success⟩ := successful_bind _ _ _ returned
+  exact rest value candidate success
+
+omit ops in
+private theorem residual_returns {γ : Type} (post : ReadyCandidate → Prop)
+    (convert : core.convert.From JournalError γ) (residual : core.result.Result core.convert.Infallible γ) :
+    EveryReturn post (core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
+      ReadyCandidate convert residual) := by
+  intro candidate returned
+  exact False.elim (residual_ne _ _ _ returned)
+
+omit ops in
+private theorem error_returns (post : ReadyCandidate → Prop) (error : JournalError) :
+    EveryReturn post (.ok (.Err error)) := by
+  intro candidate impossible
+  simp at impossible
+
+omit ops in
+private theorem value_returns (post : ReadyCandidate → Prop) (candidate : ReadyCandidate)
+    (holds : post candidate) : EveryReturn post (.ok (.Ok candidate)) := by
+  intro other returned
+  simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at returned
+  exact returned ▸ holds
+
+/-- The original reader can only return a base candidate for an input Create or Resume.
+Its seven probe-material fields start empty on every successful path. -/
+theorem successful_base_probe_inputs (candidate : ReadyCandidate)
+    (returned : base_snapshot tx ns world intent ctx = .ok (.Ok candidate)) :
+    SupportsBaseRead intent.request.operation ∧ Unfilled candidate := by
+  suffices allReturns : EveryReturn (fun c => SupportsBaseRead intent.request.operation ∧ Unfilled c)
+      (base_snapshot tx ns world intent ctx) from allReturns candidate returned
+  cases op : intent.request.operation <;> simp only [base_snapshot, op, SupportsBaseRead]
+  all_goals
+    repeat' first
+      | exact residual_returns _ _ _
+      | exact error_returns _ _
+      | exact value_returns _ _ ⟨True.intro, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      | (apply bind_returns; intro value)
+      | split
+
+/-- A full lookup hit precedes the operation check. The hit indices need not be valid
+for this rejection; the session row and later readers have not been used. -/
+theorem unsupported_after_hit (db : controller.lifecycle_inbox.model.Inbox)
+    (conn : rusqlite.Connection) (s e : Usize)
+    (deref : ops.deref tx = .ok conn) (loaded : ops.loadInbox conn = .ok (.Ok (some db)))
+    (accepted : ops.authenticate db intent ctx = .ok (.Ok ()))
+    (found : ops.findIntent db intent = .ok (.Ok (some (s, e))))
+    (unsupported : ¬ SupportsBaseRead intent.request.operation) :
+    base_snapshot tx ns world intent ctx = .ok (.Err .UnsupportedInput) := by
+  cases op : intent.request.operation <;> simp [SupportsBaseRead, op] at unsupported
+  all_goals simp [base_snapshot, deref, loaded, accepted, found, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, op]
+
+
 /-- The observations required by a returned candidate, using the connection and
 local sandbox selected by this call. The SQL statement and column callback are
 the ones in the original revision query. -/
@@ -278,6 +353,8 @@ theorem distinct_return_witnesses (eqCtx : PContext = AuthenticatedCenterContext
 
 end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
 
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.successful_base_probe_inputs
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.unsupported_after_hit
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.successful_snapshot
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.selected_snapshot
 #audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.loaded_snapshot_returns

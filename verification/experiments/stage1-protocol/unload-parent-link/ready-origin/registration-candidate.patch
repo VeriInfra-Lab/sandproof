@@ -5,7 +5,7 @@
 -AUDIT_TEMPLATE_COUNT = 683
 -AUDIT_DECLARATION_COUNT = 2975
 +AUDIT_TEMPLATE_COUNT = 687
-+AUDIT_DECLARATION_COUNT = 2994
++AUDIT_DECLARATION_COUNT = 2996
 
 --- a/verification/experiments/stage1-protocol/unload_audits.py
 +++ b/verification/experiments/stage1-protocol/unload_audits.py
