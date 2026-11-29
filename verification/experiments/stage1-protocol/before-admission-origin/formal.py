@@ -89,11 +89,15 @@ def revision():
     return dict(commit=commit, tree=tree)
 
 
-def check(output, project, files, source):
+def check(output, project, files, source, *, module=MODULE, kind='decoded-inbox-unload-origin'):
     if os.environ.get('SANDPROOF_ACCEPTANCE_ROLE') != 'formal':
         raise ValueError('formal proof host required')
     tool_root = Path(os.environ.get('SANDPROOF_PROOF_TOOL_ROOT', ROOT / '.tools')).resolve(strict=True)
-    (project / '.tools').symlink_to(tool_root, target_is_directory=True)
+    tools = project / '.tools'
+    if not tools.exists():
+        tools.symlink_to(tool_root, target_is_directory=True)
+    if not tools.samefile(tool_root):
+        raise ValueError('unexpected proof tool installation')
     (project / 'artifacts').mkdir()
     records = []
 
@@ -106,7 +110,7 @@ def check(output, project, files, source):
 
     with contextlib.chdir(project):
         check_packages()
-        command(project, output, 'build', ['lake', 'build', MODULE])
+        command(project, output, 'build', ['lake', 'build', module])
         formal = load('protocol_origin_formal', HERE.parent / 'formal.py')
         actual = formal.actual_files(project, list(files), output, os.environ, command)
         if actual['files'] != files:
@@ -116,7 +120,7 @@ def check(output, project, files, source):
         check_packages()
     if revision() != source:
         raise ValueError('source revision changed during checking')
-    write_json(output / 'checked.json', dict(kind='decoded-inbox-unload-origin',
+    write_json(output / 'checked.json', dict(kind=kind,
                source=source, actual=actual, commands=records))
 
 
