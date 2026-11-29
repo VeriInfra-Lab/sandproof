@@ -116,7 +116,7 @@ fn integer_overflow_panics() {
         workflow = (root / '.github/workflows/rust-ci.yml').read_text()
         self.assertNotIn('pull_request:', workflow)
         self.assertNotIn('pull_request_target:', workflow)
-        self.assertIn('branches: [main, test]', workflow)
+        self.assertIn('  push:\n    branches: [main]\n', workflow)
         self.assertIn('workflow_dispatch:', workflow)
         self.assertIn('bash scripts/check-function.sh', workflow)
 
