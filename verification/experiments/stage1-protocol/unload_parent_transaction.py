@@ -9,7 +9,7 @@ import sys
 import tarfile
 
 from unload_audit_driver import HERE, ROOT, command, digest, load, native_case, write_json
-from unload_audits import PARENT_LABEL, check_parent_audits
+from unload_audits import PARENT_LABEL, check_parent_audits, journal_component, started_header
 
 
 LABEL = PARENT_LABEL
@@ -202,6 +202,12 @@ def run_formal(output, result, identity, receipt_path, native_archive, native_ma
             expected_roots = [root]
         if roots != expected_roots or source != identity['head']:
             raise ValueError('wrong materialized root or commit: ' + case)
+        if case == 'begin':
+            joint = started_header(ROOT)
+            files = joint.materialize(ROOT, project, files)
+            public = journal_component(ROOT, 'public_begin')
+            files, result['public_record_begin'] = public.prepare(ROOT, project, folder, files, tools.parent, identity['head'])
+            roots = [*roots, joint.MODULE, public.MODULE]
         if any(digest(project / name) != checksum for name, checksum in files.items()):
             raise ValueError('materialized proof differs from its checked inputs')
         shutil.copyfile(ROOT/'tools/proof_services.py', project/'tools/proof_services.py')

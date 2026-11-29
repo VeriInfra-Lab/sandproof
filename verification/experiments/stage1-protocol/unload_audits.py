@@ -31,10 +31,24 @@ PACKAGES = {
 }
 
 
+def journal_component(root, name):
+    path = root / HERE / 'coordinator-revocation' / (name+'.py')
+    spec = importlib.util.spec_from_file_location('stage1_'+name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def started_header(root):
+    return journal_component(root, 'journal_started')
+
+
 def check_parent_audits(root, result, folder):
     if result.get('kind') != PARENT_LABEL or tuple(result.get('cases', {})) != PARENT_CASES:
         raise ValueError('missing actual parent transaction formal cases')
     package = root / HERE / 'unload-parent-link'
+    started_header(root).check_page(root, result['cases']['begin'])
+    journal_component(root, 'public_begin').check_page(root, result['cases']['begin'])
     common = PARENT_AUDIT_INPUTS['begin']
     for case, actual in result['cases'].items():
         if case == 'parent-link':
