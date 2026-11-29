@@ -296,6 +296,12 @@ cargo --config scripts/check-profiles.toml test --locked --offline -p sandproof-
 
 后三个读取器有内部依赖。先验收 `standard-blob`，再处理读取其清单的 `standard-digest`，最后处理同时读取前两份清单的 `standard-save-digest`。
 
+### Destroy 先于 Create 到达
+
+若同一次公开 BEGIN 载入的收件箱没有该操作键，也没有该会话，已认证的 Destroy 按原 `freshDecision` 的顺序处理。释放守卫无需读取 World。退役身份、槽位或窗口不符时返回 `Conflict`，随后检查的会话数或槽位占用可返回 `MaintenanceCapacity`。拒绝保留原收件箱及故障钩子状态，协调器选择 `None`。[判定与公开拒绝](public-begin/DestroyFirstSession.lean.in)
+
+准入时追加一行终态会话，首条目保留完整 intent，当前版本等于接受版本，本地绑定和本地操作号均为空。原 `attach_destroy` 因此跳过终止及操作查询。原保存函数接收本次载入的 holder 和完整新收件箱。保存成功后，公开 journal 在该次保存交回的父事务提交成功时且仅在此时返回该墓碑，协调器选择 `None`。提交错误保留原负载，提交状态不确定时选择广播。SQLite 重开及重放的开发对照见候选补丁，物理耐久、网关投递和实机验收分别由 V5、V7 和 ning 提供。[证明](public-begin/DestroyFirstSession.lean.in) · [原生验收候选](destroy-first-session-native-candidate.patch)
+
 ## 复验与登记候选
 
 在证明机干净候选上使用固定工具和现有重锁，给出新的私有输出目录。
