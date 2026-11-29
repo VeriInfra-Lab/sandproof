@@ -1,0 +1,86 @@
+import SandproofNativeReadiness.Types
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.Phase .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.PhaseDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.Phase Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.Phase.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.Protocol .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.ProtocolDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.Protocol Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.Protocol.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.NetworkPolicy .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.NetworkPolicyDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.NetworkPolicy Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.NetworkPolicy.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.FailureKind .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.FailureKindDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.FailureKind Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.FailureKind.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.OperationKind .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.OperationKindDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.OperationKind Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.OperationKind.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.OperationStatus .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.OperationStatusDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.OperationStatus Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.OperationStatus.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofNativeReadinessRust.sandbox_controller_core.model.Command .Isize none)
+  match commands with
+  | definition :: _ => Lean.Elab.Command.elabCommand definition
+  | [] => throwError "fixed discriminator helper did not generate its definition"
+
+instance SandproofNativeReadinessRust.CommandDiscriminant :
+    Aeneas.Std.Discriminant SandproofNativeReadinessRust.sandbox_controller_core.model.Command Aeneas.Std.Isize where
+  read_discriminant := SandproofNativeReadinessRust.sandbox_controller_core.model.Command.read_discriminant
+

@@ -168,21 +168,15 @@ def native_files(capture, ir, variant, scratch, aeneas):
     return files
 
 
-def materialize(parent, native, ir, variant, output, packages, lean_mcp, aeneas):
-    output.mkdir(mode=0o700)
-    files, parent_sources = parent_files(parent)
-    files.update(native_files(native, ir, variant, output/'native-inputs', aeneas))
-    for stem in ('CompletionBinding', ROOTS[variant]):
-        files[stem + '.lean'] = (HERE/(stem + '.lean.in')).read_bytes()
+def write_project(project, files, root, package, packages, lean_mcp):
     expected = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
-    project = output/'project'
     project.mkdir()
     for name, data in files.items():
         dest = project/name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
     heads = sorted({name.split('/')[0].removesuffix('.lean') for name in files})
-    lake = ('name = "unload-native-completion"\n\n[[require]]\nname = "aeneas"\n'
+    lake = (f'name = "{package}"\n\n[[require]]\nname = "aeneas"\n'
             'git = { url = "https://github.com/AeneasVerif/aeneas", subDir = "backends/lean" }\n'
             f'rev = "{PIN}"\n')
     (project/'lakefile.toml').write_text(lake + ''.join(f'\n[[lean_lib]]\nname = "{h}"\n' for h in heads))
@@ -194,8 +188,19 @@ def materialize(parent, native, ir, variant, output, packages, lean_mcp, aeneas)
     (project/'.tools/lean-mcp').symlink_to(lean_mcp.resolve(strict=True))
     (project/'.lake').mkdir()
     (project/'.lake/packages').symlink_to(packages.resolve(strict=True))
-    if closure(project, [ROOTS[variant]+'.lean'], active_view='lakefile.toml') != expected:
+    if closure(project, [root+'.lean'], active_view='lakefile.toml') != expected:
         raise ValueError('unexpected composed import closure')
+    return expected
+
+
+def materialize(parent, native, ir, variant, output, packages, lean_mcp, aeneas):
+    output.mkdir(mode=0o700)
+    files, parent_sources = parent_files(parent)
+    files.update(native_files(native, ir, variant, output/'native-inputs', aeneas))
+    for stem in ('CompletionBinding', ROOTS[variant]):
+        files[stem + '.lean'] = (HERE/(stem + '.lean.in')).read_bytes()
+    project = output/'project'
+    expected = write_project(project, files, ROOTS[variant], 'unload-native-completion', packages, lean_mcp)
     write_json(output/'inputs.json', dict(files=expected, parent_rust=parent_sources, variant=variant))
     return project, expected
 

@@ -1,0 +1,41 @@
+{
+  "edits": [
+    {
+      "offset": 4041,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::Phase\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::Phase\"]\n"
+    },
+    {
+      "offset": 6039,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::Protocol\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::Protocol\"]\n"
+    },
+    {
+      "offset": 7363,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::model::NetworkPolicy\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::model::NetworkPolicy\"]\n"
+    },
+    {
+      "offset": 8115,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::FailureKind\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::FailureKind\"]\n"
+    },
+    {
+      "offset": 8864,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::model::OperationKind\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::model::OperationKind\"]\n"
+    },
+    {
+      "offset": 9476,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::model::OperationStatus\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::model::OperationStatus\"]\n"
+    },
+    {
+      "offset": 10790,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::Command\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::Command\"]\n"
+    }
+  ],
+  "isolated_sha256": "6b5b0c612f596aefe7ec75c7b3d93bc2523222a942c8b21df193b574eb9d5a5c",
+  "raw_sha256": "a148fdd9cff374ae850ab8eef6f61ccdf7e4edf74cf11fb9cf112980a46dd060"
+}

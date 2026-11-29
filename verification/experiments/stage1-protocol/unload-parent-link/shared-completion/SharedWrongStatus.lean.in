@@ -1,0 +1,31 @@
+import StartupProviders
+import ParentErrors
+import SandboxModel.Lifecycle.Protocol.NativeCompletionWrongStatus
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+open UnloadFirstObservation.Parent Errors
+
+open NativeReadiness (pendingSnapshot sampleBinding)
+
+/-- One concrete Pending snapshot refutes the unchanged universal port contract
+under the same startup, stored-options and source readers. -/
+theorem wrong_pending (v : Views) (p : Providers v) :
+    letI : Representations := shared v
+    (combined v p).hasCompletedOriginalExecution (parentSnapshot v pendingSnapshot) (parentBinding v sampleBinding) =
+      .ok true := by
+  change NativeReadiness.run (snapshot v (parentSnapshot v pendingSnapshot))
+    (binding v (parentBinding v sampleBinding)) = _
+  rw [(snapshot_roundtrips v).1, (binding_roundtrips v).1]
+  exact NativeReadiness.wrong_status_accepts_pending
+
+theorem wrong_refutes_contract (v : Views) (p : Providers v) : ¬ PortContract v p := by
+  intro contract
+  have observed := contract (parentSnapshot v pendingSnapshot) (parentBinding v sampleBinding)
+  rw [wrong_pending, (snapshot_roundtrips v).1, (binding_roundtrips v).1] at observed
+  simp [NativeReadiness.pending_rejected_by_unchanged_spec] at observed
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.wrong_pending
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.wrong_refutes_contract

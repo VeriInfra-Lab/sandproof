@@ -1,0 +1,63 @@
+import LiveParentLink
+import StartupPort
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+open UnloadFirstObservation.Parent
+
+abbrev startupView (v : Views) := startupRepresentations (startupTypes v.startup)
+abbrev baseView (v : Views) := startupParentBase v.parent (startupTypes v.startup)
+
+/-- The original source, startup and stored-options adapters from the parent composition. -/
+structure Providers (v : Views) where
+  parent : @ParentCalls (shared v)
+  encode : @SandproofCreateOptionsEncoded.Operations (encodingRepresentations v.encoding)
+  read : @SandproofUnloadOptionsRead.Operations
+    (@optionsRepresentations (encodingRepresentations v.encoding) v.options)
+  startup : @SandproofUnloadStartupJoint.Operations (startupView v)
+  sourceHost : {E : Type} → @host_contract.HostEvidence (shared v) E →
+    SandproofOriginalSourceRowsRust.host_contract.HostEvidence E
+  sourceCodec : {E : Type} → serde_core.de.DeserializeOwned E →
+    SandproofOriginalSourceRowsRust.controller.capture.OriginalRowCodec Unit E
+  startupHost : {E : Type} → @host_contract.HostEvidence (shared v) E →
+    @SandproofUnloadStartupJoint.host_contract.HostEvidence (startupView v) E
+  startupSerde : {E : Type} → serde_core.de.DeserializeOwned E →
+    SandproofUnloadStartupJoint.serde_core.de.DeserializeOwned E
+
+@[reducible] def withReaders (v : Views) (p : Providers v) (parent : @ParentCalls (shared v)) :
+    @ParentCalls (shared v) :=
+  letI : SandproofCreateOptionsEncoded.Representations := encodingRepresentations v.encoding
+  letI : Representations := shared v
+  letI : SandproofUnloadStartupJoint.Representations := startupView v
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  bindStartupCall (sourceAndOptionsCalls v.encoding (baseView v) v.options (bindLive (baseView v) v.options parent)
+    p.encode p.read p.sourceHost p.sourceCodec)
+    (sharedStartupCarriers v.encoding v.parent v.options (startupTypes v.startup))
+    (sharedStartupErrors v.encoding v.parent v.options (startupTypes v.startup)) p.startupHost p.startupSerde
+
+abbrev combined (v : Views) (p : Providers v) := install v (withReaders v p p.parent)
+
+/-- Installing the original completion body preserves all three bound readers and their adapters. -/
+theorem one_parent (v : Views) (p : Providers v) :
+    combined v p = withReaders v p (install v p.parent) := rfl
+
+/-- #768's full predicate on the very snapshot and local binding consumed by this parent. -/
+def LiveAt (v : Views) (s : ParentNative v) (b : ParentLocal v) (accepted current : U64) (now : I64) : Prop :=
+  letI : SandproofCreateOptionsEncoded.Representations := encodingRepresentations v.encoding
+  SourceLive.Accepts (liveNative (baseView v) v.options s) (liveLocal (baseView v) v.options b) accepted current now
+
+theorem live_checks (v : Views) (p : Providers v) :
+    letI : Representations := shared v
+    ∀ s b accepted current now,
+      ((combined v p).checkLiveNative s b accepted current now = .ok true ↔ LiveAt v s b accepted current now) ∧
+      ((combined v p).checkLiveNative s b accepted current now = .ok false ↔ ¬ LiveAt v s b accepted current now) :=
+  fun _ _ _ _ _ => ⟨SourceLive.accepts_iff _ _ _ _ _, SourceLive.rejects_iff _ _ _ _ _⟩
+
+def PortContract (v : Views) (p : Providers v) : Prop :=
+  letI : Representations := shared v
+  ∀ s b, (combined v p).hasCompletedOriginalExecution s b =
+    .ok (by classical exact decide (NativeReadiness.CompletedOriginal (snapshot v s) (binding v b)))
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.one_parent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.live_checks
