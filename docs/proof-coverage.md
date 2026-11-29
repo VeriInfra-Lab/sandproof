@@ -2,19 +2,36 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
-## 历史 Unload 重放与当前连接的授权撤销（工程修复，尚未证明）
+## 历史 Unload 重放与当前连接的授权撤销
 
 Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。
 控制器持原账本锁记录 Unload 或 Destroy 时，只在返回的操作仍为当前操作时撤销本地数据连接。
 旧请求仍可读回自身的历史状态。提交结果不确定时沿用原撤销行为。
-原账本的重放与状态定理继续适用其已登记的源码；本修复的应用层判断及其与网关撤销信号的连接待证。
-后续证明验收需核对登记的调用源与抽取结果，定向回归只检查实际授权信号的行为。
+原账本的重放与状态定理继续适用其已登记的源码。应用层重构与局部证明由下述独立候选提供。
 
 默认 Stage1 的当前输入登记已对齐 #1056 的合入源码 `d642a5f4`。本次从已有验收取回的
 51 份正确视图原始 LLBC 均未抽取应用层撤销入口或相应源码文件。相关定理的实际入口仍是
 账本状态、入库、读写及各自的调用函数。应用层文件继续作为当前源码快照的一部分核对，
 历史捕获及定理的适用版本保留各自登记。同一生产源码上的定向 Rust 回归另行检查旧 Unload
-重放、当前 Unload 和当前 Destroy 的授权信号。提交结果不确定时的撤销广播仍是应用层待证义务。
+重放、当前 Unload 和当前 Destroy 的授权信号。
+
+LC-G4 的原组件回执绑定提交 `8460ede86b33bf0a06cb450a055f466527f16952`、树
+`fd91309888b7a957393141ca19cd69f2e8c9e273` 的 `stage1-unload-parent-transaction/begin`。
+该回执包括实际 Rust 事务抽取、266 个物化 Lean 文件、926 个不同具名审计、10 个锁定依赖，
+以及逐项移除六个必需审计的拒绝。见[原形式回执交接](https://github.com/VeriInfra-Lab/sandproof/issues/635#issuecomment-7249163840)。
+在 `SandproofActualRecordRust` 下，`ValidatedUnloadMapping.no_action_iff_older` 和
+`UnloadRetainedRoutes.success_none_iff` 将成功后的无动作连到同次读取、全文相同的历史操作和严格落后的接受版本；
+`ValidatedUnloadMapping.target_iff_current` 将定向动作连到同次成功、相等版本及返回的本地映射。
+这些结论沿用 V7 认证与连接绑定、V5 SQLite 事务，以及已登记的 `FileHandle`、`DecodeCalls`、
+`PublicCalls` 和各实际库调用条件。发送边由真实 Charon 父方法核对锁内调用及定向发送或广播；
+网关收到通知后的退出、其他撤销原因及两会话实机场景仍各自需要提供证据。
+
+[A 候选](https://github.com/VeriInfra-Lab/sandproof/pull/1128)保留实际协调器和联合抽取输入。
+[B 候选](https://github.com/VeriInfra-Lab/sandproof/pull/1129)的五项正常 Cargo 用例覆盖真实 SQLite
+重开、双路 watch、普通拒绝、有针对性的重试和提交不确定时广播。其八项验证另外采用了三份
+原测试补丁，绑定独立测试树 `644b605905fa033a7e1de38b734dc4a74ce8a6ea`。
+公共登记增加协调器和 BEGIN 物化的审计入口。最终组合的证明与系统状态以[主交付](https://github.com/VeriInfra-Lab/sandproof/issues/1122)
+中绑定同一候选的原生、抽取、内核和实机回执为准。
 
 本批验收使用默认 Stage1 入口。历史 `create-delivery` 和 `protocol-convergence` 的原冻结表
 分别在 `9c50da7c` 和 `d3004a46` 逐文件匹配；独立 `verify-v3-transaction-source.sh` 的原冻结表
