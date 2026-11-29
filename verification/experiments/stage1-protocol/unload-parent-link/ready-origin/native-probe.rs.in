@@ -115,7 +115,7 @@ fn missing_and_recorded_unload_have_distinct_first_errors() {
         "full lookup must reject the absent Unload first"
     );
     {
-        let app = v3::application(&path, state, true);
+        let app = v3::application(&path, state, false);
         app.record_lifecycle_intent(&intent, &context).unwrap();
     }
     assert!(
