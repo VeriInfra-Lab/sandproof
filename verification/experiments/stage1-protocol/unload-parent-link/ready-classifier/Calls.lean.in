@@ -1,0 +1,35 @@
+class Parent where
+  repr : SandproofUnloadFirstObservation.Representations
+
+@[reducible] instance parentRep [cfg : Parent] : SandproofUnloadFirstObservation.Representations :=
+  { cfg.repr with controller_admission_Lifetime := controller.admission.Lifetime }
+
+class Inputs [Parent] where
+  record : Type
+  ready : Type
+  carriers : Carriers
+
+variable [Parent] [inputs : Inputs]
+@[reducible] instance baseRep : SandproofUnloadBaseSnapshot.Representations :=
+  BaseSnapshotLink.baseRepresentations inputs.record inputs.ready
+
+export SandproofUnloadBaseSnapshot (toStr)
+abbrev core.option.Option.as_ref := @SandproofUnloadFirstObservation.core.option.Option.as_ref
+abbrev core.option.Option.Insts.CoreCmpPartialEqOption.eq :=
+  @SandproofUnloadFirstObservation.core.option.Option.Insts.CoreCmpPartialEqOption.eq
+abbrev core.option.Option.is_some_and := @SandproofStandardRecordRust.core.option.Option.is_some_and
+abbrev core.option.Option.and_then := @SandproofStandardRecordRust.core.option.Option.and_then
+abbrev core.option.Option.map := @SandproofUnloadBaseSnapshot.core.option.Option.map
+
+def sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq
+    (a b : sandproof_protocol.lifecycle.identity.IncarnationId) : Result Bool :=
+  SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq
+    (cast inputs.carriers.incarnation a) (cast inputs.carriers.incarnation b)
+
+def protocolIntent (x : sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) :=
+  toIntent inputs.carriers (BaseSnapshotLink.fromBaseIntent inputs.record inputs.ready x)
+
+def sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent.Insts.CoreCmpPartialEqAcceptedLifecycleIntent.eq
+    (a b : sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) : Result Bool :=
+  SandproofStage1RequestRust.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent.Insts.CoreCmpPartialEqAcceptedLifecycleIntent.eq
+    (protocolIntent a) (protocolIntent b)
