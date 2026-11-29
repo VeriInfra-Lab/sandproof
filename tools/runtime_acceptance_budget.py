@@ -69,7 +69,9 @@ def profile_declaration(native_pools, catalogs, layout, *, registry, service_pea
         if (type(activation_ceiling_bytes) is not int
                 or not 0<activation_ceiling_bytes<=PREPARED_CI_MAX_ACTIVATION_BYTES):
             raise ValueError('explicit prepared CI activation ceiling at most 384 GiB required')
-        if activation_budget(profile)['required_bytes']>activation_ceiling_bytes:
+        aof_bytes = sum(row['redis_aof']['peak_bytes'] for row in profile['service_data']
+                        if 'redis_aof' in row)
+        if activation_budget(profile)['required_bytes'] + aof_bytes > activation_ceiling_bytes:
             raise ValueError('complete dual-service activation exceeds prepared CI ceiling; no quota is reduced')
     return profile
 
@@ -84,6 +86,15 @@ def service_declarations(layout, ids, paths, asset_bytes, redis_receipt, private
             (layout['logs'],0,64*MIB,64),
             *((control,0,paths['host'].stat().st_size+8*MIB,32)
               for control in layout['host_controls']))]
+    if 'redis_aof' in layout:
+        redis = next(row for row in service_peaks if row['root'] == str(layout['redis']))
+        path = layout['redis_aof']
+        info = path.lstat()
+        # Partition the existing 512 MiB / 64 entries across the two directories.
+        # Redis executable, configuration and normal log retain their own budget.
+        redis.update(peak_bytes=redis_receipt['binary_bytes'] + 8*MIB, inode_budget=8,
+                     redis_aof=dict(root=str(path), device=info.st_dev, inode=info.st_ino,
+                                    peak_bytes=504*MIB, inode_budget=56))
     if private_builds is not None:
         service_peaks.append(dict(root=str(layout['build_control']),owner_uid=0,peak_bytes=8*MIB,inode_budget=32))
     for capture in captures:

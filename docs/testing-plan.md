@@ -451,6 +451,8 @@ E4 的 [SQLite 登记回归](../controller-service/src/controller/lifecycle_inbo
 绑定原 VM，且确认原物理位置释放后才可读到 Unloaded。VMM、文件及释放的输入由受控
 夹具给出，实际材料发布与实机回执仍按 `capture-seal-receipt` 单独核对。
 
+受控生命周期组合测试可用 `--redis-aof-parent` 指定本轮专用的根盘 ext4 父目录。它须为 root 所有、权限 0711、父路径可穿行。运行器在其中新建 Redis 所有的 0700 目录 `redis-aof`。基准配置和程序、普通 Redis 日志、VM 镜像以及快照都留在各自原目录。Redis 的原空间总额按两处拆开，程序及配置日志保留二进制大小加 8 MiB、8 个 inode，AOF 及重写临时文件保留 504 MiB、56 个 inode。对照时沿用相同的超时及持久化参数。成功后核对原进程退出与两块盘的实际目录，记录 AOF 文件的长度和 SHA-256，再回收本次新建的 AOF 目录。中断或结果未知时依据 `redis-aof-staging.json` 和原宿主租约继续核对，保留原目录与文件。
+
 实机 Redis 等待预算通过公共参数 `--redis-operation-timeout-ms` 显式配置，默认 1000，范围 1–60000 毫秒。先定位同步落盘、调度或资源争抢；确认为部署负载与预算不匹配时，才根据证据选择该环境的值，不能因失败直接加大。参数在创建资源前校验，进入原中心配置及其摘要；生命周期报告的 `measurement_identity.redis_operation_timeout_ms` 核对并记录实际值。它不改变 `appendfsync always`、写前后健康检查、未知结果围栏、HTTP 状态断言、请求/场景期限或寿命，也不允许重试未知写入。该值是存储操作的等待配置，不是整个 HTTP 请求的硬墙钟上界；一次查询可包含多次顺序确认，验收须同时检查外层期限。某一环境通过不能说明任意存储负载都满足该预算。
 
 ### CoW 文件与恢复组合

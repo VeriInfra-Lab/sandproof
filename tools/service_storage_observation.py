@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 
+from tools.redis_aof_storage import redis_aof
+
 FIELDS = frozenset({'root', 'owner_uid', 'peak_bytes', 'inode_budget'})
 SCAN_SECONDS = 10
 SAMPLE_SECONDS = .05
@@ -85,20 +87,27 @@ def observe_volume_storage(directory, *, commit):
 
 def require_storage_declaration(value):
     """Original execution's finite immutable projection, without private paths."""
-    if type(value) is not list or not 1 <= len(value) <= 8:
+    if type(value) is not list or not 1 <= len(value) <= 9:
         raise ValueError('original finite service storage declaration required')
     identities = set()
     device = None
     for index, row in enumerate(value):
-        if (type(row) is not dict or set(row) != DECLARATION_FIELDS
+        aof = type(row) is dict and 'redis_aof_for' in row
+        if (type(row) is not dict or set(row) != (DECLARATION_FIELDS | {'redis_aof_for'} if aof else DECLARATION_FIELDS)
                 or type(row['index']) is not int or row['index'] != index
                 or type(row['owner_uid']) is not int or not 0 <= row['owner_uid'] < 2**32
                 or type(row['identity']) is not list or len(row['identity']) != 2
                 or any(type(number) is not int or not 0 <= number <= U64_MAX
                        for number in row['identity']) or row['identity'][1] == 0
                 or tuple(row['identity']) in identities
-                or (device is not None and row['identity'][0] != device)):
+                or (not aof and (index >= 8 or (device is not None and row['identity'][0] != device)))):
             raise ValueError('distinct original service storage identities required')
+        if aof:
+            parent = row['redis_aof_for']
+            if (index != len(value) - 1 or type(parent) is not int or not 0 <= parent < index
+                    or not row['owner_uid'] or row['owner_uid'] != value[parent]['owner_uid']
+                    or row['identity'][0] == device):
+                raise ValueError('dedicated Redis AOF declaration must bind its original role on a separate device')
         identities.add(tuple(row['identity']))
         device = row['identity'][0]
         budget = row['budget']
@@ -129,14 +138,15 @@ def require_storage_observation(value, *, expected):
             or not 0 < value['successful_samples'] <= U64_MAX
             or type(value['unknown_samples']) is not int
             or not 0 <= value['unknown_samples'] <= U64_MAX
-            or type(value['roots']) is not list or not 1 <= len(value['roots']) <= 8):
+            or type(value['roots']) is not list or not 1 <= len(value['roots']) <= 9):
         raise ValueError('finite stable post-exit service storage observation required')
     original = require_storage_declaration(expected)
     for row in value['roots']:
-        if (type(row) is not dict or set(row) != DECLARATION_FIELDS | {'observed_peak', 'last_stable'}):
+        if (type(row) is not dict or set(row) - {'redis_aof_for'} != DECLARATION_FIELDS | {'observed_peak', 'last_stable'}):
             raise ValueError('exact original service storage observation fields required')
     observed = require_storage_declaration([
-        {key: row[key] for key in DECLARATION_FIELDS} for row in value['roots']])
+        {key: item for key, item in row.items() if key not in ('observed_peak', 'last_stable')}
+        for row in value['roots']])
     if observed != original:
         raise ValueError('service storage observation differs from original execution declaration')
     for row in value['roots']:
@@ -268,9 +278,23 @@ class ServiceStoragePeaks:
     def __init__(self, records):
         if type(records) is not list or not 1 <= len(records) <= 8:
             raise ValueError('original finite service_data declaration required')
-        self.records = copy.deepcopy(records)
+        records = copy.deepcopy(records)
+        self.records = []
+        external = None
+        for index, row in enumerate(records):
+            if type(row) is dict and 'redis_aof' in row:
+                if external is not None:
+                    raise ValueError('only one dedicated Redis AOF root can be observed')
+                value = redis_aof(row)
+                external = (index, value, row['owner_uid'])
+                del row['redis_aof']
+            self.records.append(row)
+        if external is not None:
+            parent, value, owner = external
+            self.records.append(dict(root=value['root'], owner_uid=owner, peak_bytes=value['peak_bytes'],
+                                     inode_budget=value['inode_budget']))
         self.identities, self.roots = [], []
-        for row in self.records:
+        for index, row in enumerate(self.records):
             if (type(row) is not dict or set(row) != FIELDS
                     or type(row['root']) is not str or not Path(row['root']).is_absolute()
                     or any(type(row[key]) is not int or not 0 < row[key] <= U64_MAX
@@ -282,17 +306,24 @@ class ServiceStoragePeaks:
             _check(info, row, info.st_dev)
             if not stat.S_ISDIR(info.st_mode) or _identity(info) in self.identities:
                 raise ValueError('distinct original service directories required')
-            if self.identities and info.st_dev != self.identities[0][0]:
+            if external is not None and index == len(records):
+                if (_identity(info) != (value['device'], value['inode'])
+                        or info.st_dev == self.identities[parent][0]):
+                    raise ValueError('dedicated Redis AOF storage identity changed')
+            elif self.identities and info.st_dev != self.identities[0][0]:
                 raise ValueError('original service roots must share the physical filesystem')
             if any(path == other or path in other.parents or other in path.parents for other in self.roots):
                 raise ValueError('original service roots overlap')
             self.roots.append(path)
             self.identities.append(_identity(info))
-        self.bound_declaration = require_storage_declaration([
+        declaration = [
             dict(index=index, identity=list(identity), owner_uid=row['owner_uid'],
                  budget=dict(logical_file_bytes=row['peak_bytes'], entries=row['inode_budget']))
-            for index, (row, identity) in enumerate(zip(self.records, self.identities))])
-        self.peaks = [dict(logical_file_bytes=0, allocated_bytes=0, entries=0) for _ in records]
+            for index, (row, identity) in enumerate(zip(self.records, self.identities))]
+        if external is not None:
+            declaration[-1]['redis_aof_for'] = parent
+        self.bound_declaration = require_storage_declaration(declaration)
+        self.peaks = [dict(logical_file_bytes=0, allocated_bytes=0, entries=0) for _ in self.records]
         self.latest = None
         self.successful_samples = self.unknown_samples = 0
         self.failure = None

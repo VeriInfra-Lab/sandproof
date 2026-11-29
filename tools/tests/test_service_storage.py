@@ -333,6 +333,69 @@ class ServiceStorageTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 storage.require_storage_declaration(value)
 
+    def test_separate_aof_projection_keeps_all_primary_devices_and_original_role(self):
+        usage = dict(logical_file_bytes=1, allocated_bytes=4096, entries=2)
+        redis = dict(index=0, identity=[11, 12], owner_uid=1001,
+                     budget=dict(logical_file_bytes=512, entries=8))
+        primary = dict(redis, index=1, identity=[11, 13], owner_uid=0)
+        aof = dict(redis, index=2, identity=[22, 14], redis_aof_for=0)
+        expected = [redis, primary, aof]
+        report = dict(schema_version=1, observation=storage.OBSERVATION, limitations=storage.LIMITATIONS,
+                      sample_interval_ms=50, successful_samples=1, unknown_samples=0, sampler_exited=True,
+                      roots=[dict(item, observed_peak=usage.copy(), last_stable=usage.copy()) for item in expected])
+        self.assertEqual(storage.require_storage_observation(report, expected=expected), report)
+        for row in (dict(aof, identity=[11, 14]), dict(aof, redis_aof_for=1), dict(aof, redis_aof_for=-1),
+                    dict(aof, redis_aof_for=True), dict(aof, redis_aof_for=2), dict(aof, owner_uid=1002)):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                storage.require_storage_declaration([redis, primary, row])
+        wrong = copy.deepcopy(report)
+        del wrong['roots'][-1]['redis_aof_for']
+        with self.assertRaises(ValueError):
+            storage.require_storage_observation(wrong, expected=expected)
+        wrong = copy.deepcopy(report)
+        wrong['roots'][-1]['identity'][1] += 1
+        with self.assertRaisesRegex(ValueError, 'original execution declaration'):
+            storage.require_storage_observation(wrong, expected=expected)
+
+    def test_stopped_aof_files_preserve_digest_before_exact_removal(self):
+        import hashlib
+        from tools import redis_aof_storage as aof
+        stage = self.root/'redis-aof'
+        stage.mkdir(mode=0o700)
+        (self.root/'redis').mkdir(mode=0o700)
+        subdir = stage/'appendonlydir'
+        subdir.mkdir(mode=0o700)
+        contents = {'appendonly.aof.manifest': b'manifest', 'appendonly.aof.1.incr.aof': b'abc'}
+        for name, payload in contents.items():
+            path = subdir/name
+            path.write_bytes(payload)
+            path.chmod(0o600)
+        info = stage.stat()
+        extent = dict(root=str(stage), device=info.st_dev, inode=info.st_ino, peak_bytes=512, inode_budget=8)
+        record = dict(root=str(self.root/'redis'), owner_uid=os.geteuid(), redis_aof=extent)
+        total = sum(map(len, contents.values()))
+        observed = dict(identity=[info.st_dev, info.st_ino], owner_uid=os.geteuid(),
+                        budget=dict(logical_file_bytes=512, entries=8),
+                        last_stable=dict(entries=4, logical_file_bytes=total))
+        # Files and cleanup are real. A component temp dir has one filesystem.
+        with patch.object(aof, 'check_directory'), patch.object(aof, 'redis_aof', return_value=extent):
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                aof.retire_files(record, dict(observed, identity=[info.st_dev, info.st_ino+1]), self.root)
+            unknown = subdir/'leftover'
+            unknown.touch(mode=0o600)
+            with self.assertRaisesRegex(ValueError, 'unknown file'):
+                aof.retire_files(record, observed, self.root)
+            self.assertTrue(unknown.exists())
+            self.assertFalse((self.root/'redis-aof-files.json').exists())
+            unknown.unlink()
+            result = aof.retire_files(record, observed, self.root)
+        self.assertFalse(stage.exists())
+        self.assertTrue(result['removed'])
+        receipt = json.loads((self.root/'redis-aof-files.json').read_text())
+        self.assertEqual(receipt['observation'], observed)
+        self.assertEqual({r['name']: r['sha256'] for r in receipt['files']},
+                         {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()})
+
     def test_unexpected_background_observation_failure_cannot_seal_old_sample(self):
         sampler = storage.ServiceStoragePeaks([self.record])
         sampler.sample()

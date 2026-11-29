@@ -329,6 +329,24 @@ class PhysicalProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'private'):
             PhysicalProfileLease(self.profile)
 
+    def test_external_redis_aof_budget_is_separate_and_roots_remain_disjoint(self):
+        redis = dict(root='/primary/redis', peak_bytes=8192, inode_budget=8, owner_uid=19001)
+        aof = dict(root='/system/redis-aof', device=11, inode=23, peak_bytes=65536, inode_budget=56)
+        single = dict(self.profile, service_data=[redis])
+        split = dict(self.profile, service_data=[dict(redis, redis_aof=aof)])
+        self.assertEqual(envelope(split), envelope(single))
+        for invalid in (dict(aof, root='/primary/redis/redis-aof'), dict(aof, device=0),
+                        dict(aof, inode=0), dict(aof, peak_bytes=0), dict(aof, inode_budget=True),
+                        dict(aof, inode_budget=2**62), dict(aof, root='/wrong'), None):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                envelope(dict(single, service_data=[dict(redis, redis_aof=invalid)]))
+        for row in (dict(redis, owner_uid=0), dict(redis, root='/primary/center')):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                envelope(dict(single, service_data=[dict(row, redis_aof=aof)]))
+        with self.assertRaises(ValueError):
+            envelope(dict(single, service_data=[dict(redis, redis_aof=aof),
+                dict(redis, root='/other/redis', redis_aof=dict(aof, root='/other-ext/redis-aof'))]))
+
     def test_peer_mismatch_rollback_roles_and_copy_bounds_refuse(self):
         self.builder["max_disk_bytes_global"] += 1
         with self.assertRaisesRegex(ValueError, "pool budget"):

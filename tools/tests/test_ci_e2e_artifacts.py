@@ -57,6 +57,19 @@ class CandidateArtifactsTests(unittest.TestCase):
             executable=dict(device=1,inode=index+20)) for index,(name,uid) in
             enumerate((('center',1001),('redis',1002),('host-0',0)))}
 
+    def test_aof_receipt_is_bound_to_redis_config_directory_and_owner(self):
+        args = self.execution_inputs()
+        role = args['roles']['redis']
+        redis = dict(index=0, identity=[1, 3], owner_uid=role['uid'],
+                     budget=dict(logical_file_bytes=4096, entries=8))
+        aof = dict(redis, index=1, identity=[2, 15], redis_aof_for=0)
+        args['service_data'] = [redis, aof]
+        self.assertEqual(artifacts.execution_manifest(self.record(), **args)['service_data'], [redis, aof])
+        for wrong in (dict(redis, identity=[1, 9]), dict(redis, owner_uid=1001)):
+            args['service_data'] = [wrong, dict(aof, owner_uid=wrong['owner_uid'])]
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, 'actual Redis role'):
+                artifacts.execution_manifest(self.record(), **args)
+
     def test_actual_process_receipt_requires_complete_bounded_exact_role_set(self):
         execution=self.execution()
         facts=self.process_evidence()

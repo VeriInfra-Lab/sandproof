@@ -421,6 +421,7 @@ class RetainedExclusionTests(unittest.TestCase):
         state=object.__new__(runtime.UnloadRuntime)
         state.services=Mock()
         state.services.processes.audit.return_value={'host_slots':[]}
+        state.args=SimpleNamespace(redis_aof_parent=None)
         state.services.native_pools=[dict(uid_base=3100000,bounded_host=dict(maintenance=dict(max_host_slots=2)))]
         state.running={'source':{'pid':123,'start_time_ticks':1,'boot_id':'test'}}
         state.physical_complete=True

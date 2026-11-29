@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import stat
 
+from tools.redis_aof_storage import check_directory as check_redis_aof, redis_aof
+
 MAXIMUM = 2**63 - 1
 PROFILE_FIELDS = {"version", "coordination_file", "pools", "public_build", "host_template_caches", "service_data", "filesystem_overhead_bytes", "filesystem_overhead_inodes"}
 POOL_FIELDS = {"role", "namespace", "database", "node_state_dir", "chroot_base", "rootfs_budget_bytes", "max_host_slots",
@@ -109,10 +111,17 @@ def envelope_breakdown(profile):
     services = profile['service_data']
     if type(services) is not list or len(services) > 8:
         raise ValueError('explicit finite physical service data required')
+    separate_redis = False
     for service in services:
-        if (type(service) is not dict or set(service) not in (SERVICE_FIELDS, SERVICE_FIELDS | {'on_demand_capture'})
+        if (type(service) is not dict or set(service) not in (SERVICE_FIELDS, SERVICE_FIELDS | {'on_demand_capture'},
+                                                         SERVICE_FIELDS | {'redis_aof'})
                 or type(service['owner_uid']) is not int or not 0 <= service['owner_uid'] <= 2**32-1):
             raise ValueError('invalid fixed physical service data owner or fields')
+        if 'redis_aof' in service:
+            if separate_redis:
+                raise ValueError('at most one dedicated Redis AOF root required')
+            roots.append(redis_aof(service)['root'])
+            separate_redis = True
         size = positive(service['peak_bytes'])
         if 'on_demand_capture' in service:
             jail = Path(profile['pools'][0]['chroot_base'])
@@ -175,6 +184,9 @@ def activation_budget(profile):
 def activation_capacity(profile, filesystem):
     """Compare the activation budget with the actual available bytes and inodes."""
     budget = activation_budget(profile)
+    for service in profile['service_data']:
+        if 'redis_aof' in service:
+            check_redis_aof(service, os.stat(filesystem).st_dev, fresh=True)
     free = os.statvfs(filesystem)
     available_bytes = free.f_bavail * free.f_frsize
     available_inodes = free.f_favail
@@ -300,6 +312,8 @@ class PhysicalProfileLease:
             services = [service for service in self.profile['service_data'] if Path(service['root']) == path]
             if services:
                 owner = services[0]['owner_uid']
+                if 'redis_aof' in services[0]:
+                    check_redis_aof(services[0], meta.st_dev)
             if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != owner or metadata.st_mode & 0o077
                     or metadata.st_dev != meta.st_dev or path.resolve(strict=True) != path):
                 raise ValueError("physical profile paths must be private on the shared filesystem")

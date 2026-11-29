@@ -43,6 +43,8 @@ from tools.system_acceptance import private_path, json_file, write_once
 
 def add_arguments(parser):
     service_arguments(parser)
+    parser.add_argument('--redis-aof-parent', type=Path,
+        help='Per-trial, root-owned 0711 staging parent on the root ext4 filesystem for Redis AOF only')
     parser.add_argument('--quota-receipt-sha256',required=True)
     parser.add_argument('--deployment-receipt-sha256',required=True)
     parser.add_argument('--deployment-receipt',type=Path,required=True)
@@ -1655,6 +1657,17 @@ class UnloadRuntime:
         report['activation_gate_cleanup']=self.cleanup_restore_gate()
         report['capture_cancel_cleanup']=self.cleanup_capture_cancel_gate()
         self.services.retire_private_templates()
+        if getattr(self.args, 'redis_aof_parent', None) is not None:
+            from tools.redis_aof_storage import retire_files
+            rows = native['bounded_host']['physical_storage']['service_data']
+            service, = (row for row in rows if 'redis_aof' in row)
+            observed = self.services.storage_peaks()['roots'][-1]
+            if observed.get('redis_aof_for') != rows.index(service):
+                raise ValueError('final storage observation is missing the original Redis AOF role')
+            # The lease still excludes other users of the fixed test Redis UID.
+            if processes_in_uid_range(service['owner_uid'], service['owner_uid']):
+                raise RuntimeError('original Redis UID domain not empty; retain AOF storage')
+            report['redis_aof_retirement'] = retire_files(service, observed, self.root)
         report['cleanup']='product-gc-settled-exact-runtime-free-managers-exited'
         # Actual host audit calls original observe_position_free, including
         # exact retirement of VMM/helpers/network. Product material references

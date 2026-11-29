@@ -224,6 +224,20 @@ class RuntimeServices:
         layout=stage_role_directories(args.service_staging_parent,'sp292-'+secrets.token_hex(16),hosts,
                                       service_ids=ids)
         layout.update(center_identity=ids['center'],host_controls=[],logs=root/'control-logs')
+        aof_parent = getattr(args, 'redis_aof_parent', None)
+        if aof_parent is not None:
+            from tools.single_host_storage import deployment_directory, mount_info
+            from tools.system_acceptance import write_once
+            parent = deployment_directory(aof_parent)
+            if (parent.stat().st_dev == hosts[0].stat().st_dev
+                    or parent.stat().st_dev != Path('/').stat().st_dev
+                    or mount_info(parent)['fstype'] != 'ext4'):
+                raise ValueError('dedicated Redis AOF staging requires the root ext4 device')
+            aof_root = _mkdir(parent/'redis-aof', ids['redis'])
+            info = aof_root.lstat()
+            write_once(root/'redis-aof-staging.json', dict(role_stage=layout['common'].name,
+                root=str(aof_root), device=info.st_dev, inode=info.st_ino, owner_uid=info.st_uid))
+            layout['redis_aof'] = aof_root
         layout['center_control']=_mkdir(layout['center']/'control',ids['center'])
         layout['registry']=_mkdir(layout['center']/'registry',ids['center'])
         layout['assets']=_mkdir(layout['center']/'assets',ids['center'])
@@ -320,7 +334,8 @@ class RuntimeServices:
         for control,config in zip(layout['host_controls'],host_configs):
             host_paths.append(_provision_host(control/'sandproof-host',control,config,record))
         redis_path=layout['redis']/'redis.conf'
-        write_role(redis_path,redis_configuration(layout['redis'],port=redis_port,password=password).encode(),
+        write_role(redis_path,redis_configuration(layout['redis'],port=redis_port,password=password,
+                                                  aof_root=layout.get('redis_aof')).encode(),
                    uid=ids['redis'][0],gid=ids['redis'][1])
         value=cls()
         value.native_pools,value.host_configs,value.center_config=pools,host_configs,center
@@ -341,7 +356,7 @@ class RuntimeServices:
             redis=dict(binary=redis_bin,config=redis_path,uid=ids['redis'][0],gid=ids['redis'][1]),
             record=record,logs=layout['logs'])
         value.service_storage=ServiceStoragePeaks([
-            {key: row[key] for key in ('root', 'owner_uid', 'peak_bytes', 'inode_budget')}
+            {key: item for key, item in row.items() if key != 'on_demand_capture'}
             for row in profile['service_data']])
         return value
 

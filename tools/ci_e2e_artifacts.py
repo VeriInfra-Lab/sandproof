@@ -293,12 +293,19 @@ def execution_manifest(manifest, *, run_id, candidate_manifest_sha256, roles,
             or not 0 < redis["binary_bytes"] <= REDIS_BINARY_LIMIT):
         raise ValueError("Redis must match the fixed bounded CI material")
     _sha256(redis["binary_sha256"], "Redis binary")
+    declaration = require_storage_declaration(service_data)
+    if 'redis_aof_for' in declaration[-1]:
+        role = checked_roles['redis']
+        parent = declaration[declaration[-1]['redis_aof_for']]
+        if (parent['owner_uid'] != role['uid'] or parent['identity'] !=
+                [role['directory']['device'], role['directory']['inode']]):
+            raise ValueError('dedicated Redis AOF storage must bind the actual Redis role directory')
     return dict(schema_version=1, run_id=_sha256(run_id, "run identity"),
                 candidate_manifest_sha256=_sha256(candidate_manifest_sha256, "candidate manifest"),
                 services=identity, roles=checked_roles, redis=dict(redis),
                 tls_sha256=_sha256(tls_sha256, "public TLS material"),
                 budget_sha256=_sha256(budget_sha256, "complete resource budget"),
-                service_data=require_storage_declaration(service_data))
+                service_data=declaration)
 
 
 def require_execution_manifest(evidence, manifest, *, expected):

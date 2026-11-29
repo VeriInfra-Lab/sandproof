@@ -201,6 +201,17 @@ class FixtureTests(unittest.TestCase):
         self.assertIn('appendonly yes\nappendfsync always\n',config)
         self.assertIn('no-appendfsync-on-rewrite no\naof-load-truncated no\n',config)
 
+    def test_external_redis_aof_changes_only_redis_working_directory(self):
+        role = '/primary/redis'
+        original = fixture.redis_configuration(role, port=6379, password='TESTONLY')
+        external = fixture.redis_configuration(role, port=6379, password='TESTONLY',
+                                               aof_root='/trial/redis-aof')
+        self.assertEqual(external, original.replace('dir /primary/redis\n', 'dir /trial/redis-aof\n'))
+        self.assertIn('logfile /primary/redis/redis.log\n', external)
+        for value in ('/unsafe path/redis-aof', '/bad\nport 9999/redis-aof', '/trial/other'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                fixture.redis_configuration(role, port=6379, password='TESTONLY', aof_root=value)
+
     def test_redis_wait_limits_match_the_existing_product_and_reject_nonintegers(self):
         for value in (1,60000):
             with self.subTest(value=value):

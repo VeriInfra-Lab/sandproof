@@ -251,17 +251,20 @@ def render(native_pools, *, registered_catalogs, deployment, center_root, host_t
     return center, hosts
 
 
-def redis_configuration(root, *, port, password):
+def redis_configuration(root, *, port, password, aof_root=None):
     if type(port) is not int or not 1 <= port <= 65535 or not password.isalnum():
         raise ValueError('fixed loopback Redis endpoint and generated test credential required')
     root = Path(root)
+    working = root if aof_root is None else Path(aof_root)
+    if aof_root is not None and not re.fullmatch(r'/[a-zA-Z0-9_./-]+/redis-aof', str(working)):
+        raise ValueError('dedicated AOF path must be a single Redis configuration argument')
     return (f'bind 127.0.0.1\nport {port}\nprotected-mode yes\nrequirepass {password}\n'
         f'appendonly yes\nappendfsync always\nmaxmemory {REDIS_MEMORY_BYTES}\nmaxmemory-policy noeviction\n'
         'no-appendfsync-on-rewrite no\naof-load-truncated no\nauto-aof-rewrite-percentage 100\n'
         # The exact role observer verifies the approved argv. Redis must not
         # replace it with a mutable process title after startup.
         'auto-aof-rewrite-min-size 16mb\nset-proc-title no\nsave ""\n'
-        f'dir {root}\nlogfile {root / "redis.log"}\n')
+        f'dir {working}\nlogfile {root / "redis.log"}\n')
 
 
 def role_facts(directory, config, *, uid, gid):
