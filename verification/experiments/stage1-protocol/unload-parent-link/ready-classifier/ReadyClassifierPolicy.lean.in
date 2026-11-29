@@ -1,0 +1,174 @@
+import ReadyClassifierOrigin
+import ReadyClassifierBinding
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+open SandproofReadyClassifier (Parent Inputs protocolIntent)
+open SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot (base_snapshot_readiness)
+open controller.lifecycle_inbox.model (Entry Session)
+open controller.lifecycle_inbox.readiness (NativeCreateSnapshot CreateReadiness CreateReadinessPending)
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent)
+open sandproof_protocol.lifecycle.request (LifecycleOperation)
+open sandproof_protocol.lifecycle.identity (IncarnationId)
+
+namespace SandboxModel.Stage1Protocol.ReadyClassifier
+variable [Parent] [input : Inputs]
+
+theorem incarnation_compare (a b : IncarnationId) :
+    SandproofReadyClassifier.sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq a b =
+      .ok (by classical exact decide (a = b)) := by
+  classical
+  by_cases same : a = b
+  · simp [SandproofReadyClassifier.sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq,
+      SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq,
+      SandproofStage1RequestRust.sandproof_protocol.internal.PositiveCounter.Insts.CoreCmpPartialEqPositiveCounter.eq, same]
+  · have ne : cast input.carriers.incarnation a ≠ cast input.carriers.incarnation b := by simpa
+    simp [SandproofReadyClassifier.sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq,
+      SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq,
+      SandproofStage1RequestRust.sandproof_protocol.internal.PositiveCounter.Insts.CoreCmpPartialEqPositiveCounter.eq, same, ne]
+
+def NativeDeadline (native : Option NativeCreateSnapshot) : Option I64 :=
+  native.bind fun n => n.lifetime.map fun life => life.deadline_ms
+
+def RenewalTarget : LifecycleOperation → Option IncarnationId
+  | .Create _ target | .Resume _ _ target _ => some target
+  | _ => none
+
+/-- Both missing deadlines are insufficient. The recorded applied deadline must exist and match the native lifetime. -/
+def AppliedRenewal (original current : LifecycleOperation) (entry : Entry) (native : Option NativeCreateSnapshot) : Prop :=
+  match current with
+  | .Renew incarnation .. => RenewalTarget original = some incarnation ∧
+      ∃ deadline, entry.applied_deadline = some deadline ∧ NativeDeadline native = some deadline
+  | _ => False
+
+open SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot_readiness
+    (closure)
+
+private theorem read_deadline (native : Option NativeCreateSnapshot) :
+    SandproofReadyClassifier.core.option.Option.and_then
+        closure.Insts.CoreOpsFunctionFnOnceTupleSharedNativeCreateSnapshotOptionI64 native () = .ok (NativeDeadline native) := by
+  cases native with
+  | none => rfl
+  | some n =>
+    cases life : n.lifetime <;>
+      simp [NativeDeadline, SandproofReadyClassifier.core.option.Option.and_then,
+        SandproofStandardRecordRust.core.option.Option.and_then,
+        closure.Insts.CoreOpsFunctionFnOnceTupleSharedNativeCreateSnapshotOptionI64.call_once,
+        SandproofReadyClassifier.core.option.Option.map, SandproofUnloadBaseSnapshot.core.option.Option.map, life,
+        closure.closure.Insts.CoreOpsFunctionFnOnceTupleLifetimeI64.call_once]
+
+omit [Parent] input in
+private theorem compare_deadline (a b : Option I64) :
+    SandproofReadyClassifier.core.option.Option.Insts.CoreCmpPartialEqOption.eq core.cmp.PartialEqI64 a b =
+      .ok (by classical exact decide (a = b)) := by
+  classical
+  cases a <;> cases b <;> simp [SandproofReadyClassifier.core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+    SandproofUnloadFirstObservation.core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+
+abbrev PEntry := SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model.Entry
+
+def SameSource (selected : Option PEntry) (request : AcceptedLifecycleIntent) : Prop :=
+  ∃ e, selected = some e ∧ e.intent = protocolIntent request
+
+private theorem tested_origin (selected : Option Entry) (request : AcceptedLifecycleIntent) :
+    SandproofReadyClassifier.core.option.Option.is_some_and
+      SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot_readiness.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedEntryBool
+      selected request = .ok (by classical exact decide (SameSource (selected.map protocolEntry) request)) := by
+  classical
+  cases selected with
+  | none => simp [SameSource, SandproofReadyClassifier.core.option.Option.is_some_and, SandproofStandardRecordRust.core.option.Option.is_some_and]
+  | some e =>
+    have field : (protocolEntry e).intent = protocolIntent e.intent := rfl
+    simp [SameSource, field, SandproofReadyClassifier.core.option.Option.is_some_and, SandproofStandardRecordRust.core.option.Option.is_some_and,
+      SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot_readiness.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedEntryBool.call_once,
+      SandproofReadyClassifier.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent.Insts.CoreCmpPartialEqAcceptedLifecycleIntent.eq,
+      Replay.accepted_eq]
+
+/-- Classify the acquired entry and session using the validated full-value contract
+and the canonical last Create/Resume selection on this same history. -/
+noncomputable def decision (request current : AcceptedLifecycleIntent) (entry : Entry) (session : Session)
+    (native : Option NativeCreateSnapshot) : CreateReadiness := by
+  classical
+  exact match session.refusal with
+  | some reason => .Refused reason
+  | none =>
+    if current = request ∨ AppliedRenewal request.request.operation current.request.operation entry native ∨
+        (entry.unload_resolution.isSome = true ∧
+          SameSource (OriginSelection.selection (session.entries.val.map protocolEntry)) request) then
+      .Pending .NoLocalMapping
+    else .NotCurrent
+
+omit [Parent] input in
+private theorem after_value {α β : Type} {a : Result α} {k : α → Result β} {answer : Result β} (value : α)
+    (arrived : a = .ok value) (returned : k value = answer) : a >>= k = answer := by
+  simp [arrived, returned]
+
+theorem classifier_contract (request current : AcceptedLifecycleIntent) (entry : Entry) (session : Session)
+    (native : Option NativeCreateSnapshot) :
+    base_snapshot_readiness request current entry session native = .ok (decision request current entry session native) := by
+  classical
+  unfold base_snapshot_readiness
+  let applied := AppliedRenewal request.request.operation current.request.operation entry native
+  apply after_value (entry, decide applied)
+  · cases cur : current.request.operation <;> cases orig : request.request.operation <;>
+      simp only [cur, orig, applied, AppliedRenewal, RenewalTarget, incarnation_compare, bind_tc_ok, decide_false]
+    all_goals try solve | simp
+    all_goals
+      split <;> rename_i equalInc
+      all_goals
+        cases h : entry.applied_deadline <;> cases d : NativeDeadline native <;>
+          simp only [core.option.Option.is_some, SandproofReadyClassifier.core.option.Option.as_ref,
+            SandproofUnloadFirstObservation.core.option.Option.as_ref, bind_tc_ok, read_deadline, compare_deadline, d, Option.some.injEq]
+        all_goals simp_all
+        all_goals exact eq_comm
+  · obtain ⟨selected, found, mapped⟩ := source_origin session
+    dsimp only [applied]
+    cases why : session.refusal <;> by_cases same : current = request <;> by_cases valid : AppliedRenewal request.request.operation current.request.operation entry native <;>
+      cases resolved : entry.unload_resolution <;>
+      simp [decision, why, intent_compare, same, ← mapped, resolved, core.option.Option.is_some,
+        found, tested_origin, valid]
+    all_goals split <;> simp_all
+
+open SandproofReadyTransaction
+open SandproofReadyTransaction.controller.lifecycle_inbox.readiness.snapshot.ControllerJournal (lifecycle_ready_candidate)
+open SandproofUnloadBaseSnapshot.sandproof_protocol.lifecycle.authority (AuthenticatedCenterContext)
+open SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot (ReadyCandidate)
+open BeforeAdmissionOrigin.Ready (readerOperations PContext)
+open UnloadFirstObservation.Parent.BaseInboxView (BaseOperations)
+open ReadySuccessfulSelection (FilledFromRows parent_rows reader_clone_all)
+
+/-- For the concrete decoded-inbox reader, the successful outer call fixes the readiness
+in the candidate passed to this fill. The resulting filled value remains the provider's return. -/
+theorem successful_fill_decision [Lease] (eqCtx : PContext =
+    SandproofStage1RequestRust.sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext)
+    (ops : BaseOperations input.record input.ready) :
+    let reader := readerOperations input.record input.ready input.carriers eqCtx ops
+    letI : SandproofUnloadBaseSnapshot.Operations := installed (ops := reader)
+    ∀ [calls : JournalCalls] {E : Type} (host : host_contract.HostEvidence E)
+      (serde : serde_core.de.DeserializeOwned E) (self : SandproofReadyTransaction.controller.ControllerJournal)
+      (intent : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext) (now : I64) (output : ReadyCandidate),
+      lifecycle_ready_candidate host serde self intent ctx now = .ok (.Ok output) →
+      ∃ world tx ns base, ∃ reads : RevisionReadErrors.BeforeLocalRead tx ns world intent ctx,
+        calls.readWorld self = .ok (.Ok world) ∧ calls.beginRead self.journal.connection = .ok (.Ok tx) ∧
+        @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot _ _ reader
+          tx ns world intent ctx = .ok (.Ok base) ∧
+        base.view.request = intent ∧ base.view.current_request = reads.entry.intent ∧
+        base.view.readiness = decision intent reads.entry.intent reads.entry reads.session base.view.native ∧
+        calls.fill host serde base tx ns world now = .ok (.Ok (), output) ∧ calls.commitRead tx = .ok (.Ok ()) := by
+  dsimp only
+  let reader := readerOperations input.record input.ready input.carriers eqCtx ops
+  letI : SandproofUnloadBaseSnapshot.Operations := installed (ops := reader)
+  intro calls E host serde self intent ctx now output success
+  have cloned (value : AcceptedLifecycleIntent) : (installed (ops := reader)).cloneIntent value = .ok value :=
+    reader_clone_all input.record input.ready input.carriers eqCtx ops value
+  obtain ⟨world, tx, ns, base, reads, worldRead, beginRead, _, _, _, baseRead, filled, committed,
+    _, request, current, _, _, readiness, _⟩ := parent_rows host serde self intent ctx now output cloned success
+  refine ⟨world, tx, ns, base, reads, worldRead, beginRead, (same_reader (ops := reader) tx ns world intent ctx).trans baseRead,
+    request, current, ?_, filled, committed⟩
+  simpa only [Result.ok.injEq] using readiness.symm.trans (classifier_contract _ _ _ _ _)
+
+
+end SandboxModel.Stage1Protocol.ReadyClassifier
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.incarnation_compare
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.classifier_contract
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.successful_fill_decision

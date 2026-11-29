@@ -39,3 +39,46 @@ def generated_classifier(base, classifier):
         raise ValueError('expected the lifetime, closure carriers, original selector, classifier and same parent')
     return (HEADER + types[0] + '\n' + (HERE / 'Calls.lean.in').read_text() + '\n'
             + ''.join(types[1:]) + ''.join(funs) + '\nvariable [Operations]\n' + parent + 'end ' + MODULE + '\n')
+
+
+PROOFS = {
+    'ReadyClassifierBinding': ('same_reader',),
+    'ReadyClassifierDecisions': ('intent_compare', 'plain_classification'),
+    'ReadyClassifierOrigin': ('source_origin',),
+    'ReadyClassifierPolicy': ('incarnation_compare', 'classifier_contract', 'successful_fill_decision'),
+}
+ROOT_MODULE = 'ReadyClassifierPolicy'
+OPTION_PROVIDER = ('verification/experiments/stage1-protocol/protocol-record/standard-read/'
+                   'generated/SandproofStandardRecord/')
+
+
+def extend(project, base, classifier):
+    import re
+    from capture_outer import digest
+    from tools.acceptance_receipts import write_json
+    from tools.proof_batch import closure
+
+    plan = json.loads((project / 'outer-plan.json').read_bytes())
+    if plan['root'] != 'ReadySuccessfulSelection' or plan['files'] != closure(
+            project, [plan['root'] + '.lean'], active_view='lakefile.toml'):
+        raise ValueError('expected the exact successful selection reader')
+    files = {'ReadyClassifierSource': generated_classifier(base, classifier)}
+    for module, names in PROOFS.items():
+        proof = (HERE / (module + '.lean.in')).read_text()
+        if re.findall(r'^#audit_controller_proof (\S+)$', proof, re.M) != [
+                'SandboxModel.Stage1Protocol.ReadyClassifier.' + n for n in names]:
+            raise ValueError('missing or reordered classifier audit: ' + module)
+        files[module] = proof
+    for module, source in files.items():
+        with (project / (module + '.lean')).open('x') as stream:
+            stream.write(source)
+    with (project / 'lakefile.toml').open('a') as lake:
+        for module in files:
+            lake.write(f'\n[[lean_lib]]\nname = "{module}"\n')
+    roots = closure(project, [ROOT_MODULE + '.lean'], active_view='lakefile.toml')
+    added = [module + '.lean' for module in files]
+    added.extend(OPTION_PROVIDER + f for f in ('Funs.lean', 'FunsExternal.lean'))
+    if roots != plan['files'] | {n: digest(project / n) for n in added}:
+        raise ValueError('new classifier root includes unexpected sources or omits existing proof inputs')
+    write_json(project / 'classifier-plan.json', dict(root=ROOT_MODULE, source=plan['source'], tree=plan['tree'], files=roots))
+    return roots
