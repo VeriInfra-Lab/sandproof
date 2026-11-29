@@ -35,3 +35,15 @@
 +            ready = load(PACKAGE / 'ready-origin/prepare_ready.py')
 +            ready.prepare(project, output / 'parent-link/project', identity, tools.parent)
          elif case.startswith('prefix'):
+--- a/verification/experiments/stage1-protocol/test_registered.py
++++ b/verification/experiments/stage1-protocol/test_registered.py
+@@ -641,4 +641,8 @@
+         self.assertEqual(parent['cases'], [
+-            'begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link'])
++            'begin', 'prefix', 'prefix-reordered', 'finish', 'finish-reordered', 'revision', 'parent-link',
++            'ready-origin'])
++        self.assertEqual(registered.UNLOAD.PARENT_AUDIT_INPUTS['ready-origin'], {
++            'ready-origin/ReadyReadGates', 'ready-origin/ReadyOriginBinding',
++            'ready-origin/ReadyCurrentEntry', 'ready-origin/ReadyReturnedSnapshot'})
+
+     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
