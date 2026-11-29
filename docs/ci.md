@@ -53,6 +53,9 @@ bash scripts/python-entry.sh -m tools.ci_promotion_acceptance closeout \
 
 `main` 原五项必需检查及其 App 绑定继续生效。新增规则仅作用于 `main`，要求使用单候选合并队列，且 `Promotion / Stage1` 只能由原受保护 App 发布。运维核对 Actions App 15368 和原 E2E App 5175756，安装本版监督器和发布器，配置 `main_queue_approved` 与 `main_queue_ruleset_id`。规则集限 `refs/heads/main`、MERGE、ALLGREEN，单成员构建和合并。规则必须生效且无绕过角色，发布器才接受 `admit`。此时的源提交状态只用于进入队列。
 
+
+首次迁移若监督器仍保存旧 test 的准备失败，使用原 `--recover-stopped-preparation` 的审批 JSON，另填 `previous_test` 为该失败的完整提交。对应场景要求受保护 test 仍指向该提交，该提交为合并 main 基线形成的同树同步提交，且包含在本次晋升源历史中。恢复保留原失败、准备意图与 GitHub 失败检查，仍需原监督器停止、实机租约清空、精确候选四项成功，只登记新候选等待执行。
+
 真实候选入队后，GitHub 在队列提交上执行原四项 Actions 检查。标题和分支规则使用通过队列事件、Git 对象和现有 PR 核对的原元数据。运维先等待队列提交的四项真实 Actions 全部通过。发布器要求四项最新记录都来自 App 15368，位于同一精确队列 SHA，且结论为 `success`。GitHub 可能视跳过或中性结论为满足保护规则，发布入口要求实际通过并保留四个原检查 ID。发布器继续核对当前唯一队列成员、源提交、目标基线和代码树，并在发出两项 App 检查之前再次确认相关记录。只有原完整 Rust、Stage1 和 E2E 证据仍对应实际合并内容时，才以 `publish --queue-ref <实际队列引用> --queue-sha <实际队列提交>` 发布队列提交上的 `Promotion / Stage1` 和原 `E2E / terminal-bench-ci`。六项检查仍由 GitHub 对同一队列提交强制核对。基线或代码树变化时重新核对证据。现有 `integration`、`main` 的保护继续生效。
 
 源码合入、宿主安装和线上门槛启用分别记录。用下一次已批准晋升的真实候选验证规则和队列检查，不额外制造晋升。保留原保护，读回新规则、实际队列提交、原六项所需检查及其 App 身份，确认基线变化、缺原始证据和失败检查都会阻断。推送后的 Rust 工作流仅对同一合并代码树和精确父提交复用原完整验收。其独立的 root 安装检查和非晋升入口按原规则运行。首次成功后回填 main 提交、树和回执，以 `git merge-base --is-ancestor <原 test 头> <新 main>` 核对历史，核查在途 PR 的源和目标、CI/部署触发器及保护配置，再按 #1121 退役 test。

@@ -940,7 +940,7 @@ def checkout_candidate(config, candidate, source_client=None):
     return dict(config, checkout=str(root))
 
 
-def check_recovery_origin(supervisor, original, new, api):
+def check_recovery_origin(supervisor, original, new, api, *, previous_test=None):
     """A missing prepare unit never authorizes deleting or re-running the old candidate."""
     from tools.ci_promotion_acceptance import check_runs
 
@@ -961,7 +961,7 @@ def check_recovery_origin(supervisor, original, new, api):
             or state.get('check_publish_pending') is not False
             or result.get('candidate') != state['candidate'] or result.get('passed') is not False
             or result.get('tasks') != [] or result.get('executed_task_count') != 0
-            or state['candidate'] != new.base
+            or state['candidate'] != (previous_test if previous_test is not None else new.base)
             or state.get('dk') != {'phase': 'new'} or 'envd' in state
             or not state.get('batches')
             or any(batch.get('phase') != 'new' or set(batch) != {'names', 'oracle_mode', 'phase'}
@@ -1010,17 +1010,34 @@ def recovery_ready(candidate, checks, config, source_client):
                                     pull=candidate.pull, base=candidate.base) is not None
 
 
+def check_previous_test_sync(previous, candidate, checkout, source_client, proxy):
+    """First main promotion after test merged that exact main without tree changes."""
+    if not isinstance(previous, str) or re.fullmatch(r'[0-9a-f]{40}', previous) is None:
+        raise ValueError('expected the approved former test commit')
+    ref = 'refs/heads/test'
+    live = git('ls-remote', REPO, ref, source_client=source_client, proxy=proxy)
+    parents = git('show', '-s', '--format=%P', previous, cwd=checkout).split()
+    if (live.split() != [previous, ref] or len(parents) != 2 or parents[1] != candidate.base
+            or git('rev-parse', previous + '^{tree}', cwd=checkout)
+            != git('rev-parse', candidate.base + '^{tree}', cwd=checkout)
+            or not is_ancestor(previous, candidate.head, cwd=checkout)):
+        raise ValueError('former test must be the live same-tree main sync in the approved source history')
+
+
 def recover_stopped_preparation(supervisor, approval, source_client):
     """Archive exact old state and save the one approved waiting candidate; launch nothing."""
     from dataclasses import asdict
     from tools.ci_promotion_acceptance import Candidate
 
-    if set(approval) != {'original', 'next_promotion'}:
+    if set(approval) not in ({'original', 'next_promotion'}, {'original', 'next_promotion', 'previous_test'}):
         raise ValueError('exact original state and next promotion approval required')
     config, checks = supervisor.config, supervisor.checks
     new = Candidate(**approval['next_promotion'])
     original = approval['original']
-    intent_sha = check_recovery_origin(supervisor, original, new, checks.api)
+    previous = approval.get('previous_test')
+    if 'previous_test' in approval and previous != original['candidate']:
+        raise ValueError('approved former test differs from the failed preparation')
+    intent_sha = check_recovery_origin(supervisor, original, new, checks.api, previous_test=previous)
     if not recovery_ready(new, checks, config, source_client):
         raise ValueError('approved next promotion has no successful ordinary checks')
     repository = private_path(config['repository'], directory=True)
@@ -1038,6 +1055,8 @@ def recover_stopped_preparation(supervisor, approval, source_client):
     ci_root = private_path(config['ci_state_root'], directory=True)
     with admission_guard(ci_root):
         require_stopped_preparation(original['prepare_unit'], ci_root)
+        if previous is not None:
+            check_previous_test_sync(previous, new, checkout, source_client, config.get('proxy'))
         # The supervisor lock excludes another state writer. A hard link keeps
         # the exact old bytes/inode while begin atomically changes state.json.
         state_file = private_path(supervisor.path)
@@ -1058,7 +1077,7 @@ def recover_stopped_preparation(supervisor, approval, source_client):
         supervisor.config = prepared
         supervisor.begin(new.head, new.base, observed_promotion=(new.source, new.target, new.head),
                          recovery=dict(original=original, original_intent_sha256=intent_sha,
-                                       next_promotion=asdict(new)))
+                                       next_promotion=asdict(new), previous_test=previous))
 
 
 def main():

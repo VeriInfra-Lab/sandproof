@@ -58,6 +58,50 @@ class PreparationRecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unstarted batches not confirmed'):
             e2e.check_recovery_origin(*args)
 
+    def test_prior_test_migration_requires_same_tree_main_sync_and_inclusion(self):
+        previous = '9' * 40
+        ref = 'refs/heads/test'
+        readbacks = [previous + ' ' + ref, '8' * 40 + ' ' + self.next.base, '7' * 40, '7' * 40]
+        args = previous, self.next, self.checkout, None, None
+        with patch.object(e2e, 'git', side_effect=readbacks), patch.object(e2e, 'is_ancestor', return_value=True):
+            e2e.check_previous_test_sync(*args)
+        for i, replacement in enumerate(('8' * 40 + ' ' + ref, '8' * 40, '6' * 40)):
+            changed = readbacks.copy()
+            changed[i] = replacement
+            with patch.object(e2e, 'git', side_effect=changed), self.assertRaisesRegex(ValueError, 'same-tree'):
+                e2e.check_previous_test_sync(*args)
+        with (patch.object(e2e, 'git', side_effect=readbacks), patch.object(e2e, 'is_ancestor', return_value=False),
+              self.assertRaisesRegex(ValueError, 'source history')):
+            e2e.check_previous_test_sync(*args)
+
+    def test_previous_test_recovery_archives_only_after_provenance_check(self):
+        self.next = gate.Candidate(1121, 'integration', self.next.head, '9'*40,
+                                   self.next.merge, self.next.tree, target='main')
+        self.approval['next_promotion'] = asdict(self.next)
+        archive = self.state_dir / (self.old['id'] + '.json')
+        with self.assertRaisesRegex(ValueError, 'unstarted batches'):
+            e2e.recover_stopped_preparation(self.supervisor, self.approval, None)
+        self.approval['previous_test'] = self.old['candidate']
+        prepared = dict(self.config, checkout=str(self.checkout))
+        with (patch.object(gate.Candidate, 'check_checkout'),
+              patch.object(e2e, 'recovery_ready', return_value=True),
+              patch.object(e2e, 'git', return_value=e2e.REPO),
+              patch.object(e2e, 'checkout_candidate', return_value=prepared),
+              patch.object(e2e, 'is_ancestor', return_value=True),
+              patch.object(e2e, 'require_stopped_preparation'),
+              patch.object(e2e, 'check_previous_test_sync') as verify,
+              patch.object(self.supervisor, 'begin') as begin):
+            verify.side_effect = ValueError('changed prior test')
+            with self.assertRaisesRegex(ValueError, 'changed prior test'):
+                e2e.recover_stopped_preparation(self.supervisor, self.approval, None)
+            self.assertFalse(archive.exists())
+            begin.assert_not_called()
+            verify.side_effect = None
+            e2e.recover_stopped_preparation(self.supervisor, self.approval, None)
+            verify.assert_called_with(self.old['candidate'], self.next, self.checkout, None, None)
+            self.assertEqual(e2e.file_digest(archive), self.approval['original']['state_sha256'])
+            self.assertEqual(begin.call_args.kwargs['recovery']['previous_test'], self.old['candidate'])
+
     def test_live_unit_or_host_lease_keeps_old_state(self):
         unit = self.old['prepare_unit']
         with patch.object(e2e.subprocess, 'check_output', side_effect=['active\n']):
