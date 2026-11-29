@@ -1,0 +1,17 @@
+--- a/verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs
++++ b/verification/experiments/stage1-protocol/before-admission-origin/native_tests.rs
+@@ -133,2 +133,5 @@
+ #[path = "native_commit.rs"]
+ mod commit_gate;
++
++#[path = "native_observation.rs"]
++mod observation;
+--- a/verification/experiments/stage1-protocol/before-admission-origin/app_test_access.rs
++++ b/verification/experiments/stage1-protocol/before-admission-origin/app_test_access.rs
+@@ -17,2 +17,6 @@
+     }
++
++    pub(crate) fn before_admission_test_owner_available(&self) -> bool {
++        self.inner.try_lock().is_ok()
++    }
+ }

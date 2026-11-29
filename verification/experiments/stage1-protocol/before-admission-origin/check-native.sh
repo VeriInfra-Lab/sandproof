@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != commit-gate ) ]]; then
-    echo "usage: bash check-native.sh NEW_OUTPUT_DIRECTORY [commit-gate]" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != commit-gate && $2 != observation ) ]]; then
+    echo "usage: bash check-native.sh NEW_OUTPUT_DIRECTORY [commit-gate|observation]" >&2
     exit 2
 fi
 umask 077
@@ -29,7 +29,7 @@ cases=(
     "$prefix::before_admission_query_reports_world_and_missing_inbox_before_bad_envelope"
 )
 features=()
-if [[ ${2:-} == commit-gate ]]; then
+if [[ $# -eq 2 ]]; then
     git apply --check "$area/commit-gate-candidate.patch"
     git apply "$area/commit-gate-candidate.patch"
     git apply --reverse --check "$area/commit-gate-candidate.patch"
@@ -38,6 +38,15 @@ if [[ ${2:-} == commit-gate ]]; then
         "$prefix::commit_gate::query_propagates_final_identity_and_commit_errors_for_both_outcomes"
         "$prefix::commit_gate::coordinator_stops_before_observation_on_none_and_late_query_failure"
         "$prefix::commit_gate::full_intent_conflict_precedes_final_identity_commit_and_observation"
+    )
+fi
+if [[ ${2:-} == observation ]]; then
+    git apply --check "$area/observation-native-candidate.patch"
+    git apply "$area/observation-native-candidate.patch"
+    git apply --reverse --check "$area/observation-native-candidate.patch"
+    cases=(
+        "$prefix::observation::observation_errors_and_publication_time_preserve_their_first_error"
+        "$prefix::observation::destroy_during_a_ready_probe_prevents_closed_unload_publication"
     )
 fi
 export CARGO_BUILD_BUILD_DIR="$output/build"
