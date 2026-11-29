@@ -46,8 +46,11 @@ PROOFS = {
     'ReadyClassifierDecisions': ('intent_compare', 'plain_classification'),
     'ReadyClassifierOrigin': ('source_origin',),
     'ReadyClassifierPolicy': ('incarnation_compare', 'classifier_contract', 'successful_fill_decision'),
+    'ReadyClassifierWitnesses': ('Witness.equal_refused', 'Witness.equal_pending', 'Witness.deadline_inputs',
+                                 'Witness.last_source_inputs', 'Witness.witness_current_rows', 'Witness.superseded_source',
+                                 'Witness.conforms_source', 'Witness.rejects_wrong_result'),
 }
-ROOT_MODULE = 'ReadyClassifierPolicy'
+ROOT_MODULE = 'ReadyClassifierWitnesses'
 OPTION_PROVIDER = ('verification/experiments/stage1-protocol/protocol-record/standard-read/'
                    'generated/SandproofStandardRecord/')
 

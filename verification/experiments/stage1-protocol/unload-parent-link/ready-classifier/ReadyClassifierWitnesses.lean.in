@@ -1,0 +1,233 @@
+import ReadyClassifierPolicy
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+open SandproofReadyClassifier (Parent Inputs)
+open SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot (base_snapshot_readiness)
+namespace SandboxModel.Stage1Protocol.ReadyClassifier.Witness
+open BeforeAdmissionOrigin.Ready (baseIntent baseEntry baseSession)
+open InboxAppend.Values (createEntry firstRenew unload afterUnload runningSession waitingSdk)
+open controller.lifecycle_inbox.readiness (NativeCreateSnapshot CreateReadiness)
+variable [Parent] [i : Inputs]
+
+abbrev create := baseIntent i.record i.ready i.carriers createEntry.intent
+abbrev originEntry := baseEntry i.record i.ready i.carriers createEntry
+abbrev running := baseSession i.record i.ready i.carriers runningSession
+abbrev capacity : sandproof_protocol.lifecycle.observation.CreateRefusalReason :=
+  cast i.carriers.refusal.symm .Capacity
+
+/-- Exact equality and an explicit stored refusal are simultaneously realizable. -/
+theorem equal_refused :
+    base_snapshot_readiness create create originEntry {running with refusal := some capacity} none =
+      .ok (.Refused capacity) := by
+  rw [classifier_contract]
+  simp only [decision]
+
+/-- A fully matched request without refusal or a native mapping. -/
+theorem equal_pending :
+    base_snapshot_readiness create create originEntry running none = .ok (.Pending .NoLocalMapping) := by
+  rw [classifier_contract]
+  have why : running.refusal = none := rfl
+  simp [decision, why]
+
+abbrev renew := baseEntry i.record i.ready i.carriers (InboxRecord.pendingEntry firstRenew)
+abbrev renewalEntry (applied : Option I64) := {renew with applied_deadline := applied}
+def renewalSession (applied : Option I64) :=
+  let session := baseSession i.record i.ready i.carriers waitingSdk
+  {session with entries := alloc.vec.Vec.from [originEntry, renewalEntry applied] (by simp; scalar_tac)}
+abbrev withDeadline (n : NativeCreateSnapshot) (d : I64) : NativeCreateSnapshot :=
+  {n with lifetime := some ⟨none, d, d, d, 0#u64⟩}
+
+private theorem renewal_rule (applied : Option I64) (native : Option NativeCreateSnapshot) :
+    decision create renew.intent (renewalEntry applied) (renewalSession applied) native =
+      (by classical exact if (∃ d, applied = some d ∧ NativeDeadline native = some d) then
+        (CreateReadiness.Pending .NoLocalMapping) else CreateReadiness.NotCurrent) := by
+  classical
+  have why : (renewalSession applied).refusal = none := rfl
+  have unresolved : renew.unload_resolution = none := rfl
+  have distinct : renew.intent ≠ create := by
+    intro eq
+    have op := congrArg (fun x => x.request.operation) eq
+    contradiction
+  have appliedRule : AppliedRenewal create.request.operation renew.intent.request.operation
+      {renew with applied_deadline := applied} native ↔ ∃ d, applied = some d ∧ NativeDeadline native = some d := by
+    change (_ = _ ∧ _) ↔ _
+    exact ⟨fun h => h.2, fun h => ⟨rfl, h⟩⟩
+  simp only [decision, why, appliedRule]
+  simp [distinct, unresolved]
+
+/-- The same applied deadline and target passes. Altering only the applied deadline, or
+removing both deadlines, selects NotCurrent for the same Create/Renew history. -/
+theorem deadline_inputs (n : NativeCreateSnapshot) :
+    base_snapshot_readiness create renew.intent (renewalEntry (some 100#i64))
+      (renewalSession (some 100#i64)) (some (withDeadline n 100#i64)) = .ok (.Pending .NoLocalMapping) ∧
+    base_snapshot_readiness create renew.intent (renewalEntry (some 99#i64))
+      (renewalSession (some 99#i64)) (some (withDeadline n 100#i64)) = .ok .NotCurrent ∧
+    base_snapshot_readiness create renew.intent (renewalEntry none)
+      (renewalSession none) none = .ok .NotCurrent := by
+  simp only [classifier_contract, renewal_rule]
+  simp [NativeDeadline, withDeadline]
+
+open InboxOriginBinding.ParentBridge
+open UnloadFirstObservation.Parent.BaseInboxView
+open SandproofReadyClassifier (protocolIntent)
+
+def differentKey : SandproofStage1RequestRust.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent :=
+  let intent := createEntry.intent
+  let binding := intent.request.binding
+  {intent with request := {intent.request with binding := {binding with key := {binding.key with sequence := 99#u64}}}}
+
+omit [Parent] i in
+private theorem different : createEntry.intent ≠ differentKey := by
+  intro same
+  have key := congrArg (fun v => v.request.binding.key.sequence) same
+  exact (by decide : 1#u64 ≠ 99#u64) key
+
+abbrev changed := baseIntent i.record i.ready i.carriers differentKey
+def resolvedValue : PEntry := {(InboxRecord.pendingEntry unload) with
+  local_operation := some 30#u64
+  unload_resolution := some (.AfterCapture ⟨0#u64, 10#u64, 20#u64, 3#u64, 1#u64⟩)}
+abbrev resolved := baseEntry i.record i.ready i.carriers resolvedValue
+def saved :=
+  let session := baseSession i.record i.ready i.carriers afterUnload
+  {session with entries := alloc.vec.Vec.from [originEntry, resolved] (by simp; scalar_tac)}
+
+private theorem protocol_base (e : PEntry) :
+    protocolEntry (baseEntry i.record i.ready i.carriers e) = e := by
+  simp [protocolEntry, baseEntry]
+
+private theorem protocol_base_intent (x : SandproofStage1RequestRust.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) :
+    protocolIntent (baseIntent i.record i.ready i.carriers x) = x := by
+  simp [protocolIntent, baseIntent, BaseSnapshotLink.intentRoundtrip]
+
+private theorem history : OriginSelection.selection (saved.entries.val.map protocolEntry) = some createEntry := by
+  have rows : saved.entries.val = [originEntry, resolved] := rfl
+  rw [rows]
+  simp only [List.map_cons, List.map_nil, originEntry, resolved, protocol_base]
+  rfl
+
+/-- At the same accepted version only one key matches the original Create. -/
+theorem last_source_inputs :
+    changed.accepted_version = create.accepted_version ∧
+    base_snapshot_readiness create resolved.intent resolved saved none = .ok (.Pending .NoLocalMapping) ∧
+    base_snapshot_readiness changed resolved.intent resolved saved none = .ok .NotCurrent := by
+  have why : saved.refusal = none := rfl
+  have openResolution : resolved.unload_resolution.isSome = true := rfl
+  have notRenew (x : sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) :
+      ¬AppliedRenewal x.request.operation resolved.intent.request.operation resolved none := by
+    change ¬False
+    exact id
+  have mismatch' : resolved.intent ≠ changed := by
+    intro h
+    have op := congrArg (fun x => x.request.operation) h
+    contradiction
+  have actual : SameSource (OriginSelection.selection (saved.entries.val.map protocolEntry)) create :=
+    ⟨createEntry, history, (protocol_base_intent _).symm⟩
+  have wrong : ¬SameSource (OriginSelection.selection (saved.entries.val.map protocolEntry)) changed := by
+    rintro ⟨e, found, same⟩
+    rw [history] at found
+    cases found
+    exact different (same.trans (protocol_base_intent _))
+  refine ⟨rfl, ?_, ?_⟩
+  · rw [classifier_contract]
+    unfold decision
+    rw [why]
+    exact congrArg Result.ok (if_pos (Or.inr (Or.inr ⟨openResolution, actual⟩)))
+  · rw [classifier_contract]
+    unfold decision
+    rw [why]
+    apply congrArg Result.ok
+    apply if_neg
+    rintro (eq | applied | ⟨_, origin⟩)
+    · exact mismatch' eq
+    · exact notRenew _ applied
+    · exact wrong origin
+
+def laterSession :=
+  let later := baseEntry i.record i.ready i.carriers {createEntry with intent := differentKey}
+  {saved with entries := alloc.vec.Vec.from [originEntry, later, resolved] (by simp; scalar_tac)}
+
+abbrev CurrentRow (session : controller.lifecycle_inbox.model.Session) (e : controller.lifecycle_inbox.model.Entry) : Prop :=
+  controller.lifecycle_inbox.readiness.snapshot.first_entry_at_version
+    (alloc.vec.Vec.deref session.entries) session.current_version = .ok (some e)
+
+/-- The original forward scan selects the exact entry passed to the classifier in each fixture. -/
+theorem witness_current_rows (applied : Option I64) :
+    CurrentRow running originEntry ∧
+    CurrentRow {running with refusal := some capacity} originEntry ∧
+    CurrentRow (renewalSession applied) (renewalEntry applied) ∧
+    CurrentRow saved resolved ∧ CurrentRow laterSession resolved := by
+  simp only [CurrentRow, firstEntryOrdered]
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem superseded_source :
+    base_snapshot_readiness create resolved.intent resolved laterSession none = .ok .NotCurrent := by
+  have rows : laterSession.entries.val = [originEntry,
+      baseEntry i.record i.ready i.carriers {createEntry with intent := differentKey}, resolved] := rfl
+  have newest : OriginSelection.selection (laterSession.entries.val.map protocolEntry) =
+      some {createEntry with intent := differentKey} := by
+    rw [rows]
+    simp only [List.map_cons, List.map_nil, originEntry, resolved, protocol_base]
+    rfl
+  have wrong : ¬SameSource (OriginSelection.selection (laterSession.entries.val.map protocolEntry)) create := by
+    rintro ⟨e, selected, same⟩
+    rw [newest] at selected
+    cases selected
+    exact different ((protocol_base_intent _).symm.trans same.symm)
+  have why : laterSession.refusal = none := rfl
+  rw [classifier_contract]
+  unfold decision
+  rw [why]
+  apply congrArg Result.ok
+  apply if_neg
+  rintro (same | renewal | ⟨_, source⟩)
+  · have op := congrArg (fun x => x.request.operation) same
+    contradiction
+  · exact (id : ¬False) renewal
+  · exact wrong source
+
+abbrev Run := sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent →
+    sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent →
+    controller.lifecycle_inbox.model.Entry → controller.lifecycle_inbox.model.Session →
+    Option NativeCreateSnapshot → Result CreateReadiness
+
+/-- The implementation argument lets positive and independently extracted variants use the same value contract. -/
+def Conforms (run : Run) : Prop :=
+  ∀ request now entry session native, run request now entry session native =
+    .ok (decision request now entry session native)
+
+/-- The unmodified extracted Rust classifier has the exact contract used by the controls. -/
+theorem conforms_source : Conforms base_snapshot_readiness := classifier_contract
+
+/-- Each alternative is an observable result on specified decoded values. A separately
+extracted implementation can be checked by evaluating it at these same inputs. -/
+theorem rejects_wrong_result (run : Run)
+    (observed :
+        run create create originEntry {running with refusal := some capacity} none = .ok (.Pending .NoLocalMapping) ∨
+        run create renew.intent (renewalEntry (some 100#i64)) (renewalSession (some 100#i64)) none =
+          .ok (.Pending .NoLocalMapping) ∨
+        run changed resolved.intent resolved saved none = .ok (.Pending .NoLocalMapping)) :
+    ¬Conforms run := by
+  intro agrees
+  have replay (request now entry session native) : run request now entry session native =
+      base_snapshot_readiness request now entry session native :=
+    (agrees ..).trans (classifier_contract ..).symm
+  rcases observed with refusal | renewal | source
+  · rw [replay, equal_refused] at refusal
+    simp only [Result.ok.injEq] at refusal
+    cases refusal
+  · rw [replay, classifier_contract, renewal_rule] at renewal
+    simp [NativeDeadline] at renewal
+  · rw [replay, last_source_inputs.2.2] at source
+    simp only [Result.ok.injEq] at source
+    cases source
+
+end SandboxModel.Stage1Protocol.ReadyClassifier.Witness
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.equal_refused
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.equal_pending
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.deadline_inputs
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.last_source_inputs
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.witness_current_rows
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.superseded_source
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.conforms_source
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.rejects_wrong_result

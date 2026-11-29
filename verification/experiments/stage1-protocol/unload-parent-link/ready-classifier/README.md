@@ -12,9 +12,27 @@
 
 输入、历史和 native 行从已解码值开始。比较复用原 Rust 全文相等、IncarnationId 相等、Option 及 Vec 合同。收件装载、身份、事务与填充沿用 #1152 的具名接口。独立认证来源、SQL 隔离和任意填充后的字段仍由相应模块提供。
 
+## 可复验的分类输入
+
+`ReadyClassifierWitnesses` 复用现有完整 Create、Unload 和 Renew 值以及同一会话历史。它在原分类器上逐项证明以下结果。
+
+| 已解码输入 | 原分类结果 |
+| --- | --- |
+| 完整请求相等，保存容量拒绝 | 返回容量拒绝 |
+| 同一完整请求，未保存拒绝 | `Pending(NoLocalMapping)` |
+| 同一代的 Renew，已应用期限与 native 期限均为 100 | `Pending(NoLocalMapping)` |
+| 将已应用期限改为 99，或同时缺少两个期限 | `NotCurrent` |
+| 已解析的 Unload，历史原 Create 完整匹配 | `Pending(NoLocalMapping)` |
+| 同一接受版本，仅把请求键的序号改为 99 | `NotCurrent` |
+| 较早 Create 完整匹配，后来又出现另一个键的 Create | `NotCurrent` |
+
+`witness_current_rows` 逐组调用 #1152 的真实版本扫描，证明它从所给会话选出的正是分类器使用的条目。续期时，条目上已应用的期限也与该次历史一致。最后一组用两个同接受版本的 Create 检查逆序扫描，属于已解码输入域。
+
+`Conforms` 直接使用 `classifier_contract` 的同一个 `decision`。`conforms_source` 证明原程序满足它。`rejects_wrong_result` 给出三个足以推翻该合同的具体返回。对任一错误版，还须从它自己的生成体取得相应返回，才能取得该版的形式反例。续期见证对任意给定的原生快照设置期限，宿主仍负责提供实际快照。会话历史从已解码值开始。
+
 ## 复验
 
-在证明机的干净候选上使用工作流规定的工具、依赖和锁，每个输出子目录必须尚未创建。前两步生成 base 与 parent；最后一步生成外层事务读取和分类器，再检查整个 `ReadyClassifierPolicy` 根。
+在证明机的干净候选上使用工作流规定的工具、依赖和锁，每个输出子目录必须尚未创建。前两步生成 base 与 parent；最后一步生成外层事务读取和分类器，再检查整个 `ReadyClassifierWitnesses` 根。
 
 ```sh
 link=verification/experiments/stage1-protocol/unload-parent-link
@@ -36,4 +54,4 @@ for variant in correct prefer-equality different-deadline version-only-origin; d
 done
 ```
 
-主控在 #1152 的公共登记组合上应用 [本批登记候选](classifier-registration.patch)，再按最终集成树统一复验。
+主控在 #1152 的公共登记组合上先应用 [#1153 分类器登记](classifier-registration.patch)，再应用[见证登记增量](classifier-witness-registration.patch)，然后按最终集成树统一复验。已经登记 #1153 的组合只需应用第二份补丁。
