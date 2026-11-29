@@ -18,7 +18,7 @@
     "controller-service/tests/application_lifecycle.rs": "fb74bc12b6d6b247f80f316edfbbae5cb8458eff551a177f614151ef82a4cfc6",
     "controller-service/tests/controller_reducer.rs": "3d4c49fa8dccb23c4354eeb2c3fadfa0d7d4510d9d7cde8ec40140def1e9ddd6",
     "controller-service/src/lib.rs": "bc15a0989bca7001b2927e6c912601832bf01601cf83e3cfac34351e4fbd6f73",
-    "controller-service/src/physical_storage.rs": "7fac37764137bfd03d89a507532a8d1e10c4f4d69eef57ec190ef3387efbaea1",
+    "controller-service/src/physical_storage.rs": "6e47a88ec020f63f889a6ae54651bbc1dd71c217b08a5d153cb1666e85a964a9",
     "controller-service/src/template_registry.rs": "6d539de49cb0507b89018bff44abd65a2443e2ec45f36882fa044d8a2c70d9a8",
     "controller-service/src/capture.rs": "85f88284f4f96e8207c5fbfa42562561f23b80590c26be918304929af1805272",
     "controller-service/src/journal.rs": "acafe478e78973e7be97723cc103bbe1e7dfe4a167167446e1b40a4fb4201b6f",

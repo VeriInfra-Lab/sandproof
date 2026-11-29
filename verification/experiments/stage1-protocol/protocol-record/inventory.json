@@ -215,7 +215,7 @@
     "controller-service/src/journal.rs": "acafe478e78973e7be97723cc103bbe1e7dfe4a167167446e1b40a4fb4201b6f",
     "controller-service/src/lib.rs": "bc15a0989bca7001b2927e6c912601832bf01601cf83e3cfac34351e4fbd6f73",
     "controller-service/src/lifecycle_renewal.rs": "9ae2ff6133a5419c6972bd0b630d419467fd63b44af527cf9d38e60e6d63e77b",
-    "controller-service/src/physical_storage.rs": "7fac37764137bfd03d89a507532a8d1e10c4f4d69eef57ec190ef3387efbaea1",
+    "controller-service/src/physical_storage.rs": "6e47a88ec020f63f889a6ae54651bbc1dd71c217b08a5d153cb1666e85a964a9",
     "controller-service/src/template_registry.rs": "6d539de49cb0507b89018bff44abd65a2443e2ec45f36882fa044d8a2c70d9a8",
     "controller-service/src/template_registry/artifacts.rs": "7977c40233563726d4c909ee7b437b47444c2942117fcfabeab3b5557819e213",
     "controller-service/src/template_registry/evidence.rs": "e3604762f19cf379ca1e830e175aacd79187973e778c41b2ba436c0a1bd736ae",
@@ -954,8 +954,8 @@
     "sandbox-node/src/linux/terminated_capture_tests.rs": "7c02d98c20811578c7802d05361e06ac0e55290840695ea249b42cb8ce911fc9",
     "sandbox-node/src/linux/test_support.rs": "fa4b28b514b9aceb8ab2355739b4b4123d65cc186de0c8e94b37bdb9588041dd",
     "sandbox-node/src/node_staging.rs": "791dcf34e4c5c39cc57f701bc9f78fef1b70cb187274169e6d6607ec23c3b630",
-    "sandbox-node/src/physical_profile.rs": "3848c3e290b77397b954fbce558d3dd38733e66bfd945d895d15d045220b11c7",
-    "sandbox-node/src/physical_profile/service_data.rs": "c7ec692263f2233ceed154898f593cedbe3590bec815fd9d58cf4b1c1d2ee33a",
+    "sandbox-node/src/physical_profile.rs": "28259b7183abfc0fb61a066e8af666c33602d2e77d5000076b0d1f7e0cc3e4b3",
+    "sandbox-node/src/physical_profile/service_data.rs": "2d2ad91ca692fee2d1ab84e319df98729265b4551b98aa52296b98d2076d9a10",
     "sandbox-node/src/source_context_tests.rs": "31b3b6ad072f0839ab7e37a88a5897c28c80390cd1a1f7e93ad721aea960f8d6",
     "sandbox-node/src/source_observation.rs": "fb56696b8f8e5efa31c5c3a1e017cc6710000ba83741c5f1de29fb0c245dc6ca",
     "sandbox-node/src/source_observation/tests.rs": "1572ce981790c813314f9bd58b816bbbe44d9b3b1ff17ccbe8fd9c85f21cb287",
@@ -1249,7 +1249,8 @@
     "verification/extract-schema-domains/tests/status.rs": "b40f2d7d267fe7f56dbc16db428b209bf34d50efe0de2680a9ba0296538c2ae2",
     "verification/fixtures/task-contract-tests.rs": "cc7aa41ee99c9ecb1f7f5c911ea823b4392867794db8993f5253f7f69e30237d",
     "verification/fixtures/tls-pin-native.rs": "60c92a5c062ef560c0463008b30175abb3324b927ac0e3137d78e7de3379b478",
-    "verification/foundations-environment.json": "0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c"
+    "verification/foundations-environment.json": "0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c",
+    "sandbox-node/src/physical_profile/redis_aof.rs": "0ecb542940841b8cbb22ec70c4d5c144eae76f4137a153aeffb0baca4c416c59"
   },
   "providers": {
     "SandboxModel/Foundations/Cloning.lean": {

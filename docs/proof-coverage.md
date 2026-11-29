@@ -2,6 +2,14 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## Redis 持久化目录的独立设备与额度（#1026）
+
+以 `e373bed4` 为基线，`d58a4041` 为 Redis 增加显式的第二块盘配置。节点在启动、重开和新工作准入时核对专用目录的设备与 inode。该设备的字节、inode 预算和启动时的可用空间独立核对。目录防替换、预算计算、实际 Redis 文件放置和故障收尾由 Rust/Python 组件与 KVM 实机验收；这四项尚无 Lean 定理。
+
+原完整 Stage1 结果属于 `4b4dbf9b`，登记结果 SHA-256 为 `fa2fa808c2c8049f263852ffab5ae0e5d272f571f9f80dd7d577fbd83abbe01f`。在原 168 个检查点逐项核对运行结果，并按原摘要读取其中登记的 489 份不同 LLBC。该批 Charon 文件表没有本次修改的三个 Rust 源文件，已翻译的类型和函数中也没有 `PhysicalStorageProfile`、`PhysicalServiceData` 或节点的目录检查。这次读回用于判断旧定理的范围。
+
+默认 Stage1 仍编译当前生产代码。30 份子清单登记了共享 Rust 配置文件，其中 ProtocolRecord 还登记节点激活、库存检查和新增的 Redis 目录模块。首次 Unload、Inbox、StandardSaveDigest 等原证明的结果继续绑定各自已验收的提交。正确视图、对应的错误实现、Lean 内核和正式入口的实际通过状态以各候选独立回执为准。
+
 ## 历史 Unload 重放与当前连接的授权撤销（工程修复，尚未证明）
 
 Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。
