@@ -6,40 +6,44 @@ open SandproofReadyClassifier (Parent Inputs)
 open SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot (base_snapshot_readiness)
 namespace SandboxModel.Stage1Protocol.ReadyClassifier.Witness
 open BeforeAdmissionOrigin.Ready (baseIntent baseEntry baseSession)
-open InboxAppend.Values (createEntry firstRenew unload afterUnload)
+open InboxAppend.Values (createEntry firstRenew unload afterUnload runningSession waitingSdk)
 open controller.lifecycle_inbox.readiness (NativeCreateSnapshot CreateReadiness)
 variable [Parent] [i : Inputs]
 
 abbrev create := baseIntent i.record i.ready i.carriers createEntry.intent
-abbrev saved := baseSession i.record i.ready i.carriers afterUnload
-abbrev current := baseEntry i.record i.ready i.carriers (InboxRecord.pendingEntry unload)
+abbrev originEntry := baseEntry i.record i.ready i.carriers createEntry
+abbrev running := baseSession i.record i.ready i.carriers runningSession
 abbrev capacity : sandproof_protocol.lifecycle.observation.CreateRefusalReason :=
   cast i.carriers.refusal.symm .Capacity
 
 /-- Exact equality and an explicit stored refusal are simultaneously realizable. -/
 theorem equal_refused :
-    base_snapshot_readiness create create current {saved with refusal := some capacity} none =
+    base_snapshot_readiness create create originEntry {running with refusal := some capacity} none =
       .ok (.Refused capacity) := by
   rw [classifier_contract]
   simp only [decision]
 
 /-- A fully matched request without refusal or a native mapping. -/
 theorem equal_pending :
-    base_snapshot_readiness create create current saved none = .ok (.Pending .NoLocalMapping) := by
+    base_snapshot_readiness create create originEntry running none = .ok (.Pending .NoLocalMapping) := by
   rw [classifier_contract]
-  have why : saved.refusal = none := rfl
+  have why : running.refusal = none := rfl
   simp [decision, why]
 
 abbrev renew := baseEntry i.record i.ready i.carriers (InboxRecord.pendingEntry firstRenew)
+abbrev renewalEntry (applied : Option I64) := {renew with applied_deadline := applied}
+def renewalSession (applied : Option I64) :=
+  let session := baseSession i.record i.ready i.carriers waitingSdk
+  {session with entries := alloc.vec.Vec.from [originEntry, renewalEntry applied] (by simp; scalar_tac)}
 abbrev withDeadline (n : NativeCreateSnapshot) (d : I64) : NativeCreateSnapshot :=
   {n with lifetime := some ⟨none, d, d, d, 0#u64⟩}
 
 private theorem renewal_rule (applied : Option I64) (native : Option NativeCreateSnapshot) :
-    decision create renew.intent {renew with applied_deadline := applied} saved native =
+    decision create renew.intent (renewalEntry applied) (renewalSession applied) native =
       (by classical exact if (∃ d, applied = some d ∧ NativeDeadline native = some d) then
         (CreateReadiness.Pending .NoLocalMapping) else CreateReadiness.NotCurrent) := by
   classical
-  have why : saved.refusal = none := rfl
+  have why : (renewalSession applied).refusal = none := rfl
   have unresolved : renew.unload_resolution = none := rfl
   have distinct : renew.intent ≠ create := by
     intro eq
@@ -55,12 +59,12 @@ private theorem renewal_rule (applied : Option I64) (native : Option NativeCreat
 /-- The same applied deadline and target passes. Altering only the applied deadline, or
 removing both deadlines, selects NotCurrent for the same Create/Renew history. -/
 theorem deadline_inputs (n : NativeCreateSnapshot) :
-    base_snapshot_readiness create renew.intent {renew with applied_deadline := some 100#i64}
-      saved (some (withDeadline n 100#i64)) = .ok (.Pending .NoLocalMapping) ∧
-    base_snapshot_readiness create renew.intent {renew with applied_deadline := some 99#i64}
-      saved (some (withDeadline n 100#i64)) = .ok .NotCurrent ∧
-    base_snapshot_readiness create renew.intent {renew with applied_deadline := none}
-      saved none = .ok .NotCurrent := by
+    base_snapshot_readiness create renew.intent (renewalEntry (some 100#i64))
+      (renewalSession (some 100#i64)) (some (withDeadline n 100#i64)) = .ok (.Pending .NoLocalMapping) ∧
+    base_snapshot_readiness create renew.intent (renewalEntry (some 99#i64))
+      (renewalSession (some 99#i64)) (some (withDeadline n 100#i64)) = .ok .NotCurrent ∧
+    base_snapshot_readiness create renew.intent (renewalEntry none)
+      (renewalSession none) none = .ok .NotCurrent := by
   simp only [classifier_contract, renewal_rule]
   simp [NativeDeadline, withDeadline]
 
@@ -79,11 +83,14 @@ private theorem different : createEntry.intent ≠ differentKey := by
   have key := congrArg (fun v => v.request.binding.key.sequence) same
   exact (by decide : 1#u64 ≠ 99#u64) key
 
-abbrev originEntry := baseEntry i.record i.ready i.carriers createEntry
 abbrev changed := baseIntent i.record i.ready i.carriers differentKey
-abbrev resolved :=
-  baseEntry i.record i.ready i.carriers {(InboxRecord.pendingEntry unload) with
-    unload_resolution := some (.AfterCapture ⟨0#u64, 10#u64, 20#u64, 3#u64, 1#u64⟩)}
+def resolvedValue : PEntry := {(InboxRecord.pendingEntry unload) with
+  local_operation := some 30#u64
+  unload_resolution := some (.AfterCapture ⟨0#u64, 10#u64, 20#u64, 3#u64, 1#u64⟩)}
+abbrev resolved := baseEntry i.record i.ready i.carriers resolvedValue
+def saved :=
+  let session := baseSession i.record i.ready i.carriers afterUnload
+  {session with entries := alloc.vec.Vec.from [originEntry, resolved] (by simp; scalar_tac)}
 
 private theorem protocol_base (e : PEntry) :
     protocolEntry (baseEntry i.record i.ready i.carriers e) = e := by
@@ -94,23 +101,23 @@ private theorem protocol_base_intent (x : SandproofStage1RequestRust.sandproof_p
   simp [protocolIntent, baseIntent, BaseSnapshotLink.intentRoundtrip]
 
 private theorem history : OriginSelection.selection (saved.entries.val.map protocolEntry) = some createEntry := by
-  have rows : saved.entries.val = [originEntry, current] := rfl
+  have rows : saved.entries.val = [originEntry, resolved] := rfl
   rw [rows]
-  simp only [List.map_cons, List.map_nil, originEntry, current, protocol_base]
+  simp only [List.map_cons, List.map_nil, originEntry, resolved, protocol_base]
   rfl
 
 /-- At the same accepted version only one key matches the original Create. -/
 theorem last_source_inputs :
     changed.accepted_version = create.accepted_version ∧
-    base_snapshot_readiness create current.intent resolved saved none = .ok (.Pending .NoLocalMapping) ∧
-    base_snapshot_readiness changed current.intent resolved saved none = .ok .NotCurrent := by
+    base_snapshot_readiness create resolved.intent resolved saved none = .ok (.Pending .NoLocalMapping) ∧
+    base_snapshot_readiness changed resolved.intent resolved saved none = .ok .NotCurrent := by
   have why : saved.refusal = none := rfl
   have openResolution : resolved.unload_resolution.isSome = true := rfl
   have notRenew (x : sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) :
-      ¬AppliedRenewal x.request.operation current.intent.request.operation resolved none := by
+      ¬AppliedRenewal x.request.operation resolved.intent.request.operation resolved none := by
     change ¬False
     exact id
-  have mismatch' : current.intent ≠ changed := by
+  have mismatch' : resolved.intent ≠ changed := by
     intro h
     have op := congrArg (fun x => x.request.operation) h
     contradiction
@@ -138,16 +145,29 @@ theorem last_source_inputs :
 
 def laterSession :=
   let later := baseEntry i.record i.ready i.carriers {createEntry with intent := differentKey}
-  {saved with entries := alloc.vec.Vec.from [originEntry, current, later] (by simp; scalar_tac)}
+  {saved with entries := alloc.vec.Vec.from [originEntry, later, resolved] (by simp; scalar_tac)}
+
+abbrev CurrentRow (session : controller.lifecycle_inbox.model.Session) (e : controller.lifecycle_inbox.model.Entry) : Prop :=
+  controller.lifecycle_inbox.readiness.snapshot.first_entry_at_version
+    (alloc.vec.Vec.deref session.entries) session.current_version = .ok (some e)
+
+/-- The original forward scan selects the exact entry passed to the classifier in each fixture. -/
+theorem witness_current_rows (applied : Option I64) :
+    CurrentRow running originEntry ∧
+    CurrentRow {running with refusal := some capacity} originEntry ∧
+    CurrentRow (renewalSession applied) (renewalEntry applied) ∧
+    CurrentRow saved resolved ∧ CurrentRow laterSession resolved := by
+  simp only [CurrentRow, firstEntryOrdered]
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 theorem superseded_source :
-    base_snapshot_readiness create current.intent resolved laterSession none = .ok .NotCurrent := by
-  have rows : laterSession.entries.val = [originEntry, current,
-      baseEntry i.record i.ready i.carriers {createEntry with intent := differentKey}] := rfl
+    base_snapshot_readiness create resolved.intent resolved laterSession none = .ok .NotCurrent := by
+  have rows : laterSession.entries.val = [originEntry,
+      baseEntry i.record i.ready i.carriers {createEntry with intent := differentKey}, resolved] := rfl
   have newest : OriginSelection.selection (laterSession.entries.val.map protocolEntry) =
       some {createEntry with intent := differentKey} := by
     rw [rows]
-    simp only [List.map_cons, List.map_nil, originEntry, current, protocol_base]
+    simp only [List.map_cons, List.map_nil, originEntry, resolved, protocol_base]
     rfl
   have wrong : ¬SameSource (OriginSelection.selection (laterSession.entries.val.map protocolEntry)) create := by
     rintro ⟨e, selected, same⟩
@@ -183,10 +203,10 @@ theorem conforms_source : Conforms base_snapshot_readiness := classifier_contrac
 extracted implementation can be checked by evaluating it at these same inputs. -/
 theorem rejects_wrong_result (run : Run)
     (observed :
-        run create create current {saved with refusal := some capacity} none = .ok (.Pending .NoLocalMapping) ∨
-        run create renew.intent {renew with applied_deadline := some 100#i64} saved none =
+        run create create originEntry {running with refusal := some capacity} none = .ok (.Pending .NoLocalMapping) ∨
+        run create renew.intent (renewalEntry (some 100#i64)) (renewalSession (some 100#i64)) none =
           .ok (.Pending .NoLocalMapping) ∨
-        run changed current.intent resolved saved none = .ok (.Pending .NoLocalMapping)) :
+        run changed resolved.intent resolved saved none = .ok (.Pending .NoLocalMapping)) :
     ¬Conforms run := by
   intro agrees
   have replay (request now entry session native) : run request now entry session native =
@@ -207,6 +227,7 @@ end SandboxModel.Stage1Protocol.ReadyClassifier.Witness
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.equal_pending
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.deadline_inputs
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.last_source_inputs
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.witness_current_rows
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.superseded_source
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.conforms_source
 #audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.Witness.rejects_wrong_result

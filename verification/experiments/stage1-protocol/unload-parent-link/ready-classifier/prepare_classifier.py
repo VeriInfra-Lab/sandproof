@@ -47,7 +47,7 @@ PROOFS = {
     'ReadyClassifierOrigin': ('source_origin',),
     'ReadyClassifierPolicy': ('incarnation_compare', 'classifier_contract', 'successful_fill_decision'),
     'ReadyClassifierWitnesses': ('Witness.equal_refused', 'Witness.equal_pending', 'Witness.deadline_inputs',
-                                 'Witness.last_source_inputs', 'Witness.superseded_source',
+                                 'Witness.last_source_inputs', 'Witness.witness_current_rows', 'Witness.superseded_source',
                                  'Witness.conforms_source', 'Witness.rejects_wrong_result'),
 }
 ROOT_MODULE = 'ReadyClassifierWitnesses'
