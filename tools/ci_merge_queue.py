@@ -1,4 +1,4 @@
-"""Resolve one protected test promotion from a real GitHub merge group."""
+"""Resolve one protected main promotion from a real GitHub merge group."""
 import argparse
 from dataclasses import dataclass
 import json
@@ -7,21 +7,21 @@ from pathlib import Path
 import re
 import subprocess
 
+from tools.promotion_source import is_integration_source
 from tools.ci_github_app import REPOSITORY, Transport
 
 REPOSITORY_ID = 1359710455
-TARGET = 'refs/heads/test'
-QUEUE_PREFIX = 'refs/heads/gh-readonly-queue/test/'
+TARGET = 'refs/heads/main'
+QUEUE_PREFIX = 'refs/heads/gh-readonly-queue/main/'
 PREFIX = '/repos/' + REPOSITORY + '/'
 QUERY = '''
 query ($ref: String!) {
   repository(owner: "VeriInfra-Lab", name: "sandproof") {
     nameWithOwner databaseId
-    base: ref(qualifiedName: "refs/heads/test") { target { oid } }
+    base: ref(qualifiedName: "refs/heads/main") { target { oid } }
     integration: ref(qualifiedName: "refs/heads/integration") { target { oid } }
-    main: ref(qualifiedName: "refs/heads/main") { target { oid } }
     group: ref(qualifiedName: $ref) { target { oid } }
-    mergeQueue(branch: "test") {
+    mergeQueue(branch: "main") {
       entries(first: 2) {
         totalCount pageInfo { hasNextPage }
         nodes {
@@ -55,7 +55,7 @@ class QueueGroup:
     def __post_init__(self):
         if not isinstance(self.ref, str) or re.fullmatch(
                 re.escape(QUEUE_PREFIX) + r'[A-Za-z0-9][A-Za-z0-9._/-]{0,180}', self.ref) is None:
-            raise ValueError('expected an exact test queue ref')
+            raise ValueError('expected an exact main queue ref')
         if '..' in self.ref or self.ref.endswith(('/', '.')) or '//' in self.ref:
             raise ValueError('invalid queue ref')
         object_id(self.sha)
@@ -68,7 +68,7 @@ class QueueGroup:
         group = event['merge_group']
         if (event.get('action') != 'checks_requested' or group.get('base_ref') != TARGET
                 or event.get('repository', {}).get('id') != REPOSITORY_ID):
-            raise ValueError('expected a real test merge_group request')
+            raise ValueError('expected a real main merge_group request')
         return cls(group['head_ref'], group['head_sha'], group['base_sha'])
 
     def observe(self, graphql, commit):
@@ -81,13 +81,13 @@ class QueueGroup:
         if (repo.get('databaseId') != REPOSITORY_ID or repo.get('nameWithOwner') != REPOSITORY
                 or (repo.get('group') or {}).get('target', {}).get('oid') != self.sha
                 or (repo.get('base') or {}).get('target', {}).get('oid') != self.base):
-            raise ValueError('current queue ref or test base differs from the requested group')
+            raise ValueError('current queue ref or main base differs from the requested group')
         queue = repo.get('mergeQueue')
         entries = queue.get('entries') if queue else None
         if (not entries or entries.get('totalCount') != 1
                 or entries.get('pageInfo', {}).get('hasNextPage') is not False
                 or len(entries.get('nodes', ())) != 1):
-            raise ValueError('requires exactly one live test queue member')
+            raise ValueError('requires exactly one live main queue member')
         entry, = entries['nodes']
         pr = entry['pullRequest']
         source, head = pr['headRefName'], object_id(pr['headRefOid'])
@@ -95,9 +95,9 @@ class QueueGroup:
                 or (entry.get('baseCommit') or {}).get('oid') != self.base
                 or pr.get('state') != 'OPEN' or pr.get('isDraft') is not False
                 or pr.get('isCrossRepository') is not False
-                or pr.get('baseRefName') != 'test' or pr.get('baseRefOid') != self.base
-                or source not in ('integration', 'main') or head == self.base
-                or (repo.get(source) or {}).get('target', {}).get('oid') != head
+                or pr.get('baseRefName') != 'main' or pr.get('baseRefOid') != self.base
+                or not is_integration_source(source, head) or head == self.base
+                or (source == 'integration' and (repo.get(source) or {}).get('target', {}).get('oid') != head)
                 or type(pr.get('number')) is not int or pr['number'] <= 0
                 or not isinstance(pr.get('title'), str)
                 or any((pr.get(side) or {}).get('databaseId') != REPOSITORY_ID
@@ -144,7 +144,7 @@ def workflow_pr(group, get, commit):
 
     match_ref(group.ref, group.sha)
     match_ref(TARGET, group.base)
-    rows = get(PREFIX + 'pulls?state=open&base=test&per_page=100')
+    rows = get(PREFIX + 'pulls?state=open&base=main&per_page=100')
     if not isinstance(rows, list) or len(rows) >= 100:
         raise ValueError('cannot establish a unique original promotion PR from the open inventory')
     matches = [row for row in rows if row['head'].get('sha') == head
@@ -154,7 +154,7 @@ def workflow_pr(group, get, commit):
     row, = matches
     source = row['head'].get('ref')
     if (row.get('state') != 'open' or row.get('draft') is not False
-            or row['base'].get('ref') != 'test' or source not in ('integration', 'main')
+            or row['base'].get('ref') != 'main' or not is_integration_source(source, head)
             or type(row.get('number')) is not int or row['number'] <= 0
             or not isinstance(row.get('title'), str)
             or any((row[side].get('repo') or {}).get('id') != REPOSITORY_ID
@@ -168,7 +168,7 @@ def workflow_pr(group, get, commit):
 def pr_event(row):
     return {'pull_request': dict(number=row['pull'], title=row['title'],
         head=dict(ref=row['source'], sha=row['head'], repo={'id': REPOSITORY_ID}),
-        base=dict(ref='test', sha=row['base'], repo={'id': REPOSITORY_ID}))}
+        base=dict(ref='main', sha=row['base'], repo={'id': REPOSITORY_ID}))}
 
 
 def main():

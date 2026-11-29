@@ -18,7 +18,7 @@ class PreparationRecoveryTest(unittest.TestCase):
         self.checkout = self.root/'checkout'
         for d in (self.state_dir, self.ci_dir, self.checkout):
             d.mkdir(mode=0o700)
-        self.next = gate.Candidate(681, 'integration', '1'*40, '2'*40, '3'*40, '4'*40)
+        self.next = gate.Candidate(681, 'integration', '1'*40, '2'*40, '3'*40, '4'*40, target='main')
         self.config = dict(state_root=str(self.state_dir), ci_state_root=str(self.ci_dir),
                            repository=str(self.checkout), ordinary_check_app_id=15368,
                            promotion_floor='5'*40)
@@ -81,7 +81,7 @@ class PreparationRecoveryTest(unittest.TestCase):
         def queue(head, base, observed_promotion, recovery):
             self.assertEqual(archive.read_bytes(), original_bytes)
             self.assertEqual((head, base), (self.next.head, self.next.base))
-            self.assertEqual(observed_promotion, ('integration', 'test', self.next.head))
+            self.assertEqual(observed_promotion, ('integration', 'main', self.next.head))
             self.assertEqual(recovery['next_promotion'], next_promotion)
             self.assertEqual(recovery['original_intent_sha256'], e2e.file_digest(self.intent))
             self.supervisor.state = dict(phase='waiting', candidate=head, base=base,

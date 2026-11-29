@@ -27,7 +27,7 @@ def git(*args):
 
 def invocation(pr):
     error = validate({'pull_request': pr})
-    if error or pr['base']['ref'] != 'integration' or pr['head']['ref'] == 'test':
+    if error or pr['base']['ref'] != 'integration' or pr['head']['ref'] == 'main':
         raise ValueError(error or 'expected a task PR targeting integration')
     head, base = pr['head']['sha'], pr['base']['sha']
     if (git('rev-parse', 'HEAD') != head or len(base) != 40 or not all(c in '0123456789abcdef' for c in base)

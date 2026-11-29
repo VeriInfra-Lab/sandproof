@@ -1,4 +1,4 @@
-"""Record the original full Stage1 run and publish it on a protected test merge."""
+"""Record the original full Stage1 run and publish it on a protected main merge."""
 import argparse
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -18,6 +18,7 @@ from tools import formal_builds
 from tools.ci_e2e_supervisor import PREFIX, REPO, Checks, git, is_ancestor
 from tools.ci_github_app import (APIError, CHECK_PERMISSIONS, PERMISSIONS, SOURCE_PERMISSIONS,
                                GitHubApp, Transport)
+from tools.promotion_source import is_integration_source
 from tools.ci_merge_queue import QueueGroup, TARGET, graphql_lookup
 from tools.native_task import OWNER as NATIVE_TASK_OWNER, preserve
 from tools.system_acceptance import digest, json_file, private_path, write_once
@@ -50,10 +51,11 @@ class Candidate:
     base: str
     merge: str
     tree: str
+    target: str
 
     def __post_init__(self):
-        if self.source not in ('integration', 'main'):
-            raise ValueError('only protected source refs may promote to test')
+        if self.target != 'main' or not is_integration_source(self.source, self.head):
+            raise ValueError('expected the integration candidate for main')
         if type(self.pull) is not int or not 0 < self.pull < 10**9:
             raise ValueError('invalid promotion PR number')
         for value in (self.head, self.base, self.merge, self.tree):
@@ -62,7 +64,7 @@ class Candidate:
             raise ValueError('promotion must be a distinct two-parent merge')
 
     def refs(self):
-        return 'refs/heads/' + self.source, 'refs/heads/test', f'refs/pull/{self.pull}/merge'
+        return 'refs/heads/' + self.source, 'refs/heads/main', f'refs/pull/{self.pull}/merge'
 
     def observe(self, *, source_client, proxy):
         """Re-read all three refs in one request immediately before publication."""
@@ -73,7 +75,14 @@ class Candidate:
             raise ValueError('malformed GitHub ref readback')
         if len(pairs) != len(names) or {name: sha for sha, name in pairs} != dict(
                 zip(names, (self.head, self.base, self.merge))):
-            raise ValueError('protected head, base or GitHub test merge moved')
+            raise ValueError('protected head, base or GitHub main merge moved')
+        if self.source != 'integration':
+            get = Transport(proxy)
+            endpoint = PREFIX + 'compare/' + self.head + '...integration'
+            comparison = get('GET', endpoint, None)
+            if (comparison.get('status') not in ('identical', 'ahead')
+                    or (comparison.get('merge_base_commit') or {}).get('sha') != self.head):
+                raise ValueError('pinned source is outside protected integration history')
         # Public PR metadata needs no installation permission or credential.
         pull = Transport(proxy)('GET', PREFIX + 'pulls/' + str(self.pull), None)
         repo = REPO.removeprefix('https://github.com/').removesuffix('.git')
@@ -81,7 +90,7 @@ class Candidate:
                 or pull.get('draft') is not False or pull.get('mergeable') is not True
                 or pull.get('merge_commit_sha') != self.merge
                 or pull['head'].get('ref') != self.source or pull['head'].get('sha') != self.head
-                or pull['base'].get('ref') != 'test' or pull['base'].get('sha') != self.base
+                or pull['base'].get('ref') != self.target or pull['base'].get('sha') != self.base
                 or any(pull[side]['repo'].get('full_name') != repo for side in ('head', 'base'))):
             raise ValueError('GitHub PR is no longer an open protected promotion on the exact merge')
 
@@ -89,13 +98,13 @@ class Candidate:
         current = git('rev-parse', 'HEAD', cwd=checkout)
         if current not in (self.head, self.merge) or git(
                 'status', '--porcelain', '--untracked-files=normal', cwd=checkout):
-            raise ValueError('promotion requires a clean checkout of its exact source or test merge')
+            raise ValueError('promotion requires a clean checkout of its exact source or main merge')
         if (git('rev-parse', 'HEAD^{tree}', cwd=checkout) != self.tree
                 or git('show', '-s', '--format=%P', self.merge, cwd=checkout).split() != [self.base, self.head]
                 or git('rev-parse', self.head + '^{tree}', cwd=checkout) != self.tree
                 or git('rev-parse', self.merge + '^{tree}', cwd=checkout) != self.tree
                 or not is_ancestor(self.base, self.head, cwd=checkout)):
-            raise ValueError('GitHub test merge is not the source tree on the current target base')
+            raise ValueError('GitHub main merge is not the source tree on the current target base')
 
 
 def msra_directory(path):
@@ -568,7 +577,7 @@ def promotion_inputs(api, candidate, ordinary_app):
     row = latest_check(check_runs(api, candidate.head), E2E, candidate.head, api.app_id)
     if not succeeded(row):
         raise ValueError('existing E2E is pending, failed, absent or from the wrong SHA/App')
-    expected = dict(schema=1, source=candidate.source, target='test', head=candidate.head,
+    expected = dict(schema=1, source=candidate.source, target=candidate.target, head=candidate.head,
                     base=candidate.base, tree=candidate.tree)
     if json.loads(row['output'].get('text') or 'null') != expected:
         raise ValueError('existing E2E is bound to a different source, base or tree')
@@ -577,36 +586,36 @@ def promotion_inputs(api, candidate, ordinary_app):
 
 def require_queue_policy(api, ruleset_id):
     if type(ruleset_id) is not int or ruleset_id <= 0 or api.app_id != GATE_APP:
-        raise ValueError('exact approved test merge queue ruleset and App required')
-    original = api.request('GET', PREFIX + 'branches/test/protection')
+        raise ValueError('exact approved main merge queue ruleset and App required')
+    original = api.request('GET', PREFIX + 'branches/main/protection')
     classic = original['required_status_checks']
     required = {**{name: ACTIONS_APP for name in ORDINARY}, E2E: GATE_APP}
     rows = classic['checks']
     if (classic.get('strict') is not True or original.get('enforce_admins', {}).get('enabled') is not True
             or {row['context']: row['app_id'] for row in rows} != required
             or len(rows) != len(required)):
-        raise ValueError('existing five native test checks and administrator enforcement are required')
+        raise ValueError('existing five native main checks and administrator enforcement are required')
     ruleset = api.request('GET', PREFIX + 'rulesets/' + str(ruleset_id))
     if (ruleset.get('id') != ruleset_id or ruleset.get('enforcement') != 'active'
             or ruleset.get('target') != 'branch' or ruleset.get('source_type') != 'Repository'
             or ruleset.get('source') != REPO.removeprefix('https://github.com/').removesuffix('.git')
             or ruleset.get('bypass_actors') != []
             or ruleset.get('conditions') != {'ref_name': {'include': [TARGET], 'exclude': []}}):
-        raise ValueError('approved test queue ruleset is inactive, unbound or allows bypass')
-    active = api.request('GET', PREFIX + 'rules/branches/test')
+        raise ValueError('approved main queue ruleset is inactive, unbound or allows bypass')
+    active = api.request('GET', PREFIX + 'rules/branches/main')
     configured = [rule for rule in active if rule.get('type') == 'merge_queue']
     status = [rule['parameters'] for rule in active if rule.get('type') == 'required_status_checks'
               and rule.get('ruleset_id') == ruleset_id]
     if (len(configured) != 1 or configured[0].get('ruleset_id') != ruleset_id or len(status) != 1
             or status[0].get('strict_required_status_checks_policy') is not True
             or status[0].get('required_status_checks') != [{'context': GATE, 'integration_id': GATE_APP}]):
-        raise ValueError('test queue and native App-bound Stage1 check are not jointly active')
+        raise ValueError('main queue and native App-bound Stage1 check are not jointly active')
     parameters = configured[0]['parameters']
     for key, expected in (('merge_method', 'MERGE'), ('grouping_strategy', 'ALLGREEN'),
                           ('max_entries_to_build', 1), ('max_entries_to_merge', 1),
                           ('min_entries_to_merge', 1)):
         if parameters.get(key) != expected:
-            raise ValueError('test queue must validate one candidate with all checks')
+            raise ValueError('main queue must validate one candidate with all checks')
 
 
 def evidence_record(candidate, digests, ordinary, e2e):
@@ -690,7 +699,7 @@ class ReadAPI:
 
 def equivalent_push(event, api):
     """Only omit the duplicate workspace when GitHub shows the prior exact gate."""
-    if (event.get('ref') != 'refs/heads/test'
+    if (event.get('ref') != 'refs/heads/main'
             or event.get('repository', {}).get('full_name') != REPO.removeprefix(
                 'https://github.com/').removesuffix('.git')
             or event.get('forced') is not False or event.get('deleted') is not False):
@@ -782,8 +791,8 @@ def main():
     if args.config is None or args.native is not None or args.resume_from is not None or os.geteuid() != 0:
         parser.error('publication requires the installed protected App process and existing full evidence')
     config = json_file(private_path(args.config))
-    if config.get('test_queue_approved') is not True or config.get('app_id') != GATE_APP:
-        raise ValueError('test promotion publication is disabled until protected queue rollout approval')
+    if config.get('main_queue_approved') is not True or config.get('app_id') != GATE_APP:
+        raise ValueError('main promotion publication is disabled until protected queue rollout approval')
     directory = private_path(config['state_root'], directory=True)
     credentials = Path(os.environ['CREDENTIALS_DIRECTORY'])
     transport = Transport(config['proxy'])
@@ -795,7 +804,7 @@ def main():
             raise ValueError('publication installation differs from the protected branch App')
     with receipts.locked(directory):
         def policy():
-            require_queue_policy(clients[2], config['test_queue_ruleset_id'])
+            require_queue_policy(clients[2], config['main_queue_ruleset_id'])
 
         def readback(*values):
             return operator_readback(*values, config['evidence_uid'])

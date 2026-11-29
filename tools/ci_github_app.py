@@ -147,7 +147,7 @@ class GitHubApp:
         # Reading ruleset bypass actors requires an installation that can
         # administer the ruleset. This client only reads protection policy.
         policy = method == 'GET' and self.permissions == PERMISSIONS and (
-            suffix in ('branches/test/protection', 'rules/branches/test')
+            suffix in ('branches/main/protection', 'rules/branches/main')
             or re.fullmatch(r'rulesets/[1-9][0-9]*', suffix))
         source = (method == 'GET' and self.permissions == SOURCE_PERMISSIONS
                   and re.fullmatch(r'git/commits/[0-9a-f]{40}', suffix))

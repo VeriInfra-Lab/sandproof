@@ -28,11 +28,11 @@ bash scripts/ning-pr-checks.sh closeout /data2/sandproof/runs/pr-scope-EXAMPLE
 
 ## 晋升前的完整验收
 
-普通任务 PR 进入 `integration` 前保留四项 GitHub CI，并按[开发规则](../CONTRIBUTING.md#3-测试规则)运行受影响检查。准备就绪的改动按主题汇集后，用预计实际合到 `test` 的源提交、目标基线和 GitHub 合并代码树登记一轮完整验收。不要为同一候选重复启动 Rust、Stage1 或 E2E。
+普通任务 PR 进入 `integration` 前保留四项 GitHub CI，并按[开发规则](../CONTRIBUTING.md#3-测试规则)运行受影响检查。准备就绪的改动按主题汇集后，用预计实际合到 `main` 的源提交、目标基线和 GitHub 合并代码树登记一轮完整验收。不要为同一候选重复启动 Rust、Stage1 或 E2E。
 
 当源提交已包含目标基线，且源与 GitHub 测试合并提交的代码树相同，可以从任一份精确检出调用原完整入口。保留普通 Rust 的原始封印、Stage1 对该封印的读回记录、执行配置及原始 E2E 回执。运行证据通过 Git 对象、构建输入和工具摘要绑定；只改变目录位置不能替换其中任一项。工具锁、XFS 夹具、托管 Redis 的私有 ext4 临时目录和独立证据路径沿用实际宿主配置。
 
-在 msra 使用宿主启动器进入[晋升入口](../tools/ci_promotion_acceptance.py)。候选文件列明 PR 号、源分支、源提交、目标基线、GitHub 试合并提交和代码树。宿主将晋升进程纳入实际 64 CPU 和 160 GiB 内存上限，按下文配置运行原生、轻量和形式任务。原生执行使用既有共享 `CARGO_TARGET_DIR`，登记在任务里的私有 Rust 构建按下文回收。
+在 msra 使用宿主启动器进入[晋升入口](../tools/ci_promotion_acceptance.py)。候选 JSON 列明 PR 号 `pull`、源分支 `source`、目标 `target`（main），以及四个完整对象 ID `head`、`base`、`merge`、`tree`，分别对应源提交、main 基线、GitHub 试合并提交及其树。为允许 integration 在验收期间继续前进，从本仓 integration 的精确提交建立同仓短期引用 `promotion/<40 位 SHA>`，以此引用向 main 开 PR。发布器检查引用名、提交及 integration 祖先关系。直接以 integration 开 PR 时，源引用前移会产生新候选。宿主将晋升进程纳入实际 64 CPU 和 160 GiB 内存上限，按下文配置运行原生、轻量和形式任务。原生执行使用既有共享 `CARGO_TARGET_DIR`，登记在任务里的私有 Rust 构建按下文回收。
 
 开始新的完整 Rust 验收前，入口先核对 Stage1 冻结表、当前源登记和组件预检所覆盖的来源清单，错误记入本轮的 `stage1-freeze.log` 或 `stage1-registration.log`。这一步可以在占用 Rust 验收锁前发现失配。最终仍由原完整入口核对原生收据、实际抽取和 Lean 结果。
 
@@ -51,11 +51,11 @@ bash scripts/python-entry.sh -m tools.ci_promotion_acceptance closeout \
   --candidate "$candidate_json" --checkout "$candidate_checkout" --output "$original_output"
 ```
 
-`test` 原五项必需检查及其 App 绑定继续生效。新增规则仅作用于 `test`，要求使用单候选合并队列，且 `Promotion / Stage1` 只能由原受保护 App 发布。配置必须生效且无绕过角色，发布器才接受 `admit`。此时的源提交状态只用于进入队列。
+`main` 原五项必需检查及其 App 绑定继续生效。新增规则仅作用于 `main`，要求使用单候选合并队列，且 `Promotion / Stage1` 只能由原受保护 App 发布。运维核对 Actions App 15368 和原 E2E App 5175756，安装本版监督器和发布器，配置 `main_queue_approved` 与 `main_queue_ruleset_id`。规则集限 `refs/heads/main`、MERGE、ALLGREEN，单成员构建和合并。规则必须生效且无绕过角色，发布器才接受 `admit`。此时的源提交状态只用于进入队列。
 
 真实候选入队后，GitHub 在队列提交上执行原四项 Actions 检查。标题和分支规则使用通过队列事件、Git 对象和现有 PR 核对的原元数据。运维先等待队列提交的四项真实 Actions 全部通过。发布器要求四项最新记录都来自 App 15368，位于同一精确队列 SHA，且结论为 `success`。GitHub 可能视跳过或中性结论为满足保护规则，发布入口要求实际通过并保留四个原检查 ID。发布器继续核对当前唯一队列成员、源提交、目标基线和代码树，并在发出两项 App 检查之前再次确认相关记录。只有原完整 Rust、Stage1 和 E2E 证据仍对应实际合并内容时，才以 `publish --queue-ref <实际队列引用> --queue-sha <实际队列提交>` 发布队列提交上的 `Promotion / Stage1` 和原 `E2E / terminal-bench-ci`。六项检查仍由 GitHub 对同一队列提交强制核对。基线或代码树变化时重新核对证据。现有 `integration`、`main` 的保护继续生效。
 
-源码合入、宿主安装和线上门槛启用分别记录。用下一次已批准晋升的真实候选验证规则和队列检查，不额外制造晋升。保留原保护，读回新规则、实际队列提交、原六项所需检查及其 App 身份，确认基线变化、缺原始证据和失败检查都会阻断。推送后的 Rust 工作流仅对同一合并代码树和精确父提交复用原完整验收。其独立的 root 安装检查和非晋升入口按原规则运行。
+源码合入、宿主安装和线上门槛启用分别记录。用下一次已批准晋升的真实候选验证规则和队列检查，不额外制造晋升。保留原保护，读回新规则、实际队列提交、原六项所需检查及其 App 身份，确认基线变化、缺原始证据和失败检查都会阻断。推送后的 Rust 工作流仅对同一合并代码树和精确父提交复用原完整验收。其独立的 root 安装检查和非晋升入口按原规则运行。首次成功后回填 main 提交、树和回执，以 `git merge-base --is-ancestor <原 test 头> <新 main>` 核对历史，核查在途 PR 的源和目标、CI/部署触发器及保护配置，再按 #1121 退役 test。
 
 现有 E2E 已记录准备单元身份不明、且原虚拟机和各场景均未启动时，可由受信运维使用[监督器](../tools/ci_e2e_supervisor.py)的 `--recover-stopped-preparation` 入口登记下一真实候选。它在原 supervisor 与准入锁下核对并保留旧状态、原失败检查和准备记录，只发布等待状态。正常 supervisor 重新核对新候选与原 CI 后才派发。涉及实际场景、虚拟机、宿主租约或无法确认原退出状态时，保持原阻断。
 
@@ -156,7 +156,7 @@ AOF，不自动重试。原子进程/INFO-PID 双侧核对、密码、内存和 
 
 中心/宿主的[双产物清单](../tools/ci_e2e_artifacts.py)复用唯一[离线准备入口](../tools/ci_e2e_prepare.py)：同一干净候选离线构建 `sandproof-center`、`sandproof-host`、原窗口工具及原迟到动作检查助手，实际执行两个服务的 `contract-versions` 并核对一致。准备不带 App 凭据，不运行 VM，缺固定材料立即失败。固定验收构建使用 `--release` 并明确开启 `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`，让原受控故障点可实际触发；DK 和两题使用同一对真实产物，不另编译一套宿主。这是测试构建，不是普通部署 release 或证明证据。助手必须来自该候选构建目录，其摘要在准备完成后固化，DK 启动前和实际使用前再次核对。监督器源码已拒绝旧 `server` 配置、单服务报告和旧运行状态；工具自测不是已安装或已执行双服务的证据。真实运行、DK 故障组和两题报告仍须同候选组合验收，成功/故意失败/取消收尾完成后才可受控切换原 App 必需检查。不得用现役单服务成功满足新架构验收。
 
-普通 PR 的 SDK、Harbor、标题和分支规则四项任务保持并行、独立检查名称和原测试命令，通过 `sandproof-ci-sdk/harbor/title/policy` 标签分别调度。`sandproof-ci-rust` 仅供 main/test 推送与手动基础检查，迁移中的旧任务仍按原身份收尾。每项任务使用一台全新 Ubuntu 24.04 QEMU 虚拟机和一次性 GitHub JIT 执行器；执行后注销执行器、停止该虚拟机并删除本轮 seed/工作盘，不把前一轮工作盘用于后续任务。模板为只读基线，Ubuntu、执行器、rustup 与 uv 下载指纹由[构建输入](../tools/ci_image_pins.json)记录，Rust 版本仍以 `rust-toolchain.toml` 为准。[uv 安装入口](../tools/ci_install_uv.sh)只从固定官方 PyPI 制品下载 uv 0.11.31，核对 SHA256 后以 root/0555 安装到 `/usr/local/bin/uv`；SDK/Harbor 工作流直接检查 `uv --version`，版本缺失或不符即失败。工具或执行器更新时重新准备基线并重新验收，不能静默沿用旧证据。
+普通 PR 的 SDK、Harbor、标题和分支规则四项任务保持并行、独立检查名称和原测试命令，通过 `sandproof-ci-sdk/harbor/title/policy` 标签分别调度。`sandproof-ci-rust` 仅供 main 推送与手动基础检查，迁移中的旧任务仍按原身份收尾。每项任务使用一台全新 Ubuntu 24.04 QEMU 虚拟机和一次性 GitHub JIT 执行器；执行后注销执行器、停止该虚拟机并删除本轮 seed/工作盘，不把前一轮工作盘用于后续任务。模板为只读基线，Ubuntu、执行器、rustup 与 uv 下载指纹由[构建输入](../tools/ci_image_pins.json)记录，Rust 版本仍以 `rust-toolchain.toml` 为准。[uv 安装入口](../tools/ci_install_uv.sh)只从固定官方 PyPI 制品下载 uv 0.11.31，核对 SHA256 后以 root/0555 安装到 `/usr/local/bin/uv`；SDK/Harbor 工作流直接检查 `uv --version`，版本缺失或不符即失败。工具或执行器更新时重新准备基线并重新验收，不能静默沿用旧证据。
 
 Rust 和 SDK 任务的保存包组件需要实际 XFS reflink；原来宾 ext4 `/tmp` 不满足要求。
 [单任务入口](../tools/ci_vm.py)在这两个档位的 runner 启动前，由可信来宾 root
@@ -348,7 +348,7 @@ python3 -B -m tools.ci_retention --root /var/lib/sandproof-retention/$(id -un) r
 
 ### 中心与宿主拆分的 CI 扩展
 
-[#292](https://github.com/VeriInfra-Lab/sandproof/issues/292) 使用同仓库、两套独立服务产物。普通 PR 四项检查及 test/main 后的 Rust 检查节奏保持；此扩展不增设 root runner，也不要求每 PR 真题或完整 Lean 证明。
+[#292](https://github.com/VeriInfra-Lab/sandproof/issues/292) 使用同仓库、两套独立服务产物。普通 PR 四项检查及 main 推送后的 Rust 检查节奏保持；此扩展不增设 root runner，也不要求每 PR 真题或完整 Lean 证明。
 
 | 环境 | 待增加的工作 | 权限与通过依据 |
 |---|---|---|
@@ -367,7 +367,7 @@ python3 -B -m tools.ci_retention --root /var/lib/sandproof-retention/$(id -un) r
 
 实现、测试脚本和对应工作流先在开发环境验证，再随同一批 PR 推送。macOS 可移植检查不代替 Linux 完整检查；真实双服务/KVM 手动验收使用批准的精确候选和隔离 Linux 主机，不能要求开发者笔记本完成所有测试。普通四项检查名称、权限与晋升门槛保持，中心、Redis 和节点的实际验收范围分别报告。
 
-监督器安装是独立受控步骤，不能靠合入 YAML 自动更新宿主工具。新生产入口候选必须由理解其双服务产物/配置/报告合同的新监督链验收；未安装或合同不匹配时阻塞晋升，不让旧监督器仅跑原服务后回写成功。新版手动验收通过后按下面规则切换唯一监督链，随后再发起正常两级晋升；详细旧入口退出判据见[验收清单](testing-plan.md#53-旧公开入口退出验收)。
+监督器安装是独立受控步骤，不能靠合入 YAML 自动更新宿主工具。新生产入口候选必须由理解其双服务产物/配置/报告合同的新监督链验收；未安装或合同不匹配时阻塞晋升，不让旧监督器仅跑原服务后回写成功。新版手动验收通过后按下面规则切换唯一监督链，随后再发起正常直接晋升；详细旧入口退出判据见[验收清单](testing-plan.md#53-旧公开入口退出验收)。
 
 部署双服务监督链前，必须批准精确代码及配置，并实测同一候选的真实成功、故意失败、取消和精确恢复；源码合入不代替安装或实机验收，切换证据只记录在关联 PR/issue。旧门槛在此之前保持，不产生两个竞争监督器。自动晋升、原 App 身份/检查名/提交与目标基线约束，以及受控命令行手动入口保持。测试用例和单机/多机验收边界统一见[中心与宿主验收](testing-plan.md#5-中心与宿主验收组合验收待完成)，CI 附件保存结果，不回写动态文档。
 
@@ -389,7 +389,7 @@ Rust envd 的受控验收阶段（#311）：
 
 管理服务使用 root 受控且满足仓库 Python 版本要求的解释器；独立候选准备单元复用同一解释器，忽略 Python 环境变量和用户包。可以安装在独立虚拟环境，不要求替换宿主系统 Python；候选源码和离线构建依赖仍分别按原配置核验。
 
-不新增 root GitHub runner，不执行外部 PR 宿主代码或 `pull_request_target`。监督程序、配置、任务来源和工具均由 root 受控安装；自动晋升模式须显式启用，只从固定仓库读取受保护 integration/test/main 的精确引用，接受 integration→test、test→main 及既有 main→test 同步，不接受任务分支、fork 或 PR 自带命令。候选必须包含当前目标基线；已经进入目标的源版本不重复执行。目标独有变更需要先通过正常同步 PR 合入源分支，不能只测源版本而忽略最终组合。未满足历史／普通检查的方向保持阻塞，但不阻止另一个合法且已就绪的方向；服务不主动创建或合并同步 PR。最终合并依赖严格保护防止目标更新竞态。配置和编译产物绑定原运行，重启不能改用新配置或重跑未知工作。
+不新增 root GitHub runner，不执行外部 PR 宿主代码或 `pull_request_target`。监督程序、配置、任务来源和工具均由 root 受控安装；自动晋升模式须显式启用，从固定仓库读取受保护 integration 和 main，只接受唯一的同仓 main 晋升 PR，按 PR 的源、目标及四项 Actions 检查准入。候选必须包含当前目标基线；已经进入目标的源版本不重复执行。目标独有变更需要先通过正常同步 PR 合入源分支，不能只测源版本而忽略最终组合。服务不主动创建或合并同步 PR。最终合并依赖严格保护防止目标更新竞态。配置和编译产物绑定原运行，重启不能改用新配置或重跑未知工作。
 
 普通补充服务与 KVM 服务使用同一准入锁；自动晋升先等待精确候选的四项普通检查完成，核对宿主配置 `ordinary_check_app_id` 对应的最新真实结果，不接受旧成功覆盖新排队／失败或其他 App 的同名检查。没有就绪候选时不占用验收身份、不暂停普通 CI，GitHub 必需 E2E 检查仍待返回。普通检查成功后才发布 E2E 检查并再次核对，KVM 创建自己的暂停标记，等待全部普通任务及未知占用退出，再独占。准备/批次由独立 systemd 单元执行，管理服务重启不停止它们；准备完成后固定实际中心、宿主、窗口工具摘要与协议/业务信封/宿主格式。执行清单另外绑定全部角色目录身份、配置摘要、实际 PID/启动时钟、固定 Redis、证书及完整预算；通用双池和助手不能缺项。恢复汇总时复核候选/格式/服务边界，不能混入旧或不同候选的已回收成绩。按配置大小分批串行，精确收尾确认和脱敏结果持久化后才按原目录设备/inode 回收临时盘，不能宽泛删除他人资源。清理或单元身份未知时保留占用，恢复按原资源核对，不盲目新建。
 
@@ -399,7 +399,7 @@ Rust envd 的受控验收阶段（#311）：
 
 手动入口为同一监督器的 `--candidate <批准的完整提交> --base <目标完整提交>`；可加 `--profile full --batch-size 4`，或重复 `--task <准确题名>`。通过带 `LoadCredential` 的受控 systemd 单元调用；不在 shell/仓库保存令牌。`--local-only` 不回传 GitHub 状态。唯一自动入口使用 `--follow-promotions`，私有配置明确批准 `auto_promotions=true`、固定仓库和 `promotion_floor=<已审查门槛实现的完整提交>`；只接收该最低版本之后的受保护分支，避免首次安装时执行旧 test。旧 `--follow-test`／`auto_test` 已退出候选源码，旧配置明确拒绝，不自动升级或回退。自动模式不接受命令行改题集、手动候选或 `--local-only`。
 
-两级晋升规则由[开发指南](../CONTRIBUTING.md#5-github-配置)维护，两题预装环境的题集、判据与扩展验收范围由[验收清单](testing-plan.md#4-通用模板与-terminal-bench)维护；专用 App 的两题门槛已接通，部署证据留 #14，不在本页维护另一份进度或旧门槛。结果注明原题/兼容/预装环境、评分启动变体和实际范围；普通任务 PR 不跑真题。test/main 的端到端检查绑定专用 GitHub App 的 ID，运行中阻塞、真实成功后才放行；integration 的保护不增加真题门槛。手动覆盖使用 `/ diagnostic`，不能满足正式门槛；人工换题须独立身份，原超时不能改成成功。GitHub 页面手动入口仍未接通，受控命令行入口保留。
+直接晋升规则由[开发指南](../CONTRIBUTING.md#5-github-配置)维护，两题预装环境的题集、判据与扩展验收范围由[验收清单](testing-plan.md#4-通用模板与-terminal-bench)维护；专用 App 的两题门槛已接通，部署证据留 #14，不在本页维护另一份进度或旧门槛。结果注明原题/兼容/预装环境、评分启动变体和实际范围；普通任务 PR 不跑真题。main 的端到端检查绑定专用 GitHub App 的 ID，运行中阻塞、真实成功后才放行；integration 的保护不增加真题门槛。手动覆盖使用 `/ diagnostic`，不能满足正式门槛；人工换题须独立身份，原超时不能改成成功。GitHub 页面手动入口仍未接通，受控命令行入口保留。
 
 新双服务监督配置必须显式提供固定 `dk_rounds=6`，故障组还检查它严格超过实际四个保留位置。六轮用于在原 600 秒存活时间和逐轮 60 秒保留期内验证位置复用，不调高寿命或容量来容纳更多轮。`dk_checkpoint_tail_inputs` 同样必填（16～128，示例 128），在全新配置首次初始化前交给原维护策略，使有限场景确实越过声明的检查点触发条件；不改生产维护算法，也不靠空闲等待或删增长断言造通过。故障摘要只附有效整数 HTTP 状态（缺失仍为未知），不输出 SDK 异常正文。中心原等待与 Redis 查询失败另有每进程各最多 64 次输出尝试的固定阶段/错误类别及数值时间诊断；不输出请求、身份、令牌、路径或 Redis 错误原文，输出失败不重试，也不改变期限、围栏或返回值。故障组仍受原 7200 秒总期限约束，按同一配置摘要记录循环、采样、检查点输入界和原镜像/预算；它与两题共享原候选，但有独立的新测试数据和精确资源身份。`rootfs` 是该受保护配置批准的基础盘；两题预装档位的实际题目盘另由 `ci_fixtures` 固定，不能为了故障测试暗中替换题目盘或提高磁盘额度。非 root 角色的暂存父目录及祖先必须可遍历；不能放在 root 私有运行目录之下，具体角色子目录仍各自保持 0700。
 

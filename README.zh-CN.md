@@ -31,7 +31,7 @@ Sandproof 是一个以 Rust 实现、以 Lean 验证关键控制逻辑的有状�
 详细文档目前主要为中文；本页提供英文入口，未表示全部文档已有译本。
 
 - [总计划与任务](https://github.com/VeriInfra-Lab/sandproof/issues/1)、[里程碑](https://github.com/VeriInfra-Lab/sandproof/milestones)
-- [开发指南](CONTRIBUTING.md)：分支、提交、PR、测试和文档维护规则；任务 → integration → test → main
+- [开发指南](CONTRIBUTING.md)：分支、提交、PR、测试和文档维护规则；任务 → integration → main
 - [本分支文档目录](docs/README.md)：已集成基线的文档与工具说明
 - [当前阶段蓝图](docs/project-blueprint.md)、[架构](docs/ARCHITECTURE.md)、[模块合同](docs/module-contracts.md)：最新目标、责任及失败语义
 - [当前验证设计](docs/formal-verification-design.md)、[证明覆盖](docs/proof-coverage.md)、[验收清单](docs/testing-plan.md)：目标性质、适用范围及实机判据

@@ -6,7 +6,7 @@ on:
     # already run the same checks; avoid cancelling/restarting them on readiness.
     types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main, test]
+    branches: [main]
   merge_group:
   workflow_dispatch:
 
