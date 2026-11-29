@@ -1,0 +1,117 @@
+import RecordParent
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+abbrev RowResult := SandproofOriginalSourceRowsRust.sandbox_controller_core.model.OperationResult
+
+@[reducible] def rowViews (v : Views) : Views :=
+  { v with startup := { v.startup with ty27 := RowResult } }
+
+@[reducible] def ledgerTypes (base : SandproofUnloadOriginalLedger.Representations) :
+    SandproofUnloadOriginalLedger.Representations :=
+  { base with ty12 := SandproofOriginalSourceRowsRust.sandbox_controller_core.model.RestoreSource }
+
+def ledgerResult (v : Views) (base : SandproofUnloadOriginalLedger.Representations) :
+    letI : Representations := shared (RecordCompletion.views (rowViews v))
+    letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+    RowResult → LedgerResult (ledgerTypes base) :=
+  letI : Representations := shared (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadOriginalLedger.Representations := ledgerReps (ledgerTypes base)
+  fun
+  | .Running generation => .Running generation
+  | .Paused restore => .Paused restore
+  | .Destroyed => .Destroyed
+  | .Failed reason => .Failed reason
+
+def parentResult (v : Views) (base : SandproofUnloadOriginalLedger.Representations) :
+    letI : Representations := shared (RecordCompletion.views (rowViews v))
+    letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+    LedgerResult (ledgerTypes base) → sandbox_controller_core.model.OperationResult :=
+  letI : Representations := shared (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadOriginalLedger.Representations := ledgerReps (ledgerTypes base)
+  fun
+  | .Running generation => .Running generation
+  | .Paused restore => .Paused restore
+  | .Destroyed => .Destroyed
+  | .Failed reason => .Failed reason
+
+def rowResult (v : Views) :
+    letI : Representations := shared (RecordCompletion.views (rowViews v))
+    sandbox_controller_core.model.OperationResult → RowResult :=
+  letI : Representations := shared (RecordCompletion.views (rowViews v))
+  fun
+  | .Running generation => .Running generation
+  | .Paused restore => .Paused restore
+  | .Destroyed => .Destroyed
+  | .Failed reason => .Failed reason
+
+theorem row_results_roundtrip (v : Views) (base : SandproofUnloadOriginalLedger.Representations) :
+    letI : Representations := shared (RecordCompletion.views (rowViews v))
+    ∀ r, rowResult v (parentResult v base (ledgerResult v base r)) = r := by
+  intro r
+  cases r <;> rfl
+
+theorem observed_running_iff (v : Views) (base : SandproofUnloadOriginalLedger.Representations) :
+    letI : Representations := shared (RecordCompletion.views (rowViews v))
+    ∀ (history : Option RowResult) (g : U64),
+      (history.map (ledgerResult v base)).map (parentResult v base) = some (.Running g) ↔
+      history = some (.Running g) := by
+  intro history g
+  cases history with
+  | none => simp
+  | some r =>
+    cases r <;> simp [ledgerResult, parentResult]
+
+def exactStores (v : Views) {native base ready}
+    (stores : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready :=
+  letI : Representations := shared (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadOriginalLedger.Representations := ledgerReps (ledgerTypes base)
+  letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+  { stores with ledgerView := {
+      resultFromStartup := ledgerResult v base
+      resultToParent := parentResult v base
+      errorToBase := fun
+        | .CorruptStore => .CorruptStore
+        | other => stores.ledgerView.errorToBase other } }
+
+/-- The installed original_result port reads the very row selected in the
+startup World. Decoding the returned parent result recovers every optional value. -/
+theorem selected_ledger_result (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (stores : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    letI : Representations := shared (RecordCompletion.views (rowViews v))
+    letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+    letI : SandproofUnloadStartupJoint.Operations := p.startup
+    letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+    ∀ (world : sandbox_controller_core.model.World) (b : Local) (row : StartupLedger),
+      SandproofUnloadStartupJoint.sandbox_controller_core.model.World.operation_record world
+        (SandproofUnloadStartupJoint.startupKey ((RecordCompletion.carriers (rowViews v)).localView b)) = .ok (some row) →
+      ∃ actual : Option sandbox_controller_core.model.OperationResult,
+        (RecordCompletion.baseCalls (rowViews v) p (exactStores v stores)).originalResult world (baseLocalFromParent ready b) =
+          .ok (.Ok actual) ∧ actual.map (rowResult v) = row.result ∧
+          (∀ g, actual = some (.Running g) ↔ row.result = some (.Running g)) := by
+  letI : Representations := shared (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views (rowViews v))
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+  intro world b row found
+  let installed := exactStores v stores
+  let actual := (row.result.map (ledgerResult v base)).map (parentResult v base)
+  refine ⟨actual, ?_, ?_, observed_running_iff v base row.result⟩
+  · exact actual_ledger_reads_selected_row (RecordCompletion.carriers (rowViews v)) installed.ledgerView
+      installed.ledger world b row found
+  · change ((row.result.map (ledgerResult v base)).map (parentResult v base)).map (rowResult v) = row.result
+    cases row.result with
+    | none => rfl
+    | some r => exact congrArg some (row_results_roundtrip v base r)
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.row_results_roundtrip
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.observed_running_iff
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.selected_ledger_result

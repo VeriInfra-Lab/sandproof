@@ -1,0 +1,59 @@
+import LedgerExamples
+import LedgerParentReturn
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+theorem pending_continues_before_history (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    let u := rowViews v
+    let stores := exactStores v ports
+    letI : Representations := shared (RecordCompletion.views u)
+    letI : ParentCalls := RecordCompletion.parent u p stores
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx ns intent now input} (r : Errors.NativeRead host serde tx ns intent now input) (conn : rusqlite.Connection),
+      PendingInputs v p ports r conn → Errors.NoQuestion host serde tx ns intent now input .Conflict := by
+  intro u stores
+  letI : Representations := shared (RecordCompletion.views u)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views u)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps native
+  letI : ParentCalls := RecordCompletion.parent u p stores
+  intro E host serde tx ns intent now input r conn scenario
+  obtain ⟨value, binding, _, deref, failed⟩ := scenario
+  have gate : ParentCalls.hasCompletedOriginalExecution r.native r.localValue = .ok false := by
+    rw [value, binding]
+    exact (RecordCompletion.record_examples u p stores).2.2
+  exact Errors.continued_error_skips_question ⟨r, conn, gate, deref⟩ _ failed
+
+/-- A completed native result and a query response carrying no history return
+UnresolvedAction for every final anchor encoder on the returned parent inputs. -/
+theorem completed_fallback_absent (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    let u := rowViews v
+    let stores := exactStores v ports
+    letI : Representations := shared (RecordCompletion.views u)
+    letI : ParentCalls := RecordCompletion.parent u p stores
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx ns intent now input} (r : Errors.NativeRead host serde tx ns intent now input),
+      NativeReadiness.CompletedOriginal (snapshot (RecordCompletion.views u) r.native) (binding (RecordCompletion.views u) r.localValue) →
+      r.base.view.historical_result = none → Errors.NoQuestion host serde tx ns intent now input .UnresolvedAction := by
+  intro u stores
+  letI : Representations := shared (RecordCompletion.views u)
+  letI : ParentCalls := RecordCompletion.parent u p stores
+  intro E host serde tx ns intent now input r completed absent
+  apply Errors.missing_history_skips_question r _ absent
+  change (combined (RecordCompletion.views u) p).hasCompletedOriginalExecution r.native r.localValue = .ok true
+  simpa [completed] using completion_contract (RecordCompletion.views u) p r.native r.localValue
+
+theorem pending_contract (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) : PendingContract v p ports :=
+  ⟨(RecordCompletion.record_examples (rowViews v) p (exactStores v ports)).2.2, pending_continues_before_history v p ports⟩
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.pending_continues_before_history
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.completed_fallback_absent
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.pending_contract

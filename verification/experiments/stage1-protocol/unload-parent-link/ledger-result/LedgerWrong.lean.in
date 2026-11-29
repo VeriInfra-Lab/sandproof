@@ -1,0 +1,45 @@
+import LedgerExamples
+import RecordWrong
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+theorem pending_wrong_history_first (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    let u := rowViews v
+    let stores := exactStores v ports
+    letI : Representations := shared (RecordCompletion.views u)
+    letI : ParentCalls := RecordCompletion.parent u p stores
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx ns intent now input} (r : Errors.NativeRead host serde tx ns intent now input) (conn : rusqlite.Connection),
+      PendingInputs v p ports r conn → Errors.NoQuestion host serde tx ns intent now input .UnresolvedAction ∧
+        ¬ Errors.NoQuestion host serde tx ns intent now input .Conflict := by
+  intro u stores
+  letI : Representations := shared (RecordCompletion.views u)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views u)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps native
+  letI : ParentCalls := RecordCompletion.parent u p stores
+  intro E host serde tx ns intent now input r conn scenario
+  obtain ⟨value, binding, missing, _, _⟩ := scenario
+  have gate : ParentCalls.hasCompletedOriginalExecution r.native r.localValue = .ok true := by
+    rw [value, binding]
+    exact RecordCompletion.wrong_record_returns_true u p stores
+  have first := Errors.missing_history_skips_question r gate missing
+  refine ⟨first, ?_⟩
+  intro other
+  have contradiction := (first ParentCalls.encodeCompleteSourceAnchor).symm.trans (other ParentCalls.encodeCompleteSourceAnchor)
+  cases core.result.Result.Err.inj (Result.ok_injective contradiction)
+
+theorem wrong_refutes_pending_contract (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) : ¬ PendingContract v p ports := by
+  intro contract
+  have expected := contract.1
+  have observed := RecordCompletion.wrong_record_returns_true (rowViews v) p (exactStores v ports)
+  cases Result.ok_injective (observed.symm.trans expected)
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.pending_wrong_history_first
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.wrong_refutes_pending_contract
