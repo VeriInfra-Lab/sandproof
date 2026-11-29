@@ -100,7 +100,8 @@ fn native_row_revision_precedes_the_filled_probe_inputs() {
 fn missing_and_recorded_unload_have_distinct_first_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let (app, _) = super::super::tests::running(&path);
+    let (app, state) = super::super::tests::running(&path);
+    drop(app);
     let intent = super::super::tests::unload();
     let context = v3::context();
     let read = || {
@@ -113,7 +114,10 @@ fn missing_and_recorded_unload_have_distinct_first_errors() {
         matches!(read(), Err(JournalError::Conflict)),
         "full lookup must reject the absent Unload first"
     );
-    app.record_lifecycle_intent(&intent, &context).unwrap();
+    {
+        let app = v3::application(&path, state, true);
+        app.record_lifecycle_intent(&intent, &context).unwrap();
+    }
     assert!(
         matches!(read(), Err(JournalError::UnsupportedInput)),
         "a full Unload hit must still reject the operation"

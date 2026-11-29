@@ -60,3 +60,5 @@ bash scripts/python-entry.sh -B "$pkg/check_probe.py" "$NEW_NATIVE_DIRECTORY"
 ```
 
 最后一个可选参数可取 `ignore-revision`、`ignore-credential`、`preseed-receipt`、`early-operation` 或 `allow-unload`，分别在归档副本中改变一个实际 Rust 条件或构造。每版仍运行同样的四项用例，要求准确到达对应断言。正式原生、真实 VM 与网关证据由 ning 验收。`fill_candidate` 任意输入的完整对应及当前 `can_probe` 的独立抽取与形式反例另行核对。
+
+主控组合 #1146 的原生用例时，依次采用原来的两份登记候选、#1146 的 `ready-handoff/source-inputs.patch`，再应用[本次输入清单候选](probe-source-inputs.patch)。最后一份只更新两处对新登记器的内容绑定。该组合的 Ready 根包含 199 个 Lean 文件和 742 个声明审计，公共登记器枚举 687 个模板、2996 个声明。与 #1148 同批集成时须按两包实际声明重算总数及两处内容绑定。
