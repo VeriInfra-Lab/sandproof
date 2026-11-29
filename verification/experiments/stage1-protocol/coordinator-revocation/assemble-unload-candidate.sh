@@ -19,6 +19,8 @@ catalog() {
 1114 watch 2115b2c6e131150050932542b787af209d634cda 7c26a0fa1068b50bfd3bc5bed70ced17aa068cf9
 1115 proof f944653994f5cb1c192c31d2dff877a764fd01f7 a37b2535faca66fcd8682b60499aa232420923ef
 1115 watch c16499adac14b139b0fb3c3666a1041c13609371 83e04b847d96b00d209f0e8d07ece5d4c407ce7d
+1116 proof 850c49a016b7595cd680422358b396df0fd70fdd 5b61a627ce73c9eadebec9010b9487caaa18d487
+1116 watch 4ed7cf621f853a7985df1cae52ff80ae12aeddfb b7c3c3038964c6b3c97250fc35ada8f56b0e5e14
 CANDIDATES
 }
 
@@ -37,7 +39,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --with-watch) variant=watch; shift ;;
     --through)
-      case ${2:-} in 1107|1110|1111|1112|1113|1114|1115) through=$2 ;; *) usage ;; esac
+      case ${2:-} in 1107|1110|1111|1112|1113|1114|1115|1116) through=$2 ;; *) usage ;; esac
       shift 2 ;;
     --) shift; break ;;
     --*) usage ;;
@@ -81,6 +83,7 @@ destroy=87a382ee9d1eefa10576113d54814ef1f6fa8e8f
 release_guard=7642636cc24dc62d61a38713f8f9b68e7312c5fc
 postguard=b898d48ce44a33893e6a3f218c175587e5a8dc47
 first_session=17580a0b507b07ff7b5698a782b0ccd4ebc62c03
+late_create=b6dd0eaef1e9074563dff09b35559c5f8eac5940
 # Each proof tip already contains its preceding proof commits.
 case $through in
   1110) inputs+=("$retained") ;;
@@ -89,6 +92,7 @@ case $through in
   1113) inputs+=("$release_guard") ;;
   1114) inputs+=("$postguard") ;;
   1115) inputs+=("$first_session") ;;
+  1116) inputs+=("$late_create") ;;
 esac
 
 # Leave a partially assembled checkout available for inspection on failure.
@@ -200,6 +204,11 @@ fi
 if (( through >= 1115 )); then
   extend_stage 1115 2026-11-29T00:48:00Z 'Assemble the first-session Destroy proof' \
     destroy-first-session "$first_session"
+fi
+
+if (( through >= 1116 )); then
+  extend_stage 1116 2026-11-29T01:10:00Z 'Assemble the terminal Create proof' \
+    late-create "$late_create"
 fi
 
 # The Stage1 archive reader also checks actual file bytes, kinds and owner
