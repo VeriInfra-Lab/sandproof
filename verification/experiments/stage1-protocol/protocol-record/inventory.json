@@ -1255,7 +1255,7 @@
     "controller-service/src/controller/branching.rs": "74df2ce73bc26fe6484788fecc3b309d69e45df64d550a56ca2b40cf8a681ac3",
     "controller-service/src/controller/lifecycle_inbox/branching_tests.rs": "680fb08028af0cd43aaa8aa5de331944a0228af31b1389be075ea142eb09fdd5",
     "controller-service/tests/branching_contract.rs": "0c7b645460c539239b5189496e6d1444e75b9e6563c55141b79ea6d8e071d58b",
-    "controller-service/tests/lifecycle_application/branching.rs": "ba8dd3a507951c0490b3593d86f2c37223c701c2381c243c4f03d1fd7d3b7cea"
+    "controller-service/tests/lifecycle_application/branching.rs": "ad4ad006a741408bd15a4e1e11a52348dac621c8c0a8fa2b5f3a36a9db5caf40"
   },
   "providers": {
     "SandboxModel/Foundations/Cloning.lean": {
