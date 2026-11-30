@@ -343,3 +343,5 @@ impl<E: ResourceEvidence> WorkReceipt<E> {
         Ok(())
     }
 }
+
+pub mod checkpoint;
