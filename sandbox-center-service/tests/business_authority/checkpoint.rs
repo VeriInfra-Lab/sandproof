@@ -140,7 +140,7 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
     };
     assert_eq!(
         authority.accept_checkpoint_operation(&owner, &fresh_version, other_plan.clone(), NOW),
-        Err(PortError::Conflict)
+        Err(PortError::Invalid)
     );
     assert_eq!(
         authority.accept_checkpoint_operation(&owner, &rewritten, other_plan.clone(), NOW),
@@ -721,6 +721,88 @@ fn adopt_small(
         )
         .unwrap();
     checkpoint
+}
+
+#[test]
+fn public_delete_checks_existing_key_before_fresh_protocol_version() {
+    use sandproof_protocol::checkpoint::{Acceptance, Completion};
+
+    // Exercise the public Delete body and result from the line 1 fixture
+    // against the real authority, using the original window/sequence pair.
+    let examples: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../sandbox-protocol/tests/checkpoint_examples.json"
+    ))
+    .unwrap();
+    let delete = &examples["cases"]["delete_checkpoint"];
+    let request: Request = serde_json::from_value(delete[0]["request"]["body"].clone()).unwrap();
+    let accepted: Acceptance =
+        serde_json::from_value(delete[0]["response"]["body"].clone()).unwrap();
+    let Action::Delete { checkpoint } = &request.action else {
+        panic!("expected public Delete fixture");
+    };
+    let unsupported: Request = serde_json::from_value(
+        examples["cases"]["unsupported_version"][0]["request"]["body"].clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        examples["cases"]["unsupported_version"][0]["response"]["status"],
+        400
+    );
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running(&fixture, &proxy);
+    adopt_small(
+        &authority,
+        &owner,
+        &expected,
+        1,
+        checkpoint.as_str(),
+        vec![],
+    );
+    let query =
+        || authority.query_checkpoint_operation(&owner, request.window, request.sequence, NOW);
+    let wrong_version = Request {
+        protocol_version: unsupported.protocol_version,
+        ..request.clone()
+    };
+    assert_eq!(
+        authority.logically_delete_checkpoint(&owner, &wrong_version, NOW),
+        Err(PortError::Invalid)
+    );
+    assert_eq!(query(), Err(PortError::NotFound));
+    assert!(authority.query_checkpoint(&owner, checkpoint, NOW).is_ok());
+
+    let original = authority
+        .logically_delete_checkpoint(&owner, &request, NOW)
+        .unwrap();
+    assert_eq!(original.operation, operation(&owner, &request));
+    assert_eq!(original.operation.window, accepted.operation.window);
+    assert_eq!(original.operation.sequence, accepted.operation.sequence);
+    assert_eq!(
+        query().unwrap().outcome,
+        Outcome::Ready {
+            completion: Completion::Deleted {
+                checkpoint: checkpoint.clone(),
+            }
+        }
+    );
+    let changed_checkpoint = Request {
+        action: Action::Delete {
+            checkpoint: "unrelated".try_into().unwrap(),
+        },
+        ..request.clone()
+    };
+    for changed in [&wrong_version, &changed_checkpoint] {
+        assert_eq!(
+            authority.logically_delete_checkpoint(&owner, changed, NOW),
+            Err(PortError::Conflict)
+        );
+    }
+    assert_eq!(
+        authority.logically_delete_checkpoint(&owner, &request, NOW + 1),
+        Ok(original)
+    );
 }
 
 #[test]

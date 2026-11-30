@@ -83,7 +83,7 @@ impl SharedBusinessAuthority {
             return Err(PortError::Conflict);
         }
         if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
-            return Err(PortError::Conflict);
+            return Err(PortError::Invalid);
         }
         if current
             .center
@@ -217,15 +217,15 @@ impl SharedBusinessAuthority {
         {
             return Err(PortError::Conflict);
         }
+        if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
+            return Err(PortError::Invalid);
+        }
         if current
             .center
             .public_request_window(owner)
             .map_err(|error| authority_error(error.into()))?
             != Some(request.window)
         {
-            return Err(PortError::Conflict);
-        }
-        if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
             return Err(PortError::Conflict);
         }
         authority
