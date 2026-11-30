@@ -36,7 +36,7 @@ impl ControllerJournal {
             }
             HostCheckpointMaterialReservation::Existing(_) => {}
         }
-        save_adoption(intent, self.adopt_checkpoint_materials(root, plan)?).map(Some)
+        save_adoption(intent, &self.adopt_checkpoint_materials(root, plan)?).map(Some)
     }
 
     /// Observe the exact original plan. A durable seal may finish the original
@@ -54,7 +54,7 @@ impl ControllerJournal {
         match self.checkpoint_material_status(root, plan)? {
             Some(
                 HostCheckpointMaterialStatus::Sealed | HostCheckpointMaterialStatus::Adopted(_),
-            ) => save_adoption(intent, self.adopt_checkpoint_materials(root, plan)?).map(Some),
+            ) => save_adoption(intent, &self.adopt_checkpoint_materials(root, plan)?).map(Some),
             None | Some(HostCheckpointMaterialStatus::Reserved) => Ok(None),
         }
     }
@@ -102,7 +102,7 @@ fn verify_save_plan(
 
 fn save_adoption(
     intent: &SaveIntent,
-    receipt: HostCheckpointAdoption,
+    receipt: &HostCheckpointAdoption,
 ) -> Result<SaveAdoption, JournalError> {
     let reserved_bytes = receipt
         .reserved_bytes
