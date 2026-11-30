@@ -536,6 +536,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)?;
         inner.data_revocations.remove(&sandbox.0);
         inner.data_drains.remove(&sandbox.0);
+        inner.original_data_drains.remove(&sandbox.0);
         Ok(true)
     }
 }

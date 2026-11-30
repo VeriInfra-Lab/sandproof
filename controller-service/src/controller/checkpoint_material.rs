@@ -2,10 +2,12 @@
 mod files;
 mod ownership;
 mod preparation;
+mod restore_fence;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
 pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
+pub(crate) use restore_fence::RestoreFenceStatus;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -523,16 +525,19 @@ impl ControllerJournal {
         let identity = files::root_identity(root)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if let Some(original) = registered(&tx)? {
-            return if original == (identity, limits) {
-                Ok(())
-            } else {
-                Err(JournalError::Conflict)
-            };
+            if original != (identity, limits) {
+                return Err(JournalError::Conflict);
+            }
+            if restore_fence::configure(&tx)? {
+                tx.commit()?;
+            }
+            return Ok(());
         }
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
         tx.execute_batch(preparation::SQL)?;
+        restore_fence::configure(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

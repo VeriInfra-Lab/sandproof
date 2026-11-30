@@ -298,6 +298,25 @@ pub(super) fn pin_reader(
 }
 
 impl ControllerJournal {
+    pub(crate) fn verify_checkpoint_restore_material(
+        &self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<(), JournalError> {
+        let connection = &self.journal.connection;
+        self.committed_world.ensure_ready(connection)?;
+        let limits = bound_root(connection, root)?;
+        let saved = work
+            .material
+            .load(connection, &work.operation, &work.node)?;
+        if !saved.plan.physical_parents.is_empty() || cutoff(connection, &work.material.checkpoint)?
+        {
+            return Err(JournalError::Conflict);
+        }
+        read_graph(connection, root, saved, limits.max_checkpoints)?;
+        Ok(())
+    }
+
     /// Establish and retain a reader before giving the trusted restore driver
     /// any bytes. The operation may read through its existing cutoff. An
     /// ambiguous receiver outcome retains the same durable pin.

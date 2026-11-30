@@ -382,6 +382,17 @@ pub trait DataRelay {
         Ok(false)
     }
 
+    /// Check the durable route cells for the carrier's own listener after
+    /// ingress is closed. Independently authorized sibling routes may stay live.
+    /// # Errors
+    /// A changed context or unknown unclassified route prevents drain.
+    fn restore_original_data_drained(
+        &self,
+        _context: &HostSlotContext,
+    ) -> Result<bool, ApplicationError> {
+        Ok(false)
+    }
+
     /// Resolve an earlier unknown relay exit after every local pin has dropped.
     /// # Errors
     /// Refuses changed identity; false leaves the position unavailable.

@@ -1503,6 +1503,32 @@ impl LinuxWorker {
             .branch_route_drained(&context, port.nonzero())?)
     }
 
+    /// Read the durable TCP relay census for the original carrier listener.
+    /// Known sibling routes have a branch port; a staged cell without exact
+    /// classification cannot establish drain.
+    /// # Errors
+    /// Refuses foreign or unsafe physical route registration.
+    pub fn restore_original_data_drained(&self, context: &HostSlotContext) -> NodeResult<bool> {
+        let rows = self.read_host_positions()?;
+        let row = rows
+            .iter()
+            .find(|row| row.context.position == context.position)
+            .ok_or("restore data drain host position missing")?;
+        if row.context != *context {
+            return Err("restore data drain incarnation mismatch".into());
+        }
+        row.require_occupied(context.binding)?;
+        let slot = self.runtime_host_slot(context.position, context.binding.vm)?;
+        Ok(slot
+            .helper_gate
+            .route_snapshot(Some(&slot))?
+            .iter()
+            .all(|route| {
+                route.state == sandbox_runtime::RuntimeRouteState::Idle
+                    || (route.control.is_some() && route.branch_port.is_some())
+            }))
+    }
+
     /// Observe the durable gate only after local routes have drained. This
     /// does not replace physical resource/namespace-holder retirement checks.
     /// # Errors

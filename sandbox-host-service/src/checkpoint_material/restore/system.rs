@@ -6,7 +6,7 @@ use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, JournalError,
     application::{
         CheckpointPreparation, CheckpointPreparationIo, CheckpointPreparationStatus,
-        HostBranchParent,
+        CheckpointRestoreIngress, HostBranchParent,
     },
     capture::SourceProcessIdentity,
 };
@@ -176,6 +176,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         context: AuthenticatedCenterContext,
         root: PathBuf,
         plan: CheckpointPreparation,
+        ingress: CheckpointRestoreIngress<B>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>
         + Send
         + 'static,
@@ -183,7 +184,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) -> Result<T, ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {
-            app.with_checkpoint_restore_control(&context, &root, &plan, connect, apply)
+            app.with_checkpoint_restore_control(&context, &root, &plan, ingress, connect, apply)
         })
         .await
     }

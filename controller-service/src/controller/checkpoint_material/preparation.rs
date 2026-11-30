@@ -46,7 +46,7 @@ fn present(digest: &ContentDigest) -> bool {
 }
 
 impl PreparationBinding<'_> {
-    fn key_and_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), JournalError> {
+    pub(super) fn key_and_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), JournalError> {
         let work = self.original;
         let plans = &work.candidate_plans;
         if !present(&work.original_prepare)
@@ -152,7 +152,7 @@ impl ControllerJournal {
         require_schema(&tx)?;
         // Atomic with the claim. An uncertain commit never grants dispatch.
         let (_, _, inserted) = ownership::pin_reader(&tx, root, &binding.original.reader)?;
-        if !inserted {
+        if !inserted && !super::restore_fence::matches_bound_reader(&tx, &operation, &original)? {
             return Err(JournalError::Conflict);
         }
         tx.execute(

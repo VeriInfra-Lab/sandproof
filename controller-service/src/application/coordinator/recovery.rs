@@ -583,6 +583,7 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
             Ok(()) => {
                 inner.data_revocations.remove(&sandbox.0);
                 inner.data_drains.remove(&sandbox.0);
+                inner.original_data_drains.remove(&sandbox.0);
             }
             Err(error) if error.is_local_recovery_failure() => {
                 FaultRecord::journal(
@@ -613,6 +614,7 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
     for sandbox in drained {
         inner.data_revocations.remove(&sandbox);
         inner.data_drains.remove(&sandbox);
+        inner.original_data_drains.remove(&sandbox);
     }
     Ok(pending)
 }
