@@ -318,10 +318,15 @@ async fn durable_checkpoint_restore_http_reaches_the_original_restore_plan() {
         &serde_json::to_value(&request).unwrap(),
     )
     .await;
-    let plan = authority.checkpoint_reconciliation(&key).unwrap();
-    let (dispatch, poll) = authority
-        .checkpoint_restore_dispatch(&plan.host, &key)
+    let envelope = authority.snapshot().unwrap();
+    let origin = envelope
+        .center
+        .lifecycle_session(&owner, &expected.execution.session)
+        .unwrap()
+        .current_execution_origin()
         .unwrap();
+    let host = &origin.request.binding.node;
+    let (dispatch, poll) = authority.checkpoint_restore_dispatch(host, &key).unwrap();
     assert_eq!(
         poll,
         sandproof_protocol::checkpoint::restore::RestorePoll::Start
@@ -357,7 +362,7 @@ async fn durable_checkpoint_fork_http_reaches_the_original_historical_plan() {
     assert_eq!(quota.status(), StatusCode::TOO_MANY_REQUESTS);
     let key = operation(&owner, &request);
     assert!(matches!(
-        authority.checkpoint_reconciliation(&key),
+        authority.claim_historical_fork_dispatch(&key, NOW),
         Err(PortError::NotFound)
     ));
     observe_original_recovery(&router, &mut authority, &proxy, &key, path, &body).await;
