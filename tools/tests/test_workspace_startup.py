@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import socket
 import subprocess
 import sys
@@ -34,6 +35,11 @@ class WorkspaceStartupTests(unittest.TestCase):
                 self.assertEqual(owner.dispatch(observe), owner.dispatch(bind))
                 with self.assertRaises(ValueError):
                     owner.dispatch(dict(bind, binding=dict(binding, generation=10)))
+            damaged = json.loads((state / "runtime").read_bytes())
+            damaged["runtime"][1] += 1
+            (state / "runtime").write_text(json.dumps(damaged))
+            with self.assertRaises(ValueError):
+                CheckpointGuest(state, None, None, None, max_plans=4, initial_checkpoint_id="warm0")
 
     def test_workspace_registration_uses_original_create_and_starts_only_once(self):
         with tempfile.TemporaryDirectory() as temp:

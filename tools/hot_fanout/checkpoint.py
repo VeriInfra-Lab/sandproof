@@ -138,14 +138,26 @@ class CheckpointGuest:
             if identity.exists():
                 saved = json.loads(identity.read_bytes())
                 if type(saved) is dict:
+                    if (saved.keys() not in ({"runtime", "bindings"}, {"runtime", "bindings", "initial"})
+                            or type(saved["bindings"]) is not list or len(saved["bindings"]) > self.max_plans):
+                        raise ValueError("invalid protected runtime journal")
                     self.bindings = saved["bindings"]
                     self.initial_binding = saved.get("initial")
                     saved = saved["runtime"]
+                if type(saved) is not list or len(saved) != 2:
+                    raise ValueError("invalid protected runtime identity")
                 current = _runtime(dict(zip(("runtime_id", "generation"), saved, strict=True)))
                 if self.runtime is None:
-                    if (type(self.initial_binding) is not dict
-                            or self.initial_binding.get("checkpoint_id") != self.initial_checkpoint_id):
-                        raise ValueError("checkpoint journal lacks its original bootstrap binding")
+                    prior = self._read_initial(self.initial_binding)
+                    seen = set()
+                    for bound in self.bindings:
+                        previous, advanced = _binding(bound)
+                        if previous != prior or bound["operation_id"] in seen:
+                            raise ValueError("protected checkpoint runtime chain changed")
+                        seen.add(bound["operation_id"])
+                        prior = advanced
+                    if prior != current:
+                        raise ValueError("current checkpoint runtime conflicts with its history")
                     self.runtime = current
                 elif current != self.runtime:
                     raise ValueError("checkpoint journal belongs to another runtime")
@@ -219,11 +231,7 @@ class CheckpointGuest:
         if request.keys() != {"operation", "version", "binding"}:
             raise ValueError("invalid initial checkpoint request")
         binding = request["binding"]
-        if (not self.initial_checkpoint_id or type(binding) is not dict
-                or binding.keys() != {"runtime_id", "generation", "checkpoint_id"}
-                or binding["checkpoint_id"] != self.initial_checkpoint_id):
-            raise ValueError("initial checkpoint donor does not match")
-        runtime = _runtime({"runtime_id": binding["runtime_id"], "generation": binding["generation"]})
+        runtime = self._read_initial(binding)
         if self.runtime is not None:
             if self.bindings or self.initial_binding != binding or self.runtime != runtime:
                 raise ValueError("initial checkpoint binding no longer matches")
@@ -233,6 +241,13 @@ class CheckpointGuest:
             self._persist_runtime(runtime, [], binding)
             self.runtime, self.initial_binding = runtime, binding
         return {"version": VERSION, "status": "bound", "binding": binding}
+
+    def _read_initial(self, binding):
+        if (not self.initial_checkpoint_id or type(binding) is not dict
+                or binding.keys() != {"runtime_id", "generation", "checkpoint_id"}
+                or binding["checkpoint_id"] != self.initial_checkpoint_id):
+            raise ValueError("initial checkpoint donor does not match")
+        return _runtime({"runtime_id": binding["runtime_id"], "generation": binding["generation"]})
 
     def _persist_runtime(self, runtime, bindings, initial):
         row = {"runtime": runtime, "bindings": bindings}
