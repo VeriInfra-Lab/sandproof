@@ -66,8 +66,19 @@ vsock，派生分支数由当前账本给出。创建原始受管目标时派生
 | `target.fork(N)` | `POST /sandproof/lifecycle/sessions/{parent}/branch-batches` | `fork` 的 `source.kind=target` 绑定该父会话内目标的版本和运行代。成功返回计划顺序中的新分支。 |
 | `B.fork(N)` | `POST /sandproof/lifecycle/checkpoints/{checkpoint}/branch-batches` | `fork` 的 `source.kind=checkpoint` 绑定 B。复用有界批次准入、身份及资源责任。 |
 | `branch.close()` / `B.delete()` | `POST /sandproof/lifecycle/checkpoint-operations` | `close` 指定分支的目标版本与运行代，`delete` 指定 B。成功分别确认访问撤销、终止新读者资格。 |
+| 查询目标 | `GET /sandproof/lifecycle/checkpoint-targets/{kind}/{id}` | 返回当前目标版本、模板修订与已启用能力、vsock 配置、活动派生分支数和实例截止。 |
 | 查询原操作 | `GET /sandproof/lifecycle/operations/{window}/{sequence}` | 读取原键下已确认的进度或终态。 |
-| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表页有独立服务端上限和绑定原 owner 的不透明游标。 |
+| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表返回 `items` 和 `next_cursor`。 |
+
+目标查询的 `kind` 为 `original` 或 `branch`，`id` 分别用会话 ID 或原 SDK 分支 ID。
+活动派生分支数按其父会话计算。启用保存时 `checkpoint_scope` 给出模板登记的范围；
+`null` 表示保存未启用。旧会话和中间版本如果尚无该受保护登记，保留原生命周期和热起点处理。
+
+列表以检查点 ID 稳定升序返回，`limit` 默认 32，允许 1–64。继续时传 `cursor`，每页重新鉴权，
+过滤已删、到期和其他 owner 的存档。游标绑定部署和 owner，`next_cursor=null` 表示这次读取无下一页。
+无效的页参数返回 `400`，外部 owner 的游标按未知处理。并发新增或删除会改变后续页，页引用不延长存档保留期。
+`instance_expires_at_ms`、`result_expires_at_ms` 和 `checkpoint_expires_at_ms` 都是 Unix 毫秒，
+操作结果未分配留存截止时返回 `null`。
 
 新增写入携带 `protocol_version`、`window`、`sequence` 及带 `kind` 的 `action`。
 路径对象须与动作一致。原预备起点的 branch-batches 写入与读取继续使用原格式，公开 SDK 的
@@ -115,6 +126,17 @@ commands/files 沿用原凭证及请求格式。窗口、序号和持久键复�
 材料根由受保护宿主配置预置，只能由原宿主租约持有者操作。配置和文件身份登记在同一原库。宿主按受信清单对每条输入单遍计算完整 SHA-256 和实际长度，将字节写入专有文件，依次同步文件和目录，再提交私有封印。接管阶段核对封印的目录与文件身份，在同一材料根重命名并同步根目录，最后提交可重发的原回执。目录已经发布但接管事务未确认时，只能按原操作和封印核对并续办。写入明确失败时，宿主仅清理当前调用创建且逐项核对身份的临时目录及文件，继续保留原登记和占额。进程退出遗留的未封印目录、未知文件及身份异常继续保留责任，复用与清理由精确回收流程裁决。存储级读回按原回执和文件身份核对；中心的 Redis 提交、真实恢复 reader 许可和物理额度结算由各自接线提供。
 
 此组件由可信宿主调用者提交原计划并传入受信流。首版的单遍校验独立于 #1028 的连续保护优化。部署启用还需要原宿主配置、受控来宾传输、原操作接线、物理项目额度和读取／退休流程。本地登记限额覆盖原 SQL 与声明材料字节，实际项目配额和写者退出须另行核对。
+
+### 检查点保存交接（#1182）
+
+中心以原 Redis 领用事务选择初次发送。受信端口只向原计划的注册节点发送 `SaveIntent`，
+此后只观察同一原计划。宿主在原执行代与捕获材料均已核验后，把完整 `SaveIntent`
+的规范 JSON（其中含公开请求全文）保存到原接管计划的 `accepted_request`。
+宿主对比操作键、B、目标、父代、目标代、模板修订及范围；捕获 ID、工作器、模板和工具摘要、
+文件长度及摘要由本地受信捕获或配置提供。首版采用完整物理捕获。清单字节总量必须为正且
+不超过中心预留；宿主实际保留字节由已接管 SQLite 回执给出。缺失或未封印的原登记不能
+重新取得写入资格，已确认封印可续办原接管。原中心收到完整意图、实际字节数和原接管摘要后，
+才可接受对应回执并发布 B。产品传输与实际捕获由受信宿主运行路径提供。
 
 ## 第一阶段生命周期合同
 

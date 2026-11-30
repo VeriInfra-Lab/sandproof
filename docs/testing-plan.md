@@ -47,13 +47,15 @@
 
 [公开夹具](../sandbox-protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
 分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
-已接受待核对、未知提交、异参、跨 owner 和额度拒绝。运行
+已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
+目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
 `cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
 [HTTP 组件用例](../sandbox-api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
 分别验证原键未知、202、pending、ready，未发布对象及跨 owner 不可读。
-[HTTP／Redis 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)使用原权威及
-真实 Redis，注入接受回复丢失，重核同键并在接管前后读回 B。宿主接管事实由组件夹具提供。
-实际宿主持久化、SDK 跨层文件边界及冷恢复按下面的产品路径取证。
+[HTTP／Redis／SQLite 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)
+使用原中心权威、原宿主材料接管和真实文件目录。依次注入 Redis 接受丢回复、宿主提交后丢回复及
+错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
+来宾字节和宿主传输由组件夹具提供；SDK 跨层文件边界及真实冷恢复按下面的产品路径取证。
 
 - 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK
   核对内存步数、工作区字节和打开文件偏移属于同一步，并检查后台命令与并发文件写入边界。

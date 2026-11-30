@@ -23,6 +23,8 @@ mod branching;
 mod capture;
 mod checkpoint;
 #[cfg(unix)]
+mod checkpoint_handoff;
+#[cfg(unix)]
 mod checkpoint_material;
 mod identity;
 mod internal_inbox;

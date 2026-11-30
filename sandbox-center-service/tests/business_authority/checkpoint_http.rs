@@ -7,6 +7,9 @@ use sandproof_controller_service::application::Clock;
 use sandproof_protocol::checkpoint::{Acceptance, Checkpoint, Completion, OperationView};
 use std::sync::Arc;
 
+#[path = "checkpoint_http_host.rs"]
+mod host;
+
 struct FixedClock;
 impl Clock for FixedClock {
     fn now_ms(&self) -> Result<i64, PortError> {
@@ -20,8 +23,9 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, _, owner, expected) = running(&fixture, &proxy);
     let (_, application, _) = templates::application(&authority, false);
+    let application = Arc::new(application.with_clock(Arc::new(FixedClock)));
     let port = Arc::new(CenterCheckpointPort::new(
-        Arc::new(application.with_clock(Arc::new(FixedClock))),
+        Arc::clone(&application),
         CheckpointSavePolicy {
             scope: "workspace".try_into().unwrap(),
             storage_bytes: 100.try_into().unwrap(),
@@ -61,8 +65,13 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     let rejected = send_public(&router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
     assert_eq!(rejected.status(), StatusCode::CONFLICT);
 
+    let host = host::Host::new();
+    assert_eq!(
+        application.drive_checkpoint_save(&pending.operation, &host),
+        Err(PortError::OutcomeUnknown)
+    );
     let plan = authority
-        .claim_checkpoint_dispatch(&pending.operation)
+        .checkpoint_reconciliation(&pending.operation)
         .unwrap();
     let Allocation::Save {
         checkpoint,
@@ -77,22 +86,19 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     let checkpoint_path = format!("/sandproof/lifecycle/checkpoints/{}", checkpoint.as_str());
     let hidden = send_public(&router, "GET", &checkpoint_path, OWNER_KEY, None).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
-
-    // The fixture supplies the original host's adoption fact. Redis and HTTP
-    // here are real, while the host remains a controlled source of receipts.
-    let node = plan.host.clone();
-    authority
-        .observe_checkpoint_operation(
-            &node,
-            &CheckpointReceipt {
-                plan,
-                disposition: HostDisposition::Adopted {
-                    manifest: ContentDigest::from_sha256([7; 32]),
-                },
-            },
-            NOW,
-        )
+    assert_eq!(
+        application.drive_checkpoint_save(&pending.operation, &host),
+        Err(PortError::Conflict)
+    );
+    let queried = send_public(&router, "GET", operation_path, OWNER_KEY, None).await;
+    assert_eq!(
+        read_public::<OperationView>(queried).await.outcome,
+        Outcome::Reconciling {}
+    );
+    application
+        .drive_checkpoint_save(&pending.operation, &host)
         .unwrap();
+    assert_eq!(host.calls(), (1, 2));
     let queried = send_public(&router, "GET", operation_path, OWNER_KEY, None).await;
     assert_eq!(queried.status(), StatusCode::OK);
     let view: OperationView = read_public(queried).await;

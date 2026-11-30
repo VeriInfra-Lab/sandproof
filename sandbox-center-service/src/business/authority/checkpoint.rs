@@ -225,7 +225,14 @@ impl SharedBusinessAuthority {
         &self,
         operation: &OperationKey,
     ) -> Result<CheckpointPlan, PortError> {
-        self.claim_checkpoint_dispatch_using(operation, None)
+        self.claim_checkpoint_dispatch_using(operation, None, false)
+    }
+
+    pub(crate) fn claim_checkpoint_save_dispatch(
+        &self,
+        operation: &OperationKey,
+    ) -> Result<CheckpointPlan, PortError> {
+        self.claim_checkpoint_dispatch_using(operation, None, true)
     }
 
     /// # Errors
@@ -236,13 +243,14 @@ impl SharedBusinessAuthority {
         operation: &OperationKey,
         now_ms: u64,
     ) -> Result<CheckpointPlan, PortError> {
-        self.claim_checkpoint_dispatch_using(operation, Some(now_ms))
+        self.claim_checkpoint_dispatch_using(operation, Some(now_ms), false)
     }
 
     fn claim_checkpoint_dispatch_using(
         &self,
         operation: &OperationKey,
         now_ms: Option<u64>,
+        save_only: bool,
     ) -> Result<CheckpointPlan, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
@@ -255,6 +263,9 @@ impl SharedBusinessAuthority {
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(operation))
                     .ok_or(DecisionError::NotFound)?;
+                if save_only && !matches!(record.plan().allocation, Allocation::Save { .. }) {
+                    return Err(DecisionError::Invalid.into());
+                }
                 match (&record.plan().historical, now_ms) {
                     (Some(history), Some(now_ms)) => {
                         let carrier = &history.batch.placement().execution;
