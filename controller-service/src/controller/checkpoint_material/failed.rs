@@ -57,7 +57,10 @@ pub(super) fn reject_replay(
     let Some((original_key, original_checkpoint, hash, plan)) = failed else {
         return Ok(());
     };
-    if original_key != key || original_checkpoint != checkpoint {
+    if original_key != key
+        || original_checkpoint != checkpoint
+        || hash != digest(canonical).as_bytes()
+    {
         return Err(JournalError::Conflict);
     }
     let Some(plan) = plan else {
@@ -65,7 +68,7 @@ pub(super) fn reject_replay(
         // body that can authenticate a terminal replay or admit new work.
         return Err(JournalError::UnresolvedAction);
     };
-    if hash != digest(canonical).as_bytes() || plan != canonical {
+    if plan != canonical {
         return Err(JournalError::Conflict);
     }
     Err(JournalError::OperationFailed)

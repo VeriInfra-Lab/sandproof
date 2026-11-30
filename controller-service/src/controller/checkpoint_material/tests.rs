@@ -843,6 +843,10 @@ fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
     ));
     let mut changed_plan = material.clone();
     changed_plan.source.writer = "different-writer".try_into().unwrap();
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &changed_plan),
+        Err(JournalError::Conflict)
+    ));
     journal
         .journal
         .connection
