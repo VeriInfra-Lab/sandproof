@@ -493,6 +493,15 @@ impl LinuxWorker {
             {
                 return Err("restore activation/current guest credential not observed".into());
             }
+            self.verify_guest_checkpoint_control(
+                &context.runtime,
+                &context.name,
+                &after.process,
+                &secret,
+            )?;
+            if context.observe()? != after {
+                return Err("restore candidate changed while checking guest services".into());
+            }
             Ok(after)
         };
         let after = if observe_only {

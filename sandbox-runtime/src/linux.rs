@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,6 +49,8 @@ pub use snapshot_restore::{
 #[path = "snapshot_layout.rs"]
 mod snapshot_layout;
 pub use snapshot_layout::{FullMaterialRetirement, SnapshotLayout};
+#[path = "checkpoint_socket.rs"]
+mod checkpoint_socket;
 #[path = "staging.rs"]
 mod staging;
 #[path = "uid_retirement.rs"]
@@ -649,7 +651,7 @@ impl Runtime {
             ));
         }
         plan.configure(|path, body| self.put(id, path, body))?;
-        if plan.uses_hot_fanout() {
+        if plan.has_checkpoint_device() {
             plan.check_full_configuration(&self.api(id, "GET", "/vm/config", None)?, false)?;
         }
         self.configure_access_metadata(id)?;
@@ -1434,12 +1436,12 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "hot fan-out deadline overflow",
                 ))?;
-        let mut stream = self.connect_hot_fanout_before(id, expected, deadline)?;
-        Ok(crate::hot_fanout_wire::exchange(
-            &mut stream,
-            request,
-            deadline,
-        )?)
+        let (original, socket, mut stream) =
+            self.connect_hot_fanout_before(id, expected, deadline)?;
+        let reply = crate::hot_fanout_wire::exchange(&mut stream, request, deadline)?;
+        self.verify_original_source(&original, false)?;
+        socket.require_current()?;
+        Ok(reply)
     }
 
     /// Connect to the protected control socket of this exact opted-in VMM.
@@ -1461,7 +1463,8 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "hot fan-out deadline overflow",
                 ))?;
-        self.connect_hot_fanout_before(id, expected, deadline)
+        let (_, _, stream) = self.connect_hot_fanout_before(id, expected, deadline)?;
+        Ok(stream)
     }
 
     fn connect_hot_fanout_before(
@@ -1469,7 +1472,14 @@ impl Runtime {
         id: &str,
         expected: &RuntimeProcessIdentity,
         deadline: Instant,
-    ) -> Result<UnixStream, RuntimeError> {
+    ) -> Result<
+        (
+            snapshot::OriginalVmSource,
+            checkpoint_socket::CheckpointSocket,
+            UnixStream,
+        ),
+        RuntimeError,
+    > {
         crate::hot_fanout_wire::time_left(deadline)?;
         let original = self.open_original_source(id, expected)?;
         let configuration = self.api_with_timeout(
@@ -1480,42 +1490,19 @@ impl Runtime {
             crate::hot_fanout_wire::time_left(deadline)?.min(Duration::from_secs(2)),
         )?;
         boot_plan::BootPlan::for_hot_fanout(&self.config)
-            .check_full_configuration(&configuration, false)?;
-        let path = self.root_path(id).join(HOT_FANOUT_VSOCK);
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.file_type().is_socket()
-            || metadata.uid() != self.config.vm_uid
-            || metadata.gid() != self.config.vm_gid
-        {
-            return Err(RuntimeError::IdentityMismatch(
-                "hot fan-out socket type or owner",
-            ));
-        }
-        let socket = rustix::net::socket_with(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
-            None,
-        )
-        .map_err(errno_to_io)?;
-        let address = rustix::net::SocketAddrUnix::new(path).map_err(errno_to_io)?;
-        rustix::net::connect(&socket, &address).map_err(errno_to_io)?;
-        let stream = UnixStream::from(socket);
-        stream.set_nonblocking(false)?;
-        let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(errno_to_io)?;
-        if u32::try_from(peer.pid.as_raw_nonzero().get()).ok() != Some(expected.pid)
-            || peer.uid.as_raw() != self.config.vm_uid
-            || peer.gid.as_raw() != self.config.vm_gid
-        {
-            return Err(RuntimeError::IdentityMismatch(
-                "hot fan-out socket peer differs from original VMM",
-            ));
-        }
+            .check_full_configuration(&configuration, self.tracked_restore(id)?.is_some())?;
+        let socket = checkpoint_socket::CheckpointSocket::observe(
+            self.root_path(id).join(HOT_FANOUT_VSOCK),
+            self.config.vm_uid,
+            self.config.vm_gid,
+        )?;
+        let stream = socket.connect(expected.pid)?;
         self.verify_original_source(&original, false)?;
+        socket.require_current()?;
         let remaining = crate::hot_fanout_wire::time_left(deadline)?;
         stream.set_read_timeout(Some(remaining))?;
         stream.set_write_timeout(Some(remaining))?;
-        Ok(stream)
+        Ok((original, socket, stream))
     }
 
     fn api_stream(&self, id: &str, timeout: Duration) -> Result<UnixStream, RuntimeError> {
