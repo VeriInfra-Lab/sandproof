@@ -17,8 +17,8 @@ GENERATED = {'translation.json', *(LIB+'/'+name+'.lean' for name in
              ('Types', 'Funs', 'TypesExternal_Template', 'FunsExternal_Template'))}
 BIND = ('namespace '+LIB+'\n').encode()
 WITH_CALLS = BIND+b'\nvariable [DecodeCalls]\n'
-RAW_PAGES = {LIB+'/Types.lean': '02797c3a4527f64f592478d61096ed3a8ba528248d088916dc7ec2653dc97195',
-             LIB+'/Funs.lean': 'de6c01a84eb0601ab51e9d0dc96ef9e8902859ee32f27419e878b8efb9b9eef0'}
+RAW_PAGES = {LIB+'/Types.lean': 'def6afa7e812001fc3390022f1ad946a98b948481403fdaffa0a767be11aeb42',
+             LIB+'/Funs.lean': '28656c3c84bd06db97e26d2a4cd41b8c97e21b571c2c5f1f57d00e5a94e7bada'}
 
 
 def require(ok, message):

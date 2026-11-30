@@ -46,11 +46,9 @@ def materialize(project, folder, closure):
     binding = json.loads((source/'rust-source-binding.json').read_bytes())
     require(binding['current_file_overrides'].keys() <= binding['files'].keys(), 'unknown recording override')
     expected = binding['files'] | binding['current_file_overrides']
-    # The owner proposal already admits the coordinator refactor from #1064.
     coordinator = 'controller-service/src/application/coordinator/lifecycle_intent.rs'
     require({coordinator, 'Cargo.lock', SOURCE, 'controller-service/src/controller/lifecycle_inbox/model.rs',
              'controller-service/src/controller/checkpoint/config.rs'} <= expected.keys(), 'missing recording input')
-    expected[coordinator] = 'ff56d460fa987e09463783986742de6be6773ee75a05c88291c96afa0a2cd897'
     for name, checksum in expected.items():
         require(sha(project/name) == checksum, 'recording provider source differs: '+name)
     modules = json.loads((source/'materialization.json').read_bytes())['modules']
