@@ -70,7 +70,7 @@ class _MaterialReader:
 
 def _material_exchange(owner, connection, message):
     from .checkpoint import Plan, VERSION
-    from .checkpoint_material import MAX_HOST_PLAN_BYTES, _host_records
+    from .checkpoint_material import BLOCK, MAX_HOST_PLAN_BYTES, _host_records
 
     operation = message["operation"]
     reading = operation == "checkpoint_material_read"
