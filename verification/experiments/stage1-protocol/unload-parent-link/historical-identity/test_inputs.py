@@ -27,7 +27,9 @@ class HistoricalInputs(unittest.TestCase):
         normal = {leaf: check.capture.digest(check.capture.sources.ROOT /
                   'verification/aeneas/stage1-protocol/source-origin/correct/SandproofSourceOrigin' / leaf)
                   for leaf in ('Types.lean', 'Funs.lean')}
-        for variant, hashes in [('same-operation', normal), ('correct', dict(normal, **{'Funs.lean': 'changed'})),
+        check.capture.check_generated('correct', normal, normal)
+        check.capture.check_generated('same-operation', dict(normal, **{'Funs.lean': 'changed'}), normal)
+        for variant, hashes in [('same-operation', {'Types.lean': normal['Types.lean']}), ('same-operation', normal), ('correct', dict(normal, **{'Funs.lean': 'changed'})),
                                 ('same-operation', dict(normal, **{'Types.lean': 'other types'}))]:
             with self.assertRaises(ValueError):
                 check.capture.check_generated(variant, hashes, normal)

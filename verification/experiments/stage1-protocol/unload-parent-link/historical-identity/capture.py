@@ -47,9 +47,9 @@ def admit(ir, target, rust):
 
 
 def check_generated(variant, hashes, normal):
-    if hashes['Types.lean'] != normal['Types.lean'] or (hashes == normal) != (variant == 'correct'):
+    if (variant not in ('correct', 'same-operation') or set(hashes) != {'Types.lean', 'Funs.lean'}
+            or hashes['Types.lean'] != normal['Types.lean'] or (hashes == normal) != (variant == 'correct')):
         raise ValueError('unexpected historical-identity generated variant')
-    record.update(head=head, rust=expected[str(SOURCE)], ir=ir_digest, generated=hashes)
 
 
 def capture(variant, output, tools, record):
@@ -108,4 +108,5 @@ def capture(variant, output, tools, record):
     hashes = {name: digest(generated/LIB/name) for name in ('Types.lean', 'Funs.lean')}
     normal = inventory['generated']['correct']
     check_generated(variant, hashes, normal)
+    record.update(head=head, rust=expected[str(SOURCE)], ir=ir_digest, generated=hashes)
     return {f'{LIB}/{name}': sources.checked(generated/LIB/name, checksum) for name, checksum in hashes.items()}
