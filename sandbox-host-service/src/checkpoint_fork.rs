@@ -93,7 +93,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         );
         let permit = self.work_permit(discard).map_err(receive_error)?;
         self.execute_blocking(permit, move |app| {
-            app.require_checkpoint_fork_carrier(&context, &call.material, binding.descriptor)?;
+            let carrier =
+                app.require_checkpoint_fork_carrier(&context, &call.material, binding.descriptor)?;
+            if carrier.generation() != binding.runtime_generation.get() {
+                return Err(ApplicationError::Conflict);
+            }
             let request = &call.branches;
             let plans = binding.guest_plans(&call)?;
             let work = historical_fork_reader_work(&call.material)

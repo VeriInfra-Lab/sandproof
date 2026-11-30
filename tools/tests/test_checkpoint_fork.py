@@ -24,6 +24,7 @@ class HistoricalForkTests(unittest.TestCase):
         self.listeners = Mock()
         self.listeners.launch.return_value = {"envd": {"pid": 7, "start_ticks": 8, "pid_namespace": 9}}
         self.listeners.ready.return_value = True
+        self.listeners.exited.return_value = False
         self.listeners.clean.return_value = True
         self.fork = HistoricalForkGuest(self.owner, self.listeners)
 
@@ -76,6 +77,48 @@ class HistoricalForkTests(unittest.TestCase):
                 "plan": message["original"]["plan"],
             })["status"], "discarded")
         self.assertEqual(self.effects.discards, ["branch-history-0", "branch-history-1"])
+
+    def test_exited_registered_listener_settles_original_activation(self):
+        first = self.original(0)
+        self.assertEqual(self.fork.dispatch(first)["status"], "routed")
+        self.listeners.ready.return_value = False
+        self.assertEqual(self.fork.dispatch(first)["status"], "unknown")
+        self.listeners.exited.side_effect = PermissionError("unreadable proc")
+        self.assertEqual(self.fork.dispatch(first)["status"], "unknown")
+        self.listeners.exited.side_effect = None
+        self.listeners.exited.return_value = True
+        reply = self.fork.dispatch(first)
+        self.assertEqual(reply["original"], first["original"])
+        self.assertEqual(reply["status"], "failed")
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.listeners.ready.return_value = True
+        self.assertEqual(self.fork.dispatch(first), reply)
+        self.listeners.launch.assert_called_once()
+        self.assertEqual(self.fork.dispatch({
+            "operation": "checkpoint_discard", "version": 1, "plan": first["original"]["plan"],
+        })["status"], "discarded")
+
+    def test_prepare_refusal_replays_from_original_journal_and_discards(self):
+        first, second = self.original(0), self.original(1)
+        plan = Plan.parse(second["original"]["plan"])
+        path = self.owner.state / (plan.operation_id + ".json")
+        self.owner._write(path, {"plan": plan.wire(), "phase": "imported"})
+        self.effects.ready = False
+        command = {"operation": "checkpoint_prepare", "version": 1, "plan": plan.wire()}
+        refused = self.fork.dispatch(command)
+        self.assertEqual(refused["status"], "unavailable")
+        self.owner.close()
+        self.owner = CheckpointGuest(self.owner.state, "vm-c", 9, self.effects, max_plans=8)
+        self.addCleanup(self.owner.close)
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.effects.ready = True
+        self.assertEqual(self.fork.dispatch({**command, "operation": "checkpoint_observe"}), refused)
+        self.assertEqual(self.fork.dispatch(command), refused)
+        self.assertEqual(self.effects.executions, [])
+        for original in (first["original"], second["original"]):
+            reply = self.fork.dispatch({"operation": "checkpoint_discard", "version": 1,
+                                        "plan": original["plan"]})
+            self.assertEqual(reply["status"], "discarded")
 
 
 class HistoricalRelayTests(unittest.TestCase):

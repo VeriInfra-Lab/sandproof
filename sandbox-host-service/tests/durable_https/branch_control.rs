@@ -954,6 +954,16 @@ async fn exercise_historical_preparation(
     read.reader = fixture.request.operation.clone();
     fixture.request.targets[0].sandbox = "branch-first".try_into().unwrap();
     fixture.request.targets[1].sandbox = "branch-second".try_into().unwrap();
+    let descriptor =
+        sandproof_protocol::lifecycle::ContentDigest::from_sha256(create.template_digest);
+    let generation = fixture
+        .lifecycle
+        .historical_fork_carrier(fixture.context.clone(), read.clone(), descriptor)
+        .await
+        .unwrap()
+        .generation()
+        .try_into()
+        .unwrap();
     let trace = Arc::new(Mutex::new(Vec::new()));
     let drive = |action, lose_discard| {
         let mut branches = fixture.request.clone();
@@ -972,15 +982,14 @@ async fn exercise_historical_preparation(
             material.clone(),
             HistoricalPrepareBinding {
                 runtime: "boot".try_into().unwrap(),
-                runtime_generation: 1.try_into().unwrap(),
-                descriptor: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
-                    create.template_digest,
-                ),
+                runtime_generation: generation,
+                descriptor,
                 max_material_bytes: 1024_u64.try_into().unwrap(),
             },
             move |_, _| {
                 Ok(Some(PartialHistoricalGuest {
                     trace,
+                    generation,
                     lose_discard,
                 }))
             },
@@ -1039,6 +1048,14 @@ async fn exercise_historical_activation(
     fixture.request.targets[0].sandbox = "branch-live-first".try_into().unwrap();
     fixture.request.targets[1].sandbox = "branch-live-second".try_into().unwrap();
     read.reader = fixture.request.operation.clone();
+    let generation = fixture
+        .lifecycle
+        .historical_fork_carrier(fixture.context.clone(), read.clone(), descriptor)
+        .await
+        .unwrap()
+        .generation()
+        .try_into()
+        .unwrap();
     let credentials = Arc::new(Mutex::new(Vec::new()));
     let drive = |selected| {
         let branches = fixture.request.clone();
@@ -1055,7 +1072,7 @@ async fn exercise_historical_activation(
             material.clone(),
             HistoricalPrepareBinding {
                 runtime: "boot".try_into().unwrap(),
-                runtime_generation: 1.try_into().unwrap(),
+                runtime_generation: generation,
                 descriptor,
                 max_material_bytes: 1024_u64.try_into().unwrap(),
             },
@@ -1148,6 +1165,7 @@ impl sandproof_host_service::HistoricalPrepareGuest for ActivationGuest {
 #[cfg(unix)]
 struct PartialHistoricalGuest {
     trace: Arc<Mutex<Vec<String>>>,
+    generation: std::num::NonZeroU64,
     lose_discard: bool,
 }
 
@@ -1159,6 +1177,7 @@ impl sandproof_host_service::HistoricalPrepareGuest for PartialHistoricalGuest {
     ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
         let command: Value = serde_json::from_slice(bytes)?;
         let plan = &command["plan"];
+        assert_eq!(plan["generation"].as_u64(), Some(self.generation.get()));
         let branch = plan["candidate_id"].as_str().unwrap();
         let operation = command["operation"].as_str().unwrap();
         self.trace

@@ -130,16 +130,16 @@ impl LifecycleReceiver for RegisteredHost {
             call.branches.action,
             sandproof_controller_service::application::branching::BranchControlAction::Release { .. }
         ) {
-            let result = self
+            let (result, failure) = self
                 .historical_preparation_state(&context, &call, &config.root, &binding)
                 .await?;
             if call.selected.is_empty() {
                 return Ok(HistoricalPrepareReply {
                     original: call,
-                    result: match result {
+                    result: failure.unwrap_or(match result {
                         Prepared(receipts) => HistoricalPrepareResult::Prepared { receipts },
                         _ => HistoricalPrepareResult::Pending {},
-                    },
+                    }),
                 });
             }
             if !matches!(result, Prepared(ref receipts) if *receipts == call.selected) {

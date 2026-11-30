@@ -220,6 +220,10 @@ class BranchListeners:
         return (self._present(candidate, port, binding)
                 and _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=token) == 200)
 
+    @staticmethod
+    def exited(binding):
+        return any(not _process(binding[key]).current() for key in ("envd", "relay"))
+
     def clean(self, plan):
         # CRIU cleanup kills the entire original cgroup, including relay and
         # envd. Prove its separately mounted root is now gone before removing it.
@@ -250,15 +254,72 @@ class HistoricalForkGuest:
         self.owner._write(path, row)
         sync_directory(self.directory)
 
+    @staticmethod
+    def _historical_plan(plan):
+        return (plan.kind == "prepare" and plan.target.kind == "branch"
+                and plan.target.target_id == plan.candidate_id
+                and plan.target.generation == 1)
+
+    def import_materials(self, plan, *args):
+        with self.owner.requests:
+            if not self._historical_plan(plan):
+                return self.owner.import_materials(plan, *args)
+            self.owner._check_plan(plan)
+            path = self.owner.state / (plan.operation_id + ".json")
+            row = self.owner._row(path, plan)
+            if row is not None and row["phase"] == "fork_prepare_failed":
+                raise ValueError("original historical preparation is fenced")
+            if (row is None or row["phase"] == "importing") and not self.owner.backend.available():
+                self._fence_preparation(path, plan, row)
+                raise ValueError("original historical import unavailable")
+            try:
+                return self.owner.import_materials(plan, *args)
+            except (OSError, ValueError, RuntimeError):
+                current = self.owner._row(path, plan)
+                if current is not None and current["phase"] == "importing":
+                    self._fence_preparation(path, plan, current)
+                raise
+
     def dispatch(self, request):
         with self.owner.requests:
-            if request.get("operation") == ROUTE:
+            action = request.get("operation")
+            if action == ROUTE:
                 return self._route(request)
-            if request.get("operation") == "checkpoint_discard":
-                plan = Plan.parse(request["plan"])
-                if plan.target.kind == "branch":
-                    return self._discard(request, plan)
-            return self.owner.dispatch(request)
+            if action not in ("checkpoint_prepare", "checkpoint_observe", "checkpoint_discard"):
+                return self.owner.dispatch(request)
+            if (request.keys() != {"operation", "version", "plan"}
+                    or type(request["version"]) is not int or request["version"] != VERSION):
+                raise ValueError("invalid historical preparation request")
+            plan = Plan.parse(request["plan"])
+            if not self._historical_plan(plan):
+                return self.owner.dispatch(request)
+            self.owner._check_plan(plan)
+            if action == "checkpoint_discard":
+                return self._discard(request, plan)
+            path = self.owner.state / (plan.operation_id + ".json")
+            original = self.owner._row(path, plan)
+            if original is not None and original["phase"] == "fork_prepare_failed":
+                return {"version": VERSION, "plan": plan.wire(), "status": "unavailable"}
+            result = self.owner.dispatch(request)
+            if result["status"] not in ("unknown", "unavailable"):
+                return result
+            current = self.owner._row(path, plan)
+            if current is not None and current["phase"] in ("discarding", "discarded"):
+                return result
+            # There is no concurrent prepare while the original guest owner is
+            # locked. Close the ordinal explicitly before reporting failure.
+            # The failed result grants cleanup only; a stopped or partial
+            # candidate remains owned until exact discard.
+            if action == "checkpoint_prepare" and (result["status"] == "unavailable" or (
+                    original is not None and original["phase"] == "imported")):
+                self._fence_preparation(path, plan, current)
+                return {"version": VERSION, "plan": plan.wire(), "status": "unavailable"}
+            return result
+
+    def _fence_preparation(self, path, plan, row):
+        if row is None:
+            self.owner._reserve(plan)
+        self.owner._write(path, {"plan": plan.wire(), "phase": "fork_prepare_failed"})
 
     def _discard(self, request, plan):
         path = self._path(plan)
@@ -303,7 +364,18 @@ class HistoricalForkGuest:
                     or (token is not None and row.get("token") not in (None, token))):
                 raise ValueError("original branch registration changed")
             if row["phase"] == "ready":
-                return self._observe_ready(plan, row, reply)
+                observed = self._observe_ready(plan, row, reply)
+                if observed["status"] == "routed":
+                    return observed
+                try:
+                    if not self.listeners.exited(row["binding"]):
+                        return observed
+                except OSError:
+                    return observed
+                # The recorded listener cannot be restarted under this receipt.
+                row["phase"] = "failed"
+                self._store(path, row)
+                return dict(reply, status="failed")
             if row["phase"] == "launching":
                 # The original activation may already have started. Fence
                 # further starts and let the host drive exact full cleanup.
