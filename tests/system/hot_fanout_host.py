@@ -10,6 +10,7 @@ _require_assertions()
 
 
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -76,12 +78,23 @@ def run(args):
     version = subprocess.check_output([firecracker, "--version"], text=True).splitlines()[0]
     if not version.endswith(" v1.16.1"):
         raise ValueError("fan-out fixture requires Firecracker v1.16.1")
+    boundary = args.vsock_capture_boundary
+    if boundary:
+        if (kernel_hash != profile["kernel"]["sha256"]
+                or not re.fullmatch("[0-9a-f]{64}", args.firecracker_sha256 or "")
+                or digest(firecracker) != args.firecracker_sha256):
+            raise ValueError("fixture requires the pinned vsock kernel and approved Firecracker binary digest")
+        sys.path.insert(0, str(ROOT))
+        import hot_fanout_snapshot_boundary as snapshot_boundary
     if not 2 <= args.branches <= 32:
         raise ValueError("branch fixture count must be between 2 and 32")
 
     output = args.output.resolve()
     output.mkdir(mode=0o700)
-    with tempfile.TemporaryDirectory(dir=output, prefix="vm-") as directory:
+    # On an unresolved exit leave all private test materials in place.
+    vm_directory = (nullcontext(tempfile.mkdtemp(dir=output, prefix="vm-")) if boundary
+                    else tempfile.TemporaryDirectory(dir=output, prefix="vm-"))
+    with vm_directory as directory:
         tmp = Path(directory)
         disk = tmp / "root.ext4"
         subprocess.run(["cp", "--sparse=always", "--reflink=auto", args.base, disk], check=True, timeout=60)
@@ -90,7 +103,8 @@ def run(args):
         with disk.open("ab") as destination:
             destination.truncate(disk.stat().st_size + 512 * 1024 ** 2)
         subprocess.run(["resize2fs", disk], check=True, timeout=60, stdout=subprocess.DEVNULL)
-        populate(tmp, disk, args)
+        init = snapshot_boundary.LISTENER_INIT if boundary else INIT.replace("@N@", str(args.branches))
+        populate(tmp, disk, args, init)
         boot_args = "console=ttyS0 reboot=k panic=1 pci=off init=/sandproof-fanout-init"
         if kernel_hash == DELTA_BOX_KERNEL_SHA256:
             boot_args += " acpi=off"
@@ -100,7 +114,20 @@ def run(args):
                         "is_root_device": True, "is_read_only": False}],
             "machine-config": {"vcpu_count": 4, "mem_size_mib": 2048},
         }
+        if boundary:
+            config["vsock"] = {"guest_cid": 3, "uds_path": "fanout.vsock"}
         (tmp / "vm.json").write_text(json.dumps(config))
+        if boundary:
+            report = dict(base_sha256=args.base_sha256, kernel_sha256=kernel_hash,
+                          firecracker=version, firecracker_sha256=args.firecracker_sha256)
+            try:
+                snapshot_boundary.run(tmp, output, firecracker, boundary, report)
+                if report["fixture_vmm_exited"]:
+                    shutil.rmtree(tmp)
+                    report["fixture_materials_removed"] = True
+            finally:
+                (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+            return report
         serial = output / "serial.log"
         with serial.open("xb") as log:
             subprocess.run([firecracker, "--no-api", "--config-file", "vm.json"], cwd=tmp,
@@ -118,7 +145,7 @@ def run(args):
         return report
 
 
-def populate(tmp, disk, args):
+def populate(tmp, disk, args, init):
     def omit_cache(item):
         return None if "__pycache__" in Path(item.name).parts else item
 
@@ -132,7 +159,7 @@ def populate(tmp, disk, args):
         binary_info.mode = 0o500
         with args.envd.open("rb") as binary:
             payload.addfile(binary_info, binary)
-    (tmp / "init").write_text(INIT.replace("@N@", str(args.branches)))
+    (tmp / "init").write_text(init)
     for command in ("write payload.tar /sandproof-fanout.tar", "write init /sandproof-fanout-init",
                     "set_inode_field /sandproof-fanout-init mode 0100755"):
         result = subprocess.run(["debugfs", "-w", "-R", command, disk], cwd=tmp,
@@ -149,8 +176,13 @@ def main():
     parser.add_argument("--kernel-sha256")
     parser.add_argument("--branches", type=int, default=4)
     parser.add_argument("--firecracker", default="firecracker")
-    print(json.dumps(run(parser.parse_args())))
+    parser.add_argument("--firecracker-sha256")
+    parser.add_argument("--vsock-capture-boundary", choices=("before-snapshot-create", "after-snapshot-create"))
+    args = parser.parse_args()
+    report = run(args)
+    print(json.dumps(report))
+    return int(args.vsock_capture_boundary is not None and not report["checkpoint_control_continued"])
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

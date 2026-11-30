@@ -204,11 +204,14 @@ impl LinuxWorker {
         )?;
         self.observe_private_disk_after_candidate(identity.key.sandbox, identity.generation)?;
         let secret = self.secret(identity.key.sandbox, identity.generation)?;
-        if self.guest_file_status(context.work.source().resource.id.as_str(), &secret.token)?
-            != "200"
-        {
+        let name = context.work.source().resource.id.as_str();
+        if self.guest_file_status(name, &secret.token)? != "200" {
             return Err("original continuation guest authorization not ready".into());
         }
+        // A Failed/NoRequest capture can leave the original VM running
+        // while its management transport remains unavailable. Recheck the
+        // listener on this same generation before acknowledging continuation.
+        self.verify_guest_checkpoint_control(&context.runtime, name, &context.expected, &secret)?;
         context.require_running()?;
         if self.secret(identity.key.sandbox, identity.generation)? != secret {
             return Err("original continuation credential changed".into());

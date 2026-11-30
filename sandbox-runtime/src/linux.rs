@@ -1444,6 +1444,29 @@ impl Runtime {
         Ok(reply)
     }
 
+    /// Observe the existing checkpoint listener without dispatching branch work.
+    /// # Errors
+    /// Returns uncertainty if the shared slot gate, endpoint or bounded probe
+    /// cannot be verified on the supplied VMM identity.
+    pub fn observe_checkpoint_control(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let _gate = self
+            .config
+            .host_slot
+            .as_ref()
+            .map(|slot| slot.helper_gate.try_acquire_shared(Some(slot)))
+            .transpose()?;
+        self.exchange_hot_fanout_control(
+            id,
+            expected,
+            br#"{"operation":"probe"}"#,
+            Duration::from_secs(2),
+        )
+    }
+
     /// Connect to the protected control socket of this exact opted-in VMM.
     ///
     /// The caller holds the original runtime's helper gate and accepted work.

@@ -326,12 +326,7 @@ impl LinuxWorker {
         let Some(pin) = self.require_hot_fanout_pin(secret)? else {
             return Ok(());
         };
-        let reply = runtime.exchange_hot_fanout_control(
-            name,
-            identity,
-            br#"{"operation":"probe"}"#,
-            Duration::from_secs(2),
-        )?;
+        let reply = runtime.observe_checkpoint_control(name, identity)?;
         if !hot_checkpoint_matches(&reply, pin) {
             return Err("hot fan-out checkpoint is not ready with its approved identity".into());
         }

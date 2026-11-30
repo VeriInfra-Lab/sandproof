@@ -499,8 +499,12 @@ impl LinuxWorker {
                 &after.process,
                 &secret,
             )?;
-            if context.observe()? != after {
-                return Err("restore candidate changed while checking guest services".into());
+            if context.observe()? != after
+                || self.secret(context.sandbox, context.generation)? != secret
+            {
+                return Err(
+                    "restore candidate or credential changed while checking guest services".into(),
+                );
             }
             Ok(after)
         };
