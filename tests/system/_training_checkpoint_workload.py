@@ -66,3 +66,34 @@ class CheckpointWorkload:
             raise ValueError('workload response does not match the original request')
         reply_data['file'] = sandbox.files.read(str(self.root / 'marker'), request_timeout=TIMEOUT)
         return reply_data
+
+    def start_old_writer(self, sandbox):
+        """Hold a real SDK background writer until explicit permission to write."""
+        ready = self.root / 'writer-ready'
+        permission = self.root / 'allow-old-writer'
+        marker = self.root / 'marker'
+        writer = """
+import json, os, sys, time
+from pathlib import Path
+ready, permission, marker = map(Path, sys.argv[1:])
+stat = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()
+temporary = ready.with_suffix('.new')
+temporary.write_text(json.dumps(dict(pid=os.getpid(), start_ticks=int(stat[19]))))
+temporary.replace(ready)
+while not permission.exists():
+    time.sleep(.02)
+marker.write_text('STALE')
+"""
+        arguments = ' '.join(shlex.quote(str(path)) for path in (ready, permission, marker))
+        handle = sandbox.commands.run(f'exec python3 -c {shlex.quote(writer)} {arguments}',
+                                      background=True, timeout=120)
+        path = shlex.quote(str(ready))
+        result = sandbox.commands.run(f'while ! test -f {path}; do sleep .02; done; cat {path}',
+                                      timeout=TIMEOUT)
+        return handle, json.loads(result.stdout)
+
+    def release_old_writer(self, sandbox):
+        """Call on the selected execution only after the old exact process exited."""
+        sandbox.files.write(str(self.root / 'allow-old-writer'), 'write permitted',
+                            request_timeout=TIMEOUT)
+        return sandbox.files.read(str(self.root / 'marker'), request_timeout=TIMEOUT)

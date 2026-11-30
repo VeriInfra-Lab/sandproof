@@ -23,6 +23,9 @@ def evidence(name):
     scenario = acceptance.CASES[name]
     observed = lambda n, file: dict(pid=8, start_ticks=9, counter=n, offset=n, file=file, nonce=SHA)
     operation = dict(key=KEY, state=scenario.result, result_sha256=SHA, decisions=1, candidate_builds=1)
+    if scenario.result == 'rejected':
+        operation = dict(key=KEY, state='rejected', http_status=429, query_status=404,
+                         decisions=0, candidate_builds=0)
     writer = dict(pid=10, start_ticks=11)
     values = {
         'b12': observed(12, 'twelve'),
@@ -54,7 +57,7 @@ def evidence(name):
                 timing_ns=dict.fromkeys(acceptance.TIMINGS, 1),
                 resource_samples=[dict(monotonic_ns=ticks, memory_bytes=100, disk_bytes=100,
                                        written_bytes=100) for ticks in (0, len(rows))],
-                material=material, workset_mib=0)
+                material=material, workset_mib=512 if name == 'coexistence-budget' else 0)
 
 
 class ReceiptTests(unittest.TestCase):
@@ -104,6 +107,17 @@ class ReceiptTests(unittest.TestCase):
         report = evidence(name)
         report['material']['objects'].pop()
         with self.assertRaisesRegex(ValueError, 'frozen layers and process images'):
+            acceptance.check_case(report, scenario, SHA)
+
+    def test_coexistence_denial_does_not_accept_an_operation(self):
+        name = 'coexistence-budget'
+        scenario = acceptance.CASES[name]
+        report = evidence(name)
+        acceptance.check_case(report, scenario, SHA)
+        for row in report['steps']:
+            if row['event'] == 'operation':
+                row['value']['query_status'] = 200
+        with self.assertRaisesRegex(ValueError, 'rejection created original work'):
             acceptance.check_case(report, scenario, SHA)
 
     def test_json_refuses_duplicate_fields(self):

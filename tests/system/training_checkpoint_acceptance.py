@@ -60,7 +60,7 @@ CASES = {
         'fork.after-first-start.before-next-start', fork_count=4, result='failed'),
     'coexistence-budget': Scenario(
         'B', ('b12', 'saved', 'c20', 'fault', 'operation', 'c21'),
-        'restore.reserve.coexistence-denied', result='failed'),
+        'restore.reserve.coexistence-denied', result='rejected'),
     'resume-idle-device': Scenario('C', RESUME),
     'resume-active-branches': Scenario(
         'C', ('b12', 'saved', 'branches-before', 'c20', 'unloaded', 'operation',
@@ -145,6 +145,14 @@ def identities(value, expected):
 
 
 def operation(value, scenario):
+    if scenario.result == 'rejected':
+        fields(value, ('key', 'state', 'http_status', 'query_status', 'candidate_builds', 'decisions'),
+               'admission refusal must be observed at the public boundary')
+        operation_key(value['key'])
+        require(value['state'] == 'rejected' and value['http_status'] == 429
+                and value['query_status'] == 404 and integer(value['candidate_builds'], 0, 0)
+                and integer(value['decisions'], 0, 0), 'coexistence rejection created original work')
+        return
     fields(value, ('key', 'state', 'result_sha256', 'candidate_builds', 'decisions'),
            'incomplete public operation or native effect readback')
     operation_key(value['key'])
@@ -245,10 +253,10 @@ def check_case(report, scenario, rootfs):
         fields(exit_readback, ('process', 'gone'), 'exact old writer exit required')
         require(exit_readback['process'] == writer and exit_readback['gone'] is True,
                 'original writer still present or wrong process observed')
-    for event in ('old-authority-denied', 'new-reader-denied'):
-        if event in events:
-            require(integer(events[event]) and events[event] in (401, 404, 409, 410),
-                    'expected explicit public rejection')
+    if 'old-authority-denied' in events:
+        require(events['old-authority-denied'] == 401, 'expected explicit stale data credential rejection')
+    if 'new-reader-denied' in events:
+        require(events['new-reader-denied'] in (404, 409, 410), 'expected explicit new reader rejection')
     for event in ('unloaded', 'parent-vmm-exit'):
         if event in events:
             require(type(events[event]) is dict, 'exact old VMM exit required')
