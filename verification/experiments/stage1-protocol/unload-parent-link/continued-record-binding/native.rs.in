@@ -1,0 +1,103 @@
+#[test]
+fn proof_local_operation_mismatch_precedes_the_outbox_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let (mut journal, resume) = material_quota::resumed_with_scene_budget(&path);
+    let failed = material_quota::next_unload(&resume, 2);
+    let previous = material_quota::continue_explicit_no_request(&mut journal, &failed);
+    let request = material_quota::next_unload(&failed, 3);
+    journal
+        .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let active = journal.active_host_epoch.clone();
+    let tx = super::super::WorldTransaction::begin(
+        &mut journal.journal.connection,
+        &journal.committed_world,
+    )
+    .unwrap();
+    let world = tx.world();
+    let inbox = super::super::codec::load(&tx).unwrap().unwrap();
+    let sources = codec::load(&tx).unwrap().unwrap();
+    let (s, e) = inbox.find(&request).unwrap().unwrap();
+    let state = inbox.state(s, e);
+    assert!(
+        state.current
+            && !state.terminal
+            && inbox.sessions[s].entries[e].unload_resolution.is_none()
+    );
+    let local = state.local.unwrap();
+    assert_eq!(active, inbox.host_epoch_observation);
+    assert!(active.is_some());
+    let origin = &inbox.sessions[s].current_execution_origin().unwrap().intent;
+    assert_eq!(origin, &resume);
+    let view = super::super::readiness::snapshot::base_snapshot(
+        &tx,
+        &journal.namespace,
+        &world,
+        origin,
+        &inbox.config.context(),
+    )
+    .unwrap()
+    .view;
+    let native = view.native.unwrap();
+    assert!(!native.has_completed_original_execution(local));
+    assert_ne!(native.current_operation.unwrap().id, local.operation);
+
+    let pause = native.current_operation.unwrap().id;
+    let mut selected = sources.clone();
+    selected
+        .records
+        .retain(|r| r.source_sandbox() == local.sandbox && r.capture_operation() == Some(pause));
+    assert_eq!(selected.records.len(), 1);
+    assert_ne!(pause, local.operation);
+    let original =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+            .unwrap()
+            .unwrap();
+    assert_eq!(original.0.identity(), previous.identity());
+    let alternate = crate::InternalLocalBinding {
+        operation: pause,
+        ..local
+    };
+    assert_ne!(alternate, local);
+    let identity = full::continued_identity(&world, local, &native).unwrap();
+    assert_eq!(
+        full::continued_identity(&world, alternate, &native),
+        Some(identity)
+    );
+    assert_eq!(selected.records[0].work.anchor.local, local);
+    tx.execute_batch(
+        "SAVEPOINT binding_mismatch; ALTER TABLE outbox RENAME TO proof_binding_outbox",
+    )
+    .unwrap();
+    let read = full::continued_ready_records::<Evidence>(
+        &tx,
+        &world,
+        &journal.namespace,
+        alternate,
+        &native,
+    );
+    let kind = match read {
+        Err(JournalError::CorruptStore) => "CorruptStore",
+        Err(JournalError::Sqlite(_)) => "Sql",
+        _ => "other",
+    };
+    assert_eq!(
+        kind, "CorruptStore",
+        "the local operation mismatch must precede the outbox query"
+    );
+    tx.execute_batch("ROLLBACK TO binding_mismatch; RELEASE binding_mismatch")
+        .unwrap();
+    assert_eq!(codec::load(&tx).unwrap().unwrap().records, sources.records);
+    assert_eq!(
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+            .unwrap()
+            .unwrap()
+            .0
+            .identity(),
+        previous.identity()
+    );
+}

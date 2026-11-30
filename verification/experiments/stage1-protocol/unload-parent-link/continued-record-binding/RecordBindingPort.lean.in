@@ -1,0 +1,62 @@
+import HistoryRecordKey
+import SandboxModel.Lifecycle.Protocol.SourceWorkMatch.AnchorData
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding
+open RecordSelect
+open controller.lifecycle_inbox.source_work full.continuation
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+abbrev ProviderLocal := SandproofSourceRetentionProviders.controller.internal_inbox.model.InternalLocalBinding
+
+def toProvider (b : @controller.internal_inbox.model.InternalLocalBinding R) : ProviderLocal :=
+  letI : Representations := R
+  ⟨b.sandbox, b.owner, b.operation⟩
+
+theorem reflects (a b : @controller.internal_inbox.model.InternalLocalBinding R) :
+    toProvider base a = toProvider base b ↔ a = b := by
+  cases a; cases b
+  simp [toProvider]
+
+@[reducible] def localOps (ops : @Operations R) : @Operations R :=
+  letI : Representations := R
+  {ops with
+    equalLocal := fun a b =>
+      SandproofSourceRetentionProviders.controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq
+        (toProvider base a) (toProvider base b)}
+
+theorem compares_binding (ops : @Operations R) :
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (localOps base ops)
+    ∀ a b, controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq a b =
+      .ok (by classical exact decide (a = b)) := by
+  letI : Representations := R
+  letI : Operations := RecordKey.install base (localOps base ops)
+  intro a b
+  change SandproofSourceRetentionProviders.controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq
+    (toProvider base a) (toProvider base b) = _
+  rw [SourceWorkMatch.SourceData.local_eq]
+  classical
+  by_cases equal : a = b
+  · subst b
+    simp
+  · have different : toProvider base a ≠ toProvider base b := fun eq => equal ((reflects base a b).mp eq)
+    simp [equal, different]
+
+def FirstBindingReject (ops : @Operations R) : Prop :=
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (localOps base ops)
+    ∀ {E : Type} (h : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot)
+      (id : Identity) (s : Sources) (row : Row),
+      historical_identity world b v = .ok (some id) → codec.load conn = .ok (.Ok (some s)) →
+      s.records.val[s.records.val.findIdx (RecordKey.matchesKey base id)]? = some row →
+      row.work.anchor.local ≠ b →
+      ready_records h serde conn world ns b v = .ok (.Err .CorruptStore)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.reflects
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.compares_binding
