@@ -179,7 +179,7 @@ def main():
     parser.add_argument("--branches", type=int, default=4)
     parser.add_argument("--firecracker", default="firecracker")
     parser.add_argument("--firecracker-sha256")
-    parser.add_argument("--vsock-capture-boundary", choices=("before-snapshot-create", "after-snapshot-create"))
+    parser.add_argument("--vsock-capture-boundary", choices=("before-snapshot-create", "after-snapshot-create", "restore-new-vmm"))
     args = parser.parse_args()
     report = run(args)
     print(json.dumps(report))

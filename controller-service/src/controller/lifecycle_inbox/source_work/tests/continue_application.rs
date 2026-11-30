@@ -462,6 +462,78 @@ fn actual_application_continues_only_original_frozen_or_running_vm_and_rechecks_
     }
 }
 
+#[test]
+fn unverified_original_continuation_keeps_the_unload_pending_and_allows_destroy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, state, source) = captured_question(&path, true);
+    save_failed_worker_end(&mut journal, &source);
+    let sandbox = source.work.anchor.local.sandbox;
+    let initial = journal.world().unwrap();
+    let original = initial.sandbox_record(sandbox).unwrap();
+    let vm = original.current_vm;
+    let generation = original.generation;
+    let actions_before = state.lock().unwrap().actions.len();
+    // The VMM might already run, but the required management listener has
+    // yielded no success receipt, either on dispatch or on later observation.
+    state.lock().unwrap().lose_activation = true;
+    state.lock().unwrap().observe_unavailable = true;
+    drop(journal);
+
+    let app = reopened(&path, state.clone(), 10);
+    assert!(!app.advance_current_workflow(sandbox).unwrap());
+    drop(app);
+    let app = reopened(&path, state.clone(), 20);
+    let observation = app
+        .observe_lifecycle_unloaded(&unload(), &v3::context())
+        .unwrap();
+    assert_eq!(observation.request, unload());
+    assert_eq!(observation.outcome, UnloadOutcome::Pending);
+    let pending = world(&path);
+    let row = pending.sandbox_record(sandbox).unwrap();
+    assert_eq!(row.phase, core::Phase::Pausing);
+    assert_eq!(row.current_vm, vm);
+    assert_eq!(row.generation, generation);
+    assert_eq!(retained_sources(&path), 1);
+    for intent in [v3::request(), unload()] {
+        assert!(
+            app.lifecycle_data_authorization(
+                &access(&intent, 101),
+                &v3::context(),
+                sandproof_protocol::DataKind::FileRead
+            )
+            .is_err()
+        );
+    }
+
+    let mut destroy = material_quota::next_unload(&unload(), 2);
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    app.record_lifecycle_intent(&destroy, &v3::context())
+        .unwrap();
+    assert!(
+        !app.lifecycle_destroy_cleaned(&destroy, &v3::context())
+            .unwrap()
+    );
+    // Destroy receives its normal positive native Stop/Cleanup observations.
+    // The original management listener remains unobservable across the turn.
+    app.advance_current_workflow(sandbox).unwrap();
+    assert!(
+        app.lifecycle_destroy_cleaned(&destroy, &v3::context())
+            .unwrap()
+    );
+    let actions = &state.lock().unwrap().actions[actions_before..];
+    assert!(actions.iter().any(|action| matches!(
+        action.command.command(),
+        core::Command::StopVm { vm: target, .. } if Some(*target) == vm
+    )));
+    assert!(actions.iter().all(|action| !matches!(
+        action.command.command(),
+        core::Command::FreezeVm { .. }
+            | core::Command::SealSnapshot { .. }
+            | core::Command::PrepareVm { .. }
+    )));
+}
+
 fn activation(
     journal: &ControllerJournal,
     work: &crate::capture::OriginalContinueWorkRequest,
