@@ -175,7 +175,7 @@ impl LifecycleReceiver for RegisteredHost {
         Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
         ReceiveError,
     > {
-        self.receive_checkpoint_restore(call, context).await
+        Box::pin(self.receive_checkpoint_restore(call, context)).await
     }
 
     async fn checkpoint_retirement(
