@@ -78,6 +78,17 @@ struct SourceReply {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetirementPairReply {
+    version: u32,
+    plan: Value,
+    source: Value,
+    status: String,
+    process: Option<RestoreGuestProcess>,
+    prepared: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CoexistenceReply {
     version: u32,
     plan: Value,
@@ -142,6 +153,60 @@ impl RestoreGuestPlan {
             ("unknown", None, None) => Ok(None),
             _ => Err(JournalError::InvalidHostEvidence),
         }
+    }
+
+    /// Recover the exact C and B even after the original C was retired.
+    ///
+    /// # Errors
+    /// Rejects an unexpected guest plan, target or prepared candidate.
+    pub fn observe_retirement_pair(
+        &self,
+        prepared: ContentDigest,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<(RestoreGuestProcess, RestoreGuestProcess)>, JournalError> {
+        let source = self.source_target();
+        let request = serde_json::to_vec(&json!({
+            "operation": "checkpoint_restore_probe_retirement",
+            "version": VERSION, "plan": self.wire, "source": source,
+        }))?;
+        let reply: RetirementPairReply = serde_json::from_slice(&guest.exchange(&request)?)?;
+        if reply.version != VERSION || reply.plan != self.wire || reply.source != source {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        match (reply.status.as_str(), reply.process, reply.prepared) {
+            ("retirement_observed", Some(process), Some(raw)) => {
+                let candidate = self.prepared_fact(raw)?;
+                if candidate.prepared != prepared {
+                    return Err(JournalError::ConflictingReceipt);
+                }
+                let replacement =
+                    serde_json::from_value(candidate.guest_receipt["process"].clone())?;
+                Ok(Some((process, replacement)))
+            }
+            ("unknown", None, None) => Ok(None),
+            _ => Err(JournalError::InvalidHostEvidence),
+        }
+    }
+
+    /// Apply or observe whole C writer retirement on the protected production path.
+    ///
+    /// # Errors
+    /// Absence of a verified C writer retirement grants no release receipt.
+    pub fn retire_registered_source(
+        &self,
+        progress: &RecoveryProgress,
+        source: RestoreGuestProcess,
+        prepared: ContentDigest,
+        observe_only: bool,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<ContentDigest>, JournalError> {
+        if progress.next_action() != Some(RecoveryAction::RetireSource) {
+            return Err(JournalError::Conflict);
+        }
+        Ok(self
+            .drive_registered_effect(progress, source, Some(prepared), None, observe_only, guest)?
+            .filter(|value| value.effect == RestoreGuestEffect::SourceExited)
+            .map(|value| value.evidence))
     }
 
     /// Bind the original host-protected C SDK credential to its registered
@@ -379,15 +444,23 @@ impl RestoreGuestPlan {
             Some(RecoveryAction::ActivateCandidate) => {
                 ("checkpoint_activate_candidate", "candidate_active")
             }
-            Some(RecoveryAction::RetireSource) => ("checkpoint_retire_source", "source_exited"),
+            Some(RecoveryAction::RetireSource) => (
+                "checkpoint_restore_retire_registered_source",
+                "source_exited",
+            ),
             _ => return Err(JournalError::Conflict),
         };
         if self.recovery != *progress.plan() {
             return Err(JournalError::Conflict);
         }
         let source = self.source_target();
+        let operation = match (observe_only, expected) {
+            (true, "source_exited") => "checkpoint_restore_observe_retired_source",
+            (true, _) => "checkpoint_restore_observe",
+            (false, _) => operation,
+        };
         let mut request = json!({
-            "operation": if observe_only { "checkpoint_restore_observe" } else { operation },
+            "operation": operation,
             "version": VERSION, "plan": self.wire, "source": source, "process": source_process,
         });
         let replacement = matches!(expected, "candidate_active" | "source_exited");

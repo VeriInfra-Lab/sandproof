@@ -51,6 +51,14 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         self.0.checkpoint_restore(call, context).await
     }
 
+    async fn checkpoint_restore_phase(
+        &self,
+        call: crate::checkpoint_restore::RestorePhaseCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<crate::checkpoint_restore::RestorePhaseReceipt>, ReceiveError> {
+        self.0.checkpoint_restore_phase(call, context).await
+    }
+
     async fn historical_prepare(
         &self,
         call: sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
