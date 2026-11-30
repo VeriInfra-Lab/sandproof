@@ -422,9 +422,6 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
 #[test]
 fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
     use sandproof_controller_service::application::ConnectCommand;
-    use sandproof_controller_service::application::branching::{
-        BranchControlAction, BranchControlReply, BranchControlStatus,
-    };
 
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
@@ -517,15 +514,23 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
         connect(targets[0].sandbox.as_str()),
         Err(PortError::NotFound)
     );
-    assert!(matches!(
-        app.resolve_data_route(&sessions[0].envd_access_token),
-        Err(PortError::NotFound)
-    ));
-    assert!(
-        app.resolve_data_route(&sessions[1].envd_access_token)
-            .is_ok()
-    );
+    assert_release_preserves_sibling(&authority, targets, |ordinal: usize| {
+        app.resolve_data_route(&sessions[ordinal].envd_access_token)
+            .map(|_| ())
+    });
+}
 
+fn assert_release_preserves_sibling(
+    authority: &SharedBusinessAuthority,
+    targets: &[sandproof_controller_service::application::branching::BranchTarget],
+    route: impl Fn(usize) -> Result<(), PortError>,
+) {
+    use sandproof_controller_service::application::branching::{
+        BranchControlAction, BranchControlReply, BranchControlStatus,
+    };
+
+    assert_eq!(route(0), Err(PortError::NotFound));
+    assert_eq!(route(1), Ok(()));
     let release = authority
         .pending_branch_work(NOW)
         .unwrap()
@@ -535,7 +540,7 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
             if branch == &targets[0].sandbox)
         })
         .unwrap();
-    assert_eq!(release.targets, *targets);
+    assert_eq!(release.targets, targets);
     let reply = BranchControlReply {
         original: release.clone(),
         status: BranchControlStatus::Released {},
@@ -543,12 +548,6 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
     authority
         .observe_branch_work(&release, &reply, NOW)
         .unwrap();
-    assert!(matches!(
-        app.resolve_data_route(&sessions[0].envd_access_token),
-        Err(PortError::NotFound)
-    ));
-    assert!(
-        app.resolve_data_route(&sessions[1].envd_access_token)
-            .is_ok()
-    );
+    assert_eq!(route(0), Err(PortError::NotFound));
+    assert_eq!(route(1), Ok(()));
 }

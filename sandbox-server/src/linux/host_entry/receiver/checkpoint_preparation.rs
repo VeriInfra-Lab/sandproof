@@ -112,7 +112,6 @@ impl RegisteredHost {
         call: &sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
         root: &std::path::Path,
         binding: &sandproof_host_service::HistoricalPrepareBinding,
-        native_generation: u64,
     ) -> Result<(CheckpointPreparationStatus, Option<HistoricalPrepareResult>), ReceiveError> {
         use sandproof_controller_service::application::branching::BranchControlAction;
         use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
@@ -121,7 +120,6 @@ impl RegisteredHost {
             .as_ref()
             .filter(|configuration| configuration.root == root)
             .ok_or(ReceiveError::Unavailable)?;
-        let generation = NonZeroU64::new(native_generation).ok_or(ReceiveError::Conflict)?;
         let guest_plans = binding
             .guest_plans(call)
             .map_err(|_| ReceiveError::Conflict)?;
@@ -137,7 +135,7 @@ impl RegisteredHost {
                 .map_err(|_| ReceiveError::Conflict)?,
             original_prepare: call.original_prepare,
             runtime_id: binding.runtime.clone(),
-            runtime_generation: generation,
+            runtime_generation: binding.runtime_generation,
             candidate_plans,
         };
         let action = match (&call.branches.action, call.selected.is_empty()) {

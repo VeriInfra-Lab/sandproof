@@ -121,6 +121,8 @@ impl LifecycleReceiver for RegisteredHost {
                 .as_str()
                 .try_into()
                 .map_err(|_| ReceiveError::Conflict)?,
+            runtime_generation: std::num::NonZeroU64::new(carrier.generation())
+                .ok_or(ReceiveError::Conflict)?,
             descriptor: config.isolated_validation.descriptor_digest,
             max_material_bytes: config.max_bytes,
         };
@@ -129,18 +131,12 @@ impl LifecycleReceiver for RegisteredHost {
             sandproof_controller_service::application::branching::BranchControlAction::Release { .. }
         ) {
             let (result, failure) = self
-                .historical_preparation_state(
-                    &context,
-                    &call,
-                    &config.root,
-                    &binding,
-                    carrier.generation(),
-                )
+                .historical_preparation_state(&context, &call, &config.root, &binding)
                 .await?;
             if call.selected.is_empty() {
                 return Ok(HistoricalPrepareReply {
                     original: call,
-                    result: failure.unwrap_or_else(|| match result {
+                    result: failure.unwrap_or(match result {
                         Prepared(receipts) => HistoricalPrepareResult::Prepared { receipts },
                         _ => HistoricalPrepareResult::Pending {},
                     }),

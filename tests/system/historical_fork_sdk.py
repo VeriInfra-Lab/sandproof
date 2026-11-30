@@ -34,7 +34,10 @@ def submit(client, args, sequence):
         "action": {"kind": "fork", "source": {"kind": "checkpoint", "checkpoint": args.checkpoint},
                    "count": args.count},
     }
-    accepted = require(client.post(SUBMIT, json=request), 202).json()["operation"]
+    endpoint = SUBMIT if args.submit_via_operations else (
+        CHECKPOINTS + "/" + quote(args.checkpoint, safe="") + "/branch-batches"
+    )
+    accepted = require(client.post(endpoint, json=request), 202).json()["operation"]
     if accepted["window"] != args.window or accepted["sequence"] != sequence:
         raise AssertionError("acceptance returned a different operation")
     return accepted
@@ -117,6 +120,8 @@ def main():
     parser.add_argument("--marker", default="/work/checkpoint-marker")
     parser.add_argument("--expected-content", required=True)
     parser.add_argument("--expect-failure", action="store_true")
+    parser.add_argument("--submit-via-operations", action="store_true",
+                        help="use the standalone #1201 operation endpoint before #1204 composition")
     args = parser.parse_args()
     if not 1 <= args.count <= 64 or args.window <= 0 or args.sequence <= 0 or args.timeout <= 0:
         parser.error("invalid original operation or test budget")

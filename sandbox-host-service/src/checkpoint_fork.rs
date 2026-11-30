@@ -27,6 +27,7 @@ use std::{fmt::Write, num::NonZeroU64, path::PathBuf};
 #[derive(Clone)]
 pub struct HistoricalPrepareBinding {
     pub runtime: ResourceId,
+    pub runtime_generation: NonZeroU64,
     pub descriptor: sandproof_protocol::lifecycle::ContentDigest,
     pub max_material_bytes: NonZeroU64,
 }
@@ -92,7 +93,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         );
         let permit = self.work_permit(discard).map_err(receive_error)?;
         self.execute_blocking(permit, move |app| {
-            app.require_checkpoint_fork_carrier(&context, &call.material, binding.descriptor)?;
+            let carrier =
+                app.require_checkpoint_fork_carrier(&context, &call.material, binding.descriptor)?;
+            if carrier.generation() != binding.runtime_generation.get() {
+                return Err(ApplicationError::Conflict);
+            }
             let request = &call.branches;
             let plans = binding.guest_plans(&call)?;
             let work = historical_fork_reader_work(&call.material)
@@ -238,7 +243,7 @@ impl HistoricalPrepareBinding {
                     "operation_id": branch,
                     "candidate_id": branch,
                     "runtime_id": runtime,
-                    "generation": call.branches.parent.incarnation,
+                    "generation": self.runtime_generation,
                     "scope": scope,
                     "max_material_bytes": self.max_material_bytes,
                     "checkpoint_id": checkpoint,
