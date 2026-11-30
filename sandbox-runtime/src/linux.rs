@@ -1530,7 +1530,7 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "hot fan-out deadline overflow",
                 ))?;
-        let stream = self.connect_hot_fanout_before(id, expected, deadline)?;
+        let (_, _, stream) = self.connect_hot_fanout_before(id, expected, deadline)?;
         Ok(crate::HotFanoutMaterialStream::start(
             stream, request, deadline,
         )?)
