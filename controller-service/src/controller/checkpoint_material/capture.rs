@@ -24,12 +24,6 @@ pub(super) const RELEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS host_checkpoint
     source BLOB NOT NULL CHECK(length(source)=32)
 )";
 
-pub(super) const FAILED_MANIFEST_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS host_checkpoint_capture_failed_manifest (
-    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_capture(operation),
-    manifest BLOB NOT NULL CHECK(length(manifest) BETWEEN 1 AND 32768)
-)";
-
 fn key(intent: &SaveIntent) -> Result<Vec<u8>, JournalError> {
     Ok(serde_json::to_vec(&intent.operation)?)
 }
@@ -45,15 +39,18 @@ fn recorded(tx: &Connection, operation: &[u8]) -> Result<Option<Vec<u8>>, Journa
 }
 
 fn require_not_failed(tx: &Connection, operation: &[u8]) -> Result<(), JournalError> {
-    let failed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_material_failed WHERE operation=?1)",
-        [operation],
-        |row| row.get(0),
-    )?;
-    if failed {
-        return Err(JournalError::OperationFailed);
+    let recorded: Option<bool> = tx
+        .query_row(
+            "SELECT plan IS NOT NULL FROM host_checkpoint_material_failed WHERE operation=?1",
+            [operation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match recorded {
+        Some(true) => Err(JournalError::OperationFailed),
+        Some(false) => Err(JournalError::UnresolvedAction),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn check_capture_binding(
@@ -144,6 +141,38 @@ pub(super) fn check_parent_unload_captures(
         }
     }
     Ok(())
+}
+
+fn failed_capture(
+    connection: &Connection,
+    intent: &SaveIntent,
+    operation: &[u8],
+) -> Result<Option<(ContentDigest, Vec<u8>)>, JournalError> {
+    type FailedCaptureRow = (String, Vec<u8>, Option<Vec<u8>>);
+    let failed: Option<FailedCaptureRow> = connection
+        .query_row(
+            "SELECT checkpoint,digest,plan FROM host_checkpoint_material_failed WHERE operation=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((checkpoint, hash, plan)) = failed else {
+        return Ok(None);
+    };
+    let plan = plan.ok_or(JournalError::UnresolvedAction)?;
+    let original: HostCheckpointMaterialPlan = serde_json::from_slice(&plan)?;
+    let (canonical, _) = original.encoding()?;
+    let manifest = super::digest(&plan);
+    if checkpoint != intent.checkpoint.as_str()
+        || original.checkpoint.as_str() != checkpoint
+        || original.key()? != operation
+        || canonical != plan
+        || hash.as_slice() != manifest.as_bytes()
+    {
+        return Err(JournalError::Conflict);
+    }
+    super::super::checkpoint_handoff::verify_save_plan(intent, &original)?;
+    Ok(Some((manifest, plan)))
 }
 
 impl ControllerJournal {
@@ -260,19 +289,10 @@ impl ControllerJournal {
         if original != serde_json::to_vec(intent)? {
             return Err(JournalError::Conflict);
         }
-        let failed: Option<(String, Vec<u8>)> = conn
-            .query_row(
-                "SELECT checkpoint,digest FROM host_checkpoint_material_failed WHERE operation=?1",
-                [&operation],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((checkpoint, manifest)) = failed else {
+        let Some((manifest, _)) = failed_capture(conn, intent, &operation)? else {
             return Ok(None);
         };
-        if checkpoint != intent.checkpoint.as_str()
-            || load(conn, "operation=?1", [&operation])?.is_some()
-        {
+        if load(conn, "operation=?1", [&operation])?.is_some() {
             return Err(JournalError::CorruptStore);
         }
         let release: Option<(Vec<u8>, Vec<u8>)> = conn
@@ -289,7 +309,6 @@ impl ControllerJournal {
             }
             Ok(ContentDigest::from_sha256(hash))
         };
-        let manifest = decode(manifest)?;
         let host_cleanup = super::digest(&serde_json::to_vec(&(
             "checkpoint-host-space-cleanup-v1",
             intent,
@@ -323,22 +342,11 @@ impl ControllerJournal {
         {
             return Err(JournalError::Conflict);
         }
-        let bytes: Option<Vec<u8>> = self
-            .journal
-            .connection
-            .query_row(
-                "SELECT manifest FROM host_checkpoint_capture_failed_manifest WHERE operation=?1",
-                [key(&cleanup.intent)?],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if bytes
-            .as_ref()
-            .is_some_and(|bytes| super::digest(bytes) != cleanup.manifest)
-        {
-            return Err(JournalError::CorruptStore);
-        }
-        Ok(bytes)
+        let operation = key(&cleanup.intent)?;
+        Ok(
+            failed_capture(&self.journal.connection, &cleanup.intent, &operation)?
+                .map(|(_, plan)| plan),
+        )
     }
 
     pub(crate) fn confirm_checkpoint_capture_release(

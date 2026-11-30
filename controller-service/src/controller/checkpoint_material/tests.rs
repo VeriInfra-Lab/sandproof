@@ -798,7 +798,7 @@ fn save_intent_for_plan(
         storage_bytes: budget.try_into().unwrap(),
         lifecycle_version: 1,
         checkpoint_expires_at_ms: 50,
-        physical_parents: Vec::new(),
+        physical_parents: super::super::checkpoint_handoff::physical_parents(source).unwrap(),
     }
 }
 
@@ -806,7 +806,10 @@ fn save_intent_for_plan(
 fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
     use sandproof_protocol::checkpoint::host::SaveGuestCleanup;
     let (fixture, mut journal) = Fixture::new(1);
-    let intent = save_intent_for_plan(&plan("failed-save", 1), 128);
+    let mut material = plan("failed-save", 1);
+    let intent = save_intent_for_plan(&material, 128);
+    material.accepted_request = serde_json::to_vec(&intent).unwrap();
+    let (encoded, _) = material.encoding().unwrap();
     journal
         .admit_checkpoint_capture(&fixture.material, &intent)
         .unwrap();
@@ -817,13 +820,12 @@ fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
         None
     );
     // The real XFS cases exercise the inode-bound producer of this exact row.
-    let encoded = b"original canonical failed manifest".as_slice();
-    let manifest = digest(encoded);
+    let manifest = digest(&encoded);
     journal
         .journal
         .connection
         .execute(
-            "INSERT INTO host_checkpoint_material_failed VALUES(?1,?2,?3)",
+            "INSERT INTO host_checkpoint_material_failed(operation,checkpoint,digest) VALUES(?1,?2,?3)",
             params![
                 serde_json::to_vec(&intent.operation).unwrap(),
                 intent.checkpoint.as_str(),
@@ -831,12 +833,38 @@ fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
             ],
         )
         .unwrap();
+    assert!(matches!(
+        journal.checkpoint_capture_cleanup(&fixture.material, &intent),
+        Err(JournalError::UnresolvedAction)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &material),
+        Err(JournalError::UnresolvedAction)
+    ));
+    let mut changed_plan = material.clone();
+    changed_plan.source.writer = "different-writer".try_into().unwrap();
     journal
         .journal
         .connection
         .execute(
-            "INSERT INTO host_checkpoint_capture_failed_manifest VALUES(?1,?2)",
-            params![serde_json::to_vec(&intent.operation).unwrap(), encoded],
+            "UPDATE host_checkpoint_material_failed SET plan=?2 WHERE operation=?1",
+            params![material.key().unwrap(), changed_plan.encoding().unwrap().0],
+        )
+        .unwrap();
+    assert!(matches!(
+        journal.checkpoint_capture_cleanup(&fixture.material, &intent),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &material),
+        Err(JournalError::Conflict)
+    ));
+    journal
+        .journal
+        .connection
+        .execute(
+            "UPDATE host_checkpoint_material_failed SET plan=?2 WHERE operation=?1",
+            params![material.key().unwrap(), &encoded],
         )
         .unwrap();
     drop(journal);
@@ -847,6 +875,12 @@ fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
         .unwrap();
     assert_eq!(pending.manifest, manifest);
     assert!(pending.guest.is_none());
+    assert_eq!(
+        journal
+            .checkpoint_capture_failed_manifest(&fixture.material, &pending)
+            .unwrap(),
+        Some(encoded)
+    );
     let mut changed = intent.clone();
     changed.scope = "changed".try_into().unwrap();
     assert!(matches!(
