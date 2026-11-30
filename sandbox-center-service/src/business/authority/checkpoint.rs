@@ -6,13 +6,14 @@ use crate::{
     application::authority_error,
     checkpoint::{
         Allocation, CheckpointPlan, CheckpointReceipt, CheckpointRetirementHost, CheckpointWork,
-        HostDisposition, MaterialParent, MaterialRetirement, MaterialRetirementProgress,
-        MaterialRetirementReceipt, ReaderRelease, RecoverySelection, RestoreSourceRelease, source,
-        target,
+        ForkPlacement, ForkRouteRegistration, HostDisposition, MaterialParent, MaterialRetirement,
+        MaterialRetirementProgress, MaterialRetirementReceipt, RecoverySelection,
+        RestoreSourceRelease, source, target,
     },
 };
 use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
+use sandproof_controller_service::CheckpointMaterialReaderReleased;
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{
@@ -337,7 +338,21 @@ impl SharedBusinessAuthority {
         authenticated_host: &NodeIdentity,
         operation: &OperationKey,
         now_ms: u64,
-    ) -> Result<crate::checkpoint::ForkPlacement, PortError> {
+    ) -> Result<ForkPlacement, PortError> {
+        self.checkpoint_fork_routes(authenticated_host, operation, now_ms)
+            .map(|(placement, _)| placement)
+    }
+
+    /// Read the original ordered host route receipts under the live carrier.
+    ///
+    /// # Errors
+    /// Unconfirmed, unregistered, stale, or foreign routes cannot be selected.
+    pub fn checkpoint_fork_routes(
+        &self,
+        authenticated_host: &NodeIdentity,
+        operation: &OperationKey,
+        now_ms: u64,
+    ) -> Result<(ForkPlacement, Vec<ForkRouteRegistration>), PortError> {
         let current = self.snapshot()?;
         let row = current
             .metadata
@@ -349,11 +364,9 @@ impl SharedBusinessAuthority {
         let Allocation::Fork { placement } = &row.plan().allocation else {
             return Err(PortError::NotFound);
         };
-        if !row.activated() {
-            return Err(PortError::NotFound);
-        }
+        let routes = row.fork_routes().ok_or(PortError::NotFound)?;
         require_fork_carrier(&current, row.plan(), placement, now_ms)?;
-        Ok(placement.clone())
+        Ok((placement.clone(), routes.to_vec()))
     }
 
     /// # Errors
@@ -361,13 +374,24 @@ impl SharedBusinessAuthority {
     pub fn confirm_checkpoint_reader_release(
         &self,
         host: &NodeIdentity,
-        release: &ReaderRelease,
+        receipt: &CheckpointMaterialReaderReleased,
     ) -> Result<(), PortError> {
+        if host != &receipt.node {
+            return Err(PortError::Conflict);
+        }
+        let release = crate::checkpoint::ReaderRelease {
+            operation: receipt.operation.clone(),
+            checkpoint: CheckpointId::try_from(receipt.checkpoint.as_str())
+                .map_err(|_| PortError::Invalid)?,
+            adoption: receipt.adoption,
+            manifest: Some(receipt.manifest),
+            evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
+        };
         self.change_checkpoints(|ledger| {
             ledger
                 .find_mut(&release.operation)
                 .ok_or(DecisionError::NotFound)?
-                .release_reader(host, release)
+                .release_reader(host, &release)
         })
     }
 
@@ -549,6 +573,7 @@ impl SharedBusinessAuthority {
             receipt.disposition,
             HostDisposition::Prepared { .. }
                 | HostDisposition::Activated { .. }
+                | HostDisposition::ForkRouted { .. }
                 | HostDisposition::Adopted { .. }
         ) {
             if let Some(expected) = target(&receipt.plan.request.action) {

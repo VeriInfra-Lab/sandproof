@@ -47,6 +47,15 @@ pub struct CandidateEvidence {
     pub prepared: ContentDigest,
 }
 
+/// Host route registration for the exact prepared candidate, including its
+/// branch, carrier incarnation, target generation and allocated endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkRouteRegistration {
+    pub candidate: CandidateEvidence,
+    pub registration: ContentDigest,
+}
+
 pub(super) fn nonzero(digest: ContentDigest) -> bool {
     *digest.as_bytes() != [0; 32]
 }
@@ -98,14 +107,15 @@ pub struct CheckpointWork {
     pub material_retirement: Option<super::MaterialRetirementStatus>,
 }
 
-/// Confirm closure of this operation's original host material reader. A winner
-/// continuing to use B reports only after its last backing reference is gone.
+/// Stored host closure, with a manifest for receipts received by this version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReaderRelease {
+pub(crate) struct ReaderRelease {
     pub operation: OperationKey,
     pub checkpoint: CheckpointId,
     pub adoption: ContentDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ContentDigest>,
     pub evidence: ContentDigest,
 }
 

@@ -1,9 +1,10 @@
 use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
 use crate::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
-    CheckpointMaterialWork, CheckpointReadMaterial, ControllerJournal, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus, JournalError,
+    CheckpointMaterialFile, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
+    ControllerJournal, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    JournalError,
 };
 use sandproof_protocol::{
     internal::NodeIdentity,
@@ -158,7 +159,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         root: &Path,
         work: &CheckpointMaterialWork,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<CheckpointMaterialReaderReleased, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
             journal
                 .finish_checkpoint_reader(root, work)
