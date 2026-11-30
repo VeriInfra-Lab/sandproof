@@ -100,7 +100,7 @@ pub enum RecoveryAction {
     /// selected only with current eligibility and durable private preparation.
     ResolveSelection { prefer: Selection },
     /// Confirm no candidate, including any partial work, can still execute or
-    /// retain resources. Serialize with any in-flight PrepareCandidate.
+    /// retain resources. Serialize with any in-flight `PrepareCandidate`.
     DiscardCandidate,
     /// Confirm and continue the exact C while keeping ingress closed.
     ContinueSource,
@@ -270,14 +270,17 @@ impl RecoveryProgress {
 /// Port over the existing center and host authorities. No work may execute for
 /// a stale position. Replays of the current position must observe/reconcile the
 /// same effect and resource identity, even after restart or an unknown commit.
-/// In particular, Publish actions must conditionally authorize only the selected
-/// generation, and SettleReservations must defer to the actual reference ledger.
+/// In particular, publish actions must conditionally authorize only the selected
+/// generation, and `SettleReservations` must defer to the actual reference ledger.
 pub trait RecoveryBackend {
     type Error;
 
     /// Load the durable position for the original key as resolved by the
     /// trusted stores. Conflicting request parameters must already be rejected
     /// by the original acceptance transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the original position cannot be authoritatively read.
     fn load(&mut self, key: &OperationKey) -> Result<RecoveryProgress, Self::Error>;
 
     /// Execute or observe one action under the exact expected position. Use
@@ -286,6 +289,9 @@ pub trait RecoveryBackend {
     /// authoritative center decision, never from a timeout or lack of response.
     /// Before returning success, read back the durable position. A stale worker
     /// must re-read rather than apply effects against a changed gate.
+    ///
+    /// # Errors
+    /// Returns an error if the durable result cannot be confirmed.
     fn reconcile(
         &mut self,
         expected: &RecoveryProgress,

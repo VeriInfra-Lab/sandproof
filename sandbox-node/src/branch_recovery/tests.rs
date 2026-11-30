@@ -161,36 +161,10 @@ impl Fixture {
         Ok(ActionOutcome::Decided(selected))
     }
 
-    fn finish(&mut self) -> RecoveryResult {
-        for _ in 0..16 {
-            let progress = self.poll().unwrap();
-            if progress.next_action().is_none() {
-                return progress.result();
-            }
-        }
-        panic!("operation never finished");
-    }
-}
-
-impl RecoveryBackend for Fixture {
-    type Error = Error;
-
-    fn load(&mut self, _: &OperationKey) -> Result<RecoveryProgress, Self::Error> {
-        Ok(self.progress.clone())
-    }
-
-    fn reconcile(
-        &mut self,
-        expected: &RecoveryProgress,
-        action: RecoveryAction,
-    ) -> Result<RecoveryProgress, Self::Error> {
+    fn apply_effect(&mut self, action: RecoveryAction) -> Result<ActionOutcome, Error> {
         use ActionOutcome as O;
         use RecoveryAction as A;
-        if expected != &self.progress || Some(action) != expected.next_action() {
-            return Err(Error::StaleWorker);
-        }
-        self.effects.push(action);
-        let outcome = match action {
+        Ok(match action {
             A::VerifyAndReserve => {
                 if let Some(Fault::Admission(reason)) = self.fault {
                     O::Rejected(reason)
@@ -277,7 +251,37 @@ impl RecoveryBackend for Fixture {
                 self.reserved = false;
                 O::Confirmed
             }
-        };
+        })
+    }
+
+    fn finish(&mut self) -> RecoveryResult {
+        for _ in 0..16 {
+            let progress = self.poll().unwrap();
+            if progress.next_action().is_none() {
+                return progress.result();
+            }
+        }
+        panic!("operation never finished");
+    }
+}
+
+impl RecoveryBackend for Fixture {
+    type Error = Error;
+
+    fn load(&mut self, _: &OperationKey) -> Result<RecoveryProgress, Self::Error> {
+        Ok(self.progress.clone())
+    }
+
+    fn reconcile(
+        &mut self,
+        expected: &RecoveryProgress,
+        action: RecoveryAction,
+    ) -> Result<RecoveryProgress, Self::Error> {
+        if expected != &self.progress || Some(action) != expected.next_action() {
+            return Err(Error::StaleWorker);
+        }
+        self.effects.push(action);
+        let outcome = self.apply_effect(action)?;
         self.progress = expected
             .with_receipt(&RecoveryReceipt {
                 expected: expected.clone(),
