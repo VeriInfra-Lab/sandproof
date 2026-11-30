@@ -104,7 +104,7 @@ impl BootPlan {
         plan
     }
 
-    pub(super) fn uses_hot_fanout(&self) -> bool {
+    pub(super) fn has_checkpoint_device(&self) -> bool {
         self.vsock.is_some()
     }
 

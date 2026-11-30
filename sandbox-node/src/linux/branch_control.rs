@@ -4,6 +4,7 @@ use sandproof_controller_service::application::{
     ApplicationError,
     branching::{BranchProviderReply, BranchProviderRequest},
 };
+use sandproof_controller_service::capture::SourceProcessIdentity;
 use sandproof_protocol::ResourceId;
 use std::time::Duration;
 
@@ -15,6 +16,12 @@ pub struct NativeBranchControl {
 }
 
 impl NativeBranchControl {
+    /// Identifier used by the protected guest listener for this VMM.
+    #[must_use]
+    pub fn runtime_id(&self) -> &str {
+        &self.vm
+    }
+
     /// Connect a material export or import to the original protected VMM.
     ///
     /// # Errors
@@ -70,6 +77,34 @@ impl NativeBranchControl {
 }
 
 impl LinuxWorker {
+    pub(crate) fn checkpoint_candidate_control(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        source: &SourceProcessIdentity,
+    ) -> Result<NativeBranchControl, ApplicationError> {
+        let runtime = self
+            .runtime(sandbox, vm)
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        let vm = self.vm_name(vm);
+        let original = RuntimeProcessIdentity {
+            pid: source.pid,
+            start_time_ticks: source.start_time_ticks,
+            boot_id: source.boot_id.clone(),
+        };
+        let current = runtime
+            .source_process_identity(&vm)
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        if current != original {
+            return Err(ApplicationError::OutcomeUnknown);
+        }
+        Ok(NativeBranchControl {
+            runtime,
+            vm,
+            process: Some(original),
+        })
+    }
+
     pub(crate) fn prepare_branch_control(
         &self,
         sandbox: core::SandboxId,
