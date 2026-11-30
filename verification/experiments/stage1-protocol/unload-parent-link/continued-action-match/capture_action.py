@@ -30,9 +30,8 @@ def profile():
           'LogicalEffectRecord', 'EffectId', 'EffectOrigin', 'SnapshotManifestRef', '*::logical_effect',
           '*::command', '*::sandbox')], work.CORE + '::store::Store',
     ]
-    cfg['roots'] = ['matches_action']
-    cfg['aeneas_options'] = [LIB if arg == work.LIB else arg for arg in cfg['aeneas_options']]
-    return cfg
+    return dict(roots=['matches_action'], charon_options=opts,
+                aeneas_options=[LIB if arg == work.LIB else arg for arg in cfg['aeneas_options']])
 
 
 def commands(folder, tools, cfg):
@@ -96,11 +95,25 @@ def verify(folder, record, variant, tools):
     if SOURCE not in seen:
         raise ValueError('missing the actual selected action source')
     generated = folder / 'generated'
-    if record['generated'] != work.selection.generated_files(generated):
+    inventory = {LIB + '/' + name for name in ('Types.lean', 'Funs.lean', 'TypesExternal_Template.lean',
+                                                  'FunsExternal_Template.lean')} | {'translation.json'}
+    if set(record['generated']) != inventory or record['generated'] != work.selection.generated_files(generated):
         raise ValueError('the recorded action outputs have changed')
     funcs = json.loads((generated / 'translation.json').read_bytes())['functions']
     for symbol in (MATCH, KEY):
         work.selection.check_function_mapping(view['fun_decls'], funcs, symbol, LIB, str(SOURCE))
+    for typ, method in (('World', 'logical_effect'), ('EffectId', 'command'), ('Command', 'sandbox')):
+        symbol = work.CORE + '::model::{' + work.CORE + '::model::' + typ + '}::' + method
+        entry, = [f for f in funcs if f['rust_name'] == symbol]
+        item, = [f for f in view['fun_decls'] if f and f['def_id'] == entry['def_id']]
+        span = item['item_meta']['span']['Untagged']['data']
+        model = 'controller-core/src/model.rs'
+        if (entry['lean_name'] != LIB + '.sandbox_controller_core.model.' + typ + '.' + method
+                or entry['lean_file'] != LIB + '/Funs.lean' or entry['is_local'] or entry['is_opaque']
+                or entry['source']['file'] != model or item['item_meta']['opacity'] != 'Transparent'
+                or 'Structured' not in item['body'] or view['files'][span['file_id']]['name'].get('Local') != model
+                or (span['beg']['line'], span['end']['line']) != (entry['source']['begin_line'], entry['source']['end_line'])):
+            raise ValueError('different generated action accessor: ' + symbol)
     closure, = [f for f in funcs if f['rust_name'].startswith(MATCH + '::') and '::{closure' in f['rust_name']
                 and f['lean_name'].endswith('call_once')]
     decl, = [f for f in view['fun_decls'] if f and f['def_id'] == closure['def_id']]

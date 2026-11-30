@@ -1,9 +1,12 @@
 from pathlib import Path
+import json
 import tempfile
 import unittest
 
 from action_input import ATTEMPT, HERE, OWNER, SOURCE, WRONG, action_source, tests
 import capture_action
+from check_match import project_sources
+from action_view import mapped_body
 from unload_audit_driver import load
 
 native = load(HERE / 'native.py')
@@ -24,6 +27,23 @@ class SelectedAction(unittest.TestCase):
         self.assertEqual(action_source(original, 'restored'), original)
         with self.assertRaises(ValueError):
             action_source(other, WRONG)
+
+    def test_formal_pair_rejects_even_whitespace_drift_from_the_tested_mutant(self):
+        source = (native.prior.ROOT / SOURCE).read_bytes()
+        tested = action_source(source, WRONG)
+        earlier = source.replace(ATTEMPT, b'\n')
+        self.assertNotEqual(tested, earlier)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'result.json').write_text(json.dumps({'rust_sha256': native.checksum(earlier)}))
+            with self.assertRaisesRegex(ValueError, 'compiled and extracted action sources differ'):
+                project_sources({}, folder, WRONG, folder, {'cases': {WRONG: {'rust': native.checksum(tested)}}})
+
+    def test_projected_lookup_retains_its_store_and_argument(self):
+        body = b'def model.World.logical_effect (w k) := store.get w.logical_effects k\nend Foo\n'
+        normal = mapped_body(body, 'model.World.logical_effect')
+        for wrong in (body.replace(b'w.logical_effects', b'w.effects'), body.replace(b' k\n', b' other\n')):
+            self.assertNotEqual(normal, mapped_body(wrong, 'model.World.logical_effect'))
 
     def test_probe_receives_the_selected_row_and_original_world(self):
         call = b'    full::proof_check_selected_action_attempt(row, &world);\n'
