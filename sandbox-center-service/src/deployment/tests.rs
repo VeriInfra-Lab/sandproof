@@ -430,6 +430,46 @@ fn unknown_host_fields_missing_budgets_and_invalid_defaults_fail_before_serving(
 }
 
 #[test]
+fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    assert!(fixture.load(&config).unwrap().checkpoint_save.is_none());
+    let descriptor = &mut config["templates"]["templates"][0];
+    descriptor["owner"] = json!(1);
+    let descriptor: sandproof_controller_service::templates::TemplateBinding =
+        serde_json::from_value(descriptor.clone()).unwrap();
+    config["checkpoint_save"] = json!({
+        "revision": "base-r1", "scope": "workspace", "storage_bytes": 100,
+        "limits": {"max_operations": 8, "max_storage_bytes_per_owner": 100,
+            "max_executions_per_owner": 1, "default_retention_ms": 3000,
+            "max_retention_ms": 4000, "result_retention_ms": 2000},
+        "isolated_validation": {"deployment": "assembly-fixture", "tenant": 1,
+            "descriptor_digest": descriptor.canonical_digest().unwrap()},
+    });
+    assert!(fixture.load(&config).unwrap().checkpoint_save.is_some());
+    for (path, replacement) in [
+        ("/bind", json!("0.0.0.0:3000")),
+        ("/templates/templates/0/owner", Value::Null),
+        (
+            "/templates/templates/0/kernel/sha256",
+            json!("d".repeat(64)),
+        ),
+        (
+            "/checkpoint_save/isolated_validation/deployment",
+            json!("other"),
+        ),
+        ("/checkpoint_save/isolated_validation/tenant", json!(2)),
+    ] {
+        let mut changed = config.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        assert!(matches!(
+            fixture.load(&changed),
+            Err(AssemblyError::InvalidConfiguration)
+        ));
+    }
+}
+
+#[test]
 fn nodes_require_exact_deployment_original_template_digest_and_tls_role_pins() {
     let fixture = Fixture::new();
     let mut foreign = fixture.config.clone();

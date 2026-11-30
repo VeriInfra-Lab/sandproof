@@ -23,6 +23,8 @@ pub struct SaveIntent {
     pub storage_bytes: NonZeroU64,
     pub lifecycle_version: u64,
     pub checkpoint_expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physical_parents: Vec<MaterialParent>,
 }
 
 impl SaveIntent {
@@ -40,6 +42,22 @@ impl SaveIntent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialKind {
+    ProcessImage,
+    FileLayer,
+}
+
+/// Physical dependency on the exact adopted parent of the given kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialParent {
+    pub checkpoint: CheckpointId,
+    pub adoption: ContentDigest,
+    pub kind: MaterialKind,
+}
+
 /// Only constructed after the original host journal has confirmed adoption.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +66,51 @@ pub struct SaveAdoption {
     pub manifest: ContentDigest,
     pub adoption: ContentDigest,
     pub reserved_bytes: NonZeroU64,
+    pub physical_parents: Vec<MaterialParent>,
+}
+
+/// Original parent route selected by the center, plus the exact save intent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveDispatch {
+    pub intent: SaveIntent,
+    pub parent: crate::lifecycle::LifecycleAccessIdentity,
+}
+
+impl SaveDispatch {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let Action::Checkpoint { expected, .. } = &self.intent.request.action else {
+            return false;
+        };
+        self.intent.valid()
+            && self.parent.node == self.intent.node
+            && self.parent.session == expected.execution.session
+            && self.parent.incarnation == expected.execution.incarnation
+            && self.parent.operation.owner == self.intent.operation.owner
+            && self.parent.operation != self.intent.operation
+            && self.parent.accepted_version == self.intent.lifecycle_version
+    }
+}
+
+pub const SAVE_PATH: &str = "/internal/checkpoint-save";
+pub const SAVE_BODY_BYTES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveCall {
+    pub dispatch: SaveDispatch,
+    pub observe: bool,
+}
+
+/// Protected assembly input for a single-tenant Gate A validation deployment.
+/// This grant conveys no production release approval.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolatedSaveValidation {
+    pub deployment: crate::DeploymentId,
+    pub tenant: NonZeroU64,
+    pub descriptor_digest: ContentDigest,
 }
 
 /// Material identity conveyed with a durable historical fork read claim.

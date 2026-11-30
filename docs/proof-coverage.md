@@ -2,6 +2,57 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 训练检查点公共协议与既有 V3 证明
+
+#1178 的共享消息候选为 `d5bde4d82551c065c40dfe36175882e33fee9a64`，
+树为 `ddd7898f0195c1907bc0d6fa9a5843e3465fdb04`，基线为 `e58a7cea`。
+新增模块在协议 crate 根的末尾导出，原生命周期协议的定义、调用及源码位置保持原样。
+
+ning 从该提交重新编译协议库和抽取包，对 request、manifest、carriers 三个原入口
+运行登记版本的 Charon 和 Aeneas。三个规范 LLBC 及全部 11 份生成文件（含翻译清单和外部
+模板）与既有登记逐项一致。原始目录为
+`/data2/sandproof/runs/pr1191-v3-extract.1GeM8snL`，抽取 `result.json` 的 SHA-256 为
+`5e32b0337bd209e032a03e4c0773db2cc5fd4bf8a80ded3208e5a651f59e76f1`。
+该比较适用于原 V3 的上述三个入口。新消息的业务操作和宿主、来宾、中心之间的持久决定需各自提供证据。
+
+同一源码的原生负例保存在 `/data2/sandproof/runs/pr1191-original-negatives.hfiQi9HR`；
+`negative/result.json` 的 SHA-256 为 `b25028b1dc12b53bcca69ef83d698b65d115fed74ddb7d66c898c98f1f5b6d4c`。
+same-incarnation、key-only-replay、skip-capture-binding、session-only-envelope 四项使用原断言，
+正确版和恢复版均退出 0，错误版均退出 101。该试次覆盖原 Rust 错误分支。
+统筹验收提交为 `c4eab160fa8549d71b8c1b34d3a016bc332a48b5`，业务源码仍为上述候选。
+更新当前 V3 输入集合后，`formal.py --case correct` 通过三份正确视图的 Lean 内核、
+服务及审计；carriers、request、manifest 各检查 6、22、19 份文件。原结果在
+`/data2/sandproof/runs/pr1191-formal-correct.pZ2xN29h/formal/result.json`，
+SHA-256 为 `b7e3a6a642195bbcbb99d32ed4e75eb44735d96ffc062f96529017987385917a`。
+四个配对的原形式错误版在 `/data2/sandproof/runs/pr1191-formal-negatives.Pb5as840`
+按用例名保存原结果，每路 4 核、两路并行。各入口从原生错误版本和归档重建对应视图，
+通过各自的内核、原服务和依赖审计。此次范围限 V3 协议组件的上述五个 case。
+同一业务源码的生产 JSON 检查在 `/data2/sandproof/runs/pr1191-json-sources.pQDzPvPB`
+重新生成 accepted 入口和 schema-result 的四份物理 Lean 输入，全部与历史视图逐字节一致。
+`984f3f0a` 的正式读回从原目录核对 15 份登记文件和 10 份物理文件，结果保存在
+`/data2/sandproof/validation/pr1191-json-readback.kqL0VGL2/readback/result.json`，
+SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`。
+
+`fd5c103e` 将新增协议模块纳入 StandardRecord 编译输入，对 `releasing` 和
+`current_operation` 两个只读方法执行原捕获、内核和服务检查。
+`/data2/sandproof/runs/pr1191-standard-read.z3FQ6zze/standard-read/result.json`
+记录实际运行，SHA-256 为 `433ef39519f19e61120a82c835c86063c93d96549813a543e2fbff7cc5df8dbf`。
+此候选的 full、protocol-convergence 和 create-delivery 均可列出登记计划。
+`1f7652fe` 的首次 Unload 来源流定向夹具在 ning 从原 World 与独立 SQL 读回原始请求：
+`/data2/sandproof/runs/pr1191-startup.T4UIEIAH` 中的原 Rust 断言与
+`StartupProviderParent.lean` 通过。相对 `e58a7cea`，十份关联外层校验表均已核对
+新增失配集合为空；此前存在的失配保留原身份，详见
+`/data2/sandproof/validation/pr1191-remaining.fufwPXKw/comparison.json`。
+
+当前事务编译的协议根覆盖项及新增成员另登记在 `652701e5`。
+同一原工具对事务调用方和 Unload 分类器各重抽一次，两组 Types/Funs 均逐字节匹配原输出；
+来源行的两个入口也重新抽取为透明函数，通过原实现审查及历史标识符提供者的连接检查。
+对应比较文件分别在 `/data2/sandproof/runs/pr1191-tx-capture-synmwlss` 与
+`/data2/sandproof/runs/pr1191-rows-capture-lyt4e725`。二者保留各自的原始 LLBC 和命令证据。
+`/data2/sandproof/runs/pr1191-tx-native.iGI4sYyl` 的原生事务组件包含正确版、交换单元、
+鉴权顺序错误版和恢复版，原生来源行组件的九项断言通过。
+完整 V3 事务来源包仍要求同候选普通功能及原生组件回执。该包、分支持久化与产品系统验收分别记录。
+
 ## 历史 Unload 重放与当前连接的授权撤销
 
 Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。
@@ -350,6 +401,20 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 | V6 真实宿主 | Full、旧 VMM 退出、LoadPaused、原候选激活、确定退出、精确回收均已接通；#693/#700/#712 提供有限真实 KVM 证据 | 文件/进程/围栏算法及实际调用的形式对应、未覆盖准备断点与其它 I/O 故障组合仍开放；不重复列为主体功能未开发 |
 | V7/V8 公开入口与数据 | 正式 create/query/unload/resume/destroy、owner/运行代校验、旧凭据拒绝与恢复重授权已接通；#712 真实在途写入撤销/排空代表已通过 | 完整鉴权/参数/Writer、锁/任务/SQL/relay 到实际调用及业务不变量仍须证明；不覆盖全部 Guest 协议或任意断线交错 |
 | V9 系统组合 | #683 正常两用户/两会话/两轮链，#693/#700 的恢复/继续分支及 #712 有限工程清单均有精确版本证据 | LC-G1–6、LC-P1–14、LC-I1–10 的真实系统组合与条件进展未闭合；完整 E1–E16/论文矩阵、两题发布验收及 test/main 晋升分别后置 |
+
+#1181/#1185 的中心候选继续调用原 `CenterAuthority::decide` 和 Redis 整包络 CAS。
+[CenterPublication](../SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
+其阶段投影来自 [中心记录](../sandbox-center-service/src/checkpoint.rs) 的
+`Record::is_duplicate`、`Record::observe` 和 `Record::view`。
+检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
+读者、物理后继和精确退额的实际 Redis 变更在
+[material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
+中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
+实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
+局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
+原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
+当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
 
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`

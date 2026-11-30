@@ -155,3 +155,32 @@ pub(super) fn destroy_cleaned(
         });
     Ok(no_extended_work && super::internal_inbox::native_cleaned(connection, world, local)?)
 }
+
+impl ControllerJournal {
+    /// Check the global descriptor from the original accepted Create. The
+    /// caller already checked access to this parent and holds its authority lock.
+    pub(crate) fn checkpoint_validation_template_matches(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        digest: &sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<bool, JournalError> {
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let session = inbox.sessions.iter().find(|session| {
+            session.id == identity.session && session.owner == identity.operation.owner
+        });
+        let matches = session.is_some_and(|session| {
+            session.entries.iter().any(|entry| {
+                matches!(&entry.intent.request.operation,
+                    LifecycleOperation::Create { create, .. }
+                    if create.template_revision == *revision
+                        && &create.template_digest == digest.as_bytes())
+            })
+        });
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(matches)
+    }
+}

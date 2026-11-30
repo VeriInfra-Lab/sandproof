@@ -7,8 +7,11 @@ use crate::{
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
-    checkpoint::host::{SaveAdoption, SaveIntent},
-    lifecycle::OperationKey,
+    checkpoint::{
+        Action,
+        host::{SaveAdoption, SaveDispatch, SaveIntent},
+    },
+    lifecycle::{LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION},
 };
 
 /// The protected host adapter selects the endpoint registered to intent.node.
@@ -16,12 +19,12 @@ use sandproof_protocol::{
 pub trait CheckpointSaveHost {
     /// # Errors
     /// A transport error leaves the operation unresolved at the center.
-    fn send_save(&self, intent: &SaveIntent) -> Result<Option<SaveAdoption>, PortError>;
+    fn send_save(&self, request: &SaveDispatch) -> Result<Option<SaveAdoption>, PortError>;
 
     /// # Errors
     /// Observes only the original operation. Absence and error are both
     /// insufficient to clear responsibility or authorize another send.
-    fn observe_save(&self, intent: &SaveIntent) -> Result<Option<SaveAdoption>, PortError>;
+    fn observe_save(&self, request: &SaveDispatch) -> Result<Option<SaveAdoption>, PortError>;
 }
 
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
@@ -46,15 +49,49 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             Err(error) => return Err(error),
         };
         let intent = save_intent(&plan)?;
+        let Action::Checkpoint { expected, .. } = &intent.request.action else {
+            return Err(PortError::Invalid);
+        };
+        let envelope = authority.snapshot()?;
+        let parent = envelope
+            .center
+            .lifecycle_session(&intent.operation.owner, &expected.execution.session)
+            .and_then(|record| {
+                record
+                    .operations()
+                    .iter()
+                    .map(sandproof_center_core::LifecycleOperationRecord::intent)
+                    .find(|parent| parent.accepted_version == intent.lifecycle_version)
+            })
+            .ok_or(PortError::NotFound)?;
+        let dispatch = SaveDispatch {
+            parent: LifecycleAccessIdentity {
+                protocol_version: PROTOCOL_VERSION,
+                center: parent.center.clone(),
+                node: parent.request.binding.node.clone(),
+                session: parent.request.binding.session.clone(),
+                operation: parent.request.binding.key.clone(),
+                accepted_version: parent.accepted_version,
+                incarnation: expected.execution.incarnation,
+            },
+            intent,
+        };
+        if !dispatch.valid() {
+            return Err(PortError::Conflict);
+        }
+        let intent = &dispatch.intent;
         let receipt = if initial {
-            host.send_save(&intent)?
+            host.send_save(&dispatch)?
         } else {
-            host.observe_save(&intent)?
+            host.observe_save(&dispatch)?
         };
         let Some(receipt) = receipt else {
             return Ok(());
         };
-        if receipt.intent != intent || receipt.reserved_bytes > intent.storage_bytes {
+        if receipt.intent != *intent
+            || receipt.reserved_bytes > intent.storage_bytes
+            || receipt.physical_parents != plan.physical_parents
+        {
             return Err(PortError::Conflict);
         }
         authority.observe_checkpoint_operation(
@@ -65,6 +102,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     manifest: receipt.manifest,
                     adoption: receipt.adoption,
                     reserved_bytes: receipt.reserved_bytes.get(),
+                    physical_parents: receipt.physical_parents,
                 },
             },
             self.now()?,
@@ -93,10 +131,47 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
             .map_err(|_| PortError::Invalid)?,
         lifecycle_version: plan.lifecycle_version.ok_or(PortError::Invalid)?,
         checkpoint_expires_at_ms: plan.checkpoint_expires_at_ms.ok_or(PortError::Invalid)?,
+        physical_parents: plan.physical_parents.clone(),
     };
     if result.valid() {
         Ok(result)
     } else {
         Err(PortError::Invalid)
+    }
+}
+
+impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::RegisteredHosts, T> {
+    /// Drive one save selected from the existing bounded Redis ledger.
+    ///
+    /// # Errors
+    /// Unknown work is left in the original ledger for observation.
+    pub async fn checkpoint_background_round(
+        self: &std::sync::Arc<Self>,
+        admission: &sandproof_api::admission::RequestAdmission,
+        cursor: &mut usize,
+    ) -> Result<(), PortError> {
+        let Some(permit) = admission.try_acquire(sandproof_api::admission::RequestClass::Ordinary)
+        else {
+            return Ok(());
+        };
+        let application = std::sync::Arc::clone(self);
+        let selected = *cursor;
+        *cursor = cursor.wrapping_add(1);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let authority = application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .clone();
+            let saves = authority.unfinished_checkpoint_saves()?;
+            if !saves.is_empty() {
+                application
+                    .drive_checkpoint_save(&saves[selected % saves.len()], &application.hosts)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| PortError::OutcomeUnknown)?
     }
 }

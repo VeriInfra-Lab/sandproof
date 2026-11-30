@@ -340,6 +340,19 @@ pub trait DataRelay {
         Ok(None)
     }
 
+    /// Hold the exclusive native gate for capture. Existing shared relays
+    /// must have exited, and later relays cannot enter before release.
+    /// # Errors
+    /// Refuses a stale or busy original VMM.
+    fn acquire_checkpoint_gate(
+        &self,
+        _sandbox: core::SandboxId,
+        _vm: core::VmId,
+        _generation: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        Ok(None)
+    }
+
     /// Reserve a bounded durable route cell and record the exact child process
     /// before releasing its start gate. The program is selected by the trusted
     /// adapter, never by the HTTP caller.

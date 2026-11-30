@@ -1,13 +1,13 @@
 //! Checkpoint dispatcher adapter for the original durable journal.
 
 use crate::{
-    CheckpointMaterialTarget, ControllerJournal, HostCheckpointAdoption,
+    CheckpointMaterialKind, CheckpointMaterialTarget, ControllerJournal, HostCheckpointAdoption,
     HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
     JournalError,
 };
 use sandproof_protocol::checkpoint::{
     Action, TargetId,
-    host::{SaveAdoption, SaveIntent},
+    host::{MaterialKind, MaterialParent, SaveAdoption, SaveIntent},
 };
 use std::{io::Read, path::Path};
 
@@ -36,7 +36,9 @@ impl ControllerJournal {
             }
             HostCheckpointMaterialReservation::Existing(_) => {}
         }
-        save_adoption(intent, &self.adopt_checkpoint_materials(root, plan)?).map(Some)
+        self.adopt_checkpoint_materials(root, plan)?
+            .for_save(intent, plan)
+            .map(Some)
     }
 
     /// Observe the exact original plan. A durable seal may finish the original
@@ -54,7 +56,10 @@ impl ControllerJournal {
         match self.checkpoint_material_status(root, plan)? {
             Some(
                 HostCheckpointMaterialStatus::Sealed | HostCheckpointMaterialStatus::Adopted(_),
-            ) => save_adoption(intent, &self.adopt_checkpoint_materials(root, plan)?).map(Some),
+            ) => self
+                .adopt_checkpoint_materials(root, plan)?
+                .for_save(intent, plan)
+                .map(Some),
             None | Some(HostCheckpointMaterialStatus::Reserved) => Ok(None),
         }
     }
@@ -85,7 +90,7 @@ fn verify_save_plan(
         || plan.source.generation != execution.generation
         || plan.template_revision != intent.template_revision
         || plan.scope != intent.scope
-        || !plan.physical_parents.is_empty()
+        || physical_parents(plan)? != intent.physical_parents
         || plan.accepted_request != serde_json::to_vec(intent)?
     {
         return Err(JournalError::InvalidHostEvidence);
@@ -100,18 +105,58 @@ fn verify_save_plan(
     Ok(())
 }
 
-fn save_adoption(
-    intent: &SaveIntent,
-    receipt: &HostCheckpointAdoption,
-) -> Result<SaveAdoption, JournalError> {
-    let reserved_bytes = receipt
-        .reserved_bytes
-        .try_into()
-        .map_err(|_| JournalError::InvalidHostEvidence)?;
-    Ok(SaveAdoption {
-        intent: intent.clone(),
-        manifest: receipt.manifest_sha256,
-        adoption: receipt.digest()?,
-        reserved_bytes,
-    })
+fn physical_parents(
+    plan: &HostCheckpointMaterialPlan,
+) -> Result<Vec<MaterialParent>, JournalError> {
+    plan.physical_parents
+        .iter()
+        .map(|parent| {
+            Ok(MaterialParent {
+                checkpoint: parent
+                    .checkpoint
+                    .as_str()
+                    .try_into()
+                    .map_err(|_| JournalError::InvalidHostEvidence)?,
+                adoption: parent.receipt_sha256,
+                kind: match parent.kind {
+                    CheckpointMaterialKind::ProcessImage => MaterialKind::ProcessImage,
+                    CheckpointMaterialKind::FileLayer => MaterialKind::FileLayer,
+                },
+            })
+        })
+        .collect()
+}
+
+impl HostCheckpointAdoption {
+    /// Project the parent graph from the manifest bound by the original adoption.
+    /// # Errors
+    /// Refuses a different intent, receipt identity, manifest or byte budget.
+    pub fn for_save(
+        &self,
+        intent: &SaveIntent,
+        plan: &HostCheckpointMaterialPlan,
+    ) -> Result<SaveAdoption, JournalError> {
+        verify_save_plan(intent, plan)?;
+        if self.operation != plan.operation
+            || self.checkpoint != plan.checkpoint
+            || self.source != plan.source
+            || self.manifest_sha256 != plan.manifest_sha256()?
+        {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        let reserved_bytes = self
+            .reserved_bytes
+            .try_into()
+            .map_err(|_| JournalError::InvalidHostEvidence)?;
+        if reserved_bytes > intent.storage_bytes {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        Ok(SaveAdoption {
+            intent: intent.clone(),
+            manifest: self.manifest_sha256,
+            adoption: self.digest()?,
+            reserved_bytes,
+            physical_parents: physical_parents(plan)?,
+        })
+    }
 }

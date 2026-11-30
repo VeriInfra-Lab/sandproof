@@ -33,6 +33,7 @@ fn adopt(
                     manifest: ContentDigest::from_sha256([7; 32]),
                     adoption: ContentDigest::from_sha256([11; 32]),
                     reserved_bytes: 100,
+                    physical_parents: vec![],
                 },
             },
             NOW,
@@ -45,6 +46,36 @@ fn adopt(
             count: NonZeroU16::new(2).unwrap(),
         },
         ..request
+    }
+}
+
+fn candidates(
+    plan: &sandproof_center_service::checkpoint::CheckpointPlan,
+) -> Vec<sandproof_center_service::checkpoint::CandidateEvidence> {
+    let Allocation::Fork { placement } = &plan.allocation else {
+        unreachable!()
+    };
+    placement
+        .branches
+        .iter()
+        .zip(&placement.targets)
+        .enumerate()
+        .map(
+            |(i, (execution, target))| sandproof_center_service::checkpoint::CandidateEvidence {
+                execution: execution.clone(),
+                port: Some(target.port),
+                prepared: ContentDigest::from_sha256([u8::try_from(i + 1).unwrap(); 32]),
+            },
+        )
+        .collect()
+}
+
+fn activated(
+    plan: &sandproof_center_service::checkpoint::CheckpointPlan,
+) -> HistoricalForkObservation {
+    HistoricalForkObservation::Activated {
+        candidates: candidates(plan),
+        activation: ContentDigest::from_sha256([8; 32]),
     }
 }
 
@@ -147,16 +178,15 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
         Err(PortError::Conflict)
     );
     assert_eq!(
-        observe(HistoricalForkObservation::Prepared(targets[..1].to_vec())),
+        observe(HistoricalForkObservation::Prepared(
+            candidates(&plan)[..1].to_vec()
+        )),
         Err(PortError::Conflict)
     );
-    assert_eq!(
-        observe(HistoricalForkObservation::Activated(targets.clone())),
-        Err(PortError::Conflict)
-    );
-    observe(HistoricalForkObservation::Prepared(targets.clone())).unwrap();
+    assert_eq!(observe(activated(&plan)), Err(PortError::Conflict));
+    observe(HistoricalForkObservation::Prepared(candidates(&plan))).unwrap();
     assert_eq!(route(1), Err(PortError::NotFound));
-    observe(HistoricalForkObservation::Activated(targets.clone())).unwrap();
+    observe(activated(&plan)).unwrap();
     assert_eq!(route(0), Ok(targets[0].clone()));
     assert_eq!(route(1), Ok(targets[1].clone()));
     let view = authority
@@ -186,6 +216,22 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
             .confirm_branch_release(&accepted.operation, &identity, &target.sandbox)
             .unwrap();
     }
+    assert!(
+        authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    authority
+        .confirm_checkpoint_reader_release(
+            &plan.host,
+            &sandproof_center_service::checkpoint::ReaderRelease {
+                operation: plan.operation.clone(),
+                checkpoint: checkpoint.clone(),
+                adoption: plan.input_adoption.unwrap(),
+                evidence: ContentDigest::from_sha256([9; 32]),
+            },
+        )
+        .unwrap();
     assert!(
         !authority
             .checkpoint_has_pending_readers(&owner, &checkpoint)
@@ -254,23 +300,16 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
         plan.historical.as_ref().unwrap().managed_create.as_ref(),
         Some(&carrier.request.binding.key)
     );
-    let targets = plan
-        .historical
-        .as_ref()
-        .unwrap()
-        .batch
-        .placement()
-        .targets
-        .clone();
     let fail = HistoricalForkObservation::Failed {
         ordinal: 1,
         reason: BranchStartFailure::GuestSetupFailed,
+        evidence: ContentDigest::from_sha256([3; 32]),
     };
     let observe =
         |observation| authority.observe_historical_fork(&plan.host, &plan, &observation, NOW);
     observe(fail).unwrap();
     assert_eq!(
-        observe(HistoricalForkObservation::Prepared(targets)),
+        observe(HistoricalForkObservation::Prepared(candidates(&plan))),
         Err(PortError::Conflict)
     );
     authority.reclaim_idle_historical_parent().unwrap();
@@ -413,17 +452,12 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
         .observe_historical_fork(
             &plan.host,
             &plan,
-            &HistoricalForkObservation::Prepared(targets.clone()),
+            &HistoricalForkObservation::Prepared(candidates(&plan)),
             NOW,
         )
         .unwrap();
     authority
-        .observe_historical_fork(
-            &plan.host,
-            &plan,
-            &HistoricalForkObservation::Activated(targets.clone()),
-            NOW,
-        )
+        .observe_historical_fork(&plan.host, &plan, &activated(&plan), NOW)
         .unwrap();
     let sdk = connect(targets[0].sandbox.as_str()).unwrap();
     assert_eq!(sdk.sandbox_id, targets[0].sandbox.as_str());

@@ -1,10 +1,8 @@
 //! Private training checkpoint materials in the original host journal.
+mod capture;
 mod files;
 mod ownership;
-pub use ownership::{
-    CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
-};
+pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 #[cfg(test)]
 mod tests;
@@ -478,11 +476,13 @@ impl ControllerJournal {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if let Some(original) = registered(&tx)? {
             return if original == (identity, limits) {
-                Ok(())
+                tx.execute_batch(capture::CAPTURE_SQL)?;
+                tx.commit()
             } else {
                 Err(JournalError::Conflict)
             };
         }
+        tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
@@ -521,8 +521,15 @@ impl ControllerJournal {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let used = u64::try_from(used).map_err(|_| JournalError::CorruptStore)?;
-        if count >= limits.max_checkpoints
-            || limits.max_bytes.saturating_sub(used) < reserved.unsigned_abs()
+        let operation = plan.key()?;
+        capture::check_capture_binding(&tx, &operation, plan, reserved)?;
+        let (pending, charged) = capture::pending_capture_usage(&tx, &operation)?;
+        if count.saturating_add(pending) >= limits.max_checkpoints
+            || limits
+                .max_bytes
+                .saturating_sub(used)
+                .saturating_sub(charged)
+                < reserved.unsigned_abs()
         {
             return Err(JournalError::MaintenanceCapacity);
         }

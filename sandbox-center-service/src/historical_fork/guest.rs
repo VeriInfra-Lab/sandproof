@@ -1,6 +1,6 @@
 //! Per-target requests for the original incarnation-pinned guest control channel.
 use crate::checkpoint::CheckpointPlan;
-use sandproof_protocol::ResourceId;
+use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
@@ -128,11 +128,17 @@ pub fn guest_fork_result(request: &Value, reply: &Value) -> GuestForkResult {
 /// can only be obtained by checking the private guest replies against the
 /// original ordered plan. The host still owns physical and reader settlement.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuestForkCleanup(Box<CheckpointPlan>);
+pub struct GuestForkCleanup {
+    original: Box<CheckpointPlan>,
+    digest: ContentDigest,
+}
 
 impl GuestForkCleanup {
     pub(crate) fn matches(&self, plan: &CheckpointPlan) -> bool {
-        self.0.as_ref() == plan
+        self.original.as_ref() == plan
+    }
+    pub(crate) const fn digest(&self) -> ContentDigest {
+        self.digest
     }
 }
 
@@ -151,11 +157,24 @@ pub fn discard_guest_fork<E>(
         return None;
     }
     let mut complete = true;
+    let mut acknowledged = Vec::with_capacity(count);
     for ordinal in 0..count {
         let request = guest_fork_request(original, ordinal, context, GuestForkAction::Discard)?;
-        let discarded = exchange(&request)
-            .is_ok_and(|reply| guest_fork_result(&request, &reply) == GuestForkResult::Discarded);
-        complete &= discarded;
+        if let Ok(reply) = exchange(&request)
+            && guest_fork_result(&request, &reply) == GuestForkResult::Discarded
+        {
+            acknowledged.push(reply);
+        } else {
+            complete = false;
+        }
     }
-    complete.then(|| GuestForkCleanup(Box::new(original.clone())))
+    if !complete {
+        return None;
+    }
+    let encoded = serde_json::to_vec(&acknowledged).ok()?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &encoded);
+    Some(GuestForkCleanup {
+        original: Box::new(original.clone()),
+        digest: ContentDigest::from_sha256(digest.as_ref().try_into().ok()?),
+    })
 }

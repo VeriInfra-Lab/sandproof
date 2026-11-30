@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt::{self, Display};
 
-pub mod checkpoint;
 mod identifiers;
 pub mod internal;
 pub mod lifecycle;
@@ -344,3 +343,5 @@ impl<E: ResourceEvidence> WorkReceipt<E> {
         Ok(())
     }
 }
+
+pub mod checkpoint;

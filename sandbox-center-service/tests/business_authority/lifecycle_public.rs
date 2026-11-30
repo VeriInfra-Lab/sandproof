@@ -278,7 +278,7 @@ fn unknown_public_commit_fences_query_then_recovers_original_key_and_deadline() 
 }
 
 pub(super) const OWNER_KEY: &str = "lifecycle-http-owner-fixture-only-key-0001";
-const OTHER_KEY: &str = "lifecycle-http-other-fixture-only-key-0002";
+pub(super) const OTHER_KEY: &str = "lifecycle-http-other-fixture-only-key-0002";
 pub(super) fn public_credentials() -> Vec<sandproof_api::ApiCredential> {
     vec![
         sandproof_api::ApiCredential {

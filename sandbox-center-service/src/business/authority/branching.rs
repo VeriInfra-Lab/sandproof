@@ -109,8 +109,10 @@ impl SharedBusinessAuthority {
                     .checkpoints
                     .as_ref()
                     .is_some_and(|checkpoints| {
-                        plan.iter()
-                            .any(|target| checkpoints.names_branch(&target.sandbox))
+                        plan.iter().any(|target| {
+                            checkpoints.names_branch(&target.sandbox)
+                                || checkpoints.holds_branch_port(&identity.parent, target.port)
+                        })
                     })
                 {
                     return Err(DecisionError::Conflict.into());

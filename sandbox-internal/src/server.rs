@@ -43,6 +43,16 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
+    fn checkpoint_save(
+        &self,
+        _call: sandproof_protocol::checkpoint::host::SaveCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError>,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
     /// Current original Resume only; absence is neither Ready nor `StateLost`.
     /// Every receiver must explicitly forward or reject this operation.
     fn observe_resume(
@@ -321,6 +331,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_protocol::lifecycle::WINDOW_CLOSE_PATH
             || request.uri().path() == VALIDATION_PATH
             || request.uri().path() == BRANCH_CONTROL_PATH
+            || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
         {
             let call = if request.uri().path()
                 == sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH
@@ -346,6 +357,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 == sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_PATH
             {
                 lifecycle::Call::RenewalConfirm
+            } else if request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH {
+                lifecycle::Call::SaveCheckpoint
             } else if request.uri().path() == BRANCH_CONTROL_PATH {
                 lifecycle::Call::BranchControl
             } else if request.uri().path() == VALIDATION_PATH {

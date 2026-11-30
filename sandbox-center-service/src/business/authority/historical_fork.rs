@@ -2,13 +2,14 @@
 use super::{
     Envelope, SharedBusinessAuthority,
     branching::{branch_plan, live_branch_incarnation, map_error},
-    checkpoint::{build_plan, key},
+    checkpoint::key,
     to_authority,
 };
 use crate::{
     application::authority_error,
     checkpoint::{
-        Allocation, CheckpointPlan, CheckpointReceipt, HistoricalAllocation, HostDisposition,
+        Allocation, CandidateEvidence, CheckpointPlan, CheckpointReceipt, HistoricalAllocation,
+        HostDisposition,
     },
     historical_fork::{
         AdmissionDecision, ForkAdmission, ForkEnvironment, ForkExecution, ForkPlacement,
@@ -19,13 +20,13 @@ use sandproof_api::PortError;
 use sandproof_center_core::{DecisionError, LifecycleSubmission, SessionPhase};
 use sandproof_center_store::authority::AuthorityState;
 use sandproof_controller_service::application::branching::{
-    BranchStartFailure, BranchTarget, PublicBranchBatchRequest,
+    BranchStartFailure, PublicBranchBatchRequest,
 };
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{Acceptance, Action, Failure, ForkSource, Request, TargetExecution, TargetId},
     internal::NodeIdentity,
-    lifecycle::{CreateParameters, LifecycleOperation},
+    lifecycle::{ContentDigest, CreateParameters, LifecycleOperation},
 };
 
 /// Only a protected provisioner supplies the VM shape, template and trust
@@ -38,11 +39,15 @@ pub struct HistoricalForkProvision {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoricalForkObservation {
-    Prepared(Vec<BranchTarget>),
-    Activated(Vec<BranchTarget>),
+    Prepared(Vec<CandidateEvidence>),
+    Activated {
+        candidates: Vec<CandidateEvidence>,
+        activation: ContentDigest,
+    },
     Failed {
         ordinal: usize,
         reason: BranchStartFailure,
+        evidence: ContentDigest,
     },
     Cleaned(crate::historical_fork::guest::GuestForkCleanup),
 }
@@ -88,6 +93,9 @@ impl SharedBusinessAuthority {
             }
             if current.center.has_lifecycle_key(&operation) || current.metadata.has_training_key(&operation) {
                 return Err(DecisionError::Conflict.into());
+            }
+            if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
+                return Err(DecisionError::Invalid.into());
             }
             if current.center.public_request_window(owner)? != Some(request.window) {
                 return Err(DecisionError::Stale.into());
@@ -184,20 +192,33 @@ impl SharedBusinessAuthority {
             })).map_err(|_| DecisionError::Conflict)? else {
                 return Err(DecisionError::Conflict.into());
             };
-            let allocation = Allocation::Fork {
+            let identity = batch.batch_identity();
+            let allocation = Allocation::Fork { placement: crate::checkpoint::ForkPlacement {
+                batch: identity.clone(),
+                version,
+                targets: targets.clone(),
                 branches: targets.iter().map(|target| TargetExecution {
                     target: TargetId::Branch { branch: target.sandbox.clone() },
                     session: placed.session.clone(),
                     incarnation: placed.incarnation,
                     generation: std::num::NonZeroU64::MIN,
                 }).collect(),
+            }};
+            let plan = CheckpointPlan {
+                operation: operation.clone(),
+                request: request.clone(),
+                host: node.clone(),
+                allocation,
+                lifecycle_version: None,
+                template_revision: saved.template_revision,
+                input_manifest: Some(manifest),
+                input_adoption: Some(adoption),
+                checkpoint_expires_at_ms: None,
+                physical_parents: Vec::new(),
+                historical: Some(HistoricalAllocation {
+                    batch: *batch, captured: saved.captured, scope: saved.scope, managed_create
+                }),
             };
-            let mut plan = build_plan(current, operation.clone(), request, allocation, now_ms)
-                .map_err(to_authority)?;
-            let identity = batch.batch_identity();
-            plan.historical = Some(HistoricalAllocation {
-                batch: *batch, captured: saved.captured, scope: saved.scope, managed_create
-            });
             next.metadata.branch_batches.as_mut().ok_or(DecisionError::Unavailable)?
                 .start(operation.clone(), identity, PublicBranchBatchRequest {
                     window: operation.window,
@@ -232,24 +253,26 @@ impl SharedBusinessAuthority {
         let identity = history.batch.batch_identity();
         let targets = &history.batch.placement().targets;
         let disposition = match observation {
-            HistoricalForkObservation::Prepared(observed)
-            | HistoricalForkObservation::Activated(observed) => {
-                if observed != targets {
-                    return Err(PortError::Conflict);
-                }
-                if matches!(observation, HistoricalForkObservation::Prepared(_)) {
-                    HostDisposition::Prepared {}
-                } else {
-                    HostDisposition::Activated {}
-                }
-            }
-            HistoricalForkObservation::Failed { ordinal, .. } if *ordinal < targets.len() => {
-                HostDisposition::CleaningUp {}
-            }
+            HistoricalForkObservation::Prepared(candidates) => HostDisposition::Prepared {
+                candidates: candidates.clone(),
+            },
+            HistoricalForkObservation::Activated {
+                candidates,
+                activation,
+            } => HostDisposition::Activated {
+                candidates: candidates.clone(),
+                activation: *activation,
+            },
+            HistoricalForkObservation::Failed {
+                ordinal, evidence, ..
+            } if *ordinal < targets.len() => HostDisposition::CleaningUp {
+                evidence: *evidence,
+            },
             HistoricalForkObservation::Failed { .. } => return Err(PortError::Invalid),
             HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => {
                 HostDisposition::Cleaned {
                     reason: Failure::ForkFailed,
+                    evidence: evidence.digest(),
                 }
             }
             HistoricalForkObservation::Cleaned(_) => return Err(PortError::Conflict),
@@ -274,7 +297,7 @@ impl SharedBusinessAuthority {
                 if matches!(
                     observation,
                     HistoricalForkObservation::Prepared(_)
-                        | HistoricalForkObservation::Activated(_)
+                        | HistoricalForkObservation::Activated { .. }
                 ) {
                     let actual = live_branch_incarnation(
                         current,
@@ -301,7 +324,7 @@ impl SharedBusinessAuthority {
                 }
                 match observation {
                     HistoricalForkObservation::Prepared(_) => {}
-                    HistoricalForkObservation::Activated(_) => {
+                    HistoricalForkObservation::Activated { .. } => {
                         batch.publish(&identity, targets).map_err(map_error)?;
                     }
                     HistoricalForkObservation::Failed { reason, .. } => {
@@ -337,7 +360,7 @@ impl SharedBusinessAuthority {
         }
         authority
             .decide(|current| {
-                let Some(plan) = unstarted_carrier_ended(current) else {
+                let Some((plan, terminal)) = unstarted_carrier_ended(current) else {
                     return Ok((current.clone(), ()));
                 };
                 let ledger = current
@@ -352,6 +375,16 @@ impl SharedBusinessAuthority {
                     plan: plan.clone(),
                     disposition: HostDisposition::Cleaned {
                         reason: Failure::TargetEnded,
+                        evidence: ContentDigest::from_sha256(
+                            ring::digest::digest(
+                                &ring::digest::SHA256,
+                                &serde_json::to_vec(terminal)
+                                    .map_err(|_| DecisionError::Invalid)?,
+                            )
+                            .as_ref()
+                            .try_into()
+                            .map_err(|_| DecisionError::Invalid)?,
+                        ),
                     },
                 };
                 let mut next = current.clone();
@@ -423,20 +456,23 @@ fn reclaim_candidate(
     })
 }
 
-fn unstarted_carrier_ended(current: &Envelope) -> Option<&CheckpointPlan> {
+fn unstarted_carrier_ended(
+    current: &Envelope,
+) -> Option<(
+    &CheckpointPlan,
+    &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+)> {
     let checkpoints = current.metadata.checkpoints.as_ref()?;
     let batches = current.metadata.branch_batches.as_ref()?;
-    checkpoints.queued_historical_plans().find(|plan| {
-        let Some(history) = &plan.historical else {
-            return false;
-        };
+    checkpoints.queued_historical_plans().find_map(|plan| {
+        let history = plan.historical.as_ref()?;
         let session = &history.batch.placement().execution.session;
-        current
+        let carrier = current
             .center
-            .lifecycle_session(&plan.operation.owner, session)
-            .is_some_and(sandproof_center_core::Sandbox::released)
-            && batches
-                .find(&plan.operation)
-                .is_some_and(|batch| batch.reserved() == 0)
+            .lifecycle_session(&plan.operation.owner, session)?;
+        if !carrier.released() || batches.find(&plan.operation)?.reserved() != 0 {
+            return None;
+        }
+        Some((plan, carrier.operations().last()?.terminal()?))
     })
 }
