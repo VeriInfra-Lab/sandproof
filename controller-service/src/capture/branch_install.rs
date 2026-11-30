@@ -8,7 +8,6 @@ use crate::application::branching::{BranchResumePermit, BranchSnapshotMember};
 use sandproof_protocol::lifecycle::AcceptedLifecycleIntent;
 use sandproof_protocol::lifecycle::ContentDigest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +66,7 @@ impl BranchInstallPlan {
     /// # Errors
     /// Invalid original receipt serialization cannot identify a decision.
     pub fn decision_digest(&self) -> serde_json::Result<ContentDigest> {
-        digest(&self.permit)
+        self.permit.digest()
     }
 
     #[cfg(feature = "durable")]
@@ -134,10 +133,4 @@ impl BranchInstallEvidence {
                 .chain(&self.discard)
                 .all(|value| value.as_bytes() != &[0; 32]))
     }
-}
-
-fn digest(value: &impl Serialize) -> serde_json::Result<ContentDigest> {
-    Ok(ContentDigest::from_sha256(
-        Sha256::digest(serde_json::to_vec(value)?).into(),
-    ))
 }

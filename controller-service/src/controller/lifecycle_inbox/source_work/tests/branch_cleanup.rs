@@ -1,7 +1,7 @@
 use super::*;
 use crate::application::branching::{
-    BranchAccessIdentity, BranchBatchIdentity, BranchResumeMemberReceipt, BranchResumePermit,
-    BranchResumeSelection, BranchTarget,
+    BranchAccessIdentity, BranchBatchIdentity, BranchResumeCleanup, BranchResumeCleanupReceipt,
+    BranchResumePermit, BranchResumeSelection, BranchSnapshotMember, BranchTarget,
 };
 use crate::application::{HostBranchBatchKey, HostBranchClose, HostBranchLimits};
 use crate::capture::{BranchFreezeReceipt, BranchInstallEvidence};
@@ -154,6 +154,51 @@ fn active_fixture(path: &Path) -> (ControllerJournal, BranchResumePermit, HostBr
     (journal, permit, key)
 }
 
+fn finish_activation(
+    journal: &mut ControllerJournal,
+    sandbox: core::SandboxId,
+    action: &sandproof_protocol::WorkAction<core::EffectId>,
+    original_installed: BranchInstallEvidence,
+) {
+    let evidence =
+        |action: &sandproof_protocol::WorkAction<core::EffectId>, branches| InstalledEvidence {
+            original: FullEvidence {
+                resource: action.identity.resource.clone(),
+                command: action.command.command().clone(),
+            },
+            branches,
+        };
+    journal
+        .complete(
+            &WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: WorkOutcome::ObservedSuccess(evidence(action, Some(original_installed))),
+            },
+            &mut NeverCrash,
+        )
+        .unwrap();
+    finish_restored_component_with(journal, sandbox, |action| evidence(action, None));
+}
+
+fn route(
+    journal: &ControllerJournal,
+    parent: &LifecycleAccessIdentity,
+    context: &AuthenticatedCenterContext,
+    member: &BranchSnapshotMember,
+) -> Result<crate::application::HostBranchRoute, JournalError> {
+    let mut selector = member.selector.clone();
+    selector.batch.incarnation = parent.incarnation;
+    journal.host_branch_data_route(
+        &BranchAccessIdentity {
+            parent: parent.clone(),
+            selector,
+        },
+        context,
+        sandproof_protocol::DataKind::Exec,
+        10,
+    )
+}
+
 #[test]
 fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,47 +225,32 @@ fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
         ],
         discard: vec![],
     };
-    let mut revised = original.clone();
-    let revoked = revised.selection.retained.remove(0);
-    revised.selection.discard.push(revoked.clone());
-    journal.stage_branch_cleanup(&revised, &context).unwrap();
+    let revoked = original.selection.retained[0].clone();
+    let cleanup = BranchResumeCleanup {
+        resume: original.resume.clone(),
+        frozen_members: original.frozen_members,
+        initial_decision: original.digest().unwrap(),
+        member: revoked.clone(),
+    };
+    journal.stage_branch_cleanup(&cleanup, &context).unwrap();
     assert!(
         journal
-            .branch_cleanup_work(&revised, &context)
+            .branch_cleanup_work(&cleanup, &context)
             .unwrap()
             .is_none()
     );
     assert!(
         journal
             .lifecycle_branch_install_result(&original, &context, 10)
-            .is_err()
+            .unwrap()
+            .is_none()
     );
     drop(journal);
     let mut journal = v3::open(&path);
     bootstrap(&mut journal);
-    let evidence =
-        |action: &sandproof_protocol::WorkAction<core::EffectId>, branches| InstalledEvidence {
-            original: FullEvidence {
-                resource: action.identity.resource.clone(),
-                command: action.command.command().clone(),
-            },
-            branches,
-        };
-    journal
-        .complete(
-            &WorkReceipt {
-                identity: action.identity.clone(),
-                outcome: WorkOutcome::ObservedSuccess(evidence(
-                    &action,
-                    Some(original_installed.clone()),
-                )),
-            },
-            &mut NeverCrash,
-        )
-        .unwrap();
-    finish_restored_component_with(&mut journal, sandbox, |action| evidence(action, None));
+    finish_activation(&mut journal, sandbox, &action, original_installed.clone());
     let work = journal
-        .branch_cleanup_work(&revised, &context)
+        .branch_cleanup_work(&cleanup, &context)
         .unwrap()
         .unwrap();
     assert_eq!(work.action(), &action);
@@ -228,30 +258,18 @@ fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
         work.restore().binding_digest().unwrap(),
         install.binding_digest().unwrap()
     );
-    assert_eq!(work.items().len(), 1);
-    assert_eq!(work.items()[0].member, revoked);
+    assert_eq!(work.item().member, revoked);
     assert_eq!(
-        work.items()[0].installed_outcome,
+        work.item().installed_outcome,
         original_installed.retained[0]
     );
-    let parent = access(&original.resume, revised.selection.target_incarnation);
+    let parent = access(&original.resume, original.selection.target_incarnation);
     key.batch.incarnation = parent.incarnation;
-    let route = |journal: &ControllerJournal,
-                 member: &crate::application::branching::BranchSnapshotMember| {
-        let mut selector = member.selector.clone();
-        selector.batch.incarnation = parent.incarnation;
-        journal.host_branch_data_route(
-            &BranchAccessIdentity {
-                parent: parent.clone(),
-                selector,
-            },
-            &context,
-            sandproof_protocol::DataKind::Exec,
-            10,
-        )
+    let route = |journal: &ControllerJournal, member: &BranchSnapshotMember| {
+        route(journal, &parent, &context, member)
     };
     assert!(route(&journal, &revoked).is_err());
-    let before = route(&journal, &revised.selection.retained[0]).unwrap();
+    let before = route(&journal, &original.selection.retained[1]).unwrap();
     // An independently completed normal close cannot invalidate or re-open
     // the cleanup obligation. The guest still owes exact absence evidence.
     journal
@@ -265,37 +283,43 @@ fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
         .unwrap();
     assert!(
         journal
-            .lifecycle_branch_install_result(&revised, &context, 10)
+            .lifecycle_branch_install_result(&original, &context, 10)
             .unwrap()
             .is_none()
     );
-    let reply = vec![BranchResumeMemberReceipt {
-        member: revoked.clone(),
-        durable_outcome: ContentDigest::from_sha256([9; 32]),
-    }];
+    let reply = BranchResumeCleanupReceipt {
+        cleanup: cleanup.clone(),
+        removed: ContentDigest::from_sha256([9; 32]),
+    };
     journal
-        .finish_branch_cleanup(&revised, &context, &work, reply.clone())
+        .finish_branch_cleanup(&reply, &context, &work)
         .unwrap();
     journal
-        .finish_branch_cleanup(&revised, &context, &work, reply)
+        .finish_branch_cleanup(&reply, &context, &work)
         .unwrap();
     assert!(
         journal
-            .branch_cleanup_work(&revised, &context)
+            .branch_cleanup_work(&cleanup, &context)
             .unwrap()
             .is_none()
     );
-    let (updated, _) = journal
-        .lifecycle_branch_install_result(&revised, &context, 10)
+    let (updated, _, revoked_members) = journal
+        .lifecycle_branch_install_result(&original, &context, 10)
         .unwrap()
         .unwrap();
-    assert_eq!(updated.retained, original_installed.retained[1..]);
-    assert_eq!(updated.discard, vec![ContentDigest::from_sha256([9; 32])]);
-    let after = route(&journal, &revised.selection.retained[0]).unwrap();
+    assert_eq!(updated, original_installed);
+    assert_eq!(revoked_members, vec![revoked.clone()]);
+    let after = route(&journal, &original.selection.retained[1]).unwrap();
     assert_eq!(
         (before.parent(), before.token()),
         (after.parent(), after.token())
     );
-    assert!(journal.stage_branch_cleanup(&original, &context).is_err());
+    assert_eq!(
+        journal.observed_branch_cleanup(&cleanup, &context).unwrap(),
+        Some(reply)
+    );
+    let mut wrong = cleanup;
+    wrong.initial_decision = ContentDigest::from_sha256([42; 32]);
+    assert!(journal.stage_branch_cleanup(&wrong, &context).is_err());
     assert!(route(&journal, &revoked).is_err());
 }

@@ -17,7 +17,7 @@ pub struct BranchCleanupItem {
 pub struct BranchCleanupWork {
     action: WorkAction<EffectId>,
     restore: RestoreWorkRequest,
-    items: Vec<BranchCleanupItem>,
+    item: BranchCleanupItem,
 }
 
 impl BranchCleanupWork {
@@ -25,12 +25,12 @@ impl BranchCleanupWork {
     pub(crate) const fn new(
         action: WorkAction<EffectId>,
         restore: RestoreWorkRequest,
-        items: Vec<BranchCleanupItem>,
+        item: BranchCleanupItem,
     ) -> Self {
         Self {
             action,
             restore,
-            items,
+            item,
         }
     }
 
@@ -43,7 +43,7 @@ impl BranchCleanupWork {
         &self.restore
     }
     #[must_use]
-    pub fn items(&self) -> &[BranchCleanupItem] {
-        &self.items
+    pub const fn item(&self) -> &BranchCleanupItem {
+        &self.item
     }
 }

@@ -36,8 +36,8 @@ pub(super) struct RestoreClaim {
     branch_installed: Option<BranchInstallEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch_receipt_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    branch_cleanup: Option<Box<branch_cleanup::Reconfirmation>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    branch_cleanup: Vec<branch_cleanup::AppendedClose>,
 }
 
 /// The material transaction closes the original use before any unlink.
@@ -473,7 +473,14 @@ impl ControllerJournal {
         permit: &BranchResumePermit,
         context: &AuthenticatedCenterContext,
         observed_at_ms: u64,
-    ) -> Result<Option<(BranchInstallEvidence, u64)>, JournalError> {
+    ) -> Result<
+        Option<(
+            BranchInstallEvidence,
+            u64,
+            Vec<crate::application::branching::BranchSnapshotMember>,
+        )>,
+        JournalError,
+    > {
         let tx = crate::controller::transaction::WorldTransaction::begin(
             &mut self.journal.connection,
             &self.committed_world,
@@ -503,15 +510,16 @@ impl ControllerJournal {
         };
         if let Some(saved) = claim.branch_receipt_at_ms {
             return if saved <= observed_at_ms {
-                Ok(Some((installed, saved)))
+                Ok(Some((installed, saved, claim.branch_revocations())))
             } else {
                 Err(JournalError::Conflict)
             };
         }
         claim.branch_receipt_at_ms = Some(observed_at_ms);
+        let revoked = claim.branch_revocations();
         codec::save(&tx, &sources, sources.max_sessions)?;
         tx.commit()?;
-        Ok(Some((installed, observed_at_ms)))
+        Ok(Some((installed, observed_at_ms, revoked)))
     }
 
     /// Project original material identity for a readonly physical inventory.
@@ -668,7 +676,7 @@ impl ControllerJournal {
             branch_install: install,
             branch_installed: None,
             branch_receipt_at_ms: None,
-            branch_cleanup: None,
+            branch_cleanup: Vec::new(),
         });
         // The original core profile gate reads this exact saved claim inside
         // this transaction before accepting Resume. Neither write is visible

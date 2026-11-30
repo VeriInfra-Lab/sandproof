@@ -280,9 +280,8 @@ impl LinuxWorker {
         provider: &ProtectedHostEpochSource,
         profile: &ProtectedCaptureProfile,
         cleanup: &sandproof_controller_service::capture::BranchCleanupWork,
-    ) -> NodeResult<
-        Vec<sandproof_controller_service::application::branching::BranchResumeMemberReceipt>,
-    > {
+    ) -> NodeResult<sandproof_controller_service::application::branching::BranchResumeMemberReceipt>
+    {
         let action = cleanup.action();
         let work = cleanup.restore();
         self.validate_action(action)?;
@@ -327,27 +326,24 @@ impl LinuxWorker {
                 .map_err(Into::into)
         };
         listener.observe(exchange)?;
-        let mut receipts = Vec::with_capacity(cleanup.items().len());
-        for item in cleanup.items() {
-            if !slot
-                .helper_gate
-                .branch_route_drained(&slot, item.member.target.port)?
-            {
-                return Err("revoked branch relay has not drained".into());
-            }
-            let observed = match listener.reconfirm_branch(plan, item, true, exchange) {
-                Ok(receipt) => receipt,
-                Err(_) => {
-                    let effected = listener.reconfirm_branch(plan, item, false, exchange)?;
-                    let observed = listener.reconfirm_branch(plan, item, true, exchange)?;
-                    if observed != effected {
-                        return Err("branch cleanup evidence changed on readback".into());
-                    }
-                    observed
-                }
-            };
-            receipts.push(observed);
+        let item = cleanup.item();
+        if !slot
+            .helper_gate
+            .branch_route_drained(&slot, item.member.target.port)?
+        {
+            return Err("revoked branch relay has not drained".into());
         }
+        let observed = match listener.reconfirm_branch(plan, item, true, exchange) {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                let effected = listener.reconfirm_branch(plan, item, false, exchange)?;
+                let observed = listener.reconfirm_branch(plan, item, true, exchange)?;
+                if observed != effected {
+                    return Err("branch cleanup evidence changed on readback".into());
+                }
+                observed
+            }
+        };
         listener.observe(exchange)?;
         if observe()? != original || self.secret(sandbox, generation)? != secret {
             return Err("branch cleanup target changed during exchange".into());
@@ -359,7 +355,7 @@ impl LinuxWorker {
             &work.source().host_bootstrap,
             self.host_bootstrap_inputs(),
         )?;
-        Ok(receipts)
+        Ok(observed)
     }
 
     pub(crate) fn observe_restore_exit(

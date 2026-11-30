@@ -54,11 +54,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
         compute: crate::templates::ComputeLimits,
     ) -> Result<bool, ApplicationError> {
-        let (context, original) = self.stage_lifecycle_branch_cleanup(permit, node)?;
-        let advanced =
-            self.advance_lifecycle_resume(&permit.resume, node, compute, Some(&original))?;
-        let cleanup = self.drive_lifecycle_branch_cleanup(permit, &context)?;
-        Ok(advanced || cleanup)
+        self.advance_lifecycle_resume(&permit.resume, node, compute, Some(permit))
     }
 
     fn advance_lifecycle_resume(
@@ -137,10 +133,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .inner
             .lock()
             .map_err(|_| crate::JournalError::ControllerBusy)?;
-        let Some((installed, observed_at_ms)) =
-            inner
-                .journal
-                .lifecycle_branch_install_result(permit, context, facts.observed_at_ms)?
+        let Some((installed, observed_at_ms, revoked)) = inner
+            .journal
+            .lifecycle_branch_install_result(permit, context, facts.observed_at_ms)?
         else {
             return Ok(None);
         };
@@ -157,7 +152,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             accepted_version: resume.accepted_version,
             incarnation: permit.selection.target_incarnation,
         };
-        for member in &permit.selection.retained {
+        for member in permit
+            .selection
+            .retained
+            .iter()
+            .filter(|member| !revoked.contains(member))
+        {
             let mut selector = member.selector.clone();
             selector.batch.incarnation = parent.incarnation;
             let identity = crate::application::branching::BranchAccessIdentity {
@@ -168,7 +168,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map_err(|_| crate::JournalError::UnresolvedAction)?;
         }
         let receipts = |members: &[crate::application::branching::BranchSnapshotMember],
-                        outcomes: Vec<_>| {
+                        outcomes: Vec<_>|
+         -> Vec<BranchResumeMemberReceipt> {
             members
                 .iter()
                 .cloned()
@@ -182,7 +183,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(Some(BranchResumeReceipt {
             permit: permit.clone(),
             observation,
-            retained_receipts: receipts(&permit.selection.retained, installed.retained),
+            retained_receipts: receipts(&permit.selection.retained, installed.retained)
+                .into_iter()
+                .filter(|entry| !revoked.contains(&entry.member))
+                .collect(),
             discard_receipts: receipts(&permit.selection.discard, installed.discard),
         }))
     }

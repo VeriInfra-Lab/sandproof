@@ -85,6 +85,25 @@ fn branch_lifecycle_error(error: &JournalError) -> ApplicationError {
 }
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    /// Reconfirm the original appended close from the authenticated center.
+    /// # Errors
+    /// Unknown target work, undrained routes or incomplete physical cleanup
+    /// keep the same center responsibility pending.
+    pub async fn drive_branch_resume_cleanup(
+        &self,
+        request: sandproof_controller_service::application::branching::BranchResumeCleanup,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_controller_service::application::branching::BranchResumeCleanupReceipt>,
+        ApplicationError,
+    > {
+        let permit = self.work_permit(false)?;
+        self.execute_blocking(permit, move |app| {
+            app.reconfirm_recorded_branch_cleanup(&request, &context)
+        })
+        .await
+    }
+
     /// Protected registration entry for a center-confirmed frozen Unload.
     /// # Errors
     /// Changed identities, roster, or unknown source work refuse.

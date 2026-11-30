@@ -22,7 +22,7 @@ pub trait WorkExecution: WorkEvidence {
     fn reconfirm_lifecycle_branch_cleanup(
         &self,
         _work: &crate::capture::BranchCleanupWork,
-    ) -> Result<Vec<super::branching::BranchResumeMemberReceipt>, ApplicationError> {
+    ) -> Result<super::branching::BranchResumeMemberReceipt, ApplicationError> {
         Err(ApplicationError::OutcomeUnknown)
     }
 

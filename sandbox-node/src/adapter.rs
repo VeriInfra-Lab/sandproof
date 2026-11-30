@@ -334,7 +334,7 @@ impl WorkExecution for NodeHost {
         &self,
         work: &sandproof_controller_service::capture::BranchCleanupWork,
     ) -> Result<
-        Vec<sandproof_controller_service::application::branching::BranchResumeMemberReceipt>,
+        sandproof_controller_service::application::branching::BranchResumeMemberReceipt,
         ApplicationError,
     > {
         self.worker
