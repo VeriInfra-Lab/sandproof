@@ -1,0 +1,248 @@
+[
+  {
+    "request": {
+      "operation": "checkpoint_probe",
+      "version": 1,
+      "runtime": {
+        "runtime_id": "vm-c",
+        "generation": 9
+      }
+    },
+    "reply": {
+      "version": 1,
+      "runtime": {
+        "runtime_id": "vm-c",
+        "generation": 9
+      },
+      "status": "available"
+    }
+  },
+  {
+    "request": {
+      "operation": "checkpoint_capture",
+      "version": 1,
+      "plan": {
+        "kind": "capture",
+        "operation_id": "op-save",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 3
+        }
+      }
+    },
+    "reply": {
+      "version": 1,
+      "plan": {
+        "kind": "capture",
+        "operation_id": "op-save",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 3
+        }
+      },
+      "status": "captured",
+      "receipt": {
+        "workspace": "/work",
+        "process": {
+          "pid": 104,
+          "start_ticks": 300,
+          "pid_namespace": 4026532000
+        },
+        "checkpoint_id": "save-b",
+        "images": "/run/example/capture/op-save/images",
+        "file_layers": [
+          "/run/example/upper",
+          "/run/example/base"
+        ]
+      }
+    }
+  },
+  {
+    "request": {
+      "operation": "checkpoint_prepare",
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "reply": {
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "prepared",
+      "receipt": {
+        "workspace": "/work",
+        "process": {
+          "pid": 315,
+          "start_ticks": 720,
+          "pid_namespace": 4026532123
+        },
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  {
+    "request": {
+      "operation": "checkpoint_observe",
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "reply": {
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "prepared",
+      "receipt": {
+        "workspace": "/work",
+        "process": {
+          "pid": 315,
+          "start_ticks": 720,
+          "pid_namespace": 4026532123
+        },
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  },
+  {
+    "request": {
+      "operation": "checkpoint_discard",
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "reply": {
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "discarded"
+    }
+  },
+  {
+    "request": {
+      "operation": "checkpoint_observe",
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "reply": {
+      "version": 1,
+      "plan": {
+        "kind": "prepare",
+        "operation_id": "op-restore",
+        "runtime_id": "vm-c",
+        "generation": 9,
+        "checkpoint_id": "save-b",
+        "target": {
+          "session_id": "training",
+          "kind": "session",
+          "target_id": "training",
+          "generation": 4
+        },
+        "candidate_id": "candidate-b",
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "discarded"
+    }
+  }
+]

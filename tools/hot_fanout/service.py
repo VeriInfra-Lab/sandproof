@@ -14,10 +14,14 @@ from .linux import MAX_MESSAGE, _decode, _encode, _packet, _receive
 CONTROL_PORT = 770
 
 
-def _dispatch(owner, message):
+def _dispatch(owner, message, checkpoint=None):
     if type(message) is not dict:
         raise ValueError("invalid fan-out operation")
     operation = message.get("operation")
+    if checkpoint is not None and isinstance(operation, str) and operation.startswith("checkpoint_"):
+        return checkpoint.dispatch(message)
+    if owner is None:
+        raise ValueError("fan-out is disabled for this guest")
     if operation == "probe" and message.keys() == {"operation"}:
         return owner.probe()
     if operation == "start" and message.keys() == {"operation", "plan"}:
@@ -31,16 +35,17 @@ def _dispatch(owner, message):
     raise ValueError("invalid fan-out operation")
 
 
-def _reply(owner, connection, receive, send):
+def _reply(owner, connection, receive, send, checkpoint=None):
     connection.settimeout(1)
     try:
         try:
             message = receive(connection)
             if message is None:
                 return
-            result = _dispatch(owner, message)
+            result = _dispatch(owner, message, checkpoint)
         except (ValueError, RecursionError):
             result = {"status": "rejected"}
+        connection.settimeout(1)
         send(connection, result)
     except OSError:
         # Disconnect, timeout, or a filesystem error is an inconclusive
@@ -76,7 +81,7 @@ def _write_frame(connection, value):
     connection.sendall(len(payload).to_bytes(4, "big") + payload)
 
 
-def serve_vsock(owner):
+def serve_vsock(owner, *, checkpoint=None):
     """Serve host-originated requests only on Firecracker's VM-private channel."""
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener:
         listener.bind((socket.VMADDR_CID_ANY, CONTROL_PORT))
@@ -85,7 +90,7 @@ def serve_vsock(owner):
             connection, peer = listener.accept()
             with connection:
                 if peer[0] == socket.VMADDR_CID_HOST:
-                    _reply(owner, connection, _read_frame, _write_frame)
+                    _reply(owner, connection, _read_frame, _write_frame, checkpoint)
 
 
 def _firecracker_exchange(connection, request, deadline):
