@@ -3,6 +3,7 @@ use super::{
     BodyExt, Bytes, CertificatePin, Full, Incoming, LifecycleReceiver, Limited, Method,
     ReceiveError, Request, Response, StatusCode, ValidationReceiver, json_response, response,
 };
+use sandproof_controller_service::application::branching::BranchResumeCleanup;
 use crate::checkpoint_preparation::{BODY_BYTES as PREPARATION_BODY_BYTES, PreparationCall};
 use crate::lifecycle::{CREATE_OBSERVATION_BODY_BYTES, CenterPeerRegistration, REQUEST_BODY_BYTES};
 use http_body_util::Collected;
@@ -30,6 +31,7 @@ pub(super) enum Call {
     ActivateRestore,
     HistoricalPrepare,
     CheckpointRetirement,
+    BranchResumeCleanup,
     CheckpointPreparation,
 }
 
@@ -43,6 +45,7 @@ impl Call {
             Self::HistoricalPrepare => HISTORICAL_PREPARE_BYTES,
             Self::BranchControl => BRANCH_CONTROL_BODY_BYTES,
             Self::CheckpointRetirement => crate::checkpoint_retirement::BODY_BYTES,
+            Self::BranchResumeCleanup => crate::branch_resume_cleanup::BODY_BYTES,
             Self::CheckpointPreparation => PREPARATION_BODY_BYTES,
             Self::Validation => crate::template::VALIDATION_REQUEST_BODY_BYTES,
             Self::RenewalConfirm => sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_BODY_BYTES,
@@ -97,6 +100,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     if matches!(call, Call::CheckpointRetirement) {
         return checkpoint_retirement(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::BranchResumeCleanup) {
+        return branch_resume_cleanup(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::CheckpointPreparation) {
         return checkpoint_preparation(&body.to_bytes(), context, handler).await;
@@ -303,6 +309,28 @@ async fn checkpoint_retirement<H: LifecycleReceiver>(
                 .is_none_or(|value| value.retirement == permit) =>
         {
             json_response(&receipt, BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn branch_resume_cleanup<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    let Ok(work) = serde_json::from_slice::<BranchResumeCleanup>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if work.resume.validate(&context).is_err() {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.branch_resume_cleanup(work.clone(), context).await {
+        Ok(reply) if reply.as_ref().is_none_or(|receipt| receipt.cleanup == work) => {
+            json_response(&reply, crate::branch_resume_cleanup::BODY_BYTES)
         }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {

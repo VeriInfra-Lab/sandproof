@@ -2,6 +2,7 @@ use crate::cache::{
     CACHE_PATH, CACHE_REQUEST_BYTES, CACHE_RESPONSE_BYTES, CacheAvailability, CacheReceiver,
     CacheRequest,
 };
+use sandproof_controller_service::application::branching::{BranchResumeCleanup, BranchResumeCleanupReceipt};
 use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
 use crate::checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement};
 use crate::status::{
@@ -125,6 +126,16 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
                 .await
                 .map(|reply| reply.map(sandproof_protocol::checkpoint::host::SaveOutcome::Adopted))
         }
+    }
+
+    /// Reconfirm an already recorded appended close on the original restored target.
+    fn branch_resume_cleanup(
+        &self,
+        _work: BranchResumeCleanup,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<Option<BranchResumeCleanupReceipt>, ReceiveError>> + Send
+    {
+        std::future::ready(Err(ReceiveError::Unavailable))
     }
 
     /// The original prepare declaration and read-only reconciliation are private.
@@ -430,6 +441,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
             || request.uri().path() == crate::checkpoint_retirement::PATH
+            || request.uri().path() == crate::branch_resume_cleanup::PATH
             || request.uri().path() == crate::checkpoint_preparation::PATH
             || request.uri().path() == crate::checkpoint_restore::PHASE_PATH
             || request.uri().path() == crate::checkpoint_restore::PATH
@@ -471,6 +483,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 lifecycle::Call::ActivateRestore
             } else if request.uri().path() == crate::checkpoint_retirement::PATH {
                 lifecycle::Call::CheckpointRetirement
+            } else if request.uri().path() == crate::branch_resume_cleanup::PATH {
+                lifecycle::Call::BranchResumeCleanup
             } else if request.uri().path() == crate::checkpoint_preparation::PATH {
                 lifecycle::Call::CheckpointPreparation
             } else if request.uri().path() == BRANCH_CONTROL_PATH {

@@ -359,6 +359,29 @@ impl LifecycleReceiver for RegisteredHost {
             })
     }
 
+    async fn branch_resume_cleanup(
+        &self,
+        work: sandproof_controller_service::application::branching::BranchResumeCleanup,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_controller_service::application::branching::BranchResumeCleanupReceipt>,
+        ReceiveError,
+    > {
+        self.facade
+            .lifecycle()
+            .drive_branch_resume_cleanup(work, context)
+            .await
+            .map_err(|error| match error {
+                sandproof_controller_service::application::ApplicationError::Conflict => {
+                    ReceiveError::Conflict
+                }
+                sandproof_controller_service::application::ApplicationError::QuotaExceeded => {
+                    ReceiveError::Capacity
+                }
+                _ => ReceiveError::Unavailable,
+            })
+    }
+
     async fn checkpoint_preparation(
         &self,
         call: sandproof_internal::checkpoint_preparation::PreparationCall,

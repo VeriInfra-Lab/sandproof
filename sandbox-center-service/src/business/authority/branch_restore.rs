@@ -166,6 +166,31 @@ impl SharedBusinessAuthority {
         Ok(frozen.install.as_ref().ok_or(PortError::NotFound)?.work())
     }
 
+    /// Drive one pending close against the host registered for the original Resume.
+    ///
+    /// # Errors
+    /// An unreadable host result or unknown authority leaves the same close pending.
+    pub async fn drive_registered_branch_resume_cleanup(
+        &self,
+        hosts: &crate::transport::RegisteredHosts,
+        resume: &AcceptedLifecycleIntent,
+    ) -> Result<bool, PortError> {
+        let node = &resume.request.binding.node;
+        let Some(work) = self.branch_resume_cleanup_work(node, resume)?.into_iter().next() else {
+            return Ok(false);
+        };
+        let Some(receipt) = hosts
+            .client(node)?
+            .branch_resume_cleanup(&work)
+            .await
+            .map_err(|_| PortError::OutcomeUnknown)?
+        else {
+            return Ok(false);
+        };
+        self.confirm_branch_resume_cleanup(node, &receipt)?;
+        Ok(true)
+    }
+
     /// Settle only the original appended close, once the new generation has
     /// given positive evidence of actual removal.
     ///
