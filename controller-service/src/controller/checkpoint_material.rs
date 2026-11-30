@@ -1,9 +1,11 @@
 //! Private training checkpoint materials in the original host journal.
 mod capture;
 mod files;
+mod history;
 mod ownership;
 mod preparation;
 mod restore_fence;
+pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
@@ -543,7 +545,9 @@ impl ControllerJournal {
     pub fn upgrade_checkpoint_preparations(&mut self, root: &Path) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
+        tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(FAILED_SQL)?;
+        tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
         tx.commit()
@@ -572,12 +576,14 @@ impl ControllerJournal {
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
             tx.execute_batch(FAILED_SQL)?;
+            tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
             restore_fence::configure(&tx)?;
             return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(FAILED_SQL)?;
+        tx.execute_batch(history::SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
@@ -607,6 +613,7 @@ impl ControllerJournal {
         if let Some(saved) = load_exact(&tx, plan)? {
             return Ok(HostCheckpointMaterialReservation::Existing(saved.status()));
         }
+        history::require_open(&tx, &plan.operation)?;
         super::lifecycle_inbox::require_checkpoint_work_compatible(
             &tx,
             &plan.source.node,

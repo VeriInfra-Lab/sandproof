@@ -743,6 +743,85 @@ fn source_space_error_keeps_original_reservation() {
 }
 
 #[test]
+fn closed_public_windows_retire_terminal_history_and_keep_unknown_work() {
+    let (fixture, mut journal) = Fixture::new(2);
+    let pending = plan("pending", 32);
+    journal
+        .reserve_checkpoint_materials(&fixture.material, &pending)
+        .unwrap();
+    for cycle in 0..20 {
+        let mut checkpoint = plan(&format!("closed-{cycle}"), 1);
+        checkpoint.operation.window = (pending.operation.window.get() + 2 * cycle)
+            .try_into()
+            .unwrap();
+        let adoption = fixture.save(&mut journal, &checkpoint);
+        let work = material_work(&adoption, 2);
+        journal
+            .with_checkpoint_reader(&fixture.material, &work, |_| Ok(()))
+            .unwrap();
+        journal
+            .finish_checkpoint_reader(&fixture.material, &work)
+            .unwrap();
+        let permit = material_retirement(&adoption, 3);
+        let receipt = journal
+            .retire_checkpoint_materials(&fixture.material, &permit, 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            journal
+                .retire_checkpoint_materials(&fixture.material, &permit, 50)
+                .unwrap(),
+            Some(receipt)
+        );
+        let retirement = CheckpointHistoryRetirement {
+            node: checkpoint.source.node.clone(),
+            owner: checkpoint.operation.owner.clone(),
+            closed_through: checkpoint.operation.window,
+            operations: vec![
+                work.operation.clone(),
+                checkpoint.operation.clone(),
+                pending.operation.clone(),
+            ],
+        };
+        assert_eq!(
+            journal
+                .retire_checkpoint_history(&fixture.material, &retirement)
+                .unwrap(),
+            2
+        );
+        drop(journal);
+        journal = fixture.reopen();
+        assert_eq!(
+            journal
+                .retire_checkpoint_history(&fixture.material, &retirement)
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            journal.reserve_checkpoint_materials(&fixture.material, &checkpoint),
+            Err(JournalError::ObsoleteReceipt)
+        ));
+        assert_eq!(
+            journal
+                .checkpoint_material_status(&fixture.material, &pending)
+                .unwrap(),
+            Some(HostCheckpointMaterialStatus::Reserved)
+        );
+        let (material, readers): (u32, u32) = journal
+            .journal
+            .connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM host_checkpoint_material),
+                    (SELECT count(*) FROM host_checkpoint_material_reader)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((material, readers), (1, 0));
+    }
+}
+
+#[test]
 fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
@@ -1167,9 +1246,7 @@ fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
 fn preparation_claim_failure_rolls_back_the_original_reader() {
     let (fixture, mut journal) = Fixture::new(1);
     let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
-    let (mut original, carrier, process) =
-        preparation_fixture(&saved, vec![digest(b"restore plan")]);
-    original.domain = CheckpointPreparationDomain::Restore;
+    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
     let reader = &original.reader;
     let binding = PreparationBinding {
         original: &original,
@@ -1224,9 +1301,15 @@ fn preparation_claim_failure_rolls_back_the_original_reader() {
 fn known_material_library_upgrades_in_place_and_fails_closed_on_missing_installed_table() {
     let (fixture, mut journal) = Fixture::new(2);
     let adoption = fixture.save(&mut journal, &plan("checkpoint-a", 1));
-    journal.journal.connection.execute_batch(
-        "DROP TABLE host_checkpoint_preparation_format; DROP TABLE host_checkpoint_preparation;",
-    ).unwrap();
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "DROP TABLE host_checkpoint_preparation_dispatch;
+         DROP TABLE host_checkpoint_preparation_format;
+         DROP TABLE host_checkpoint_preparation;",
+        )
+        .unwrap();
     drop(journal);
 
     let mut journal = fixture.reopen();
@@ -1274,7 +1357,7 @@ fn known_material_library_upgrades_in_place_and_fails_closed_on_missing_installe
     journal
         .journal
         .connection
-        .execute_batch("DROP TABLE host_checkpoint_preparation")
+        .execute_batch("DROP TABLE host_checkpoint_preparation_dispatch; DROP TABLE host_checkpoint_preparation")
         .unwrap();
     assert!(matches!(
         journal.upgrade_checkpoint_preparations(&fixture.material),
@@ -1289,7 +1372,9 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
 
     let (fixture, mut journal) = Fixture::new(1);
     let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
-    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    let (mut original, carrier, process) =
+        preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    original.domain = CheckpointPreparationDomain::Restore;
     let binding = PreparationBinding {
         original: &original,
         carrier: &carrier,

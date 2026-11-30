@@ -152,6 +152,7 @@ impl ControllerJournal {
             };
         }
         require_not_failed(&tx, &operation)?;
+        super::history::require_open(&tx, &intent.operation)?;
         if load(&tx, "operation=?1", [&operation])?.is_some() {
             return Err(JournalError::Conflict);
         }

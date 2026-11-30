@@ -276,6 +276,7 @@ pub(super) fn pin_reader(
         Some(false) => false,
         Some(true) => return Err(JournalError::Conflict),
         None => {
+            super::history::require_open(tx, &work.operation)?;
             super::super::lifecycle_inbox::require_checkpoint_work_compatible(
                 tx,
                 &work.node,

@@ -426,6 +426,8 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 Restore/Fork 按原候选序号和私有计划摘要提交 Prepare 许可。旧库已有未知记录没有新许可；
 Restore 还要在原 carrier gate 内核对 C 围栏和排空。上述实际文件系统、SQL 联动及来宾发送
 边界未抽取，既有局部模型和旧候选的 KVM 结果不能作为这次修改的证明。
+终态历史缩减依赖原中心确认关闭的公开请求窗口及其准确释放键。宿主按原窗口拒绝再接管，
+保留未确认阶段和仍关闭的原 C 围栏。中心窗口发布、清理调度及该事务的形式对应仍待验收。
 
 #1184 的 [HistoricalFork](../SandboxModel/BranchCheckpoint/HistoricalFork.lean)
 保持以原候选回执为前提的局部义务。注册宿主叠加候选以实际 Redis、SQLite 和原

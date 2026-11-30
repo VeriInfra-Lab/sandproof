@@ -63,7 +63,8 @@ pub use models::*;
 
 #[cfg(all(feature = "durable", unix))]
 pub use crate::controller::{
-    CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
+    CheckpointHistoryRetirement, CheckpointPreparation, CheckpointPreparationDomain,
+    CheckpointPreparationStatus,
 };
 #[cfg(all(feature = "durable", unix))]
 pub use coordinator::checkpoint_preparation::{

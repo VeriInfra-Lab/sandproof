@@ -13,6 +13,24 @@ use sandproof_protocol::{
 use std::{io::Read, path::Path};
 
 impl<H: ControllerHost> ControllerApplication<H> {
+    /// Retire terminal replay rows after the registered center closes its
+    /// public request windows and explicitly releases the exact listed keys.
+    ///
+    /// # Errors
+    /// Rejects another node, owner, regressing window, or inconsistent store.
+    pub fn retire_checkpoint_history(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        retirement: &crate::application::CheckpointHistoryRetirement,
+    ) -> Result<usize, ApplicationError> {
+        self.with_checkpoint_journal(context, &retirement.node, |journal| {
+            journal
+                .retire_checkpoint_history(root, retirement)
+                .map_err(map_journal)
+        })
+    }
+
     fn with_checkpoint_journal<T>(
         &self,
         context: &AuthenticatedCenterContext,

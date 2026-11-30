@@ -57,12 +57,12 @@ pub use checkpoint::{
 };
 #[cfg(unix)]
 pub use checkpoint_material::{
-    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
-    CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
-    CheckpointMaterialWork, CheckpointPreparation, CheckpointPreparationDomain,
-    CheckpointPreparationStatus, CheckpointReadMaterial, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    CheckpointHistoryRetirement, CheckpointMaterialBinding, CheckpointMaterialFile,
+    CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialSource,
+    CheckpointMaterialTarget, CheckpointMaterialWork, CheckpointPreparation,
+    CheckpointPreparationDomain, CheckpointPreparationStatus, CheckpointReadMaterial,
+    HostCheckpointAdoption, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 #[cfg(unix)]
 pub(crate) use checkpoint_material::{PreparationBinding, RestoreFenceStatus};

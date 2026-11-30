@@ -6,7 +6,8 @@ use crate::{
     application::HostBranchParent,
     capture::SourceProcessIdentity,
     controller::{
-        CheckpointPreparation, CheckpointPreparationStatus, PreparationBinding, RestoreFenceStatus,
+        CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
+        PreparationBinding, RestoreFenceStatus,
     },
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
@@ -47,7 +48,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .destination
             .as_ref()
             .ok_or(ApplicationError::Conflict)?;
-        if destination.node != work.node
+        if original.domain != CheckpointPreparationDomain::Restore
+            || destination.node != work.node
             || destination.operation.owner != work.operation.owner
             || destination.operation.deployment != work.operation.deployment
             || destination.operation == work.operation

@@ -6,6 +6,7 @@ use sandproof_controller_service::{
     CheckpointMaterialRetired, CheckpointMaterialRetirement, CheckpointMaterialTarget,
     CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
     HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    application::CheckpointHistoryRetirement,
 };
 use sandproof_protocol::{
     checkpoint::{TargetId, host::ForkReadIntent},
@@ -14,6 +15,23 @@ use sandproof_protocol::{
 use std::{io::Read, path::PathBuf};
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    /// Apply the original center's bounded terminal history retirement.
+    ///
+    /// # Errors
+    /// Preserves original responsibility on a mismatched window or store fault.
+    pub async fn retire_checkpoint_history(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        retirement: CheckpointHistoryRetirement,
+    ) -> Result<usize, ApplicationError> {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.retire_checkpoint_history(&context, &root, &retirement)
+        })
+        .await
+    }
+
     /// Admit the authenticated capture before its first guest dispatch.
     ///
     /// # Errors
