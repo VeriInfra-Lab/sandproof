@@ -1,9 +1,15 @@
-use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
+use super::{
+    ApplicationError, ControllerApplication, ControllerHost,
+    checkpoint_restore_control::require_original_restore_drain, map_journal,
+};
 use crate::{
     CheckpointReadMaterial, JournalError,
     application::HostBranchParent,
     capture::SourceProcessIdentity,
-    controller::{CheckpointPreparation, CheckpointPreparationStatus, PreparationBinding},
+    controller::{
+        CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
+        PreparationBinding, RestoreFenceStatus,
+    },
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
 use std::path::Path;
@@ -16,11 +22,13 @@ pub enum CheckpointPreparationAction {
     Read,
 }
 
-/// The guest adapter owns the original command and reply validation. Only a
-/// newly committed claim can receive readers and actually send a prepare.
+type PreparePermit<'a> = &'a mut dyn FnMut(usize, &ContentDigest) -> Result<bool, JournalError>;
+
+/// The original guest adapter verifies import before requesting its one-time
+/// prepare permit. Observe never restarts import or reopens material files.
 pub enum CheckpointPreparationIo<'a> {
-    Prepare(&'a mut [CheckpointReadMaterial]),
-    Observe(&'a [Option<ContentDigest>]),
+    Prepare(&'a mut [CheckpointReadMaterial], PreparePermit<'a>),
+    Observe(&'a [Option<ContentDigest>], PreparePermit<'a>),
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
@@ -40,8 +48,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// Resolve the original live carrier under the management lock and retain
     /// its native helper gate across prepare or read-only observation.
     ///
-    /// An absent Read/Observe has no side effect. Retrying Prepare just reads
-    /// that claim, including when the effect or a prior commit was ambiguous.
+    /// An absent Read/Observe has no side effect. An existing original claim
+    /// may proceed from an exact import only if it never granted Prepare.
     ///
     /// # Errors
     /// Rejects foreign work, stale carrier/process, changed plans, storage
@@ -109,6 +117,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .acquire_data_gate(carrier.sandbox(), carrier.vm(), carrier.generation())?
             .ok_or(ApplicationError::Busy)?;
+        if original.domain == CheckpointPreparationDomain::Restore {
+            if inner
+                .journal
+                .bind_checkpoint_restore_fence(root, &binding, None)
+                .map_err(map_journal)?
+                != RestoreFenceStatus::Closed
+            {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            require_original_restore_drain(&inner, &carrier)?;
+        }
         let driver = connect(&inner.host, &carrier, &process)?;
         let generation = carrier.generation();
         let observed = match (&status, action) {
@@ -117,16 +136,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .journal
                     .claim_checkpoint_preparation(root, &binding)
                     .map_err(map_journal)?;
-                inner
+                let mut materials = inner
                     .journal
-                    .with_checkpoint_reader(root, work, |materials| {
-                        guest(
-                            &driver,
-                            generation,
-                            CheckpointPreparationIo::Prepare(materials),
-                        )
-                    })
-                    .map_err(map_journal)?
+                    .open_checkpoint_reader(root, work)
+                    .map_err(map_journal)?;
+                let mut permit = |ordinal, plan: &ContentDigest| {
+                    inner
+                        .journal
+                        .permit_checkpoint_prepare(&binding, ordinal, plan)
+                };
+                guest(
+                    &driver,
+                    generation,
+                    CheckpointPreparationIo::Prepare(&mut materials, &mut permit),
+                )
+                .map_err(map_journal)?
             }
             (
                 CheckpointPreparationStatus::Unknown(evidence),
@@ -136,10 +160,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .journal
                     .require_checkpoint_preparation_reader(work)
                     .map_err(map_journal)?;
+                let mut permit = |ordinal, plan: &ContentDigest| {
+                    inner
+                        .journal
+                        .permit_checkpoint_prepare(&binding, ordinal, plan)
+                };
                 guest(
                     &driver,
                     generation,
-                    CheckpointPreparationIo::Observe(evidence),
+                    CheckpointPreparationIo::Observe(evidence, &mut permit),
                 )
                 .map_err(map_journal)?
             }

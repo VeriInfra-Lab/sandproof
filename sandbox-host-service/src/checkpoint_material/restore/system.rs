@@ -1,12 +1,10 @@
-use super::{
-    ApplicationError, ControllerHost, HostLifecycle, RestoreGuestIdentity, RestoreGuestPlan,
-    RestoreGuestTransport,
-};
+use super::{RestoreGuestIdentity, RestoreGuestPlan, RestoreGuestTransport};
+use crate::{ApplicationError, ControllerHost, HostLifecycle};
 use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, JournalError,
     application::{
-        CheckpointPreparation, CheckpointPreparationIo, CheckpointPreparationStatus,
-        CheckpointRestoreIngress, HostBranchParent,
+        CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationIo,
+        CheckpointPreparationStatus, CheckpointRestoreIngress, HostBranchParent,
     },
     capture::SourceProcessIdentity,
 };
@@ -75,6 +73,7 @@ impl RegisteredRestorePlan {
             guest,
             dispatch: original.clone(),
             preparation: CheckpointPreparation {
+                domain: CheckpointPreparationDomain::Restore,
                 reader,
                 original_prepare: original.original_prepare,
                 runtime_id: runtime,
@@ -146,21 +145,39 @@ impl RegisteredRestorePlan {
         if generation != self.preparation.runtime_generation.get() {
             return Err(JournalError::Conflict);
         }
-        let fact = match io {
-            CheckpointPreparationIo::Prepare(materials) => {
-                self.guest.prepare_from_materials(materials, guest)?
+        let (imported, prior, permit) = match io {
+            CheckpointPreparationIo::Prepare(materials, permit) => {
+                self.guest.import_materials(materials, guest)?;
+                (true, None, permit)
             }
-            CheckpointPreparationIo::Observe([prior]) => {
-                let fact = self.guest.observe(progress, guest)?;
-                if let (Some(expected), Some(actual)) = (prior, &fact)
-                    && *expected != actual.prepared
-                {
-                    return Err(JournalError::ConflictingReceipt);
-                }
-                fact
+            CheckpointPreparationIo::Observe([prior], permit) => {
+                let imported = if prior.is_none() {
+                    guest
+                        .exchange(&self.guest.request("checkpoint_material_observe")?)
+                        .and_then(|response| {
+                            super::verify_guest_import(&response, &self.guest.wire)
+                        })
+                        .is_ok()
+                } else {
+                    false
+                };
+                (imported, *prior, permit)
             }
-            CheckpointPreparationIo::Observe(_) => return Err(JournalError::InvalidHostEvidence),
+            CheckpointPreparationIo::Observe(_, _) => {
+                return Err(JournalError::InvalidHostEvidence);
+            }
         };
+        let fact = if imported && permit(0, &self.preparation.candidate_plans[0])? {
+            self.guest
+                .prepared(&guest.exchange(&self.guest.request("checkpoint_prepare")?)?)?
+        } else {
+            self.guest.observe(progress, guest)?
+        };
+        if let (Some(expected), Some(actual)) = (prior, &fact)
+            && expected != actual.prepared
+        {
+            return Err(JournalError::ConflictingReceipt);
+        }
         Ok(vec![fact.map(|fact| fact.prepared)])
     }
 }

@@ -17,11 +17,27 @@ const REGISTRATION_TABLE: &str = "host_checkpoint_preparation_format";
 const REGISTRATION_SQL: &str = "CREATE TABLE host_checkpoint_preparation_format (
     id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=1)
 )";
+const DISPATCH_TABLE: &str = "host_checkpoint_preparation_dispatch";
+const DISPATCH_SQL: &str = "CREATE TABLE host_checkpoint_preparation_dispatch (
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_preparation(operation),
+    sent BLOB NOT NULL CHECK(length(sent) BETWEEN 1 AND 64)
+)";
+
+/// The authenticated domain entry that owns the original private plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointPreparationDomain {
+    Fork,
+    Restore,
+}
 
 /// A protected dispatcher projects the original accepted work, its complete
 /// immutable allocation and the exact ordered private guest plans into this binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CheckpointPreparation {
+    // The existing private plan digest already binds the guest plan kind.
+    // Keep the original serialized row identical across the upgrade.
+    #[serde(skip)]
+    pub domain: CheckpointPreparationDomain,
     pub reader: CheckpointMaterialWork,
     /// Digest of the immutable accepted key, inputs and allocation before dispatch.
     pub original_prepare: ContentDigest,
@@ -109,8 +125,12 @@ fn registration(connection: &Connection) -> Result<bool, JournalError> {
 // Called only with the exact original material schema and root pinned by the
 // same writer transaction. Older, unknown schemas are rejected before here.
 pub(super) fn install(tx: &WorldTransaction<'_>) -> Result<bool, JournalError> {
+    let dispatch_installed = has_schema(tx, DISPATCH_TABLE, DISPATCH_SQL)?;
     if registration(tx)? {
-        return Ok(false);
+        if !dispatch_installed {
+            tx.execute_batch(DISPATCH_SQL)?;
+        }
+        return Ok(!dispatch_installed);
     }
     if !has_schema(tx, TABLE, SQL)? {
         tx.execute_batch(SQL)?;
@@ -120,6 +140,9 @@ pub(super) fn install(tx: &WorldTransaction<'_>) -> Result<bool, JournalError> {
         "INSERT INTO host_checkpoint_preparation_format VALUES(1,1)",
         [],
     )?;
+    if !dispatch_installed {
+        tx.execute_batch(DISPATCH_SQL)?;
+    }
     Ok(true)
 }
 
@@ -197,9 +220,13 @@ impl ControllerJournal {
         let (operation, original) = binding.key_and_bytes()?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         require_schema(&tx)?;
+        let restore = binding.original.domain == CheckpointPreparationDomain::Restore;
+        if restore && !super::restore_fence::matches_bound_reader(&tx, &operation, &original)? {
+            return Err(JournalError::Conflict);
+        }
         // Atomic with the claim. An uncertain commit never grants dispatch.
         let (_, _, inserted) = ownership::pin_reader(&tx, root, &binding.original.reader)?;
-        if !inserted && !super::restore_fence::matches_bound_reader(&tx, &operation, &original)? {
+        if inserted == restore {
             return Err(JournalError::Conflict);
         }
         tx.execute(
@@ -210,7 +237,63 @@ impl ControllerJournal {
                 vec![0_u8; binding.original.candidate_plans.len() * 32]
             ],
         )?;
+        tx.execute(
+            "INSERT INTO host_checkpoint_preparation_dispatch(operation,sent) VALUES(?1,?2)",
+            params![
+                operation,
+                vec![0_u8; binding.original.candidate_plans.len()]
+            ],
+        )?;
         tx.commit()
+    }
+
+    // The adapter calls this only after seeing the exact guest import ACK or
+    // a positive read-back. Commit before giving permission to write Prepare.
+    // An older claim has no dispatch row and can only be observed.
+    pub(crate) fn permit_checkpoint_prepare(
+        &mut self,
+        binding: &PreparationBinding<'_>,
+        ordinal: usize,
+        plan: &ContentDigest,
+    ) -> Result<bool, JournalError> {
+        let count = binding.original.candidate_plans.len();
+        let (operation, original) = binding.key_and_bytes()?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let evidence = load(&tx, &operation, &original, count)?.ok_or(JournalError::Conflict)?;
+        let start = ordinal.checked_mul(32).ok_or(JournalError::Conflict)?;
+        if binding.original.candidate_plans.get(ordinal) != Some(plan)
+            || ownership::reader(&tx, &binding.original.reader)? != Some(false)
+        {
+            return Err(JournalError::Conflict);
+        }
+        if binding.original.domain == CheckpointPreparationDomain::Restore
+            && !super::restore_fence::matches_bound_reader(&tx, &operation, &original)?
+        {
+            return Err(JournalError::Conflict);
+        }
+        let sent: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT sent FROM host_checkpoint_preparation_dispatch WHERE operation=?1",
+                [&operation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(mut sent) = sent else {
+            return Ok(false);
+        };
+        if sent.len() != count || sent.iter().any(|flag| *flag > 1) {
+            return Err(JournalError::CorruptStore);
+        }
+        if sent[ordinal] == 1 || evidence[start..start + 32] != [0; 32] {
+            return Ok(false);
+        }
+        sent[ordinal] = 1;
+        tx.execute(
+            "UPDATE host_checkpoint_preparation_dispatch SET sent=?2 WHERE operation=?1",
+            params![operation, sent],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn require_checkpoint_preparation_reader(

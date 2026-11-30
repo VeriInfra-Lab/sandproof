@@ -6,7 +6,8 @@ use crate::{
     application::HostBranchParent,
     capture::SourceProcessIdentity,
     controller::{
-        CheckpointPreparation, CheckpointPreparationStatus, PreparationBinding, RestoreFenceStatus,
+        CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
+        PreparationBinding, RestoreFenceStatus,
     },
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
@@ -47,7 +48,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .destination
             .as_ref()
             .ok_or(ApplicationError::Conflict)?;
-        if destination.node != work.node
+        if original.domain != CheckpointPreparationDomain::Restore
+            || destination.node != work.node
             || destination.operation.owner != work.operation.owner
             || destination.operation.deployment != work.operation.deployment
             || destination.operation == work.operation
@@ -116,25 +118,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             if fence != RestoreFenceStatus::Closed {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            revoke_original_routes(&inner, carrier.sandbox());
-            if inner
-                .original_data_drains
-                .get(&carrier.sandbox().0)
-                .is_some_and(|drain| !drain.routes_dropped())
-            {
-                return Err(ApplicationError::Busy);
-            }
-            let slot = inner
-                .journal
-                .host_slot_context(carrier.sandbox())
-                .map_err(map_journal)?
-                .ok_or(ApplicationError::OutcomeUnknown)?;
-            if slot.binding.vm != carrier.vm() || slot.binding.generation != carrier.generation() {
-                return Err(ApplicationError::OutcomeUnknown);
-            }
-            if !inner.host.restore_original_data_drained(&slot)? {
-                return Err(ApplicationError::Busy);
-            }
+            require_original_restore_drain(&inner, &carrier)?;
         }
         let observed = apply(&driver, prior).map_err(map_journal)?;
         connect(&inner.host, &carrier, &process)?;
@@ -146,6 +130,32 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         Ok(observed)
     }
+}
+
+pub(super) fn require_original_restore_drain<H: ControllerHost>(
+    inner: &Inner<H>,
+    carrier: &HostBranchParent,
+) -> Result<(), ApplicationError> {
+    revoke_original_routes(inner, carrier.sandbox());
+    if inner
+        .original_data_drains
+        .get(&carrier.sandbox().0)
+        .is_some_and(|drain| !drain.routes_dropped())
+    {
+        return Err(ApplicationError::Busy);
+    }
+    let slot = inner
+        .journal
+        .host_slot_context(carrier.sandbox())
+        .map_err(map_journal)?
+        .ok_or(ApplicationError::OutcomeUnknown)?;
+    if slot.binding.vm != carrier.vm() || slot.binding.generation != carrier.generation() {
+        return Err(ApplicationError::OutcomeUnknown);
+    }
+    if !inner.host.restore_original_data_drained(&slot)? {
+        return Err(ApplicationError::Busy);
+    }
+    Ok(())
 }
 
 // Restore owns only the source listener; lifecycle stop also revokes branches.

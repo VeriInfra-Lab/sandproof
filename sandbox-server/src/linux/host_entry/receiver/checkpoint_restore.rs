@@ -193,14 +193,6 @@ impl RegisteredHost {
         original
             .require_preparation(&progress)
             .map_err(|_| ApplicationError::Conflict)?;
-        self.restore_control(
-            context.clone(),
-            root.clone(),
-            original.clone(),
-            CheckpointRestoreIngress::Drained,
-            |_, _, _| Ok(()),
-        )
-        .await?;
         let callback_plan = original.clone();
         let confirmed = self
             .checkpoint_preparation(

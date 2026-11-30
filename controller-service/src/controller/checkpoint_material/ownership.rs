@@ -276,6 +276,7 @@ pub(super) fn pin_reader(
         Some(false) => false,
         Some(true) => return Err(JournalError::Conflict),
         None => {
+            super::history::require_open(tx, &work.operation)?;
             super::super::lifecycle_inbox::require_checkpoint_work_compatible(
                 tx,
                 &work.node,
@@ -288,7 +289,7 @@ pub(super) fn pin_reader(
                 return Err(JournalError::Conflict);
             }
             let count: i64 = tx.query_row(
-                "SELECT count(*) FROM host_checkpoint_material_reader",
+                "SELECT count(*) FROM host_checkpoint_material_reader WHERE finished=0",
                 [],
                 |r| r.get(0),
             )?;
@@ -336,6 +337,15 @@ impl ControllerJournal {
         work: &CheckpointMaterialWork,
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
+        let mut material = self.open_checkpoint_reader(root, work)?;
+        transfer(&mut material)
+    }
+
+    pub(crate) fn open_checkpoint_reader(
+        &mut self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<Vec<CheckpointReadMaterial>, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let (limits, saved, inserted) = pin_reader(&tx, root, work)?;
         if inserted {
@@ -343,13 +353,12 @@ impl ControllerJournal {
         } else {
             drop(tx);
         }
-        let mut material = read_graph(
+        read_graph(
             &self.journal.connection,
             root,
             saved,
             limits.max_checkpoints,
-        )?;
-        transfer(&mut material)
+        )
     }
 
     /// Called by the trusted driver only after the original destination has

@@ -6,7 +6,7 @@ use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial, JournalError,
     application::{
         ApplicationError, CheckpointPreparation, CheckpointPreparationAction,
-        CheckpointPreparationIo, CheckpointPreparationStatus,
+        CheckpointPreparationDomain, CheckpointPreparationIo, CheckpointPreparationStatus,
     },
 };
 use sandproof_host_service::checkpoint_material::{
@@ -37,6 +37,10 @@ impl RegisteredHost {
         call: PreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<PreparationReply, ReceiveError> {
+        // Dispatch and advancement belong to the original Restore/Fork domain routes.
+        if call.action != PreparationAction::Read {
+            return Err(ReceiveError::Unavailable);
+        }
         let config = self
             .checkpoint_preparation
             .as_ref()
@@ -58,6 +62,14 @@ impl RegisteredHost {
             })
             .collect::<Result<_, ReceiveError>>()?;
         let plan = CheckpointPreparation {
+            domain: match original.kind {
+                sandproof_internal::checkpoint_preparation::PreparationKind::Fork => {
+                    CheckpointPreparationDomain::Fork
+                }
+                sandproof_internal::checkpoint_preparation::PreparationKind::Restore => {
+                    CheckpointPreparationDomain::Restore
+                }
+            },
             reader: CheckpointMaterialWork {
                 operation: original.operation.clone(),
                 node: original.carrier.node.clone(),
@@ -73,19 +85,13 @@ impl RegisteredHost {
             runtime_generation: original.runtime_generation,
             candidate_plans,
         };
-        let timeout = Duration::from_millis(config.stream_timeout_ms.get());
-        let action = match call.action {
-            PreparationAction::Prepare => CheckpointPreparationAction::Prepare,
-            PreparationAction::Observe => CheckpointPreparationAction::Observe,
-            PreparationAction::Read => CheckpointPreparationAction::Read,
-        };
         let result = self
             .checkpoint_preparation(
                 context,
                 config.root.clone(),
                 plan,
-                action,
-                move |driver, _, permission| run_candidates(driver, &plans, timeout, permission),
+                CheckpointPreparationAction::Read,
+                |_, _, _| Err(JournalError::Conflict),
             )
             .await
             .map_err(|error| match error {
@@ -131,6 +137,7 @@ impl RegisteredHost {
             })
             .collect::<Result<_, ReceiveError>>()?;
         let original = CheckpointPreparation {
+            domain: CheckpointPreparationDomain::Fork,
             reader: historical_fork_reader_work(&call.material)
                 .map_err(|_| ReceiveError::Conflict)?,
             original_prepare: call.original_prepare,
@@ -228,26 +235,30 @@ fn run_historical_candidates(
     claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
     failure: &Mutex<Option<HistoricalPrepareResult>>,
 ) -> Result<Vec<Option<ContentDigest>>, JournalError> {
-    let mut source = match permission {
-        CheckpointPreparationIo::Prepare(materials) => Some(
-            sandproof_host_service::checkpoint_material::checked_fork_material(materials, claim)?,
+    let (mut source, permit) = match permission {
+        CheckpointPreparationIo::Prepare(materials, permit) => (
+            Some(
+                sandproof_host_service::checkpoint_material::checked_fork_material(
+                    materials, claim,
+                )?,
+            ),
+            permit,
         ),
-        CheckpointPreparationIo::Observe(_) => None,
+        CheckpointPreparationIo::Observe(_, permit) => (None, permit),
     };
     let deadline = Instant::now() + timeout;
     let mut evidence = vec![None; plans.len()];
     for (ordinal, plan) in plans.iter().enumerate() {
-        let command = if let Some(material) = source.as_deref_mut() {
-            if remaining(deadline)
+        let imported = if let Some(material) = source.as_deref_mut() {
+            remaining(deadline)
                 .and_then(|time| import(guest, material, plan, time))
                 .is_ok()
-            {
-                "checkpoint_prepare"
-            } else {
-                // An exact refusal persisted by the receiver is recoverable
-                // after an import loses its transport acknowledgement.
-                "checkpoint_observe"
-            }
+        } else {
+            observe_import(guest, plan, deadline).is_ok()
+        };
+        let hash = ContentDigest::from_sha256(Sha256::digest(serde_json::to_vec(plan)?).into());
+        let command = if imported && permit(ordinal, &hash)? {
+            "checkpoint_prepare"
         } else {
             "checkpoint_observe"
         };
@@ -264,40 +275,18 @@ fn run_historical_candidates(
     Ok(evidence)
 }
 
-fn run_candidates(
+fn observe_import(
     guest: &NativeBranchControl,
-    plans: &[Value],
-    timeout: Duration,
-    permission: CheckpointPreparationIo<'_>,
-) -> Result<Vec<Option<ContentDigest>>, JournalError> {
-    let deadline = Instant::now() + timeout;
-    match permission {
-        CheckpointPreparationIo::Prepare(materials) => {
-            let [source] = materials else {
-                return Err(JournalError::UnsupportedInput);
-            };
-            Ok(plans
-                .iter()
-                .map(|plan| {
-                    remaining(deadline)
-                        .and_then(|timeout| import(guest, source, plan, timeout))
-                        .and_then(|()| {
-                            candidate_result(guest, plan, "checkpoint_prepare", deadline)
-                        })
-                        .ok()
-                        .flatten()
-                })
-                .collect())
-        }
-        CheckpointPreparationIo::Observe(_) => Ok(plans
-            .iter()
-            .map(|plan| {
-                candidate_result(guest, plan, "checkpoint_observe", deadline)
-                    .ok()
-                    .flatten()
-            })
-            .collect()),
-    }
+    plan: &Value,
+    deadline: Instant,
+) -> Result<(), JournalError> {
+    let request = serde_json::to_vec(&json!({
+        "version":1, "operation":"checkpoint_material_observe", "plan":plan
+    }))?;
+    let reply = guest
+        .exchange_checkpoint(&request, remaining(deadline)?.min(Duration::from_secs(8)))
+        .map_err(|_| JournalError::UnresolvedAction)?;
+    verify_guest_import(&reply, plan)
 }
 
 fn import(
@@ -319,20 +308,6 @@ fn remaining(deadline: Instant) -> Result<Duration, JournalError> {
         .checked_duration_since(Instant::now())
         .filter(|timeout| !timeout.is_zero())
         .ok_or(JournalError::UnresolvedAction)
-}
-
-fn candidate_result(
-    guest: &NativeBranchControl,
-    plan: &Value,
-    command: &'static str,
-    deadline: Instant,
-) -> Result<Option<ContentDigest>, JournalError> {
-    Ok(
-        match candidate_observation(guest, plan, command, deadline)? {
-            CandidateObservation::Prepared(digest) => Some(digest),
-            CandidateObservation::Unavailable(_) | CandidateObservation::Unknown => None,
-        },
-    )
 }
 
 fn candidate_observation(
