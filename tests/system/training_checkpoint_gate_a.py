@@ -9,7 +9,10 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import role_facts
 from _gate_a_save_config import validate_profile, value_or_error as need
