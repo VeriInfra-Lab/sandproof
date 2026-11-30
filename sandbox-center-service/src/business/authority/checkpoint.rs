@@ -216,18 +216,36 @@ impl SharedBusinessAuthority {
         &self,
         operation: &OperationKey,
     ) -> Result<CheckpointPlan, PortError> {
+        self.claim_checkpoint_dispatch_matching(operation, false)
+    }
+
+    pub(crate) fn claim_checkpoint_save_dispatch(
+        &self,
+        operation: &OperationKey,
+    ) -> Result<CheckpointPlan, PortError> {
+        self.claim_checkpoint_dispatch_matching(operation, true)
+    }
+
+    fn claim_checkpoint_dispatch_matching(
+        &self,
+        operation: &OperationKey,
+        save_only: bool,
+    ) -> Result<CheckpointPlan, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let plan = next
+                let record = next
                     .metadata
                     .checkpoints
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(operation))
-                    .ok_or(DecisionError::NotFound)?
-                    .claim()?;
+                    .ok_or(DecisionError::NotFound)?;
+                if save_only && !matches!(record.plan().allocation, Allocation::Save { .. }) {
+                    return Err(DecisionError::Invalid.into());
+                }
+                let plan = record.claim()?;
                 Ok((next, plan))
             })
             .map_err(authority_error)
