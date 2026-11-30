@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import shutil
@@ -150,6 +151,31 @@ def source_matches(source):
             and _workspace_matches(worker, source.merged))
 
 
+def _worker_observation(source, poll):
+    worker = source.worker
+    try:
+        current = worker.current()
+        state = _state(worker.pid) if current else None
+        in_scope = _pids(source.scope) == {worker.pid}
+        if current and not worker.current():
+            current, state = False, None
+    except OSError:
+        current, state, in_scope = None, None, None
+    return {"process": asdict(worker), "current": current, "state": state,
+            "exclusive_cgroup": in_scope, "pidfd_exit_ready": bool(poll.poll(0))}
+
+
+def _require_workspace_tree(source):
+    inventories = ((Path("/proc/self/mountinfo"), source.merged),
+                   (Path(f"/proc/{source.worker.pid}/mountinfo"), Path(WORKSPACE)))
+    for inventory, root in inventories:
+        with inventory.open() as stream:
+            data = stream.read(1024 * 1024 + 1)
+        if (len(data) > 1024 * 1024 or any(
+                line.split(" ", 5)[4].startswith(f"{root}/") for line in data.splitlines())):
+            raise ValueError("nested mounts are outside the checkpoint workspace")
+
+
 def _check_workload_files(process):
     root = process / "root"
     workspace = WORKSPACE + "/"
@@ -222,12 +248,12 @@ def _criu(init, action, images, work, *options, scope=None):
             os.close(fd)
 
 
-def _write_receipt(slot, receipt):
-    with (slot / "complete.new").open("x", encoding="utf-8") as ready:
+def _write_receipt(slot, receipt, name="complete"):
+    with (slot / (name + ".new")).open("x", encoding="utf-8") as ready:
         json.dump(receipt, ready, separators=(",", ":"))
         ready.flush()
         os.fsync(ready.fileno())
-    (slot / "complete.new").rename(slot / "complete")
+    (slot / (name + ".new")).rename(slot / name)
     sync_directory(slot)
     sync_directory(slot.parent)
 
@@ -260,7 +286,8 @@ class LinuxCheckpoint:
     """
 
     def __init__(self, paths, *, capability, capture_boundary, materials, material_mounts,
-                 candidate_scope, candidate_lookup, candidate_retire):
+                 candidate_scope, candidate_lookup, candidate_retire, prove_continuity=None,
+                 capture_mode="stable"):
         self.paths = Path(paths)
         private_directory(self.paths)
         self.capability = capability
@@ -270,6 +297,10 @@ class LinuxCheckpoint:
         self.candidate_scope = candidate_scope
         self.candidate_lookup = candidate_lookup
         self.candidate_retire = candidate_retire
+        if capture_mode not in ("stable", "delta"):
+            raise ValueError("invalid protected capture mode")
+        self.capture_mode = capture_mode
+        self.prove_continuity = prove_continuity
 
     def available(self):
         return self.materials is not None and self.material_mounts is not None and bool(self.capability())
@@ -283,7 +314,7 @@ class LinuxCheckpoint:
     def _capture(self, plan):
         # This profile has one original active upper. Its next upper must be
         # reconciled by the protected template before another capture.
-        if any((slot / "upper").is_dir() for slot in self.paths.iterdir()):
+        if self.capture_mode == "delta" and any((slot / "upper").is_dir() for slot in self.paths.iterdir()):
             raise ValueError("checkpoint source upper requires reconciliation")
         self._capture_once(plan)
 
@@ -301,12 +332,17 @@ class LinuxCheckpoint:
             slot.mkdir(mode=0o700)
             # Upper/work must share a filesystem with the old upper. The
             # protected template configures paths on the workspace backing disk.
-            for name in ("images", "logs", "upper", "work"):
+            names = ("images", "logs", "upper", "work") if self.capture_mode == "delta" else ("images", "logs")
+            for name in names:
                 (slot / name).mkdir(mode=0o700)
             fd = os.pidfd_open(worker.pid)
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            observations = {}
             try:
                 if not worker.current():
                     raise ProcessLookupError("checkpoint workload changed")
+                observations["before_stop"] = _worker_observation(source, poll)
                 signal.pidfd_send_signal(fd, signal.SIGSTOP)
                 try:
                     _wait(lambda: _state(worker.pid) == "T")
@@ -320,16 +356,49 @@ class LinuxCheckpoint:
                                   if row.startswith("NSpid:"))
                     _criu(source.init, "dump", slot / "images", slot / "logs",
                           "-t", int(values[-1]), "--leave-stopped")
-                    _delta_checkpoint(source.merged, source.lowers, slot / "upper", slot / "work")
-                    _sync_filesystem(source.upper)
+                    observations["after_dump"] = _worker_observation(source, poll)
                     _sync_filesystem(slot / "images")
+                    if self.capture_mode == "delta":
+                        _delta_checkpoint(source.merged, source.lowers, slot / "upper", slot / "work")
+                        _sync_filesystem(source.upper)
+                        roots = (slot / "images", source.upper, *source.lowers)
+                    else:
+                        _require_workspace_tree(source)
+                        roots = (slot / "images", source.merged)
+                        records = self.materials.capture(plan, roots)
+                        observations["after_seal"] = _worker_observation(source, poll)
                 finally:
-                    signal.pidfd_send_signal(fd, signal.SIGCONT)
+                    if not poll.poll(0):
+                        signal.pidfd_send_signal(fd, signal.SIGCONT)
+
+                if self.capture_mode == "delta":
+                    records = self.materials.capture(plan, roots)
+                    observations["after_seal"] = _worker_observation(source, poll)
+
+                def ran_or_exited():
+                    current = _worker_observation(source, poll)
+                    return current["pidfd_exit_ready"] or current["state"] in ("R", "S")
+
+                _wait(ran_or_exited)
+                if not source_matches(source) or poll.poll(0):
+                    raise OSError("original checkpoint source did not continue")
+                if self.prove_continuity is not None and self.prove_continuity(plan, source) is not True:
+                    raise OSError("original checkpoint source continuation unconfirmed")
+                if not source_matches(source) or poll.poll(0):
+                    raise OSError("original checkpoint source changed during continuation")
             finally:
-                os.close(fd)
-        records = self.materials.capture(plan, (slot / "images", source.upper, *source.lowers))
+                try:
+                    observations["after_resume"] = _worker_observation(source, poll)
+                    _write_receipt(slot, observations, name="source-observation")
+                finally:
+                    os.close(fd)
+        observed = observations["after_resume"]
+        if (observed["current"] is not True or observed["exclusive_cgroup"] is not True
+                or observed["pidfd_exit_ready"] or observed["state"] not in ("R", "S")):
+            raise OSError("checkpoint source continuation is no longer confirmed")
         receipt = {"workspace": WORKSPACE, "process": asdict(worker),
-                   "checkpoint_id": plan.checkpoint_id, "files": records}
+                   "checkpoint_id": plan.checkpoint_id, "files": records,
+                   "source_observation": observed}
         _write_receipt(slot, receipt)
 
     def export_materials(self, plan):
@@ -365,7 +434,11 @@ class LinuxCheckpoint:
 
     def observe(self, plan):
         receipt = _read_receipt(self.paths / plan.operation_id)
-        if receipt is None or plan.kind == "capture":
+        if receipt is None:
+            return receipt
+        if plan.kind == "capture":
+            if "source_observation" not in receipt or not Process(**receipt["process"]).current():
+                return None
             return receipt
         candidate = self.candidate_lookup(plan)
         imported = self.materials.imported(plan, verify=False)

@@ -16,12 +16,15 @@ MOUNTINFO_LIMIT = 1024 * 1024
 
 @contextmanager
 def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scope,
-                       max_plans, max_bytes, volume_sizes, current_source, capture_boundary):
+                       max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
+                       prove_continuity):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
     workspace registry. The registry returns its actual Source and admits the
     exact capture plan only after fencing SDK writes and draining in-flight work.
+    prove_continuity checks the same workload through the protected application
+    boundary after resume, before normal SDK writes are admitted again.
     """
     from .checkpoint import CheckpointGuest
     from .checkpoint_candidate import CandidateScopes
@@ -31,7 +34,8 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
 
     root = Path(root)
     candidate_cgroups = Path(candidate_cgroups)
-    if (root.resolve() != root or candidate_cgroups.resolve(strict=True) != candidate_cgroups
+    if (not callable(prove_continuity) or root.resolve() != root
+            or candidate_cgroups.resolve(strict=True) != candidate_cgroups
             or candidate_cgroups.parent != Path('/sys/fs/cgroup')):
         raise ValueError("workspace checkpoint paths must belong to protected guest startup")
     private_directory(root)
@@ -64,7 +68,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                                                           volume_sizes=volume_sizes),
                               material_mounts=MaterialMounts(root / "mounts"),
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
-                              candidate_retire=candidates.retire)
+                              candidate_retire=candidates.retire, prove_continuity=prove_continuity)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope) as owner:
         yield owner
