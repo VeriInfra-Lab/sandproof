@@ -1,3 +1,5 @@
+pub mod restore;
+
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
     CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,

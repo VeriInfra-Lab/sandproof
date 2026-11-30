@@ -1,4 +1,22 @@
 use super::*;
+use sandproof_center_service::checkpoint::CandidateEvidence;
+
+fn evidence() -> ContentDigest {
+    ContentDigest::from_sha256([23; 32])
+}
+
+fn prepared(plan: &sandproof_center_service::checkpoint::CheckpointPlan) -> HostDisposition {
+    let Allocation::Restore { execution } = &plan.allocation else {
+        panic!("expected Restore");
+    };
+    HostDisposition::Prepared {
+        candidates: vec![CandidateEvidence {
+            execution: execution.clone(),
+            port: None,
+            prepared: evidence(),
+        }],
+    }
+}
 
 fn claimed_restore(
     fixture: &Engine,
@@ -21,6 +39,7 @@ fn claimed_restore(
                     manifest: ContentDigest::from_sha256([5; 32]),
                     adoption: ContentDigest::from_sha256([11; 32]),
                     reserved_bytes: 100,
+                    physical_parents: Vec::new(),
                 },
             },
             NOW,
@@ -50,13 +69,8 @@ fn claimed_restore(
     let plan = authority
         .claim_checkpoint_dispatch(&accepted.operation)
         .unwrap();
-    (
-        authority,
-        CheckpointReceipt {
-            plan,
-            disposition: HostDisposition::Prepared {},
-        },
-    )
+    let disposition = prepared(&plan);
+    (authority, CheckpointReceipt { plan, disposition })
 }
 
 #[test]
@@ -82,7 +96,9 @@ fn unknown_commit_replays_only_the_confirmed_replacement() {
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Ok(RecoverySelection::UseReplacement)
     );
-    receipt.disposition = HostDisposition::CleaningUp {};
+    receipt.disposition = HostDisposition::CleaningUp {
+        evidence: evidence(),
+    };
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Ok(RecoverySelection::UseReplacement)
@@ -100,13 +116,15 @@ fn keep_source_rejects_late_preparation_and_target_end_stays_fenced() {
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, mut receipt) = claimed_restore(&fixture, &proxy);
     let host = receipt.plan.host.clone();
-    receipt.disposition = HostDisposition::CleaningUp {};
+    receipt.disposition = HostDisposition::CleaningUp {
+        evidence: evidence(),
+    };
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Ok(RecoverySelection::KeepSource)
     );
     let chosen = fixture.durable_block().1;
-    receipt.disposition = HostDisposition::Prepared {};
+    receipt.disposition = prepared(&receipt.plan);
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Ok(RecoverySelection::KeepSource)
@@ -121,11 +139,14 @@ fn keep_source_rejects_late_preparation_and_target_end_stays_fenced() {
 
     receipt.disposition = HostDisposition::Cleaned {
         reason: Failure::TargetEnded,
+        evidence: evidence(),
     };
     authority
         .observe_checkpoint_operation(&host, &receipt, NOW)
         .unwrap();
-    receipt.disposition = HostDisposition::CleaningUp {};
+    receipt.disposition = HostDisposition::CleaningUp {
+        evidence: evidence(),
+    };
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Ok(RecoverySelection::TargetEnded)
@@ -157,8 +178,10 @@ fn foreign_plans_and_nonselection_evidence_never_write_a_choice() {
         Err(PortError::Conflict)
     );
     wrong_plan = receipt.clone();
-    wrong_plan.plan.allocation = Allocation::Fork {
-        branches: Vec::new(),
+    wrong_plan.plan.allocation = Allocation::Save {
+        checkpoint: "foreign".try_into().unwrap(),
+        scope: "workspace".try_into().unwrap(),
+        storage_bytes: 1,
     };
     assert_eq!(
         authority.reconcile_restore_selection(&host, &wrong_plan, NOW),
@@ -166,7 +189,10 @@ fn foreign_plans_and_nonselection_evidence_never_write_a_choice() {
     );
 
     let mut wrong_disposition = receipt.clone();
-    wrong_disposition.disposition = HostDisposition::Activated {};
+    wrong_disposition.disposition = HostDisposition::Activated {
+        candidates: Vec::new(),
+        activation: evidence(),
+    };
     assert_eq!(
         authority.reconcile_restore_selection(&host, &wrong_disposition, NOW),
         Err(PortError::Invalid)
@@ -210,7 +236,9 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
         1
     );
 
-    receipt.disposition = HostDisposition::CleaningUp {};
+    receipt.disposition = HostDisposition::CleaningUp {
+        evidence: evidence(),
+    };
     assert_eq!(
         authority.reconcile_restore_selection(&host, &receipt, NOW),
         Ok(RecoverySelection::KeepSource)
@@ -231,6 +259,7 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
 
     receipt.disposition = HostDisposition::Cleaned {
         reason: Failure::RestoreFailed,
+        evidence: evidence(),
     };
     authority
         .observe_checkpoint_operation(&host, &receipt, NOW)

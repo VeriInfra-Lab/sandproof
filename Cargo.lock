@@ -1158,9 +1158,11 @@ dependencies = [
  "sandproof-controller-service",
  "sandproof-data-transport",
  "sandproof-internal",
+ "sandproof-node",
  "sandproof-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]

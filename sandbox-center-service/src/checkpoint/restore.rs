@@ -29,7 +29,7 @@ impl SharedBusinessAuthority {
             || !matches!(&receipt.plan.allocation, Allocation::Restore { .. })
             || !matches!(
                 receipt.disposition,
-                HostDisposition::Prepared {} | HostDisposition::CleaningUp {}
+                HostDisposition::Prepared { .. } | HostDisposition::CleaningUp { .. }
             )
         {
             return Err(PortError::Invalid);
