@@ -18,7 +18,7 @@ from .checkpoint import Plan, VERSION
 from .checkpoint_linux import Process, _pids, _wait, _workspace_matches
 from .checkpoint_restore import LinuxRestoreEffects, _process, _signal_exact
 from .control import identifier, private_directory, sync_directory
-from .linux import _owns_tcp_listener, _root, _spawn_member, _status, _wait_exit, _write_control, pin_envd
+from .linux import _root, _spawn_member, _status, _wait_exit, _write_control, pin_envd
 
 # Same isolated SDK 0.9.0 bytes recorded in the workspace guest asset lock.
 WORKSPACE_ENVD_SHA256 = "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab"
@@ -128,6 +128,17 @@ def _idle_port(pid, port):
     return all(row[4] == "00000000:00000000" and
                (row[3] == "0A" or row[3] == "06" and row[9] == "0")
                for row in _port_rows(pid, port))
+
+
+def _owns_port(process, port):
+    listeners = {f"socket:[{row[9]}]" for row in _port_rows(process.pid, port) if row[3] == "0A"}
+    held = set()
+    for entry in Path(f"/proc/{process.pid}/fd").iterdir():
+        try:
+            held.add(os.readlink(entry))
+        except FileNotFoundError:
+            continue
+    return bool(listeners) and listeners <= held and process.current()
 
 
 def _frozen(scope):
@@ -241,7 +252,7 @@ class BranchListeners:
         work = (process / "root/work").stat()
         return ([image.st_dev, image.st_ino] == binding["image"]
                 and os.path.samestat(work, candidate.merged.stat())
-                and _owns_tcp_listener(candidate.scope, port))
+                and _owns_port(envd, port) and _owns_port(relay, port))
 
     def ready(self, plan, receipt, port, token, binding, *, states=None):
         candidate = self.checkpoint.candidate_lookup(plan)

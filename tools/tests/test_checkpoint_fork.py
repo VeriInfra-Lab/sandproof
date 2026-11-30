@@ -3,6 +3,7 @@
 import copy
 import errno
 import hashlib
+import os
 import socket
 import threading
 import tempfile
@@ -12,7 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest, _binary_digest, _pump
+from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest, _binary_digest, _owns_port, _pump
+from tools.hot_fanout.checkpoint_linux import Process
 from tools.hot_fanout.service import _dispatch
 from tools.hot_fanout.whole_vm import WholeVmGuest
 from tools.tests.test_checkpoint_guest import Effects, SAMPLES
@@ -182,6 +184,18 @@ class HistoricalForkTests(unittest.TestCase):
 
 
 class HistoricalRelayTests(unittest.TestCase):
+    @unittest.skipUnless(Path("/proc/self/net/tcp").exists(), "requires Linux TCP observations")
+    def test_listener_requires_the_exact_live_socket_owner(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            owner = Process.read(os.getpid())
+            stale = Process(owner.pid, owner.start_ticks + 1, owner.pid_namespace)
+            self.assertTrue(_owns_port(owner, port))
+            self.assertFalse(_owns_port(stale, port))
+        self.assertFalse(_owns_port(owner, port))
+
     def test_sdk_relay_preserves_both_streams_and_write_half_close(self):
         sender, left = socket.socketpair()
         right, receiver = socket.socketpair()
