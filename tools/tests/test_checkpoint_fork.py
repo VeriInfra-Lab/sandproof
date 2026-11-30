@@ -5,15 +5,18 @@ import errno
 import hashlib
 import os
 import socket
+import subprocess
+import sys
 import threading
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest, _binary_digest, _owns_port, _pump
+from tools.hot_fanout.checkpoint_fork import BranchListeners, HistoricalForkGuest, _binary_digest, _owns_port, _pump
 from tools.hot_fanout.checkpoint_linux import Process
 from tools.hot_fanout.service import _dispatch
 from tools.hot_fanout.whole_vm import WholeVmGuest
@@ -30,6 +33,7 @@ class HistoricalForkTests(unittest.TestCase):
         self.listeners = Mock()
         self.listeners.launch.return_value = {"envd": {"pid": 7, "start_ticks": 8, "pid_namespace": 9}}
         self.listeners.ready.return_value = True
+        self.listeners.exited.return_value = False
         self.listeners.clean.return_value = True
         self.fork = HistoricalForkGuest(self.owner, self.listeners)
 
@@ -62,6 +66,79 @@ class HistoricalForkTests(unittest.TestCase):
                                     "branch_id": "branch-history-0"}, self.fork)
         self.assertEqual(released["released"], ["branch-history-0"])
         self.assertEqual(released["branches"], [{"branch_id": "branch-history-1", "port": 31001}])
+
+    def test_exited_registered_listener_settles_original_activation(self):
+        first = self.original(0)
+        self.assertEqual(self.fork.dispatch(first)["status"], "routed")
+        self.listeners.ready.return_value = False
+        self.assertEqual(self.fork.dispatch(first)["status"], "unknown")
+        self.listeners.exited.side_effect = PermissionError("unreadable proc")
+        self.assertEqual(self.fork.dispatch(first)["status"], "unknown")
+        self.listeners.exited.side_effect = None
+        self.listeners.exited.return_value = True
+        observe = {key: value for key, value in first.items() if key != "access_token"}
+        observed = self.fork.dispatch(observe)
+        self.assertEqual(observed["status"], "failed")
+        self.listeners.ready.return_value = True
+        self.assertEqual(self.fork.dispatch(observe)["status"], "routed")
+        self.listeners.ready.return_value = False
+        reply = self.fork.dispatch(first)
+        self.assertEqual(reply["original"], first["original"])
+        self.assertEqual(reply["status"], "failed")
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.listeners.ready.return_value = True
+        self.assertEqual(self.fork.dispatch(first), reply)
+        self.listeners.launch.assert_called_once()
+        self.assertEqual(self.fork.dispatch({
+            "operation": "checkpoint_discard", "version": 1, "plan": first["original"]["plan"],
+        })["status"], "discarded")
+
+    def test_prepare_refusal_replays_from_original_journal_and_discards(self):
+        first, second = self.original(0), self.original(1)
+        plan = Plan.parse(second["original"]["plan"])
+        path = self.owner.state / (plan.operation_id + ".json")
+        self.owner._write(path, {"plan": plan.wire(), "phase": "imported"})
+        self.effects.ready = False
+        command = {"operation": "checkpoint_prepare", "version": 1, "plan": plan.wire()}
+        refused = self.fork.dispatch(command)
+        self.assertEqual(refused["status"], "unavailable")
+        self.owner.close()
+        self.owner = CheckpointGuest(self.owner.state, "vm-c", 9, self.effects, max_plans=8)
+        self.addCleanup(self.owner.close)
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.effects.ready = True
+        self.assertEqual(self.fork.dispatch({**command, "operation": "checkpoint_observe"}), refused)
+        self.assertEqual(self.fork.dispatch(command), refused)
+        self.assertEqual(self.effects.executions, [])
+        for original in (first["original"], second["original"]):
+            reply = self.fork.dispatch({"operation": "checkpoint_discard", "version": 1,
+                                        "plan": original["plan"]})
+            self.assertEqual(reply["status"], "discarded")
+
+    def test_cold_import_probe_in_progress_keeps_original_plan_retryable(self):
+        plan = Plan.parse(self.original(0)["original"]["plan"])
+        path = self.owner.state / (plan.operation_id + ".json")
+        path.unlink()
+        wait = Mock(side_effect=[False, True])
+        self.fork = HistoricalForkGuest(self.owner, self.listeners, wait_for_tools=wait)
+        self.effects.ready = False
+        self.effects.import_materials = Mock()
+        with self.assertRaises(TimeoutError):
+            self.fork.import_materials(plan, None, None, None, ())
+        self.assertFalse(path.exists())
+        self.effects.ready = True
+        self.fork.import_materials(plan, None, None, None, ())
+        self.assertEqual(self.owner._row(path, plan)["phase"], "imported")
+        self.effects.import_materials.assert_called_once()
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux PID identities")
+    def test_confirmed_exit_checks_both_original_listener_processes(self):
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as relay:
+            binding = {"envd": asdict(Process.read(os.getpid())),
+                       "relay": asdict(Process.read(relay.pid))}
+            self.assertFalse(BranchListeners.exited(binding))
+            relay.communicate(input=b"stop\n", timeout=3)
+            self.assertTrue(BranchListeners.exited(binding))
 
     def test_wrong_prepared_and_second_launch_failure_are_fenced_for_cleanup(self):
         first, second = self.original(0), self.original(1)

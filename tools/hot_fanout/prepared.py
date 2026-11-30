@@ -41,7 +41,7 @@ def _workspace_capability(scratch, probe):
         # path closed until the background probe has fully exited.
         return ready.is_set() and not worker.is_alive()
 
-    return start, available
+    return start, available, worker
 
 
 @contextmanager
@@ -58,7 +58,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
     """
     from .checkpoint import CheckpointGuest
     from .checkpoint_candidate import CandidateScopes
-    from .checkpoint_linux import LinuxCheckpoint, Source, probe_workspace_tools, source_matches
+    from .checkpoint_linux import DEADLINE, LinuxCheckpoint, Source, probe_workspace_tools, source_matches
     from .checkpoint_material import CheckpointMaterials, MaterialMounts
     from .control import private_directory
 
@@ -69,7 +69,14 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
             or candidate_cgroups.parent != Path('/sys/fs/cgroup')):
         raise ValueError("workspace checkpoint paths must belong to protected guest startup")
     private_directory(root)
-    start_probe, tools_available = _workspace_capability(root / "capability", probe_workspace_tools)
+    start_probe, tools_available, probe_worker = _workspace_capability(
+        root / "capability", probe_workspace_tools)
+
+    def wait_for_tools():
+        # Only historical import waits. The boot identity listener and its old
+        # donor probe keep their short deadlines.
+        probe_worker.join(timeout=2 * DEADLINE)
+        return not probe_worker.is_alive()
 
     def available():
         if not tools_available():
@@ -99,10 +106,11 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id) as owner:
         if registry is None:
-            yield owner, start_probe
+            yield owner, start_probe, wait_for_tools
         else:
             from .checkpoint_restore import RestoreGuest
-            yield RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry), start_probe
+            yield (RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry),
+                   start_probe, wait_for_tools)
 
 
 def validate_frozen_mounts(lowers, mountinfo):
@@ -168,13 +176,13 @@ def serve_prepared_checkpoint(
     backend = LinuxGuest(WORK / "branches", CGROUP, lowers, envd,
                          default_user=default_user, default_workdir=default_workdir,
                          envd_sha256=envd_sha256)
-    context = nullcontext((None, None)) if workspace is None else prepared_workspace(**workspace)
-    with context as (checkpoint, start_probe):
+    context = nullcontext((None, None, None)) if workspace is None else prepared_workspace(**workspace)
+    with context as (checkpoint, start_probe, wait_for_tools):
         if historical_fork and checkpoint is not None:
             from .checkpoint_fork import BranchListeners, HistoricalForkGuest
             listeners = BranchListeners(checkpoint.backend, backend, WORK / "historical-listeners",
                                         workspace_envd=historical_envd)
-            checkpoint = HistoricalForkGuest(checkpoint, listeners)
+            checkpoint = HistoricalForkGuest(checkpoint, listeners, wait_for_tools=wait_for_tools)
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches, ports=PORTS,
                               workload=workload, checkpoint=checkpoint, whole_vm=whole_vm,

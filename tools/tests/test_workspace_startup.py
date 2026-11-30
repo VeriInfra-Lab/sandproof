@@ -32,7 +32,7 @@ class WorkspaceStartupTests(unittest.TestCase):
             finally:
                 finished.set()
 
-        start, available = _workspace_capability(Path("/capability"), blocked_probe)
+        start, available, _ = _workspace_capability(Path("/capability"), blocked_probe)
         donor, listener = Mock(), MagicMock()
         listener.__enter__.return_value = listener
         donor.checkpoint_available.return_value = True
