@@ -115,6 +115,10 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
     );
     assert_eq!(route(0), Err(PortError::NotFound));
     assert_eq!(
+        authority.publish_branch_batch(&accepted.operation, &identity, targets, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
         observe(HistoricalForkObservation::Prepared(targets[..1].to_vec())),
         Err(PortError::Conflict)
     );

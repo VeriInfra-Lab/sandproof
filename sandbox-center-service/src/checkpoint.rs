@@ -681,6 +681,11 @@ impl CheckpointLedger {
             .unwrap_or(1)
     }
 
+    pub(crate) fn retains_historical_batch(&self, operation: &OperationKey) -> bool {
+        self.find(operation)
+            .is_some_and(|row| row.plan.historical.is_some() && !row.settled())
+    }
+
     pub(crate) fn shares_historical_batch(
         &self,
         batch: &crate::branch_batch::BranchBatchRecord,

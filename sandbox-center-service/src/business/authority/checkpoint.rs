@@ -1,7 +1,7 @@
 //! Protected adapter for the existing whole-envelope transaction. No transport
 //! or filesystem call takes place while holding the decision lock.
 
-use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation};
+use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation, to_authority};
 use crate::{
     application::authority_error,
     checkpoint::{

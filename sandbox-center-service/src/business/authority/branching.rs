@@ -100,6 +100,14 @@ impl SharedBusinessAuthority {
                     batch,
                 };
                 ledger.retire_closed(|original| {
+                    if current
+                        .metadata
+                        .checkpoints
+                        .as_ref()
+                        .is_some_and(|checkpoints| checkpoints.retains_historical_batch(original))
+                    {
+                        return false;
+                    }
                     match current.center.public_request_window(&original.owner) {
                         Ok(Some(window)) => window.get() > original.window.get(),
                         Ok(None) => true,
@@ -169,6 +177,14 @@ impl SharedBusinessAuthority {
         now_ms: u64,
     ) -> Result<(), PortError> {
         self.change_branch_batch(operation, |current, record| {
+            if current
+                .metadata
+                .checkpoints
+                .as_ref()
+                .is_some_and(|checkpoints| checkpoints.shares_historical_batch(record))
+            {
+                return Err(PortError::Conflict);
+            }
             require_parent(current, &operation.owner, identity, now_ms, None)?;
             record.publish(identity, targets).map_err(port_error)
         })
