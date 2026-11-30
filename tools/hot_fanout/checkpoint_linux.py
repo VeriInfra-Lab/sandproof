@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import shutil
 import stat
 import subprocess
@@ -61,16 +62,6 @@ class Source:
     merged: Path
     lowers: tuple[Path, ...]
     upper: Path
-
-
-@dataclass(frozen=True)
-class Material:
-    """The host material importer holds a verified, immutable dependency lease."""
-
-    checkpoint_id: str
-    sha256: str
-    images: Path
-    lowers: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -239,19 +230,20 @@ class LinuxCheckpoint:
     All callbacks are local to the protected template, never taken from JSON.
     """
 
-    def __init__(self, paths, *, capability, capture_boundary, material_lookup,
+    def __init__(self, paths, *, capability, capture_boundary, materials, material_mounts,
                  candidate_scope, candidate_lookup, candidate_retire):
         self.paths = Path(paths)
         private_directory(self.paths)
         self.capability = capability
         self.capture_boundary = capture_boundary
-        self.material_lookup = material_lookup
+        self.materials = materials
+        self.material_mounts = material_mounts
         self.candidate_scope = candidate_scope
         self.candidate_lookup = candidate_lookup
         self.candidate_retire = candidate_retire
 
     def available(self):
-        return bool(self.capability())
+        return self.materials is not None and self.material_mounts is not None and bool(self.capability())
 
     def execute(self, plan):
         if plan.kind == "capture":
@@ -308,18 +300,24 @@ class LinuxCheckpoint:
                     signal.pidfd_send_signal(fd, signal.SIGCONT)
             finally:
                 os.close(fd)
-        self._capture_receipt(slot, plan, source, worker)
-
-    def _capture_receipt(self, slot, plan, source, worker):
+        records = self.materials.capture(plan, (slot / "images", source.upper, *source.lowers))
         receipt = {"workspace": WORKSPACE, "process": asdict(worker),
-                   "checkpoint_id": plan.checkpoint_id, "images": str(slot / "images"),
-                   "file_layers": [str(path) for path in (source.upper, *source.lowers)]}
+                   "checkpoint_id": plan.checkpoint_id, "files": records}
         _write_receipt(slot, receipt)
 
+    def export_materials(self, plan):
+        if self.observe(plan) is None:
+            raise ValueError("capture has no completion receipt")
+        return self.materials.export(plan)
+
+    def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
+        self.materials.import_adopted(plan, host_manifest, original_operation, original_source, readers)
+
     def _prepare(self, plan):
-        material = self.material_lookup(plan)
-        if (material.checkpoint_id, material.sha256) != (plan.checkpoint_id, plan.material_sha256):
-            raise ValueError("checkpoint material binding mismatch")
+        imported = self.materials.imported(plan)
+        material = self.material_mounts.mount(plan, imported)
+        if material.imported != imported or len(material.lowers) != len(imported.layers):
+            raise ValueError("mounted material differs from the verified volumes")
         candidate = self.candidate_scope(plan, material)
         if not _workspace_matches(candidate.init, candidate.merged):
             raise ValueError("candidate workspace mismatch")
@@ -362,13 +360,18 @@ class LinuxCheckpoint:
     def discard(self, plan):
         # The template must kill the exact reserved cgroup, verify emptiness
         # and remove the private mount before reporting success.
-        return self.candidate_retire(plan)
+        if not self.candidate_retire(plan) or not self.material_mounts.retire(plan):
+            return False
+        self.materials.retire_import(plan)
+        return True
 
 
 def probe_workspace_tools(scratch):
     """Run once at protected startup on the actual checkpoint backing filesystem."""
     if os.uname().machine != "x86_64" or not hasattr(os, "pidfd_open"):
         raise ValueError("unsupported checkpoint guest tools")
+    with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as probe:
+        probe.bind((socket.VMADDR_CID_ANY, socket.VMADDR_PORT_ANY))
     _run_tool([CRIU, "check", "--no-default-config"], timeout=DEADLINE)
     libc = ctypes.CDLL(None, use_errno=True)
     # Keep the exact probe tree on an inconclusive unmount. Automatic

@@ -24,6 +24,8 @@ LOCK = PROJECT / "references/checkpoint-guest.json"
 INSTALL = "/usr/lib/sandproof-checkpoint"
 DISK_BYTES = 10 * 1024**3
 NAME = re.compile(r"(?:lib[A-Za-z0-9_+-]+\.so(?:\.[A-Za-z0-9_+-]+)+)")
+VSOCK_MODULES = ("vsock.ko", "vmw_vsock_virtio_transport_common.ko",
+                 "vmw_vsock_virtio_transport.ko")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 LAUNCHER = f"""#!/bin/sh
 exec {INSTALL}/loader --library-path {INSTALL}/lib {INSTALL}/criu-real "$@"
@@ -43,7 +45,10 @@ def _manifest(assets, sha256, lock):
              "criu-real": lock["criu"]["pilot_binary_sha256"], "loader": None}
     if type(entries) is not dict or not fixed.keys() <= entries.keys():
         raise ValueError("offline input inventory lacks required assets")
-    libraries = entries.keys() - fixed.keys()
+    modules = entries.keys() & set(VSOCK_MODULES)
+    if modules and modules != set(VSOCK_MODULES):
+        raise ValueError("vsock module inventory must contain the complete dependency set")
+    libraries = entries.keys() - fixed.keys() - modules
     if not libraries or any(not NAME.fullmatch(name) for name in libraries):
         raise ValueError("invalid offline runtime library inventory")
     for name, entry in entries.items():
@@ -59,6 +64,7 @@ def _manifest(assets, sha256, lock):
 def _payload(output):
     files = ["tools/__init__.py", *("tools/hot_fanout/" + name for name in (
         "__init__.py", "checkpoint.py", "checkpoint_candidate.py", "checkpoint_linux.py",
+        "checkpoint_material.py",
         "control.py", "linux.py", "service.py", "DELTABOX-LICENSE",
     ))]
     with zipfile.ZipFile(output, "x") as archive:
@@ -104,6 +110,7 @@ def build(assets, inventory_sha256, output):
                    work / "criu-real": ("criu-real", 0o500), work / "loader": ("loader", 0o500)}
         sources.update({work / name: ("lib/" + name, 0o400) for name in entries
                         if NAME.fullmatch(name)})
+        sources.update({work / name: (name, 0o400) for name in VSOCK_MODULES if name in entries})
         readback = work / "readback"
         for path, (relative, mode) in sources.items():
             target = f"{INSTALL}/{relative}"
@@ -120,7 +127,8 @@ def build(assets, inventory_sha256, output):
                      for name in ("kernel", "rootfs.ext4")}
         receipt = {"schema": 1, "profile": lock["profile"], "inputs_sha256": inventory_sha256,
                    "profile_sha256": digest(LOCK), "envd_sha256": envd_sha256,
-                   "runtime_sha256": digest(payload), "artifacts": artifacts}
+                   "runtime_sha256": digest(payload), "artifacts": artifacts,
+                   "vsock_modules": {name: entries[name] for name in VSOCK_MODULES if name in entries}}
         for name in artifacts:
             (work / name).chmod(0o400)
             (work / name).rename(output / name)

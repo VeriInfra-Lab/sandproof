@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from threading import RLock
 
 from .control import identifier, private_directory, sync_directory
 
@@ -46,12 +47,14 @@ class Plan:
     generation: int
     checkpoint_id: str
     target: Target
+    scope: str
+    max_material_bytes: int
     candidate_id: str | None = None
     material_sha256: str | None = None
 
     @classmethod
     def parse(cls, value):
-        common = {"kind", "operation_id", "runtime_id", "generation", "checkpoint_id", "target"}
+        common = {"kind", "operation_id", "runtime_id", "generation", "checkpoint_id", "target", "scope", "max_material_bytes"}
         if type(value) is not dict:
             raise ValueError("checkpoint plan must be an object")
         kind = value.get("kind")
@@ -64,9 +67,12 @@ class Plan:
                 raise ValueError("invalid checkpoint material digest")
         else:
             raise ValueError("invalid checkpoint plan fields")
+        budget = value["max_material_bytes"]
+        if type(budget) is not int or not 0 < budget < 1 << 63:
+            raise ValueError("invalid checkpoint material budget")
         return cls(kind, identifier(value["operation_id"]), identifier(value["runtime_id"]),
                    _generation(value["generation"]), identifier(value["checkpoint_id"]),
-                   Target.parse(value["target"]), candidate, digest)
+                   Target.parse(value["target"]), identifier(value["scope"]), budget, candidate, digest)
 
     def wire(self):
         return {name: value for name, value in asdict(self).items() if value is not None}
@@ -93,6 +99,7 @@ class CheckpointGuest:
         self.state = Path(state)
         self.backend = backend
         self.max_plans = max_plans
+        self.requests = RLock()
         private_directory(self.state)
         self.lock = os.open(self.state / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
@@ -132,6 +139,10 @@ class CheckpointGuest:
         sync_directory(self.state)
 
     def dispatch(self, request):
+        with self.requests:
+            return self._dispatch(request)
+
+    def _dispatch(self, request):
         if self.lock is None:
             raise OSError("checkpoint journal is closed")
         if type(request.get("version")) is not int or request["version"] != VERSION:
@@ -156,46 +167,90 @@ class CheckpointGuest:
             raise ValueError("operation does not match checkpoint plan")
         return self._apply(operation, plan)
 
+    def export_materials(self, plan):
+        with self.requests:
+            return self._export_materials(plan)
+
+    def _export_materials(self, plan):
+        """Open the exact captured bytes under the authenticated guest owner."""
+        self._check_runtime((plan.runtime_id, plan.generation))
+        if self.lock is None or plan.kind != "capture":
+            raise ValueError("export requires the original capture owner")
+        path = self.state / (plan.operation_id + ".json")
+        row = json.loads(path.read_bytes())
+        if row != {"plan": plan.wire(), "phase": "started"}:
+            raise ValueError("export does not match the original capture")
+        return self.backend.export_materials(plan)
+
+    def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
+        with self.requests:
+            return self._import_materials(plan, host_manifest, original_operation, original_source, readers)
+
+    def _import_materials(self, plan, host_manifest, original_operation, original_source, readers):
+        """Stage adopted bytes received from the authenticated host adapter."""
+        self._check_runtime((plan.runtime_id, plan.generation))
+        if self.lock is None or plan.kind != "prepare":
+            raise ValueError("import requires the original destination owner")
+        path = self.state / (plan.operation_id + ".json")
+        row = self._row(path, plan)
+        if row is None:
+            self._reserve(plan)
+            row = {"plan": plan.wire(), "phase": "importing"}
+            self._write(path, row)
+        if row["phase"] not in {"importing", "imported", "started"}:
+            raise ValueError("import differs from the original candidate or is fenced")
+        self.backend.import_materials(plan, host_manifest, original_operation, original_source, readers)
+        if row["phase"] == "importing":
+            self._write(path, {"plan": plan.wire(), "phase": "imported"})
+
     def _check_runtime(self, runtime):
         if self.runtime != runtime:
             raise ValueError("checkpoint runtime mismatch")
 
-    def _apply(self, operation, plan):
-        original = plan.wire()
-        path = self.state / (plan.operation_id + ".json")
+    @staticmethod
+    def _row(path, plan):
         try:
             row = json.loads(path.read_bytes())
         except FileNotFoundError:
-            row = None
-        if row is not None and row["plan"] != original:
+            return None
+        if row["plan"] != plan.wire():
             raise ValueError("checkpoint operation already binds another plan")
+        return row
+
+    def _reserve(self, plan):
+        key = "candidate_id" if plan.kind == "prepare" else "checkpoint_id"
+        original = plan.wire()
+        existing = [json.loads(path.read_bytes())["plan"] for path in self.state.glob("*.json")]
+        if len(existing) >= self.max_plans or any(
+            item["kind"] == plan.kind and item[key] == original[key] for item in existing
+        ):
+            raise ValueError("checkpoint scope already reserved or history full")
+
+    def _apply(self, operation, plan):
+        original = plan.wire()
+        path = self.state / (plan.operation_id + ".json")
+        row = self._row(path, plan)
+        phase = row["phase"] if row is not None else None
         reply = {"version": VERSION, "plan": original}
-        if row is None:
-            if operation == "checkpoint_observe":
-                return dict(reply, status="unknown")
-            # Distinct operations may not claim the same physical candidate or
-            # captured material name, even after cleanup.
-            key = "candidate_id" if plan.kind == "prepare" else "checkpoint_id"
-            existing = [json.loads(p.read_bytes())["plan"] for p in self.state.glob("*.json")]
-            if len(existing) >= self.max_plans or any(
-                p["kind"] == plan.kind and p[key] == original[key] for p in existing
-            ):
-                raise ValueError("checkpoint scope already reserved or history full")
-            phase = "discarding" if operation == "checkpoint_discard" else "started"
-            if phase == "started" and not self.backend.available():
-                return dict(reply, status="unavailable")
+        if operation == "checkpoint_discard" and phase not in {"discarding", "discarded"}:
+            if row is None:
+                self._reserve(plan)
+            phase = "discarding"
             self._write(path, {"plan": original, "phase": phase})
-            if phase == "started":
-                # A later request can only observe this exact attempt.
-                try:
-                    self.backend.execute(plan)
-                except (OSError, ValueError, RuntimeError):
-                    return dict(reply, status="unknown")
-        else:
-            phase = row["phase"]
-            if operation == "checkpoint_discard" and phase == "started":
-                phase = "discarding"
-                self._write(path, {"plan": original, "phase": phase})
+        elif ((phase is None and operation == "checkpoint_capture")
+              or (phase == "imported" and operation == "checkpoint_prepare")):
+            if row is None:
+                self._reserve(plan)
+            if not self.backend.available():
+                return dict(reply, status="unavailable")
+            phase = "started"
+            self._write(path, {"plan": original, "phase": phase})
+            try:
+                self.backend.execute(plan)
+            except (OSError, ValueError, RuntimeError):
+                return dict(reply, status="unknown")
+        elif phase in {None, "importing", "imported"}:
+            return dict(reply, status="unknown")
         if phase == "discarded":
             return dict(reply, status="discarded")
         try:
