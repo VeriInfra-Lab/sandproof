@@ -226,7 +226,7 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
     assert_eq!(charged.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
-fn recovery_router(authority: &SharedBusinessAuthority) -> axum::Router {
+pub(super) fn recovery_router(authority: &SharedBusinessAuthority) -> axum::Router {
     let (_, application, _) = templates::application(authority, false);
     router_with_admission(
         Arc::new(CenterCheckpointPort::new(
