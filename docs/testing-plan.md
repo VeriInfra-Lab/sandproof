@@ -47,7 +47,7 @@
 
 以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。失败的候选保留原占额与物理依赖，已接管父本仍可读。
 
-组件使用原库的提交故障点，正式专项还须在登记的专用卷上运行实际 ENOSPC、进程中止、同步后重开和项目额度检查。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
+组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_keeps_previous_checkpoint_and_charge`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
 
 ## 第一阶段生命周期验收
 

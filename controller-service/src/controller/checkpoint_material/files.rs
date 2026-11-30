@@ -11,21 +11,25 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Directory {
+struct Inode {
     device: u64,
     inode: u64,
 }
 
-impl Directory {
-    fn read(path: &Path) -> Result<Self, JournalError> {
+impl Inode {
+    fn from_metadata(meta: &Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    }
+
+    fn read_private_directory(path: &Path) -> Result<Self, JournalError> {
         let meta = path.symlink_metadata()?;
         if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
             return Err(JournalError::InvalidHostEvidence);
         }
-        Ok(Self {
-            device: meta.dev(),
-            inode: meta.ino(),
-        })
+        Ok(Self::from_metadata(&meta))
     }
 }
 
@@ -61,7 +65,7 @@ impl FileIdentity {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Seal {
-    directory: Directory,
+    directory: Inode,
     files: Vec<FileIdentity>,
 }
 
@@ -107,7 +111,7 @@ pub(super) fn root_identity(root: &Path) -> Result<Vec<u8>, JournalError> {
     if !root.is_absolute() || root.canonicalize()? != root {
         return Err(JournalError::InvalidHostEvidence);
     }
-    Ok(serde_json::to_vec(&Directory::read(root)?)?)
+    Ok(serde_json::to_vec(&Inode::read_private_directory(root)?)?)
 }
 
 fn directory(root: &Path, digest: ContentDigest, prefix: &str) -> PathBuf {
@@ -164,20 +168,62 @@ pub(super) fn stage(
         return Err(JournalError::Conflict);
     }
     DirBuilder::new().mode(0o700).create(&path)?;
-    let directory = Directory::read(&path)?;
-    let mut files = Vec::with_capacity(plan.len());
-    let mut buffer = vec![0; 64 * 1024];
-    for (index, (expected, source)) in plan.iter().zip(inputs).enumerate() {
-        let copy = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path.join(index.to_string()))?;
-        files.push(copy_one(*source, &copy, expected, &mut buffer)?);
+    let directory = Inode::read_private_directory(&path)?;
+    let mut created = Vec::with_capacity(plan.len());
+    let result = (|| {
+        let mut files = Vec::with_capacity(plan.len());
+        let mut buffer = vec![0; 64 * 1024];
+        for (index, (expected, source)) in plan.iter().zip(inputs).enumerate() {
+            let copy = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path.join(index.to_string()))?;
+            created.push(Inode::from_metadata(&copy.metadata()?));
+            files.push(copy_one(*source, &copy, expected, &mut buffer)?);
+        }
+        File::open(&path)?.sync_all()?;
+        File::open(root)?.sync_all()?;
+        Ok(Seal { directory, files })
+    })();
+    if result.is_err() {
+        discard_staging(root, &path, directory, &created)?;
     }
-    File::open(&path)?.sync_all()?;
+    result
+}
+
+fn discard_staging(
+    root: &Path,
+    path: &Path,
+    expected_directory: Inode,
+    created: &[Inode],
+) -> Result<(), JournalError> {
+    if Inode::read_private_directory(path)? != expected_directory
+        || entry_count(path, created.len())? != created.len()
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    for (index, &expected) in created.iter().enumerate() {
+        let meta = path.join(index.to_string()).symlink_metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || Inode::from_metadata(&meta) != expected {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+    }
+    // This process created every entry and still has the only write
+    // authority for this root. Never remove an unsealed directory from
+    // a previous attempt or an entry with unknown ownership.
+    for index in 0..created.len() {
+        fs::remove_file(path.join(index.to_string()))?;
+    }
+    fs::remove_dir(path)?;
     File::open(root)?.sync_all()?;
-    Ok(Seal { directory, files })
+    Ok(())
+}
+
+fn entry_count(path: &Path, max: usize) -> Result<usize, JournalError> {
+    Ok(fs::read_dir(path)?
+        .take(max + 1)
+        .try_fold(0, |count, entry| entry.map(|_| count + 1))?)
 }
 
 fn exists(path: &Path) -> Result<bool, JournalError> {
@@ -189,13 +235,10 @@ fn exists(path: &Path) -> Result<bool, JournalError> {
 }
 
 fn open_exact(path: &Path, seal: &Seal) -> Result<Vec<File>, JournalError> {
-    if Directory::read(path)? != seal.directory {
+    if Inode::read_private_directory(path)? != seal.directory {
         return Err(JournalError::InvalidHostEvidence);
     }
-    let entry_count = fs::read_dir(path)?
-        .take(seal.files.len() + 1)
-        .try_fold(0, |count, entry| entry.map(|_| count + 1))?;
-    if entry_count != seal.files.len() {
+    if entry_count(path, seal.files.len())? != seal.files.len() {
         return Err(JournalError::InvalidHostEvidence);
     }
     let mut files = Vec::with_capacity(seal.files.len());

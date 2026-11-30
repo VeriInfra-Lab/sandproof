@@ -19,6 +19,7 @@ const FORMAT: u16 = 1;
 const MAX_FILES: usize = 32;
 const MAX_REFERENCES: usize = 16;
 const MAX_PLAN_BYTES: usize = 32_768;
+const MAX_REQUEST_BYTES: usize = 4_096;
 const MAX_SEAL_BYTES: usize = 8_192;
 
 const CONFIG_SQL: &str = "CREATE TABLE host_checkpoint_material_config (
@@ -106,6 +107,8 @@ pub struct CheckpointMaterialSource {
 #[serde(deny_unknown_fields)]
 pub struct HostCheckpointMaterialPlan {
     pub operation: OperationKey,
+    /// Canonical bytes of the accepted upstream request, supplied by the trusted dispatcher.
+    pub accepted_request: Vec<u8>,
     pub checkpoint: ResourceId,
     pub source: CheckpointMaterialSource,
     pub template_revision: ResourceId,
@@ -149,7 +152,8 @@ fn digest(bytes: &[u8]) -> ContentDigest {
 
 impl HostCheckpointMaterialPlan {
     fn validate(&self) -> Result<i64, JournalError> {
-        if !(2..=MAX_FILES).contains(&self.files.len())
+        if !(1..=MAX_REQUEST_BYTES).contains(&self.accepted_request.len())
+            || !(2..=MAX_FILES).contains(&self.files.len())
             || self.physical_parents.len() > MAX_REFERENCES
             || self.logical_parent.as_ref() == Some(&self.checkpoint)
             || self.source.node.deployment_id != self.operation.deployment
@@ -505,6 +509,8 @@ impl ControllerJournal {
             return Ok(saved.status());
         }
         let seal = files::stage(root, saved.digest, &plan.files, inputs)?;
+        #[cfg(test)]
+        tests::exit_at("data_synced");
         let encoded = seal.encode()?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let changed = tx.execute(
@@ -539,6 +545,8 @@ impl ControllerJournal {
         }
         require_physical_parents(&self.journal.connection, root, plan)?;
         files::publish(root, saved.digest, seal)?;
+        #[cfg(test)]
+        tests::exit_at("directory_published");
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let changed = tx.execute(
             "UPDATE host_checkpoint_material SET phase=2 WHERE operation=?1 AND phase=1",
@@ -548,6 +556,8 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         tx.commit()?;
+        #[cfg(test)]
+        tests::exit_at("adoption_committed");
         Ok(saved.receipt())
     }
 
