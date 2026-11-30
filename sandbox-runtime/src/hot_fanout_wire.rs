@@ -81,11 +81,19 @@ pub(crate) fn exchange(
     request: &[u8],
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
+    start_request(stream, request, deadline)?;
+    response_frame(stream, deadline)
+}
+
+fn start_request(stream: &mut UnixStream, request: &[u8], deadline: Instant) -> io::Result<()> {
     let length = request_length(request)?;
     write(stream, CONNECT, deadline)?;
     acknowledgement(stream, deadline)?;
     write(stream, &length, deadline)?;
-    write(stream, request, deadline)?;
+    write(stream, request, deadline)
+}
+
+fn response_frame(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
     read(stream, &mut length, deadline)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -100,12 +108,97 @@ pub(crate) fn exchange(
     Ok(response)
 }
 
+/// Original VM-private half-duplex material exchange. One absolute deadline
+/// covers the request, every payload read and write, and confirmation.
+pub struct HotFanoutMaterialStream {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl HotFanoutMaterialStream {
+    pub(crate) fn start(
+        mut stream: UnixStream,
+        request: &[u8],
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        start_request(&mut stream, request, deadline)?;
+        Ok(Self { stream, deadline })
+    }
+
+    /// Read the bounded control reply prior to download or after upload.
+    ///
+    /// # Errors
+    /// An invalid frame, EOF or timeout does not confirm the original work.
+    pub fn reply(&mut self) -> io::Result<Vec<u8>> {
+        response_frame(&mut self.stream, self.deadline)
+    }
+
+    /// Mark exact end of upload and keep the read half for confirmation.
+    ///
+    /// # Errors
+    /// Fails on expiry or a closed write half.
+    pub fn finish_upload(&self) -> io::Result<()> {
+        time_left(self.deadline)?;
+        self.stream.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+impl Read for HotFanoutMaterialStream {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(time_left(self.deadline)?))?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for HotFanoutMaterialStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(time_left(self.deadline)?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        time_left(self.deadline)?;
+        self.stream.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn checkpoint_stream_reads_export_and_confirms_half_closed_import() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut connect = [0; CONNECT.len()];
+            peer.read_exact(&mut connect).unwrap();
+            assert_eq!(connect, CONNECT);
+            peer.write_all(b"OK 1\n").unwrap();
+            let mut request = [0; 6];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"\0\0\0\x02{}");
+            peer.write_all(b"\0\0\0\x02[]raw").unwrap();
+            let mut payload = Vec::new();
+            peer.read_to_end(&mut payload).unwrap();
+            assert_eq!(payload, b"manifest-and-bytes");
+            peer.write_all(b"\0\0\0\x02{}").unwrap();
+        });
+        let mut stream = HotFanoutMaterialStream::start(host, b"{}", deadline()).unwrap();
+        assert_eq!(stream.reply().unwrap(), b"[]");
+        let mut bytes = [0; 3];
+        stream.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"raw");
+        stream.write_all(b"manifest-and-bytes").unwrap();
+        stream.finish_upload().unwrap();
+        assert_eq!(stream.reply().unwrap(), b"{}");
+        server.join().unwrap();
     }
 
     #[test]
