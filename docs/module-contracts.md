@@ -56,6 +56,10 @@ vsock。启动、观察和释放的成功都绑定原计划，未收到可信响
 [版本 1 线格式样例](../tools/tests/fixtures/checkpoint_guest_v1.json)沿用 Firecracker 宿主专用 vsock 770 的有界 JSON 帧。
 `checkpoint_probe` 核对监听器的运行身份，模板和宿主须验证实际能力及原 VMM。请求的外层运行代绑定监听器，计划内的 target 绑定会话、原始目标或分支及该目标的执行代。宿主以原授权操作映射唯一私有操作 ID，在写入前核对完整计划。新动作使用独立名称，旧预备起点协议保持原状。
 
+受保护模板的预备起点入口可将已登记的 workspace 执行器交给原 770 监听器。原热起点探测仍核对原 checkpoint pin。workspace probe 核对模板实际工具能力、原工作负载进程、独立 cgroup 和实际 `/work` 挂载。首次 runtime ID 和 incarnation 来自可信启动数据，公有目标和可捕获工作区由原受保护注册表核对。原工作区授权回调在捕获时须先停止接纳写者、排空已有操作，再交回同一工作区。主机仅通过该 VMM 的受保护 UDS 访问，来宾只受理 HOST CID。
+
+整机恢复时，宿主在已有原 Activate 许可后发送 `checkpoint_bind_runtime` v1。绑定请求核对前任运行代、严格递增且不同名的新运行代，以及同一原操作 ID、授权工作摘要和整机 manifest 摘要。来宾保守拒绝任何未确认已丢弃的工作，原子保存新运行代和完整绑定，才回显 `bound`。`checkpoint_observe_runtime_binding` 只读确认当前登记的同一绑定。旧计划失败、冲突拒绝、绑定写入不确定或缺少精确观察时仍保留原责任。独立的现行 `checkpoint_probe` 成功后宿主才可使用管理就绪结果。
+
 `checkpoint_capture` 的完成回执对应同一次 CRIU 镜像和 DeltaFS 文件层固定，含工作区和进程身份。本阶段提供单工作区 `/work` 的受保护模板适配器。模板须排空原 SDK 命令和文件流、围住独立 cgroup 中的工作负载并验证可写挂载。当前实现接受单线程、无子进程的受控进程，按序同步材料。宿主在对外发布前按原授权操作另行校验并持久接管材料。
 
 `checkpoint_prepare` 以宿主接管的检查点和匹配的材料摘要作为输入。候选使用私有覆盖层、PID/挂载/网络命名空间及独立 cgroup，恢复后仍停止。来宾记录准确计划再做效果，回复丢失或效果未知时用 `checkpoint_observe` 携完整原计划观察。候选存在和身份经实际读回之后才返回 `prepared`。回执绑定 PID、启动时钟、PID 命名空间、原 keeper、cgroup 的设备和 inode，以及原清单对应的各件只读挂载和实际占用。后续观察重新读取这些身份。它只提供来宾候选就绪事实。来宾通过 `checkpoint_discard` 先围住迟到的准备，再清理原候选，确认资源不存在后返回 `discarded`。

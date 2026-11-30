@@ -142,6 +142,14 @@ def _workspace_matches(init, merged):
         return False
 
 
+def source_matches(source):
+    worker = source.worker
+    return (worker.pid_namespace == source.init.pid_namespace and worker.current()
+            and _pids(source.scope) == {worker.pid}
+            and _workspace_matches(source.init, source.merged)
+            and _workspace_matches(worker, source.merged))
+
+
 def _check_workload_files(process):
     root = process / "root"
     workspace = WORKSPACE + "/"
@@ -283,9 +291,7 @@ class LinuxCheckpoint:
         slot = self.paths / plan.operation_id
         with self.capture_boundary(plan) as source:
             worker = source.worker
-            if (worker.pid_namespace != source.init.pid_namespace or not worker.current()
-                    or _pids(source.scope) != {worker.pid}
-                    or not _workspace_matches(source.init, source.merged)):
+            if not source_matches(source):
                 raise ValueError("unsupported workload scope")
             process = Path("/proc") / str(worker.pid)
             if (sum(1 for _ in (process / "task").iterdir()) != 1

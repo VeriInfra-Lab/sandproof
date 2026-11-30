@@ -76,7 +76,7 @@ def _payload(output):
     files = ["tools/__init__.py", *("tools/hot_fanout/" + name for name in (
         "__init__.py", "checkpoint.py", "checkpoint_candidate.py", "checkpoint_linux.py",
         "checkpoint_material.py",
-        "control.py", "linux.py", "service.py", "DELTABOX-LICENSE",
+        "control.py", "linux.py", "prepared.py", "service.py", "DELTABOX-LICENSE",
     ))]
     with zipfile.ZipFile(output, "x") as archive:
         for name in files:

@@ -93,6 +93,20 @@ def _runtime(value):
     return identifier(value["runtime_id"]), _generation(value["generation"])
 
 
+def _binding(value):
+    fields = {"operation_id", "work_sha256", "manifest_sha256", "previous", "runtime"}
+    if type(value) is not dict or value.keys() != fields:
+        raise ValueError("invalid checkpoint runtime binding")
+    identifier(value["operation_id"])
+    for name in ("work_sha256", "manifest_sha256"):
+        if type(value[name]) is not str or not SHA256.fullmatch(value[name]):
+            raise ValueError("invalid checkpoint runtime binding digest")
+    previous, runtime = _runtime(value["previous"]), _runtime(value["runtime"])
+    if runtime[0] == previous[0] or runtime[1] <= previous[1]:
+        raise ValueError("checkpoint runtime did not advance")
+    return previous, runtime
+
+
 class CheckpointGuest:
     """One owner for a boot-scoped private journal.
 
@@ -101,13 +115,15 @@ class CheckpointGuest:
     The host still owns the material handoff and any route decision.
     """
 
-    def __init__(self, state, runtime_id, generation, backend, *, max_plans):
+    def __init__(self, state, runtime_id, generation, backend, *, max_plans, scope=None):
         self.runtime = _runtime({"runtime_id": runtime_id, "generation": generation})
         if type(max_plans) is not int or not 1 <= max_plans <= 4096:
             raise ValueError("invalid checkpoint history budget")
         self.state = Path(state)
         self.backend = backend
         self.max_plans = max_plans
+        self.scope = None if scope is None else _public_id(scope)
+        self.bindings = []
         self.requests = RLock()
         private_directory(self.state)
         self.lock = os.open(self.state / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -115,7 +131,11 @@ class CheckpointGuest:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             identity = self.state / "runtime"
             if identity.exists():
-                if json.loads(identity.read_bytes()) != list(self.runtime):
+                saved = json.loads(identity.read_bytes())
+                if type(saved) is dict:
+                    self.bindings = saved["bindings"]
+                    saved = saved["runtime"]
+                if saved != list(self.runtime):
                     raise ValueError("checkpoint journal belongs to another runtime")
             else:
                 if any(self.state.glob("*.json")):
@@ -157,6 +177,8 @@ class CheckpointGuest:
         if type(request.get("version")) is not int or request["version"] != VERSION:
             raise ValueError("unsupported checkpoint protocol")
         operation = request["operation"]
+        if operation in {"checkpoint_bind_runtime", "checkpoint_observe_runtime_binding"}:
+            return self._runtime_binding(operation, request)
         if operation == "checkpoint_probe":
             if request.keys() != {"operation", "version", "runtime"}:
                 raise ValueError("invalid checkpoint probe")
@@ -166,7 +188,7 @@ class CheckpointGuest:
         if request.keys() != {"operation", "version", "plan"}:
             raise ValueError("invalid checkpoint operation")
         plan = Plan.parse(request["plan"])
-        self._check_runtime((plan.runtime_id, plan.generation))
+        self._check_plan(plan)
         if operation == "checkpoint_material_observe":
             return self._observe_import(plan)
         if operation == "checkpoint_discard":
@@ -178,13 +200,41 @@ class CheckpointGuest:
             raise ValueError("operation does not match checkpoint plan")
         return self._apply(operation, plan)
 
+    def _runtime_binding(self, operation, request):
+        if request.keys() != {"operation", "version", "binding"}:
+            raise ValueError("invalid checkpoint runtime binding request")
+        binding = request["binding"]
+        previous, runtime = _binding(binding)
+        original = next((row for row in self.bindings if row["operation_id"] == binding["operation_id"]), None)
+        if original is not None:
+            if original != binding or runtime != self.runtime:
+                raise ValueError("checkpoint runtime binding no longer matches")
+        elif operation == "checkpoint_observe_runtime_binding":
+            raise ValueError("checkpoint runtime binding has not been installed")
+        else:
+            self._check_runtime(previous)
+            if len(self.bindings) >= self.max_plans or any(
+                json.loads(path.read_bytes())["phase"] != "discarded" for path in self.state.glob("*.json")
+            ):
+                raise ValueError("checkpoint runtime has unsettled work or binding history is full")
+            bindings = [*self.bindings, binding]
+            try:
+                self._write(self.state / "runtime", {"runtime": runtime, "bindings": bindings})
+            except OSError:
+                # A failure after rename may have installed the next identity.
+                # Stop accepting both identities until protected restart reads it.
+                self.close()
+                raise
+            self.runtime, self.bindings = runtime, bindings
+        return {"version": VERSION, "status": "bound", "binding": binding}
+
     def export_materials(self, plan):
         with self.requests:
             return self._export_materials(plan)
 
     def _export_materials(self, plan):
         """Open the exact captured bytes under the authenticated guest owner."""
-        self._check_runtime((plan.runtime_id, plan.generation))
+        self._check_plan(plan)
         if self.lock is None or plan.kind != "capture":
             raise ValueError("export requires the original capture owner")
         path = self.state / (plan.operation_id + ".json")
@@ -199,7 +249,7 @@ class CheckpointGuest:
 
     def _import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         """Stage adopted bytes received from the authenticated host adapter."""
-        self._check_runtime((plan.runtime_id, plan.generation))
+        self._check_plan(plan)
         if self.lock is None or plan.kind != "prepare":
             raise ValueError("import requires the original destination owner")
         path = self.state / (plan.operation_id + ".json")
@@ -234,6 +284,11 @@ class CheckpointGuest:
     def _check_runtime(self, runtime):
         if self.runtime != runtime:
             raise ValueError("checkpoint runtime mismatch")
+
+    def _check_plan(self, plan):
+        self._check_runtime((plan.runtime_id, plan.generation))
+        if self.scope is not None and plan.scope != self.scope:
+            raise ValueError("checkpoint plan is outside the registered workspace")
 
     @staticmethod
     def _row(path, plan):
