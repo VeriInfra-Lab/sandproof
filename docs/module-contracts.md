@@ -51,6 +51,52 @@ vsock。启动、观察和释放的成功都绑定原计划，未收到可信响
 外部卷和调用者打开的文件句柄不随派生继承。父 VM 中的原 envd 仍承载父会话请求。
 组件回归和完整的中心、宿主、来宾 KVM 结果见 #1026。
 
+## 训练分支持久检查点（#1178，目标合同）
+
+[共享消息](../sandbox-protocol/src/checkpoint.rs)和[可执行样例](../sandbox-protocol/tests/checkpoint_examples.json)
+定义公开扩展 v1。受信模板修订持久绑定可用操作和经验证的保存范围，设备登记另行标识
+vsock，派生分支数由当前账本给出。创建原始受管目标时派生分支数为零。旧模板和旧会话只使用其原有资格；
+未验收的模板修订、来宾配置、挂载或运行条件在新操作准入时拒绝。整机继续使用原 pause/resume 入口，
+何时可接通带设备恢复由对应验收决定。
+
+| 调用 | HTTP | 原请求与成功结果 |
+|---|---|---|
+| `target.checkpoint()` | `POST /sandproof/lifecycle/checkpoint-operations` | `checkpoint` 绑定原目标版本与运行代，可指定 `retention_ms`。成功返回持久发布的检查点。 |
+| `target.restore(B)` | 同上 | `restore` 绑定目标版本、运行代和 B。成功返回同一逻辑目标的新版本与运行代。 |
+| `target.fork(N)` | `POST /sandproof/lifecycle/sessions/{parent}/branch-batches` | `fork` 的 `source.kind=target` 绑定该父会话内目标的版本和运行代。成功返回计划顺序中的新分支。 |
+| `B.fork(N)` | `POST /sandproof/lifecycle/checkpoints/{checkpoint}/branch-batches` | `fork` 的 `source.kind=checkpoint` 绑定 B。复用有界批次准入、身份及资源责任。 |
+| `branch.close()` / `B.delete()` | `POST /sandproof/lifecycle/checkpoint-operations` | `close` 指定分支的目标版本与运行代，`delete` 指定 B。成功分别确认访问撤销、终止新读者资格。 |
+| 查询原操作 | `GET /sandproof/lifecycle/operations/{window}/{sequence}` | 读取原键下已确认的进度或终态。 |
+| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表页有独立服务端上限和绑定原 owner 的不透明游标。 |
+
+新增写入携带 `protocol_version`、`window`、`sequence` 及带 `kind` 的 `action`。
+路径对象须与动作一致。原预备起点的 branch-batches 写入与读取继续使用原格式，公开 SDK 的
+commands/files 沿用原凭证及请求格式。窗口、序号和持久键复用生命周期合同，键空间与现有操作共享。
+先鉴权和解码结构，再查键并比较完整规范输入（含协议版本、动作和路径相关身份）。
+只有新键才校验协议支持、当前窗口、归属、版本、运行代和预算。省略和显式 null 表示同一保留期默认值，
+该相对输入在选择有效保留期或分配新身份前持久绑定。已接受的原键可跨窗口关闭重放，
+同键相同输入返回原引用，同键异参返回 `409`。历史结果仅是原操作记录，访问仍独立核验当前授权。
+
+正常 `202` 携带原 `operation`；训练适配器查原键，直到读到 `ready` 中的 `saved` 才交出 B。
+`pending` 表示已接受，`reconciling` 表示已确认原操作存在而效果或决定待核对，
+`cleaning_up` 表示尚有原责任；`failed` 只用于确认失败且本操作的必要清理已确认。
+语法错误返回 `400`，未知或其他 owner 对象返回 `404`，新请求版本不支持或状态冲突返回 `409`，
+预算不足返回 `429`。无法确认权威结果时返回 `500`；遇到未知提交或传输超时，调用方用发送前
+持有的窗口和序号查询。写入围栏期间既不否认原接受，也不发布猜测的 `ready`。
+
+持久 B 由宿主核验材料和依赖、同步并完成原 SQLite 接管后，再由中心在同一 Redis 决定中发布
+检查点和成功结果。热副本可加速内部执行；公开成功仍要求可冷恢复。首版以标准物理保存
+覆盖经受信模板登记的单个受管工作区和一致的受管进程，范围 ID 绑定该修订。无法控制的
+后台工作、共享可写映射和范围外可写挂载须拒绝。框架选择保存边界；保留期默认值和最大值
+由受保护的部署策略显式配置，无法满足时拒绝。实例到期、操作结果保留期及存档到期分别计时。
+父 VM 退出后，B 在保留期内仍可从同宿主的兼容 VM 冷恢复。删除或到期立即拒绝新读者，
+已有读取、后继依赖和写者继续持有引用，归零并确认物理回收后结算存储额度。
+
+文字样例中的 C 是切换前的原活动状态。原地回滚保留 C 至待发布的新代准备完成，
+预留并存额度；切换前确认失败则恢复 C，切换决定未知时两代均不得执行。确认切换并
+发布新代后撤销旧访问、退役 C。派生从 B 开新分支并消费分支额度，原目标保持 C。
+这两路均保留独立的 B。由原中心事务和宿主原回执判定以上结果。
+
 ## 第一阶段生命周期合同
 
 本节定义第一阶段必须满足的生命周期合同；实现、工程验收和机器证明是三种不同状态，统一在[覆盖记录](proof-coverage.md#current-status)登记。生产沿唯一当前协议与存储格式前进，不以旧版本备用入口绕过检查；历史组件格式不作为另一产品模式。合同文字不是启用开关，也不是已证明声明。
