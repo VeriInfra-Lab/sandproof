@@ -2,9 +2,10 @@ pub mod restore;
 
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
-    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
-    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    CheckpointMaterialFile, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
+    HostCheckpointAdoption, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 use std::{io::Read, path::PathBuf};
@@ -94,7 +95,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         context: AuthenticatedCenterContext,
         root: PathBuf,
         work: CheckpointMaterialWork,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<CheckpointMaterialReaderReleased, ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {
             app.finish_checkpoint_reader(&context, &root, &work)

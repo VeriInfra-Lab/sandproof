@@ -2,10 +2,7 @@
 mod files;
 mod ownership;
 mod preparation;
-pub use ownership::{
-    CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
-};
+pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
 pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};

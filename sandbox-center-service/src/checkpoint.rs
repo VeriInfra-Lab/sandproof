@@ -4,14 +4,15 @@
 
 mod evidence;
 mod material;
+pub(crate) use evidence::ReaderRelease;
 pub use evidence::{
-    CandidateEvidence, CheckpointWork, ForkPlacement, ReaderRelease, RestoreSourceRelease,
+    CandidateEvidence, CheckpointWork, ForkPlacement, ForkRouteRegistration, RestoreSourceRelease,
     WorkPosition,
 };
 use evidence::{matches_candidates, nonzero};
 pub use material::{
-    MaterialCutoff, MaterialKind, MaterialParent, MaterialRetirement, MaterialRetirementReceipt,
-    MaterialRetirementStatus,
+    CheckpointRetirementHost, MaterialCutoff, MaterialKind, MaterialParent, MaterialRetirement,
+    MaterialRetirementProgress, MaterialRetirementReceipt, MaterialRetirementStatus,
 };
 
 use sandproof_center_core::{CenterState, DecisionError};
@@ -109,6 +110,9 @@ pub enum HostDisposition {
     Activated {
         candidates: Vec<CandidateEvidence>,
         activation: ContentDigest,
+    },
+    ForkRouted {
+        routes: Vec<ForkRouteRegistration>,
     },
     CleaningUp {
         evidence: ContentDigest,
@@ -304,6 +308,22 @@ impl CheckpointPlan {
                 candidates,
                 activation,
             } => nonzero(*activation) && matches_candidates(&self.allocation, candidates),
+            HostDisposition::ForkRouted { routes } => {
+                matches!(&self.allocation, Allocation::Fork { .. })
+                    && routes.iter().enumerate().all(|(index, route)| {
+                        nonzero(route.registration)
+                            && !routes[..index]
+                                .iter()
+                                .any(|previous| previous.registration == route.registration)
+                    })
+                    && matches_candidates(
+                        &self.allocation,
+                        &routes
+                            .iter()
+                            .map(|route| route.candidate.clone())
+                            .collect::<Vec<_>>(),
+                    )
+            }
             HostDisposition::CleaningUp { evidence } => nonzero(*evidence),
             HostDisposition::Cleaned { reason, evidence } => {
                 nonzero(*evidence)
@@ -325,6 +345,20 @@ impl CheckpointPlan {
 impl Record {
     pub(crate) const fn plan(&self) -> &CheckpointPlan {
         &self.plan
+    }
+
+    pub(crate) fn material_retirement(&self) -> Option<&MaterialRetirementStatus> {
+        self.retirement.as_ref()
+    }
+
+    fn adopted_bytes(&self) -> Option<u64> {
+        match self.progress {
+            Progress::Finished {
+                disposition: HostDisposition::Adopted { reserved_bytes, .. },
+                ..
+            } => Some(reserved_bytes),
+            _ => None,
+        }
     }
 
     fn saved(&self) -> Option<(Checkpoint, ContentDigest, ContentDigest)> {
@@ -376,29 +410,31 @@ impl Record {
                             checkpoint: self.saved()?.0,
                         },
                     },
-                    HostDisposition::Activated { .. } => Outcome::Ready {
-                        completion: match &self.plan.allocation {
-                            Allocation::Restore { execution } => Completion::Restored {
-                                current: TargetPrecondition {
-                                    execution: execution.clone(),
-                                    version: target(&self.plan.request.action)?
-                                        .version
-                                        .checked_add(1)?,
-                                },
-                            },
-                            Allocation::Fork { placement } => Completion::Forked {
-                                branches: placement
-                                    .branches
-                                    .iter()
-                                    .map(|execution| TargetPrecondition {
+                    HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. } => {
+                        Outcome::Ready {
+                            completion: match &self.plan.allocation {
+                                Allocation::Restore { execution } => Completion::Restored {
+                                    current: TargetPrecondition {
                                         execution: execution.clone(),
-                                        version: placement.version,
-                                    })
-                                    .collect(),
+                                        version: target(&self.plan.request.action)?
+                                            .version
+                                            .checked_add(1)?,
+                                    },
+                                },
+                                Allocation::Fork { placement } => Completion::Forked {
+                                    branches: placement
+                                        .branches
+                                        .iter()
+                                        .map(|execution| TargetPrecondition {
+                                            execution: execution.clone(),
+                                            version: placement.version,
+                                        })
+                                        .collect(),
+                                },
+                                Allocation::Save { .. } => return None,
                             },
-                            Allocation::Save { .. } => return None,
-                        },
-                    },
+                        }
+                    }
                     HostDisposition::Cleaned { reason, .. } => Outcome::Failed { reason: *reason },
                     HostDisposition::CleaningUp { .. } | HostDisposition::Prepared { .. } => {
                         return None;
@@ -418,10 +454,20 @@ impl Record {
         matches!(
             self.progress,
             Progress::Finished {
-                disposition: HostDisposition::Activated { .. },
+                disposition: HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. },
                 ..
             }
         )
+    }
+
+    pub(crate) fn fork_routes(&self) -> Option<&[ForkRouteRegistration]> {
+        match &self.progress {
+            Progress::Finished {
+                disposition: HostDisposition::ForkRouted { routes },
+                ..
+            } => Some(routes),
+            _ => None,
+        }
     }
 
     fn source_retirement_pending(&self) -> bool {
@@ -462,6 +508,9 @@ impl Record {
             && self.plan.operation == release.operation
             && source(&self.plan.request.action) == Some(&release.checkpoint)
             && self.plan.input_adoption == Some(release.adoption)
+            && release
+                .manifest
+                .is_none_or(|manifest| self.plan.input_manifest == Some(manifest))
             && nonzero(release.evidence)
     }
 
@@ -471,11 +520,12 @@ impl Record {
         release: &ReaderRelease,
     ) -> Result<(), DecisionError> {
         if &self.plan.host != host
+            || release.manifest.is_none()
             || !self.valid_reader_release(release)
             || self
                 .reader_release
                 .as_ref()
-                .is_some_and(|previous| previous != release)
+                .is_some_and(|previous| previous.manifest.is_some() && previous != release)
         {
             return Err(DecisionError::Conflict);
         }
@@ -582,6 +632,14 @@ impl Record {
             } if matches!(&receipt.disposition, HostDisposition::Prepared { candidates: older } if older == candidates) => {
                 Ok(true)
             }
+            Progress::Finished {
+                disposition: HostDisposition::ForkRouted { routes },
+                ..
+            } if matches!(&receipt.disposition, HostDisposition::Prepared { candidates }
+                if routes.iter().map(|route| &route.candidate).eq(candidates)) =>
+            {
+                Ok(true)
+            }
             Progress::Finished { disposition, .. } if disposition != &receipt.disposition => {
                 Err(DecisionError::Conflict)
             }
@@ -600,11 +658,23 @@ impl Record {
                 HostDisposition::Activated {
                     candidates: original,
                     ..
-                } if original == candidates => Ok(false),
+                } if original == candidates
+                    && matches!(self.plan.allocation, Allocation::Restore { .. }) =>
+                {
+                    Ok(false)
+                }
+                HostDisposition::ForkRouted { routes }
+                    if routes.iter().map(|route| &route.candidate).eq(candidates) =>
+                {
+                    Ok(false)
+                }
                 _ => Err(DecisionError::Conflict),
             },
             Progress::Claimed {}
-                if matches!(receipt.disposition, HostDisposition::Activated { .. }) =>
+                if matches!(
+                    receipt.disposition,
+                    HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. }
+                ) =>
             {
                 Err(DecisionError::Conflict)
             }

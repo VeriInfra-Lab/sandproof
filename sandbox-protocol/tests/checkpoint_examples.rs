@@ -150,3 +150,28 @@ fn checkpoint_requests_reject_client_identity_and_invalid_positive_fields() {
     assert_ne!(later, omitted);
     assert!(matches!(later.action, Action::Checkpoint { .. }));
 }
+
+#[test]
+fn checkpoint_display_keeps_template_device_runtime_and_retention_separate() {
+    use sandproof_protocol::checkpoint::{CheckpointPage, TargetView};
+
+    let sample = fixture();
+    let target: TargetView = round_trip(&sample["target_view"]);
+    let page: CheckpointPage = round_trip(&sample["checkpoint_list"]["body"]);
+    assert!(target.vsock_configured);
+    assert_eq!(target.active_branches, 0);
+    let [saved] = page.items.as_slice() else {
+        panic!("expected one published checkpoint");
+    };
+    assert_eq!(saved.captured, target.current.execution);
+    assert_eq!(saved.template_revision, target.template_revision);
+    assert_eq!(
+        Some(&saved.scope),
+        target.capabilities.checkpoint_scope.as_ref()
+    );
+    assert_ne!(
+        target.instance_expires_at_ms,
+        saved.checkpoint_expires_at_ms
+    );
+    assert!(page.next_cursor.is_none());
+}

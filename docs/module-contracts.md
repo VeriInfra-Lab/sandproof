@@ -66,8 +66,19 @@ vsock，派生分支数由当前账本给出。创建原始受管目标时派生
 | `target.fork(N)` | `POST /sandproof/lifecycle/sessions/{parent}/branch-batches` | `fork` 的 `source.kind=target` 绑定该父会话内目标的版本和运行代。成功返回计划顺序中的新分支。 |
 | `B.fork(N)` | `POST /sandproof/lifecycle/checkpoints/{checkpoint}/branch-batches` | `fork` 的 `source.kind=checkpoint` 绑定 B。复用有界批次准入、身份及资源责任。 |
 | `branch.close()` / `B.delete()` | `POST /sandproof/lifecycle/checkpoint-operations` | `close` 指定分支的目标版本与运行代，`delete` 指定 B。成功分别确认访问撤销、终止新读者资格。 |
+| 查询目标 | `GET /sandproof/lifecycle/checkpoint-targets/{kind}/{id}` | 返回当前目标版本、模板修订与已启用能力、vsock 配置、活动派生分支数和实例截止。 |
 | 查询原操作 | `GET /sandproof/lifecycle/operations/{window}/{sequence}` | 读取原键下已确认的进度或终态。 |
-| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表页有独立服务端上限和绑定原 owner 的不透明游标。 |
+| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表返回 `items` 和 `next_cursor`。 |
+
+目标查询的 `kind` 为 `original` 或 `branch`，`id` 分别用会话 ID 或原 SDK 分支 ID。
+活动派生分支数按其父会话计算。启用保存时 `checkpoint_scope` 给出模板登记的范围；
+`null` 表示保存未启用。旧会话和中间版本如果尚无该受保护登记，保留原生命周期和热起点处理。
+
+列表以检查点 ID 稳定升序返回，`limit` 默认 32，允许 1–64。继续时传 `cursor`，每页重新鉴权，
+过滤已删、到期和其他 owner 的存档。游标绑定部署和 owner，`next_cursor=null` 表示这次读取无下一页。
+无效的页参数返回 `400`，外部 owner 的游标按未知处理。并发新增或删除会改变后续页，页引用不延长存档保留期。
+`instance_expires_at_ms`、`result_expires_at_ms` 和 `checkpoint_expires_at_ms` 都是 Unix 毫秒，
+操作结果未分配留存截止时返回 `null`。
 
 新增写入携带 `protocol_version`、`window`、`sequence` 及带 `kind` 的 `action`。
 路径对象须与动作一致。原预备起点的 branch-batches 写入与读取继续使用原格式，公开 SDK 的
@@ -80,8 +91,8 @@ commands/files 沿用原凭证及请求格式。窗口、序号和持久键复�
 正常 `202` 携带原 `operation`；训练适配器查原键，直到读到 `ready` 中的 `saved` 才交出 B。
 `pending` 表示已接受，`reconciling` 表示已确认原操作存在而效果或决定待核对，
 `cleaning_up` 表示尚有原责任；`failed` 只用于确认失败且本操作的必要清理已确认。
-语法错误返回 `400`，未知或其他 owner 对象返回 `404`，新请求版本不支持或状态冲突返回 `409`，
-预算不足返回 `429`。无法确认权威结果时返回 `500`；遇到未知提交或传输超时，调用方用发送前
+结构错误或新键无法支持协议版本返回 `400`，未知或其他 owner 对象返回 `404`，
+同键输入变化或状态冲突返回 `409`，预算不足返回 `429`。无法确认权威结果时返回 `500`；遇到未知提交或传输超时，调用方用发送前
 持有的窗口和序号查询。写入围栏期间既不否认原接受，也不发布猜测的 `ready`。
 
 持久 B 由宿主核验材料和依赖、同步并完成原 SQLite 接管后，再由中心在同一 Redis 决定中发布
@@ -99,7 +110,7 @@ commands/files 沿用原凭证及请求格式。窗口、序号和持久键复�
 
 中心候选（#1181）的接受、派发领用、候选选择及发布使用原 Redis 业务包络。领用确认后存在一次初次发送资格；其后仅按持久原计划向原宿主查询，或接续已经确认的选择。宿主尚未收到时，须先封闭原收件身份再确认清理，避免迟到的初次请求执行。保存仅在宿主对原计划提供持久接管回执后发布。恢复与派生先提交唯一候选选择，再以准确激活回执提交完成。原 SDK 路由在原地恢复围栏内拒绝旧目标。逻辑删除关闭新读取，保留已有读取和物理占额。产品宿主适配、新代路由与物理退额由对应工作包接通。
 
-恢复与派生的准备回执绑定实际候选及准备指纹，激活必须保留完整原候选集合；派生同时核对承载会话、运行代、版本与每路端口。中心按原键读回选择和待清理责任。完成业务操作后仍持有已接受的材料读取，直至原宿主确认关闭。物理父引用在子材料接受时固定，并保持到子材料精确清理或确认退役。逻辑删除或到期后，中心只对引用归零的原材料持久颁发退役许可。宿主还要独立核对本地读者、写者、后继与被删文件；匹配的宿主退役回执经 Redis 确认后才释放原额度。
+恢复与派生的准备回执绑定实际候选及准备指纹，激活必须保留完整原候选集合；派生同时核对承载会话、运行代、版本与每路端口。中心按原键读回选择和待清理责任。完成业务操作后仍持有已接受的材料读取，直至原宿主确认关闭。物理父引用在子材料接受时固定，并保持到子材料精确清理或确认退役。逻辑删除或到期后，中心只对引用归零的原材料持久颁发退役许可。宿主还要独立核对本地读者、写者、后继与被删文件；匹配的宿主退役回执须原样返回许可，且实际释放字节数等于原宿主接管字节数。Redis 以原保存键一起提交回执摘要、宿主字节数和中心上界退额。宿主暂时持有或确认丢失时，沿原保存键重读同一许可并接续。
 
 ### 训练检查点的宿主材料接管（#1180）
 

@@ -5,13 +5,15 @@ use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation};
 use crate::{
     application::authority_error,
     checkpoint::{
-        Allocation, CheckpointPlan, CheckpointReceipt, CheckpointWork, HostDisposition,
-        MaterialParent, MaterialRetirement, MaterialRetirementReceipt, ReaderRelease,
-        RecoverySelection, RestoreSourceRelease, source, target,
+        Allocation, CheckpointPlan, CheckpointReceipt, CheckpointRetirementHost, CheckpointWork,
+        ForkPlacement, ForkRouteRegistration, HostDisposition, MaterialParent, MaterialRetirement,
+        MaterialRetirementProgress, MaterialRetirementReceipt, RecoverySelection,
+        RestoreSourceRelease, source, target,
     },
 };
 use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
+use sandproof_controller_service::CheckpointMaterialReaderReleased;
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{
@@ -80,6 +82,9 @@ impl SharedBusinessAuthority {
             || current.metadata.has_branch_key(&operation)
         {
             return Err(PortError::Conflict);
+        }
+        if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
+            return Err(PortError::Invalid);
         }
         if current
             .center
@@ -213,6 +218,9 @@ impl SharedBusinessAuthority {
         {
             return Err(PortError::Conflict);
         }
+        if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
+            return Err(PortError::Invalid);
+        }
         if current
             .center
             .public_request_window(owner)
@@ -220,9 +228,6 @@ impl SharedBusinessAuthority {
             != Some(request.window)
         {
             return Err(PortError::Conflict);
-        }
-        if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
-            return Err(PortError::Invalid);
         }
         authority
             .decide(|confirmed| {
@@ -308,7 +313,21 @@ impl SharedBusinessAuthority {
         authenticated_host: &NodeIdentity,
         operation: &OperationKey,
         now_ms: u64,
-    ) -> Result<crate::checkpoint::ForkPlacement, PortError> {
+    ) -> Result<ForkPlacement, PortError> {
+        self.checkpoint_fork_routes(authenticated_host, operation, now_ms)
+            .map(|(placement, _)| placement)
+    }
+
+    /// Read the original ordered host route receipts under the live carrier.
+    ///
+    /// # Errors
+    /// Unconfirmed, unregistered, stale, or foreign routes cannot be selected.
+    pub fn checkpoint_fork_routes(
+        &self,
+        authenticated_host: &NodeIdentity,
+        operation: &OperationKey,
+        now_ms: u64,
+    ) -> Result<(ForkPlacement, Vec<ForkRouteRegistration>), PortError> {
         let current = self.snapshot()?;
         let row = current
             .metadata
@@ -320,11 +339,9 @@ impl SharedBusinessAuthority {
         let Allocation::Fork { placement } = &row.plan().allocation else {
             return Err(PortError::NotFound);
         };
-        if !row.activated() {
-            return Err(PortError::NotFound);
-        }
+        let routes = row.fork_routes().ok_or(PortError::NotFound)?;
         require_fork_carrier(&current, row.plan(), placement, now_ms)?;
-        Ok(placement.clone())
+        Ok((placement.clone(), routes.to_vec()))
     }
 
     /// # Errors
@@ -332,13 +349,24 @@ impl SharedBusinessAuthority {
     pub fn confirm_checkpoint_reader_release(
         &self,
         host: &NodeIdentity,
-        release: &ReaderRelease,
+        receipt: &CheckpointMaterialReaderReleased,
     ) -> Result<(), PortError> {
+        if host != &receipt.node {
+            return Err(PortError::Conflict);
+        }
+        let release = crate::checkpoint::ReaderRelease {
+            operation: receipt.operation.clone(),
+            checkpoint: CheckpointId::try_from(receipt.checkpoint.as_str())
+                .map_err(|_| PortError::Invalid)?,
+            adoption: receipt.adoption,
+            manifest: Some(receipt.manifest),
+            evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
+        };
         self.change_checkpoints(|ledger| {
             ledger
                 .find_mut(&release.operation)
                 .ok_or(DecisionError::NotFound)?
-                .release_reader(host, release)
+                .release_reader(host, &release)
         })
     }
 
@@ -379,6 +407,53 @@ impl SharedBusinessAuthority {
         receipt: &MaterialRetirementReceipt,
     ) -> Result<(), PortError> {
         self.change_checkpoints(|ledger| ledger.confirm_retirement(host, receipt))
+    }
+
+    /// Drive one original retirement. The permit is committed before the
+    /// host call. A hold or unavailable reply is resolved with the same permit.
+    ///
+    /// # Errors
+    /// A mismatched responder, permit, or adopted byte count cannot settle quota.
+    pub fn drive_checkpoint_material_retirement(
+        &self,
+        owner: &TenantId,
+        checkpoint: &CheckpointId,
+        now_ms: u64,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        let permit = self.begin_checkpoint_material_retirement(owner, checkpoint, now_ms)?;
+        self.reconcile_checkpoint_material_retirement(&permit.saving_operation, host)
+    }
+
+    /// Resume only the already committed permit under the original save key.
+    ///
+    /// # Errors
+    /// Missing or unconfirmed material never authorizes a first host retirement.
+    pub fn reconcile_checkpoint_material_retirement(
+        &self,
+        saving_operation: &OperationKey,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        let current = self.snapshot()?;
+        let status = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(saving_operation))
+            .and_then(crate::checkpoint::Record::material_retirement)
+            .ok_or(PortError::NotFound)?;
+        let permit = &status.permit;
+        if status.evidence.is_some() {
+            return Ok(MaterialRetirementProgress::Settled);
+        }
+        let Some((authenticated, receipt)) = host.retire_material(permit)? else {
+            return Ok(MaterialRetirementProgress::Held);
+        };
+        if authenticated != permit.host || &receipt.retirement != permit {
+            return Err(PortError::Conflict);
+        }
+        self.confirm_checkpoint_material_retirement(&authenticated, &receipt)?;
+        Ok(MaterialRetirementProgress::Settled)
     }
 
     fn change_checkpoints<R>(
@@ -473,6 +548,7 @@ impl SharedBusinessAuthority {
             receipt.disposition,
             HostDisposition::Prepared { .. }
                 | HostDisposition::Activated { .. }
+                | HostDisposition::ForkRouted { .. }
                 | HostDisposition::Adopted { .. }
         ) {
             if let Some(expected) = target(&receipt.plan.request.action) {

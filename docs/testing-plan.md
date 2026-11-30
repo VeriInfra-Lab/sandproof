@@ -64,7 +64,8 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 
 [公开夹具](../sandbox-protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
 分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
-已接受待核对、未知提交、异参、跨 owner 和额度拒绝。运行
+已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
+目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
 `cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
 HTTP、持久化和实机分别按下面的产品路径取证。
 
@@ -99,6 +100,10 @@ HTTP、持久化和实机分别按下面的产品路径取证。
 原型的 Linux 6.8 内核未内置或配置 vsock。可把固定 Linux v6.8 构建出的完整三件 virtio-vsock 模块集装入禁用镜像作候选，装配器只核对来源清单和安装字节。启用前须核对固定 ELF 导出、模块 ABI 和加载结果，并由实际 Firecracker 经宿主 UDS 发送管理探针。模块装配或内核版本字符串相同仅用于进入后续探测。
 
 真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
+
+### 检查点跨库材料退额组件（#1185）
+
+以原 Redis 业务包络、原宿主 SQLite 和一次性材料目录检查同一保存键的截止、已有宿主读者、物理删除、丢回执、宿主重新打开和中心退还原上界。在正常链中宿主只回报原接管的实际字节，中心仍保留完整上界直至 Redis 确认。另拒绝异令牌和不同实际字节。入口为 `sandproof-center-service/test:business_authority checkpoint::original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound`；受控调用替代节点传输，真实产品 mTLS 与 KVM 另验。
 
 ## 第一阶段生命周期验收
 

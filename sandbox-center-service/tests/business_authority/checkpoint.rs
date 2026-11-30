@@ -1,12 +1,13 @@
 use super::*;
 use sandproof_center_service::checkpoint::{
-    Allocation, CandidateEvidence, CheckpointLimits, CheckpointReceipt, HostDisposition,
-    ReaderRelease, RecoverySelection, RestoreSourceRelease, WorkPosition,
+    Allocation, CandidateEvidence, CheckpointLimits, CheckpointReceipt, ForkPlacement,
+    ForkRouteRegistration, HostDisposition, RecoverySelection, RestoreSourceRelease, WorkPosition,
 };
+use sandproof_controller_service::application::branching::{BranchBatchIdentity, BranchTarget};
 use sandproof_protocol::{
     TenantId,
     checkpoint::{
-        Action, CheckpointId, Failure, Outcome, Request, TargetExecution, TargetId,
+        Action, CheckpointId, Failure, ForkSource, Outcome, Request, TargetExecution, TargetId,
         TargetPrecondition,
     },
     lifecycle::{ContentDigest, LifecycleOperation, OperationKey},
@@ -134,6 +135,14 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
     );
     let mut rewritten = request.clone();
     rewritten.protocol_version += 1;
+    let fresh_version = Request {
+        sequence: 9.try_into().unwrap(),
+        ..rewritten.clone()
+    };
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &fresh_version, other_plan.clone(), NOW),
+        Err(PortError::Invalid)
+    );
     assert_eq!(
         authority.accept_checkpoint_operation(&owner, &rewritten, other_plan.clone(), NOW),
         Err(PortError::Conflict)
@@ -572,11 +581,12 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
             .unwrap()
             .restore_source_retirement_pending
     );
-    let release = ReaderRelease {
+    let release = sandproof_controller_service::CheckpointMaterialReaderReleased {
         operation: operation.clone(),
-        checkpoint: checkpoint.clone(),
+        node: host.clone(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        manifest: receipt.plan.input_manifest.unwrap(),
         adoption: digest(11),
-        evidence: digest(17),
     };
     authority
         .confirm_checkpoint_reader_release(&host, &release)
@@ -719,6 +729,88 @@ fn adopt_small(
 }
 
 #[test]
+fn public_delete_checks_existing_key_before_fresh_protocol_version() {
+    use sandproof_protocol::checkpoint::{Acceptance, Completion};
+
+    // Exercise the public Delete body and result from the line 1 fixture
+    // against the real authority, using the original window/sequence pair.
+    let examples: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../sandbox-protocol/tests/checkpoint_examples.json"
+    ))
+    .unwrap();
+    let delete = &examples["cases"]["delete_checkpoint"];
+    let request: Request = serde_json::from_value(delete[0]["request"]["body"].clone()).unwrap();
+    let accepted: Acceptance =
+        serde_json::from_value(delete[0]["response"]["body"].clone()).unwrap();
+    let Action::Delete { checkpoint } = &request.action else {
+        panic!("expected public Delete fixture");
+    };
+    let unsupported: Request = serde_json::from_value(
+        examples["cases"]["unsupported_version"][0]["request"]["body"].clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        examples["cases"]["unsupported_version"][0]["response"]["status"],
+        400
+    );
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running(&fixture, &proxy);
+    adopt_small(
+        &authority,
+        &owner,
+        &expected,
+        1,
+        checkpoint.as_str(),
+        vec![],
+    );
+    let query =
+        || authority.query_checkpoint_operation(&owner, request.window, request.sequence, NOW);
+    let wrong_version = Request {
+        protocol_version: unsupported.protocol_version,
+        ..request.clone()
+    };
+    assert_eq!(
+        authority.logically_delete_checkpoint(&owner, &wrong_version, NOW),
+        Err(PortError::Invalid)
+    );
+    assert_eq!(query(), Err(PortError::NotFound));
+    assert!(authority.query_checkpoint(&owner, checkpoint, NOW).is_ok());
+
+    let original = authority
+        .logically_delete_checkpoint(&owner, &request, NOW)
+        .unwrap();
+    assert_eq!(original.operation, operation(&owner, &request));
+    assert_eq!(original.operation.window, accepted.operation.window);
+    assert_eq!(original.operation.sequence, accepted.operation.sequence);
+    assert_eq!(
+        query().unwrap().outcome,
+        Outcome::Ready {
+            completion: Completion::Deleted {
+                checkpoint: checkpoint.clone(),
+            }
+        }
+    );
+    let changed_checkpoint = Request {
+        action: Action::Delete {
+            checkpoint: "unrelated".try_into().unwrap(),
+        },
+        ..request.clone()
+    };
+    for changed in [&wrong_version, &changed_checkpoint] {
+        assert_eq!(
+            authority.logically_delete_checkpoint(&owner, changed, NOW),
+            Err(PortError::Conflict)
+        );
+    }
+    assert_eq!(
+        authority.logically_delete_checkpoint(&owner, &request, NOW + 1),
+        Ok(original)
+    );
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "one uninterrupted Redis history with exact receipts"
@@ -778,8 +870,14 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
     );
     let mut wrong = MaterialRetirementReceipt {
         retirement: permit.clone(),
-        evidence: digest(21),
+        released_bytes: 30,
     };
+    wrong.released_bytes = 29;
+    assert_eq!(
+        authority.confirm_checkpoint_material_retirement(&permit.host, &wrong),
+        Err(PortError::Conflict)
+    );
+    wrong.released_bytes = 30;
     wrong.retirement.adoption = digest(99);
     assert_eq!(
         authority.confirm_checkpoint_material_retirement(&permit.host, &wrong),
@@ -791,7 +889,7 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
     );
     let receipt = MaterialRetirementReceipt {
         retirement: permit.clone(),
-        evidence: digest(22),
+        released_bytes: 30,
     };
     proxy.lose_after(1);
     assert_eq!(
@@ -810,7 +908,7 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
             .material_retirement
             .unwrap()
             .evidence,
-        Some(receipt.evidence)
+        Some(receipt.digest().unwrap())
     );
     authority
         .confirm_checkpoint_material_retirement(&permit.host, &receipt)
@@ -823,7 +921,7 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
             &b_permit.host,
             &MaterialRetirementReceipt {
                 retirement: b_permit.clone(),
-                evidence: digest(23),
+                released_bytes: 30,
             },
         )
         .unwrap();
@@ -850,13 +948,9 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
     reason = "one uninterrupted Redis history with exact receipts"
 )]
 fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
-    use sandproof_center_service::checkpoint::ForkPlacement;
-    use sandproof_controller_service::application::branching::{BranchBatchIdentity, BranchTarget};
-    use sandproof_protocol::checkpoint::ForkSource;
-
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (authority, _, owner, expected) = running(&fixture, &proxy);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
     let (save_request, _, _) = save(&expected, 1, "save-a");
     let request = Request {
         action: Action::Fork {
@@ -923,6 +1017,20 @@ fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
         )
         .unwrap()
         .operation;
+    assert_eq!(
+        authority
+            .accept_checkpoint_operation(
+                &owner,
+                &request,
+                Allocation::Fork {
+                    placement: placement.clone()
+                },
+                NOW + 1,
+            )
+            .unwrap()
+            .operation,
+        key
+    );
     let plan = authority.claim_checkpoint_dispatch(&key).unwrap();
     let mut receipt = CheckpointReceipt {
         plan,
@@ -965,12 +1073,54 @@ fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
         Err(PortError::NotFound)
     );
     receipt.disposition = HostDisposition::Activated {
-        candidates,
+        candidates: candidates.clone(),
         activation: digest(9),
     };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    let routes = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| ForkRouteRegistration {
+            candidate,
+            registration: digest(10 + u8::try_from(index).unwrap()),
+        })
+        .collect::<Vec<_>>();
+    let mut wrong_generation = routes.clone();
+    wrong_generation[0].candidate.execution.generation = 2.try_into().unwrap();
+    receipt.disposition = HostDisposition::ForkRouted {
+        routes: wrong_generation,
+    };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.checkpoint_fork_routes(&host, &key, NOW),
+        Err(PortError::NotFound)
+    );
+    receipt.disposition = HostDisposition::ForkRouted {
+        routes: routes.clone(),
+    };
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(
+        authority.checkpoint_fork_routes(&host, &key, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    authority.recover().unwrap();
     authority
-        .observe_checkpoint_operation(&host, &receipt, NOW)
+        .observe_checkpoint_operation(&host, &receipt, NOW + 1)
         .unwrap();
+    assert_eq!(
+        authority.checkpoint_fork_routes(&host, &key, NOW + 1),
+        Ok((placement.clone(), routes))
+    );
     assert_eq!(
         authority.checkpoint_fork_placement(&host, &key, NOW),
         Ok(placement)
@@ -978,5 +1128,334 @@ fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
     assert_eq!(
         authority.checkpoint_fork_placement(&wire::node("other"), &key, NOW),
         Err(PortError::NotFound)
+    );
+}
+
+struct JournalRetirement<'a> {
+    journal: std::cell::RefCell<&'a mut sandproof_controller_service::ControllerJournal>,
+    root: &'a std::path::Path,
+    node: sandproof_protocol::internal::NodeIdentity,
+    lose_next_receipt: std::cell::Cell<bool>,
+    calls: std::cell::Cell<usize>,
+}
+
+impl sandproof_center_service::checkpoint::CheckpointRetirementHost for JournalRetirement<'_> {
+    fn retire_material(
+        &self,
+        permit: &sandproof_center_service::checkpoint::MaterialRetirement,
+    ) -> Result<
+        Option<(
+            sandproof_protocol::internal::NodeIdentity,
+            sandproof_center_service::checkpoint::MaterialRetirementReceipt,
+        )>,
+        PortError,
+    > {
+        self.calls.set(self.calls.get() + 1);
+        let receipt = self
+            .journal
+            .borrow_mut()
+            .retire_checkpoint_materials(self.root, permit, i64::try_from(NOW).unwrap())
+            .unwrap();
+        if receipt.is_some() && self.lose_next_receipt.replace(false) {
+            return Err(PortError::OutcomeUnknown);
+        }
+        Ok(receipt.map(|receipt| (self.node.clone(), receipt)))
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one Redis, SQLite and physical retirement history"
+)]
+fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound() {
+    use sandproof_center_service::checkpoint::MaterialRetirementProgress;
+    use sandproof_controller_service::{
+        CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
+        CheckpointMaterialSource, CheckpointMaterialTarget, CheckpointMaterialWork,
+        HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
+        HostCheckpointMaterialReservation,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        io::Read,
+        os::unix::fs::DirBuilderExt,
+    };
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, proposal, checkpoint) = save(&expected, 1, "save-host");
+    let operation = authority
+        .accept_checkpoint_operation(&owner, &request, proposal, NOW)
+        .unwrap()
+        .operation;
+    let original = authority.claim_checkpoint_dispatch(&operation).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let database = root.join("host.db");
+    let material = root.join("materials");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&material)
+        .unwrap();
+    let mut journal = local::open_complete(&database, "0123456789abcdef").unwrap();
+    journal
+        .configure_checkpoint_materials(
+            &material,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 2,
+                max_bytes: 1024,
+            },
+        )
+        .unwrap();
+    let image = b"process".as_slice();
+    let layer = b"layer".as_slice();
+    let host_plan = HostCheckpointMaterialPlan {
+        operation: operation.clone(),
+        accepted_request: serde_json::to_vec(&request).unwrap(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        source: CheckpointMaterialSource {
+            node: original.host.clone(),
+            session: expected.execution.session.clone(),
+            target: CheckpointMaterialTarget::Root,
+            incarnation: expected.execution.incarnation,
+            generation: expected.execution.generation,
+            capture: 1.try_into().unwrap(),
+            writer: "capture-worker".try_into().unwrap(),
+        },
+        template_revision: original.template_revision.clone(),
+        template: digest(1),
+        scope: "workspace".try_into().unwrap(),
+        tool: digest(2),
+        logical_parent: None,
+        physical_parents: vec![],
+        files: [
+            ("image", CheckpointMaterialKind::ProcessImage, image),
+            ("layer", CheckpointMaterialKind::FileLayer, layer),
+        ]
+        .into_iter()
+        .map(|(name, kind, bytes)| CheckpointMaterialFile {
+            name: name.try_into().unwrap(),
+            kind,
+            bytes: u64::try_from(bytes.len()).unwrap().try_into().unwrap(),
+            sha256: ContentDigest::from_sha256(
+                ring::digest::digest(&ring::digest::SHA256, bytes)
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            ),
+        })
+        .collect(),
+    };
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&material, &host_plan)
+            .unwrap(),
+        HostCheckpointMaterialReservation::Accepted
+    );
+    let mut image_input = image;
+    let mut layer_input = layer;
+    let mut bytes: [&mut dyn Read; 2] = [&mut image_input, &mut layer_input];
+    journal
+        .stage_checkpoint_materials(&material, &host_plan, &mut bytes)
+        .unwrap();
+    let adopted = journal
+        .adopt_checkpoint_materials(&material, &host_plan)
+        .unwrap();
+    let adoption = adopted.digest().unwrap();
+    let host = adopted.source.node;
+    authority
+        .observe_checkpoint_operation(
+            &host,
+            &CheckpointReceipt {
+                plan: original,
+                disposition: HostDisposition::Adopted {
+                    manifest: adopted.manifest_sha256,
+                    adoption,
+                    reserved_bytes: adopted.reserved_bytes,
+                    physical_parents: vec![],
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+
+    let fork = Request {
+        sequence: 2.try_into().unwrap(),
+        action: Action::Fork {
+            source: ForkSource::Checkpoint {
+                checkpoint: checkpoint.clone(),
+            },
+            count: 1.try_into().unwrap(),
+        },
+        ..request.clone()
+    };
+    let sandbox: sandproof_protocol::SandboxId = "branch-historical-0".try_into().unwrap();
+    let target = BranchTarget {
+        sandbox: sandbox.clone(),
+        port: 31_001.try_into().unwrap(),
+    };
+    let execution = TargetExecution {
+        target: TargetId::Branch { branch: sandbox },
+        ..expected.execution.clone()
+    };
+    let placement = ForkPlacement {
+        batch: BranchBatchIdentity {
+            parent: execution.session.clone(),
+            incarnation: execution.incarnation,
+            checkpoint: host_plan.checkpoint.clone(),
+            batch: "historical".try_into().unwrap(),
+        },
+        version: expected.version,
+        targets: vec![target.clone()],
+        branches: vec![execution.clone()],
+    };
+    let fork_key = authority
+        .accept_checkpoint_operation(&owner, &fork, Allocation::Fork { placement }, NOW)
+        .unwrap()
+        .operation;
+    let mut fork_receipt = CheckpointReceipt {
+        plan: authority.claim_checkpoint_dispatch(&fork_key).unwrap(),
+        disposition: HostDisposition::Prepared {
+            candidates: vec![CandidateEvidence {
+                execution: execution.clone(),
+                port: Some(target.port),
+                prepared: digest(20),
+            }],
+        },
+    };
+    authority
+        .observe_checkpoint_operation(&host, &fork_receipt, NOW)
+        .unwrap();
+    let reader = CheckpointMaterialWork {
+        operation: fork_key.clone(),
+        node: host.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: host_plan.checkpoint.clone(),
+            manifest: adopted.manifest_sha256,
+            adoption,
+        },
+    };
+    journal
+        .with_checkpoint_reader(&material, &reader, |_| Ok(()))
+        .unwrap();
+    let delete = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Delete {
+            checkpoint: checkpoint.clone(),
+        },
+        ..request
+    };
+    authority
+        .logically_delete_checkpoint(&owner, &delete, NOW)
+        .unwrap();
+    assert_eq!(
+        authority.begin_checkpoint_material_retirement(&owner, &checkpoint, NOW),
+        Err(PortError::Conflict)
+    );
+    let released = journal
+        .finish_checkpoint_reader(&material, &reader)
+        .unwrap();
+    assert!(
+        authority
+            .checkpoint_work(&host, &fork_key)
+            .unwrap()
+            .material_reader_held
+    );
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(&host, &released),
+        Err(PortError::Conflict)
+    );
+    fork_receipt.disposition = HostDisposition::ForkRouted {
+        routes: vec![ForkRouteRegistration {
+            candidate: CandidateEvidence {
+                execution,
+                port: Some(target.port),
+                prepared: digest(20),
+            },
+            registration: digest(21),
+        }],
+    };
+    authority
+        .observe_checkpoint_operation(&host, &fork_receipt, NOW)
+        .unwrap();
+    let mut wrong_manifest = released.clone();
+    wrong_manifest.manifest = digest(99);
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(&host, &wrong_manifest),
+        Err(PortError::Conflict)
+    );
+    assert!(
+        authority
+            .checkpoint_work(&host, &fork_key)
+            .unwrap()
+            .material_reader_held
+    );
+    authority
+        .confirm_checkpoint_reader_release(&host, &released)
+        .unwrap();
+    assert!(
+        !authority
+            .checkpoint_work(&host, &fork_key)
+            .unwrap()
+            .material_reader_held
+    );
+    {
+        let adapter = JournalRetirement {
+            journal: RefCell::new(&mut journal),
+            root: &material,
+            node: host.clone(),
+            lose_next_receipt: Cell::new(true),
+            calls: Cell::new(0),
+        };
+        assert_eq!(
+            authority.drive_checkpoint_material_retirement(&owner, &checkpoint, NOW, &adapter),
+            Err(PortError::OutcomeUnknown)
+        );
+    }
+    assert_eq!(std::fs::read_dir(&material).unwrap().count(), 0);
+    let (next, proposal, _) = save(&expected, 4, "next");
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &next, proposal.clone(), NOW),
+        Err(PortError::QuotaExceeded)
+    );
+    drop(journal);
+    let mut reopened = local::open_complete(&database, "0123456789abcdef").unwrap();
+    let adapter = JournalRetirement {
+        journal: RefCell::new(&mut reopened),
+        root: &material,
+        node: host,
+        lose_next_receipt: Cell::new(false),
+        calls: Cell::new(0),
+    };
+    assert_eq!(
+        authority.reconcile_checkpoint_material_retirement(&operation, &adapter),
+        Ok(MaterialRetirementProgress::Settled)
+    );
+    assert_eq!(
+        authority.reconcile_checkpoint_material_retirement(&operation, &adapter),
+        Ok(MaterialRetirementProgress::Settled)
+    );
+    let late = adapter
+        .journal
+        .borrow_mut()
+        .finish_checkpoint_reader(&material, &reader)
+        .unwrap();
+    assert_eq!(late, released);
+    authority
+        .confirm_checkpoint_reader_release(&adapter.node, &late)
+        .unwrap();
+    let mut foreign = late;
+    foreign.operation = operation.clone();
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(&adapter.node, &foreign),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(adapter.calls.get(), 1);
+    assert!(
+        authority
+            .accept_checkpoint_operation(&owner, &next, proposal, NOW)
+            .is_ok()
     );
 }

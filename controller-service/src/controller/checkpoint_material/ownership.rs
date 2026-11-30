@@ -1,8 +1,11 @@
 use super::{
     ControllerJournal, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, Saved,
-    WorldTransaction, bound_root, digest, files, load,
+    WorldTransaction, bound_root, files, load,
 };
-use crate::JournalError;
+use crate::{
+    CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, JournalError,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use sandproof_protocol::{
     ResourceId,
@@ -70,43 +73,6 @@ pub struct CheckpointMaterialWork {
     /// field and conservatively fence this owner on the same node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<LifecycleAccessIdentity>,
-}
-
-/// The center's exact durable cutoff, keyed by the original save even for expiry.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CheckpointMaterialCutoff {
-    Deleted { operation: OperationKey },
-    Expired { at_ms: u64 },
-}
-
-/// Private retirement permit from the authenticated center.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointMaterialRetirement {
-    pub saving_operation: OperationKey,
-    pub host: NodeIdentity,
-    pub checkpoint: ResourceId,
-    pub manifest: ContentDigest,
-    pub adoption: ContentDigest,
-    pub cutoff: CheckpointMaterialCutoff,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointMaterialRetired {
-    pub retirement: CheckpointMaterialRetirement,
-    pub released_bytes: u64,
-}
-
-impl CheckpointMaterialRetired {
-    /// Stable physical evidence digest carried by the center's original permit.
-    ///
-    /// # Errors
-    /// Returns the original receipt encoding error, if any.
-    pub fn digest(&self) -> Result<ContentDigest, JournalError> {
-        Ok(digest(&serde_json::to_vec(self)?))
-    }
 }
 
 /// A borrowed host reader can copy bytes and inspect the original ordered plan.
@@ -370,19 +336,27 @@ impl ControllerJournal {
         &mut self,
         root: &Path,
         work: &CheckpointMaterialWork,
-    ) -> Result<(), JournalError> {
+    ) -> Result<CheckpointMaterialReaderReleased, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
         match reader(&tx, work)? {
-            Some(true) => return Ok(()),
-            Some(false) => {}
+            Some(true) => {}
+            Some(false) => {
+                tx.execute(
+                    "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1",
+                    [serde_json::to_vec(&work.operation)?],
+                )?;
+                tx.commit()?;
+            }
             None => return Err(JournalError::Conflict),
         }
-        tx.execute(
-            "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1",
-            [serde_json::to_vec(&work.operation)?],
-        )?;
-        tx.commit()
+        Ok(CheckpointMaterialReaderReleased {
+            operation: work.operation.clone(),
+            node: work.node.clone(),
+            checkpoint: work.material.checkpoint.clone(),
+            manifest: work.material.manifest,
+            adoption: work.material.adoption,
+        })
     }
 
     /// Persist the original cutoff before touching storage. Existing readers
