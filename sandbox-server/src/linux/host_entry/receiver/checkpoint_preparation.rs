@@ -13,6 +13,7 @@ use sandproof_internal::{
     ReceiveError,
     checkpoint_preparation::{
         PreparationAction, PreparationCall, PreparationReply, PreparationStatus,
+        prepared_guest_reply_digest,
     },
 };
 use sandproof_node::{NativeBranchControl, NodeHost};
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -44,12 +46,10 @@ impl RegisteredHost {
             .iter()
             .map(|candidate| original.guest_plan(candidate))
             .collect();
-        let kind = original.kind;
         let candidate_plans = plans
             .iter()
             .map(|plan| {
-                let bytes =
-                    serde_json::to_vec(&(kind, plan)).map_err(|_| ReceiveError::Conflict)?;
+                let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
                 Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
             })
             .collect::<Result<_, ReceiveError>>()?;
@@ -69,7 +69,6 @@ impl RegisteredHost {
             runtime_generation: original.runtime_generation,
             candidate_plans,
         };
-        let runtime = plan.runtime_id.clone();
         let timeout = Duration::from_millis(config.stream_timeout_ms.get());
         let action = match call.action {
             PreparationAction::Prepare => CheckpointPreparationAction::Prepare,
@@ -77,20 +76,11 @@ impl RegisteredHost {
             PreparationAction::Read => CheckpointPreparationAction::Read,
         };
         let result = self
-            .facade
-            .lifecycle()
-            .drive_checkpoint_preparation(
+            .checkpoint_preparation(
                 context,
                 config.root.clone(),
                 plan,
                 action,
-                move |host: &NodeHost, carrier, source| {
-                    let driver = host.checkpoint_candidate_control(carrier, source)?;
-                    if driver.runtime_id() != runtime.as_str() {
-                        return Err(ApplicationError::Conflict);
-                    }
-                    Ok(driver)
-                },
                 move |driver, _, permission| run_candidates(driver, &plans, timeout, permission),
             )
             .await
@@ -110,6 +100,45 @@ impl RegisteredHost {
             original: call,
             result,
         })
+    }
+
+    // Restore and fork orchestration can call the same host authority after
+    // validating their original, domain-specific dispatcher position.
+    pub(crate) async fn checkpoint_preparation(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        plan: CheckpointPreparation,
+        action: CheckpointPreparationAction,
+        guest: impl FnOnce(
+            &NativeBranchControl,
+            u64,
+            CheckpointPreparationIo<'_>,
+        ) -> Result<Vec<Option<ContentDigest>>, JournalError>
+        + Send
+        + 'static,
+    ) -> Result<CheckpointPreparationStatus, ApplicationError> {
+        if plan.reader.node != self.node {
+            return Err(ApplicationError::Conflict);
+        }
+        let runtime = plan.runtime_id.clone();
+        self.facade
+            .lifecycle()
+            .drive_checkpoint_preparation(
+                context,
+                root,
+                plan,
+                action,
+                move |host: &NodeHost, carrier, source| {
+                    let driver = host.checkpoint_candidate_control(carrier, source)?;
+                    if driver.runtime_id() != runtime.as_str() {
+                        return Err(ApplicationError::Conflict);
+                    }
+                    Ok(driver)
+                },
+                guest,
+            )
+            .await
     }
 }
 
@@ -252,12 +281,7 @@ fn verify_candidate_result(
             }
             // This is the same complete, canonical guest reply fingerprint
             // used by the historical fork dispatcher.
-            let bytes = serde_json::to_vec(&json!({
-                "version": 1, "plan": plan, "status": "prepared", "receipt": receipt,
-            }))?;
-            Ok(Some(ContentDigest::from_sha256(
-                Sha256::digest(bytes).into(),
-            )))
+            Ok(Some(prepared_guest_reply_digest(plan, &receipt)?))
         }
         (GuestStatus::Unknown | GuestStatus::Unavailable, None) => Ok(None),
         _ => Err(JournalError::InvalidHostEvidence),

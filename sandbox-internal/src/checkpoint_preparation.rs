@@ -6,6 +6,7 @@ use sandproof_protocol::{
     lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity, OperationKey},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fmt::Write as _, num::NonZeroU64};
 
 pub(crate) const PATH: &str = "/internal/v1/checkpoint/preparation";
@@ -113,9 +114,11 @@ impl PreparationPlan {
                     }
                     (PreparationKind::Fork, GuestTargetKind::Session) => false,
                     (PreparationKind::Restore, GuestTargetKind::Session) => {
-                        target.target_id == target.session_id
+                        target.target_id == target.session_id && target.generation.get() > 1
                     }
-                    (PreparationKind::Restore, GuestTargetKind::Branch) => true,
+                    (PreparationKind::Restore, GuestTargetKind::Branch) => {
+                        target.generation.get() > 1
+                    }
                 }
                 && private_id(&candidate.operation_id)
                 && private_id(&candidate.candidate_id)
@@ -191,4 +194,20 @@ impl PreparationReply {
                 }
             }
     }
+}
+
+/// Fingerprint the complete original prepared guest reply after the caller's
+/// process, material and scope validation. Both restore and fork reuse this
+/// encoding for write and readback, independent of the current action.
+///
+/// # Errors
+/// Reports an encoding failure.
+pub fn prepared_guest_reply_digest(
+    plan: &serde_json::Value,
+    receipt: &serde_json::Value,
+) -> Result<ContentDigest, serde_json::Error> {
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "plan": plan, "status": "prepared", "receipt": receipt,
+    }))?;
+    Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
 }
