@@ -166,6 +166,15 @@ fn digest(bytes: &[u8]) -> ContentDigest {
 }
 
 impl HostCheckpointMaterialPlan {
+    /// Hash the exact stored manifest, including original accepted input and provenance.
+    ///
+    /// # Errors
+    /// Refuses invalid or out-of-budget plans.
+    pub fn manifest_sha256(&self) -> Result<ContentDigest, JournalError> {
+        let (bytes, _) = self.encoding()?;
+        Ok(digest(&bytes))
+    }
+
     fn validate(&self) -> Result<i64, JournalError> {
         if !(1..=MAX_REQUEST_BYTES).contains(&self.accepted_request.len())
             || !(2..=MAX_FILES).contains(&self.files.len())
@@ -566,13 +575,33 @@ impl ControllerJournal {
         plan: &HostCheckpointMaterialPlan,
         inputs: &mut [&mut dyn Read],
     ) -> Result<HostCheckpointMaterialStatus, JournalError> {
+        let count = inputs.len();
+        let mut pending = inputs.iter_mut();
+        self.stage_checkpoint_material_streams(root, plan, |_, _| {
+            if count != plan.files.len() {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+            pending.next().ok_or(JournalError::InvalidHostEvidence)
+        })
+    }
+
+    /// Open and consume one original export connection at a time.
+    ///
+    /// # Errors
+    /// Keeps the original plan charged if export, validation or persistence fail.
+    pub fn stage_checkpoint_material_streams<R: Read>(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
+    ) -> Result<HostCheckpointMaterialStatus, JournalError> {
         self.world()?;
         bound_root(&self.journal.connection, root)?;
         let saved = load_exact(&self.journal.connection, plan)?.ok_or(JournalError::Conflict)?;
         if saved.seal.is_some() {
             return Ok(saved.status());
         }
-        let seal = files::stage(root, saved.digest, &plan.files, inputs)?;
+        let seal = files::stage(root, saved.digest, &plan.files, connect)?;
         #[cfg(test)]
         tests::exit_at("data_synced");
         let encoded = seal.encode()?;

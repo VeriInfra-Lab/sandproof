@@ -18,6 +18,8 @@ pub use uplink::UplinkState;
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
 mod hot_fanout_wire;
+#[cfg(target_os = "linux")]
+pub use hot_fanout_wire::HotFanoutMaterialStream;
 
 #[cfg(target_os = "linux")]
 mod linux;

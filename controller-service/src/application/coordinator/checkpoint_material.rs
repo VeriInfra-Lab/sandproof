@@ -1,8 +1,9 @@
 use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
 use crate::{
-    CheckpointMaterialRetired, CheckpointMaterialWork, CheckpointReadMaterial, ControllerJournal,
-    HostCheckpointAdoption, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
-    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus, JournalError,
+    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialWork,
+    CheckpointReadMaterial, ControllerJournal, HostCheckpointAdoption,
+    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus, JournalError,
 };
 use sandproof_protocol::{
     internal::NodeIdentity,
@@ -71,20 +72,20 @@ impl<H: ControllerHost> ControllerApplication<H> {
     ///
     /// # Errors
     /// Keeps the original responsibility if bytes, identity or storage fail.
-    pub fn receive_checkpoint_materials(
+    pub fn receive_checkpoint_materials<R: Read>(
         &self,
         context: &AuthenticatedCenterContext,
         parent: &LifecycleAccessIdentity,
         root: &Path,
         plan: &HostCheckpointMaterialPlan,
-        inputs: &mut [&mut dyn Read],
+        connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
     ) -> Result<HostCheckpointAdoption, ApplicationError> {
         self.with_checkpoint_journal(context, &plan.source.node, |journal| {
             journal
                 .require_checkpoint_capture_parent(plan, parent, context, self.clock.now_ms()?)
                 .map_err(map_journal)?;
             journal
-                .stage_checkpoint_materials(root, plan, inputs)
+                .stage_checkpoint_material_streams(root, plan, connect)
                 .map_err(map_journal)?;
             journal
                 .adopt_checkpoint_materials(root, plan)

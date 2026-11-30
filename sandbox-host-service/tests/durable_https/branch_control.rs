@@ -689,6 +689,42 @@ fn checkpoint_stream_plan(
 }
 
 #[cfg(unix)]
+fn checkpoint_import_fixture(
+    materials: &mut [sandproof_controller_service::CheckpointReadMaterial],
+) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+    use sandproof_host_service::checkpoint_material::{import_guest_request, verify_guest_import};
+    use std::fmt::Write as _;
+    let mut digest = String::new();
+    for byte in materials[0].plan().manifest_sha256()?.as_bytes() {
+        write!(digest, "{byte:02x}").unwrap();
+    }
+    let prepare = json!({"kind": "prepare", "checkpoint_id": "checkpoint", "scope": "workspace", "material_sha256": digest});
+    let command: Value = serde_json::from_slice(&import_guest_request(&materials[0], &prepare)?)?;
+    assert_eq!(
+        command["original_operation"],
+        json!(materials[0].plan().operation)
+    );
+    assert_eq!(
+        command["original_source"],
+        json!(materials[0].plan().source)
+    );
+    let mut bytes = Vec::new();
+    materials[0].write_import_payload(&mut bytes)?;
+    verify_guest_import(
+        &serde_json::to_vec(&json!({"status": "imported", "plan": prepare}))?,
+        &prepare,
+    )?;
+    let (header, rest) = bytes.split_at(4);
+    let manifest_len = u32::from_be_bytes(header.try_into().unwrap()) as usize;
+    let (manifest, files) = rest.split_at(manifest_len);
+    assert_eq!(
+        serde_json::from_slice::<Value>(manifest)?,
+        json!(materials[0].plan())
+    );
+    Ok(files.to_vec())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     use sandproof_controller_service::{
@@ -751,7 +787,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
             parent.clone(),
             material.clone(),
             plan.clone(),
-            vec![Box::new(Cursor::new(*b"x")), Box::new(Cursor::new(*b"x"))],
+            |_, _| Ok(Cursor::new(*b"x")),
         )
         .await
         .unwrap();
@@ -781,13 +817,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
             fixture.context.clone(),
             material.clone(),
             read.clone(),
-            |materials| {
-                let mut bytes = Vec::new();
-                for source in materials[0].inputs() {
-                    source.read_to_end(&mut bytes)?;
-                }
-                Ok(bytes)
-            },
+            checkpoint_import_fixture,
         )
         .await
         .unwrap();

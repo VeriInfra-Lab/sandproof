@@ -154,15 +154,12 @@ fn copy_one(
     FileIdentity::read(&copy.metadata()?)
 }
 
-pub(super) fn stage(
+pub(super) fn stage<R: Read>(
     root: &Path,
     digest: ContentDigest,
     plan: &[CheckpointMaterialFile],
-    inputs: &mut [&mut dyn Read],
+    mut connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
 ) -> Result<Seal, JournalError> {
-    if inputs.len() != plan.len() {
-        return Err(JournalError::InvalidHostEvidence);
-    }
     let path = directory(root, digest, "stage-");
     if exists(&directory(root, digest, "adopted-"))? || exists(&path)? {
         return Err(JournalError::Conflict);
@@ -173,14 +170,15 @@ pub(super) fn stage(
     let result = (|| {
         let mut files = Vec::with_capacity(plan.len());
         let mut buffer = vec![0; 64 * 1024];
-        for (index, (expected, source)) in plan.iter().zip(inputs).enumerate() {
+        for (index, expected) in plan.iter().enumerate() {
+            let mut source = connect(index, expected)?;
             let copy = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(path.join(index.to_string()))?;
             created.push(Inode::from_metadata(&copy.metadata()?));
-            files.push(copy_one(*source, &copy, expected, &mut buffer)?);
+            files.push(copy_one(&mut source, &copy, expected, &mut buffer)?);
         }
         File::open(&path)?.sync_all()?;
         File::open(root)?.sync_all()?;

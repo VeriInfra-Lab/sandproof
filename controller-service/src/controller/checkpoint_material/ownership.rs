@@ -78,6 +78,32 @@ impl CheckpointReadMaterial {
     pub fn inputs(&mut self) -> impl Iterator<Item = &mut dyn Read> {
         self.files.iter_mut().map(|file| file as &mut dyn Read)
     }
+
+    /// Send the exact host manifest and ordered component bytes for a
+    /// self-contained guest import. The connector handles half-close and checks
+    /// the original prepare acknowledgement.
+    ///
+    /// # Errors
+    /// The current guest importer refuses external physical parents. Any
+    /// short read or incomplete destination write leaves the reader held.
+    pub fn write_import_payload(
+        &mut self,
+        mut destination: impl std::io::Write,
+    ) -> Result<(), JournalError> {
+        if !self.plan.physical_parents.is_empty() {
+            return Err(JournalError::UnsupportedInput);
+        }
+        let (manifest, _) = self.plan.encoding()?;
+        let size = u32::try_from(manifest.len()).map_err(|_| JournalError::MaintenanceCapacity)?;
+        destination.write_all(&size.to_be_bytes())?;
+        destination.write_all(&manifest)?;
+        for (source, file) in self.files.iter_mut().zip(&self.plan.files) {
+            if std::io::copy(source, &mut destination)? != file.bytes.get() {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn cutoff(

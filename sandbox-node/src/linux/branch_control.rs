@@ -15,6 +15,24 @@ pub struct NativeBranchControl {
 }
 
 impl NativeBranchControl {
+    /// Connect a material export or import to the original protected VMM.
+    ///
+    /// # Errors
+    /// Unavailable provenance or transport failure preserves the original work.
+    pub fn open_checkpoint_material(
+        &self,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<sandbox_runtime::HotFanoutMaterialStream, ApplicationError> {
+        let original = self
+            .process
+            .as_ref()
+            .ok_or(ApplicationError::OutcomeUnknown)?;
+        self.runtime
+            .open_hot_fanout_material(&self.vm, original, request, timeout)
+            .map_err(|_| ApplicationError::OutcomeUnknown)
+    }
+
     /// The caller retains the original helper gate throughout this exchange.
     /// # Errors
     /// A timeout, replacement or failed exchange gives no outcome evidence.

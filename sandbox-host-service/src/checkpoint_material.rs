@@ -1,8 +1,8 @@
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
-    CheckpointMaterialRetired, CheckpointMaterialWork, CheckpointReadMaterial,
-    HostCheckpointAdoption, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialWork,
+    CheckpointReadMaterial, HostCheckpointAdoption, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 use std::{io::Read, path::PathBuf};
@@ -18,8 +18,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         parent: LifecycleAccessIdentity,
         root: PathBuf,
         plan: HostCheckpointMaterialPlan,
-    ) -> Result<HostCheckpointMaterialReservation, HostCheckpointMaterialStatus, ApplicationError>
-    {
+    ) -> Result<HostCheckpointMaterialReservation, ApplicationError> {
         let permit = self.work_permit(false)?;
         self.execute_blocking(permit, move |app| {
             app.reserve_checkpoint_materials(&context, &parent, &root, &plan)
@@ -34,22 +33,17 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ///
     /// # Errors
     /// Refuses unreserved, changed or incomplete material and keeps unknown work.
-    pub async fn receive_checkpoint_materials(
+    pub async fn receive_checkpoint_materials<R: Read>(
         &self,
         context: AuthenticatedCenterContext,
         parent: LifecycleAccessIdentity,
         root: PathBuf,
         plan: HostCheckpointMaterialPlan,
-        inputs: Vec<Box<dyn Read + Send>>,
+        connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError> + Send + 'static,
     ) -> Result<HostCheckpointAdoption, ApplicationError> {
         let permit = self.work_permit(false)?;
         self.execute_blocking(permit, move |app| {
-            let mut inputs = inputs;
-            let mut readers: Vec<&mut dyn Read> = inputs
-                .iter_mut()
-                .map(|input| &mut **input as &mut dyn Read)
-                .collect();
-            app.receive_checkpoint_materials(&context, &parent, &root, &plan, &mut readers)
+            app.receive_checkpoint_materials(&context, &parent, &root, &plan, connect)
         })
         .await
     }
@@ -122,4 +116,103 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         })
         .await
     }
+}
+
+use sandproof_controller_service::CheckpointMaterialTarget;
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+
+/// Frame the exact protected guest capture operation selected by the host.
+///
+/// # Errors
+/// Refuses a plan for another target, material or writer.
+pub fn export_guest_request(
+    original: &HostCheckpointMaterialPlan,
+    capture: &Value,
+    ordinal: usize,
+) -> Result<Vec<u8>, JournalError> {
+    let session = original.source.session.as_protocol_id().as_str();
+    let (kind, target) = match &original.source.target {
+        CheckpointMaterialTarget::Root => ("session", session),
+        CheckpointMaterialTarget::Branch { sandbox } => ("branch", sandbox.as_str()),
+    };
+    if capture["kind"] != "capture"
+        || capture["checkpoint_id"] != original.checkpoint.as_str()
+        || capture["operation_id"] != original.source.writer.as_str()
+        || capture["scope"] != original.scope.as_str()
+        || capture["target"]
+            != json!({
+                "session_id": session, "kind": kind, "target_id": target,
+                "generation": original.source.generation,
+            })
+        || ordinal >= original.files.len()
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(serde_json::to_vec(&json!({
+        "operation": "checkpoint_material_read", "version": 1,
+        "plan": capture, "ordinal": ordinal,
+    }))?)
+}
+
+/// Accept an export header only for the original capture and expected file.
+///
+/// # Errors
+/// Missing, changed or unsupported headers cannot authorize reading bytes.
+pub fn verify_guest_export(
+    response: &[u8],
+    capture: &Value,
+    ordinal: usize,
+    file: &CheckpointMaterialFile,
+) -> Result<(), JournalError> {
+    verify_guest_reply(
+        response,
+        &json!({
+            "status": "stream", "plan": capture, "ordinal": ordinal, "file": file,
+        }),
+    )
+}
+
+/// Frame a self-contained import of this preserved host manifest.
+///
+/// # Errors
+/// Refuses a mismatched destination plan or unsupported external dependencies.
+pub fn import_guest_request(
+    source: &CheckpointReadMaterial,
+    prepare: &Value,
+) -> Result<Vec<u8>, JournalError> {
+    let plan = source.plan();
+    if !plan.physical_parents.is_empty() {
+        return Err(JournalError::UnsupportedInput);
+    }
+    let mut expected_digest = String::new();
+    for byte in plan.manifest_sha256()?.as_bytes() {
+        write!(expected_digest, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    if prepare["kind"] != "prepare"
+        || prepare["checkpoint_id"] != plan.checkpoint.as_str()
+        || prepare["scope"] != plan.scope.as_str()
+        || prepare["material_sha256"] != expected_digest
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(serde_json::to_vec(&json!({
+        "operation": "checkpoint_material_import", "version": 1,
+        "plan": prepare, "original_operation": plan.operation, "original_source": plan.source,
+    }))?)
+}
+
+/// Confirm only the exact original guest import operation.
+///
+/// # Errors
+/// Refuses any reply other than exact installation of the selected prepare.
+pub fn verify_guest_import(response: &[u8], prepare: &Value) -> Result<(), JournalError> {
+    verify_guest_reply(response, &json!({"status": "imported", "plan": prepare}))
+}
+
+fn verify_guest_reply(response: &[u8], expected: &Value) -> Result<(), JournalError> {
+    if serde_json::from_slice::<Value>(response)? != *expected {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(())
 }
