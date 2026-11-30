@@ -13,7 +13,7 @@ import tempfile
 from threading import Lock
 
 from .control import private_directory, sync_directory
-from .linux import _decode
+from .linux import OVERLAY_PATH, _decode
 
 MAX_FILES = 32
 MAX_HOST_PLAN_BYTES = 32_768
@@ -88,6 +88,22 @@ class Import:
     prepare: object
     process: Path
     layers: tuple[Path, ...]
+    sizes: tuple[int, ...]
+
+    @property
+    def volumes(self):
+        return (self.process, *self.layers)
+
+
+@dataclass(frozen=True)
+class MountOccupancy:
+    name: str
+    bytes: int
+    allocated_bytes: int
+    backing_inode: int
+    backing_device: int
+    mount_id: int
+    mount_device: str
 
 
 @dataclass(frozen=True)
@@ -95,6 +111,7 @@ class MountedMaterial:
     imported: Import
     images: Path
     lowers: tuple[Path, ...]
+    occupancy: tuple[MountOccupancy, ...]
 
 
 def _same_json(a, b):
@@ -261,13 +278,18 @@ class CheckpointMaterials:
                     raise ValueError("staged import volume changed")
         return volumes
 
-    def imported(self, plan):
+    def imported(self, plan, *, verify=True):
         if plan.kind != "prepare":
             raise ValueError("material import requires the original prepare")
         slot, records = self._load(plan)
-        process, *layers = self._verify_volumes(slot, records)
-        return Import(plan, process, tuple(layers))
-
+        if verify:
+            volumes = self._verify_volumes(slot, records)
+        else:
+            # The sealed manifest supplies object identities for mount
+            # observation only. Candidate preparation always rehashes bytes.
+            volumes = tuple(slot / (row["name"] + ".ext4") for row in records)
+        process, *layers = volumes
+        return Import(plan, process, tuple(layers), tuple(row["bytes"] for row in records))
 
     def retire_import(self, plan):
         if plan.kind != "prepare":
@@ -284,13 +306,38 @@ class CheckpointMaterials:
                 sync_directory(self.root)
 
 
+def _mount_occupancy(root, volume, expected_bytes, mountinfo, devices):
+    rows = [row.split(" - ", 1) for row in mountinfo.splitlines()
+            if row.split(" ", 5)[4:5] == [str(root)]]
+    if len(rows) != 1:
+        raise OSError("checkpoint material does not have exactly one visible mount")
+    before, after = (part.split() for part in rows[0])
+    mount_id, _, device, fs_root, _, flags, *_ = before
+    fs_kind, _, super_flags = after
+    if (fs_kind != "ext4" or fs_root != "/"
+            or not {"ro", "nodev", "nosuid", "noexec"} <= set(flags.split(","))
+            or "ro" not in super_flags.split(",")):
+        raise OSError("checkpoint material mount is not the protected read-only ext4 root")
+    with _open_regular(volume) as stream:
+        backing = os.fstat(stream.fileno())
+        mapped = (devices / device / "loop/backing_file").read_text().rstrip("\n")
+        mounted = root.stat()
+        if (mapped != str(volume) or expected_bytes != backing.st_size
+                or f"{os.major(mounted.st_dev)}:{os.minor(mounted.st_dev)}" != device
+                or not os.path.samestat(backing, volume.stat(follow_symlinks=False))):
+            raise OSError("checkpoint material backing or mount device changed")
+    return MountOccupancy(root.name, backing.st_size, backing.st_blocks * 512,
+                          backing.st_ino, backing.st_dev, int(mount_id), device)
+
+
 class MaterialMounts:
     """Mount verified ext4 volumes read-only in a protected guest mount namespace."""
 
     def __init__(self, directory):
         self.directory = Path(directory)
         private_directory(self.directory)
-        if self.directory.resolve(strict=True) != self.directory:
+        if (self.directory.resolve(strict=True) != self.directory
+                or not OVERLAY_PATH.fullmatch(str(self.directory))):
             raise ValueError("material mount directory must be canonical")
 
     @staticmethod
@@ -308,14 +355,25 @@ class MaterialMounts:
         slot = self.directory / plan.operation_id
         slot.mkdir(mode=0o700)
         roots = []
-        for index, volume in enumerate((imported.process, *imported.layers)):
+        for index, volume in enumerate(imported.volumes):
             root = slot / _label(index)
             root.mkdir(mode=0o700)
             self._run(["/usr/bin/mount", "-t", "ext4", "-o", "loop,ro,noload,nodev,nosuid,noexec",
                        str(volume), str(root)])
             roots.append(root)
         images, *layers = roots
-        return MountedMaterial(imported, images, tuple(layers))
+        return MountedMaterial(imported, images, tuple(layers), self.occupancy(imported))
+
+    def occupancy(self, imported):
+        slot = self.directory / imported.prepare.operation_id
+        with Path("/proc/self/mountinfo").open() as info:
+            mountinfo = info.read(1024 * 1024 + 1)
+        if len(mountinfo) > 1024 * 1024:
+            raise OSError("checkpoint mount table exceeds bound")
+        return tuple(
+            _mount_occupancy(slot / _label(index), volume, length, mountinfo, Path("/sys/dev/block"))
+            for index, (volume, length) in enumerate(zip(imported.volumes, imported.sizes, strict=True))
+        )
 
     def retire(self, plan):
         slot = self.directory / plan.operation_id

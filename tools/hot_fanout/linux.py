@@ -319,11 +319,14 @@ class LinuxGuest:
     """Bind one pre-prepared live donor and frozen root layers to the guest gate."""
 
     def __init__(self, data, cgroups, lowers, envd, *, startup_timeout=10, cleanup_timeout=5,
-                 default_user="user", default_workdir="/home/user"):
+                 default_user="user", default_workdir="/home/user", envd_sha256=ENVD_SHA256):
         self.data = Path(data)
         self.cgroups = Path(cgroups)
         self.lowers = tuple(Path(lower) for lower in lowers)
         self.envd = Path(envd)
+        if not isinstance(envd_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", envd_sha256):
+            raise ValueError("fan-out requires a sealed envd digest")
+        self.envd_sha256 = envd_sha256
         self.startup_timeout = startup_timeout
         self.cleanup_timeout = cleanup_timeout
         self.default_user = default_user
@@ -376,7 +379,7 @@ class LinuxGuest:
                     raise ValueError("fan-out envd grew while copying the executable")
             os.lseek(envd, 0, os.SEEK_SET)
             with os.fdopen(os.dup(envd), "rb") as payload:
-                if hashlib.file_digest(payload, "sha256").hexdigest() != ENVD_SHA256:
+                if hashlib.file_digest(payload, "sha256").hexdigest() != self.envd_sha256:
                     raise ValueError("fan-out envd does not match the pinned build")
             os.fchmod(envd, 0o500)
             fcntl.fcntl(envd, fcntl.F_ADD_SEALS,

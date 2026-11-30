@@ -1,18 +1,23 @@
+from contextlib import nullcontext
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+from unittest.mock import patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout.checkpoint_material import CheckpointMaterials, write_ext4_volume
-from tools.hot_fanout.service import _read_frame, _reply, _write_frame
+from tools.hot_fanout import checkpoint_linux as linux
+from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
+from tools.hot_fanout.service import _read_frame, _reply, _write_frame, import_trailer
 from tools.tests.test_checkpoint_guest import SAMPLES
 
 OP = {"deployment": "demo", "owner": "owner", "window": 1, "sequence": 2}
@@ -106,6 +111,9 @@ class MaterialTests(unittest.TestCase):
             def import_materials(self, *args):
                 self.store.import_adopted(*args)
 
+            def observe_import(self, plan):
+                return self.store.imported(plan).prepare == plan
+
         backend = Backend()
         backend.store = self.materials
         with CheckpointGuest(self.root / "journal", "vm-c", 9, backend, max_plans=8) as owner:
@@ -114,8 +122,10 @@ class MaterialTests(unittest.TestCase):
                     "plan": self.capture.wire(), "ordinal": 1}
             write = {"operation": "checkpoint_material_import", "version": 1,
                      "plan": self.prepare.wire(), "original_operation": OP, "original_source": SOURCE}
+            observe = {"operation": "checkpoint_material_observe", "version": 1,
+                       "plan": self.prepare.wire()}
             with ThreadPoolExecutor(max_workers=1) as executor:
-                def exchange(message, payload=b""):
+                def exchange(message, payload=b"", *, close_write=True):
                     client, server = socket.socketpair()
 
                     def serve():
@@ -126,8 +136,10 @@ class MaterialTests(unittest.TestCase):
                     with client:
                         client.settimeout(5)
                         _write_frame(client, message)
-                        client.sendall(payload)
-                        client.shutdown(socket.SHUT_WR)
+                        if payload:
+                            client.sendall(payload)
+                            if close_write:
+                                client.shutdown(socket.SHUT_WR)
                         response = _read_frame(client)
                         body = client.makefile("rb")
                         with body:
@@ -145,10 +157,132 @@ class MaterialTests(unittest.TestCase):
                     self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
                     journal = owner.state / (self.prepare.operation_id + ".json")
                     self.assertEqual(json.loads(journal.read_bytes())["phase"], "importing")
-                for _ in range(2):
-                    response, data = exchange(write, payload)
-                    self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
-                    self.assertEqual(data, b"")
+                response, _ = exchange(observe)
+                self.assertEqual(response["status"], "unknown")
+                framed = dict(write, version=2)
+                trailer = import_trailer(self.prepare.material_sha256)
+                with self.assertRaises(OSError):
+                    exchange(framed, payload + trailer[:-1] + bytes([trailer[-1] ^ 1]), close_write=False)
+                self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+                response, data = exchange(framed, payload + trailer, close_write=False)
+                self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
+                self.assertEqual(data, b"")
+                response, _ = exchange(observe)
+                self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
+                response, _ = exchange(framed, payload + trailer, close_write=False)
+                self.assertEqual(response["status"], "imported")
+                response, _ = exchange(write, payload)
+                self.assertEqual(response["status"], "imported")
+                staged = self.materials.imported(self.prepare).process
+                staged.chmod(0o600)
+                staged.write_bytes(b"missing")
+                response, _ = exchange(observe)
+                self.assertEqual(response["status"], "unknown")
+
+
+    def test_live_mount_requires_exact_readonly_root_backing_and_size(self):
+        self.stage()
+        imported = self.materials.imported(self.prepare)
+        volume = imported.process
+        mounted = self.root / "process"
+        mounted.mkdir()
+        dev = mounted.stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        nodes = self.root / "devices"
+        loop = nodes / device / "loop"
+        loop.mkdir(parents=True)
+        backing = loop / "backing_file"
+        backing.write_text(str(volume) + "\n")
+        row = f"81 22 {device} / {mounted} ro,nodev,nosuid,noexec - ext4 /dev/loop0 ro"
+        fact = _mount_occupancy(mounted, volume, imported.sizes[0], row, nodes)
+        self.assertEqual((fact.mount_id, fact.backing_inode, fact.bytes),
+                         (81, volume.stat().st_ino, len(BLOBS[0])))
+        for changed in ("", row + "\n" + row, row.replace("ro,nodev", "rw,nodev"),
+                        row.replace(" - ext4 ", " - tmpfs ")):
+            with self.subTest(changed=changed), self.assertRaises(OSError):
+                _mount_occupancy(mounted, volume, imported.sizes[0], changed, nodes)
+        backing.write_text(str(imported.layers[0]) + "\n")
+        with self.assertRaises(OSError):
+            _mount_occupancy(mounted, volume, imported.sizes[0], row, nodes)
+
+    def test_prepared_receipt_binds_keeper_and_cgroup_identity(self):
+        keeper = linux.Process(11, 100, 17)
+        worker = linux.Process(12, 200, 17)
+        cgroup = self.root / "candidate"
+        cgroup.mkdir()
+        (cgroup / "cgroup.procs").write_text("11\n12\n")
+        candidate = linux.Candidate(keeper, cgroup, self.root)
+        with (patch.object(linux.Process, "read", return_value=worker),
+              patch.object(linux.Process, "current", return_value=True),
+              patch.object(linux, "_workspace_matches", return_value=True),
+              patch.object(linux, "_state", return_value="T")):
+            receipt = linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ())
+            self.assertEqual(receipt["keeper"]["pid"], keeper.pid)
+            self.assertEqual(receipt["process"]["start_ticks"], worker.start_ticks)
+            self.assertEqual(receipt["scope"]["inode"], cgroup.stat().st_ino)
+            with patch.object(linux, "_pids", side_effect=({11, 12}, {11, 13})):
+                self.assertIsNone(linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ()))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                         "requires Linux PIDFD")
+    def test_capture_keeps_nested_workspace_and_fences_lost_original_process(self):
+        merged = self.root / "merged"
+        nested = merged / "first" / "second"
+        nested.mkdir(parents=True)
+        (nested / "marker").write_bytes(b"twelve")
+        cgroup = self.root / "original-scope"
+        cgroup.mkdir()
+        for live in (True, False):
+            with self.subTest(live=live), subprocess.Popen(
+                [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(20)"],
+                stdout=subprocess.PIPE,
+            ) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    process = linux.Process.read(child.pid)
+                    (cgroup / "cgroup.procs").write_text(f"{child.pid}\n")
+                    source = linux.Source(process, process, cgroup, merged, (), merged)
+                    plan = Plan.parse(dict(self.capture.wire(), operation_id=f"capture-{int(live)}"))
+                    material = CheckpointMaterials(self.root / f"store-{live}", max_bytes=1024,
+                        volume_sizes=lambda plan, roots: [1, 6],
+                        encode=lambda root, path, length: path.write_bytes(b"i" if length == 1 else
+                            (root / "first" / "second" / "marker").read_bytes()))
+
+                    def prove_continuity(_plan, observed_source):
+                        self.assertEqual(observed_source, source)
+                        if not live:
+                            child.kill()
+                            child.wait(timeout=4)
+                        return True
+
+                    backend = linux.LinuxCheckpoint(self.root / f"capture-{live}", capability=lambda: True,
+                        capture_boundary=lambda plan: nullcontext(source), materials=material,
+                        material_mounts=None, candidate_scope=None, candidate_lookup=None,
+                        candidate_retire=None, prove_continuity=prove_continuity)
+                    with (patch.object(linux, "_workspace_matches", return_value=True),
+                          patch.object(linux, "_check_workload_files"), patch.object(linux, "_criu"),
+                          patch.object(linux, "_delta_checkpoint") as delta):
+                        if live:
+                            backend.execute(plan)
+                            receipt = backend.observe(plan)
+                            self.assertTrue(receipt["source_observation"]["current"])
+                        else:
+                            with self.assertRaises(OSError):
+                                backend.execute(plan)
+                            self.assertIsNone(backend.observe(plan))
+                        delta.assert_not_called()
+                    state = backend.paths / plan.operation_id / "source-observation"
+                    observation = json.loads(state.read_bytes())
+                    self.assertEqual(observation["after_seal"]["state"], "T")
+                    self.assertTrue(observation["after_seal"]["state_namespace_verified"])
+                    self.assertEqual(observation["after_resume"]["pidfd_exit_ready"], not live)
+                    if not live:
+                        self.assertEqual(observation["failure"]["phase"], "prove-source-continuity")
+                    slot = material.root / plan.operation_id
+                    self.assertEqual((slot / "layer-00.ext4").read_bytes(), b"twelve")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
 
 
 class Ext4MaterialTests(unittest.TestCase):
