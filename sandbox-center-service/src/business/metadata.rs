@@ -158,8 +158,7 @@ impl RegistryMetadata {
     pub(super) fn has_branch_key(&self, key: &sandproof_protocol::lifecycle::OperationKey) -> bool {
         self.branch_batches
             .as_ref()
-            .and_then(|ledger| ledger.find(key))
-            .is_some()
+            .is_some_and(|ledger| ledger.find(key).is_some() || ledger.has_close_key(key))
     }
 
     pub(super) fn checkpoint_blocks_session(
@@ -480,6 +479,18 @@ impl BusinessMetadata for RegistryMetadata {
                             && !ledger.shares_historical_batch(batch)
                     })
                 })
+        }) {
+            return false;
+        }
+        if self.branch_batches.as_ref().is_some_and(|batches| {
+            batches.close_keys().any(|key| {
+                &key.deployment != center.deployment()
+                    || center.has_lifecycle_key(&key)
+                    || self
+                        .checkpoints
+                        .as_ref()
+                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
+            })
         }) {
             return false;
         }

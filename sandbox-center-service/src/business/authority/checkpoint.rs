@@ -176,6 +176,13 @@ impl SharedBusinessAuthority {
             .checkpoints
             .as_ref()
             .and_then(|ledger| ledger.operation(&operation, now_ms))
+            .or_else(|| {
+                current
+                    .metadata
+                    .branch_batches
+                    .as_ref()?
+                    .checkpoint_close_view(&operation, now_ms)
+            })
             .ok_or(PortError::NotFound)
     }
 
@@ -253,6 +260,89 @@ impl SharedBusinessAuthority {
             Vec::new,
             crate::checkpoint::CheckpointLedger::pending_restore_preparations,
         ))
+    }
+
+    /// Bind a public Close to the original branch and revoke its route in one CAS.
+    ///
+    /// # Errors
+    /// Changed replay, wrong owner, a stale execution or an unavailable original
+    /// authority cannot authorize a new Close.
+    pub fn accept_checkpoint_branch_close(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                let operation = key(current, owner, request.window, request.sequence);
+                let batches = current
+                    .metadata
+                    .branch_batches
+                    .as_ref()
+                    .ok_or(DecisionError::NotFound)?;
+                let checkpoints = current
+                    .metadata
+                    .checkpoints
+                    .as_ref()
+                    .ok_or(DecisionError::NotFound)?;
+                if batches.replay_checkpoint_close(&operation, request, now_ms)? {
+                    return Ok((current.clone(), Acceptance { operation }));
+                }
+                if current.center.has_lifecycle_key(&operation)
+                    || current.metadata.has_training_key(&operation)
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
+                    return Err(DecisionError::Invalid.into());
+                }
+                let Action::Close { expected } = &request.action else {
+                    return Err(DecisionError::Invalid.into());
+                };
+                let TargetId::Branch { branch } = &expected.execution.target else {
+                    return Err(DecisionError::Invalid.into());
+                };
+                let batch = batches
+                    .find_branch(owner, branch)
+                    .ok_or(DecisionError::NotFound)?;
+                if current.center.public_request_window(owner)? != Some(request.window) {
+                    return Err(DecisionError::Stale.into());
+                }
+                let (_, identity, _) = batch.recorded_plan();
+                if identity.parent != expected.execution.session
+                    || identity.incarnation != expected.execution.incarnation
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let (_, template, _) =
+                    live_target(current, owner, expected, now_ms).map_err(to_authority)?;
+                if !checkpoints.config().1.contains(&template)
+                    || checkpoints
+                        .route_fences()
+                        .iter()
+                        .any(|(tenant, execution)| {
+                            tenant == owner && execution == &expected.execution
+                        })
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let expires_at_ms = now_ms
+                    .checked_add(checkpoints.config().0.result_retention_ms)
+                    .ok_or(DecisionError::Invalid)?;
+                let mut next = current.clone();
+                next.metadata
+                    .branch_batches
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_branch_mut(owner, branch))
+                    .ok_or(DecisionError::NotFound)?
+                    .close_checkpoint_branch(&operation, branch, expected, expires_at_ms)
+                    .map_err(super::branching::map_error)?;
+                Ok((next, Acceptance { operation }))
+            })
+            .map_err(authority_error)
     }
 
     /// Commit the logical reader cutoff and original public result together.

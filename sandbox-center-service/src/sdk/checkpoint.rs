@@ -54,6 +54,14 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         request: Request,
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
+        if matches!(&request.action, Action::Close { .. }) {
+            return self
+                .application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_checkpoint_branch_close(&owner, &request, self.application.now()?);
+        }
         if matches!(&request.action, Action::Delete { .. }) {
             return self
                 .application
