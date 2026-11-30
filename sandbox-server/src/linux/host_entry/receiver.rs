@@ -380,10 +380,7 @@ impl sandproof_host_service::HistoricalPrepareGuest for NativeSaveGuest {
                     .open_checkpoint_material(request, self.1)
                     .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)
             },
-            |mut stream| {
-                stream.finish_upload()?;
-                Ok(stream.reply()?)
-            },
+            |mut stream| Ok(stream.reply()?),
         )
     }
 }

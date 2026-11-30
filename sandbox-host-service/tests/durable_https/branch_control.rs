@@ -738,6 +738,7 @@ fn checkpoint_import_fixture(
         &prepare,
         |request| {
             let command: Value = serde_json::from_slice(request)?;
+            assert_eq!(command["version"], 2);
             assert_eq!(command["original_operation"], original_operation);
             assert_eq!(command["original_source"], original_source);
             Ok(Vec::<u8>::new())
@@ -755,6 +756,12 @@ fn checkpoint_import_fixture(
     assert_eq!(
         serde_json::from_slice::<Value>(manifest)?,
         json!(materials[0].plan())
+    );
+    let (files, footer) = files.split_at(files.len() - 40);
+    assert_eq!(&footer[..8], b"SPC-END\0");
+    assert_eq!(
+        &footer[8..],
+        materials[0].plan().manifest_sha256()?.as_bytes()
     );
     Ok(files.to_vec())
 }
@@ -955,7 +962,8 @@ async fn exercise_historical_preparation(
     );
     assert!(matches!(
         drive(cleanup, false).await.unwrap().result,
-        HistoricalPrepareResult::Discarded { receipts } if receipts.len() == 2
+        HistoricalPrepareResult::Discarded { receipts, reader }
+            if receipts.len() == 2 && reader.operation == read.reader
     ));
     assert_eq!(
         *trace.lock().unwrap(),

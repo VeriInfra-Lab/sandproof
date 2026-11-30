@@ -190,7 +190,7 @@ impl HistoricalForkHost for RegisteredHosts {
             },
             (
                 BranchControlAction::Release { branch: None },
-                HistoricalPrepareResult::Discarded { receipts },
+                HistoricalPrepareResult::Discarded { receipts, .. },
             ) => HistoricalForkObservation::Cleaned(
                 super::guest::GuestForkCleanup::registered_discard(original, &receipts)
                     .ok_or(PortError::Conflict)?,

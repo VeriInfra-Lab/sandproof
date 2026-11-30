@@ -270,14 +270,14 @@ pub fn import_guest_request(
         return Err(JournalError::InvalidHostEvidence);
     }
     Ok(serde_json::to_vec(&json!({
-        "operation": "checkpoint_material_import", "version": 1,
+        "operation": "checkpoint_material_import", "version": 2,
         "plan": prepare, "original_operation": plan.operation, "original_source": plan.source,
     }))?)
 }
 
 /// Transfer the original files over the caller's pinned private VM stream.
-/// The protected connector must half-close and read the exact reply before
-/// releasing the worker gate. This function acquires no activation authority.
+/// Keep the Firecracker stream open until the exact reply is read under the
+/// worker gate. An end frame binds the complete transfer to its manifest.
 ///
 /// # Errors
 /// An invalid request, incomplete stream or mismatched reply leaves the
@@ -291,6 +291,9 @@ pub fn send_historical_fork_material<S: std::io::Write>(
     let request = import_guest_request(material, prepare)?;
     let mut stream = connect(&request)?;
     material.write_import_payload(&mut stream)?;
+    stream.write_all(b"SPC-END\0")?;
+    stream.write_all(material.plan().manifest_sha256()?.as_bytes())?;
+    stream.flush()?;
     verify_guest_import(&finish(stream)?, prepare)
 }
 

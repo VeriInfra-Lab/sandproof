@@ -1,5 +1,6 @@
 //! Private preparation on the registered host and the original native carrier.
 use super::{BranchControlAction, BranchControlRequest};
+use crate::CheckpointMaterialReaderReleased;
 use sandproof_protocol::{
     checkpoint::host::ForkReadIntent,
     internal::NodeIdentity,
@@ -52,12 +53,14 @@ impl HistoricalPrepareReply {
     pub fn matches(&self, call: &HistoricalPrepareCall) -> bool {
         self.original == *call
             && match &self.result {
-                HistoricalPrepareResult::Prepared { receipts }
-                | HistoricalPrepareResult::Discarded { receipts } => {
-                    receipts.len() == call.branches.targets.len()
-                        && receipts
-                            .iter()
-                            .all(|receipt| *receipt.as_bytes() != [0; 32])
+                HistoricalPrepareResult::Prepared { receipts } => exact_receipts(receipts, call),
+                HistoricalPrepareResult::Discarded { receipts, reader } => {
+                    exact_receipts(receipts, call)
+                        && reader.operation == call.material.reader
+                        && reader.node == call.material.node
+                        && reader.checkpoint.as_str() == call.material.checkpoint.as_str()
+                        && reader.manifest == call.material.manifest
+                        && reader.adoption == call.material.adoption
                 }
                 HistoricalPrepareResult::Unavailable { ordinal, receipt } => {
                     *ordinal < call.branches.targets.len() && *receipt.as_bytes() != [0; 32]
@@ -80,7 +83,15 @@ pub enum HistoricalPrepareResult {
     },
     Discarded {
         receipts: Vec<ContentDigest>,
+        reader: CheckpointMaterialReaderReleased,
     },
+}
+
+fn exact_receipts(receipts: &[ContentDigest], call: &HistoricalPrepareCall) -> bool {
+    receipts.len() == call.branches.targets.len()
+        && receipts
+            .iter()
+            .all(|receipt| *receipt.as_bytes() != [0; 32])
 }
 
 /// Bind exactly the checked private response bytes from the pinned VMM.

@@ -94,9 +94,8 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                         HostBranchClose::Begin(None),
                     )?;
                 }
-                let result = discard_preparation(control.driver(), plans)?;
-                if matches!(result, HistoricalPrepareResult::Discarded { .. }) {
-                    app.finish_checkpoint_reader(&context, &root, &work)?;
+                if let Some(receipts) = discard_preparation(control.driver(), plans)? {
+                    let reader = app.finish_checkpoint_reader(&context, &root, &work)?;
                     drop(control);
                     app.change_host_branch_close(
                         &request.parent,
@@ -104,8 +103,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                         &key,
                         HostBranchClose::ConfirmGone(None),
                     )?;
+                    HistoricalPrepareResult::Discarded { receipts, reader }
+                } else {
+                    HistoricalPrepareResult::Pending {}
                 }
-                result
             } else {
                 if phase != HostBranchBatchPhase::Pending {
                     return Err(ApplicationError::Conflict);
@@ -250,7 +251,7 @@ fn exact_prepared(receipt: &Value, plan: &Value) -> bool {
 fn discard_preparation(
     guest: &impl HistoricalPrepareGuest,
     plans: Vec<Value>,
-) -> Result<HistoricalPrepareResult, ApplicationError> {
+) -> Result<Option<Vec<sandproof_protocol::lifecycle::ContentDigest>>, ApplicationError> {
     let mut receipts = Vec::with_capacity(plans.len());
     let expected = plans.len();
     for plan in plans {
@@ -266,9 +267,5 @@ fn discard_preparation(
             receipts.push(historical_guest_reply_digest(&canonical));
         }
     }
-    Ok(if receipts.len() == expected {
-        HistoricalPrepareResult::Discarded { receipts }
-    } else {
-        HistoricalPrepareResult::Pending {}
-    })
+    Ok((receipts.len() == expected).then_some(receipts))
 }
