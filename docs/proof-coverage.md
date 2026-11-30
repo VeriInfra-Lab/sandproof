@@ -39,8 +39,11 @@ LC-G4 的原组件回执绑定提交 `8460ede86b33bf0a06cb450a055f466527f16952`�
 随 #1030 合入，应用层的定向撤销还处理同一沙箱的热分支，提交不确定时经
 `Inner::revoke_all_data` 广播到普通连接及热分支。`record_transaction_using`
 只对新录入在原写入后、提交前调用 `check_before_commit`，拒绝时放弃同一笔事务，
-原重放仍在该调用之前返回。新发送者链、热分支检查前提及其首错和事务结果
-需在同一候选重新连接实际抽取与审计。上文两个 BEGIN 回执分别保持原版本。
+原重放仍在该调用之前返回。`bf06559b173212f85ef72a197d7649bac9fed924` 的适配
+登记了 `fresh_unload_gate_conflict`、`broadcast_iff_finish` 和带检查通过前提的
+`broadcast_iff_commit`。活动分支导致的 `Conflict` 由原 SQLite 入口复验，公开事务证明
+读实际检查的返回，确认拒绝时无撤销。新候选的整体结论以同树的内核、审计和原生回执
+为准。上文两个 BEGIN 回执分别保持原版本。
 
 [#1132 的网关 KVM 回执](https://github.com/VeriInfra-Lab/sandproof/pull/1132#issuecomment-7267901254)
 绑定 `fb7e8fbe403681eec1d1be9ad17fa1531a9e8014`。合入 #1030 后，普通会话和热分支

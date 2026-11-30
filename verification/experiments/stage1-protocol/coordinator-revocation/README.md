@@ -207,7 +207,7 @@ SQLite 行、JSON 解码和编码以及摘要回调的实际结果构成本段�
 
 ### Unload 广播撤销的提交来源
 
-同一次公开 BEGIN 成功并借用命名空间后，`broadcast_iff_commit` 对任意完整 Unload 和认证上下文给出双向结论。协调器选择 `All`，当且仅当原录入返回 `Recorded`，随后在该次录入返回的同一事务上调用 `WorldTransaction::commit` 并收到 `CommitUncertain`。定理保留原错误载荷和公开 journal 的返回值。历史重放与当前重放均按返回状态选择 `None` 或对应 sandbox。[广播来源证明](public-begin/UnloadCommitOrigin.lean.in)
+同一次公开 BEGIN 成功并借用命名空间后，`broadcast_iff_finish` 将协调器选择 `All` 等价到原录入返回 `Recorded`，且同一次录入的收尾返回 `CommitUncertain`。`broadcast_iff_commit` 在新录入通过提交前热分支检查的前提下，将该错误定位到同一事务的 `WorldTransaction::commit`。两个定理都保留原错误载荷和公开 journal 的返回值。历史重放与当前重放均按返回状态选择 `None` 或对应 sandbox。[广播来源证明](public-begin/UnloadCommitOrigin.lean.in)
 
 `record_errors` 覆盖完整载入、认证、全文查重、内存录入和保存。Unload 跳过 Destroy 独有的释放检查和本地终止。`save_errors` 将正常保存错误限定为 `CorruptStore`、`MaintenanceCapacity`、`Json` 和 `Sqlite`。在公开方法的两个提交故障点，实际 `NeverCrash` 均返回成功。
 
