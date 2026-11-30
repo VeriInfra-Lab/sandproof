@@ -1,6 +1,7 @@
 """No-KVM regression for the protected Save setup and material readback."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -164,7 +165,9 @@ class GateAStartupTests(unittest.TestCase):
                 recover.stop_role('center', output, {}, dict(center=original), 'boot')
             self.assertFalse((output / 'center-exit.json').exists())
             recover.write_once(output / 'center-stop-intent.json', original | {'boot_id': 'boot'})
-            with patch.object(recover, 'original_process', return_value=False):
+            local_record = recover.record
+            with patch.object(recover, 'original_process', return_value=False), patch.object(
+                    recover, 'record', side_effect=lambda path: local_record(path, uid=os.geteuid())):
                 recover.stop_role('center', output, {}, dict(center=original), 'boot')
             self.assertEqual(json.loads((output / 'center-exit.json').read_text()),
                              original | {'boot_id': 'boot'})
