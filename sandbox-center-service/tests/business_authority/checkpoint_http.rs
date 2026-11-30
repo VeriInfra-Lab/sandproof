@@ -1,6 +1,6 @@
 use super::*;
 use crate::lifecycle_public::{OTHER_KEY, OWNER_KEY, public_credentials, read_public, send_public};
-use axum::http::StatusCode;
+use axum::{Router, http::StatusCode};
 use sandproof_api::{admission::RequestAdmission, checkpoint::router_with_admission};
 use sandproof_center_service::{CenterCheckpointPort, CheckpointSavePolicy};
 use sandproof_controller_service::application::Clock;
@@ -15,6 +15,30 @@ impl Clock for FixedClock {
     fn now_ms(&self) -> Result<i64, PortError> {
         Ok(i64::try_from(NOW).unwrap())
     }
+}
+
+async fn assert_save_version_rejections(
+    router: &Router,
+    submit_path: &str,
+    value: &serde_json::Value,
+    input: &Request,
+) {
+    let mut conflicting = value.clone();
+    conflicting["protocol_version"] = (input.protocol_version + 1).into();
+    let rejected = send_public(router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    conflicting["sequence"] = 2.into();
+    let unsupported = send_public(router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
+    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+    let missing = send_public(
+        router,
+        "GET",
+        "/sandproof/lifecycle/operations/1/2",
+        OWNER_KEY,
+        None,
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -60,23 +84,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         read_public::<Acceptance>(repeated).await.operation,
         pending.operation
     );
-    let mut conflicting = value.clone();
-    conflicting["protocol_version"] = (input.protocol_version + 1).into();
-    let rejected = send_public(&router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
-    assert_eq!(rejected.status(), StatusCode::CONFLICT);
-    conflicting["sequence"] = 2.into();
-    let unsupported =
-        send_public(&router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
-    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
-    let missing = send_public(
-        &router,
-        "GET",
-        "/sandproof/lifecycle/operations/1/2",
-        OWNER_KEY,
-        None,
-    )
-    .await;
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_save_version_rejections(&router, submit_path, &value, &input).await;
 
     let host = host::Host::new();
     assert_eq!(
