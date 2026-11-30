@@ -1,0 +1,46 @@
+import MatchedActionView
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+
+open controller.lifecycle_inbox.source_work.full
+
+theorem row_key (r : RowValue) :
+    key r = .ok (r.capture.map fun c => (⟨r.work.anchor.local.sandbox, c.operation⟩ : model.OperationKey)) := by
+  cases h : r.capture <;> simp [key, h, SandproofSourceOriginRust.core.option.Option.as_ref,
+    SandproofFoundationsRust.core.option.Option.as_ref, SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+
+abbrev Run := RowValue → ActionValue → SourceOrigin.World → Result Bool
+
+/-- The original lookup in the submitted World chooses the logical record.
+    The key combines the selected row's local sandbox with the capture operation. -/
+def OwnedCurrent (r : RowValue) (a : ActionValue) (w : SourceOrigin.World) : Prop :=
+  ∃ c, r.capture = some c ∧
+    model.Command.sandbox a.command.logical.command = .ok r.work.anchor.local.sandbox ∧
+    ∃ found, model.World.logical_effect w a.command.logical = .ok (some found) ∧
+      found.origin = .Operation ⟨r.work.anchor.local.sandbox, c.operation⟩ ∧
+      found.current_attempt = a.command.attempt
+
+def Contract (run : Run) : Prop :=
+  ∀ r a w, run r a w = .ok true ↔ OwnedCurrent r a w
+
+def selected (attempt : U64) : ActionValue :=
+  ⟨SourceSavedQuestionValues.sealAction.identity, {SealOwner.sealId with attempt}⟩
+
+theorem selected_current (box : RecoveredQuestion.OriginSandbox) (attempt : U64) :
+    OwnedCurrent SealOwner.source (selected attempt) (SealOwner.world box) ↔ attempt = SealOwner.sealId.attempt := by
+  constructor
+  · rintro ⟨c, captured, _, found, got, _, same⟩
+    change model.World.logical_effect _ SealOwner.sealId.logical = _ at got
+    rw [SealOwner.seal_read] at got
+    cases Option.some.inj (Result.ok_injective got)
+    exact same.symm
+  · rintro rfl
+    exact ⟨SealOwner.capture, rfl, rfl, SealOwner.sealRecord, SealOwner.seal_read box, rfl, rfl⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction.selected_current
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction.row_key

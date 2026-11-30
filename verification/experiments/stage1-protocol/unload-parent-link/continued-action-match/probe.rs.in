@@ -1,0 +1,25 @@
+#[cfg(test)]
+pub(super) fn proof_check_selected_action_attempt(record: &SourceWorkRecord, world: &core::World) {
+    let accepted = record.capture.as_ref().unwrap().action.as_ref().unwrap();
+    let stored = world.logical_effect(&accepted.command.logical).unwrap();
+    assert!(matches!(
+        accepted.command.command(),
+        core::Command::SealSnapshot { .. }
+    ));
+    assert_eq!(
+        stored.origin,
+        core::EffectOrigin::Operation(key(record).unwrap())
+    );
+    assert_eq!(stored.current_attempt, accepted.command.attempt);
+    assert!(matches_action(record, accepted, world));
+
+    let mut changed = accepted.clone();
+    changed.command.attempt = accepted.command.attempt.checked_add(1).unwrap();
+    assert_eq!(changed.command.logical, accepted.command.logical);
+    assert_eq!(changed.identity, accepted.identity);
+    assert_ne!(stored.current_attempt, changed.command.attempt);
+    assert!(
+        !matches_action(record, &changed, world),
+        "the selected Seal must retain the logical record's current attempt"
+    );
+}

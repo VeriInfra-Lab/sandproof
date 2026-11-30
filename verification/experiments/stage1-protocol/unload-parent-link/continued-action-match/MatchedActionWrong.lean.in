@@ -1,0 +1,26 @@
+import MatchedActionSpec
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+open controller.lifecycle_inbox.source_work.full
+
+theorem accepts_stale (box : RecoveredQuestion.OriginSandbox) :
+    evaluate SealOwner.source (selected (4#u64)) (SealOwner.world box) = .ok true := by
+  have found := SealOwner.seal_read box
+  have k : key SealOwner.source = .ok (some SealOwner.pauseKey) := by rw [row_key]; rfl
+  unfold evaluate matches_action
+  simp only [k, bind_tc_ok, selected, model.EffectId.command]
+  have sandbox : model.Command.sandbox SealOwner.sealId.logical.command = .ok SealOwner.pauseKey.sandbox := rfl
+  simp [sandbox, ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, found,
+    SandproofSourceOriginRust.core.option.Option.is_some_and, SandproofFoundationsRust.core.option.Option.is_some_and,
+    matches_action.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once,
+    SealOwner.compares_operation, SealOwner.sealRecord]
+
+theorem violates_contract (box : RecoveredQuestion.OriginSandbox) : ¬ Contract evaluate := by
+  intro claim
+  have stale := (selected_current box (4#u64)).mp ((claim _ _ _).mp (accepts_stale box))
+  exact (by decide : (4#u64 : U64) ≠ SealOwner.sealId.attempt) stale
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction.accepts_stale
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction.violates_contract

@@ -1,0 +1,39 @@
+import SealOwnerRead
+import ActionOwnerView
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+
+theorem compares_operation (origin : model.EffectOrigin) (key : model.OperationKey) :
+    model.EffectOrigin.Insts.CoreCmpPartialEqEffectOrigin.eq origin (.Operation key) =
+      .ok (by classical exact decide (origin = .Operation key)) := by
+  classical
+  cases origin <;> simp [model.EffectOrigin.Insts.CoreCmpPartialEqEffectOrigin.eq,
+    model.EffectOrigin.read_discriminant, SourceOrigin.WitnessSupport.native_key_eq]
+
+theorem seal_sandbox (effect : model.EffectId) (sandbox epoch generation vm fs snapshot manifest)
+    (commandIsSeal : effect.logical.command = .SealSnapshot sandbox epoch generation vm fs snapshot manifest) :
+    model.EffectId.command effect = .ok effect.logical.command ∧
+    model.Command.sandbox effect.logical.command = .ok sandbox := by
+  exact ⟨rfl, by rw [commandIsSeal]; rfl⟩
+
+theorem selected_owner_attempt (box : RecoveredQuestion.OriginSandbox) (key : model.OperationKey) (attempt : U64) :
+    (∃ row, model.World.logical_effect (world box) sealId.logical = .ok (some row) ∧
+      model.EffectOrigin.Insts.CoreCmpPartialEqEffectOrigin.eq row.origin (.Operation key) = .ok true ∧
+      row.current_attempt = attempt) ↔ key = pauseKey ∧ attempt = sealId.attempt := by
+  classical
+  rw [seal_read]
+  constructor
+  · rintro ⟨row, query, owner, numbered⟩
+    cases Option.some.inj (Result.ok_injective query)
+    rw [compares_operation] at owner
+    have found : sealRecord.origin = .Operation key := of_decide_eq_true (Result.ok_injective owner)
+    exact ⟨(model.EffectOrigin.Operation.inj found).symm, numbered.symm⟩
+  · rintro ⟨rfl, rfl⟩
+    exact ⟨sealRecord, rfl, by rw [compares_operation]; simp [sealRecord], rfl⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.compares_operation
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.seal_sandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.selected_owner_attempt
