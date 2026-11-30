@@ -119,20 +119,28 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
   --redis-uid "$REDIS_UID" --redis-gid "$REDIS_GID" \
   --quota-receipt "$QUOTA_RECEIPT" --quota-receipt-sha256 "$QUOTA_SHA256" \
   --deployment-receipt "$DEPLOYMENT_RECEIPT" --deployment-receipt-sha256 "$DEPLOYMENT_SHA256" \
-  --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" \
+  --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" --fixture-sha256 "$FIXTURE_SHA256" \
   --ci-state-root /var/lib/sandproof-ci/supervisor --native-lock "$ORIGINAL_NATIVE_LOCK" \
   --hot-receipt "$HOT_RECEIPT" --hot-receipt-sha256 "$HOT_SHA256" \
   --save-profile "$SAVE_PROFILE" --save-profile-sha256 "$SAVE_PROFILE_SHA256"
 ```
 
 主控独立核准的 Save profile 记录 `scope`（受保护工作区），`workload`（原 B 工作负载名称的
-32 位十六进制后缀），`runtime`（本轮唯一原 VMM 资源 ID），`root`（材料根），
-`template` 和 `tool`（批准的 32 字节摘要数组），`storage_bytes`（单次上限），
+32 位十六进制后缀），`root`（材料根），`tool_sha256`（最终工具清单摘要）、
+`guest_bundle_sha256`（已实际封入的静态单元和健康探针清单摘要）、`storage_bytes`（单次上限），
 `max_checkpoints`、`max_bytes`、`stream_timeout_ms`（宿主上限）及中心 `limits`。
 中心 limits 含 `max_operations`、`max_storage_bytes_per_owner`、`max_executions_per_owner`、
 `default_retention_ms`、`max_retention_ms` 和 `result_retention_ms`。
 
-两次探测匹配同一原 socket inode、原 VMM PID 和实际 incarnation。通过原 SDK 读取 B 的内容、
+[静态输入入口](../tests/system/gate_a_guest_bundle.py) 生成专用镜像的实际工作负载、独立健康
+探针、systemd 单元及仅含作用域的静态 profile。运行 ID 和本地运行代由已授权首次 770 绑定产生。
+逻辑目标来自原 Create 登记。原中心与宿主 staging 各计算完整描述符摘要，仅该隔离部署设
+`checkpoint_bootstrap=true`。首次绑定观察和双探测匹配同一原 socket inode、VMM PID 与本地代。
+
+[输入渲染器](../tests/system/gate_a_inputs.py) 使用 #1030 原独立 seed、新 donor、实际管理程序和
+Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包含原生命周期重叠下界及额外 Save
+存储。使用原静态核对器独立读回 mount、工具、项目和 lock，再用原配额入口取得本轮 HostLease
+绑定收据。通过原 SDK 读取 B 的内容、
 内存见证和文件偏移后，驱动先保留原 Save 请求及键，再检查 202、原操作 ready、公开 B 查询、
 宿主 SQLite 接管和逐卷 seal/摘要。重启中心并保留同一 Redis 后重查原键和 B，再核对精确重放。
 原运行资源退出和结算后，保留已发布 B 与原部署租约，供主控执行原文件系统收尾。
@@ -193,7 +201,8 @@ DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定
 来宾已读字节、原接收检查点与实际 errno。import v2 写入 `SPC-END\0` 和原清单二进制摘要，
 保持连接直到原 ACK。stable 保持原 `/work` 的挂载，导出两卷。源恢复执行后先用原 SDK
 完成同进程零步并核对 B，再推进到 C/20。冷准备分配新的私有会话，核对 B/12→13。
-DeltaFS 对照片在暂存和探针同时传 `--mode delta`，保留三卷和原第二次捕获拒绝判据。
+DeltaFS 对照片在暂存和探针同时传 `--mode delta`，仅供隔离切层诊断，禁止用于公开捕获。
+若切层后原写者退出，则保持捕获未完成。原写者活着且完成导出时才验证连续捕获拒绝。
 该来宾试次的验收覆盖隔离 770/771、真实材料和原 SDK。
 
 #### 使用原 B 材料的独立冷导入

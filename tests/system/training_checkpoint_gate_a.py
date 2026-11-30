@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import role_facts
 from _gate_a_save_config import validate_profile, value_or_error as need
+from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
 from _training_checkpoint_routes import CheckpointRoutes, path_id
 from _training_checkpoint_workload import CheckpointWorkload
@@ -35,11 +36,16 @@ class GateARuntime(UnloadRuntime):
         native, catalog = self.inputs['native'], self.inputs['catalog']
         self.scope_profile = original_json(private_path(args.save_profile), 65536,
                                            expected_sha256=args.save_profile_sha256)
-        validate_profile(self.scope_profile)
+        policy = validate_profile(self.scope_profile)
         receipt = original_json(private_path(args.hot_receipt), 65536, expected_sha256=args.hot_receipt_sha256)
         material = private_path(self.scope_profile['root'], directory=True)
         shape = receipt['binding']['resources']
         need(catalog['templates'] == [receipt['binding']] and 'fault_case' not in receipt
+             and receipt['tool_sha256'] == policy['tool_sha256']
+             and receipt.get('workspace_profile_installed') is True
+             and receipt.get('gate_a_guest_manifest_sha256') == self.scope_profile['guest_bundle_sha256']
+             and receipt['native_hot_fanout']['template']['descriptor_digest']
+                 == list(descriptor_digest(receipt['binding']))
              and shape['memory_mib'] == 2048 and shape['disk_bytes'] == 10 * 1024**3,
              'one approved, non-faulting 2 GiB/10 GiB template required')
         capture = self.captures[0]
@@ -67,7 +73,9 @@ class GateARuntime(UnloadRuntime):
         self.services = RuntimeServices.prepare(args, root, [native], [catalog], self.owner_key,
             '127.0.0.1:' + str(free_loopback_port()), args.service_cgroup_record, 1,
             registry_config=self.inputs['registry'], activation_ceiling_bytes=self.inputs['activation_ceiling_bytes'],
-            hot_fanout=receipt, checkpoint_save=self.scope_profile)
+            hot_fanout=receipt, checkpoint_save=policy)
+        self.material_binding = self.services.host_configs[0]['checkpoint_save']
+        self.template_registration = descriptor_facts(self.services, receipt)
         self.configs = self.role_configuration_facts()
 
     def role_configuration_facts(self):
@@ -91,13 +99,40 @@ class GateARuntime(UnloadRuntime):
             self.services.wait_ready(timeout=min(remaining(deadline), 900), for_admission=False)
 
 
-def same_vmm_probes(runtime, source, incarnation, deadline):
+def descriptor_facts(services, receipt):
+    center = services.center_config
+    [staged] = center['templates']['templates']
+    host = services.host_configs[0]
+    pin = host['native']['hot_fanout']['template']
+    grant = center['checkpoint_save']['isolated_validation']
+    global_digest = descriptor_digest(staged)
+    cache = Path(host['template_cache']['root']) / 'artifacts'
+    revision = center['checkpoint_save']['revision']
+    tree = cache / hashlib.sha256(revision.encode() + b'\0' + global_digest).hexdigest()
+    projected = dict(staged, kernel=dict(staged['kernel'], path=str(tree / 'kernel')),
+                     rootfs=dict(staged['rootfs'], path=str(tree / 'rootfs.ext4')))
+    local_digest = descriptor_digest(projected)
+    approved = receipt['native_hot_fanout']['template']
+    need(pin['checkpoint_bootstrap'] is True and pin['checkpoint_id'] == approved['checkpoint_id']
+         and pin['descriptor_digest'] == list(local_digest)
+         and list(global_digest) == grant['descriptor_digest'] == host['checkpoint_save']['template']
+         and host['checkpoint_save']['isolated_validation'] == grant
+         and host['checkpoint_save']['local_descriptor_digest'] == list(local_digest),
+         'isolated bootstrap or original complete descriptor projection differs')
+    return dict(revision=revision, native_pin=pin['checkpoint_id'], checkpoint_bootstrap=True,
+                approved_sha256=descriptor_digest(receipt['binding']).hex(),
+                staged_sha256=global_digest.hex(), host_local_sha256=local_digest.hex())
+
+
+def same_vmm_probes(runtime, physical, deadline):
     from tools.hot_fanout.service import _firecracker_exchange
 
     native = runtime.services.native_pools[0]
+    source = physical['source']
+    slot = physical['context']['binding']
     resource = source['resource_id']
-    need(resource == runtime.scope_profile['runtime'] and original_process(source),
-         'live original VMM differs from the protected initial runtime')
+    need(resource == f"vm-{native['namespace']}-{slot['vm']}" and original_process(source),
+         'live original VMM differs from the original native slot')
     path = Path(native['chroot_base']) / Path(native['firecracker']).name / resource / 'root/fanout.vsock'
     def socket_identity():
         meta = path.lstat()
@@ -106,11 +141,14 @@ def same_vmm_probes(runtime, source, incarnation, deadline):
         return meta.st_dev, meta.st_ino, meta.st_uid, meta.st_gid
 
     identity = socket_identity()
-    binding = dict(runtime_id=resource, generation=incarnation)
+    binding = dict(runtime_id=resource, generation=slot['generation'])
     pin = runtime.services.host_configs[0]['native']['hot_fanout']['template']
+    initial = dict(binding, checkpoint_id=pin['checkpoint_id'])
     checks = (
         ({'operation': 'probe'}, dict(status='checkpoint_ready', checkpoint_id=pin['checkpoint_id'],
                                     max_branches=pin['max_branches'])),
+        (dict(operation='checkpoint_observe_initial_runtime', version=1, binding=initial),
+         dict(version=1, status='bound', binding=initial)),
         (dict(operation='checkpoint_probe', version=1, runtime=binding),
          dict(version=1, status='available', runtime=binding)),
     )
@@ -186,6 +224,7 @@ def exercise(runtime, deadline, report):
     report['identity']['workload'] = 'original registered B via E2B SDK'
     report['identity']['gate_a_profile_sha256'] = runtime.args.save_profile_sha256
     report['identity']['hot_receipt_sha256'] = runtime.args.hot_receipt_sha256
+    report['template_registration'] = runtime.template_registration
     client = PublicUnloadScenario(runtime.services.sdk_url, runtime.owner_key, runtime.foreign_key,
                                   runtime.services.center_config['deployment_id'], deadline)
     report['phase'] = 'create'
@@ -195,8 +234,8 @@ def exercise(runtime, deadline, report):
     incarnation = runtime.original_create(client, running, deadline)
     physical = runtime.record_running(client.session, deadline)
     report['source'] = physical['source']
-    report['phase'] = 'dual-vsock-probe'
-    report['probes'] = same_vmm_probes(runtime, physical['source'], incarnation, deadline)
+    report['phase'] = 'original-vsock-probes'
+    report['probes'] = same_vmm_probes(runtime, physical, deadline)
 
     report['phase'] = 'sdk-before'
     workload = CheckpointWorkload('/work', name=runtime.scope_profile['workload'])
@@ -232,7 +271,8 @@ def exercise(runtime, deadline, report):
     report['phase'] = 'sqlite-adoption'
     report['host_adoption'] = runtime._host_snapshot(client.session, deadline,
         lambda _audit, _local, _lifetime, conn: adoption(
-            conn, Path(runtime.scope_profile['root']), key, request, checkpoint, runtime.scope_profile))
+            conn, Path(runtime.scope_profile['root']), key, request, checkpoint,
+            dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes'])))
     report['phase'] = 'redis-original-query'
     processes = runtime.services.processes
     original_redis = processes.children['redis']
@@ -269,6 +309,7 @@ def main():
     for name in ('save-profile', 'hot-receipt'):
         parser.add_argument('--' + name, type=Path, required=True)
         parser.add_argument('--' + name + '-sha256', required=True)
+    parser.add_argument('--fixture-sha256', required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
     args = parser.parse_args()
     need(0 < args.scenario_timeout <= 3600 and os.access('/dev/kvm', os.R_OK | os.W_OK),
@@ -276,6 +317,7 @@ def main():
     sdk = importlib.metadata.distribution('e2b')
     need(sdk.version == '2.51.0' and json.loads(sdk.read_text('direct_url.json'))['vcs_info']['commit_id'] == SDK_COMMIT,
          'fixed original SDK is required')
+    original_json(private_path(args.fixture), 1024**2, expected_sha256=args.fixture_sha256)
     root = private_path(args.run_root, directory=True)
     report = dict(kind='production-gate-a-save', scope='isolated-single-save', sdk_commit=SDK_COMMIT,
                   complete=False, phase='admission')

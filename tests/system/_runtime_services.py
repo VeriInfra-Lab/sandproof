@@ -186,6 +186,8 @@ class RuntimeServices:
             raise ValueError('explicit isolated root host cohort required')
         if registry_config is None or any(RETIRED_NATIVE_FIELDS & native.keys() for native in native_pools):
             raise ValueError('new native inputs and explicit registry declaration required')
+        if checkpoint_save is not None and (hot_fanout is None or len(native_pools) != 1 or extra_credentials):
+            raise ValueError('checkpoint validation needs one protected startup template and one tenant')
         if type(retained_sessions) is not int or not 1<=retained_sessions<=2**16-1:
             raise ValueError('explicit finite retained-session count required')
         test_credentials(key,extra_credentials)
@@ -317,8 +319,9 @@ class RuntimeServices:
             from _hot_fanout_config import protected_configs
             protected_configs(center,host_configs,hot_fanout)
         if checkpoint_save is not None:
-            from _gate_a_save_config import protected_checkpoint_save
+            from _hot_fanout_config import protected_checkpoint_save
             protected_checkpoint_save(center,host_configs,checkpoint_save)
+            host_configs[0]['native']['hot_fanout']['template']['checkpoint_bootstrap']=True
         center['redis']['writer_root']=str(layout['writer'])
         write_role(layout['center_control']/'token.key',secrets.token_bytes(32),uid=ids['center'][0],gid=ids['center'][1])
         center_path=layout['center_control']/'center.json'

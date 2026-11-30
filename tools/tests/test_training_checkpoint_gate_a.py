@@ -11,14 +11,15 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/system'))
 
-from _gate_a_save_config import LIMIT_FIELDS, protected_checkpoint_save
+from _gate_a_save_config import LIMIT_FIELDS, validate_profile
+from _hot_fanout_config import protected_checkpoint_save
 import training_checkpoint_gate_a as gate
 
 
 def profile(root):
-    return dict(scope='workspace-b', workload='b' * 32, storage_bytes=2048,
+    return dict(scope='training-workspace', workload='b' * 32, storage_bytes=2048,
                 limits=dict.fromkeys(LIMIT_FIELDS, 4096), root=str(root),
-                template=[1] * 32, tool=[2] * 32, runtime='vm-0123456789abcdef-1',
+                tool_sha256='02' * 32, guest_bundle_sha256='06' * 32,
                 max_checkpoints=1, max_bytes=2048, stream_timeout_ms=1000)
 
 
@@ -32,9 +33,9 @@ class GateATests(unittest.TestCase):
         pin = dict(checkpoint_id='original-pin', descriptor_digest=[3] * 32)
         host = dict(native=dict(namespace='0123456789abcdef', hot_fanout=dict(template=pin)),
                     inbox=dict(node=dict(deployment_id='deployment')))
-        approved = profile('/test/checkpoint-materials')
-        with patch('_gate_a_save_config.descriptor_digest', return_value=bytes([4] * 32)) as digest:
-            with self.assertRaisesRegex(ValueError, 'original staged'):
+        approved = validate_profile(profile('/test/checkpoint-materials'))
+        with patch('_hot_fanout_config.descriptor_digest', return_value=bytes([4] * 32)) as digest:
+            with self.assertRaisesRegex(ValueError, 'fresh isolated'):
                 protected_checkpoint_save(dict(center, deployment_id='foreign'), [host], approved)
             protected_checkpoint_save(center, [host], approved)
             digest.assert_called_once_with(descriptor)
@@ -43,11 +44,14 @@ class GateATests(unittest.TestCase):
         self.assertEqual(host['checkpoint_save']['isolated_validation'], center['checkpoint_save']['isolated_validation'])
         self.assertEqual(host['checkpoint_save']['local_descriptor_digest'], [3] * 32)
         self.assertEqual(host['checkpoint_save']['native_pin'], 'original-pin')
+        self.assertEqual(host['checkpoint_save']['template'], [4] * 32)
+        self.assertEqual(host['checkpoint_save']['tool'], [2] * 32)
+        self.assertNotIn('runtime', host['checkpoint_save'])
 
     def test_publication_requires_exact_adopted_sql_original_and_sealed_files(self):
         with TemporaryDirectory() as temp, sqlite3.connect(':memory:') as conn:
             root = Path(temp)
-            approved = profile(root)
+            approved = dict(profile(root), template=[1] * 32, tool=[2] * 32)
             key = dict(deployment='deployment', owner='1', window=1, sequence=2)
             execution = dict(session='session', incarnation=3, generation=1)
             request = dict(action=dict(expected=dict(execution=execution)))

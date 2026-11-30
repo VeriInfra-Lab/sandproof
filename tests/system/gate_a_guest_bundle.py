@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,7 +17,6 @@ ASSETS = (
 
 
 def bundle(output):
-    os.umask(0o077)
     output = output.resolve()
     if output.is_relative_to(HERE.parents[1]):
         raise ValueError('private bundle destination must be outside the checkout')

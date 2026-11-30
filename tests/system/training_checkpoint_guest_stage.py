@@ -48,7 +48,7 @@ def omit_cache(info):
 
 
 def stage(args):
-    mode = args.mode or ('cold-only-v2' if args.cold_only else 'delta')
+    mode = args.mode or ('cold-only-v2' if args.cold_only else 'stable')
     if args.cold_only and mode != 'cold-only-v2':
         raise ValueError('cold-only cannot stage a source capture mode')
     if not re.fullmatch('[0-9a-f]{64}', args.image_sha256) or digest(args.image) != args.image_sha256:

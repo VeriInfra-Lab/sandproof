@@ -417,7 +417,7 @@ def main(argv=None):
     parser.add_argument('--lease', help='existing supervisor HostLease identity')
     parser.add_argument('--image-sha256', help='approved prepared guest image digest')
     args = parser.parse_args(argv)
-    mode = args.mode or ('cold-only-v2' if args.cold_from else 'delta')
+    mode = args.mode or ('cold-only-v2' if args.cold_from else 'stable')
     if args.plan:
         print(json.dumps(dict(mode=mode, import_version=2, capture=CAPTURE, checkpoint_port=770, fixture_port=771,
                               cold_only=['source-input', 'vsock', 'import', 'restore', 'complete'],
