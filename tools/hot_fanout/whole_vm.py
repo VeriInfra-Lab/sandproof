@@ -1,6 +1,7 @@
 """Freeze and reconcile the original historical branch roster on protected port 770."""
 
 import hashlib
+import http.client
 import json
 
 from .checkpoint import Plan, SHA256, VERSION, _binding, _runtime
@@ -285,7 +286,7 @@ class WholeVmGuest:
                     record["token"] = token
                     record["installed_runtime"] = list(current)
                     self.historical._store(self.historical._path(plan), record)
-            except (OSError, ValueError, RuntimeError) as error:
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
                 reply = self._fault("install-effect", "original-member-unconfirmed", branch=branch, error=error)
                 original["fault"] = reply["fault"]
                 self.owner._write(self.path, row)
@@ -308,7 +309,7 @@ class WholeVmGuest:
                         return {"version": VERSION, "status": "unknown", "fault": original["fault"]}
                     return self._fault("install-observe", "original-listener-unconfirmed", branch=branch)
                 proof = self.historical.listeners.evidence(plan, record)
-        except (OSError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
             return self._fault("install-observe", "original-effect-unconfirmed", branch=branch, error=error)
         if proof is None or (original["proof"] is not None and original["proof"] != proof):
             return self._fault("install-observe", "original-proof-changed", branch=branch)

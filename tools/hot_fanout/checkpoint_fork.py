@@ -172,6 +172,8 @@ class BranchListeners:
             (slot / directory).mkdir(mode=0o700)
         native = self.native
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            # The old relay can leave TIME_WAIT sockets after exact shutdown.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("0.0.0.0", port))
             listener.listen(16)
             relay = _spawn_member(candidate.scope, lambda: _relay(listener, netns, port))
@@ -298,6 +300,8 @@ class BranchListeners:
             raise OSError("original branch did not remain fenced")
 
     def replace(self, plan, row, token, expected):
+        if token == row["token"]:
+            raise ValueError("restored branch requires a distinct credential")
         self.freeze(plan, row, expected, apply=False)
         candidate, _, worker = self._scope(plan, row)
         # Queue a stop for the worker before thaw. Both old SDK ingress processes
@@ -311,6 +315,11 @@ class BranchListeners:
         if launcher.current():
             _signal_exact(launcher, signal.SIGKILL,
                           lambda: _frozen(candidate.scope) and launcher.pid in _pids(candidate.scope))
+        for child in (_process(row["binding"]["relay"]), launcher):
+            try:
+                os.waitpid(child.pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
         port = row["original"]["port"]
         if any(fields[3] == "0A" for pid in ("self", worker.pid) for fields in _port_rows(pid, port)):
             raise OSError("old branch listener is still open")
@@ -320,7 +329,11 @@ class BranchListeners:
         _write_control(candidate.scope / "cgroup.freeze", b"0")
         _wait(lambda: not _frozen(candidate.scope)
               and self.effects.candidate_state(plan, row["prepared"]) == "T")
-        return self.launch(plan, row["prepared"], port, token)
+        binding = self.launch(plan, row["prepared"], port, token)
+        old_status = _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=row["token"])
+        if old_status not in (401, 403):
+            raise OSError("old credential revocation is unconfirmed")
+        return binding
 
     def clean(self, plan):
         # CRIU cleanup kills the entire original cgroup, including relay and
