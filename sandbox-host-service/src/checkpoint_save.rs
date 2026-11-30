@@ -3,9 +3,9 @@
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use crate::checkpoint_material::{export_guest_request, verify_guest_export};
 use sandproof_controller_service::{
-    CheckpointMaterialFile, CheckpointMaterialSource, CheckpointMaterialTarget,
-    HostCheckpointAdoption, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus, application::HostBranchParent,
+    CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialSource,
+    CheckpointMaterialTarget, HostCheckpointAdoption, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus, application::HostBranchParent,
 };
 use sandproof_protocol::{
     ResourceId,
@@ -170,6 +170,18 @@ fn material_plan(
     }
     let files: Vec<CheckpointMaterialFile> = serde_json::from_value(receipt["files"].clone())
         .map_err(|_| ApplicationError::OutcomeUnknown)?;
+    if !(2..=32).contains(&files.len())
+        || files.iter().enumerate().any(|(ordinal, file)| {
+            if ordinal == 0 {
+                file.kind != CheckpointMaterialKind::ProcessImage || file.name.as_str() != "process"
+            } else {
+                file.kind != CheckpointMaterialKind::FileLayer
+                    || file.name.as_str() != format!("layer-{:02}", ordinal - 1)
+            }
+        })
+    {
+        return Err(ApplicationError::Conflict);
+    }
     let total = files
         .iter()
         .try_fold(0_u64, |sum, file| sum.checked_add(file.bytes.get()));

@@ -879,13 +879,13 @@ mod checkpoint_save {
 
     const ARTIFACTS: [(&str, &str, &[u8], &str); 2] = [
         (
-            "image",
+            "process",
             "process_image",
             b"process-image",
             "b490ad9bfb6e01ea4d2c669ab7dc0564e86fc49e0eb60bc2eaf62c42ef79814d",
         ),
         (
-            "layer",
+            "layer-00",
             "file_layer",
             b"file-layer",
             "a90c059919b4a33bbc7bb75ae0d962a964e027a0b111c35c6b57f3f6147bed7a",
@@ -911,11 +911,15 @@ mod checkpoint_save {
                 assert_eq!(request["operation"], "checkpoint_capture");
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            assert_eq!(call, 1);
+            assert!((1..=2).contains(&call));
             assert_eq!(request["operation"], "checkpoint_observe");
+            let mut process = file(0);
+            if call == 1 {
+                process["name"] = json!("wrong");
+            }
             Ok(serde_json::to_vec(&json!({
                 "version":1, "status":"captured", "plan":request["plan"],
-                "receipt":{"checkpoint_id":request["plan"]["checkpoint_id"],"files":[file(0),file(1)]},
+                "receipt":{"checkpoint_id":request["plan"]["checkpoint_id"],"files":[process,file(1)]},
             })).unwrap())
         }
 
@@ -923,7 +927,7 @@ mod checkpoint_save {
             let request: Value = serde_json::from_slice(request)?;
             assert_eq!(request["operation"], "checkpoint_material_read");
             let ordinal = usize::try_from(request["ordinal"].as_u64().unwrap()).unwrap();
-            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), ordinal + 2);
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), ordinal + 3);
             let (mut source, target) = UnixStream::pair()?;
             source.write_all(ARTIFACTS[ordinal].2)?;
             source.shutdown(std::net::Shutdown::Write)?;
@@ -972,6 +976,30 @@ mod checkpoint_save {
         }
     }
 
+    fn prepare(
+        invoke: Arc<AtomicUsize>,
+    ) -> impl FnOnce(
+        &local::TestHost,
+        &sandproof_controller_service::application::HostBranchParent,
+    ) -> Result<(Guest, CheckpointGuestBinding), ApplicationError>
+    + Send
+    + 'static {
+        move |_: &local::TestHost,
+              _: &sandproof_controller_service::application::HostBranchParent| {
+            Ok((
+                Guest(invoke),
+                CheckpointGuestBinding {
+                    revision: "validated-r1".try_into().unwrap(),
+                    scope: "workspace".try_into().unwrap(),
+                    template: ContentDigest::from_sha256([1; 32]),
+                    tool: ContentDigest::from_sha256([2; 32]),
+                    runtime: "vm-runtime".try_into().unwrap(),
+                    generation: 1.try_into().unwrap(),
+                },
+            ))
+        }
+    }
+
     #[tokio::test]
     async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
         let fixture = Fixture::new().await;
@@ -994,22 +1022,6 @@ mod checkpoint_save {
             .unwrap();
         let dispatch = dispatch(&fixture);
         let calls = Arc::new(AtomicUsize::new(0));
-        let prepare = |invoke: Arc<AtomicUsize>| {
-            move |_: &local::TestHost,
-                  _: &sandproof_controller_service::application::HostBranchParent| {
-                Ok((
-                    Guest(invoke),
-                    CheckpointGuestBinding {
-                        revision: "validated-r1".try_into().unwrap(),
-                        scope: "workspace".try_into().unwrap(),
-                        template: ContentDigest::from_sha256([1; 32]),
-                        tool: ContentDigest::from_sha256([2; 32]),
-                        runtime: "vm-runtime".try_into().unwrap(),
-                        generation: 1.try_into().unwrap(),
-                    },
-                ))
-            }
-        };
         let first = fixture
             .lifecycle
             .drive_checkpoint_capture(
@@ -1033,6 +1045,17 @@ mod checkpoint_save {
             .await
             .unwrap();
         assert!(replay.is_none());
+        let wrong = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                true,
+                prepare(Arc::clone(&calls)),
+            )
+            .await;
+        assert!(matches!(wrong, Err(ApplicationError::Conflict)));
         let receipt = fixture
             .lifecycle
             .drive_checkpoint_capture(
@@ -1045,7 +1068,7 @@ mod checkpoint_save {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
         assert_eq!(receipt.reserved_bytes.get(), 23);
         let reopened = fixture.restarted();
         let observed = reopened
@@ -1063,6 +1086,6 @@ mod checkpoint_save {
             .unwrap()
             .unwrap();
         assert_eq!(observed, receipt);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 }
