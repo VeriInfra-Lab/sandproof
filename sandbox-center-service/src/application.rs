@@ -89,6 +89,52 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .recover()
             .map_err(authority_error)
     }
+    /// One original synchronous background round. Recovery is attempted once
+    /// only after refresh/reconciliation failure; neither branch retries work.
+    /// Retiring history retains its original failure handling until next round.
+    pub fn lifecycle_background_round(&self, refresh: impl FnOnce() -> Result<(), PortError>) {
+        use sandproof_center_store::{DiagnosticFlow, DiagnosticScope, DiagnosticStep};
+        let _round = DiagnosticScope::enter(DiagnosticFlow::Background, DiagnosticStep::Refresh);
+        if let Err(error) = refresh() {
+            diagnostics::emit(
+                diagnostics::Stage::BackgroundRefresh,
+                diagnostics::Failure::Port(error),
+            );
+            self.recover_background_round();
+            return;
+        }
+        let reconcile = {
+            let _step = DiagnosticScope::step(DiagnosticStep::Reconcile);
+            self.reconcile_once()
+        };
+        if let Err(error) = reconcile {
+            let _step = DiagnosticScope::step(DiagnosticStep::Reconcile);
+            diagnostics::emit(
+                diagnostics::Stage::BackgroundReconcile,
+                diagnostics::Failure::Port(error),
+            );
+            self.recover_background_round();
+            return;
+        }
+        let _step = DiagnosticScope::step(DiagnosticStep::Retire);
+        if let Err(error) = self.retire_terminal_history_once() {
+            diagnostics::emit(
+                diagnostics::Stage::BackgroundRetire,
+                diagnostics::Failure::Port(error),
+            );
+        }
+    }
+    fn recover_background_round(&self) {
+        let _step = sandproof_center_store::DiagnosticScope::step(
+            sandproof_center_store::DiagnosticStep::Recovery,
+        );
+        if let Err(error) = self.recover_authority() {
+            diagnostics::emit(
+                diagnostics::Stage::BackgroundRecovery,
+                diagnostics::Failure::Port(error),
+            );
+        }
+    }
     /// Run from a bounded blocking worker. Public HTTP cancellation must not
     /// discard its work permit while the actual task remains running.
     /// # Errors
@@ -168,6 +214,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let tenant = tenant_id(tenant)?;
         let sandbox: SandboxId = sandbox.try_into().map_err(|_| PortError::NotFound)?;
         let duration = normalized_duration(command.timeout, &self.config)?;
+        if sandbox.as_str().starts_with("branch-") {
+            return self
+                .branch_session_attempt(&tenant, &sandbox)?
+                .ok_or(PortError::NotFound);
+        }
         let deadline = self.reply_deadline()?;
         self.confirm_prior_sdk_renewal_before(
             &tenant,
@@ -224,6 +275,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     pub fn kill(&self, tenant: &str, sandbox: &str) -> Result<(), PortError> {
         let tenant = tenant_id(tenant)?;
         let sandbox: SandboxId = sandbox.try_into().map_err(|_| PortError::NotFound)?;
+        if sandbox.as_str().starts_with("branch-") {
+            return self
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .revoke_training_branch(&tenant, &sandbox);
+        }
         let request = {
             let mut authority = self
                 .authority
@@ -390,6 +448,15 @@ pub(crate) fn authority_error(error: AuthorityError) -> PortError {
         AuthorityError::Decision(DecisionError::Capacity | DecisionError::Exhausted) => {
             PortError::QuotaExceeded
         }
-        AuthorityError::Store(_) | AuthorityError::RecoveryRequired => PortError::OutcomeUnknown,
+        AuthorityError::Store(_) => {
+            // Preserve the closed original cause before a background caller
+            // discards this result or attempts recovery of the same authority.
+            diagnostics::emit(
+                diagnostics::Stage::AuthorityStore,
+                diagnostics::Failure::Authority(error),
+            );
+            PortError::OutcomeUnknown
+        }
+        AuthorityError::RecoveryRequired => PortError::OutcomeUnknown,
     }
 }

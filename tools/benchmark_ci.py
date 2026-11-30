@@ -11,9 +11,11 @@ from pathlib import Path
 import re
 import stat
 
+from tools.promotion_source import is_integration_source
 from tools.benchmark_tasks import PIN21, canonical, digest, InvalidInput, pin_for
 from tools.bounded_acceptance import bounded_acceptance_layout
 from tools.system_acceptance import json_file, private_path
+from tools.runtime_acceptance_budget import PREPARED_CI_MAX_ACTIVATION_BYTES
 from benchmarks.ci_verifier import (BOOTSTRAP_SHA256, LAUNCHER, MODE as CI_VERIFIER_MODE,
                                     REQUIREMENTS_SHA256)
 
@@ -105,12 +107,15 @@ def selection(lock, manifest, policy):
     return batches
 
 
-def run_identity(candidate, base, configuration, manifest, lock):
+def run_identity(candidate, base, configuration, manifest, lock, *, promotion=None):
     for value in (candidate, base):
         if not isinstance(value, str) or re.fullmatch('[0-9a-f]{40}', value) is None:
             raise ValueError('exact commit identity required')
-    return digest(canonical(dict(candidate=candidate, base=base,
-        config=configuration, subset=manifest, lock=digest(canonical(lock)))))
+    inputs = dict(candidate=candidate, base=base, config=configuration, subset=manifest,
+                  lock=digest(canonical(lock)))
+    if promotion is not None:
+        inputs["promotion"] = promotion
+    return digest(canonical(inputs))
 
 
 def authorize(candidate, *, approved_commits, observed_promotion=None):
@@ -118,11 +123,12 @@ def authorize(candidate, *, approved_commits, observed_promotion=None):
         raise ValueError('invalid candidate identity')
     if observed_promotion is not None:
         if (not isinstance(observed_promotion, tuple) or len(observed_promotion) != 3
-                or observed_promotion[:2] not in (('integration', 'test'), ('test', 'main'), ('main', 'test'))
+                or observed_promotion[1] != 'main'
+                or not is_integration_source(observed_promotion[0], candidate)
                 or observed_promotion[2] != candidate):
             raise ValueError('invalid protected promotion authority')
     if candidate not in approved_commits and observed_promotion is None:
-        raise ValueError('candidate is not an approved commit or trusted test head')
+        raise ValueError('candidate is not an approved commit or trusted integration source')
 
 
 def cohort_policy(template, job_count):
@@ -155,7 +161,7 @@ def instantiate_policy(template, root, namespaces, *, job_count):
         pool = next(p for p in profile['pools'] if p['role'] == role)
         original_namespace = pool['namespace']
         pool.update(namespace=namespaces[index], database=str(root / str(index) / 'db/controller.db'),
-                    node_state_dir=str(root / str(index) / 'state'), chroot_base=str(root / str(index) / 'jails'))
+                    node_state_dir=str(root / str(index) / 'state'), chroot_base=str(root / str(index) / 'p/v'))
         for cache in profile['host_template_caches']:
             if cache['namespace'] == original_namespace:
                 cache.update(namespace=namespaces[index], root=str(root / str(index) / 'template-cache'))
@@ -220,7 +226,7 @@ def batch_result(root, *, candidate, names, exit_code, proxy_required=True, expe
                 or physical.get('builder_dispatched') is not False or physical.get('public_build') is not False
                 or type(physical.get('disk_budget_bytes')) is not int
                 or type(physical.get('activation_bytes')) is not int
-                or not 0 < physical['activation_bytes'] <= physical['disk_budget_bytes'] <= 200 * 1024**3):
+                or not 0 < physical['activation_bytes'] <= physical['disk_budget_bytes'] <= PREPARED_CI_MAX_ACTIVATION_BYTES):
             raise ValueError('prepared CI runtime-only physical budget evidence is incomplete')
     if (report.get('commit') != candidate or report.get('dataset') != dataset
             or report.get('task_source') != {'repository': pin.repository, 'commit': pin.commit}

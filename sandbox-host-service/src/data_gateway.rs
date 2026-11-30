@@ -16,10 +16,11 @@ use axum::{
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sandproof_api::admission::{RequestAdmission, RequestClass, RequestLease};
+use sandproof_controller_service::application::branching::BranchAccessIdentity;
 use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
 use sandproof_controller_service::application::{
     ApplicationError as PortError, ControllerApplication, ControllerHost, DataAccessPort,
-    DataAuthorization, DataKind, DataPermit,
+    DataAuthorization, DataKind, DataPermit, HostBranchPermit, TrackedRelayChild,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 use tokio::{
@@ -29,9 +30,15 @@ use tokio::{
 
 mod admission;
 mod drain;
+mod gate_wait;
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub(crate) use drain::test_unload_busy;
 #[cfg(target_os = "linux")]
 mod relay_stdio;
 pub use admission::Gateway;
+#[cfg(test)]
+use gate_wait::launch_data_route;
+use gate_wait::{GateWait, authorize_data, launch_authorized};
 use sandproof_data_transport::{
     BodyWorkOwner, WriteIdle, access_token, control_request, forward_request, hold_response,
     prepare_body, request_kind, response, until_revoked,
@@ -40,9 +47,19 @@ use sandproof_data_transport::{
 use sandproof_data_transport::{FILE_REQUEST_LIMIT, RESPONSE_LIMIT};
 pub use sandproof_data_transport::{GatewayListener, TransferLimits};
 #[cfg(target_os = "linux")]
-use {sandproof_data_transport::tunnel, std::error::Error};
+use {
+    sandproof_controller_service::application::branching::BranchRelayPort,
+    sandproof_data_transport::tunnel,
+    std::{
+        error::Error,
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    },
+};
 
-const ENVD_ADDRESS: &str = "172.16.0.2:49983";
+#[cfg(target_os = "linux")]
+const ENVD_ADDRESS: SocketAddrV4 = SocketAddrV4::new(GUEST_ADDRESS, 49_983);
+#[cfg(target_os = "linux")]
+const GUEST_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 2);
 
 struct StdioTunnel {
     read: ChildStdout,
@@ -92,11 +109,17 @@ pub async fn handle<P: DataAccessPort>(
         Err(status) => return response(status),
     };
     let authorization_port = Arc::clone(&port);
-    handle_prepared(port, gateway, request, (kind, file_request), move |kind| {
-        authorization_port
-            .data_permit(&token, kind)
-            .map(|permit| (permit, None))
-    })
+    handle_prepared(
+        move |permit, control| port.spawn_data_relay(permit, control),
+        gateway,
+        request,
+        (kind, file_request),
+        move |kind| {
+            authorization_port
+                .data_permit(&token, kind)
+                .map(|permit| (permit, None))
+        },
+    )
     .await
 }
 
@@ -134,7 +157,7 @@ pub async fn handle_internal<H: ControllerHost + Send + 'static>(
         context,
     };
     handle_prepared(
-        application,
+        move |permit, control| application.spawn_data_relay(permit, control),
         Some(gateway),
         request,
         selection,
@@ -143,25 +166,64 @@ pub async fn handle_internal<H: ControllerHost + Send + 'static>(
     .await
 }
 
-async fn handle_prepared<P: DataAccessPort>(
-    port: Arc<P>,
+/// Native branch requests have their own closed authorization path. Both
+/// kinds of data still share the same host transfer and relay ownership.
+pub(crate) async fn handle_internal_branch<H: ControllerHost + Send + 'static>(
+    application: Arc<ControllerApplication<H>>,
+    gateway: Arc<Gateway>,
+    identity: BranchAccessIdentity,
+    context: AuthenticatedCenterContext,
+    request: Request<Body>,
+) -> Response<Body> {
+    let selection = match request_kind(&request) {
+        Ok(kind) => kind,
+        Err(status) => return response(status),
+    };
+    let authorization = Arc::clone(&application);
+    handle_prepared(
+        move |permit: &HostBranchPermit, control| {
+            application.spawn_host_branch_data_relay(permit, control)
+        },
+        Some(gateway),
+        request,
+        selection,
+        move |kind| {
+            authorization
+                .lifecycle_branch_data_authorization(&identity, &context, kind)
+                .map(|(permit, token)| (permit, Some(token)))
+        },
+    )
+    .await
+}
+
+async fn handle_prepared<P: DataAuthorization>(
+    launch: impl Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static,
     gateway: Option<Arc<Gateway>>,
     mut request: Request<Body>,
     (kind, file_request): (DataKind, bool),
-    authorize: impl FnOnce(DataKind) -> Result<(P::Permit, Option<String>), PortError> + Send + 'static,
+    authorize: impl Fn(DataKind) -> Result<(P, Option<String>), PortError> + Send + Sync + 'static,
 ) -> Response<Body> {
     let control = control_request(&request);
     let request_lease = match admit_request(gateway.as_deref(), control) {
         Ok(lease) => lease,
         Err(status) => return response(status),
     };
-    let (mut permit, guest_credential) =
-        match authorize_data(Arc::clone(&request_lease), kind, authorize).await {
-            Ok(permit) => permit,
-            Err(status) => return response(status),
-        };
-    if let Some(secret) = guest_credential
-        && replace_guest_credential(&mut request, &secret).is_err()
+    let limits = gateway.as_ref().map(|gateway| &gateway.limits);
+    let gate_idle = limits.map(|limits| Duration::from_secs(limits.request_idle_seconds));
+    let authorize = Arc::new(authorize);
+    let (mut permit, guest_credential) = match authorize_data(
+        &request_lease,
+        kind,
+        &authorize,
+        &mut GateWait::new(gate_idle),
+    )
+    .await
+    {
+        Ok(grant) => grant,
+        Err(status) => return response(status),
+    };
+    if let Some(secret) = &guest_credential
+        && replace_guest_credential(&mut request, secret).is_err()
     {
         return response(StatusCode::UNAUTHORIZED);
     }
@@ -174,7 +236,6 @@ async fn handle_prepared<P: DataAccessPort>(
         },
         None => None,
     };
-    let limits = gateway.as_ref().map(|gateway| &gateway.limits);
     request
         .extensions_mut()
         .insert(BodyWorkOwner::new((lease.clone(), request_lease.clone())));
@@ -188,12 +249,29 @@ async fn handle_prepared<P: DataAccessPort>(
         Some(Err(rejection)) => return rejection,
         None => return response(StatusCode::UNAUTHORIZED),
     };
-    let (returned_permit, mut child) =
-        match launch_data_route(Arc::clone(&port), permit, control, request_lease).await {
-            Ok(value) => value,
-            Err(status) => return response(status),
-        };
-    permit = returned_permit;
+    let (permit, child) = match launch_authorized(
+        &Arc::new(launch),
+        permit,
+        (kind, control, guest_credential.as_deref()),
+        &request_lease,
+        &authorize,
+        GateWait::new(gate_idle),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(status) => return response(status),
+    };
+    forward_via_relay(permit, child, request, limits, lease).await
+}
+
+async fn forward_via_relay(
+    mut permit: impl DataAuthorization,
+    mut child: drain::RelayProcess,
+    request: Request<Body>,
+    limits: Option<&TransferLimits>,
+    lease: Option<Arc<admission::Lease>>,
+) -> Response<Body> {
     let mut relay_exit = drain::RelayExit::new(permit.drain().clone());
     let Ok((read, write)) = child.take_pipes() else {
         return response(StatusCode::BAD_GATEWAY);
@@ -220,7 +298,15 @@ async fn handle_prepared<P: DataAccessPort>(
     let connection_lease = lease.clone();
     let mut connection_revocation = permit.revocation().clone();
     tokio::spawn(async move {
-        let _ = until_revoked(&mut connection_revocation, connection).await;
+        let revoked = until_revoked(&mut connection_revocation, connection)
+            .await
+            .is_none();
+        #[cfg(debug_assertions)]
+        if revoked {
+            relay_exit.wait_test_revocation_gate(&child).await;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = revoked;
         relay_exit.stop(&mut child).await;
         drop(connection_lease);
     });
@@ -266,61 +352,6 @@ fn admit_request(
         .ok_or(StatusCode::TOO_MANY_REQUESTS)
 }
 
-async fn authorize_data<P: DataAuthorization>(
-    lease: Arc<RequestLease>,
-    kind: DataKind,
-    authorize: impl FnOnce(DataKind) -> Result<(P, Option<String>), PortError> + Send + 'static,
-) -> Result<(P, Option<String>), StatusCode> {
-    match tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        authorize(kind)
-    })
-    .await
-    {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(PortError::NotFound | PortError::Invalid)) => Err(StatusCode::UNAUTHORIZED),
-        Ok(Err(error)) => {
-            FaultRecord::application(
-                FaultStage::HostDataAuthorization,
-                &error,
-                FaultContext::default(),
-            )
-            .emit();
-            Err(StatusCode::SERVICE_UNAVAILABLE)
-        }
-        Err(_) => {
-            FaultRecord::application(FaultStage::Join, &PortError::Busy, FaultContext::default())
-                .emit();
-            Err(StatusCode::SERVICE_UNAVAILABLE)
-        }
-    }
-}
-
-async fn launch_data_route<P: DataAccessPort>(
-    port: Arc<P>,
-    permit: P::Permit,
-    control: bool,
-    request_lease: Arc<RequestLease>,
-) -> Result<(P::Permit, drain::RelayProcess), StatusCode> {
-    let (permit, launched) = tokio::task::spawn_blocking(move || {
-        let _lease = request_lease;
-        let result = port.spawn_data_relay(&permit, control);
-        (permit, result)
-    })
-    .await
-    .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let child = match launched {
-        Ok(child) => drain::RelayProcess::new(child),
-        Err(PortError::NotFound | PortError::Invalid) => return Err(StatusCode::UNAUTHORIZED),
-        Err(PortError::QuotaExceeded) => return Err(StatusCode::TOO_MANY_REQUESTS),
-        Err(error) => {
-            FaultRecord::application(FaultStage::Relay, &error, FaultContext::default()).emit();
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-    };
-    Ok((permit, child))
-}
-
 /// One process per trusted, namespace-selected data connection. It transports
 /// bytes only; no user-controlled target address or host path is accepted.
 ///
@@ -328,6 +359,21 @@ async fn launch_data_route<P: DataAccessPort>(
 /// Fails when envd is unreachable or the caller disconnects.
 #[cfg(target_os = "linux")]
 pub async fn relay() -> Result<(), Box<dyn Error>> {
+    relay_to(ENVD_ADDRESS).await
+}
+
+/// The trusted relay worker connects only to a reserved branch listener in
+/// the already chosen VM namespace. Native admission must independently
+/// select that namespace and bind this port to the ready branch.
+/// # Errors
+/// Fails when the planned listener or client is unavailable.
+#[cfg(target_os = "linux")]
+pub async fn relay_branch(port: BranchRelayPort) -> Result<(), Box<dyn Error>> {
+    relay_to(SocketAddrV4::new(GUEST_ADDRESS, port.get())).await
+}
+
+#[cfg(target_os = "linux")]
+async fn relay_to(address: SocketAddrV4) -> Result<(), Box<dyn Error>> {
     use std::os::fd::AsFd;
     // Tokio's generic stdin starts a non-cancelable blocking read. Dropping
     // that future after guest EOF would still block runtime shutdown and keep
@@ -337,7 +383,7 @@ pub async fn relay() -> Result<(), Box<dyn Error>> {
         std::io::stdin().as_fd().try_clone_to_owned()?,
         std::io::stdout().as_fd().try_clone_to_owned()?,
     )?;
-    let stream = tokio::net::TcpStream::connect(ENVD_ADDRESS).await?;
+    let stream = tokio::net::TcpStream::connect(SocketAddr::from(address)).await?;
     let (reader, writer) = stream.into_split();
     tunnel::relay(input, output, reader, writer).await?;
     Ok(())

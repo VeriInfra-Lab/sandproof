@@ -60,6 +60,19 @@ pub(crate) fn provision_bootstrap(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// First deployment only; never called by initialize/serve/restart recovery.
+/// Quota activation/hardcap readback is the independently approved OS setup.
+pub(crate) fn provision_capture_layout(path: &Path) -> Result<(), Box<dyn Error>> {
+    let config = read_configuration(path)?;
+    config.validate_static()?;
+    sandbox_runtime::SnapshotLayout::initialize_material_project(
+        &config.capture.layout_parent,
+        *config.capture.layout_binding.as_bytes(),
+        config.capture.material_project,
+    )?;
+    Ok(())
+}
+
 fn read_configuration(path: &Path) -> Result<HostConfig, Box<dyn Error>> {
     private_root_path(&std::env::current_exe()?)?;
     Ok(serde_json::from_slice(&read_protected(
@@ -171,11 +184,15 @@ fn application(
     disk_bytes: u64,
 ) -> Result<Arc<ControllerApplication<NodeHost>>, Box<dyn Error>> {
     let managed = application_config(&config.native, disk_bytes)?;
+    let original_epoch = journal.host_epoch_requirement()?;
+    let host = NodeHost::new(node, physical, std::env::current_exe()?)
+        .with_host_epoch_source(ProtectedHostEpochSource::at(
+            config.protected_bootstrap_path.clone(),
+        )?)
+        .with_capture_settings(&config.capture, &original_epoch)?;
     let application = ControllerApplication::with_templates(
         journal,
-        NodeHost::new(node, physical, std::env::current_exe()?).with_host_epoch_source(
-            ProtectedHostEpochSource::at(config.protected_bootstrap_path.clone())?,
-        ),
+        host,
         managed,
         config
             .native
@@ -221,6 +238,14 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     if journal.build_retry_config()?.is_some() || journal.has_template_registry()? {
         return Err("host cannot adopt a removed local build or publication authority".into());
     }
+    if journal
+        .registered_host_branching()?
+        .is_some_and(|original| Some(original) != contract.hot_branch_limits)
+    {
+        return Err(
+            "original host branching budget differs from protected startup configuration".into(),
+        );
+    }
     audit_host_inventory(&node, &journal)?;
     let application = application(&config, journal, node, physical, disk_bytes)?;
     // Re-establish against the registration already stored by initialize.
@@ -228,6 +253,11 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     application.check_lifecycle_authority(&config.inbox)?;
     application.check_lifecycle_source_observations(&config.source_observation)?;
     application.establish_lifecycle_host_epoch()?;
+    if let Some(limits) = contract.hot_branch_limits {
+        application
+            .configure_host_branching(limits)
+            .map_err(|_| "failed to establish original host branching budget")?;
+    }
     // Register due termination/revocation in short transactions only. Slow
     // recovery belongs to the bounded per-session driver after assembly; one
     // unknown or large VM must not delay every other session's control path.

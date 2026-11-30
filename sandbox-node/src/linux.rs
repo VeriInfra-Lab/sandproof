@@ -6,6 +6,7 @@ use sandbox_runtime::{
 };
 use sandproof_controller_service::{
     BoundedHostConfig, CreateOptions, HostSlotContext,
+    application::branching::MAX_HOT_FANOUT_BRANCHES,
     template_registry::CandidateVerification,
     templates::{TemplateArtifact, TemplateBinding},
 };
@@ -29,8 +30,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type NodeResult<T> = Result<T, Box<dyn Error>>;
+mod branch_control;
+pub use branch_control::NativeBranchControl;
 mod capture;
+pub(crate) use capture::PauseNotStarted;
+#[cfg(test)]
+pub(crate) use capture::before_pause_request;
+mod capture_cleanup;
 mod capture_profile;
+mod capture_stop;
 mod capture_worker;
 pub use capture_worker::{
     CAPTURE_WORKER_INPUT_BYTES, CAPTURE_WORKER_OUTPUT_BYTES, PreparedCaptureWorker,
@@ -46,11 +54,15 @@ mod execution;
 mod guest_transport;
 mod identity;
 mod inventory;
+mod material_retirement;
 mod observation;
+mod original_continue;
 mod readonly;
 mod recovery;
+mod restore;
 mod source_observation;
 mod source_process;
+mod terminated_capture;
 use decisions::fence_can_advance;
 pub use execution::ExecutionReport;
 pub use readonly::LinuxObservation;
@@ -71,6 +83,30 @@ const NODE_STATE_DIRECTORIES: &[&str] = &["secrets", "fences", "slots", "startup
 
 const ENVD_URL: &str = "http://172.16.0.2:49983";
 
+/// Host-local opt-in. The digest covers the full sealed local launch
+/// descriptor, including the rebased owner and the protected artifact paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HotFanoutTemplate {
+    pub descriptor_digest: [u8; 32],
+    pub checkpoint_id: String,
+    pub max_branches: u8,
+}
+
+impl HotFanoutTemplate {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.descriptor_digest != [0; 32]
+            && (1..=MAX_HOT_FANOUT_BRANCHES).contains(&u16::from(self.max_branches))
+            && (1..=64).contains(&self.checkpoint_id.len())
+            && self.checkpoint_id.as_bytes()[0].is_ascii_alphanumeric()
+            && self
+                .checkpoint_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    }
+}
+
 /// Deployment inputs are fixed, root-owned host paths, not API request data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,11 +126,25 @@ pub struct NodeConfig {
     /// V1 has one deployment-controlled managed-disk policy, not arbitrary
     /// user-supplied host paths or a directory ACL implementation.
     pub file_policy_digest: core::PolicyDigest,
+    /// Operator approval of one local immutable template descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_fanout_template: Option<HotFanoutTemplate>,
+    /// Opt in to dirty tracking for new snapshot restores. Cold boots and
+    /// restores without this setting continue to use Full.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_memory_diff: bool,
 }
 
 impl NodeConfig {
     fn validate_deployment(&self) -> NodeResult<()> {
         host_slots::validate_limits(&self.bounded_host)?;
+        if self
+            .hot_fanout_template
+            .as_ref()
+            .is_some_and(|pin| !pin.is_valid())
+        {
+            return Err("invalid protected hot fan-out template pin".into());
+        }
         if self.bounded_host.physical_storage.is_none()
             || self.bounded_host.console_policy
                 != Some(sandproof_controller_service::ConsolePolicy::Discard)
@@ -143,12 +193,15 @@ pub struct ObservedSlot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuestSecret {
+    generation: core::Generation,
     token: String,
     sha512: String,
     #[serde(default)]
     env_vars: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     template: Option<TemplateBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hot_fanout: Option<HotFanoutTemplate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +242,14 @@ enum ObservedResult {
         start_ticks: u64,
         boot_id: String,
     },
+    SnapshotSealed {
+        manifest_digest: sandproof_protocol::lifecycle::ContentDigest,
+        material_bytes: u64,
+    },
+    SnapshotCommitted {
+        manifest_digest: sandproof_protocol::lifecycle::ContentDigest,
+        material_bytes: u64,
+    },
     FilePolicy {
         disk_inode: u64,
     },
@@ -220,6 +281,35 @@ impl ResourceEvidence for HostObservation {
 impl HostEvidence for HostObservation {
     fn validates(&self, command: &core::Command) -> bool {
         decisions::evidence_matches(self, command)
+    }
+
+    fn capture_manifest_digest(
+        &self,
+        command: &core::Command,
+    ) -> Option<sandproof_protocol::lifecycle::ContentDigest> {
+        if !decisions::evidence_matches(self, command) {
+            return None;
+        }
+        match &self.result {
+            ObservedResult::SnapshotSealed {
+                manifest_digest, ..
+            }
+            | ObservedResult::SnapshotCommitted {
+                manifest_digest, ..
+            } => Some(*manifest_digest),
+            _ => None,
+        }
+    }
+
+    fn capture_material_bytes(&self, command: &core::Command) -> Option<u64> {
+        if !decisions::evidence_matches(self, command) {
+            return None;
+        }
+        match &self.result {
+            ObservedResult::SnapshotSealed { material_bytes, .. }
+            | ObservedResult::SnapshotCommitted { material_bytes, .. } => Some(*material_bytes),
+            _ => None,
+        }
     }
 
     fn source_process_identity(
@@ -268,6 +358,10 @@ impl ArtifactStamp {
     fn read(artifact: &TemplateArtifact) -> NodeResult<Self> {
         check_trusted_path(&artifact.path)?;
         let metadata = fs::symlink_metadata(&artifact.path)?;
+        Self::from_metadata(artifact, &metadata)
+    }
+
+    fn from_metadata(artifact: &TemplateArtifact, metadata: &fs::Metadata) -> NodeResult<Self> {
         if !metadata.is_file() || metadata.len() != artifact.size_bytes {
             return Err("template artifact type or size mismatch".into());
         }
@@ -506,7 +600,7 @@ fn validate_worker_configuration(config: &NodeConfig) -> NodeResult<()> {
 fn helper_observation_pending(result: Result<(), RuntimeError>) -> NodeResult<bool> {
     match result {
         Ok(()) => Ok(false),
-        Err(RuntimeError::InvalidConfiguration(_)) => Ok(true),
+        Err(RuntimeError::InvalidConfiguration(_) | RuntimeError::HelperGateBusy) => Ok(true),
         Err(error) => Err(error.into()),
     }
 }

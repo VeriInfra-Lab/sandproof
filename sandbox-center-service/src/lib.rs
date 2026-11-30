@@ -4,13 +4,18 @@
 //! SDK parsing and pagination are reused rather than copied into this crate.
 
 mod application;
+mod branch_batch;
+mod branching_dispatch;
+pub use branch_batch::BranchBatchLimits;
 pub mod business;
 mod contracts;
 mod create_binding;
 #[cfg(unix)]
 mod gateway;
 mod lifecycle;
+mod lifecycle_continued;
 mod lifecycle_dispatch;
+mod lifecycle_resume;
 mod private_gate;
 mod projection;
 mod public_snapshot;
