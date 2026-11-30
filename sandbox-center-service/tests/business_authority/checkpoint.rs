@@ -20,6 +20,9 @@ mod http;
 
 const NOW: u64 = 20;
 
+#[path = "checkpoint/history_retirement.rs"]
+mod history_retirement;
+
 fn digest(value: u8) -> ContentDigest {
     ContentDigest::from_sha256([value; 32])
 }
@@ -36,12 +39,21 @@ fn running_with_fanout(
     proxy: &reply_loss::ReplyLoss,
     fanout: u16,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
+    running_with_limits(fixture, proxy, fanout, 8)
+}
+
+fn running_with_limits(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    fanout: u16,
+    max_operations: u16,
+) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
     let mut state = envelope();
     state.metadata = state
         .metadata
         .with_checkpoints(
             CheckpointLimits {
-                max_operations: 8,
+                max_operations,
                 max_storage_bytes_per_owner: 100,
                 max_executions_per_owner: fanout,
                 default_retention_ms: 3000,
@@ -635,24 +647,20 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
     );
 }
 
-#[test]
-fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
+fn close_public_window(
+    authority: &mut SharedBusinessAuthority,
+    owner: &TenantId,
+    window: sandproof_protocol::lifecycle::RequestWindowId,
+) {
     use sandproof_protocol::lifecycle::{PublicCreateRequest, PublicDestroyRequest};
 
-    let fixture = Engine::new();
-    let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
-    let (request, allocation, _) = save(&expected, 1, "save-b");
-    let accepted = authority
-        .accept_checkpoint_operation(&owner, &request, allocation.clone(), NOW)
-        .unwrap();
     let create = authority
         .accept_public_create(
-            &owner,
+            owner,
             &PublicCreateRequest {
-                window: request.window,
+                window,
                 sequence: 10.try_into().unwrap(),
-                parameters: cached_base_parameters(&authority),
+                parameters: cached_base_parameters(authority),
             },
             validation_policy(),
             || Ok(0),
@@ -660,10 +668,10 @@ fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
         .unwrap();
     let destroy = authority
         .accept_public_destroy(
-            &owner,
+            owner,
             create.request.binding.session,
             &PublicDestroyRequest {
-                window: request.window,
+                window,
                 sequence: 11.try_into().unwrap(),
                 expected_version: create.accepted_version,
             },
@@ -688,6 +696,18 @@ fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
             200,
         )
         .unwrap();
+}
+
+#[test]
+fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, allocation, _) = save(&expected, 1, "save-b");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, allocation.clone(), NOW)
+        .unwrap();
+    close_public_window(&mut authority, &owner, request.window);
     assert_eq!(
         authority
             .snapshot()
@@ -877,6 +897,11 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
     authority
         .refresh_node(&wire::node("host-a"), expired + 1000, resources(2))
         .unwrap();
+    let (c_request, _, _) = save(&expected, 3, c.as_str());
+    assert_eq!(
+        authority.pending_checkpoint_material_retirements(expired),
+        Ok(vec![operation(&owner, &c_request)])
+    );
     assert_eq!(
         authority.begin_checkpoint_material_retirement(&owner, &a, expired),
         Err(PortError::Conflict)
