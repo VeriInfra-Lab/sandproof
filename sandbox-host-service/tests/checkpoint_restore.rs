@@ -13,7 +13,10 @@ use sandproof_controller_service::{
 };
 use sandproof_host_service::{
     HostLifecycle,
-    checkpoint_material::restore::{RestoreGuestIdentity, RestoreGuestPlan, RestoreGuestTransport},
+    checkpoint_material::restore::{
+        RestoreGuestEffect, RestoreGuestIdentity, RestoreGuestPlan, RestoreGuestProcess,
+        RestoreGuestTransport,
+    },
 };
 use sandproof_node::branch_recovery::{
     ActionOutcome, RecoveryPlan, RecoveryProgress, RecoveryReceipt,
@@ -76,6 +79,23 @@ impl RestoreGuestTransport for FakeGuest {
         let request: Value = serde_json::from_slice(request)?;
         let action = request["operation"].as_str().unwrap();
         self.history.lock().unwrap().push(action.into());
+        if matches!(
+            action,
+            "checkpoint_restore_observe" | "checkpoint_freeze_source"
+        ) {
+            let mut reply = json!({
+                "version": 1, "plan": request["plan"], "source": request["source"],
+                "process": request["process"], "status": "unknown",
+            });
+            if action == "checkpoint_freeze_source" {
+                reply["status"] = json!("source_frozen");
+                reply["receipt"] = json!({"source_scope": {
+                    "cgroup": {"device": 1, "inode": 2},
+                    "workspace": {"device": 3, "inode": 4},
+                }});
+            }
+            return Ok(serde_json::to_vec(&reply)?);
+        }
         self.prepared |= action == "checkpoint_prepare";
         let mut reply = json!({"version": 1, "plan": request["plan"], "status": "unknown"});
         if self.prepared {
@@ -83,6 +103,9 @@ impl RestoreGuestTransport for FakeGuest {
             reply["receipt"] = json!({
                 "workspace": "/work", "process": {"pid": 55, "start_ticks": 77, "pid_namespace": 99},
                 "material_sha256": request["plan"]["material_sha256"],
+                "keeper": {"pid": 51, "start_ticks": 72, "pid_namespace": 99},
+                "scope": {"device": 1, "inode": 5}, "material_occupancy": [],
+
             });
         }
         Ok(serde_json::to_vec(&reply)?)
@@ -179,7 +202,7 @@ fn save_plan(parent: &LifecycleAccessIdentity) -> HostCheckpointMaterialPlan {
     }
 }
 
-fn progress(parent: &LifecycleAccessIdentity) -> RecoveryProgress {
+fn progress(parent: &LifecycleAccessIdentity, steps: u8) -> RecoveryProgress {
     let mut key = parent.operation.clone();
     key.sequence = 3.try_into().unwrap();
     let mut progress = RecoveryProgress::new(RecoveryPlan {
@@ -200,7 +223,7 @@ fn progress(parent: &LifecycleAccessIdentity) -> RecoveryProgress {
         candidate_generation: 2.try_into().unwrap(),
     })
     .unwrap();
-    for _ in 0..3 {
+    for _ in 0..steps {
         progress = progress
             .with_receipt(&RecoveryReceipt {
                 expected: progress.clone(),
@@ -245,6 +268,28 @@ async fn adopt_material(
     (manifest, adopted)
 }
 
+fn check_freeze_exchange(
+    progress: &RecoveryProgress,
+    plan: &RestoreGuestPlan,
+    mut fake: FakeGuest,
+) {
+    let original = RestoreGuestProcess {
+        pid: 77.try_into().unwrap(),
+        start_ticks: 101.try_into().unwrap(),
+        pid_namespace: 109.try_into().unwrap(),
+    };
+    assert!(
+        plan.drive_effect(progress, original, None, true, &mut fake)
+            .unwrap()
+            .is_none()
+    );
+    let evidence = plan
+        .drive_effect(progress, original, None, false, &mut fake)
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.effect, RestoreGuestEffect::SourceFrozen);
+}
+
 #[tokio::test]
 async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_prepare() {
     let temp = tempfile::tempdir().unwrap();
@@ -258,7 +303,8 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
     let context = lifecycle::context();
     let (manifest, adopted) = adopt_material(&host, &parent, &material_root).await;
 
-    let progress = progress(&parent);
+    let frozen_action = progress(&parent, 2);
+    let progress = progress(&parent, 3);
     let work = CheckpointMaterialWork {
         operation: progress.plan().key.clone(),
         node: parent.node,
@@ -284,6 +330,7 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
         import_reply_lost,
         prepared,
     };
+    check_freeze_exchange(&frozen_action, &bound(), fake(false, false));
     assert!(
         host.prepare_restore_candidate(
             context.clone(),
@@ -319,6 +366,8 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
     assert_eq!(
         *history.lock().unwrap(),
         [
+            "checkpoint_restore_observe",
+            "checkpoint_freeze_source",
             "import",
             "checkpoint_observe",
             "import",

@@ -17,11 +17,10 @@ use sandproof_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    fmt::Write as _,
-    num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
-};
+use std::{fmt::Write as _, num::NonZeroU64, path::PathBuf};
+
+mod effects;
+pub use effects::{RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess};
 
 const VERSION: u32 = 1;
 
@@ -122,17 +121,20 @@ impl RestoreGuestPlan {
         let reply = self.reply(response)?;
         match reply.status {
             GuestStatus::Prepared => {
-                let receipt = reply.receipt.ok_or(JournalError::InvalidHostEvidence)?;
+                let original = reply.receipt.ok_or(JournalError::InvalidHostEvidence)?;
+                let receipt: GuestPrepared = serde_json::from_value(original.clone())?;
                 if receipt.workspace != "/work"
                     || self.wire["material_sha256"] != receipt.material_sha256
                 {
                     return Err(JournalError::InvalidHostEvidence);
                 }
                 let bytes =
-                    serde_json::to_vec(&(&self.reader, &self.candidate, &self.wire, &receipt))?;
+                    serde_json::to_vec(&(&self.reader, &self.candidate, &self.wire, &original))?;
                 Ok(Some(PreparedRestore {
                     execution: self.candidate.clone(),
                     prepared: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
+                    guest_plan: self.wire.clone(),
+                    guest_receipt: original,
                 }))
             }
             GuestStatus::Unknown | GuestStatus::Unavailable if reply.receipt.is_none() => Ok(None),
@@ -181,6 +183,8 @@ pub struct PreparedRestore {
     /// This is a guest fact. Commit it to the host's restore record before
     /// sending the center's `Prepared` evidence.
     pub prepared: ContentDigest,
+    guest_plan: Value,
+    guest_receipt: Value,
 }
 
 #[derive(Deserialize)]
@@ -189,7 +193,7 @@ struct GuestReply {
     version: u32,
     plan: Value,
     status: GuestStatus,
-    receipt: Option<GuestPrepared>,
+    receipt: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -205,16 +209,15 @@ enum GuestStatus {
 #[serde(deny_unknown_fields)]
 struct GuestPrepared {
     workspace: String,
-    process: GuestProcess,
+    #[serde(rename = "process")]
+    _process: RestoreGuestProcess,
+    #[serde(default, rename = "keeper")]
+    _keeper: Option<RestoreGuestProcess>,
+    #[serde(default, rename = "scope")]
+    _scope: Option<effects::DirectoryIdentity>,
+    #[serde(default, rename = "material_occupancy")]
+    _material_occupancy: Option<Vec<Value>>,
     material_sha256: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct GuestProcess {
-    pid: NonZeroU32,
-    start_ticks: u64,
-    pid_namespace: NonZeroU64,
 }
 
 /// The trusted host transport retains the original VM gate across the bounded
