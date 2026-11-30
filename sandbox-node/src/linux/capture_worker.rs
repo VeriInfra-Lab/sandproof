@@ -296,6 +296,7 @@ impl CaptureWorkerJob {
             return Err("capture worker requires its original SealSnapshot".into());
         };
         if !self.full.valid()
+            || self.runtime.workcheckpoint_legacy_mmio
             || self
                 .runtime
                 .host_slot

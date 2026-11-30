@@ -56,6 +56,7 @@ impl RuntimeObservationConfig {
     // observer. It cannot be obtained by an executor or used to launch a VM.
     fn into_runtime_config(self) -> RuntimeConfig {
         RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
             guest_instance_id: self.guest_instance_id,
             console_policy: self.console_policy,
             host_slot: self.host_slot,

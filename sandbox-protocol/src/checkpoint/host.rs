@@ -15,6 +15,10 @@ use std::num::NonZeroU64;
 pub struct InitialWorkspaceTarget {
     pub create: OperationKey,
     pub session: crate::lifecycle::SessionId,
+    /// The original accepted Create's absolute startup deadline. A legacy
+    /// credential without it can only be used for observation and cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_deadline_ms: Option<NonZeroU64>,
 }
 
 /// Exact Redis-accepted intent. Authentication of the sender and the host's

@@ -40,6 +40,9 @@ fn approved_hot_template<'a>(
         .canonical_digest()
         .map_err(|_| "invalid protected template descriptor")?;
     if digest != pin.descriptor_digest {
+        if pin.checkpoint_bootstrap && template.template_id == "workcheckpoint" {
+            return Err("workcheckpoint differs from the approved descriptor".into());
+        }
         return Ok(None);
     }
     if !pin.is_valid()
@@ -52,7 +55,25 @@ fn approved_hot_template<'a>(
     {
         return Err("unsupported hot fan-out template descriptor".into());
     }
+    workcheckpoint_legacy_mmio(Some(pin), Some(template))?;
     Ok(Some(pin))
+}
+
+pub(super) fn workcheckpoint_legacy_mmio(
+    pin: Option<&HotFanoutTemplate>,
+    template: Option<&TemplateBinding>,
+) -> NodeResult<bool> {
+    let Some(template) = template.filter(|template| {
+        template.template_id == "workcheckpoint" && pin.is_some_and(|pin| pin.checkpoint_bootstrap)
+    }) else {
+        return Ok(false);
+    };
+    if template.kernel.sha256 != sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256
+        || template.kernel.size_bytes != sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES
+    {
+        return Err("workcheckpoint legacy MMIO requires the approved kernel identity".into());
+    }
+    Ok(true)
 }
 
 impl LinuxWorker {
@@ -543,6 +564,43 @@ mod hot_fanout_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_mmio_requires_the_exact_registered_workcheckpoint_kernel() {
+        let mut template = descriptor();
+        template.template_id = "workcheckpoint".into();
+        template.kernel.sha256 = sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256.into();
+        template.kernel.size_bytes = sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES;
+        let mut pin = HotFanoutTemplate {
+            descriptor_digest: template.canonical_digest().unwrap(),
+            checkpoint_id: "trained".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("workspace".try_into().unwrap()),
+        };
+        let selected = approved_hot_template(Some(&pin), Some(&template)).unwrap();
+        assert!(workcheckpoint_legacy_mmio(selected, Some(&template)).unwrap());
+        assert!(!workcheckpoint_legacy_mmio(None, Some(&template)).unwrap());
+        let old_pin = HotFanoutTemplate {
+            checkpoint_bootstrap: false,
+            checkpoint_scope: None,
+            ..pin.clone()
+        };
+        assert!(!workcheckpoint_legacy_mmio(Some(&old_pin), Some(&template)).unwrap());
+
+        template.kernel.sha256 = "a".repeat(64);
+        assert!(approved_hot_template(Some(&pin), Some(&template)).is_err());
+        pin.descriptor_digest = template.canonical_digest().unwrap();
+        assert!(approved_hot_template(Some(&pin), Some(&template)).is_err());
+        template.kernel.sha256 = sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256.into();
+        template.kernel.size_bytes += 1;
+        pin.descriptor_digest = template.canonical_digest().unwrap();
+        assert!(approved_hot_template(Some(&pin), Some(&template)).is_err());
+        template.template_id = "another-product".into();
+        pin.descriptor_digest = template.canonical_digest().unwrap();
+        let selected = approved_hot_template(Some(&pin), Some(&template)).unwrap();
+        assert!(!workcheckpoint_legacy_mmio(selected, Some(&template)).unwrap());
     }
 
     #[test]

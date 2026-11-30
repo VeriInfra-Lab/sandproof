@@ -21,7 +21,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import command, process_facts, role_facts
-from _gate_a_startup_evidence import ROLE_LOGS, log_window
+from _gate_a_startup_evidence import ROLE_LOGS, activation_fault_lines, activation_projection, log_window
 from lifecycle_unload_runtime import checked_source_records, material_source_charge, original_process
 from sdk_c02_acceptance import processes_in_uid_range
 from tools import service_cgroup
@@ -358,18 +358,15 @@ def archive_logs(output, root, roles, host, accepted, policy):
     if redis.exists():
         logs['redis-configured.log'] = log_window(redis)
     binding = host['context']['binding']
-    scope = (f"sandbox=Some({binding['sandbox']})", f"generation=Some({binding['generation']})",
-             f"vm=Some({binding['vm']})")
-    faults = [line for line in logs['host-0.log']['text'].splitlines()
-              if line.startswith('controller_fault ') and 'command=Some(ActivateVm)' in line
-              and all(field in line.split() for field in scope)]
+    faults = activation_fault_lines(logs['host-0.log']['text'], binding)
+    activation = activation_projection(faults, correlation='original-retired-slot')
     operations = sorted({m.group(1) for line in faults if (m := re.search(r'\boperation=Some\((\d+)\)', line))})
     require(len(operations) <= 1, 'ambiguous original native ActivateVm operation')
     write_once(output / 'startup-logs.json', dict(original_create=accepted, native_slot_binding=binding,
         native_activate_operation=operations[0] if operations else None, activate_faults=faults,
-        captured_logs=logs, guest_console=dict(policy=policy,
+        activation=activation, captured_logs=logs, guest_console=dict(policy=policy,
             state='discarded-by-runtime' if policy == 'discard' else 'unobserved')))
-    return len(faults)
+    return activation
 
 
 def archive_aof(redis_config, output):
@@ -567,16 +564,22 @@ def recover(args, keeper, stack):
             write_once(args.archive / (name + '.json'), value)
         for name in ('blocks.txt', 'inodes.txt', 'state.txt'):
             write_once(args.archive / (name + '.json'), log_window(quotas / name))
-        for name in ('gate-a-original-create', 'gate-a-create-failure', 'gate-a-create-logs'):
+        for name in ('gate-a-ready-processes', 'gate-a-ready-host-log', 'gate-a-original-create',
+                     'gate-a-create-failure', 'gate-a-create-logs'):
             evidence = root / (name + '.json')
             if evidence.exists():
-                write_once(args.archive / evidence.name, record(evidence, limit=2 * 1024**2))
-        faults = archive_logs(args.archive, root, roles, health, accepted,
+                original = record(evidence, limit=2 * 1024**2)
+                if name == 'gate-a-original-create':
+                    require(original['acceptance'] == accepted, 'archived original Create key differs')
+                if name == 'gate-a-create-failure':
+                    require(original['original_create'] == accepted, 'archived Create failure names another key')
+                write_once(args.archive / evidence.name, original)
+        activation = archive_logs(args.archive, root, roles, health, accepted,
                               host['native']['bounded_host'].get('console_policy'))
         archive_database(Path(host['native']['database']), args.archive / 'host-before.sqlite')
         write_once(args.archive / 'observation.json', dict(candidate=args.candidate, session=accepted['session'],
             original_create=accepted['key'], public_phase='cleaned', slot_phase='Free',
-            vm_cgroup_empty=True, activate_fault_rows=faults, guest_console_policy=host['native']
+            vm_cgroup_empty=True, activate_fault_rows=activation['rows'], activation=activation, guest_console_policy=host['native']
             ['bounded_host'].get('console_policy'), physical_teardown=False))
         seal(args.archive, 'before-effects.sha256.json')
     else:

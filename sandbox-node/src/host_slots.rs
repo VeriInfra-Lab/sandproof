@@ -396,6 +396,10 @@ fn maximum_runtime_config(
     gate: &sandbox_runtime::RuntimeHelperGate,
 ) -> RuntimeConfig {
     RuntimeConfig {
+        workcheckpoint_legacy_mmio: config
+            .hot_fanout_template
+            .as_ref()
+            .is_some_and(|pin| pin.checkpoint_bootstrap),
         guest_instance_id: format!("sb-{}-{}", config.namespace, u64::MAX),
         console_policy: bounded.console_policy.map(|policy| match policy {
             sandproof_controller_service::ConsolePolicy::Discard => {
@@ -1282,6 +1286,7 @@ impl LinuxWorker {
                     .join(self.vm_name(binding.vm)),
             )?;
             RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
                 guest_instance_id: format!("sb-{}-{}", self.config.namespace, binding.sandbox.0),
                 console_policy: self.config.bounded_host.console_policy.map(
                     |policy| match policy {

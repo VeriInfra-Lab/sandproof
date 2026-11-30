@@ -231,6 +231,13 @@ impl Runtime {
             limits.kernel_bytes,
         )?;
         let (kernel_sha256, kernel_stamp) = measure(&mut kernel, limits.kernel_bytes)?;
+        if self.config.workcheckpoint_legacy_mmio
+            && (kernel.metadata()?.len() != super::super::WORKCHECKPOINT_LEGACY_KERNEL_BYTES
+                || format!("{:x}", sha2::digest::Output::<Sha256>::from(kernel_sha256))
+                    != super::super::WORKCHECKPOINT_LEGACY_KERNEL_SHA256)
+        {
+            return Err(error("workcheckpoint original kernel identity differs"));
+        }
         let disk = original_file(&original, "rootfs.ext4")?;
         private_metadata(
             &disk.metadata()?,

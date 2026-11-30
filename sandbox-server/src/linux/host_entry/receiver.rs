@@ -518,4 +518,19 @@ impl sandproof_host_service::HistoricalPrepareGuest for NativeSaveGuest {
             |mut stream| Ok(stream.reply()?),
         )
     }
+
+    fn original_process_exited(
+        &self,
+        source: &sandproof_controller_service::capture::SourceProcessIdentity,
+    ) -> bool {
+        use sandproof_controller_service::application::branching::{
+            BranchProviderReply, BranchProviderRequest,
+        };
+
+        matches!(
+            self.0
+                .exchange(BranchProviderRequest::ConfirmParentExit(source)),
+            Ok(BranchProviderReply::ParentExited)
+        )
+    }
 }

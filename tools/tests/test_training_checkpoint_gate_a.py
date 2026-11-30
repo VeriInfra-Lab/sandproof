@@ -243,3 +243,41 @@ class GateAStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'charge remains'):
             recover.center_original_result(dict(deployment='fixture',
                 reserved_resources=dict(recover.ZERO, instances=1)), config, {}, self.accepted, terminal)
+
+    def test_archives_the_original_execute_and_later_observe_as_separate_checks(self):
+        from _gate_a_startup_evidence import activation_fault_lines, activation_projection, ready_host_log
+
+        context = ('sandbox=Some(1) operation=Some(1) generation=Some(1) attempt=Some(0) '
+                   'vm=Some(0) epoch=Some(1) command=Some(ActivateVm)')
+        execute = (f'controller_fault scope=Instance stage=Execute kind=Io code=None io_kind=Some(UnexpectedEof) '
+                   f'{context} activation_check=DonorProbe guest_http_status=None')
+        observe = (f'controller_fault scope=Instance stage=Observe kind=HostInvariant code=None io_kind=None '
+                   f'{context} activation_check=InitialRuntime guest_http_status=None')
+        unrelated = observe.replace('vm=Some(0)', 'vm=Some(8)')
+        before = '\n'.join((unrelated, ''))  # Before the original public Create.
+        after = '\n'.join((execute, observe, observe, ''))
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            logs = root / 'logs'
+            logs.mkdir()
+            original = logs / 'host-0.log'
+            original.write_text(before)
+            log_start = ready_host_log(logs)
+            with original.open('a') as stream:
+                stream.write(after)
+            output = gate.failure_logs(root, logs, 'discard', ready=log_start)
+            report = json.loads((root / 'gate-a-create-logs.json').read_bytes())
+            self.assertEqual(report['activation_log']['text'], after)
+            self.assertEqual(report['activation_log']['sha256'], hashlib.sha256(after.encode()).hexdigest())
+            self.assertEqual(output['activation']['window']['start'], len(before.encode()))
+            self.assertEqual(output['activation']['first_execute']['check'], 'DonorProbe')
+            self.assertEqual(output['activation']['first_execute']['io_kind'], 'Some(UnexpectedEof)')
+            self.assertEqual(output['activation']['last_observe']['check'], 'InitialRuntime')
+            self.assertEqual(output['activation']['rows'], 3)
+        matched = activation_fault_lines(before + after, dict(sandbox=1, generation=1, vm=0))
+        result = activation_projection(matched, correlation='original-retired-slot')
+        self.assertEqual(result['checks'], [dict(stage='Execute', check='DonorProbe', rows=1),
+                                            dict(stage='Observe', check='InitialRuntime', rows=2)])
+        self.assertEqual(result['native'], {'sandbox': 1, 'operation': 1, 'generation': 1, 'vm': 0})
+        self.assertEqual(activation_projection(activation_fault_lines(before + after), correlation='same-host'),
+                         {'correlation': 'ambiguous', 'rows': 4})

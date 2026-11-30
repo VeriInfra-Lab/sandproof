@@ -719,6 +719,82 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
     );
 }
 
+#[test]
+fn original_save_adoption_after_destroy_publishes_and_releases_history_pin() {
+    use sandproof_protocol::lifecycle::PublicDestroyRequest;
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, allocation, checkpoint) = save(&expected, 1, "save-before-destroy");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, allocation, NOW)
+        .unwrap();
+    let plan = authority
+        .claim_checkpoint_dispatch(&accepted.operation)
+        .unwrap();
+    let destroy = authority
+        .accept_public_destroy(
+            &owner,
+            expected.execution.session,
+            &PublicDestroyRequest {
+                window: request.window,
+                sequence: 2.try_into().unwrap(),
+                expected_version: expected.version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, 25)
+        .unwrap();
+    authority
+        .confirm_terminal(&ConfirmedLifecycleResult {
+            result: terminal.clone(),
+        })
+        .unwrap();
+    assert_eq!(
+        authority.begin_close(&terminal, 200),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.query_checkpoint(&owner, &checkpoint, 200),
+        Err(PortError::NotFound)
+    );
+
+    let host = plan.host.clone();
+    let receipt = CheckpointReceipt {
+        plan,
+        disposition: HostDisposition::Adopted {
+            manifest: digest(7),
+            adoption: digest(11),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
+    };
+    authority
+        .observe_checkpoint_operation(&host, &receipt, 200)
+        .unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint(&owner, &checkpoint, 200)
+            .unwrap()
+            .checkpoint,
+        checkpoint
+    );
+    authority.begin_close(&terminal, 200).unwrap();
+    authority
+        .apply_close_ack(
+            &ClosedLifecycleWindow {
+                retired_through: terminal.request.retention.window,
+                terminal,
+            },
+            200,
+        )
+        .unwrap();
+    assert!(authority.query_checkpoint(&owner, &checkpoint, 201).is_ok());
+}
+
 fn close_public_window(
     authority: &mut SharedBusinessAuthority,
     owner: &TenantId,

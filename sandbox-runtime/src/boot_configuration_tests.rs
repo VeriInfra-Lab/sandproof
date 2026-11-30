@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 fn config(networked: bool) -> RuntimeConfig {
     RuntimeConfig {
+        workcheckpoint_legacy_mmio: false,
         guest_instance_id: "guest-instance".into(),
         console_policy: None,
         host_slot: None,
@@ -49,6 +50,49 @@ fn wire(networked: bool) -> Value {
 fn check(config: &RuntimeConfig, value: &Value) -> Result<(), RuntimeError> {
     BootPlan::for_runtime(config)
         .check_full_configuration(&serde_json::to_vec(value).unwrap(), false)
+}
+
+#[test]
+fn legacy_mmio_launch_readback_and_digest_require_the_same_boot_profile() {
+    let ordinary = config(true);
+    let mut legacy = ordinary.clone();
+    legacy.workcheckpoint_legacy_mmio = true;
+    let plan = BootPlan::for_hot_fanout(&legacy);
+    assert_eq!(plan, BootPlan::for_runtime(&legacy));
+    assert_ne!(
+        plan.digest().unwrap(),
+        BootPlan::for_hot_fanout(&ordinary).digest().unwrap()
+    );
+    let mut launch_args = None;
+    plan.configure(|path, body| {
+        if path == "/boot-source" {
+            launch_args = Some(body["boot_args"].clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut report = wire(true);
+    report["vsock"] = json!({"guest_cid": 3, "uds_path": "/fanout.vsock"});
+    let old_hot = report.clone();
+    report["boot-source"]["boot_args"] = json!("console=ttyS0 reboot=k panic=1 pci=off acpi=off");
+    assert_eq!(
+        launch_args,
+        Some(report["boot-source"]["boot_args"].clone())
+    );
+    assert!(check(&legacy, &report).is_ok());
+    assert!(check(&legacy, &old_hot).is_err());
+    assert!(check(&ordinary, &report).is_err());
+    assert!(
+        BootPlan::for_hot_fanout(&ordinary)
+            .check_full_configuration(&serde_json::to_vec(&old_hot).unwrap(), false)
+            .is_ok()
+    );
+    let saved_ordinary = serde_json::to_value(&ordinary).unwrap();
+    assert!(saved_ordinary.get("workcheckpoint_legacy_mmio").is_none());
+    assert_eq!(
+        serde_json::from_value::<RuntimeConfig>(saved_ordinary).unwrap(),
+        ordinary
+    );
 }
 
 #[test]

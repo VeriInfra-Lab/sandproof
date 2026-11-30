@@ -1069,6 +1069,24 @@ impl CheckpointLedger {
             .collect()
     }
 
+    pub(crate) fn pins_save_source(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        now_ms: u64,
+    ) -> bool {
+        self.records.iter().any(|row| {
+            row.reconciling()
+                && row.plan.operation.owner == *owner
+                && row
+                    .plan
+                    .checkpoint_expires_at_ms
+                    .is_some_and(|at| now_ms < at)
+                && matches!(&row.plan.request.action, Action::Checkpoint { expected, .. }
+                    if expected.execution.session == *session)
+        })
+    }
+
     pub(crate) fn find_checkpoint_reader(&self, owner: &TenantId, id: &CheckpointId) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner
