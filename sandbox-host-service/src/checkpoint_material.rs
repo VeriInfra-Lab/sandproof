@@ -87,7 +87,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
-    /// Open the original adopted B under its SQLite reader, and keep that
+    /// Open the original adopted B under its `SQLite` reader, and keep that
     /// reader charged throughout private transfer into the protected carrier.
     ///
     /// # Errors
@@ -165,7 +165,6 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     }
 }
 
-use sandproof_controller_service::CheckpointMaterialTarget;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 

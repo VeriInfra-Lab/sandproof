@@ -30,7 +30,7 @@ pub struct GuestForkContext<'a> {
 }
 
 /// Build the same destination plan for import, prepare, observe and discard.
-/// The guest verifies the exact manifest from the original SQLite reader.
+/// The guest verifies the exact manifest from the original `SQLite` reader.
 #[must_use]
 pub fn guest_fork_request(
     plan: &CheckpointPlan,

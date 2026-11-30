@@ -761,6 +761,10 @@ fn checkpoint_import_fixture(
 
 #[cfg(unix)]
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "observe one protected capture and read through material transfer"
+)]
 async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     use sandproof_controller_service::{
         HostCheckpointMaterialLimits, HostCheckpointMaterialReservation,
