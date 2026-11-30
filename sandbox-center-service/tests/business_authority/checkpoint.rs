@@ -1,0 +1,492 @@
+use super::*;
+use sandproof_center_service::checkpoint::{
+    Allocation, CheckpointLimits, CheckpointReceipt, HostDisposition,
+};
+use sandproof_protocol::{
+    TenantId,
+    checkpoint::{
+        Action, CheckpointId, Failure, Outcome, Request, TargetExecution, TargetId,
+        TargetPrecondition,
+    },
+    lifecycle::{ContentDigest, LifecycleOperation, OperationKey},
+};
+
+const NOW: u64 = 20;
+
+fn running(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
+    let mut state = envelope();
+    state.metadata = state
+        .metadata
+        .with_checkpoints(
+            CheckpointLimits {
+                max_operations: 8,
+                max_storage_bytes_per_owner: 100,
+                max_executions_per_owner: 1,
+                default_retention_ms: 3000,
+                max_retention_ms: 4000,
+                result_retention_ms: 2000,
+            },
+            vec!["base-r1".try_into().unwrap()],
+        )
+        .unwrap();
+    let limit = state.required_block_bytes();
+    let (ledger, _) = RedisLedger::initialize(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+        &state,
+    )
+    .unwrap();
+    let mut authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    let owner: TenantId = "8".try_into().unwrap();
+    let parameters = cached_base_parameters(&authority);
+    let create = authority
+        .create_current(&owner, &parameters, validation_policy(), 0)
+        .unwrap();
+    authority
+        .accept_lifecycle_create_observation(&observed_ready(&create))
+        .unwrap();
+    let LifecycleOperation::Create {
+        target_incarnation, ..
+    } = create.request.operation
+    else {
+        panic!("expected Create intent");
+    };
+    let session = create.request.binding.session;
+    let execution = TargetExecution {
+        target: TargetId::Original {
+            session: session.clone(),
+        },
+        session,
+        incarnation: target_incarnation,
+        generation: 1.try_into().unwrap(),
+    };
+    (
+        authority,
+        limit,
+        owner,
+        TargetPrecondition {
+            execution,
+            version: create.accepted_version,
+        },
+    )
+}
+
+fn save(
+    expected: &TargetPrecondition,
+    sequence: u64,
+    id: &str,
+) -> (Request, Allocation, CheckpointId) {
+    let checkpoint: CheckpointId = id.try_into().unwrap();
+    (
+        Request {
+            protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+            window: 1.try_into().unwrap(),
+            sequence: sequence.try_into().unwrap(),
+            action: Action::Checkpoint {
+                expected: expected.clone(),
+                retention_ms: None,
+            },
+        },
+        Allocation::Save {
+            checkpoint: checkpoint.clone(),
+            scope: "workspace".try_into().unwrap(),
+            storage_bytes: 100,
+        },
+        checkpoint,
+    )
+}
+
+fn operation(owner: &TenantId, request: &Request) -> OperationKey {
+    OperationKey {
+        deployment: engine::deployment(),
+        owner: owner.clone(),
+        window: request.window,
+        sequence: request.sequence,
+    }
+}
+
+#[test]
+fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, plan, checkpoint) = save(&expected, 1, "save-b");
+    let (second, other_plan, _) = save(&expected, 2, "save-c");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, plan, NOW)
+        .unwrap();
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &request, other_plan.clone(), NOW + 1),
+        Ok(accepted.clone())
+    );
+    let mut rewritten = request.clone();
+    rewritten.protocol_version += 1;
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &rewritten, other_plan.clone(), NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &second, other_plan.clone(), NOW),
+        Err(PortError::QuotaExceeded)
+    );
+    assert_eq!(
+        authority.query_checkpoint(&owner, &checkpoint, NOW),
+        Err(PortError::NotFound)
+    );
+    let foreign = "9".try_into().unwrap();
+    let query = |owner, time| {
+        authority.query_checkpoint_operation(owner, request.window, request.sequence, time)
+    };
+    assert_eq!(query(&foreign, NOW), Err(PortError::NotFound));
+    assert_eq!(query(&owner, NOW).unwrap().outcome, Outcome::Pending {});
+    let plan = authority
+        .claim_checkpoint_dispatch(&accepted.operation)
+        .unwrap();
+    assert_eq!(
+        authority.claim_checkpoint_dispatch(&accepted.operation),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(query(&owner, NOW).unwrap().outcome, Outcome::Reconciling {});
+    let receipt = CheckpointReceipt {
+        plan,
+        disposition: HostDisposition::Adopted {
+            manifest: ContentDigest::from_sha256([7; 32]),
+        },
+    };
+    let mut stale = receipt.clone();
+    let Action::Checkpoint { expected, .. } = &mut stale.plan.request.action else {
+        unreachable!()
+    };
+    expected.execution.generation = 2.try_into().unwrap();
+    assert_eq!(
+        authority.observe_checkpoint_operation(&receipt.plan.host, &stale, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.observe_checkpoint_operation(&wire::node("host-other"), &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.query_checkpoint(&owner, &checkpoint, NOW),
+        Err(PortError::NotFound)
+    );
+    authority
+        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
+        .unwrap();
+    let original = query(&owner, NOW).unwrap();
+    let revision = fixture.revision();
+    authority
+        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW + 20)
+        .unwrap();
+    // Every call freshly confirms Redis, but the duplicate does not replace the outcome.
+    assert_ne!(fixture.revision(), revision);
+    assert_eq!(query(&owner, NOW + 20).unwrap(), original);
+    let saved = authority
+        .query_checkpoint(&owner, &checkpoint, NOW + 20)
+        .unwrap();
+    assert_eq!(saved.checkpoint, checkpoint);
+    assert_eq!(
+        authority.query_checkpoint(&foreign, &checkpoint, NOW),
+        Err(PortError::NotFound)
+    );
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &second, other_plan, NOW),
+        Err(PortError::QuotaExceeded)
+    );
+    assert_eq!(
+        query(&owner, original.result_expires_at_ms.unwrap()),
+        Err(PortError::NotFound)
+    );
+    assert!(
+        authority
+            .query_checkpoint(&owner, &checkpoint, NOW + 2000)
+            .is_ok()
+    );
+    assert_eq!(
+        authority.query_checkpoint(&owner, &checkpoint, saved.checkpoint_expires_at_ms),
+        Err(PortError::NotFound)
+    );
+}
+
+#[test]
+fn unconfirmed_accept_either_preserves_absence_or_replays_reserved_original() {
+    for commit in [false, true] {
+        let fixture = Engine::new();
+        let proxy = reply_loss::ReplyLoss::new(fixture.address);
+        let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+        let (request, proposal, _) = save(&expected, 1, "save-b");
+        let key = operation(&owner, &request);
+        let before = fixture.durable_block().1;
+        if commit {
+            proxy.lose_after(1);
+        } else {
+            proxy.refuse_after(1);
+        }
+        assert_eq!(
+            authority.accept_checkpoint_operation(&owner, &request, proposal.clone(), NOW),
+            Err(PortError::OutcomeUnknown)
+        );
+        assert_eq!(
+            authority.claim_checkpoint_dispatch(&key),
+            Err(PortError::OutcomeUnknown)
+        );
+        assert_eq!(
+            authority.query_checkpoint_operation(&owner, request.window, request.sequence, NOW),
+            Err(PortError::OutcomeUnknown)
+        );
+        assert_eq!(fixture.durable_block().1 != before, commit);
+        if !commit {
+            let _: () = redis::cmd("CONFIG")
+                .arg("SET")
+                .arg("maxmemory")
+                .arg(engine::MEMORY)
+                .query(&mut engine::connect(fixture.address))
+                .unwrap();
+        }
+        authority.recover().unwrap();
+        let recovered =
+            authority.query_checkpoint_operation(&owner, request.window, request.sequence, NOW);
+        if commit {
+            assert_eq!(recovered.unwrap().outcome, Outcome::Pending {});
+        } else {
+            assert_eq!(recovered, Err(PortError::NotFound));
+        }
+        assert_eq!(
+            authority
+                .accept_checkpoint_operation(&owner, &request, proposal, NOW)
+                .unwrap()
+                .operation,
+            key
+        );
+        authority.claim_checkpoint_dispatch(&key).unwrap();
+        let (second, allocation, _) = save(&expected, 2, "save-c");
+        assert_eq!(
+            authority.accept_checkpoint_operation(&owner, &second, allocation, NOW),
+            Err(PortError::QuotaExceeded)
+        );
+    }
+}
+
+#[test]
+fn claimed_plan_survives_redis_and_authority_restart_without_redispatch() {
+    let mut fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, limit, owner, expected) = running(&fixture, &proxy);
+    let (request, proposal, _) = save(&expected, 1, "save-b");
+    let operation = authority
+        .accept_checkpoint_operation(&owner, &request, proposal, NOW)
+        .unwrap()
+        .operation;
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.claim_checkpoint_dispatch(&operation),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(
+        authority.checkpoint_reconciliation(&operation),
+        Err(PortError::OutcomeUnknown)
+    );
+    drop(authority);
+    fixture.stop();
+    fixture.start();
+    let (ledger, _) = RedisLedger::open(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    let plan = authority.checkpoint_reconciliation(&operation).unwrap();
+    assert_eq!(
+        authority.claim_checkpoint_dispatch(&operation),
+        Err(PortError::Conflict)
+    );
+    let (second, proposal, _) = save(&expected, 2, "save-c");
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &second, proposal.clone(), NOW),
+        Err(PortError::QuotaExceeded)
+    );
+    let mut receipt = CheckpointReceipt {
+        plan,
+        disposition: HostDisposition::CleaningUp {},
+    };
+    authority
+        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
+        .unwrap();
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &second, proposal.clone(), NOW),
+        Err(PortError::QuotaExceeded)
+    );
+    receipt.disposition = HostDisposition::Cleaned {
+        reason: Failure::CaptureFailed,
+    };
+    authority
+        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
+        .unwrap();
+    assert!(
+        authority
+            .accept_checkpoint_operation(&owner, &second, proposal, NOW)
+            .is_ok()
+    );
+    receipt.disposition = HostDisposition::Adopted {
+        manifest: ContentDigest::from_sha256([3; 32]),
+    };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one uninterrupted real Redis fault history"
+)]
+fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_fenced() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, proposal, checkpoint) = save(&expected, 1, "save-b");
+    let save_key = authority
+        .accept_checkpoint_operation(&owner, &request, proposal, NOW)
+        .unwrap()
+        .operation;
+    let plan = authority.claim_checkpoint_dispatch(&save_key).unwrap();
+    let host = plan.host.clone();
+    authority
+        .observe_checkpoint_operation(
+            &host,
+            &CheckpointReceipt {
+                plan,
+                disposition: HostDisposition::Adopted {
+                    manifest: ContentDigest::from_sha256([5; 32]),
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+
+    let mut candidate = expected.execution.clone();
+    candidate.generation = 2.try_into().unwrap();
+    let restore = Request {
+        sequence: 2.try_into().unwrap(),
+        action: Action::Restore {
+            expected: expected.clone(),
+            checkpoint: checkpoint.clone(),
+        },
+        ..request.clone()
+    };
+    let allocation = Allocation::Restore {
+        execution: candidate,
+    };
+    let operation = authority
+        .accept_checkpoint_operation(&owner, &restore, allocation.clone(), NOW)
+        .unwrap()
+        .operation;
+    let fences = authority.public_snapshot().unwrap().checkpoint_fences;
+    assert_eq!(fences, vec![(owner.clone(), expected.execution.clone())]);
+    assert!(
+        authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    let plan = authority.claim_checkpoint_dispatch(&operation).unwrap();
+    let mut receipt = CheckpointReceipt {
+        plan,
+        disposition: HostDisposition::Activated {},
+    };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+
+    // Deletion orders against new readers without releasing the existing pin.
+    let delete = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Delete {
+            checkpoint: checkpoint.clone(),
+        },
+        ..request.clone()
+    };
+    let deleted = authority
+        .logically_delete_checkpoint(&owner, &delete, NOW)
+        .unwrap();
+    assert_eq!(
+        authority.logically_delete_checkpoint(&owner, &delete, NOW + 1),
+        Ok(deleted)
+    );
+    assert_eq!(
+        authority.query_checkpoint(&owner, &checkpoint, NOW),
+        Err(PortError::NotFound)
+    );
+    assert!(
+        authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    let another_restore = Request {
+        sequence: 4.try_into().unwrap(),
+        ..restore.clone()
+    };
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &another_restore, allocation, NOW),
+        Err(PortError::NotFound)
+    );
+
+    receipt.disposition = HostDisposition::Prepared {};
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(
+        authority.checkpoint_activation_decision(&operation),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(
+        authority.query_checkpoint_operation(&owner, restore.window, restore.sequence, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(authority.public_snapshot().is_err());
+
+    authority.recover().unwrap();
+    assert_eq!(
+        authority.checkpoint_activation_decision(&operation),
+        Ok(receipt.plan.clone())
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, restore.window, restore.sequence, NOW)
+            .unwrap()
+            .outcome,
+        Outcome::Reconciling {}
+    );
+    receipt.disposition = HostDisposition::Activated {};
+    authority
+        .observe_checkpoint_operation(&host, &receipt, NOW)
+        .unwrap();
+    let finished = authority
+        .query_checkpoint_operation(&owner, restore.window, restore.sequence, NOW)
+        .unwrap();
+    assert!(matches!(finished.outcome, Outcome::Ready { .. }));
+    assert_eq!(
+        authority.public_snapshot().unwrap().checkpoint_fences,
+        fences
+    );
+    assert!(
+        !authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    receipt.disposition = HostDisposition::Cleaned {
+        reason: Failure::RestoreFailed,
+    };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+}

@@ -134,6 +134,14 @@ impl ReplyLoss {
         *self.timeout_release.0.lock().unwrap() = true;
         self.timeout_release.1.notify_all();
     }
+    #[allow(
+        dead_code,
+        reason = "used by the center checkpoint integration fixture"
+    )]
+    pub(crate) fn refuse_after(&self, preceding_writes: usize) {
+        self.skip_writes.store(preceding_writes, Ordering::SeqCst);
+        self.armed.store(2, Ordering::SeqCst);
+    }
     pub(crate) fn lose_after(&self, preceding_writes: usize) {
         self.skip_writes.store(preceding_writes, Ordering::SeqCst);
         self.armed.store(1, Ordering::SeqCst);

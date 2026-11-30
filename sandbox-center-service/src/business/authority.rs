@@ -23,6 +23,7 @@ use sandproof_protocol::lifecycle::{
 use sandproof_protocol::{ResourceId, SandboxId, TenantId, internal::NodeIdentity};
 use std::sync::{Arc, Mutex};
 mod branching;
+mod checkpoint;
 mod lifecycle;
 
 type Envelope = BusinessEnvelope<RegistryMetadata>;
@@ -661,6 +662,11 @@ impl AuthorityPort for SharedBusinessAuthority {
                 Vec::new,
                 crate::branch_batch::BranchBatchLedger::active_routes,
             ),
+            checkpoint_fences: value
+                .metadata
+                .checkpoints
+                .as_ref()
+                .map_or_else(Vec::new, crate::checkpoint::CheckpointLedger::route_fences),
             state: value.center,
             hidden_sandboxes,
             templates,
