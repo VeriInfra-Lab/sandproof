@@ -190,6 +190,49 @@ def volume_sizes(_plan, roots):
     return [64 * 1024**2] * len(roots)
 
 
+def original_worker_state(source):
+    if source is None:
+        return {'registered': False}
+    worker = source.worker
+    record = dict(registered=True, expected_pid=worker.pid, expected_start_ticks=worker.start_ticks,
+                  expected_pid_namespace=worker.pid_namespace, present=False)
+    proc = Path('/proc') / str(worker.pid)
+    try:
+        fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+        record.update(present=True, state=fields[0], start_ticks=int(fields[19]),
+                      zombie=fields[0] == 'Z')
+        if not record['zombie']:
+            record['pid_namespace'] = (proc / 'ns/pid').stat().st_ino
+    except (OSError, ValueError, IndexError) as error:
+        record['process_observation_error'] = type(error).__name__
+    try:
+        if record.get('start_ticks') == worker.start_ticks:
+            fd = os.pidfd_open(worker.pid)
+            try:
+                fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+                if int(fields[19]) == worker.start_ticks:
+                    with selectors.DefaultSelector() as poll:
+                        poll.register(fd, selectors.EVENT_READ)
+                        record['pidfd'] = 'exited' if poll.select(0) else 'live-at-observation'
+                else:
+                    record['pidfd'] = 'identity-changed'
+            finally:
+                os.close(fd)
+    except (OSError, ValueError, IndexError) as error:
+        record['pidfd_error'] = type(error).__name__
+    try:
+        group = source.scope.stat()
+        with (source.scope / 'cgroup.procs').open() as stream:
+            # The protected profile permits one PID. A larger set is never
+            # accepted merely because its first entry is the original worker.
+            members = stream.read(128).splitlines()
+        record['cgroup'] = dict(device=group.st_dev, inode=group.st_ino,
+                                original_is_only_member=members == [str(worker.pid)])
+    except OSError as error:
+        record['cgroup_observation_error'] = type(error).__name__
+    return record
+
+
 class RetireFailure(RuntimeError):
     def __init__(self, step, code, error, completed):
         super().__init__(code)
@@ -326,8 +369,12 @@ class Fixture:
     def retire_source(self):
         completed = []
         source = self.source
-        with retire_step(completed, 'source-identity', 'source-worker-no-longer-current'):
-            need(source is not None and source.worker.current(), 'original source unavailable')
+        try:
+            with retire_step(completed, 'source-identity', 'source-worker-no-longer-current'):
+                need(source is not None and source.worker.current(), 'original source unavailable')
+        except RetireFailure as error:
+            error.detail['worker'] = original_worker_state(source)
+            raise
         with retire_step(completed, 'source-namespace', 'source-keeper-no-longer-current'):
             need(source.init.current(), 'original SDK namespace gone')
         with retire_step(completed, 'sdk-advance', 'source-sdk-advance-failed'):
@@ -407,12 +454,73 @@ class Fixture:
         raise ValueError('unknown fixture action/outcome')
 
 
+class MeteredImport:
+    """Fixture-only observation of the bytes actually returned by the socket."""
+    def __init__(self, conn):
+        self.conn = conn
+        self.received = self.sent = 0
+        self.header = bytearray()
+        self.eof = False
+
+    def settimeout(self, value):
+        self.conn.settimeout(value)
+
+    def recv(self, size):
+        raw = self.conn.recv(size)
+        self.header.extend(raw[:max(4 - len(self.header), 0)])
+        self.received += len(raw)
+        self.eof |= not raw
+        return raw
+
+    def sendall(self, raw):
+        self.conn.sendall(raw)
+        self.sent += len(raw)
+
+    def evidence(self):
+        value = dict(received_after_control_bytes=self.received, ack_bytes=self.sent, eof=self.eof)
+        if len(self.header) == 4:
+            count = int.from_bytes(self.header, 'big')
+            value.update(declared_manifest_bytes=count, material_bytes=max(0, self.received - count - 4))
+        return value
+
+
+def observe_import_wire(service):
+    original = service._material_exchange
+
+    def exchange(owner, conn, message):
+        if message.get('operation') != 'checkpoint_material_import':
+            return original(owner, conn, message)
+        observed = MeteredImport(conn)
+        try:
+            result = original(owner, observed, message)
+        except (OSError, ValueError, RuntimeError) as error:
+            allowed = {'parse', '_read_exact', '_host_records', '_size', '_stage', '_check_budget', '_hash_stream',
+                       'import_materials', 'import_adopted', '_seal', '_write_frame', 'recv', 'sendall'}
+            locations = []
+            tb = error.__traceback__
+            while tb is not None:
+                name = tb.tb_frame.f_code.co_name
+                if name in allowed:
+                    locations.append(name)
+                tb = tb.tb_next
+            value = dict(observed.evidence(), status='failed', error=type(error).__name__,
+                         errno=getattr(error, 'errno', None), checks=locations[-12:])
+            print('SP_CHECKPOINT_B_IMPORT ' + json.dumps(value, separators=(',', ':')), flush=True)
+            raise
+        print('SP_CHECKPOINT_B_IMPORT ' + json.dumps(dict(observed.evidence(), status='imported'),
+                                                     separators=(',', ':')), flush=True)
+        return result
+
+    service._material_exchange = exchange
+
+
 def serve(root, use_modules, runtime):
     from tools.hot_fanout import service
     from tools.hot_fanout.checkpoint import CheckpointGuest
 
     # Early failures before a listener is possible go to bounded serial evidence.
     module_intake(use_modules)
+    observe_import_wire(service)
     fixture = Fixture(root, runtime)
     with CheckpointGuest(root / 'journal', **runtime, backend=fixture.backend, max_plans=4) as owner:
         threading.Thread(target=service.serve_vsock, args=(None,), kwargs={'checkpoint': owner},

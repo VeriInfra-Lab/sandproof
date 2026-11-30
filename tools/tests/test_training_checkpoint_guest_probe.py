@@ -1,4 +1,5 @@
 """No-KVM regression for the minimal B fixture's result and transport boundaries."""
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ sys.path.insert(0, str(ROOT / 'tests/system'))
 
 import training_checkpoint_guest_probe as probe
 import training_checkpoint_guest_fixture as fixture
+import _training_checkpoint_worker as worker
 
 
 class ProbeTests(unittest.TestCase):
@@ -84,6 +86,50 @@ class ProbeTests(unittest.TestCase):
                               return_value=Mock(returncode=1, stderr=b'Permission denied')):
                 with self.assertRaises(OSError):
                     fixture.module_intake(True)
+
+    def test_import_counts_actual_short_write_and_keeps_errno(self):
+        sock = Mock()
+        sock.send.side_effect = [3, BrokenPipeError(errno.EPIPE, 'private')]
+        client = probe.Vsock.__new__(probe.Vsock)
+        client.open = Mock()
+        client.open.return_value.__enter__ = Mock(return_value=(sock, 3))
+        client.open.return_value.__exit__ = Mock(return_value=False)
+        with self.assertRaises(probe.ImportWireError) as failure:
+            client.import_b({}, b'abc', {}, [])
+        self.assertEqual(failure.exception.detail, dict(step='manifest', framed_manifest_bytes=3,
+            materials=[], error='BrokenPipeError', errno=errno.EPIPE))
+
+    def test_guest_meter_observes_fragmented_header_material_and_eof(self):
+        conn = Mock()
+        chunks = [b'\0\0', b'\0\x03', b'abc', b'volume', b'']
+        conn.recv.side_effect = chunks
+        meter = fixture.MeteredImport(conn)
+        self.assertEqual([meter.recv(16) for _ in chunks], chunks)
+        meter.sendall(b'ack')
+        self.assertEqual(meter.evidence(), dict(received_after_control_bytes=13, ack_bytes=3,
+            eof=True, declared_manifest_bytes=3, material_bytes=6))
+
+    def test_worker_rethrows_estale_and_opens_console_only_for_the_exception(self):
+        fault = OSError(errno.ESTALE, 'private path')
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'cursor').write_bytes(b'a' * 20)
+            with patch.object(worker.Path, 'read_text', side_effect=[FileNotFoundError(), fault]), \
+                    patch.object(worker, 'identity', return_value={'pid': 7, 'start_ticks': 22}), \
+                    patch.object(worker.time, 'sleep') as sleep, \
+                    patch.object(worker.os, 'open', return_value=333) as opened, \
+                    patch.object(worker.os, 'close') as closed, patch.object(worker.os, 'write') as write:
+                def idle(_):
+                    opened.assert_not_called()
+                sleep.side_effect = idle
+                with self.assertRaises(OSError) as actual:
+                    worker.run(root, 0)
+                self.assertIs(actual.exception, fault)
+                self.assertEqual(opened.call_args.args[0], '/dev/console')
+                closed.assert_called_once_with(333)
+                line = write.call_args.args[1].split(b' ', 1)[1]
+                self.assertEqual(json.loads(line), dict(pid=7, start_ticks=22, operation='request-read',
+                    error='OSError', errno=errno.ESTALE, errno_name='ESTALE'))
 
 
 class LeaseBoundaryTests(unittest.TestCase):
@@ -163,11 +209,14 @@ class RetireWitnessTests(unittest.TestCase):
         harness = fixture.Fixture.__new__(fixture.Fixture)
         harness.source = Mock()
         harness.source.worker.current.return_value = False
-        with self.assertRaises(fixture.RetireFailure) as failed:
+        facts = dict(expected_pid=75, expected_start_ticks=19, present=True, zombie=True, pidfd='exited')
+        with patch.object(fixture, 'original_worker_state', return_value=facts) as observation, \
+                self.assertRaises(fixture.RetireFailure) as failed:
             harness.retire_source()
+        observation.assert_called_once_with(harness.source)
         self.assertEqual(failed.exception.detail, {
             'step': 'source-identity', 'code': 'source-worker-no-longer-current',
-            'error': 'ValueError', 'completed': [],
+            'error': 'ValueError', 'completed': [], 'worker': facts,
         })
         harness.source.worker.current.return_value = True
         harness.source_token = 'private'

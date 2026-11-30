@@ -71,6 +71,22 @@ def material_plan(records, source):
     return plan, manifest
 
 
+class ImportWireError(OSError):
+    def __init__(self, error, progress):
+        super().__init__('material import transport failed')
+        self.detail = dict(progress, error=type(error).__name__, errno=error.errno)
+
+
+def send_progress(sock, block, progress, key):
+    pending = memoryview(block)
+    while pending:
+        sent = sock.send(pending)
+        if sent == 0:
+            raise OSError('original material stream stopped accepting bytes')
+        progress[key] += sent
+        pending = pending[sent:]
+
+
 class Vsock:
     def __init__(self, path):
         from tools.hot_fanout import service
@@ -116,16 +132,27 @@ class Vsock:
     def import_b(self, plan, manifest, source, paths):
         message = dict(operation='checkpoint_material_import', version=1, plan=plan,
                        original_operation=ORIGINAL_OPERATION, original_source=source)
-        with self.open(770, message, 90) as (sock, end):
-            sock.sendall(len(manifest).to_bytes(4, 'big') + manifest)
-            for path in paths:
-                with path.open('rb') as stream:
-                    for chunk in iter(lambda: stream.read(256 * 1024), b''):
-                        sock.settimeout(self.service._remaining(end))
-                        sock.sendall(chunk)
-            sock.shutdown(socket.SHUT_WR)
-            need(self.service._read_frame(sock, end) == {'status': 'imported', 'plan': plan},
-                 'restoring guest did not accept the saved material bytes')
+        progress = dict(step='control-frame', framed_manifest_bytes=0, materials=[])
+        try:
+            with self.open(770, message, 90) as (sock, end):
+                progress['step'] = 'manifest'
+                send_progress(sock, len(manifest).to_bytes(4, 'big') + manifest,
+                              progress, 'framed_manifest_bytes')
+                progress['step'] = 'volumes'
+                for ordinal, path in enumerate(paths):
+                    volume = dict(ordinal=ordinal, sent_bytes=0)
+                    progress['materials'].append(volume)
+                    with path.open('rb') as stream:
+                        for chunk in iter(lambda: stream.read(256 * 1024), b''):
+                            sock.settimeout(self.service._remaining(end))
+                            send_progress(sock, chunk, volume, 'sent_bytes')
+                progress['step'] = 'half-close'
+                sock.shutdown(socket.SHUT_WR)
+                progress['step'] = 'import-ack'
+                need(self.service._read_frame(sock, end) == {'status': 'imported', 'plan': plan},
+                     'restoring guest did not accept the saved material bytes')
+        except OSError as error:
+            raise ImportWireError(error, progress) from error
 
 
 def write_witness(output, name, value):
@@ -213,7 +240,11 @@ def exercise(client, output, report):
 def restore_b(client, report, fixture, call, plan, manifest, source, paths):
     report['phase'] = 'import'
     try:
-        client.import_b(plan, manifest, source, paths)
+        try:
+            client.import_b(plan, manifest, source, paths)
+        except ImportWireError as error:
+            report['import_wire_failure'] = error.detail
+            raise
         need(call('material_observe', plan) == dict(plan=plan, status='imported'),
              'original import cannot be observed')
         report['material_import'] = 'observed'
@@ -405,12 +436,14 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report.update(status='inconclusive')
         report['error'] = type(error).__name__
-    if 'criu_check' not in report or (report['phase'] == 'retire-source' and 'retire_failure' not in report):
+    if 'criu_check' not in report or report['phase'] in ('retire-source', 'import'):
         try:
             with serial.open('rb') as log:
                 data = log.read(1024 * 1024)
             for key, found in (
                 ('criu_check', serial_check(data)),
+                ('guest_import_wire', serial_record(data, b'SP_CHECKPOINT_B_IMPORT ')),
+                ('original_worker_failure', serial_record(data, b'SP_CHECKPOINT_B_WORKER ')),
                 ('retire_failure', serial_record(data, b'SP_CHECKPOINT_B_RETIRE ')),
             ):
                 if found is not None:
