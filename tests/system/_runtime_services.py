@@ -321,7 +321,6 @@ class RuntimeServices:
         if checkpoint_save is not None:
             from _hot_fanout_config import protected_checkpoint_save
             protected_checkpoint_save(center,host_configs,checkpoint_save)
-            host_configs[0]['native']['hot_fanout']['template']['checkpoint_bootstrap']=True
         center['redis']['writer_root']=str(layout['writer'])
         write_role(layout['center_control']/'token.key',secrets.token_bytes(32),uid=ids['center'][0],gid=ids['center'][1])
         center_path=layout['center_control']/'center.json'

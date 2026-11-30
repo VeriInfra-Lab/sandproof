@@ -116,6 +116,8 @@ def protected_checkpoint_save(center, hosts, policy):
                 policy["max_bytes"], policy["limits"]["max_storage_bytes_per_owner"])):
         raise ValueError("invalid protected checkpoint material policy")
     digest = list(descriptor_digest(staged))
+    pin["checkpoint_bootstrap"] = True
+    pin["checkpoint_scope"] = policy["scope"]
     validation = dict(deployment=deployment, tenant=1, descriptor_digest=digest)
     center["checkpoint_save"] = dict(revision=revision, scope=policy["scope"],
         storage_bytes=policy["storage_bytes"], limits=deepcopy(policy["limits"]),

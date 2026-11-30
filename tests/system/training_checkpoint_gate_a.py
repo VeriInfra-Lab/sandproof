@@ -15,6 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import role_facts
+from _gate_a_guest_assets import verify_assets
 from _gate_a_save_config import validate_profile, value_or_error as need
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
@@ -38,12 +39,12 @@ class GateARuntime(UnloadRuntime):
                                            expected_sha256=args.save_profile_sha256)
         policy = validate_profile(self.scope_profile)
         receipt = original_json(private_path(args.hot_receipt), 65536, expected_sha256=args.hot_receipt_sha256)
+        tools = original_json(private_path(args.tools_manifest), 65536, expected_sha256=receipt['tool_sha256'])
+        verify_assets(receipt, tools)
         material = private_path(self.scope_profile['root'], directory=True)
         shape = receipt['binding']['resources']
         need(catalog['templates'] == [receipt['binding']] and 'fault_case' not in receipt
              and receipt['tool_sha256'] == policy['tool_sha256']
-             and receipt.get('workspace_profile_installed') is True
-             and receipt.get('gate_a_guest_manifest_sha256') == self.scope_profile['guest_bundle_sha256']
              and receipt['native_hot_fanout']['template']['descriptor_digest']
                  == list(descriptor_digest(receipt['binding']))
              and shape['memory_mib'] == 2048 and shape['disk_bytes'] == 10 * 1024**3,
@@ -113,7 +114,8 @@ def descriptor_facts(services, receipt):
                      rootfs=dict(staged['rootfs'], path=str(tree / 'rootfs.ext4')))
     local_digest = descriptor_digest(projected)
     approved = receipt['native_hot_fanout']['template']
-    need(pin['checkpoint_bootstrap'] is True and pin['checkpoint_id'] == approved['checkpoint_id']
+    need(pin['checkpoint_bootstrap'] is True and pin['checkpoint_scope'] == center['checkpoint_save']['scope']
+         and pin['checkpoint_id'] == approved['checkpoint_id']
          and pin['descriptor_digest'] == list(local_digest)
          and list(global_digest) == grant['descriptor_digest'] == host['checkpoint_save']['template']
          and host['checkpoint_save']['isolated_validation'] == grant
@@ -124,7 +126,7 @@ def descriptor_facts(services, receipt):
                 staged_sha256=global_digest.hex(), host_local_sha256=local_digest.hex())
 
 
-def same_vmm_probes(runtime, physical, deadline):
+def same_vmm_probes(runtime, physical, create_key, deadline):
     from tools.hot_fanout.service import _firecracker_exchange
 
     native = runtime.services.native_pools[0]
@@ -144,11 +146,16 @@ def same_vmm_probes(runtime, physical, deadline):
     binding = dict(runtime_id=resource, generation=slot['generation'])
     pin = runtime.services.host_configs[0]['native']['hot_fanout']['template']
     initial = dict(binding, checkpoint_id=pin['checkpoint_id'])
+    session = physical['session']
+    registration = dict(runtime=binding, scope=pin['checkpoint_scope'], slot='original',
+        create=create_key, target=dict(session_id=session, kind='session', target_id=session, generation=1))
     checks = (
         ({'operation': 'probe'}, dict(status='checkpoint_ready', checkpoint_id=pin['checkpoint_id'],
                                     max_branches=pin['max_branches'])),
         (dict(operation='checkpoint_observe_initial_runtime', version=1, binding=initial),
          dict(version=1, status='bound', binding=initial)),
+        (dict(operation='checkpoint_observe_workspace', version=1, registration=registration),
+         dict(version=1, status='registered', registration=registration)),
         (dict(operation='checkpoint_probe', version=1, runtime=binding),
          dict(version=1, status='available', runtime=binding)),
     )
@@ -235,7 +242,7 @@ def exercise(runtime, deadline, report):
     physical = runtime.record_running(client.session, deadline)
     report['source'] = physical['source']
     report['phase'] = 'original-vsock-probes'
-    report['probes'] = same_vmm_probes(runtime, physical, deadline)
+    report['probes'] = same_vmm_probes(runtime, physical, client.create_acceptance['key'], deadline)
 
     report['phase'] = 'sdk-before'
     workload = CheckpointWorkload('/work', name=runtime.scope_profile['workload'])
@@ -310,6 +317,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
         parser.add_argument('--' + name + '-sha256', required=True)
     parser.add_argument('--fixture-sha256', required=True)
+    parser.add_argument('--tools-manifest', type=Path, required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
     args = parser.parse_args()
     need(0 < args.scenario_timeout <= 3600 and os.access('/dev/kvm', os.R_OK | os.W_OK),

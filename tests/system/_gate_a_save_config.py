@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-from gate_a_guest_bundle import WORKLOAD
+from _gate_a_guest_assets import WORKLOAD
 
 
 POLICY_FIELDS = {'scope', 'storage_bytes', 'limits', 'root', 'tool_sha256',
@@ -21,14 +21,12 @@ def positive(value, upper=2**63 - 1):
 
 
 def validate_profile(profile):
-    value_or_error(type(profile) is dict and set(profile) == POLICY_FIELDS | {'workload', 'guest_bundle_sha256'},
+    value_or_error(type(profile) is dict and set(profile) == POLICY_FIELDS | {'workload'},
                    'exact approved Gate A profile required')
     value_or_error(profile['scope'] == 'training-workspace' and profile['workload'] == WORKLOAD
                    and type(profile['root']) is str and Path(profile['root']).is_absolute()
                    and type(profile['tool_sha256']) is str
-                   and re.fullmatch('[0-9a-f]{64}', profile['tool_sha256'])
-                   and type(profile['guest_bundle_sha256']) is str
-                   and re.fullmatch('[0-9a-f]{64}', profile['guest_bundle_sha256']),
+                   and re.fullmatch('[0-9a-f]{64}', profile['tool_sha256']),
                    'approved isolated workload, scope, material root and tool pin required')
     limits = profile['limits']
     value_or_error(type(limits) is dict and set(limits) == LIMIT_FIELDS
