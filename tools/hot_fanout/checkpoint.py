@@ -193,6 +193,9 @@ class CheckpointGuest:
             raise ValueError("import requires the original destination owner")
         path = self.state / (plan.operation_id + ".json")
         row = self._row(path, plan)
+        if row is None or row["phase"] == "importing":
+            if not self.backend.available():
+                raise ValueError("checkpoint material import unavailable")
         if row is None:
             self._reserve(plan)
             row = {"plan": plan.wire(), "phase": "importing"}

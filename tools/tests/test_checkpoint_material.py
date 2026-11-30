@@ -139,9 +139,12 @@ class MaterialTests(unittest.TestCase):
                 self.assertEqual(response["file"], self.records[1])
                 self.assertEqual(data, BLOBS[1])
                 payload = len(self.manifest).to_bytes(4, "big") + self.manifest + b"".join(BLOBS)
-                with self.assertRaises(OSError):
-                    exchange(write, payload + b"trailing")
-                self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+                for broken in (payload + b"trailing", payload[:-1]):
+                    with self.assertRaises(OSError):
+                        exchange(write, broken)
+                    self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+                    journal = owner.state / (self.prepare.operation_id + ".json")
+                    self.assertEqual(json.loads(journal.read_bytes())["phase"], "importing")
                 for _ in range(2):
                     response, data = exchange(write, payload)
                     self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})

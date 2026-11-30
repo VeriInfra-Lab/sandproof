@@ -121,6 +121,10 @@ class CheckpointGuestTests(unittest.TestCase):
         with self.owner() as owner:
             self.assertEqual(owner.dispatch(SAMPLES[3]["request"])["status"], "unknown")
             self.assertEqual(owner.dispatch(SAMPLES[2]["request"])["status"], "unknown")
+            self.backend.ready = False
+            with self.assertRaises(ValueError):
+                self.import_prepare(owner)
+            self.backend.ready = True
             self.import_prepare(owner)
             self.backend.ready = False
             self.assertEqual(owner.dispatch(SAMPLES[0]["request"])["status"], "unavailable")

@@ -84,7 +84,7 @@ def _material_exchange(owner, connection, message):
     count = int.from_bytes(_read_exact(connection, 4, deadline), "big")
     if not 0 < count <= MAX_HOST_PLAN_BYTES:
         raise ValueError("invalid host adoption manifest length")
-    manifest = _read_exact(connection, count, deadline)
+    manifest = bytes(_read_exact(connection, count, deadline))
     original_operation, original_source = message["original_operation"], message["original_source"]
     records = _host_records(plan, manifest, original_operation, original_source)
     readers = tuple(_MaterialReader(connection, row["bytes"], deadline, index == len(records) - 1)
