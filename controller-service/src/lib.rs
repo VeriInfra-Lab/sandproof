@@ -55,6 +55,13 @@ pub use controller::{
     SourceWork, SourceWorkRecord,
 };
 
+#[cfg(all(feature = "durable", unix))]
+pub use controller::{
+    CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialParent,
+    CheckpointMaterialSource, CheckpointMaterialTarget, HostCheckpointAdoption,
+    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus,
+};
 #[cfg(feature = "durable")]
 pub use dispatch::DispatchResult;
 #[cfg(feature = "durable")]
