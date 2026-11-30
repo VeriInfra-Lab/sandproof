@@ -99,21 +99,7 @@ impl SharedBusinessAuthority {
                     checkpoint: request.checkpoint.clone(),
                     batch,
                 };
-                ledger.retire_closed(|original| {
-                    if current
-                        .metadata
-                        .checkpoints
-                        .as_ref()
-                        .is_some_and(|checkpoints| checkpoints.retains_historical_batch(original))
-                    {
-                        return false;
-                    }
-                    match current.center.public_request_window(&original.owner) {
-                        Ok(Some(window)) => window.get() > original.window.get(),
-                        Ok(None) => true,
-                        Err(_) => false,
-                    }
-                });
+                ledger.retire_closed(|original| branch_window_retired(current, original));
                 let ports = ledger
                     .available_ports(&identity.parent, usize::from(request.count.get()))
                     .map_err(map_error)?;
@@ -459,6 +445,18 @@ impl SharedBusinessAuthority {
             })
             .map_err(authority_error)
     }
+}
+
+fn branch_window_retired(current: &Envelope, operation: &OperationKey) -> bool {
+    !current
+        .metadata
+        .checkpoints
+        .as_ref()
+        .is_some_and(|checkpoints| checkpoints.retains_historical_batch(operation))
+        && current
+            .center
+            .public_request_window(&operation.owner)
+            .is_ok_and(|window| window.is_none_or(|window| window.get() > operation.window.get()))
 }
 
 pub(super) fn branch_plan(

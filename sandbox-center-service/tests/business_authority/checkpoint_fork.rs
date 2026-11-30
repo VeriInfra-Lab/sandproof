@@ -1,4 +1,8 @@
 use super::*;
+use sandproof_center_service::historical_fork::guest::{
+    GuestForkAction, GuestForkResult, guest_fork_request, guest_fork_result,
+};
+
 use sandproof_center_service::business::{HistoricalForkObservation, HistoricalForkProvision};
 use sandproof_controller_service::application::branching::BranchStartFailure;
 use sandproof_protocol::{
@@ -70,9 +74,6 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
     let batch = &plan.historical.as_ref().unwrap().batch;
     let targets = &batch.placement().targets;
     let identity = batch.batch_identity();
-    use sandproof_center_service::historical_fork::guest::{
-        GuestForkAction, GuestForkResult, guest_fork_request, guest_fork_result,
-    };
     let guest = |ordinal, action| {
         guest_fork_request(
             &plan,
@@ -112,6 +113,29 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
     assert_eq!(
         plan.input_adoption,
         Some(ContentDigest::from_sha256([11; 32]))
+    );
+    let Action::Fork { source, .. } = &request.action else {
+        unreachable!()
+    };
+    let competing = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Fork {
+            source: source.clone(),
+            count: NonZeroU16::new(3).unwrap(),
+        },
+        ..request.clone()
+    };
+    assert_eq!(
+        authority.accept_historical_fork(
+            &owner,
+            &competing,
+            &HistoricalForkProvision {
+                batch: "competing".try_into().unwrap(),
+                ..provision()
+            },
+            NOW
+        ),
+        Err(PortError::QuotaExceeded)
     );
     assert_eq!(route(0), Err(PortError::NotFound));
     assert_eq!(

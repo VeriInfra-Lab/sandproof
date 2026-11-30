@@ -3,6 +3,8 @@ use crate::checkpoint::CheckpointPlan;
 use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
 use serde_json::{Value, json};
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestForkAction {
     Prepare,
@@ -54,7 +56,6 @@ pub fn guest_fork_request(
         GuestForkAction::Observe => "checkpoint_observe",
         GuestForkAction::Discard => "checkpoint_discard",
     };
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut digest = String::with_capacity(64);
     for byte in imported_guest_digest.as_bytes() {
         digest.push(char::from(HEX[usize::from(byte >> 4)]));

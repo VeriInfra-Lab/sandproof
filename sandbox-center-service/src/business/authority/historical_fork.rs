@@ -299,13 +299,13 @@ impl SharedBusinessAuthority {
                 match observation {
                     HistoricalForkObservation::Prepared(_) => {}
                     HistoricalForkObservation::Activated(_) => {
-                        batch.publish(&identity, targets).map_err(map_error)?
+                        batch.publish(&identity, targets).map_err(map_error)?;
                     }
                     HistoricalForkObservation::Failed { reason, .. } => {
-                        batch.begin_cleanup(*reason)
+                        batch.begin_cleanup(*reason);
                     }
                     HistoricalForkObservation::Cleaned => {
-                        batch.confirm_cleanup(&identity).map_err(map_error)?
+                        batch.confirm_cleanup(&identity).map_err(map_error)?;
                     }
                 }
                 let expires = now_ms
