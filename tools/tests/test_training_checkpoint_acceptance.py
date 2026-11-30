@@ -153,3 +153,47 @@ class RouteTests(unittest.TestCase):
         lifecycle.read_json.assert_called_once_with(
             'POST', '/sandproof/lifecycle/checkpoints/checkpoint-B/branch-batches',
             key=lifecycle.owner_key, body=body, status=202)
+
+
+class GuestIntakeTests(unittest.TestCase):
+    def test_fixed_image_console_and_vsock_are_independently_bound(self):
+        from training_checkpoint_inputs import check_guest, PILOT_KERNEL
+
+        commit, kernel, rootfs = 'c' * 40, '1' * 64, '2' * 64
+        facts = {name: {} for name in (
+            'host', 'identity', 'tun', 'cgroup_v2', 'host_tools', 'disk', 'memory', 'firecracker', 'jailer')}
+        facts.update(source=dict(revision=commit, dirty=False), kvm=dict(api_version=12),
+                     firecracker_version=dict(version='1.16.1'), jailer_version=dict(version='1.16.1'))
+        artifacts = {}
+        for name, sha256 in (('kernel', kernel), ('rootfs', rootfs)):
+            artifacts[name] = dict(path=f'/opt/images/{name}', sha256=sha256)
+            facts[name] = dict(artifacts[name], expected_sha256=sha256)
+        facts['firecracker']['sha256'] = SHA
+        facts['jailer']['sha256'] = SHA
+        host = dict(scope='host_prerequisites_only', prerequisites_passed=True,
+                    checks=[dict(value, name=name, status='pass') for name, value in facts.items()])
+        disk = 10 * 1024**3
+        guest = dict(schema=1, **dict.fromkeys(
+            ('inputs_sha256', 'profile_sha256', 'envd_sha256', 'runtime_sha256'), SHA),
+            artifacts={'kernel': dict(sha256=kernel),
+                       'rootfs.ext4': dict(sha256=rootfs, bytes=disk)})
+        template = dict(template_id='training', kernel=artifacts['kernel'],
+                        rootfs=dict(artifacts['rootfs'], size_bytes=disk),
+                        resources=dict(memory_mib=2048, disk_bytes=disk))
+        fixture = dict(native=dict(bounded_host=dict(console_policy='discard')),
+                       catalog=dict(templates=[template]))
+        config = 'CONFIG_VSOCKETS=y\nCONFIG_VIRTIO_VSOCKETS=y\n'
+        self.assertEqual(check_guest(host, guest, config, fixture, commit, 'training')['kernel'], kernel)
+        with self.assertRaisesRegex(ValueError, 'product vsock'):
+            check_guest(host, guest, 'CONFIG_VSOCKETS=y\n', fixture, commit, 'training')
+        with self.assertRaisesRegex(ValueError, 'registered training template'):
+            check_guest(host, guest, config, fixture, commit, 'another-template')
+        fixture['native']['bounded_host']['console_policy'] = 'file'
+        with self.assertRaisesRegex(ValueError, 'bounded console'):
+            check_guest(host, guest, config, fixture, commit, 'training')
+        fixture['native']['bounded_host']['console_policy'] = 'discard'
+        artifacts['kernel']['sha256'] = guest['artifacts']['kernel']['sha256'] = PILOT_KERNEL
+        next(row for row in host['checks'] if row['name'] == 'kernel').update(
+            sha256=PILOT_KERNEL, expected_sha256=PILOT_KERNEL)
+        with self.assertRaisesRegex(ValueError, 'pilot kernel'):
+            check_guest(host, guest, config, fixture, commit, 'training')

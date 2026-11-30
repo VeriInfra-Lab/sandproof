@@ -61,6 +61,23 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --ba
 安装原 SDK、镜像与工具前核对候选及批准配置摘要。使用主控持有的隔离 KVM/部署租约；
 每次试次分配独立请求键及受管资源，保留真实关闭与租约释放记录。
 
+主控可在正式启动前运行[只读输入核对](../tests/system/training_checkpoint_inputs.py)。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_inputs.py \
+  --bundle "$PRIVATE_INTAKE" --bundle-sha256 "$APPROVED_INTAKE_SHA256" --commit "$CANDIDATE_COMMIT"
+```
+
+受保护清单包括 `candidate`、`template_id`、`ci_state_root`、
+`kernel_build: {kernel_sha256, config_sha256}` 和 `inputs`。每个输入提供绝对 `path`
+与独立批准的 `sha256`。原始输入分别为 `host`（[宿主前置检查](../tools/check_kvm_host.py)
+输出）、`fixture`（当前受保护运行配置）、`guest`（离线镜像构建回执）、`kernel_config`
+（实际构建配置）、`quota`（本次项目 readback）、`deployment`（原静态准入收据）、`captures`
+（原捕获设置）。实际模板必须与构建回执和宿主检查指纹一致，使用内置 vsock 的固定内核。
+原型 DeltaFS 内核缺 vsock。正式宿主保留有界 `console_policy=discard`，读回使用公开接口、
+SDK、原服务日志和宿主审核。输入核对只读取既有租约标记和原配额输出，产品功能与资源结算
+由正式监督运行提供。
+
 [内容负载](../tests/system/_training_checkpoint_workload.py) 在已登记的捕获范围运行原命令和
 文件调用。B 时计数与打开文件偏移均为 12、文件为 `twelve`；C 为 20、文件为 `twenty`。
 确认准备失败后，C 的原 PID、启动时钟和进程生成的 nonce 保持，下一步为 21。
