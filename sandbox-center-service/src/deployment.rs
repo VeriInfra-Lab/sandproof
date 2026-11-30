@@ -114,6 +114,15 @@ struct BranchingFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckpointSaveFile {
+    limits: crate::checkpoint::CheckpointLimits,
+    revision: sandproof_protocol::ResourceId,
+    scope: sandproof_protocol::ResourceId,
+    storage_bytes: std::num::NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeploymentFile {
     deployment_id: DeploymentId,
     center_id: CenterId,
@@ -146,6 +155,7 @@ struct DeploymentFile {
     template_registrations: Vec<TemplateRegistration>,
     artifact_service: artifacts::ArtifactFile,
     branching: Option<BranchingFile>,
+    checkpoint_save: Option<CheckpointSaveFile>,
 }
 
 /// Validated ingredients only. No `Debug`/`Serialize` exposes user/Redis keys.
@@ -154,6 +164,7 @@ struct DeploymentFile {
 pub struct CenterAssemblyInputs {
     pub application: CenterConfig,
     pub branching_enabled: bool,
+    pub checkpoint_save: Option<crate::CheckpointSavePolicy>,
     pub bind: SocketAddr,
     pub credentials: Vec<ApiCredential>,
     pub admission: Arc<RequestAdmission>,
@@ -452,7 +463,7 @@ impl CenterAssemblyInputs {
         check_protected_directory(&file.redis.writer_root, owner)
             .map_err(|_| AssemblyError::ProtectedInput)?;
         check_registry_directories(&file.template_registry, owner)?;
-        let (metadata, branching_enabled) = registry_metadata(
+        let (mut metadata, branching_enabled) = registry_metadata(
             file.templates,
             file.template_registrations,
             file.template_registry,
@@ -461,6 +472,23 @@ impl CenterAssemblyInputs {
             file.branching,
             &file.nodes,
         )?;
+        let checkpoint_save = match file.checkpoint_save {
+            Some(saved) => {
+                if !sandproof_protocol::checkpoint::host::product_save_approved(&saved.revision)
+                    || saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
+                {
+                    return Err(invalid());
+                }
+                metadata = metadata
+                    .with_checkpoints(saved.limits, vec![saved.revision])
+                    .map_err(|_| invalid())?;
+                Some(crate::CheckpointSavePolicy {
+                    scope: saved.scope,
+                    storage_bytes: saved.storage_bytes,
+                })
+            }
+            None => None,
+        };
         let provisioning = BusinessEnvelope {
             center: registration,
             metadata,
@@ -476,6 +504,7 @@ impl CenterAssemblyInputs {
         Ok(Self {
             application,
             branching_enabled,
+            checkpoint_save,
             bind: file.bind,
             credentials,
             admission,

@@ -53,7 +53,7 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         // non-reused window/sequence pair in this deployment. An allocation
         // proposed for a replay names the same B as the original proposal.
         let checkpoint = format!(
-            "checkpoint-{}-{:016x}-{:016x}",
+            "cp-{}-{:016x}-{:016x}",
             owner.as_str(),
             request.window.get(),
             request.sequence.get()

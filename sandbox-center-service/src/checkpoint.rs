@@ -601,6 +601,14 @@ impl CheckpointLedger {
             .collect()
     }
 
+    pub(crate) fn unfinished_save_keys(&self) -> Vec<OperationKey> {
+        self.records
+            .iter()
+            .filter(|row| !row.settled() && matches!(row.plan.allocation, Allocation::Save { .. }))
+            .map(|row| row.plan.operation.clone())
+            .collect()
+    }
+
     pub(crate) fn find_checkpoint_reader(&self, owner: &TenantId, id: &CheckpointId) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner

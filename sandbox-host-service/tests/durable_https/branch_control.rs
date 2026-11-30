@@ -858,3 +858,207 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         .await
         .unwrap();
 }
+
+mod checkpoint_save {
+    use super::*;
+    use sandproof_controller_service::{HostCheckpointMaterialLimits, JournalError};
+    use sandproof_host_service::{CheckpointGuestBinding, CheckpointGuestPort};
+    use sandproof_protocol::{
+        checkpoint::{
+            Action, Request, TargetExecution, TargetId, TargetPrecondition,
+            host::{SaveDispatch, SaveIntent},
+        },
+        lifecycle::ContentDigest,
+    };
+    use std::{
+        fs::DirBuilder,
+        io::Write,
+        os::unix::{fs::DirBuilderExt, net::UnixStream},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const ARTIFACTS: [(&str, &str, &[u8], &str); 2] = [
+        (
+            "image",
+            "process_image",
+            b"process-image",
+            "b490ad9bfb6e01ea4d2c669ab7dc0564e86fc49e0eb60bc2eaf62c42ef79814d",
+        ),
+        (
+            "layer",
+            "file_layer",
+            b"file-layer",
+            "a90c059919b4a33bbc7bb75ae0d962a964e027a0b111c35c6b57f3f6147bed7a",
+        ),
+    ];
+
+    fn file(ordinal: usize) -> Value {
+        let (name, kind, bytes, hash) = ARTIFACTS[ordinal];
+        let digest: [u8; 32] =
+            std::array::from_fn(|i| u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).unwrap());
+        json!({"name":name,"kind":kind,"bytes":bytes.len(),"sha256":digest})
+    }
+
+    struct Guest(Arc<AtomicUsize>);
+    impl CheckpointGuestPort for Guest {
+        type Stream = UnixStream;
+
+        fn capture(&self, request: &[u8]) -> Result<Vec<u8>, ApplicationError> {
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            let request: Value = serde_json::from_slice(request).unwrap();
+            assert_eq!(request["plan"]["max_material_bytes"], 128);
+            if call == 0 {
+                assert_eq!(request["operation"], "checkpoint_capture");
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            assert_eq!(call, 1);
+            assert_eq!(request["operation"], "checkpoint_observe");
+            Ok(serde_json::to_vec(&json!({
+                "version":1, "status":"captured", "plan":request["plan"],
+                "receipt":{"checkpoint_id":request["plan"]["checkpoint_id"],"files":[file(0),file(1)]},
+            })).unwrap())
+        }
+
+        fn open_material(&self, request: &[u8]) -> Result<(Vec<u8>, Self::Stream), JournalError> {
+            let request: Value = serde_json::from_slice(request)?;
+            assert_eq!(request["operation"], "checkpoint_material_read");
+            let ordinal = usize::try_from(request["ordinal"].as_u64().unwrap()).unwrap();
+            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), ordinal + 2);
+            let (mut source, target) = UnixStream::pair()?;
+            source.write_all(ARTIFACTS[ordinal].2)?;
+            source.shutdown(std::net::Shutdown::Write)?;
+            let reply = serde_json::to_vec(&json!({
+                "status":"stream","plan":request["plan"],"ordinal":ordinal,"file":file(ordinal),
+            }))?;
+            Ok((reply, target))
+        }
+    }
+
+    #[tokio::test]
+    async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
+        let fixture = Fixture::new().await;
+        let root = fixture
+            .dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("checkpoints");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fixture
+            .app
+            .configure_checkpoint_materials(
+                &root,
+                HostCheckpointMaterialLimits {
+                    max_checkpoints: 2,
+                    max_bytes: 256,
+                },
+            )
+            .unwrap();
+        let parent = fixture.request.parent.clone();
+        let mut operation = fixture.request.operation.clone();
+        operation.sequence = 8.try_into().unwrap();
+        let dispatch = SaveDispatch {
+            intent: SaveIntent {
+                node: parent.node.clone(),
+                checkpoint: "cp-host-streams".try_into().unwrap(),
+                template_revision: "validated-r1".try_into().unwrap(),
+                scope: "workspace".try_into().unwrap(),
+                storage_bytes: 128.try_into().unwrap(),
+                lifecycle_version: parent.accepted_version,
+                checkpoint_expires_at_ms: 999,
+                request: Request {
+                    protocol_version: 1,
+                    window: operation.window,
+                    sequence: operation.sequence,
+                    action: Action::Checkpoint {
+                        expected: TargetPrecondition {
+                            execution: TargetExecution {
+                                target: TargetId::Original {
+                                    session: parent.session.clone(),
+                                },
+                                session: parent.session.clone(),
+                                incarnation: parent.incarnation,
+                                generation: 1.try_into().unwrap(),
+                            },
+                            version: parent.accepted_version,
+                        },
+                        retention_ms: None,
+                    },
+                },
+                operation,
+            },
+            parent,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prepare = |invoke: Arc<AtomicUsize>| {
+            move |_: &local::TestHost,
+                  _: &sandproof_controller_service::application::HostBranchParent| {
+                Ok((
+                    Guest(invoke),
+                    CheckpointGuestBinding {
+                        revision: "validated-r1".try_into().unwrap(),
+                        scope: "workspace".try_into().unwrap(),
+                        template: ContentDigest::from_sha256([1; 32]),
+                        tool: ContentDigest::from_sha256([2; 32]),
+                        runtime: "vm-runtime".try_into().unwrap(),
+                        generation: 1.try_into().unwrap(),
+                    },
+                ))
+            }
+        };
+        let first = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                false,
+                prepare(Arc::clone(&calls)),
+            )
+            .await;
+        assert!(matches!(first, Err(ApplicationError::OutcomeUnknown)));
+        let replay = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                false,
+                prepare(Arc::clone(&calls)),
+            )
+            .await
+            .unwrap();
+        assert!(replay.is_none());
+        let receipt = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                true,
+                prepare(Arc::clone(&calls)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(receipt.reserved_bytes.get(), 23);
+        let reopened = fixture.restarted();
+        let observed = reopened
+            .lifecycle
+            .drive_checkpoint_capture(
+                reopened.context.clone(),
+                dispatch,
+                root,
+                true,
+                |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
+                    panic!("adoption observation must not prepare a guest")
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, receipt);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+}

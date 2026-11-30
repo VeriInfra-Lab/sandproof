@@ -5,7 +5,7 @@ use sandproof_controller_service::{
     CheckpointMaterialTarget, ControllerJournal, HostCheckpointMaterialLimits,
     HostCheckpointMaterialPlan, JournalError,
 };
-use sandproof_protocol::checkpoint::host::{SaveAdoption, SaveIntent};
+use sandproof_protocol::checkpoint::host::{SaveAdoption, SaveDispatch, SaveIntent};
 use std::{
     fs::DirBuilder,
     os::unix::fs::DirBuilderExt,
@@ -61,7 +61,8 @@ impl Host {
 }
 
 impl CheckpointSaveHost for Host {
-    fn send_save(&self, intent: &SaveIntent) -> Result<Option<SaveAdoption>, PortError> {
+    fn send_save(&self, request: &SaveDispatch) -> Result<Option<SaveAdoption>, PortError> {
+        let intent = &request.intent;
         assert_eq!(self.sends.fetch_add(1, Ordering::SeqCst), 0);
         let plan = material_plan(intent);
         let mut over_budget = plan.clone();
@@ -87,7 +88,8 @@ impl CheckpointSaveHost for Host {
         Err(PortError::OutcomeUnknown)
     }
 
-    fn observe_save(&self, intent: &SaveIntent) -> Result<Option<SaveAdoption>, PortError> {
+    fn observe_save(&self, request: &SaveDispatch) -> Result<Option<SaveAdoption>, PortError> {
+        let intent = &request.intent;
         let plan = material_plan(intent);
         let observation = self.observations.fetch_add(1, Ordering::SeqCst);
         let mut journal = self.journal.lock().unwrap();

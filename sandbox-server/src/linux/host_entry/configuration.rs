@@ -20,6 +20,22 @@ pub(super) struct HostConfig {
     pub(super) internal: InternalSettings,
     pub(super) template_cache: PhysicalTemplateCache,
     pub(super) artifact_source: ArtifactSource,
+    pub(super) checkpoint_save: Option<CheckpointSaveFile>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointSaveFile {
+    pub root: PathBuf,
+    pub revision: sandproof_protocol::ResourceId,
+    pub scope: sandproof_protocol::ResourceId,
+    pub template: sandproof_protocol::lifecycle::ContentDigest,
+    pub tool: sandproof_protocol::lifecycle::ContentDigest,
+    pub runtime: sandproof_protocol::ResourceId,
+    pub native_pin: sandproof_protocol::ResourceId,
+    pub max_checkpoints: std::num::NonZeroU32,
+    pub max_bytes: std::num::NonZeroU64,
+    pub stream_timeout_ms: std::num::NonZeroU64,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +140,13 @@ impl HostConfig {
     pub(super) fn validate_static(
         &self,
     ) -> Result<(DeploymentContract, DriverConfig), Box<dyn Error>> {
+        if self.checkpoint_save.as_ref().is_some_and(|saved| {
+            !sandproof_protocol::checkpoint::host::product_save_approved(&saved.revision)
+                || !saved.root.is_absolute()
+                || saved.stream_timeout_ms.get() > 86_400_000
+        }) {
+            return Err("checkpoint template revision has no approved product KVM receipt or has invalid settings".into());
+        }
         let contract = DeploymentContract::validate(&self.native)?;
         self.template_cache.validate()?;
         if self.template_cache.max_entries > 256

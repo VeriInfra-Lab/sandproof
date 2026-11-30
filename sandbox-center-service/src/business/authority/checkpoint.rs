@@ -154,6 +154,13 @@ impl SharedBusinessAuthority {
         ))
     }
 
+    pub(crate) fn unfinished_checkpoint_saves(&self) -> Result<Vec<OperationKey>, PortError> {
+        Ok(self.snapshot()?.metadata.checkpoints.as_ref().map_or_else(
+            Vec::new,
+            crate::checkpoint::CheckpointLedger::unfinished_save_keys,
+        ))
+    }
+
     /// Commit the logical reader cutoff and original public result together.
     /// Existing reader pins and physical storage charges remain reserved.
     ///

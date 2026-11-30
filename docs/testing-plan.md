@@ -55,6 +55,9 @@
 [HTTP／Redis／SQLite 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)
 使用原中心权威、原宿主材料接管和真实文件目录。依次注入 Redis 接受丢回复、宿主提交后丢回复及
 错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
+[宿主捕获接管回归](../sandbox-host-service/tests/durable_https/branch_control.rs)从原宿主 application
+验证初派丢回复、原捕获观察、两个独立本地 socket 流、 SQLite 重开和原接管重放。
+生产模板入口另有未批准修订的拒绝回归。
 来宾字节和宿主传输由组件夹具提供；SDK 跨层文件边界及真实冷恢复按下面的产品路径取证。
 
 - 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK

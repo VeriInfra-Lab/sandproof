@@ -22,6 +22,7 @@ pub(super) enum Call {
     Validation,
     RenewalConfirm,
     BranchControl,
+    SaveCheckpoint,
 }
 
 pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
@@ -43,7 +44,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     if request.method() != Method::POST {
         return response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
     }
-    let limit = if matches!(call, Call::BranchControl) {
+    let limit = if matches!(call, Call::SaveCheckpoint) {
+        sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES
+    } else if matches!(call, Call::BranchControl) {
         BRANCH_CONTROL_BODY_BYTES
     } else if matches!(call, Call::Validation) {
         crate::template::VALIDATION_REQUEST_BODY_BYTES
@@ -58,6 +61,29 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Ok(body) => body,
         Err(status) => return response(status, Bytes::new()),
     };
+    if matches!(call, Call::SaveCheckpoint) {
+        use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SaveCall};
+        let Ok(call) = serde_json::from_slice::<SaveCall>(&body.to_bytes()) else {
+            return response(StatusCode::BAD_REQUEST, Bytes::new());
+        };
+        if !call.dispatch.valid() || call.dispatch.parent.validate(&context).is_err() {
+            return response(StatusCode::CONFLICT, Bytes::new());
+        }
+        let intent = call.dispatch.intent.clone();
+        return match handler.checkpoint_save(call, context).await {
+            Ok(reply)
+                if reply.as_ref().is_none_or(|r| {
+                    r.intent == intent && r.reserved_bytes <= intent.storage_bytes
+                }) =>
+            {
+                json_response(&reply, SAVE_BODY_BYTES)
+            }
+            Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+            Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+                response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+            }
+        };
+    }
     if matches!(call, Call::BranchControl) {
         return branch_command(&body.to_bytes(), context, handler).await;
     }

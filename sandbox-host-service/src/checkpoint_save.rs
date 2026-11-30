@@ -1,0 +1,247 @@
+//! The protected guest capture and durable host adoption path.
+
+use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
+use crate::checkpoint_material::{export_guest_request, verify_guest_export};
+use sandproof_controller_service::{
+    CheckpointMaterialFile, CheckpointMaterialSource, CheckpointMaterialTarget,
+    HostCheckpointAdoption, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus, application::HostBranchParent,
+};
+use sandproof_protocol::{
+    ResourceId,
+    checkpoint::{
+        Action, TargetId,
+        host::{SaveAdoption, SaveDispatch},
+    },
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, IncarnationId},
+};
+use serde_json::{Value, json};
+use std::{io::Read, path::PathBuf};
+
+/// Supplied only by trusted host template registration and boot identity.
+pub struct CheckpointGuestBinding {
+    pub revision: ResourceId,
+    pub scope: ResourceId,
+    pub template: ContentDigest,
+    pub tool: ContentDigest,
+    pub runtime: ResourceId,
+    pub generation: IncarnationId,
+}
+
+pub trait CheckpointGuestPort: Send + 'static {
+    type Stream: Read;
+
+    /// # Errors
+    /// Unknown guest control results leave the original capture charged.
+    fn capture(&self, request: &[u8]) -> Result<Vec<u8>, ApplicationError>;
+
+    /// # Errors
+    /// An invalid header, connection or deadline cannot supply artifact bytes.
+    fn open_material(&self, request: &[u8]) -> Result<(Vec<u8>, Self::Stream), JournalError>;
+}
+
+impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    /// Admit, capture and receive lazily opened, independently bounded streams
+    /// while retaining the original VMM gate and host work permit.
+    ///
+    /// # Errors
+    /// A mismatch or ambiguous crash retains the original durable charge.
+    pub async fn drive_checkpoint_capture<G: CheckpointGuestPort>(
+        &self,
+        context: AuthenticatedCenterContext,
+        dispatch: SaveDispatch,
+        root: PathBuf,
+        observe: bool,
+        prepare: impl FnOnce(
+            &H,
+            &HostBranchParent,
+        ) -> Result<(G, CheckpointGuestBinding), ApplicationError>
+        + Send
+        + 'static,
+    ) -> Result<Option<SaveAdoption>, ApplicationError> {
+        let permit = self.work_permit(observe)?;
+        self.execute_blocking(permit, move |app| {
+            if observe
+                && let Some(plan) = app.checkpoint_capture_plan(&context, &dispatch, &root)?
+            {
+                let status = app.reconcile_checkpoint_materials(&context, &root, &plan)?;
+                return match status {
+                    Some(HostCheckpointMaterialStatus::Adopted(receipt)) => {
+                        adoption(&dispatch, &receipt).map(Some)
+                    }
+                    _ => Ok(None),
+                };
+            }
+            let Some(gate) =
+                app.prepare_checkpoint_capture(&context, &dispatch, &root, observe, prepare)?
+            else {
+                return Ok(None);
+            };
+            let (guest, binding) = &gate.driver;
+            let capture = guest_capture_plan(&dispatch, binding)?;
+            let request = serde_json::to_vec(&json!({
+                "operation": if observe { "checkpoint_observe" } else { "checkpoint_capture" },
+                "version": 1, "plan": capture,
+            }))
+            .map_err(|_| ApplicationError::Invalid)?;
+            let reply = guest.capture(&request)?;
+            let plan = material_plan(&dispatch, binding, &capture, &reply)?;
+            if app.reserve_checkpoint_materials(&context, &dispatch.parent, &root, &plan)?
+                != HostCheckpointMaterialReservation::Accepted
+            {
+                return Ok(None);
+            }
+            let receipt = app.receive_checkpoint_materials(
+                &context,
+                &dispatch.parent,
+                &root,
+                &plan,
+                |ordinal, file| material_stream(guest, &plan, &capture, ordinal, file),
+            )?;
+            adoption(&dispatch, &receipt).map(Some)
+        })
+        .await
+    }
+}
+
+fn guest_capture_plan(
+    dispatch: &SaveDispatch,
+    binding: &CheckpointGuestBinding,
+) -> Result<Value, ApplicationError> {
+    let intent = &dispatch.intent;
+    let Action::Checkpoint { expected, .. } = &intent.request.action else {
+        return Err(ApplicationError::Conflict);
+    };
+    if binding.revision != intent.template_revision
+        || binding.scope != intent.scope
+        || intent.storage_bytes.get() > i64::MAX.unsigned_abs()
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    let execution = &expected.execution;
+    let session = execution.session.as_protocol_id().as_str();
+    let (kind, target) = match &execution.target {
+        TargetId::Original { .. } => ("session", session),
+        TargetId::Branch { branch } => ("branch", branch.as_str()),
+    };
+    for value in [
+        session,
+        target,
+        binding.runtime.as_str(),
+        binding.scope.as_str(),
+        intent.checkpoint.as_str(),
+    ] {
+        if value.len() > 64
+            || !value.as_bytes()[0].is_ascii_alphanumeric()
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ApplicationError::Conflict);
+        }
+    }
+    Ok(json!({
+        "kind": "capture", "operation_id": intent.checkpoint, "runtime_id": binding.runtime,
+        "generation": binding.generation, "checkpoint_id": intent.checkpoint,
+        "target": {"session_id": session, "kind": kind, "target_id": target, "generation": execution.generation},
+        "scope": intent.scope, "max_material_bytes": intent.storage_bytes,
+    }))
+}
+
+fn material_plan(
+    dispatch: &SaveDispatch,
+    binding: &CheckpointGuestBinding,
+    capture: &Value,
+    reply: &[u8],
+) -> Result<HostCheckpointMaterialPlan, ApplicationError> {
+    let intent = &dispatch.intent;
+    let Action::Checkpoint { expected, .. } = &intent.request.action else {
+        return Err(ApplicationError::Conflict);
+    };
+    let value: Value =
+        serde_json::from_slice(reply).map_err(|_| ApplicationError::OutcomeUnknown)?;
+    let receipt = &value["receipt"];
+    if value["version"] != 1
+        || value["status"] != "captured"
+        || value["plan"] != *capture
+        || receipt["checkpoint_id"] != intent.checkpoint.as_str()
+    {
+        return Err(ApplicationError::OutcomeUnknown);
+    }
+    let files: Vec<CheckpointMaterialFile> = serde_json::from_value(receipt["files"].clone())
+        .map_err(|_| ApplicationError::OutcomeUnknown)?;
+    let total = files
+        .iter()
+        .try_fold(0_u64, |sum, file| sum.checked_add(file.bytes.get()));
+    if !total.is_some_and(|n| (1..=intent.storage_bytes.get()).contains(&n)) {
+        return Err(ApplicationError::QuotaExceeded);
+    }
+    let execution = &expected.execution;
+    let target = match &execution.target {
+        TargetId::Original { .. } => CheckpointMaterialTarget::Root,
+        TargetId::Branch { branch } => CheckpointMaterialTarget::Branch {
+            sandbox: branch.clone(),
+        },
+    };
+    let checkpoint: ResourceId = intent
+        .checkpoint
+        .as_str()
+        .try_into()
+        .map_err(|_| ApplicationError::Conflict)?;
+    Ok(HostCheckpointMaterialPlan {
+        operation: intent.operation.clone(),
+        accepted_request: serde_json::to_vec(intent).map_err(|_| ApplicationError::Invalid)?,
+        source: CheckpointMaterialSource {
+            node: intent.node.clone(),
+            session: execution.session.clone(),
+            target,
+            incarnation: execution.incarnation,
+            generation: execution.generation,
+            capture: intent
+                .operation
+                .sequence
+                .get()
+                .try_into()
+                .map_err(|_| ApplicationError::Conflict)?,
+            writer: checkpoint.clone(),
+        },
+        checkpoint,
+        template_revision: binding.revision.clone(),
+        template: binding.template,
+        scope: binding.scope.clone(),
+        tool: binding.tool,
+        logical_parent: None,
+        physical_parents: Vec::new(),
+        files,
+    })
+}
+
+fn material_stream<G: CheckpointGuestPort>(
+    guest: &G,
+    plan: &HostCheckpointMaterialPlan,
+    capture: &Value,
+    ordinal: usize,
+    file: &CheckpointMaterialFile,
+) -> Result<G::Stream, JournalError> {
+    let request = export_guest_request(plan, capture, ordinal)?;
+    let (reply, stream) = guest.open_material(&request)?;
+    verify_guest_export(&reply, capture, ordinal, file)?;
+    Ok(stream)
+}
+
+fn adoption(
+    dispatch: &SaveDispatch,
+    receipt: &HostCheckpointAdoption,
+) -> Result<SaveAdoption, ApplicationError> {
+    Ok(SaveAdoption {
+        intent: dispatch.intent.clone(),
+        manifest: receipt.manifest_sha256,
+        adoption: receipt
+            .digest()
+            .map_err(|_| ApplicationError::OutcomeUnknown)?,
+        reserved_bytes: receipt
+            .reserved_bytes
+            .try_into()
+            .map_err(|_| ApplicationError::OutcomeUnknown)?,
+    })
+}

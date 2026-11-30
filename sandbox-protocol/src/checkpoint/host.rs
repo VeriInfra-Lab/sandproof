@@ -49,3 +49,45 @@ pub struct SaveAdoption {
     pub adoption: ContentDigest,
     pub reserved_bytes: NonZeroU64,
 }
+
+/// Original parent route selected by the center, plus the exact save intent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveDispatch {
+    pub intent: SaveIntent,
+    pub parent: crate::lifecycle::LifecycleAccessIdentity,
+}
+
+impl SaveDispatch {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        let Action::Checkpoint { expected, .. } = &self.intent.request.action else {
+            return false;
+        };
+        self.intent.valid()
+            && self.parent.node == self.intent.node
+            && self.parent.session == expected.execution.session
+            && self.parent.incarnation == expected.execution.incarnation
+            && self.parent.operation.owner == self.intent.operation.owner
+            && self.parent.operation != self.intent.operation
+            && self.parent.accepted_version == self.intent.lifecycle_version
+    }
+}
+
+pub const SAVE_PATH: &str = "/internal/checkpoint-save";
+pub const SAVE_BODY_BYTES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveCall {
+    pub dispatch: SaveDispatch,
+    pub observe: bool,
+}
+
+/// The release allowlist is populated only after a revision passes the
+/// product, same-host cold recovery KVM gate.
+#[must_use]
+pub fn product_save_approved(revision: &ResourceId) -> bool {
+    const APPROVED_PRODUCT_REVISIONS: &[&str] = &[];
+    APPROVED_PRODUCT_REVISIONS.contains(&revision.as_str())
+}

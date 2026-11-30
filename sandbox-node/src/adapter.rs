@@ -853,6 +853,27 @@ fn relay_launch_error(
 }
 
 impl DataRelay for NodeHost {
+    fn acquire_checkpoint_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        self.worker
+            .acquire_checkpoint_gate(sandbox, vm, generation)
+            .map(Some)
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<sandbox_runtime::RuntimeError>(),
+                    Some(sandbox_runtime::RuntimeError::HelperGateBusy)
+                ) {
+                    ApplicationError::DataGateBusy
+                } else {
+                    ApplicationError::Busy
+                }
+            })
+    }
+
     fn acquire_data_gate(
         &self,
         sandbox: core::SandboxId,

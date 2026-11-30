@@ -308,3 +308,24 @@ fn capture_requires_same_original_layout_and_reserved_material_project() {
         );
     }
 }
+
+#[test]
+fn unapproved_checkpoint_revision_cannot_enable_host_capture() {
+    let mut config = host_settings();
+    assert!(check(config.clone()));
+    config["checkpoint_save"] = json!({
+        "root": "/private/checkpoint-materials",
+        "revision": "unapproved-checkpoint-r1",
+        "scope": "workspace",
+        "template": vec![1; 32],
+        "tool": vec![2; 32],
+        "runtime": "vm-runtime",
+        "native_pin": "startup",
+        "max_checkpoints": 8,
+        "max_bytes": 1024,
+        "stream_timeout_ms": 2000,
+    });
+    let config: HostConfig = serde_json::from_value(config).unwrap();
+    let error = config.validate_static().err().unwrap().to_string();
+    assert!(error.contains("no approved product KVM receipt"));
+}
