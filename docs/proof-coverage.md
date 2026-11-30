@@ -38,7 +38,20 @@ SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`�
 `/data2/sandproof/runs/pr1191-standard-read.z3FQ6zze/standard-read/result.json`
 记录实际运行，SHA-256 为 `433ef39519f19e61120a82c835c86063c93d96549813a543e2fbff7cc5df8dbf`。
 此候选的 full、protocol-convergence 和 create-delivery 均可列出登记计划。
-其他组件的正式验收、分支持久化与产品系统验收分别记录。
+`1f7652fe` 的首次 Unload 来源流定向夹具在 ning 从原 World 与独立 SQL 读回原始请求：
+`/data2/sandproof/runs/pr1191-startup.T4UIEIAH` 中的原 Rust 断言与
+`StartupProviderParent.lean` 通过。相对 `e58a7cea`，十份关联外层校验表均已核对
+新增失配集合为空；此前存在的失配保留原身份，详见
+`/data2/sandproof/validation/pr1191-remaining.fufwPXKw/comparison.json`。
+
+当前事务编译的协议根覆盖项及新增成员另登记在 `652701e5`。
+同一原工具对事务调用方和 Unload 分类器各重抽一次，两组 Types/Funs 均逐字节匹配原输出；
+来源行的两个入口也重新抽取为透明函数，通过原实现审查及历史标识符提供者的连接检查。
+对应比较文件分别在 `/data2/sandproof/runs/pr1191-tx-capture-synmwlss` 与
+`/data2/sandproof/runs/pr1191-rows-capture-lyt4e725`。二者保留各自的原始 LLBC 和命令证据。
+`/data2/sandproof/runs/pr1191-tx-native.iGI4sYyl` 的原生事务组件包含正确版、交换单元、
+鉴权顺序错误版和恢复版，原生来源行组件的九项断言通过。
+完整 V3 事务来源包仍要求同候选普通功能及原生组件回执。该包、分支持久化与产品系统验收分别记录。
 
 ## 历史 Unload 重放与当前连接的授权撤销
 
