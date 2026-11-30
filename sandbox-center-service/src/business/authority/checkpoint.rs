@@ -319,7 +319,7 @@ impl SharedBusinessAuthority {
                 }
                 let (_, template, _) =
                     live_target(current, owner, expected, now_ms).map_err(to_authority)?;
-                if !checkpoints.config().1.contains(&template)
+                if !checkpoints.supports_template(&template)
                     || checkpoints
                         .route_fences()
                         .iter()
@@ -330,7 +330,7 @@ impl SharedBusinessAuthority {
                     return Err(DecisionError::Conflict.into());
                 }
                 let expires_at_ms = now_ms
-                    .checked_add(checkpoints.config().0.result_retention_ms)
+                    .checked_add(checkpoints.limits().result_retention_ms)
                     .ok_or(DecisionError::Invalid)?;
                 let mut next = current.clone();
                 next.metadata

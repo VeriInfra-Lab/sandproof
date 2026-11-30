@@ -874,6 +874,10 @@ impl CheckpointLedger {
                 .all(|pair| pair[0].owner.as_str() < pair[1].owner.as_str())
     }
 
+    pub(crate) fn supports_template(&self, revision: &ResourceId) -> bool {
+        self.templates.contains(revision)
+    }
+
     pub(crate) const fn limits(&self) -> CheckpointLimits {
         self.limits
     }
@@ -1244,7 +1248,7 @@ impl CheckpointLedger {
         plan: CheckpointPlan,
         now_ms: u64,
     ) -> Result<(), DecisionError> {
-        if !plan.valid() || !self.templates.contains(&plan.template_revision) {
+        if !plan.valid() || !self.supports_template(&plan.template_revision) {
             return Err(DecisionError::Invalid);
         }
         if let Allocation::Save { checkpoint, .. } = &plan.allocation
@@ -1289,7 +1293,7 @@ impl CheckpointLedger {
                     return false;
                 };
                 plan.valid()
-                    && self.templates.contains(&plan.template_revision)
+                    && self.supports_template(&plan.template_revision)
                     && &plan.operation.deployment == center.deployment()
                     && !center.has_lifecycle_key(&plan.operation)
                     && row.reader_release.as_ref().is_none_or(|release| row.valid_reader_release(release))
