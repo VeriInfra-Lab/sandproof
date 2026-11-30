@@ -219,6 +219,7 @@ impl SharedBusinessAuthority {
                     .ok_or(DecisionError::NotFound)?
                     .settle_resume_close(&receipt.cleanup, digest)
                     .map_err(map_error)?;
+                next.metadata.reconcile_historical_branch_executions();
                 Ok((next, ()))
             })
             .map_err(authority_error)
@@ -296,6 +297,7 @@ impl SharedBusinessAuthority {
                         .as_mut()
                         .ok_or(DecisionError::NotFound)?;
                     settle_reconciled_receipts(batches, receipt, install)?;
+                    next.metadata.reconcile_historical_branch_executions();
                     return Ok((next, ()));
                 }
                 if require_settled_closes && install.pending() {
@@ -331,6 +333,7 @@ impl SharedBusinessAuthority {
                         digest,
                     )
                     .map_err(map_error)?;
+                next.metadata.reconcile_historical_branch_executions();
                 Ok((next, ()))
             })
             .map_err(authority_error)
