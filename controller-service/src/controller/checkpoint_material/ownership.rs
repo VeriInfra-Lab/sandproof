@@ -1,4 +1,15 @@
-use super::*;
+use super::{
+    ControllerJournal, HostCheckpointMaterialPlan, Saved, WorldTransaction, bound_root, files, load,
+};
+use crate::JournalError;
+use rusqlite::{Connection, OptionalExtension, params};
+use sandproof_protocol::{
+    ResourceId,
+    internal::NodeIdentity,
+    lifecycle::{ContentDigest, OperationKey},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, fs::File, io::Read, path::Path};
 
 pub(super) const READER_SQL: &str = "CREATE TABLE host_checkpoint_material_reader (
     operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
@@ -276,8 +287,13 @@ impl ControllerJournal {
             node: saved.plan.source.node.clone(),
             released_bytes: saved.reserved.unsigned_abs(),
         };
+        let seal = saved.seal.as_ref().ok_or(JournalError::CorruptStore)?;
         match retire_row(&tx, work)? {
-            Some(true) => return Ok(Some(receipt)),
+            Some(true) => {
+                drop(tx);
+                files::finish_retirement(root, saved.digest, seal)?;
+                return Ok(Some(receipt));
+            }
             Some(false) => drop(tx),
             None => {
                 tx.execute("INSERT INTO host_checkpoint_material_retirement(checkpoint,binding) VALUES(?1,?2)",
@@ -295,7 +311,6 @@ impl ControllerJournal {
         if held {
             return Ok(None);
         }
-        let seal = saved.seal.as_ref().ok_or(JournalError::CorruptStore)?;
         files::remove_published(root, saved.digest, seal)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let changed = tx.execute("UPDATE host_checkpoint_material_retirement SET removed=1 WHERE checkpoint=?1 AND removed=0",
@@ -304,6 +319,7 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         tx.commit()?;
+        files::finish_retirement(root, saved.digest, seal)?;
         Ok(Some(receipt))
     }
 }

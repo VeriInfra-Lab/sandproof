@@ -689,6 +689,37 @@ fn checkpoint_stream_plan(
 }
 
 #[cfg(unix)]
+fn checkpoint_export_fixture(
+    plan: sandproof_controller_service::HostCheckpointMaterialPlan,
+) -> impl FnMut(
+    usize,
+    &sandproof_controller_service::CheckpointMaterialFile,
+) -> Result<std::io::Cursor<[u8; 1]>, sandproof_controller_service::JournalError> {
+    use sandproof_host_service::checkpoint_material::{export_guest_request, verify_guest_export};
+    let session = plan.source.session.as_protocol_id();
+    let capture = json!({
+        "kind": "capture", "checkpoint_id": plan.checkpoint,
+        "operation_id": plan.source.writer, "scope": plan.scope,
+        "runtime_id": "exact-vm", "generation": 3, "max_material_bytes": 2,
+        "target": {"session_id": session, "kind": "session", "target_id": session,
+            "generation": plan.source.generation},
+    });
+    move |ordinal, file| {
+        let request: Value =
+            serde_json::from_slice(&export_guest_request(&plan, &capture, ordinal)?)?;
+        assert_eq!(request["operation"], "checkpoint_material_read");
+        assert_eq!(request["ordinal"], ordinal);
+        let wrong = json!({"status":"stream","plan":capture,"ordinal":ordinal+1,"file":file});
+        assert!(
+            verify_guest_export(&serde_json::to_vec(&wrong)?, &capture, ordinal, file).is_err()
+        );
+        let correct = json!({"status":"stream","plan":capture,"ordinal":ordinal,"file":file});
+        verify_guest_export(&serde_json::to_vec(&correct)?, &capture, ordinal, file)?;
+        Ok(std::io::Cursor::new(*b"x"))
+    }
+}
+
+#[cfg(unix)]
 fn checkpoint_import_fixture(
     materials: &mut [sandproof_controller_service::CheckpointReadMaterial],
 ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
@@ -731,7 +762,6 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         CheckpointMaterialBinding, CheckpointMaterialWork, HostCheckpointMaterialLimits,
         HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
     };
-    use std::io::Cursor;
     use std::os::unix::fs::DirBuilderExt;
     let fixture = Fixture::new().await;
     let material = fixture.dir.path().canonicalize().unwrap().join("material");
@@ -787,7 +817,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
             parent.clone(),
             material.clone(),
             plan.clone(),
-            |_, _| Ok(Cursor::new(*b"x")),
+            checkpoint_export_fixture(plan.clone()),
         )
         .await
         .unwrap();

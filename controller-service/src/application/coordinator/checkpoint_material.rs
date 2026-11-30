@@ -107,7 +107,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let status = journal
                 .checkpoint_material_status(root, plan)
                 .map_err(map_journal)?;
-            if status == Some(HostCheckpointMaterialStatus::Sealed) {
+            if matches!(
+                status.as_ref(),
+                Some(
+                    HostCheckpointMaterialStatus::Sealed | HostCheckpointMaterialStatus::Adopted(_)
+                )
+            ) {
                 return journal
                     .adopt_checkpoint_materials(root, plan)
                     .map(|receipt| Some(HostCheckpointMaterialStatus::Adopted(Box::new(receipt))))

@@ -281,17 +281,72 @@ pub(super) fn publish(root: &Path, digest: ContentDigest, seal: &Seal) -> Result
     Ok(())
 }
 
+// Keep the original directory inode as a durable witness until SQL confirms
+// the byte retirement. A missing original directory alone never proves it.
+pub(super) fn begin_retirement(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<PathBuf, JournalError> {
+    let tomb = directory(root, digest, "retiring-");
+    let published = directory(root, digest, "adopted-");
+    if exists(&tomb)? {
+        if exists(&published)? || exists(&directory(root, digest, "stage-"))? {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+    } else {
+        open_published(root, digest, seal)?;
+        fs::rename(&published, &tomb)?;
+    }
+    if Inode::read_private_directory(&tomb)? != seal.directory {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    File::open(root)?.sync_all()?;
+    Ok(tomb)
+}
+
 pub(super) fn remove_published(
     root: &Path,
     digest: ContentDigest,
     seal: &Seal,
 ) -> Result<(), JournalError> {
-    let files = open_published(root, digest, seal)?;
-    let path = directory(root, digest, "adopted-");
-    for (index, _) in files.iter().enumerate() {
-        fs::remove_file(path.join(index.to_string()))?;
+    let tomb = begin_retirement(root, digest, seal)?;
+    let mut left = Vec::new();
+    for (index, expected) in seal.files.iter().enumerate() {
+        let path = tomb.join(index.to_string());
+        if exists(&path)? {
+            if &FileIdentity::read(&path.symlink_metadata()?)? != expected {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+            left.push(path);
+        }
     }
-    fs::remove_dir(path)?;
+    if entry_count(&tomb, left.len())? != left.len() {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    for path in left {
+        fs::remove_file(path)?;
+    }
+    File::open(tomb)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn finish_retirement(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<(), JournalError> {
+    if exists(&directory(root, digest, "adopted-"))? || exists(&directory(root, digest, "stage-"))?
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    let tomb = directory(root, digest, "retiring-");
+    if exists(&tomb)? {
+        if Inode::read_private_directory(&tomb)? != seal.directory || entry_count(&tomb, 0)? != 0 {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        fs::remove_dir(tomb)?;
+    }
     File::open(root)?.sync_all()?;
     Ok(())
 }

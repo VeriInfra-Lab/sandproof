@@ -22,7 +22,9 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs::File, io::Read, num::NonZeroU64, path::Path};
+#[cfg(test)]
+use std::fs::File;
+use std::{collections::HashSet, io::Read, num::NonZeroU64, path::Path};
 
 const FORMAT: u16 = 1;
 const MAX_FILES: usize = 32;

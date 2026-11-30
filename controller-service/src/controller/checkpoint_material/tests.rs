@@ -1,5 +1,6 @@
 use super::*;
 use crate::controller::{tests_support, transaction};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -386,7 +387,6 @@ fn wrong_parent_receipt_and_unsealed_directory_cannot_publish() {
         .reserve_checkpoint_materials(&fixture.material, &b)
         .unwrap();
     let hash = digest(&b.encoding().unwrap().0);
-    use std::fmt::Write as _;
     let mut name = String::new();
     for byte in hash.as_bytes() {
         write!(name, "{byte:02x}").unwrap();
@@ -764,4 +764,53 @@ fn missing_directory_and_unknown_retirement_never_make_release_receipt() {
         )
         .unwrap();
     assert!(!removed);
+}
+
+#[test]
+fn interrupted_removal_resumes_under_the_original_sealed_directory() {
+    let (fixture, mut journal) = Fixture::new(1);
+    let plan = plan("a", 1);
+    let adopted = fixture.save(&mut journal, &plan);
+    let delete = material_work(&adopted, 2);
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        Err(JournalError::CommitUncertain(_)),
+    ));
+    let saved = load_exact(&journal.journal.connection, &plan)
+        .unwrap()
+        .unwrap();
+    let tomb = files::begin_retirement(
+        &fixture.material,
+        saved.digest,
+        saved.seal.as_ref().unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(tomb.join("0")).unwrap();
+    File::open(&tomb).unwrap().sync_all().unwrap();
+    fs::write(tomb.join("foreign"), b"unowned").unwrap();
+    drop(journal);
+    let mut journal = fixture.reopen();
+    assert!(matches!(
+        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        Err(JournalError::InvalidHostEvidence),
+    ));
+    assert_eq!(fs::read(tomb.join("1")).unwrap(), LAYER);
+    assert_eq!(fs::read(tomb.join("foreign")).unwrap(), b"unowned");
+    fs::remove_file(tomb.join("foreign")).unwrap();
+    transaction::fail_next_commit(false);
+    assert!(matches!(
+        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        Err(JournalError::CommitUncertain(_)),
+    ));
+    assert_eq!(fs::read_dir(&tomb).unwrap().count(), 0);
+    drop(journal);
+    assert!(
+        fixture
+            .reopen()
+            .retire_checkpoint_materials(&fixture.material, &delete)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
 }
