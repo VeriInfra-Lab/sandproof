@@ -46,13 +46,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
         roster: Option<&crate::application::branching::BranchSnapshot>,
     ) -> Result<bool, ApplicationError> {
-        let context = {
+        let (context, saved_roster) = {
             let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            inner
+            let context = inner
                 .journal
                 .recorded_lifecycle_context(intent, node)
-                .map_err(map_journal)?
+                .map_err(map_journal)?;
+            let saved_roster = inner
+                .journal
+                .recorded_branch_roster(intent, &context)
+                .map_err(map_journal)?;
+            (context, saved_roster)
         };
+        if roster.is_some() && roster != saved_roster.as_ref() {
+            return Err(ApplicationError::OutcomeUnknown);
+        }
+        let roster = saved_roster.as_ref();
         let Some(_session) = self.acquire_lifecycle_session(intent, &context)? else {
             return Ok(false);
         };
@@ -388,6 +397,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
             request: intent.clone(),
             outcome,
         })
+    }
+
+    /// Read the authenticated capture receipt only after exact native release.
+    /// # Errors
+    /// Changed original roster or unknown release cannot supply a receipt.
+    pub fn observe_branch_freeze_receipt(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<crate::application::branching::BranchFreezeReceipt>, JournalError> {
+        use sandproof_protocol::lifecycle::ContentDigest;
+        use sha2::{Digest, Sha256};
+        let observation = self.observe_lifecycle_unloaded(intent, context)?;
+        if observation.outcome.unloaded().is_none() {
+            return Ok(None);
+        }
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| JournalError::ControllerBusy)?;
+        let state = inner.journal.lifecycle_work_state(intent, context)?;
+        if !state.current || state.terminal {
+            return Ok(None);
+        }
+        let sandbox = state.local.ok_or(JournalError::Conflict)?.sandbox;
+        let roster = inner
+            .journal
+            .recorded_branch_roster(intent, context)?
+            .ok_or(JournalError::Conflict)?;
+        let frozen_members = roster.digest()?;
+        let record = inner
+            .journal
+            .lifecycle_capture_record(sandbox)?
+            .filter(|record| record.work.request() == intent)
+            .ok_or(JournalError::Conflict)?;
+        let receipt = record
+            .branch_freeze()
+            .filter(|receipt| receipt.request().roster_sha256 == frozen_members)
+            .ok_or(JournalError::Conflict)?;
+        Ok(Some(crate::application::branching::BranchFreezeReceipt {
+            frozen_members,
+            drained: ContentDigest::from_sha256(
+                Sha256::digest(serde_json::to_vec(receipt)?).into(),
+            ),
+            observation,
+        }))
     }
 }
 

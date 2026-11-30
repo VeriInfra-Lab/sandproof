@@ -76,7 +76,69 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
         }
     }
 }
+fn branch_lifecycle_error(error: JournalError) -> ApplicationError {
+    match error {
+        JournalError::Conflict => ApplicationError::Conflict,
+        JournalError::MaintenanceCapacity => ApplicationError::QuotaExceeded,
+        _ => ApplicationError::OutcomeUnknown,
+    }
+}
+
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    /// Protected registration entry for a center-confirmed frozen Unload.
+    /// # Errors
+    /// Changed identities, roster, or unknown source work refuse.
+    pub async fn drive_frozen_branch_unload(
+        &self,
+        roster: sandproof_controller_service::application::branching::BranchSnapshot,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_controller_service::application::branching::BranchFreezeReceipt>,
+        ApplicationError,
+    > {
+        let work = self.work_permit(false)?;
+        self.execute_blocking(work, move |app| {
+            let intent = roster.unload();
+            app.record_frozen_branch_unload(&roster, &context)
+                .map_err(branch_lifecycle_error)?;
+            app.advance_recorded_frozen_lifecycle_unload(
+                intent,
+                &intent.request.binding.node,
+                &roster,
+            )?;
+            app.observe_branch_freeze_receipt(intent, &context)
+                .map_err(branch_lifecycle_error)
+        })
+        .await
+    }
+
+    /// Protected registration entry for the center's exact original Resume permit.
+    /// # Errors
+    /// Unknown, changed or incomplete installation retains the same decision.
+    pub async fn drive_frozen_branch_resume(
+        &self,
+        permit: sandproof_controller_service::application::branching::BranchResumePermit,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        compute: ComputeLimits,
+    ) -> Result<
+        Option<sandproof_controller_service::application::branching::BranchResumeReceipt>,
+        ApplicationError,
+    > {
+        let work = self.work_permit(false)?;
+        self.execute_blocking(work, move |app| {
+            app.record_lifecycle_intent(&permit.resume, &context)
+                .map_err(branch_lifecycle_error)?;
+            app.advance_recorded_branch_resume(
+                &permit,
+                &permit.resume.request.binding.node,
+                compute,
+            )?;
+            app.observe_branch_resume_receipt(&permit, &context)
+                .map_err(branch_lifecycle_error)
+        })
+        .await
+    }
+
     /// Trusted assembly supplies the original fully configured application.
     #[must_use]
     pub fn new(application: Arc<ControllerApplication<H>>) -> Self {

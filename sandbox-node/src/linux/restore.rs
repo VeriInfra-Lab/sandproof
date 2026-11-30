@@ -401,7 +401,7 @@ impl LinuxWorker {
             // Snapshot load can reconnect the device while the restored
             // guest listener still holds the source generation. Require a
             // supported generation handoff before admitting this profile.
-            if launch.hot_fanout.is_some() {
+            if launch.hot_fanout.is_some() && context.work.branch_install().is_none() {
                 return Err("whole-VM restore is not enabled for hot fan-out parents".into());
             }
             let template = launch
@@ -516,6 +516,10 @@ impl LinuxWorker {
                 ListenerBinding::for_restore(context.work, context.action, &context.work_digest)
             })
             .transpose()?;
+        let branch_install = context.work.branch_install();
+        if branch_install.is_some() && listener.is_none() {
+            return Err("branch restore requires the protected target listener".into());
+        }
         let confirm = || {
             confirm_restore_authorization(
                 &before,
@@ -571,6 +575,18 @@ impl LinuxWorker {
                                 .bind_checkpoint_control(&context.name, &before.process, request)
                                 .map_err(Into::into)
                         })?;
+                        if let Some(plan) = branch_install {
+                            listener.branch_install(plan, false, |request| {
+                                context
+                                    .runtime
+                                    .bind_checkpoint_control(
+                                        &context.name,
+                                        &before.process,
+                                        request,
+                                    )
+                                    .map_err(Into::into)
+                            })?;
+                        }
                     }
                     Ok(())
                 },
@@ -581,10 +597,25 @@ impl LinuxWorker {
         if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
             confirm()?;
         }
+        let installed = if let (Some(listener), Some(plan)) = (&listener, branch_install) {
+            let evidence = listener.branch_install(plan, true, |request| {
+                context
+                    .runtime
+                    .query_checkpoint_control(&context.name, &after.process, request)
+                    .map_err(Into::into)
+            })?;
+            if confirm()? != after {
+                return Err("restore candidate changed during branch proof".into());
+            }
+            Some(Box::new(evidence))
+        } else {
+            None
+        };
         Ok(ObservedResult::Activated {
             pid: after.process.pid,
             start_ticks: after.process.start_time_ticks,
             boot_id: after.process.boot_id,
+            branch_install: installed,
         })
     }
 

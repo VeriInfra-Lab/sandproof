@@ -35,6 +35,10 @@ impl ControllerJournal {
         )?;
         let inbox = super::super::super::codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
         authenticated(&inbox, work.request(), context)?;
+        let (s, e) = inbox.find(work.request())?.ok_or(JournalError::Conflict)?;
+        if inbox.sessions[s].entries[e].branch_snapshot.as_deref() != Some(roster) {
+            return Err(JournalError::Conflict);
+        }
         let mut sources = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
         if snapshot::current::<E>(
             &tx,
@@ -165,6 +169,10 @@ impl ControllerJournal {
         if inbox.sessions[session].entries[entry]
             .unload_resolution
             .is_some()
+            || inbox.sessions[session].entries[entry]
+                .branch_snapshot
+                .is_some()
+                != freeze.is_some()
         {
             return Err(JournalError::Conflict);
         }

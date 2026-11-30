@@ -123,6 +123,7 @@ impl LinuxWorker {
                     pid: observed.pid,
                     start_ticks: observed.start_time_ticks,
                     boot_id: self.source_boot_id(*sandbox, *vm, &observed)?,
+                    branch_install: None,
                 }
             }
             core::Command::StopVm {

@@ -1,9 +1,13 @@
 //! Advance the protected management identity only under the original activation
 //! permit. A readonly check must see the exact original binding and new probe.
 use super::{NodeResult, WorkAction, core};
-use sandproof_controller_service::capture::RestoreWorkRequest;
+use sandproof_controller_service::{
+    application::branching::BranchSnapshotMember,
+    capture::{BranchInstallEvidence, BranchInstallPlan, RestoreWorkRequest},
+};
 use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +42,51 @@ struct ProbeReply {
     runtime: ListenerIdentity,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberIdentity {
+    binding: ListenerBinding,
+    roster_sha256: String,
+    decision_sha256: String,
+    member: BranchSnapshotMember,
+    credential_sha256: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum MemberProof {
+    Retained {
+        keeper_pid: u32,
+        keeper_start_ticks: u64,
+        worker_pid: u32,
+        worker_start_ticks: u64,
+        pid_namespace: u64,
+        cgroup_device: u64,
+        cgroup_inode: u64,
+        mount_id: u64,
+        listener_port: u16,
+        listener_pid: u32,
+        listener_start_ticks: u64,
+        listener_pid_namespace: u64,
+        listener_cgroup_inode: u64,
+    },
+    Discard {
+        processes_gone: bool,
+        mounts_released: bool,
+        listener_closed: bool,
+        authorization_revoked: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberReply {
+    version: u16,
+    status: String,
+    restore: MemberIdentity,
+    proof: MemberProof,
+}
+
 fn hex(digest: &ContentDigest) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::with_capacity(64);
@@ -48,6 +97,93 @@ fn hex(digest: &ContentDigest) -> String {
 }
 
 impl ListenerBinding {
+    pub(super) fn branch_install(
+        &self,
+        plan: &BranchInstallPlan,
+        observe_only: bool,
+        mut exchange: impl FnMut(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<BranchInstallEvidence> {
+        let decision = plan.decision_digest()?;
+        let mut result = BranchInstallEvidence {
+            decision,
+            retained: Vec::new(),
+            discard: Vec::new(),
+        };
+        for target in plan.targets() {
+            let restore = MemberIdentity {
+                binding: self.clone(),
+                roster_sha256: hex(&plan.permit().frozen_members),
+                decision_sha256: hex(&decision),
+                member: target.member.clone(),
+                credential_sha256: target.token.map(|token| {
+                    hex(&ContentDigest::from_sha256(
+                        Sha256::digest(token.as_bytes()).into(),
+                    ))
+                }),
+            };
+            let operation = if observe_only {
+                "checkpoint_observe_restored_whole_vm_branch"
+            } else {
+                "checkpoint_restore_whole_vm_branch"
+            };
+            let mut request = serde_json::json!({
+                "operation": operation, "version": 1, "restore": &restore,
+            });
+            if let Some(token) = target.token.filter(|_| !observe_only) {
+                request["token"] = token.into();
+            }
+            let reply: MemberReply =
+                serde_json::from_slice(&exchange(&serde_json::to_vec(&request)?)?)?;
+            if reply.version != 1 || reply.status != "installed" || reply.restore != restore {
+                return Err("restore branch reply does not match the authorized member".into());
+            }
+            let digest =
+                ContentDigest::from_sha256(Sha256::digest(serde_json::to_vec(&reply)?).into());
+            match reply.proof {
+                MemberProof::Retained {
+                    keeper_pid,
+                    keeper_start_ticks,
+                    worker_pid,
+                    worker_start_ticks,
+                    pid_namespace,
+                    cgroup_device,
+                    cgroup_inode,
+                    mount_id,
+                    listener_port,
+                    listener_pid,
+                    listener_start_ticks,
+                    listener_pid_namespace,
+                    listener_cgroup_inode,
+                } if target.token.is_some()
+                    && keeper_pid != 0
+                    && worker_pid != 0
+                    && keeper_pid != worker_pid
+                    && keeper_start_ticks != 0
+                    && worker_start_ticks != 0
+                    && pid_namespace != 0
+                    && cgroup_device != 0
+                    && cgroup_inode != 0
+                    && mount_id != 0
+                    && listener_port == target.member.target.port.get()
+                    && listener_pid != 0
+                    && listener_start_ticks != 0
+                    && listener_pid_namespace == pid_namespace
+                    && listener_cgroup_inode == cgroup_inode =>
+                {
+                    result.retained.push(digest)
+                }
+                MemberProof::Discard {
+                    processes_gone: true,
+                    mounts_released: true,
+                    listener_closed: true,
+                    authorization_revoked: true,
+                } if target.token.is_none() => result.discard.push(digest),
+                _ => return Err("missing exact target-generation branch proof".into()),
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn for_restore(
         work: &RestoreWorkRequest,
         action: &WorkAction<core::EffectId>,
@@ -120,6 +256,90 @@ impl ListenerBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_branches_require_exact_member_proof_and_never_send_tokens_on_observe() {
+        let binding: ListenerBinding = serde_json::from_value(serde_json::json!({
+            "operation_id": "op-test-1", "work_sha256": "work", "manifest_sha256": "manifest",
+            "previous": {"runtime_id": "vm-old", "generation": 1},
+            "runtime": {"runtime_id": "vm-new", "generation": 2}
+        }))
+        .unwrap();
+        let token = "a".repeat(64);
+        let member = |branch: &str, port: u16| {
+            serde_json::json!({
+                "selector": {
+                    "batch":{"parent":"session","incarnation":1,"checkpoint":"checkpoint","batch":"batch"},
+                    "operation":{"deployment":"deployment","owner":"tenant","window":1,"sequence":2},
+                    "branch":branch
+                },
+                "target":{"sandbox":branch,"port":port}
+            })
+        };
+        let plan: BranchInstallPlan = serde_json::from_value(serde_json::json!({
+            "permit":{
+                "resume":{
+                    "request":{
+                        "binding":{
+                            "protocol_version":sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+                            "node":{"deployment_id":"deployment","node_id":"node","node_generation":1},
+                            "session":"session",
+                            "key":{"deployment":"deployment","owner":"tenant","window":1,"sequence":5},
+                            "expected":{"state":"version","version":3}
+                        },
+                        "operation":{"kind":"resume","source_incarnation":1,"capture":1,
+                            "target_incarnation":2,"manifest_digest":vec![42;32]}
+                    },
+                    "accepted_version":4,"center":{"deployment":"deployment","center":"center"},
+                    "retention":{"slot":1,"window":1}
+                },
+                "frozen_members":vec![7;32],
+                "selection":{"target_incarnation":2,"retained":[member("a",31000)],"discard":[member("b",31001)]}
+            },
+            "tokens":[&token]
+        })).unwrap();
+        let exchange = |read_only: bool, valid: bool| {
+            move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
+                let received: serde_json::Value = serde_json::from_slice(bytes)?;
+                let restore = &received["restore"];
+                let retained = restore["member"]["target"]["sandbox"] == "a";
+                assert_eq!(received.get("token").is_some(), retained && !read_only);
+                assert_eq!(
+                    received["operation"],
+                    if read_only {
+                        "checkpoint_observe_restored_whole_vm_branch"
+                    } else {
+                        "checkpoint_restore_whole_vm_branch"
+                    }
+                );
+                let proof = if retained {
+                    serde_json::json!({
+                        "kind":"retained","keeper_pid":6,"keeper_start_ticks":84,"worker_pid":7,"worker_start_ticks":86,
+                        "pid_namespace":9,"cgroup_device":10,"cgroup_inode":11,"mount_id":12,
+                        "listener_port":31000,"listener_pid":13,"listener_start_ticks":90,"listener_pid_namespace":9,"listener_cgroup_inode":11
+                    })
+                } else {
+                    serde_json::json!({"kind":"discard","processes_gone":true,"mounts_released":true,"listener_closed":valid,"authorization_revoked":true})
+                };
+                Ok(serde_json::to_vec(&serde_json::json!({
+                    "version":1,"status":"installed","restore":restore,"proof":proof
+                }))?)
+            }
+        };
+        let written = binding
+            .branch_install(&plan, false, exchange(false, true))
+            .unwrap();
+        let observed = binding
+            .branch_install(&plan, true, exchange(true, true))
+            .unwrap();
+        assert_eq!(written, observed);
+        assert!(observed.matches(&plan).unwrap());
+        assert!(
+            binding
+                .branch_install(&plan, true, exchange(true, false))
+                .is_err()
+        );
+    }
 
     #[test]
     fn restored_listener_requires_exact_binding_and_the_new_generation_probe() {

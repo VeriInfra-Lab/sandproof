@@ -808,10 +808,16 @@ fn full_request(record: &SourceWorkRecord) -> crate::capture::FullCaptureWorkReq
 fn branch_freeze_dispatch_reopens_as_observe_only_and_requires_exact_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let (mut journal, _) = ready(&path);
+    let (mut journal, _) = running_source(&path);
+    let context = v3::context();
+    let roster =
+        crate::application::branching::BranchSnapshot::from_observation(&unload(), Vec::new())
+            .unwrap();
+    journal
+        .record_lifecycle_with_roster(&unload(), &context, Some(&roster), &mut NeverCrash)
+        .unwrap();
     let record = observed_for_full(&mut journal);
     let full = full_request(&record);
-    let context = v3::context();
     let roster = journal
         .observe_lifecycle_branch_snapshot(&unload(), &context, 10)
         .unwrap();
@@ -841,7 +847,7 @@ fn branch_freeze_dispatch_reopens_as_observe_only_and_requires_exact_receipt() {
     assert!(!dispatch);
     assert!(matches!(
         journal.close_lifecycle_unload_before_admission(&unload(), &context, 10, &mut NeverCrash,),
-        Err(JournalError::UnresolvedAction)
+        Err(JournalError::Conflict)
     ));
     assert!(
         journal

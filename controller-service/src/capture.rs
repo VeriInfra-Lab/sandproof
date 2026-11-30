@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 mod branch_freeze;
+mod branch_install;
 mod continuation;
 mod launch;
 mod restore;
@@ -14,6 +15,7 @@ mod source;
 mod terminated;
 mod work;
 pub use branch_freeze::{BranchFreezeReceipt, BranchFreezeRequest};
+pub use branch_install::{BranchInstallEvidence, BranchInstallPlan, BranchInstallTarget};
 pub use continuation::{
     OriginalContinueExitObservation, OriginalContinuePermit, OriginalContinueWorkRequest,
 };

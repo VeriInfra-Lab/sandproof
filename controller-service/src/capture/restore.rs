@@ -1,6 +1,9 @@
 //! Values derived from the original persisted restore claim. These are not
 //! public request DTOs, and deserialization cannot mint an activation permit.
-use super::{CommittedCaptureExpectation, SourceObservationRequirement, SourceProcessIdentity};
+use super::{
+    BranchInstallPlan, CommittedCaptureExpectation, SourceObservationRequirement,
+    SourceProcessIdentity,
+};
 use sandbox_controller_core::{EffectId, Generation, OperationId};
 use sandproof_protocol::{
     WorkAction,
@@ -27,6 +30,7 @@ pub struct RestoreWorkRequest {
     committed: CommittedCaptureExpectation,
     operation: OperationId,
     generation: Generation,
+    branch_install: Option<Box<BranchInstallPlan>>,
 }
 
 impl RestoreWorkRequest {
@@ -37,6 +41,7 @@ impl RestoreWorkRequest {
         committed: CommittedCaptureExpectation,
         operation: OperationId,
         generation: Generation,
+        branch_install: Option<Box<BranchInstallPlan>>,
     ) -> Self {
         Self {
             intent,
@@ -44,6 +49,7 @@ impl RestoreWorkRequest {
             committed,
             operation,
             generation,
+            branch_install,
         }
     }
 
@@ -66,6 +72,10 @@ impl RestoreWorkRequest {
     #[must_use]
     pub const fn generation(&self) -> Generation {
         self.generation
+    }
+    #[must_use]
+    pub fn branch_install(&self) -> Option<&BranchInstallPlan> {
+        self.branch_install.as_deref()
     }
 
     /// Bind every original source and target field without manufacturing a

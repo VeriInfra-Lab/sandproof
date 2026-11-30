@@ -294,7 +294,7 @@ fn valid_token(token: &str) -> bool {
             .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value))
 }
 
-fn mint_token() -> Result<String, JournalError> {
+pub(super) fn mint_token() -> Result<String, JournalError> {
     let mut random = [0_u8; 32];
     getrandom::fill(&mut random).map_err(|_| JournalError::OperationFailed)?;
     let mut secret = String::with_capacity(64);
@@ -423,6 +423,103 @@ fn save(
     )?;
     if changed != 1 {
         return Err(JournalError::CorruptStore);
+    }
+    Ok(())
+}
+
+pub(super) fn install_restored_branches(
+    tx: &WorldTransaction<'_>,
+    plan: &crate::capture::BranchInstallPlan,
+    old_vm: core::VmId,
+    (sandbox, owner, generation, vm): (
+        core::SandboxId,
+        core::TenantId,
+        core::Generation,
+        core::VmId,
+    ),
+) -> Result<(), JournalError> {
+    if plan.targets().next().is_none() {
+        return Ok(());
+    }
+    let limits = read_limits(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    let permit = plan.permit();
+    let mut batches: Vec<BatchRecord> = Vec::new();
+    for target in plan.targets() {
+        let member = target.member;
+        let i = if let Some(i) = batches
+            .iter()
+            .position(|row| row.key.operation == member.selector.operation)
+        {
+            i
+        } else {
+            batches.push(
+                read_record(tx, &member.selector.operation, limits)?
+                    .ok_or(JournalError::Conflict)?,
+            );
+            batches.len() - 1
+        };
+        let row = &mut batches[i];
+        if row.key.batch != member.selector.batch
+            || row.parent.node != permit.resume.request.binding.node
+            || row.parent.sandbox != sandbox
+            || row.parent.owner != owner
+            || row.parent.generation.checked_add(1) != Some(generation)
+            || row.parent.vm != old_vm
+            || row.parent.vm == vm
+        {
+            return Err(JournalError::Conflict);
+        }
+        let i = row.branch_index(&member.selector.branch)?;
+        if row.targets[i] != member.target {
+            return Err(JournalError::Conflict);
+        }
+        let entry = &mut row.credentials[i];
+        if let Some(token) = target.token {
+            if row.phase != HostBranchBatchPhase::Ready
+                || entry.phase != BranchPhase::Active
+                || token == entry.token
+            {
+                return Err(JournalError::Conflict);
+            }
+            token.clone_into(&mut entry.token);
+        } else {
+            entry.phase = BranchPhase::Released;
+        }
+    }
+    for mut row in batches {
+        if row
+            .targets
+            .iter()
+            .zip(&row.credentials)
+            .any(|(target, entry)| {
+                entry.phase != BranchPhase::Released
+                    && !permit.selection.retained.iter().any(|member| {
+                        member.selector.operation == row.key.operation && member.target == *target
+                    })
+            })
+        {
+            return Err(JournalError::Conflict);
+        }
+        let old_parent = digest(&row.parent)?;
+        let old_execution = execution_digest(&row)?;
+        if row.holds_any() {
+            row.parent.vm = vm;
+            row.parent.generation = generation;
+            row.key.batch.incarnation = permit.selection.target_incarnation;
+            row.phase = HostBranchBatchPhase::Ready;
+        } else {
+            row.phase = HostBranchBatchPhase::Released;
+        }
+        let new_parent = digest(&row.parent)?;
+        let new_execution = execution_digest(&row)?;
+        if tx.execute(
+            "UPDATE controller_host_branch_batches SET parent=?1,execution=?2 WHERE operation=?3 AND parent=?4 AND execution=?5",
+            params![new_parent.as_slice(), new_execution.as_slice(), digest(&row.key.operation)?.as_slice(),
+                old_parent.as_slice(), old_execution.as_slice()],
+        )? != 1 {
+            return Err(JournalError::Conflict);
+        }
+        save(tx, &row, limits, false)?;
     }
     Ok(())
 }

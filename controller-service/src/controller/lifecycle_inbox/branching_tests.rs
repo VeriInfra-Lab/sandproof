@@ -860,6 +860,63 @@ fn material_unload_gate_preserves_unregistered_legacy_database() {
 }
 
 #[test]
+fn protected_branch_unload_records_exact_active_roster_and_rejects_changed_replay() {
+    use crate::application::branching::BranchSnapshot;
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    journal.configure_host_branching(LIMITS).unwrap();
+    let native = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let key = key(&parent, "batch-a", 10);
+    let targets = [target("a", 31_000)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &targets, NOW)
+        .unwrap();
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &targets, NOW)
+        .unwrap();
+    let unload = unload_parent(&parent);
+    let full = crate::controller::branching::observe_branch_snapshot(
+        &journal.journal.connection,
+        &unload,
+        native.sandbox(),
+        native.vm(),
+        native.generation(),
+    )
+    .unwrap();
+    let empty = BranchSnapshot::from_observation(&unload, Vec::new()).unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    let accepted = journal
+        .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = fixture::open(&db);
+    assert_eq!(
+        journal.recorded_branch_roster(&unload, &context).unwrap(),
+        Some(full.clone())
+    );
+    assert_eq!(
+        journal
+            .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+            .unwrap(),
+        accepted
+    );
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+}
+
+#[test]
 fn native_unload_preserves_original_errors_and_replay_with_damaged_branch_ledger() {
     let directory = tempfile::tempdir().unwrap();
     let (mut journal, parent, context) = running(&directory.path().join("db"));
