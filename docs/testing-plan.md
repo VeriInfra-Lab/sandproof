@@ -146,7 +146,10 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
 DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定。一次来宾启动按固定 init 准备 devpts、共享内存和 loopback。原能力路径中的同一次
 `criu check --no-default-config` 记录真实退出码、超时、有限合并输出和启动环境。记录同时写入私有串口及
 `result.json` 的 `criu_check` 字段。另行报告 `criu_restore`，只有实际发出 prepare 后才进入恢复阶段。
-成功的 check 继续原 DeltaFS 和捕获路径。首次 B 可在当前受保护工作区策略
+成功的 check 继续原 DeltaFS 和捕获路径。取得原 SDK B 见证和捕获回执时分别立即持久记录
+`source-before.json` 与 `capture-receipt.json`，后续失败保留这两个文件及其摘要。
+源退休未定时按源身份、SDK 推进、第二次捕获、两类 scope 退出、envd 退出和材料去除记录
+有限错误与已确认步骤。首次 B 可在当前受保护工作区策略
 拒绝连续捕获时独立通过。该来宾试次不签收正式中心、宿主账本或跨 VMM 恢复。
 
 ## 第一阶段生命周期验收

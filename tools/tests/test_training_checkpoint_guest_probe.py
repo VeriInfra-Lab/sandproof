@@ -156,3 +156,74 @@ class CriuDiagnosticTests(unittest.TestCase):
         marker = b'SP_CHECKPOINT_B_CRIU_CHECK {"exit_code":1,"diagnostic":"tty"}\r\n'
         self.assertEqual(probe.serial_check(marker), {'exit_code': 1, 'diagnostic': 'tty'})
         self.assertIsNone(probe.serial_check(marker * 2))
+
+
+class RetireWitnessTests(unittest.TestCase):
+    def test_retire_stage_distinguishes_original_source_and_sdk_exit(self):
+        harness = fixture.Fixture.__new__(fixture.Fixture)
+        harness.source = Mock()
+        harness.source.worker.current.return_value = False
+        with self.assertRaises(fixture.RetireFailure) as failed:
+            harness.retire_source()
+        self.assertEqual(failed.exception.detail, {
+            'step': 'source-identity', 'code': 'source-worker-no-longer-current',
+            'error': 'ValueError', 'completed': [],
+        })
+        harness.source.worker.current.return_value = True
+        harness.source_token = 'private'
+        harness.sdk = Mock(side_effect=fixture.subprocess.CalledProcessError(
+            23, ['private'], stderr=b'not for the evidence'))
+        with self.assertRaises(fixture.RetireFailure) as failed:
+            harness.retire_source()
+        self.assertEqual(failed.exception.detail, {
+            'step': 'sdk-advance', 'code': 'source-sdk-advance-failed',
+            'error': 'CalledProcessError', 'exit_code': 23,
+            'completed': ['source-identity', 'source-namespace'],
+        })
+
+    def test_retire_does_not_turn_unexpected_second_refusal_into_success(self):
+        harness = fixture.Fixture.__new__(fixture.Fixture)
+        harness.source = Mock()
+        harness.source_token = 'private'
+        harness.sdk = Mock()
+        harness.Plan = Mock()
+        harness.backend = Mock()
+        harness.backend._capture.side_effect = ValueError('another protected constraint')
+        with self.assertRaises(fixture.RetireFailure) as failed:
+            harness.retire_source()
+        self.assertEqual(failed.exception.detail['code'], 'unexpected-capture-refusal')
+        self.assertEqual(failed.exception.detail['completed'][-1], 'sdk-advance')
+
+    def test_host_b_witnesses_survive_rejected_retire_source(self):
+        client = Mock()
+        process = {'pid': 19, 'start_ticks': 123, 'pid_namespace': 8}
+        before = {'counter': 12, 'offset': 12, 'file': 'twelve'}
+        receipt = {'checkpoint_id': probe.CAPTURE['checkpoint_id'], 'process': process,
+                   'workspace': '/work', 'files': []}
+        captured = dict(status='captured', plan=probe.CAPTURE, receipt=receipt)
+        error = dict(step='envd-exit', code='source-envd-exit-unconfirmed',
+                     error='TimeoutExpired', completed=['source-scope-exit'])
+        client.call.side_effect = [
+            dict(status='ok', before=before, process=process),
+            dict(version=1, status='available', runtime=probe.RUNTIME),
+            captured,
+            dict(status='unknown', retire_failure=error),
+        ]
+        module = Mock()
+        report = {}
+        with TemporaryDirectory() as directory, patch.dict(sys.modules, {
+            'tools.hot_fanout.checkpoint_material': module,
+        }):
+            root = Path(directory)
+            with self.assertRaisesRegex(ValueError, 'response unavailable'):
+                probe.exercise(client, root, report)
+            self.assertEqual(report['retire_failure'], error)
+            self.assertEqual(report['phase'], 'retire-source')
+            for key, expected in (
+                ('source_before', dict(plan=probe.CAPTURE, process=process, before=before)),
+                ('capture_receipt', captured),
+            ):
+                evidence = report[key]
+                raw = (root / evidence['file']).read_bytes()
+                self.assertEqual(json.loads(raw), expected)
+                self.assertEqual(evidence['sha256'], hashlib.sha256(raw).hexdigest())

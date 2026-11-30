@@ -190,6 +190,26 @@ def volume_sizes(_plan, roots):
     return [64 * 1024**2] * len(roots)
 
 
+class RetireFailure(RuntimeError):
+    def __init__(self, step, code, error, completed):
+        super().__init__(code)
+        self.detail = dict(step=step, code=code, error=type(error).__name__,
+                           completed=list(completed))
+        if isinstance(error, OSError) and type(error.errno) is int:
+            self.detail['errno'] = error.errno
+        if isinstance(error, subprocess.CalledProcessError):
+            self.detail['exit_code'] = error.returncode
+
+
+@contextmanager
+def retire_step(completed, step, code):
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+        raise RetireFailure(step, code, error, completed) from error
+    completed.append(step)
+
+
 class Fixture:
     def __init__(self, root):
         from tools.hot_fanout import checkpoint_linux as linux
@@ -303,29 +323,46 @@ class Fixture:
         return {'before': before, 'process': asdict(worker)}
 
     def retire_source(self):
+        completed = []
         source = self.source
-        need(source is not None and source.worker.current(), 'original source unavailable')
-        after = self.sdk(source.init, 'advance', self.source_token)
+        with retire_step(completed, 'source-identity', 'source-worker-no-longer-current'):
+            need(source is not None and source.worker.current(), 'original source unavailable')
+        with retire_step(completed, 'source-namespace', 'source-keeper-no-longer-current'):
+            need(source.init.current(), 'original SDK namespace gone')
+        with retire_step(completed, 'sdk-advance', 'source-sdk-advance-failed'):
+            after = self.sdk(source.init, 'advance', self.source_token)
         # The original backend explicitly rejects the next capture until its
         # active upper is reconciled. Use the actual attempt and retain the reason.
         try:
             self.backend._capture(self.Plan.parse(dict(CAPTURE, operation_id='capture-next')))
         except ValueError as error:
-            need(str(error) == 'checkpoint source upper requires reconciliation',
-                 'continuous-capture result unknown')
+            if str(error) != 'checkpoint source upper requires reconciliation':
+                raise RetireFailure('second-capture', 'unexpected-capture-refusal', error, completed) from error
             continuity = {'status': 'rejected', 'reason': 'deltafs-continuous-capture-unavailable'}
+        except (OSError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+            raise RetireFailure('second-capture', 'second-capture-outcome-unknown', error, completed) from error
         else:
-            raise ValueError('fixture must be updated to validate supported continuous capture')
-        (self.workers / 'cgroup.kill').write_text('1')
-        self.linux._wait(lambda: not source.worker.current() and not self.linux._pids(self.workers))
-        self.workers.rmdir()
-        need(self.scopes.retire(self.source_plan), 'source workspace/cgroup cleanup unknown')
-        self.source_envd.wait(timeout=5)
-        for path in (self.capture_path / CAPTURE['operation_id'], self.store / CAPTURE['operation_id']):
-            shutil.rmtree(path)
-            need(not path.exists(), 'guest-side original capture material still exists')
+            error = ValueError('fixture must be updated to validate supported continuous capture')
+            raise RetireFailure('second-capture', 'unexpected-capture-success', error, completed)
+        completed.append('second-capture')
+        with retire_step(completed, 'worker-scope-exit', 'worker-exit-or-cgroup-unknown'):
+            (self.workers / 'cgroup.kill').write_text('1')
+            self.linux._wait(lambda: not source.worker.current() and not self.linux._pids(self.workers))
+            self.workers.rmdir()
+        with retire_step(completed, 'source-scope-exit', 'source-workspace-or-cgroup-unknown'):
+            need(self.scopes.retire(self.source_plan), 'source workspace/cgroup cleanup unknown')
+        with retire_step(completed, 'envd-exit', 'source-envd-exit-unconfirmed'):
+            self.source_envd.wait(timeout=5)
+        for step, path in (
+            ('capture-remove', self.capture_path / CAPTURE['operation_id']),
+            ('export-remove', self.store / CAPTURE['operation_id']),
+        ):
+            with retire_step(completed, step, 'source-material-removal-unconfirmed'):
+                shutil.rmtree(path)
+                need(not path.exists(), 'guest-side original capture material still exists')
         self.source = None
-        return dict(after=after, source_gone=True, guest_export_gone=True, continuity=continuity)
+        return dict(after=after, source_gone=True, guest_export_gone=True,
+                    continuity=continuity, retire_steps=completed)
 
     def observe_restored(self, raw_plan, raw_process):
         plan = self.Plan.parse(raw_plan)
@@ -386,6 +423,10 @@ def serve(root, use_modules):
                         reply = dict(status='ok', **fixture.dispatch(service._read_frame(conn)))
                     except Rejected as error:
                         reply = dict(status='rejected', reason=error.reason)
+                    except RetireFailure as error:
+                        print('SP_CHECKPOINT_B_RETIRE ' + json.dumps(error.detail, separators=(',', ':')),
+                              flush=True)
+                        reply = dict(status='unknown', retire_failure=error.detail)
                     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
                         print('SP_CHECKPOINT_B_ERROR ' + type(error).__name__, flush=True)
                         reply = dict(status='unknown')

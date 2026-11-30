@@ -121,11 +121,30 @@ class Vsock:
                  'restoring guest did not accept the saved material bytes')
 
 
+def write_witness(output, name, value):
+    # Save immediately at the original observation point. A later rejection
+    # must not replace this witness with observations from a restored guest.
+    raw = (json.dumps(value, separators=(',', ':')) + '\n').encode()
+    need(len(raw) <= 64 * 1024, 'original witness exceeds approved bound')
+    with (output / name).open('xb') as sink:
+        sink.write(raw)
+        sink.flush()
+        os.fsync(sink.fileno())
+    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return {'file': name, 'sha256': hashlib.sha256(raw).hexdigest()}
+
+
 def exercise(client, output, report):
     from tools.hot_fanout.checkpoint_material import _size
 
     def fixture(action, **values):
         value = client.call(771, dict(action=action, **values), timeout=90)
+        if 'retire_failure' in value:
+            report['retire_failure'] = value['retire_failure']
         if 'criu_check' in value:
             report['criu_check'] = value['criu_check']
         return guest_reply(value)
@@ -135,17 +154,20 @@ def exercise(client, output, report):
 
     report['phase'] = 'vsock'
     source = fixture('start')
+    report['source_before'] = write_witness(output, 'source-before.json',
+        dict(plan=CAPTURE, process=source['process'], before=source['before']))
     need(client.call(770, dict(version=1, operation='checkpoint_probe', runtime=RUNTIME))
          == dict(version=1, status='available', runtime=RUNTIME), 'checkpoint protocol unavailable')
     report['phase'] = 'capture'
     captured = call('capture', CAPTURE)
     need(captured.get('status') == 'captured' and captured.get('plan') == CAPTURE,
          'original capture outcome unknown')
-    report['phase'] = 'export'
     receipt = captured['receipt']
     need(receipt['checkpoint_id'] == CAPTURE['checkpoint_id'] and receipt['workspace'] == '/work'
          and receipt['process'] == source['process'],
          'capture receipt refers to another workload')
+    report['capture_receipt'] = write_witness(output, 'capture-receipt.json', captured)
+    report['phase'] = 'export'
     records = receipt['files']
     _size(records, BUDGET)
     paths = [output / (row['name'] + '.ext4') for row in records]
@@ -166,6 +188,7 @@ def exercise(client, output, report):
     retired = fixture('retire-source')
     need(retired['source_gone'] is True and retired['guest_export_gone'] is True,
          'source or original guest material still exists')
+    report['retire_steps'] = retired['retire_steps']
     report['continuity'] = retired['continuity']
     report['phase'] = 'import'
     client.import_b(plan, manifest, receipt['process'], paths)
@@ -208,8 +231,7 @@ def startup_event(data):
     return False
 
 
-def serial_check(data):
-    prefix = b'SP_CHECKPOINT_B_CRIU_CHECK '
+def serial_record(data, prefix):
     rows = [line[len(prefix):] for line in data.splitlines() if line.startswith(prefix)]
     if len(rows) != 1 or len(rows[0]) > 8192:
         return None
@@ -218,6 +240,10 @@ def serial_check(data):
     except (ValueError, UnicodeError):
         return None
     return value if type(value) is dict else None
+
+
+def serial_check(data):
+    return serial_record(data, b'SP_CHECKPOINT_B_CRIU_CHECK ')
 
 
 def wait_ready(serial, timeout):
@@ -305,12 +331,16 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report.update(status='inconclusive')
         report['error'] = type(error).__name__
-    if 'criu_check' not in report:
+    if 'criu_check' not in report or (report['phase'] == 'retire-source' and 'retire_failure' not in report):
         try:
             with serial.open('rb') as log:
-                check = serial_check(log.read(1024 * 1024))
-            if check is not None:
-                report['criu_check'] = check
+                data = log.read(1024 * 1024)
+            for key, found in (
+                ('criu_check', serial_check(data)),
+                ('retire_failure', serial_record(data, b'SP_CHECKPOINT_B_RETIRE ')),
+            ):
+                if found is not None:
+                    report.setdefault(key, found)
         except OSError:
             pass
     with (args.output / 'result.json').open('x') as stream:
