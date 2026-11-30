@@ -319,7 +319,7 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
 
     engine.stop();
     engine.start();
-    let authority = support::reopen_at(&engine, proxy.address, limit);
+    let mut authority = support::reopen_at(&engine, proxy.address, limit);
     let app = application(
         &authority,
         Host {
