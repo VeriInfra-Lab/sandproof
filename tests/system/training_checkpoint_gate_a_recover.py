@@ -180,7 +180,7 @@ def owner_lookup(config, accepted):
     owners = [row['secret'] for row in config['credentials']
               if type(row['tenant']) is int and str(row['tenant']) == owner_id]
     require(len(owners) == 1, 'unknown or duplicate original owner credential')
-    require(re.fullmatch(r'127\.0\.1:[0-9]{1,5}', config['bind'])
+    require(re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', config['bind'])
             and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', accepted['session'])
             and config['deployment_id'] == accepted['key']['deployment'], 'foreign original owner API')
     req = urllib.request.Request('http://' + config['bind'] + '/sandproof/lifecycle/sessions/'
