@@ -213,8 +213,9 @@ class CheckpointGuestTests(unittest.TestCase):
         settings = dict(state=self.state.parent / "legacy", checkpoint_id="outer",
                         max_branches=4, max_batches=3, ports=range(31000, 31010))
         with self.owner() as workspace:
-            def verify_listener(legacy, *, checkpoint):
+            def verify_listener(legacy, *, checkpoint, after_listen):
                 self.assertIs(checkpoint, workspace)
+                self.assertIsNone(after_listen)
                 self.assertEqual(_dispatch(legacy, {"operation": "probe"}, checkpoint),
                                  {"status": "checkpoint_ready", "checkpoint_id": "outer",
                                   "max_branches": 4})
