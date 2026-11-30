@@ -574,7 +574,6 @@ impl SharedBusinessAuthority {
             HostDisposition::Prepared { .. }
                 | HostDisposition::Activated { .. }
                 | HostDisposition::ForkRouted { .. }
-                | HostDisposition::Adopted { .. }
         ) {
             if let Some(expected) = target(&receipt.plan.request.action) {
                 let (host, _, version) =
@@ -586,13 +585,17 @@ impl SharedBusinessAuthority {
             if let Allocation::Fork { placement } = &receipt.plan.allocation {
                 require_fork_carrier(&current, &receipt.plan, placement, now_ms)?;
             }
-            if receipt
+        }
+        // A Save adoption proves already copied, immutable host bytes. Its
+        // exact claimed receipt can arrive after the original VM has ended.
+        // That evidence grants no new capture, execution, or route permission.
+        if matches!(receipt.disposition, HostDisposition::Adopted { .. })
+            && receipt
                 .plan
                 .checkpoint_expires_at_ms
                 .is_some_and(|deadline| now_ms >= deadline)
-            {
-                return Err(PortError::Conflict);
-            }
+        {
+            return Err(PortError::Conflict);
         }
         let result_expires_at_ms = now_ms
             .checked_add(ledger.config().0.result_retention_ms)

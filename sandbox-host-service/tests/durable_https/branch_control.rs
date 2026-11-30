@@ -906,7 +906,9 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
 
 mod checkpoint_save {
     use super::*;
-    use sandproof_controller_service::{HostCheckpointMaterialLimits, JournalError};
+    use sandproof_controller_service::{
+        HostCheckpointMaterialLimits, HostCheckpointMaterialStatus, JournalError,
+    };
     use sandproof_host_service::{CheckpointGuestBinding, CheckpointGuestPort};
     use sandproof_protocol::{
         checkpoint::{
@@ -944,15 +946,25 @@ mod checkpoint_save {
         json!({"name":name,"kind":kind,"bytes":bytes.len(),"sha256":digest})
     }
 
-    struct Guest(Arc<AtomicUsize>);
+    struct Guest {
+        calls: Arc<AtomicUsize>,
+        app: Arc<ControllerApplication<local::TestHost>>,
+        context: AuthenticatedCenterContext,
+        dispatch: SaveDispatch,
+        root: std::path::PathBuf,
+        retirement: Arc<Mutex<Option<Value>>>,
+    }
     impl CheckpointGuestPort for Guest {
         type Stream = UnixStream;
 
         fn capture(&self, request: &[u8]) -> Result<Vec<u8>, ApplicationError> {
-            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_slice(request).unwrap();
             assert_eq!(request["plan"]["max_material_bytes"], 128);
             assert_eq!(request["plan"]["generation"], 1);
+            if request["operation"] == "checkpoint_capture_retire" {
+                return self.retire(request, call);
+            }
             if call == 0 {
                 assert_eq!(request["operation"], "checkpoint_capture");
                 return Err(ApplicationError::OutcomeUnknown);
@@ -973,7 +985,7 @@ mod checkpoint_save {
             let request: Value = serde_json::from_slice(request)?;
             assert_eq!(request["operation"], "checkpoint_material_read");
             let ordinal = usize::try_from(request["ordinal"].as_u64().unwrap()).unwrap();
-            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), ordinal + 3);
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), ordinal + 3);
             let (mut source, target) = UnixStream::pair()?;
             source.write_all(ARTIFACTS[ordinal].2)?;
             source.shutdown(std::net::Shutdown::Write)?;
@@ -981,6 +993,43 @@ mod checkpoint_save {
                 "status":"stream","plan":request["plan"],"ordinal":ordinal,"file":file(ordinal),
             }))?;
             Ok((reply, target))
+        }
+    }
+
+    impl Guest {
+        fn retire(&self, request: Value, call: usize) -> Result<Vec<u8>, ApplicationError> {
+            let plan = self
+                .app
+                .checkpoint_capture_plan(&self.context, &self.dispatch, &self.root)
+                .unwrap()
+                .unwrap();
+            let Some(HostCheckpointMaterialStatus::Adopted(adopted)) = self
+                .app
+                .reconcile_checkpoint_materials(&self.context, &self.root, &plan)
+                .unwrap()
+            else {
+                panic!("retirement preceded durable adoption");
+            };
+            assert_eq!(request["adoption"]["files"], json!([file(0), file(1)]));
+            let manifest: String = adopted
+                .manifest_sha256
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(request["adoption"]["manifest_sha256"], manifest);
+            let mut original = self.retirement.lock().unwrap();
+            assert_eq!(original.get_or_insert_with(|| request.clone()), &request);
+            let mut reply = json!({"version":1, "status":"retired", "plan":request["plan"],
+                "adoption":request["adoption"]});
+            match call {
+                5 => return Err(ApplicationError::OutcomeUnknown),
+                6 => reply["status"] = json!("unknown"),
+                7 => reply["adoption"]["manifest_sha256"] = json!("00".repeat(32)),
+                8 => {}
+                _ => panic!("unexpected staging retirement"),
+            }
+            Ok(serde_json::to_vec(&reply).unwrap())
         }
     }
 
@@ -1024,17 +1073,29 @@ mod checkpoint_save {
     }
 
     fn prepare(
+        fixture: &Fixture,
+        dispatch: &SaveDispatch,
+        root: &std::path::Path,
         invoke: Arc<AtomicUsize>,
+        retirement: Arc<Mutex<Option<Value>>>,
     ) -> impl FnOnce(
         &local::TestHost,
         &sandproof_controller_service::application::HostBranchParent,
     ) -> Result<(Guest, CheckpointGuestBinding), ApplicationError>
     + Send
     + 'static {
+        let guest = Guest {
+            calls: invoke,
+            app: Arc::clone(&fixture.app),
+            context: fixture.context.clone(),
+            dispatch: dispatch.clone(),
+            root: root.to_owned(),
+            retirement,
+        };
         move |_: &local::TestHost,
               parent: &sandproof_controller_service::application::HostBranchParent| {
             Ok((
-                Guest(invoke),
+                guest,
                 CheckpointGuestBinding {
                     revision: local::template().revision,
                     scope: "workspace".try_into().unwrap(),
@@ -1069,12 +1130,17 @@ mod checkpoint_save {
     }
 
     #[tokio::test]
-    async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "trace one original physical capture through lost retirement, reopen and Destroy"
+    )]
+    async fn host_capture_retires_staging_only_after_adoption_and_reconciles_original_key() {
         let fixture = Fixture::new().await;
         let root = material_root(&fixture);
         let dispatch = dispatch(&fixture);
         assert_ne!(dispatch.parent.incarnation.get(), 1);
         let calls = Arc::new(AtomicUsize::new(0));
+        let retirement = Arc::new(Mutex::new(None));
         let digest = ContentDigest::from_sha256(local::template().digest);
         let wrong_template = fixture
             .lifecycle
@@ -1098,7 +1164,13 @@ mod checkpoint_save {
                 root.clone(),
                 false,
                 digest,
-                prepare(Arc::clone(&calls)),
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
             )
             .await;
         assert!(matches!(first, Err(ApplicationError::OutcomeUnknown)));
@@ -1110,7 +1182,13 @@ mod checkpoint_save {
                 root.clone(),
                 false,
                 digest,
-                prepare(Arc::clone(&calls)),
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
             )
             .await
             .unwrap();
@@ -1123,11 +1201,17 @@ mod checkpoint_save {
                 root.clone(),
                 true,
                 digest,
-                prepare(Arc::clone(&calls)),
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
             )
             .await;
         assert!(matches!(wrong, Err(ApplicationError::Conflict)));
-        let receipt = fixture
+        let lost_retirement = fixture
             .lifecycle
             .drive_checkpoint_capture(
                 fixture.context.clone(),
@@ -1135,14 +1219,71 @@ mod checkpoint_save {
                 root.clone(),
                 true,
                 digest,
-                prepare(Arc::clone(&calls)),
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
             )
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
-        assert_eq!(receipt.reserved_bytes.get(), 23);
+        assert!(lost_retirement.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
         let reopened = fixture.restarted();
+        let mut receipts = Vec::new();
+        for _ in 0..3 {
+            receipts.push(
+                reopened
+                    .observe_staging(
+                        &dispatch,
+                        &root,
+                        digest,
+                        Arc::clone(&calls),
+                        Arc::clone(&retirement),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(receipts[0].is_none());
+        assert!(receipts[1].is_none());
+        let receipt = receipts.pop().unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(receipt.reserved_bytes.get(), 23);
+
+        let stop = local::destroy(&local::request());
+        reopened
+            .lifecycle
+            .record_lifecycle(stop.clone(), reopened.context.clone())
+            .await
+            .unwrap();
+        let pending = reopened
+            .lifecycle
+            .drive_checkpoint_capture(
+                reopened.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                true,
+                digest,
+                |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
+                    panic!("an unconfirmed terminal intent cannot reopen the guest")
+                },
+            )
+            .await;
+        assert!(matches!(pending, Err(ApplicationError::OutcomeUnknown)));
+        local::drive(&reopened.lifecycle).await;
+        assert_eq!(
+            reopened
+                .lifecycle
+                .observe_terminal(stop, reopened.context.clone())
+                .await
+                .unwrap()
+                .status,
+            sandproof_protocol::lifecycle::TerminalStatus::Cleaned
+        );
         let observed = reopened
             .lifecycle
             .drive_checkpoint_capture(
@@ -1150,15 +1291,38 @@ mod checkpoint_save {
                 dispatch,
                 root,
                 true,
-                ContentDigest::from_sha256([2; 32]),
+                digest,
                 |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
-                    panic!("adoption observation must not prepare a guest")
+                    panic!("durable source release must not prepare another guest")
                 },
             )
             .await
             .unwrap()
             .unwrap();
         assert_eq!(observed, receipt);
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+    }
+
+    impl Fixture {
+        async fn observe_staging(
+            &self,
+            dispatch: &SaveDispatch,
+            root: &std::path::Path,
+            digest: ContentDigest,
+            calls: Arc<AtomicUsize>,
+            retirement: Arc<Mutex<Option<Value>>>,
+        ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ApplicationError>
+        {
+            self.lifecycle
+                .drive_checkpoint_capture(
+                    self.context.clone(),
+                    dispatch.clone(),
+                    root.to_owned(),
+                    true,
+                    digest,
+                    prepare(self, dispatch, root, calls, retirement),
+                )
+                .await
+        }
     }
 }
