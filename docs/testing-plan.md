@@ -152,6 +152,27 @@ DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定
 有限错误与已确认步骤。首次 B 可在当前受保护工作区策略
 拒绝连续捕获时独立通过。该来宾试次不签收正式中心、宿主账本或跨 VMM 恢复。
 
+#### 使用原 B 材料的独立冷导入
+
+主控可在同一独占窗口另外暂存一份新磁盘。暂存命令增加 `--cold-only`，在 init
+中写入独立的来宾运行身份和新运行代。新 VM 使用与原试次相同的批准内核、镜像及 SDK。
+运行探针时使用上面的宿主参数并增加以下三份原始摘要。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
+  --vsock "$PRIVATE_COLD_FIXTURE/b.sock" --serial "$PRIVATE_COLD_FIXTURE/serial.log" \
+  --ci-state-root /var/lib/sandproof-ci/supervisor --lease "$EXISTING_HOST_LEASE" \
+  --image-sha256 "$COLD_STAGED_SHA256" --output "$PRIVATE_COLD_EVIDENCE" \
+  --cold-from "$ORIGINAL_RUN" --source-manifest-sha256 "$ORIGINAL_MANIFEST_SHA256" \
+  --source-readback-sha256 "$ORIGINAL_READBACK_LIST_SHA256" \
+  --source-results-sha256 "$ORIGINAL_RESULTS_LIST_SHA256"
+```
+
+原盘必须保留在其已记录路径和设备/inode，原 VMM 退出回执与三卷固定材料必须可读。入口只读
+复核源盘合成文件、独立 B nonce、PID/启动时钟及原清单和保存键。对目的 VM 先 import、再查询
+原 imported 状态，然后 prepare 和 SDK 验证 B 的 12→13。只有新候选进入清理。此入口
+不重新 capture，不比较 C 的第 20 步，也不签收中心或宿主账本。
+
 ## 第一阶段生命周期验收
 
 以下 E1–E16 是第一阶段完成判据；各场景是否通过仅按 issue/PR 的精确版本证据判断，不把旧 S/DC/DK 或两题成绩迁记为通过。首次卸载后查询 Unloaded 的成功只覆盖这条有限链，不完成 E1 的恢复连续性或整个故障矩阵。原基础/兼容/晋升检查继续保留，后文旧 V1 描述是既有工程检查，不扩大第一阶段证明目标。每批记录同一源码、工具/FC/guest/镜像/CPU/内核/文件系统指纹、故障点、操作键、持久与物理轨迹及精确残留。

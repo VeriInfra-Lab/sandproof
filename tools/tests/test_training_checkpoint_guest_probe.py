@@ -227,3 +227,74 @@ class RetireWitnessTests(unittest.TestCase):
                 raw = (root / evidence['file']).read_bytes()
                 self.assertEqual(json.loads(raw), expected)
                 self.assertEqual(evidence['sha256'], hashlib.sha256(raw).hexdigest())
+
+
+class ColdOnlyTests(unittest.TestCase):
+    def test_cold_only_uses_new_runtime_then_import_observe_prepare_and_discard(self):
+        from types import SimpleNamespace
+        import training_checkpoint_cold_input as cold
+
+        client = Mock()
+        runtime = probe.cold_runtime('a' * 32)
+        manifest = b'original manifest bytes'
+        original = {'pid': 12, 'start_ticks': 22, 'pid_namespace': 33}
+        before = dict(pid=4, start_ticks=5, counter=12, offset=12, nonce='d' * 64, file='twelve')
+        after = dict(before, counter=13, offset=13)
+        paths = [Path('/original/volume.ext4')]
+        args = SimpleNamespace(source_manifest_sha256='c' * 64, source_readback_sha256='d' * 64,
+                               source_results_sha256='e' * 64)
+        calls = []
+
+        def reply(port, request, **_):
+            operation = request.get('operation') or request['action']
+            calls.append((port, operation))
+            if operation == 'cold-ready':
+                return dict(status='ok', runtime=runtime)
+            if operation == 'checkpoint_probe':
+                self.assertEqual(request['runtime'], runtime)
+                return dict(version=1, status='available', runtime=runtime)
+            plan = request['plan']
+            self.assertEqual({key: plan[key] for key in runtime}, runtime)
+            self.assertNotEqual(plan['operation_id'], probe.CAPTURE['operation_id'])
+            if operation == 'checkpoint_material_observe':
+                return dict(status='imported', plan=plan)
+            if operation == 'checkpoint_prepare':
+                return dict(status='prepared', plan=plan, receipt={
+                    'material_sha256': args.source_manifest_sha256, 'process': original})
+            if operation == 'observe-restored':
+                return dict(status='ok', before=before, after=after)
+            self.assertEqual(operation, 'checkpoint_discard')
+            return dict(version=1, status='discarded', plan=plan)
+
+        client.call.side_effect = reply
+        client.import_b.side_effect = lambda *args: calls.append((770, 'import'))
+        report = {}
+        with patch.object(cold, 'load', return_value=(runtime, manifest, original, paths, before)):
+            probe.exercise_cold(client, args, report)
+        self.assertEqual(calls, [(771, 'cold-ready'), (770, 'checkpoint_probe'), (770, 'import'),
+                                 (770, 'checkpoint_material_observe'), (770, 'checkpoint_prepare'),
+                                 (771, 'observe-restored'), (770, 'checkpoint_discard')])
+        self.assertEqual(client.import_b.call_args.args[1:], (manifest, original, paths))
+        self.assertNotIn('nonce', json.dumps(report))
+        self.assertNotIn('c', report['content'])
+        self.assertEqual(report['candidate_cleanup'], 'confirmed')
+
+    def test_wrong_nonce_or_counter_does_not_sign_cold_witness(self):
+        b = dict(pid=4, start_ticks=5, counter=12, offset=12, nonce='d' * 64, file='twelve')
+        after = dict(b, counter=13, offset=13)
+        probe.check_cold_content(b, b, after)
+        for changed in (dict(after, nonce='e' * 64), dict(after, offset=20)):
+            with self.assertRaisesRegex(ValueError, 'independent B witness'):
+                probe.check_cold_content(b, b, changed)
+
+    def test_disk_swap_is_refused_before_reading_guest_contents(self):
+        import training_checkpoint_cold_input as cold
+
+        with TemporaryDirectory() as root:
+            disk = Path(root) / 'root.ext4'
+            disk.touch(mode=0o600)
+            files = {'source.path': cold.GUEST_SOURCE.encode(), 'source.stat': b'1:2 0'}
+            with patch.object(cold.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'device, inode or size'):
+                    cold.verify_disk(disk, files)
+                run.assert_not_called()

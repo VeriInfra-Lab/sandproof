@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 from _training_checkpoint_workload import CheckpointWorkload
-from training_checkpoint_guest_probe import BUDGET, CAPTURE, RUNTIME, Rejected, need
+from training_checkpoint_guest_probe import BUDGET, CAPTURE, RUNTIME, Rejected, cold_runtime, need
 
 
 HERE = Path(__file__).resolve()
@@ -211,7 +211,7 @@ def retire_step(completed, step, code):
 
 
 class Fixture:
-    def __init__(self, root):
+    def __init__(self, root, runtime):
         from tools.hot_fanout import checkpoint_linux as linux
         from tools.hot_fanout.checkpoint import Plan
         from tools.hot_fanout.checkpoint_candidate import CandidateScopes
@@ -219,6 +219,7 @@ class Fixture:
 
         self.linux, self.Plan = linux, Plan
         self.root = root
+        self.runtime = runtime
         root.mkdir(mode=0o700)
         self.base = root / 'base'
         self.base.mkdir()
@@ -366,6 +367,8 @@ class Fixture:
 
     def observe_restored(self, raw_plan, raw_process):
         plan = self.Plan.parse(raw_plan)
+        need((plan.runtime_id, plan.generation)
+             == (self.runtime['runtime_id'], self.runtime['generation']), 'wrong prepared runtime')
         receipt = self.backend.observe(plan)
         need(receipt is not None and receipt['process'] == raw_process,
              'original prepared worker not stopped in its scope')
@@ -389,7 +392,12 @@ class Fixture:
     def dispatch(self, message):
         action = message['action']
         if action == 'start':
+            need(self.runtime == RUNTIME, 'cold-only fixture cannot start a save source')
             return self.start()
+        if action == 'cold-ready':
+            need(self.runtime != RUNTIME and message['runtime'] == self.runtime,
+                 'wrong cold-only runtime')
+            return {'runtime': self.runtime}
         if action == 'retire-source':
             return self.retire_source()
         if action == 'restore-status' and self.restore_failed:
@@ -399,14 +407,14 @@ class Fixture:
         raise ValueError('unknown fixture action/outcome')
 
 
-def serve(root, use_modules):
+def serve(root, use_modules, runtime):
     from tools.hot_fanout import service
     from tools.hot_fanout.checkpoint import CheckpointGuest
 
     # Early failures before a listener is possible go to bounded serial evidence.
     module_intake(use_modules)
-    fixture = Fixture(root)
-    with CheckpointGuest(root / 'journal', **RUNTIME, backend=fixture.backend, max_plans=4) as owner:
+    fixture = Fixture(root, runtime)
+    with CheckpointGuest(root / 'journal', **runtime, backend=fixture.backend, max_plans=4) as owner:
         threading.Thread(target=service.serve_vsock, args=(None,), kwargs={'checkpoint': owner},
                          daemon=True).start()
         with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener:
@@ -442,13 +450,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk-child', action='store_true')
     parser.add_argument('--modules', action='store_true', help='load approved fixture modules without force')
+    parser.add_argument('--cold-id')
     args = parser.parse_args()
     if args.sdk_child:
         action, token = json.loads(sys.stdin.read(1024))
         print(json.dumps(guest_sdk(action, token)))
         return 0
     try:
-        serve(Path('/checkpoint-b-probe'), args.modules)
+        runtime = cold_runtime(args.cold_id) if args.cold_id is not None else RUNTIME
+        serve(Path('/checkpoint-b-probe'), args.modules, runtime)
     except Rejected as error:
         print('SP_CHECKPOINT_B_REJECT ' + error.reason, flush=True)
         return 2

@@ -5,11 +5,12 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tarfile
 
-from training_checkpoint_guest_probe import ROOT
+from training_checkpoint_guest_probe import ROOT, RUNTIME, cold_runtime
 
 SDK_PIN = 'ccaf9fc0ffe6ac39c7ec786af7608ab1de19467b'
 INIT = """#!/bin/sh
@@ -80,7 +81,11 @@ def stage(args):
         for name in ('training_checkpoint_guest_probe.py', 'training_checkpoint_guest_fixture.py',
                      '_training_checkpoint_workload.py', '_training_checkpoint_worker.py'):
             payload.add(ROOT / 'tests/system' / name, arcname='tests/system/' + name)
-    (output / 'init').write_text(INIT.replace('@MODULES@', '--modules' if args.modules else ''))
+    runtime = cold_runtime(secrets.token_hex(16)) if args.cold_only else RUNTIME
+    options = ['--modules'] if args.modules else []
+    if args.cold_only:
+        options.extend(('--cold-id', runtime['runtime_id'].removeprefix('b-cold-')))
+    (output / 'init').write_text(INIT.replace('@MODULES@', ' '.join(options)))
     for command in ('write payload.tar /sandproof-b-fixture.tar', 'write init /sandproof-b-init',
                     'set_inode_field /sandproof-b-init mode 0100755'):
         subprocess.run(['/usr/sbin/debugfs', '-w', '-R', command, str(disk)], cwd=output,
@@ -101,7 +106,9 @@ def stage(args):
         'vsock': {'guest_cid': 3, 'uds_path': str(uds)},
     }
     (output / 'firecracker.json').write_text(json.dumps(boot, indent=2) + '\n')
-    receipt = dict(kernel_sha256=args.kernel_sha256, image_sha256=args.image_sha256, staged_sha256=digest(disk), sdk_commit=SDK_PIN,
+    identity = disk.stat()
+    receipt = dict(runtime=runtime, disk_identity=[identity.st_dev, identity.st_ino, identity.st_size],
+                   kernel_sha256=args.kernel_sha256, image_sha256=args.image_sha256, staged_sha256=digest(disk), sdk_commit=SDK_PIN,
                    staged_disk=str(disk), module_load=args.modules)
     (output / 'staged.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print(json.dumps(receipt))
@@ -115,6 +122,7 @@ def main():
     parser.add_argument('--image-sha256', required=True)
     parser.add_argument('--kernel-sha256', required=True)
     parser.add_argument('--modules', action='store_true')
+    parser.add_argument('--cold-only', action='store_true', help='stage a new import-only runtime identity')
     return stage(parser.parse_args())
 
 

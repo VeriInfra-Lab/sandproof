@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 import subprocess
@@ -25,6 +26,12 @@ REJECTIONS = {'no-vsock', 'module-abi-mismatch', 'criu-check-failed', 'criu-rest
 SUPERVISOR = Path('/var/lib/sandproof-ci/supervisor')
 LEASE_OBSERVER = '/opt/sandproof-checkpoint-observer/observe'
 ORIGINAL_OPERATION = {'deployment': 'b-probe', 'owner': '1', 'window': 1, 'sequence': 1}
+
+
+def cold_runtime(tag):
+    if re.fullmatch(r'[0-9a-f]{32}', tag) is None:
+        raise ValueError('an exact private cold runtime ID is required')
+    return {'runtime_id': 'b-cold-' + tag, 'generation': 2}
 
 
 class Rejected(ValueError):
@@ -138,9 +145,7 @@ def write_witness(output, name, value):
     return {'file': name, 'sha256': hashlib.sha256(raw).hexdigest()}
 
 
-def exercise(client, output, report):
-    from tools.hot_fanout.checkpoint_material import _size
-
+def exchanges(client, report):
     def fixture(action, **values):
         value = client.call(771, dict(action=action, **values), timeout=90)
         if 'retire_failure' in value:
@@ -152,6 +157,13 @@ def exercise(client, output, report):
     def call(op, plan):
         return client.call(770, dict(version=1, operation=f'checkpoint_{op}', plan=plan), timeout=90)
 
+    return fixture, call
+
+
+def exercise(client, output, report):
+    from tools.hot_fanout.checkpoint_material import _size
+
+    fixture, call = exchanges(client, report)
     report['phase'] = 'vsock'
     source = fixture('start')
     report['source_before'] = write_witness(output, 'source-before.json',
@@ -190,13 +202,23 @@ def exercise(client, output, report):
          'source or original guest material still exists')
     report['retire_steps'] = retired['retire_steps']
     report['continuity'] = retired['continuity']
+    witness = restore_b(client, report, fixture, call, plan, manifest, receipt['process'], paths)
+    check_content(source['before'], retired['after'], witness['before'], witness['after'])
+    report['criu_restore'] = 'workload-verified'
+    report['content'] = dict(b=source['before'], c=retired['after'],
+                             restored=witness['before'], next=witness['after'])
+    report['phase'] = 'complete'
+
+
+def restore_b(client, report, fixture, call, plan, manifest, source, paths):
     report['phase'] = 'import'
-    client.import_b(plan, manifest, receipt['process'], paths)
-    need(call('material_observe', plan) == dict(plan=plan, status='imported'),
-         'original import cannot be observed')
-    report['phase'] = 'restore'
-    report['criu_restore'] = 'prepare-requested'
     try:
+        client.import_b(plan, manifest, source, paths)
+        need(call('material_observe', plan) == dict(plan=plan, status='imported'),
+             'original import cannot be observed')
+        report['material_import'] = 'observed'
+        report['phase'] = 'restore'
+        report['criu_restore'] = 'prepare-requested'
         prepared = call('prepare', plan)
         if prepared.get('status') != 'prepared':
             try:
@@ -209,14 +231,53 @@ def exercise(client, output, report):
         need(prepared['plan'] == plan and prepared['receipt']['material_sha256'] == plan['material_sha256'],
              'prepared candidate provenance mismatch')
         report['criu_restore'] = 'prepared'
-        witness = fixture('observe-restored', plan=plan, process=prepared['receipt']['process'])
-        check_content(source['before'], retired['after'], witness['before'], witness['after'])
-        report['criu_restore'] = 'workload-verified'
-        report['content'] = dict(b=source['before'], c=retired['after'],
-                                 restored=witness['before'], next=witness['after'])
+        return fixture('observe-restored', plan=plan, process=prepared['receipt']['process'])
     finally:
+        report['candidate_cleanup'] = 'unconfirmed'
         need(call('discard', plan) == dict(version=1, plan=plan, status='discarded'),
              'candidate cleanup unknown')
+        report['candidate_cleanup'] = 'confirmed'
+
+
+def check_cold_content(b, before, after):
+    for row, step in ((before, 12), (after, 13)):
+        need(type(row['counter']) is int and type(row['offset']) is int
+             and row['counter'] == row['offset'] == step and row['file'] == 'twelve'
+             and row['nonce'] == b['nonce'], 'cold workload does not match independent B witness')
+    need(all(type(row[key]) is int and row[key] > 0 for row in (before, after)
+             for key in ('pid', 'start_ticks'))
+         and (before['pid'], before['start_ticks']) == (after['pid'], after['start_ticks']),
+         'cold workload did not continue in one process')
+
+
+def exercise_cold(client, args, report):
+    from training_checkpoint_cold_input import load
+
+    report['phase'] = 'source-input'
+    runtime, manifest, source, paths, baseline = load(args)
+    need(type(runtime) is dict and type(runtime.get('runtime_id')) is str
+         and runtime == cold_runtime(runtime['runtime_id'].removeprefix('b-cold-')),
+         'protected cold runtime identity required')
+    fixture, call = exchanges(client, report)
+    report['phase'] = 'vsock'
+    need(fixture('cold-ready', runtime=runtime)['runtime'] == runtime
+         and client.call(770, dict(version=1, operation='checkpoint_probe', runtime=runtime))
+         == dict(version=1, status='available', runtime=runtime), 'different cold runtime unavailable')
+    tag = secrets.token_hex(16)
+    plan = dict(CAPTURE, **runtime, kind='prepare', operation_id='prepare-' + tag,
+                candidate_id='restored-' + tag, target=dict(TARGET, generation=2),
+                material_sha256=args.source_manifest_sha256)
+    report.update(runtime=runtime, prepare=plan, manifest_sha256=args.source_manifest_sha256,
+                  original_readback_sha256=args.source_readback_sha256,
+                  original_results_sha256=args.source_results_sha256)
+    witness = restore_b(client, report, fixture, call, plan, manifest, source, paths)
+    check_cold_content(baseline, witness['before'], witness['after'])
+    report['criu_restore'] = 'workload-verified'
+    # The original nonce stays in the private input. Report the observed
+    # counters, descriptor offsets, file and process identities.
+    report['content'] = {name: {key: value for key, value in row.items() if key != 'nonce'}
+                         for name, row in dict(b=baseline, restored=witness['before'],
+                                               next=witness['after']).items()}
     report['phase'] = 'complete'
 
 
@@ -281,6 +342,9 @@ def lease_observation(state, lease):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', action='store_true')
+    parser.add_argument('--cold-from', type=Path, help='original stopped fixture run to import')
+    for name in ('source-manifest-sha256', 'source-readback-sha256', 'source-results-sha256'):
+        parser.add_argument('--' + name)
     parser.add_argument('--vsock', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--serial', type=Path, help='private test-only Firecracker console from this boot')
@@ -290,6 +354,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.plan:
         print(json.dumps(dict(capture=CAPTURE, checkpoint_port=770, fixture_port=771,
+                              cold_only=['source-input', 'vsock', 'import', 'restore', 'complete'],
                               phases=['vsock', 'capture', 'export', 'retire-source',
                                       'import', 'restore', 'complete']), indent=2))
         return 0
@@ -297,6 +362,10 @@ def main(argv=None):
             and re.fullmatch('[0-9a-f]{64}', args.lease or '')
             and re.fullmatch('[0-9a-f]{64}', args.image_sha256 or '')):
         parser.error('run requires the owned UDS, output, existing lease and approved image digest')
+    source_pins = (args.source_manifest_sha256, args.source_readback_sha256, args.source_results_sha256)
+    if ((args.cold_from is not None and not all(re.fullmatch('[0-9a-f]{64}', pin or '') for pin in source_pins))
+            or (args.cold_from is None and any(source_pins))):
+        parser.error('cold-only requires the original run and all three independently approved source digests')
     from tools.system_acceptance import private_path
     need(args.ci_state_root == SUPERVISOR and os.geteuid() != 0,
          'physical probe requires the fixed root supervisor and a non-root fixture user')
@@ -310,7 +379,8 @@ def main(argv=None):
          'canonical fixture output required')
     private_path(args.output.parent, directory=True)
     args.output.mkdir(mode=0o700)
-    report = dict(scope='physical-single-guest-cold-material', image_sha256=args.image_sha256,
+    scope = 'physical-cross-vm-cold-b-only' if args.cold_from else 'physical-single-guest-cold-material'
+    report = dict(scope=scope, image_sha256=args.image_sha256,
                   status='inconclusive', phase='startup', criu_restore='not-started')
     try:
         before = lease_observation(args.ci_state_root, args.lease)
@@ -319,7 +389,11 @@ def main(argv=None):
             socket_info = args.vsock.lstat()
             need(args.vsock.resolve(strict=True) == args.vsock and stat.S_ISSOCK(socket_info.st_mode)
                  and socket_info.st_uid == os.geteuid(), 'original Firecracker socket required')
-            exercise(Vsock(args.vsock), args.output, report)
+            client = Vsock(args.vsock)
+            if args.cold_from:
+                exercise_cold(client, args, report)
+            else:
+                exercise(client, args.output, report)
             report['status'] = 'physical-success'
         except Rejected as error:
             report.update(status='rejected', reason=error.reason)
