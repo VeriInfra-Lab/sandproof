@@ -105,43 +105,45 @@ def run(project, output):
     target = output / 'target'
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true')
     try:
-        (project / guard.TESTS).write_bytes(tested)
-        (project / guard.FULL).write_bytes(support)
-        for case in CASES:
-            out = output / case
-            out.mkdir()
-            rust = work_source(before[guard.CALLER], case)
-            observed = guard.observe_site(rust)
-            (project / guard.CALLER).write_bytes(observed)
-            built = command(result, env, project, out, 'compile', prior.binding.COMPILE)
-            binary = prior.binding.compiled_path(built, project).resolve(strict=True)
-            if not binary.is_relative_to(target):
-                raise ValueError('expected build in the private target')
-            program = digest(binary)
-            codes = {}
-            for suite, (setup, test) in SUITES.items():
-                db, saved = output / ('db-' + suite), output / ('saved-' + suite)
-                fixture_env = dict(env, SANDPROOF_RECORD_PLAN_DB=str(db))
-                if case == 'original':
-                    db.mkdir()
-                    command(result, fixture_env, project, out, 'setup-' + suite, [binary, setup, '--exact', '--nocapture'])
-                    result['databases'][suite] = prior.inventory(db)
-                    shutil.copytree(db, saved)
-                prior.restore_database(db, saved, result['databases'][suite], out / suite)
-                expected = 101 if case in FAILURES and suite == FAILURES[case][0] else 0
-                text = command(result, fixture_env, project, out, 'test-' + suite,
-                               [binary, test, '--exact', '--nocapture'], expected=expected)
-                codes[suite] = check_test(text, test, case, suite)
-            if (program != digest(binary) or (project / guard.CALLER).read_bytes() != observed
-                    or (project / guard.TESTS).read_bytes() != tested or (project / guard.FULL).read_bytes() != support
-                    or (project / guard.END).read_bytes() != before[guard.END]):
-                raise ValueError('native inputs changed during ' + case)
-            result['cases'][case] = dict(rust=sha(rust), observed_rust=sha(observed), binary=program, exit_codes=codes)
+        try:
+            (project / guard.TESTS).write_bytes(tested)
+            (project / guard.FULL).write_bytes(support)
+            for case in CASES:
+                out = output / case
+                out.mkdir()
+                rust = work_source(before[guard.CALLER], case)
+                observed = guard.observe_site(rust)
+                (project / guard.CALLER).write_bytes(observed)
+                built = command(result, env, project, out, 'compile', prior.binding.COMPILE)
+                binary = prior.binding.compiled_path(built, project).resolve(strict=True)
+                if not binary.is_relative_to(target):
+                    raise ValueError('expected build in the private target')
+                program = digest(binary)
+                codes = {}
+                for suite, (setup, test) in SUITES.items():
+                    db, saved = output / ('db-' + suite), output / ('saved-' + suite)
+                    fixture_env = dict(env, SANDPROOF_RECORD_PLAN_DB=str(db))
+                    if case == 'original':
+                        db.mkdir()
+                        command(result, fixture_env, project, out, 'setup-' + suite, [binary, setup, '--exact', '--nocapture'])
+                        result['databases'][suite] = prior.inventory(db)
+                        shutil.copytree(db, saved)
+                    prior.restore_database(db, saved, result['databases'][suite], out / suite)
+                    expected = 101 if case in FAILURES and suite == FAILURES[case][0] else 0
+                    text = command(result, fixture_env, project, out, 'test-' + suite,
+                                   [binary, test, '--exact', '--nocapture'], expected=expected)
+                    codes[suite] = check_test(text, test, case, suite)
+                if (program != digest(binary) or (project / guard.CALLER).read_bytes() != observed
+                        or (project / guard.TESTS).read_bytes() != tested or (project / guard.FULL).read_bytes() != support
+                        or (project / guard.END).read_bytes() != before[guard.END]):
+                    raise ValueError('native inputs changed during ' + case)
+                result['cases'][case] = dict(rust=sha(rust), observed_rust=sha(observed), binary=program, exit_codes=codes)
+        finally:
+            for name in (guard.CALLER, guard.TESTS, guard.FULL):
+                (project / name).write_bytes(before[name])
         read_logs(dict(result, complete=True), output)
         result['complete'] = True
     finally:
-        for name in (guard.CALLER, guard.TESTS, guard.FULL):
-            (project / name).write_bytes(before[name])
         (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
