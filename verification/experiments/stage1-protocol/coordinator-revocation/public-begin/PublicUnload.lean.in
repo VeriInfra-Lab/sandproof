@@ -218,7 +218,7 @@ theorem record_with_gate (before : StandardRecord Unit) (intent : Intent) (conte
         congr 1
         funext reply
         cases reply with
-        | Ok u => cases u; simp [hook_return]
+        | Ok u => cases u; simp
         | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
 
 def GatePassed (owner : StandardRecord Unit) (intent : Intent) : Prop :=

@@ -37,29 +37,25 @@ theorem transaction_success_iff (begun : Begun) (ns : Str) (value : model.Lifecy
     refine ⟨owner, ?_⟩
     rw [observed]
     cases result with
-    | Err err => simp [core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+    | Err err => simp at rest
     | Ok outcome =>
       cases outcome with
       | Replay state =>
-        simp [core.result.Result.Insts.CoreOpsTry.branch] at rest
+        simp at rest
         simp [rest]
       | Recorded state =>
-        simp only [uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch,
-          bind_tc_ok, hook_return] at rest
+        simp only [uncurry_apply_pair] at rest
         obtain ⟨reply, committed, done_⟩ := InboxLoad.bind_success_value _ _ _ rest
         cases reply with
-        | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at done_
+        | Err err => simp at done_
         | Ok u =>
           cases u
           simp at done_
           simp [done_]
           exact committed
   · rintro ⟨owner, replay | ⟨recorded, committed⟩⟩
-    · simp [replay, core.result.Result.Insts.CoreOpsTry.branch]
+    · simp [replay]
     · rw [recorded]
-      simp only [bind_tc_ok, uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch, hook_return]
-      change (PublicUnload.finishRecording owner intent >>= _) = _
       simp [committed]
 
 /-- The successful public reply fixes the BEGIN connection, the borrowed
