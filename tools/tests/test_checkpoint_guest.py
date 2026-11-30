@@ -1,9 +1,11 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
+from tools.build_workspace_checkpoint_guest import LOCK, _manifest
 from tools.hot_fanout.checkpoint import CheckpointGuest
 from tools.hot_fanout.service import _dispatch
 
@@ -124,3 +126,36 @@ class CheckpointGuestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 owner.dispatch(request)
         self.assertEqual(self.backend.executions, [])
+
+
+class CheckpointGuestInventoryTests(unittest.TestCase):
+    def test_inventory_requires_pinned_binary_and_exact_library_allowlist(self):
+        lock = json.loads(LOCK.read_bytes())
+        entries = {
+            name: {"bytes": 1, "sha256": sha256}
+            for name, sha256 in (
+                ("rootfs.ext4", lock["envd"]["base_image_sha256"]),
+                ("kernel", lock["deltafs"]["pilot_kernel_sha256"]),
+                ("criu-real", lock["criu"]["pilot_binary_sha256"]),
+                ("loader", "1" * 64),
+                ("libnet.so.1", "2" * 64),
+            )
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            assets = Path(temporary)
+
+            def digest():
+                data = json.dumps(entries).encode()
+                (assets / "inputs.json").write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+
+            self.assertEqual(_manifest(assets, digest(), lock), entries)
+            with self.assertRaises(ValueError):
+                _manifest(assets, "3" * 64, lock)
+            entries["../libnet.so.1"] = entries.pop("libnet.so.1")
+            with self.assertRaises(ValueError):
+                _manifest(assets, digest(), lock)
+            entries["libnet.so.1"] = entries.pop("../libnet.so.1")
+            entries["criu-real"]["sha256"] = "4" * 64
+            with self.assertRaises(ValueError):
+                _manifest(assets, digest(), lock)

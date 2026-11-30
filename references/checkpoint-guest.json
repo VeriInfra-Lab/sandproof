@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "profile": "deltafs-criu-workspace-v1",
+  "architecture": "x86_64",
+  "workspace": "/work",
+  "deltafs": {
+    "repository": "https://github.com/delta-box/delta-box-ae",
+    "commit": "1054de552758229f34daebd34f696da0d56e7919",
+    "adapter_license": "MIT",
+    "kernel_license": "GPL-2.0-only",
+    "pilot_kernel_sha256": "0ba5e9ee744bcb2bac3391e967cf36cfeb10fd3add067055321cb136cd5004c0"
+  },
+  "criu": {
+    "repository": "https://github.com/checkpoint-restore/criu",
+    "version": "4.1.1",
+    "license": "GPL-2.0-only",
+    "source_sha256": "a5338fe696395843543e6e09c85ccaf36614bf172c26fe8506191b7b930d2dae",
+    "pilot_binary_sha256": "4436dcfc13d4f2e160a2f2307a486015b2ba96ecf2a937d82a95aa5936ee932a",
+    "pilot_build_target": "criu",
+    "libnet_deb_sha256": "86bbaba89b99841235e0196d21cd2121d6a9b69b122a6b926ae7c0ae8bb3365c"
+  },
+  "envd": {
+    "repository": "https://github.com/e2b-dev/infra",
+    "version": "0.9.0",
+    "installed_path": "/usr/local/bin/envd",
+    "pilot_probe_binary_sha256": "c42a31d738718b5cf7654e258e5b111308646a905331b266294cdcbeb0a02355",
+    "base_image_sha256": "83f82ca1925f47c1512199e670babfb128e36d1eee58b93183d804c594e7a7cd"
+  }
+}

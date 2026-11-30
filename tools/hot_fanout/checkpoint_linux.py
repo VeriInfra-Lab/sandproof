@@ -11,12 +11,15 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 from .control import private_directory, sync_directory
-from .linux import OVERLAY_PATH
+from .linux import OVERLAY_PATH, _checked, _mount
 
 CRIU = "/usr/lib/sandproof-checkpoint/criu"
 NSENTER = "/usr/bin/nsenter"
@@ -124,9 +127,29 @@ def _wait(condition):
 def _workspace_matches(init, merged):
     if not init.current():
         return False
-    visible = (Path("/proc") / str(init.pid) / "root" / WORKSPACE.lstrip("/")).stat()
-    backing = merged.stat()
-    return init.current() and (visible.st_dev, visible.st_ino) == (backing.st_dev, backing.st_ino)
+    with_workspace = Path("/proc") / str(init.pid) / "root" / WORKSPACE.lstrip("/")
+    try:
+        return os.path.samestat(with_workspace.stat(), merged.stat()) and init.current()
+    except FileNotFoundError:
+        return False
+
+
+def _check_workload_files(process):
+    root = process / "root"
+    workspace = WORKSPACE + "/"
+    for link in (process / "fd").iterdir():
+        name = os.readlink(link)
+        information = link.stat()
+        if name == "/dev/null" and os.path.samestat(information, (root / "dev/null").stat()):
+            continue
+        if (not name.startswith(workspace) or not stat.S_ISREG(information.st_mode)
+                or not os.path.samestat(information, (root / name.lstrip("/")).stat())):
+            raise ValueError("open descriptor is outside the checkpoint file profile")
+    with (process / "maps").open() as mappings:
+        for line in mappings:
+            protection = line.split(None, 2)[1]
+            if protection[1] == "w" and protection[3] == "s":
+                raise ValueError("shared writable mappings are outside the checkpoint profile")
 
 
 def _run_tool(argv, *, fds=(), timeout=30):
@@ -270,8 +293,10 @@ class LinuxCheckpoint:
                     _wait(lambda: _state(worker.pid) == "T")
                     if (not worker.current() or _pids(source.scope) != {worker.pid}
                             or sum(1 for _ in (process / "task").iterdir()) != 1
-                            or (process / "task" / str(worker.pid) / "children").read_text().strip()):
+                            or (process / "task" / str(worker.pid) / "children").read_text().strip()
+                            or not _workspace_matches(worker, source.merged)):
                         raise ValueError("checkpoint workload scope changed")
+                    _check_workload_files(process)
                     values = next(row.split()[1:] for row in (process / "status").read_text().splitlines()
                                   if row.startswith("NSpid:"))
                     _criu(source.init, "dump", slot / "images", slot / "logs",
@@ -301,7 +326,7 @@ class LinuxCheckpoint:
         slot = self.paths / plan.operation_id
         slot.mkdir(mode=0o700)
         _criu(candidate.init, "restore", material.images, slot, "--restore-detached",
-              scope=candidate.scope)
+              "--leave-stopped", scope=candidate.scope)
         receipt = self._candidate_receipt(plan, candidate)
         if receipt is None:
             raise OSError("CRIU candidate not present in its exact scope")
@@ -329,8 +354,7 @@ class LinuxCheckpoint:
         if len(workers) != 1:
             return None
         worker, = workers
-        if (worker.pid_namespace != candidate.init.pid_namespace or _state(worker.pid) != "T"
-                or not worker.current()):
+        if _state(worker.pid) != "T" or not _workspace_matches(worker, candidate.merged):
             return None
         return {"workspace": WORKSPACE, "process": asdict(worker),
                 "material_sha256": plan.material_sha256}
@@ -340,6 +364,36 @@ class LinuxCheckpoint:
         # and remove the private mount before reporting success.
         return self.candidate_retire(plan)
 
+
+def probe_workspace_tools(scratch):
+    """Run once at protected startup on the actual checkpoint backing filesystem."""
+    if os.uname().machine != "x86_64" or not hasattr(os, "pidfd_open"):
+        raise ValueError("unsupported checkpoint guest tools")
+    _run_tool([CRIU, "check", "--no-default-config"], timeout=DEADLINE)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Keep the exact probe tree on an inconclusive unmount. Automatic
+    # recursive deletion would otherwise traverse a still-mounted overlay.
+    scratch = Path(scratch)
+    private_directory(scratch)
+    slot = Path(tempfile.mkdtemp(prefix="delta-probe-", dir=scratch))
+    base, upper, work = (slot / name for name in ("base", "upper", "work"))
+    next_upper, next_work, root = (slot / name for name in ("next-upper", "next-work", "root"))
+    for path in (base, upper, work, next_upper, next_work, root):
+        path.mkdir(mode=0o700)
+    options = (f"lowerdir={base},upperdir={upper},workdir={work},"
+               "index=off,metacopy=off,redirect_dir=off")
+    _mount(libc, "overlay", root, "overlay", options=options)
+    try:
+        marker = root / "marker"
+        marker.write_bytes(b"before")
+        _delta_checkpoint(root, (base,), next_upper, next_work)
+        marker.write_bytes(b"after")
+        if (upper / "marker").read_bytes() != b"before" or marker.read_bytes() != b"after":
+            raise ValueError("DeltaFS did not preserve the previous file layer")
+    finally:
+        _checked(libc.umount2(os.fsencode(root), 0), "unmount DeltaFS probe")
+        # Only these scratch directories belong to this probe.
+        shutil.rmtree(slot)
 
 def serve_workspace_checkpoint(*, journal, runtime_id, generation, backend,
                                max_plans, fanout=None):

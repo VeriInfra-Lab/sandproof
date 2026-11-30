@@ -47,6 +47,10 @@
 
 [私有协议组件回归](../tools/tests/test_checkpoint_guest.py)覆盖样例、旧 probe、运行代和版本拒绝、重开后按原计划读回丢失的效果以及迟到准备的丢弃围栏。组件入口使用受控效果，原版 SDK 与 CRIU/DeltaFS 的接线须在主控登记的 ning KVM 租约下另行检查。
 
+离线装配用 [build_workspace_checkpoint_guest.py](../tools/build_workspace_checkpoint_guest.py) 的 `--assets`、`--inventory-sha256`、`--output`。
+受信材料目录提供 `inputs.json`，按文件名登记 `bytes` 和 `sha256`，包含 `rootfs.ext4`、`kernel`、`criu-real`、动态加载器 `loader` 及 CRIU 依赖的实际 SONAME 文件。装配器用[原型输入锁](../references/checkpoint-guest.json)核对前三项，并用独立提供的清单摘要核对全量输入。使用受信 Linux x86_64 的 e2fsprogs 对私有镜像装配，读回并比对安装的字节、原 envd 和输出摘要；装配不会启用监听器。
+固定模板启动时在自己的私有工作盘运行 `probe_workspace_tools`，以实机 CRIU check 和独立测试 OverlayFS 的 DeltaFS ioctl 验证配置。该回执只用于证明能力探测，仍须核对模板与宿主设备及实际监听器。原型核验的是 QEMU/KVM 使用的内核；候选 Firecracker 启动、裁剪配置、动态依赖封存和第二次干净装配需要各自原始回执。
+
 真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
 
 ## 第一阶段生命周期验收
