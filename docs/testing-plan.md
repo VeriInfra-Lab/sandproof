@@ -43,6 +43,47 @@
 实际隔离范围及 API 见[模块合同](module-contracts.md#单-vm-训练热分支1026开发候选)。
 
 
+## 训练分支持久检查点验收
+
+[场景选择与收据读回](../tests/system/training_checkpoint_acceptance.py) 使用原版 E2B SDK 2.51.0、
+2 GiB 内存及 10 GiB 盘。B 批覆盖原始和派生目标、选择失败与丢回包、N=1/2/4 历史派生、
+父机退出后冷恢复、删除依赖、真实 ENOSPC、部分启动和并存预算。C 批覆盖无活动分支和有活动
+分支的整机恢复、旧快照与删除或到期竞争，以及 Redis 和 SQLite 各自的提交前后四个独立故障。
+宿主异常重启在部署承诺该恢复能力时另行验收。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch B --plan
+bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch C --plan
+```
+
+加 `--case ID` 可选单项或重复选择同批多项。计划和读回入口可独立运行。正式执行还需批准
+候选的公开路由、中心 Redis、宿主 SQLite、真实来宾、精确 fault hook 和宿主监督接线。
+安装原 SDK、镜像与工具前核对候选及批准配置摘要。使用主控持有的隔离 KVM/部署租约；
+每次试次分配独立请求键及受管资源，保留真实关闭与租约释放记录。
+
+[内容负载](../tests/system/_training_checkpoint_workload.py) 在已登记的捕获范围运行原命令和
+文件调用。B 时计数与打开文件偏移均为 12、文件为 `twelve`；C 为 20、文件为 `twenty`。
+确认准备失败后，C 的原 PID、启动时钟和进程生成的 nonce 保持，下一步为 21。
+从 B 恢复的工作负载有原 nonce、计数及偏移，能走到 13，文件保持 `twelve`。
+有旧写流的试次另取原写者 PID 与启动时钟的退出读回，并核对旧授权明确拒绝和新代文件未污染。
+命令超时只代表未知。请求使用[公开操作查询](../tests/system/_training_checkpoint_routes.py)
+关联原键，重复请求必须保留原请求。物理材料读回按原检查点和 manifest 登记
+base/rootfs 摘要以及冻结层、CRIU 镜像的对象身份、摘要与字节数，可独立核对持久接管，
+大盘按宿主租约规则回收。资源观察逐项列出进程、VMM、cgroup、端口、槽位、卷、材料引用及
+中心额度；保留初始、活动及收尾观察。记录实际阶段纳秒和覆盖本次试次的内存、磁盘与写入样本。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch B \
+  --verify "$RECEIPT" --raw-evidence "$PRIVATE_EVIDENCE_DIR" \
+  --commit "$CANDIDATE_COMMIT" --tree "$CANDIDATE_TREE" \
+  --configuration-sha256 "$CONFIGURATION_SHA256" --inputs-sha256 "$INPUTS_SHA256"
+```
+
+C 批将 `--batch B` 改为 `--batch C`。私有目录包含 `public-http.json`、
+`e2b-sdk.json`、`center-redis.json`、`host-sqlite.json`、`linux-kvm.json`、
+`closeout.json`，由持有实际运行租约的监督者供应。读回核对摘要与结构，真实性由原监督
+回执和各源共同支持。合成读回测试、原型 SQLite 试验及已有热分支结果各自单独登记。
+
 ## 第一阶段生命周期验收
 
 以下 E1–E16 是第一阶段完成判据；各场景是否通过仅按 issue/PR 的精确版本证据判断，不把旧 S/DC/DK 或两题成绩迁记为通过。首次卸载后查询 Unloaded 的成功只覆盖这条有限链，不完成 E1 的恢复连续性或整个故障矩阵。原基础/兼容/晋升检查继续保留，后文旧 V1 描述是既有工程检查，不扩大第一阶段证明目标。每批记录同一源码、工具/FC/guest/镜像/CPU/内核/文件系统指纹、故障点、操作键、持久与物理轨迹及精确残留。
