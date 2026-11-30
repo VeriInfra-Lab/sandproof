@@ -32,6 +32,7 @@ def startup_workspace(checkpoint_id):
                 scope=cfg["scope"], max_plans=cfg["max_plans"], max_bytes=cfg["max_bytes"],
                 max_capture_history=cfg.get("max_capture_history"),
                 capture_scratch=None if scratch is None else (scratch["bytes"], scratch["inodes"]),
+                restore_resources=cfg.get("restore_resources"),
                 volume_sizes=registry.volume_sizes, current_source=registry.current_source,
                 capture_boundary=registry.capture_boundary, prove_continuity=registry.prove_continuity,
                 registry=registry)

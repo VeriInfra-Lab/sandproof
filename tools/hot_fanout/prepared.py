@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from .control import identifier
-from .linux import ENVD_SHA256, LinuxGuest
+from .linux import ENVD_SHA256, LinuxGuest, _write_control
 from .service import serve_from_checkpoint
 
 WORK = Path("/run/sandproof-hot-fanout")
@@ -15,6 +15,41 @@ CGROUP = Path("/sys/fs/cgroup/sandproof-hot-fanout")
 PORTS = range(31000, 31100)
 MOUNTINFO_LIMIT = 1024 * 1024
 LOGGER = logging.getLogger(__name__)
+
+def _configure_restore(restore, candidates, limits, native, envd):
+    from .checkpoint_fork import BranchListeners
+    from .checkpoint_restore_resources import RestoreCgroupBudget, RestoreResources
+    from .checkpoint_restore_routes import RestoreRoutes, RestoreSourceCredentials
+
+    restore.product_required = True
+    pool = candidates.cgroups
+    try:
+        if native is None or "memory" not in (pool.parent / "cgroup.controllers").read_text().split():
+            raise ValueError("protected Restore memory controller unavailable")
+        if "memory" not in (pool / "cgroup.controllers").read_text().split():
+            _write_control(pool.parent / "cgroup.subtree_control", b"+memory")
+        _write_control(pool / "memory.max", str(limits["pool_memory_bytes"]).encode())
+        if int((pool / "memory.max").read_text()) != limits["pool_memory_bytes"]:
+            raise OSError("protected Restore pool kernel limit changed")
+        if "memory" not in (pool / "cgroup.subtree_control").read_text().split():
+            _write_control(pool / "cgroup.subtree_control", b"+memory")
+        budget = RestoreCgroupBudget(pool, limits["candidate_memory_bytes"])
+        root = restore.owner.state.parent
+        resources = RestoreResources(restore, root / "restore-allocations", budget, limits["disk_bytes"])
+        credentials = RestoreSourceCredentials(restore.owner, restore.ingress)
+        listeners = BranchListeners(restore.backend, native, root / "restore-listeners", workspace_envd=envd)
+        routes = RestoreRoutes(restore, resources, restore.ingress, listeners, credentials.lookup, PORTS)
+    except (OSError, ValueError) as error:
+        LOGGER.warning("protected Restore resources unavailable (%s, errno=%s)",
+                       type(error).__name__, getattr(error, "errno", None))
+        return
+    restore.product = resources, routes, credentials
+
+    def limit(plan, scope):
+        if restore._load(plan) is not None:
+            resources.limit_candidate(plan, scope)
+
+    candidates.limit_candidate = limit
 
 
 def _workspace_capability(scratch, probe):
@@ -48,7 +83,8 @@ def _workspace_capability(scratch, probe):
 def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scope,
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
                        prove_continuity, registry=None, initial_checkpoint_id=None,
-                       max_capture_history=None, capture_scratch=None):
+                       max_capture_history=None, capture_scratch=None, restore_resources=None,
+                       native=None, historical_envd=None):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -113,8 +149,10 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
             yield owner, start_probe, wait_for_tools
         else:
             from .checkpoint_restore import RestoreGuest
-            yield (RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry),
-                   start_probe, wait_for_tools)
+            restore = RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry)
+            if restore_resources is not None:
+                _configure_restore(restore, candidates, restore_resources, native, historical_envd)
+            yield restore, start_probe, wait_for_tools
 
 
 def validate_frozen_mounts(lowers, mountinfo):
@@ -180,7 +218,8 @@ def serve_prepared_checkpoint(
     backend = LinuxGuest(WORK / "branches", CGROUP, lowers, envd,
                          default_user=default_user, default_workdir=default_workdir,
                          envd_sha256=envd_sha256)
-    context = nullcontext((None, None, None)) if workspace is None else prepared_workspace(**workspace)
+    context = (nullcontext((None, None, None)) if workspace is None else
+               prepared_workspace(**workspace, native=backend, historical_envd=historical_envd))
     with context as (checkpoint, start_probe, wait_for_tools):
         if historical_fork and checkpoint is not None:
             from .checkpoint_fork import BranchListeners, HistoricalForkGuest

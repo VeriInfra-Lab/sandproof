@@ -133,6 +133,8 @@ class RestoreGuest:
         self.owner = owner
         self.effects = LinuxRestoreEffects(source_lookup, candidate_lookup)
         self.ingress = ingress
+        self.product = None
+        self.product_required = False
         self.directory = owner.state / "restore"
         private_directory(self.directory)
         sync_directory(owner.state)
@@ -159,12 +161,22 @@ class RestoreGuest:
             return self.owner.import_materials(plan, *args)
 
     def dispatch(self, request):
+        from .checkpoint_restore_resources import OPERATIONS as RESOURCE_OPERATIONS
+        from .checkpoint_restore_routes import BIND_SOURCE, OBSERVE as OBSERVE_ROUTE
+
         with self.owner.requests:
             if self.owner.lock is None:
                 raise OSError("restore owner is closed")
             if type(request) is not dict or type(request.get("operation")) is not str:
                 raise ValueError("invalid restore request")
             action = request["operation"]
+            if action in RESOURCE_OPERATIONS | {OBSERVE_ROUTE, BIND_SOURCE}:
+                if self.product is None:
+                    raise ValueError("protected Restore resources are unavailable")
+                resources, routes, credentials = self.product
+                if action == BIND_SOURCE:
+                    return credentials.bind(request)
+                return (resources if action in RESOURCE_OPERATIONS else routes).dispatch(request)
             if self.ingress is not None and action in {REGISTER, OBSERVE}:
                 return self.ingress.dispatch(self.owner, request)
             if self.ingress is not None and action == "checkpoint_capture":
@@ -174,6 +186,8 @@ class RestoreGuest:
             if action == "checkpoint_bind_runtime" and self.has_pending_effects():
                 raise ValueError("restore source has pending effects")
             if action in _OPERATIONS:
+                if self.product_required and self.product is None:
+                    raise ValueError("protected Restore resources are unavailable")
                 return self._dispatch(action, request)
             if action in {"checkpoint_prepare", "checkpoint_discard", "checkpoint_observe"}:
                 if (request.keys() != {"operation", "version", "plan"}
@@ -214,6 +228,8 @@ class RestoreGuest:
         fields = {"operation", "version", "plan", "source", "process"}
         if action == _ACTIVATE:
             fields.add("prepared")
+            if self.product is not None:
+                fields.add("route")
         if request.keys() != fields or type(request["version"]) is not int or request["version"] != VERSION:
             raise ValueError("invalid restore request")
         plan = Plan.parse(request["plan"])
@@ -230,12 +246,17 @@ class RestoreGuest:
         if row is not None and any(row[k] != v for k, v in original.items()):
             raise ValueError("restore operation already binds another source")
         try:
+            route = request.get("route")
+            if action == _ACTIVATE and self.product is not None:
+                self.product[1].require_assignment(route, target)
+                if row is not None and "route" in row and row["route"] != route:
+                    raise ValueError("original Restore route assignment changed")
             if row is None:
                 if action != _FREEZE:
                     return dict(reply, status="unknown")
                 row = self._begin(plan, target, process, original)
             elif action != _OBSERVE:
-                row = self._advance(plan, target, process, row, action, request.get("prepared"))
+                row = self._advance(plan, target, process, row, action, request.get("prepared"), route)
             if self.ingress is not None and row["phase"] not in {"source_continuing", "source_exited"}:
                 if row["phase"] == "freezing" and action == _FREEZE:
                     self.ingress.fence(plan, target)
@@ -249,6 +270,12 @@ class RestoreGuest:
                     return dict(reply, status="unknown")
             if status == "unknown":
                 return dict(reply, status=status)
+            if self.product is not None and status in {"source_continuing", "source_exited"}:
+                resources = self.product[0]
+                if action in {_CONTINUE, _EXIT}:
+                    resources.release(plan)
+                if not resources.released(plan):
+                    return dict(reply, status="unknown")
             return dict(reply, status=status, receipt=self._receipt(row))
         except OSError:
             return dict(reply, status="unknown")
@@ -263,13 +290,16 @@ class RestoreGuest:
                     and other["phase"] not in {"source_continuing", "source_exited"}):
                 raise ValueError("original source is already held for restore")
         _, identity = self.effects.source_binding(target, worker)
+        if self.product is not None:
+            self.product[0].require_source(plan, original, identity)
+            self.product[2].lookup(target)
         if self.effects.source_state(target, worker, identity) not in _RUNNING:
             raise ValueError("source cannot be reversibly frozen")
         row = dict(original, phase="freezing", scope=identity)
         self._store(plan, row)
         return row
 
-    def _advance(self, plan, target, process, row, action, prepared):
+    def _advance(self, plan, target, process, row, action, prepared, route):
         phase = row["phase"]
         if action == _CONTINUE and phase == "discarding_candidate":
             original = self.owner._row(self.owner.state / (plan.operation_id + ".json"), plan)
@@ -284,8 +314,12 @@ class RestoreGuest:
                     or self.effects.candidate_state(plan, prepared) != "T"):
                 raise ValueError("original candidate is not privately prepared")
             row.update(phase="activating", prepared=prepared)
+            if route is not None:
+                row["route"] = route
         elif action == _EXIT and phase == "candidate_active":
-            if self.effects.candidate_state(plan, row["prepared"]) not in _RUNNING:
+            if (self.effects.candidate_state(plan, row["prepared"]) not in _RUNNING
+                    or (self.product is not None and not self.product[1].selected_ready(
+                        plan, row["prepared"], target))):
                 raise ValueError("original replacement is unavailable")
             row["phase"] = "exiting"
         elif not (
@@ -313,9 +347,18 @@ class RestoreGuest:
         if phase in {"activating", "candidate_active"}:
             if self.effects.source_state(target, process, row["scope"]) != "T":
                 return "unknown"
-            state = lambda: self.effects.candidate_state(plan, row["prepared"])
+            def state():
+                current = self.effects.candidate_state(plan, row["prepared"])
+                if (self.product is not None and current in _RUNNING
+                        and not self.product[1].selected_ready(plan, row["prepared"], target)):
+                    return "unknown"
+                return current
             done, initial = _RUNNING, {"T"}
-            dispatch = lambda: self.effects.candidate_signal(plan, row["prepared"])
+            if self.product is None:
+                dispatch = lambda: self.effects.candidate_signal(plan, row["prepared"])
+            else:
+                dispatch = lambda: self.product[1].install_selected(
+                    plan, row["prepared"], row["route"]["port"], row["route"]["access_token"])
         else:
             state = lambda: self.effects.source_state(target, process, row["scope"])
             done, initial, event = {

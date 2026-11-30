@@ -93,7 +93,8 @@ class WorkspaceRegistry:
         private_directory(self.state)
         required = {"scope", "max_plans", "max_bytes", "volume_bytes", "slots"}
         if (type(profile) is not dict
-                or not required <= profile.keys() <= required | {"max_capture_history", "capture_scratch"}
+                or not required <= profile.keys() <= required | {"max_capture_history", "capture_scratch",
+                                                                 "restore_resources"}
                 or type(profile["slots"]) is not list or not 1 <= len(profile["slots"]) <= 64):
             raise ValueError("invalid protected workspace profile")
         _public_id(profile["scope"])
@@ -106,6 +107,13 @@ class WorkspaceRegistry:
                 or type(scratch["bytes"]) is not int or not 1024**2 <= scratch["bytes"] <= profile["volume_bytes"]
                 or type(scratch["inodes"]) is not int or not 1 <= scratch["inodes"] <= 65536)):
             raise ValueError("invalid protected capture scratch budget")
+        restore = profile.get("restore_resources")
+        if "restore_resources" in profile and (type(restore) is not dict
+                or restore.keys() != {"pool_memory_bytes", "candidate_memory_bytes", "disk_bytes"}
+                or any(type(value) is not int or not 0 < value < 1 << 63 for value in restore.values())
+                or not restore["candidate_memory_bytes"] <= restore["pool_memory_bytes"]
+                or not restore["disk_bytes"] <= profile["max_bytes"]):
+            raise ValueError("invalid protected original Restore budget")
         self.profile = profile
         self.slots = {}
         self.entries = {}
