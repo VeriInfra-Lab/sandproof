@@ -263,6 +263,8 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
             NOW,
         )
         .unwrap();
+    assert_eq!(route(0), Err(PortError::NotFound));
+    assert_eq!(route(1), Err(PortError::NotFound));
 }
 
 #[test]

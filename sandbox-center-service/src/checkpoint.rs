@@ -1244,11 +1244,16 @@ fn conflicting_records(left: &CheckpointPlan, right: &CheckpointPlan) -> bool {
                 a == b
             }
             (Allocation::Fork { placement: a }, Allocation::Fork { placement: b }) => {
+                // Historical pairs already use the original BranchBatchLedger to
+                // fence each live port and allow reuse after its exact release.
+                let compare_ports = left.historical.is_none() || right.historical.is_none();
                 a.batch.batch == b.batch.batch
                     || a.targets.iter().any(|x| {
                         b.targets.iter().any(|y| {
                             x.sandbox == y.sandbox
-                                || (a.batch.parent == b.batch.parent && x.port == y.port)
+                                || (compare_ports
+                                    && a.batch.parent == b.batch.parent
+                                    && x.port == y.port)
                         })
                     })
             }
