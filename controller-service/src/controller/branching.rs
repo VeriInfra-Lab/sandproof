@@ -663,6 +663,49 @@ impl ControllerJournal {
         targets: &[BranchTarget],
         now_ms: i64,
     ) -> Result<(HostBranchParent, Option<HostBranchBatchPhase>), JournalError> {
+        let (parent, original) =
+            self.host_branch_control_record(identity, context, key, targets, now_ms)?;
+        Ok((parent, original.map(|record| record.phase)))
+    }
+
+    pub(crate) fn host_branch_release_recorded(
+        &self,
+        request: &crate::application::branching::BranchControlRequest,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+        now_ms: i64,
+    ) -> Result<bool, JournalError> {
+        use crate::application::branching::BranchControlAction;
+        let BranchControlAction::Release { branch } = &request.action else {
+            return Ok(false);
+        };
+        let (_, original) = self.host_branch_control_record(
+            &request.parent,
+            context,
+            key,
+            &request.targets,
+            now_ms,
+        )?;
+        let Some(original) = original else {
+            return Ok(false);
+        };
+        match branch {
+            Some(branch) => {
+                Ok(original.credentials[original.branch_index(branch)?].phase
+                    == BranchPhase::Released)
+            }
+            None => Ok(original.phase == HostBranchBatchPhase::Released),
+        }
+    }
+
+    fn host_branch_control_record(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+        targets: &[BranchTarget],
+        now_ms: i64,
+    ) -> Result<(HostBranchParent, Option<BatchRecord>), JournalError> {
         if !key.matches_parent(identity) {
             return Err(JournalError::Conflict);
         }
@@ -674,15 +717,13 @@ impl ControllerJournal {
         }
         let original = read_record(connection, &key.operation, limits)?;
         self.committed_world.check_identity(connection)?;
-        if let Some(original) = original {
+        if let Some(original) = &original {
             original.require_key(key, &parent)?;
             if original.targets != targets {
                 return Err(JournalError::Conflict);
             }
-            Ok((parent, Some(original.phase)))
-        } else {
-            Ok((parent, None))
         }
+        Ok((parent, original))
     }
 
     // The application holds the exact original native gate through this write.

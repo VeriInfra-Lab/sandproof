@@ -345,6 +345,7 @@ async fn native_branch_control_release_fences_before_exchange_and_waits_for_cens
 
     let mut fixture = fixture.restarted();
     assert!(!fixture.route_open(0) && !fixture.route_open(1));
+    assert_committed_release_replays_without_native_provider(&fixture).await;
     fixture.request.action = BranchControlAction::Observe {};
     fixture
         .exchange(|command| {
@@ -358,6 +359,37 @@ async fn native_branch_control_release_fences_before_exchange_and_waits_for_cens
         .unwrap();
     assert!(!fixture.route_open(0));
     fixture.assert_sibling_credential(&sibling_credential);
+}
+
+async fn assert_committed_release_replays_without_native_provider(fixture: &Fixture) {
+    assert_eq!(
+        fixture
+            .lifecycle
+            .drive_branch_control(
+                fixture.request.clone(),
+                fixture.context.clone(),
+                |_, _| panic!("a committed release must not reacquire its native provider"),
+                |(), _| panic!("a committed release must not consult the guest")
+            )
+            .await
+            .unwrap()
+            .status,
+        BranchControlStatus::Released {}
+    );
+    let mut changed = fixture.request.clone();
+    changed.targets[0].port = 31_007.try_into().unwrap();
+    assert_eq!(
+        fixture
+            .lifecycle
+            .drive_branch_control(
+                changed,
+                fixture.context.clone(),
+                |_, _| panic!("a changed original must not acquire a native provider"),
+                |(), _| panic!("a changed original must not consult the guest")
+            )
+            .await,
+        Err(sandproof_internal::ReceiveError::Unavailable)
+    );
 }
 
 async fn replay_fenced_release_after_restart(

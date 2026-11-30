@@ -4,6 +4,7 @@ use crate::{
     CenterApplication, HostPort, TemplateProvider,
     business::SharedBusinessAuthority,
     checkpoint::{Allocation, CheckpointPlan, CheckpointReceipt, HostDisposition},
+    checkpoint::{CheckpointRetirementHost, MaterialRetirement, MaterialRetirementReceipt},
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
@@ -11,6 +12,7 @@ use sandproof_protocol::{
         Action,
         host::{SaveAdoption, SaveDispatch, SaveIntent},
     },
+    internal::NodeIdentity,
     lifecycle::{LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION},
 };
 
@@ -140,8 +142,21 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
     }
 }
 
+impl CheckpointRetirementHost for crate::RegisteredHosts {
+    fn retire_material(
+        &self,
+        permit: &MaterialRetirement,
+    ) -> Result<Option<(NodeIdentity, MaterialRetirementReceipt)>, PortError> {
+        let client = self.client(&permit.host)?;
+        self.runtime
+            .block_on(client.checkpoint_retirement(permit))
+            .map(|receipt| receipt.map(|receipt| (client.node_identity().clone(), receipt)))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+}
+
 impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::RegisteredHosts, T> {
-    /// Advance one Save, historical Fork or Restore preparation in Redis ledger order.
+    /// Advance one pending Save, Fork, Restore, or physical retirement.
     ///
     /// # Errors
     /// Unknown work is left in the original ledger for observation.
@@ -167,7 +182,9 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::Regi
             let saves = authority.unfinished_checkpoint_saves()?;
             let forks = authority.unfinished_historical_forks()?;
             let restores = authority.pending_restore_preparations()?;
-            let count = saves.len() + forks.len() + restores.len();
+            let now = application.now()?;
+            let retirements = authority.pending_checkpoint_material_retirements(now)?;
+            let count = saves.len() + forks.len() + restores.len() + retirements.len();
             if count == 0 {
                 return Ok(());
             }
@@ -179,9 +196,15 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::Regi
             if let Some(fork) = forks.get(index) {
                 return application.drive_historical_fork(fork, &application.hosts);
             }
-            let (key, node) = &restores[index - forks.len()];
-            application
-                .drive_checkpoint_restore_preparation(node, key, &application.hosts)
+            let index = index - forks.len();
+            if let Some((key, node)) = restores.get(index) {
+                return application
+                    .drive_checkpoint_restore_preparation(node, key, &application.hosts)
+                    .map(|_| ());
+            }
+            let key = &retirements[index - restores.len()];
+            authority
+                .drive_checkpoint_material_retirement_for_save(key, now, &application.hosts)
                 .map(|_| ())
         })
         .await

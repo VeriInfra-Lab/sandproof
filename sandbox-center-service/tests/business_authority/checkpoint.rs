@@ -1501,6 +1501,12 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         authority.begin_checkpoint_material_retirement(&owner, &checkpoint, NOW),
         Err(PortError::Conflict)
     );
+    assert!(
+        authority
+            .pending_checkpoint_material_retirements(NOW)
+            .unwrap()
+            .is_empty()
+    );
     let released = journal
         .finish_checkpoint_reader(&material, &reader)
         .unwrap();
@@ -1548,6 +1554,11 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
             .unwrap()
             .material_reader_held
     );
+    let ready = vec![operation.clone()];
+    assert_eq!(
+        authority.pending_checkpoint_material_retirements(NOW).unwrap(),
+        ready
+    );
     {
         let adapter = JournalRetirement {
             journal: RefCell::new(&mut journal),
@@ -1557,10 +1568,14 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
             calls: Cell::new(0),
         };
         assert_eq!(
-            authority.drive_checkpoint_material_retirement(&owner, &checkpoint, NOW, &adapter),
+            authority.drive_checkpoint_material_retirement_for_save(&operation, NOW, &adapter),
             Err(PortError::OutcomeUnknown)
         );
     }
+    assert_eq!(
+        authority.pending_checkpoint_material_retirements(NOW).unwrap(),
+        ready
+    );
     assert_eq!(std::fs::read_dir(&material).unwrap().count(), 0);
     let (next, proposal, _) = save(&expected, 4, "next");
     assert_eq!(
@@ -1598,6 +1613,12 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
     assert_eq!(
         authority.confirm_checkpoint_reader_release(&adapter.node, &foreign),
         Err(PortError::Conflict)
+    );
+    assert!(
+        authority
+            .pending_checkpoint_material_retirements(NOW)
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(adapter.calls.get(), 1);
     assert!(

@@ -25,6 +25,7 @@ mod branching;
 mod cache;
 mod checkpoint_preparation;
 mod checkpoint_restore;
+mod checkpoint_retirement;
 mod data;
 mod lifecycle;
 mod status;

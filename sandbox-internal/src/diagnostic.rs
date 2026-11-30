@@ -62,6 +62,14 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         self.0.historical_prepare(call, context).await
     }
 
+    async fn checkpoint_retirement(
+        &self,
+        permit: crate::checkpoint_retirement::CheckpointMaterialRetirement,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<crate::checkpoint_retirement::CheckpointMaterialRetired>, ReceiveError> {
+        self.0.checkpoint_retirement(permit, context).await
+    }
+
     async fn checkpoint_save(
         &self,
         call: sandproof_protocol::checkpoint::host::SaveCall,

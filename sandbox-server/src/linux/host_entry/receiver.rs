@@ -178,6 +178,35 @@ impl LifecycleReceiver for RegisteredHost {
         self.receive_checkpoint_restore(call, context).await
     }
 
+    async fn checkpoint_retirement(
+        &self,
+        permit: sandproof_internal::checkpoint_retirement::CheckpointMaterialRetirement,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_internal::checkpoint_retirement::CheckpointMaterialRetired>,
+        ReceiveError,
+    > {
+        use sandproof_controller_service::application::ApplicationError;
+        let config = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                permit.saving_operation.owner.as_str()
+                    == config.isolated_validation.tenant.get().to_string()
+            })
+            .ok_or(ReceiveError::Unavailable)?;
+        self.facade
+            .lifecycle()
+            .retire_checkpoint_materials(context, config.root.clone(), permit)
+            .await
+            .map_err(|error| match error {
+                ApplicationError::Conflict
+                | ApplicationError::Invalid
+                | ApplicationError::NotFound => ReceiveError::Conflict,
+                _ => ReceiveError::Unavailable,
+            })
+    }
+
     async fn checkpoint_save(
         &self,
         call: sandproof_protocol::checkpoint::host::SaveCall,

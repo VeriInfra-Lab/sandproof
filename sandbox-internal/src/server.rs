@@ -3,6 +3,7 @@ use crate::cache::{
     CacheRequest,
 };
 use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
+use crate::checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement};
 use crate::status::{
     HostStatus, STATUS_PATH, STATUS_REQUEST_BYTES, STATUS_RESPONSE_BYTES, StatusReceiver,
     StatusRequest,
@@ -77,6 +78,16 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError>,
     > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    /// Only registered hosts with material storage can retire the original save.
+    fn checkpoint_retirement(
+        &self,
+        _permit: CheckpointMaterialRetirement,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<Option<CheckpointMaterialRetired>, ReceiveError>> + Send
+    {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
@@ -369,6 +380,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == BRANCH_CONTROL_PATH
             || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
+            || request.uri().path() == crate::checkpoint_retirement::PATH
             || request.uri().path() == crate::checkpoint_preparation::PATH
             || request.uri().path() == crate::checkpoint_restore::PATH
         {
@@ -402,6 +414,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 lifecycle::Call::SaveCheckpoint
             } else if request.uri().path() == crate::checkpoint_restore::PATH {
                 lifecycle::Call::RestoreCheckpoint
+            } else if request.uri().path() == crate::checkpoint_retirement::PATH {
+                lifecycle::Call::CheckpointRetirement
             } else if request.uri().path() == crate::checkpoint_preparation::PATH {
                 lifecycle::Call::CheckpointPreparation
             } else if request.uri().path() == BRANCH_CONTROL_PATH {

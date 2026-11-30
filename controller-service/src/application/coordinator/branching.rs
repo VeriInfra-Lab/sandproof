@@ -137,6 +137,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
         )))
     }
 
+    /// Replay an exact branch release previously committed after physical drain.
+    /// # Errors
+    /// A stale carrier, changed plan or uncertain journal supplies no receipt.
+    pub fn host_branch_release_recorded(
+        &self,
+        request: &BranchControlRequest,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+    ) -> Result<bool, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .host_branch_release_recorded(request, context, key, self.clock.now_ms()?)
+            .map_err(route_error)
+    }
+
     /// Read the independent original Prepare/Activate receipts after the
     /// provider could not establish the current guest control result.
     /// # Errors

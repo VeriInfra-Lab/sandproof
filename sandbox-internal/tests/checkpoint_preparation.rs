@@ -13,6 +13,7 @@ use sandproof_internal::{
         PreparationKind, PreparationPlan, PreparationReply, PreparationStatus,
     },
     checkpoint_restore::{RestorePreparationAction, RestorePreparationCall},
+    checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement},
     diagnostic::RejectTemplateCache,
     lifecycle::CenterPeerRegistration,
     template::{ValidationEvidence, ValidationReceiver, ValidationRequest},
@@ -222,6 +223,7 @@ struct State {
     saved: u8,
     restored: u8,
     forked: u8,
+    retirement: Option<CheckpointMaterialRetirement>,
 }
 
 struct Receiver(Arc<Mutex<State>>);
@@ -290,6 +292,30 @@ impl LifecycleReceiver for Receiver {
             reserved_bytes: NonZeroU64::new(1024).unwrap(),
             physical_parents,
         }))
+    }
+
+    async fn checkpoint_retirement(
+        &self,
+        permit: CheckpointMaterialRetirement,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<CheckpointMaterialRetired>, ReceiveError> {
+        assert_eq!(
+            context,
+            AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
+        );
+        let mut state = self.0.lock().unwrap();
+        if let Some(original) = &state.retirement {
+            if original != &permit {
+                return Err(ReceiveError::Conflict);
+            }
+            return Ok(Some(CheckpointMaterialRetired {
+                retirement: permit,
+                released_bytes: 1024,
+            }));
+        }
+        state.retirement = Some(permit);
+        // Lose the first result after committing the exact input.
+        Err(ReceiveError::Unavailable)
     }
 
     async fn checkpoint_preparation(
@@ -392,9 +418,19 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     let mut call = call();
     let save = save_call(&call);
     let (restore, fork) = followups(&save);
+    let retirement = CheckpointMaterialRetirement {
+        saving_operation: save.dispatch.intent.operation.clone(),
+        host: node(),
+        checkpoint: call.plan.checkpoint.clone(),
+        manifest: call.plan.manifest,
+        adoption: call.plan.adoption,
+        cutoff: sandproof_controller_service::CheckpointMaterialCutoff::Expired { at_ms: 10 },
+    };
     let foreign = client(&certificates.other);
     assert!(foreign.checkpoint_preparation(&call).await.is_err());
     assert!(foreign.checkpoint_save(&save).await.is_err());
+    assert!(foreign.checkpoint_retirement(&retirement).await.is_err());
+    assert!(state.lock().unwrap().retirement.is_none());
     assert_eq!(state.lock().unwrap().applied, 0);
     assert_eq!(state.lock().unwrap().saved, 0);
     assert!(foreign.checkpoint_restore(&restore).await.is_err());
@@ -467,6 +503,26 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
             (1, 1, 1, 1, 1)
         );
     }
+    assert_retirement_replays(&client, &retirement).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+async fn assert_retirement_replays(client: &InternalClient, permit: &CheckpointMaterialRetirement) {
+    let mut wrong_node = permit.clone();
+    wrong_node.host.node_id = "host-b".try_into().unwrap();
+    assert!(matches!(
+        client.checkpoint_retirement(&wrong_node).await,
+        Err(TransportError::Rejected)
+    ));
+    assert!(client.checkpoint_retirement(permit).await.is_err());
+    let mut changed = permit.clone();
+    changed.adoption = digest(99);
+    assert!(matches!(
+        client.checkpoint_retirement(&changed).await,
+        Err(TransportError::Rejected)
+    ));
+    let receipt = client.checkpoint_retirement(permit).await.unwrap().unwrap();
+    assert_eq!(&receipt.retirement, permit);
+    assert_eq!(receipt.released_bytes, 1024);
 }
