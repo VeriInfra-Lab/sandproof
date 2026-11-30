@@ -32,7 +32,9 @@
           "kind": "session",
           "target_id": "training",
           "generation": 3
-        }
+        },
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       }
     },
     "reply": {
@@ -48,7 +50,9 @@
           "kind": "session",
           "target_id": "training",
           "generation": 3
-        }
+        },
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       },
       "status": "captured",
       "receipt": {
@@ -59,10 +63,85 @@
           "pid_namespace": 4026532000
         },
         "checkpoint_id": "save-b",
-        "images": "/run/example/capture/op-save/images",
-        "file_layers": [
-          "/run/example/upper",
-          "/run/example/base"
+        "files": [
+          {
+            "name": "process",
+            "kind": "process_image",
+            "bytes": 12,
+            "sha256": [
+              142,
+              124,
+              236,
+              120,
+              134,
+              116,
+              52,
+              217,
+              51,
+              9,
+              117,
+              141,
+              150,
+              56,
+              251,
+              89,
+              212,
+              233,
+              148,
+              79,
+              30,
+              218,
+              135,
+              217,
+              167,
+              6,
+              35,
+              176,
+              174,
+              106,
+              210,
+              67
+            ]
+          },
+          {
+            "name": "layer-00",
+            "kind": "file_layer",
+            "bytes": 15,
+            "sha256": [
+              133,
+              229,
+              248,
+              135,
+              20,
+              69,
+              237,
+              71,
+              181,
+              127,
+              2,
+              95,
+              191,
+              174,
+              155,
+              110,
+              111,
+              113,
+              185,
+              66,
+              168,
+              95,
+              51,
+              173,
+              76,
+              3,
+              17,
+              128,
+              170,
+              171,
+              71,
+              34
+            ]
+          }
         ]
       }
     }
@@ -84,7 +163,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       }
     },
     "reply": {
@@ -102,7 +183,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       },
       "status": "prepared",
       "receipt": {
@@ -133,7 +216,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       }
     },
     "reply": {
@@ -151,7 +236,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       },
       "status": "prepared",
       "receipt": {
@@ -182,7 +269,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       }
     },
     "reply": {
@@ -200,7 +289,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       },
       "status": "discarded"
     }
@@ -222,7 +313,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       }
     },
     "reply": {
@@ -240,7 +333,9 @@
           "generation": 4
         },
         "candidate_id": "candidate-b",
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scope": "workspace",
+        "max_material_bytes": 8388608
       },
       "status": "discarded"
     }

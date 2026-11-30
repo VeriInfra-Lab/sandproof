@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from tools.build_workspace_checkpoint_guest import LOCK, _manifest
-from tools.hot_fanout.checkpoint import CheckpointGuest
+from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout.service import _dispatch
 
 SAMPLES = json.loads((Path(__file__).parent / "fixtures/checkpoint_guest_v1.json").read_bytes())
@@ -31,6 +31,9 @@ class Effects:
         if self.lost_reply:
             raise OSError("response lost after effect")
 
+    def import_materials(self, *_):
+        pass
+
     def observe(self, plan):
         return self.effects.get(plan.operation_id)
 
@@ -51,6 +54,10 @@ class CheckpointGuestTests(unittest.TestCase):
     def owner(self, generation=9, max_plans=8):
         return CheckpointGuest(self.state, "vm-c", generation, self.backend, max_plans=max_plans)
 
+    @staticmethod
+    def import_prepare(owner):
+        owner.import_materials(Plan.parse(SAMPLES[2]["request"]["plan"]), b"", {}, {}, ())
+
     def test_wire_examples_and_legacy_dispatch(self):
         class Legacy:
             def probe(self):
@@ -58,6 +65,8 @@ class CheckpointGuestTests(unittest.TestCase):
 
         with self.owner() as owner:
             for case in SAMPLES:
+                if case is SAMPLES[2]:
+                    self.import_prepare(owner)
                 self.assertEqual(_dispatch(Legacy(), case["request"], owner), case["reply"])
             self.assertEqual(_dispatch(Legacy(), {"operation": "probe"}, owner),
                              {"status": "checkpoint_ready"})
@@ -68,6 +77,7 @@ class CheckpointGuestTests(unittest.TestCase):
         self.backend.lost_reply = True
         prepare = SAMPLES[2]
         with self.owner() as owner:
+            self.import_prepare(owner)
             self.assertEqual(owner.dispatch(prepare["request"])["status"], "unknown")
         with self.owner() as owner:
             self.assertEqual(owner.dispatch(SAMPLES[3]["request"]), prepare["reply"])
@@ -98,6 +108,7 @@ class CheckpointGuestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 owner.dispatch(request)
             self.assertEqual(self.backend.executions, [])
+            self.import_prepare(owner)
             owner.dispatch(SAMPLES[2]["request"])
             request = copy.deepcopy(SAMPLES[2]["request"])
             request["plan"]["target"]["generation"] += 1
@@ -109,6 +120,12 @@ class CheckpointGuestTests(unittest.TestCase):
     def test_absence_and_unavailable_are_distinct_from_success(self):
         with self.owner() as owner:
             self.assertEqual(owner.dispatch(SAMPLES[3]["request"])["status"], "unknown")
+            self.assertEqual(owner.dispatch(SAMPLES[2]["request"])["status"], "unknown")
+            self.backend.ready = False
+            with self.assertRaises(ValueError):
+                self.import_prepare(owner)
+            self.backend.ready = True
+            self.import_prepare(owner)
             self.backend.ready = False
             self.assertEqual(owner.dispatch(SAMPLES[0]["request"])["status"], "unavailable")
             self.assertEqual(owner.dispatch(SAMPLES[2]["request"])["status"], "unavailable")
@@ -121,10 +138,10 @@ class CheckpointGuestTests(unittest.TestCase):
         with self.owner(max_plans=1) as owner:
             owner.dispatch(SAMPLES[4]["request"])
             with self.assertRaises(ValueError):
-                owner.dispatch(request)
+                owner.import_materials(Plan.parse(request["plan"]), b"", {}, {}, ())
             request["plan"]["candidate_id"] = "other-candidate"
             with self.assertRaises(ValueError):
-                owner.dispatch(request)
+                owner.import_materials(Plan.parse(request["plan"]), b"", {}, {}, ())
         self.assertEqual(self.backend.executions, [])
 
 
