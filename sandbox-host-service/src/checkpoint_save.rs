@@ -13,10 +13,10 @@ use sandproof_protocol::{
         Action, TargetId,
         host::{SaveAdoption, SaveDispatch},
     },
-    lifecycle::{AuthenticatedCenterContext, ContentDigest, IncarnationId},
+    lifecycle::{AuthenticatedCenterContext, ContentDigest},
 };
 use serde_json::{Value, json};
-use std::{io::Read, path::PathBuf};
+use std::{io::Read, num::NonZeroU64, path::PathBuf};
 
 /// Supplied only by trusted host template registration and boot identity.
 pub struct CheckpointGuestBinding {
@@ -25,7 +25,7 @@ pub struct CheckpointGuestBinding {
     pub template: ContentDigest,
     pub tool: ContentDigest,
     pub runtime: ResourceId,
-    pub generation: IncarnationId,
+    pub generation: NonZeroU64,
 }
 
 pub trait CheckpointGuestPort: Send + 'static {

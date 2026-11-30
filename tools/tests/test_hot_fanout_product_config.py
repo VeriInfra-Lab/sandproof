@@ -10,6 +10,7 @@ import unittest
 MODULE = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tests/system/_hot_fanout_config.py"))
 descriptor_digest = MODULE["descriptor_digest"]
 protected_configs = MODULE["protected_configs"]
+protected_checkpoint_save = MODULE["protected_checkpoint_save"]
 
 
 class HotFanoutProductConfigTests(unittest.TestCase):
@@ -80,3 +81,36 @@ class HotFanoutProductConfigTests(unittest.TestCase):
             protected_configs(self.center, [self.host], self.receipt)
         self.assertNotIn("branching", self.center)
         self.assertNotIn("hot_fanout", self.host["native"])
+
+    def checkpoint_policy(self):
+        self.center.update(deployment_id="gate-a", bind="127.0.0.1:3000",
+                           credentials=[{"tenant": 1}], tenants=[{"tenant": "1"}])
+        self.host["inbox"] = {"node": {"deployment_id": "gate-a"}}
+        protected_configs(self.center, [self.host], self.receipt)
+        return dict(scope="workspace", storage_bytes=100, max_bytes=120,
+                    limits={"max_storage_bytes_per_owner": 200}, root="/private/materials",
+                    tool_sha256="ab" * 32, max_checkpoints=3, stream_timeout_ms=1000)
+
+    def test_save_uses_the_original_global_and_host_local_pins(self):
+        protected_checkpoint_save(self.center, [self.host], self.checkpoint_policy())
+        center = self.center["checkpoint_save"]
+        host = self.host["checkpoint_save"]
+        self.assertEqual(center["isolated_validation"], host["isolated_validation"])
+        self.assertEqual(center["isolated_validation"]["descriptor_digest"], list(descriptor_digest(self.staged)))
+        self.assertEqual(host["local_descriptor_digest"], self.host["native"]["hot_fanout"]["template"]["descriptor_digest"])
+        self.assertNotEqual(host["template"], host["local_descriptor_digest"])
+        self.assertEqual(host["tool"], [0xAB] * 32)
+        self.assertEqual(host["native_pin"], "warm0")
+        self.assertNotIn("runtime", host)
+
+    def test_save_refuses_a_foreign_host_or_non_loopback_listener(self):
+        policy = self.checkpoint_policy()
+        self.host["inbox"]["node"]["deployment_id"] = "foreign"
+        with self.assertRaises(ValueError):
+            protected_checkpoint_save(self.center, [self.host], policy)
+        self.host["inbox"]["node"]["deployment_id"] = "gate-a"
+        self.center["bind"] = "0.0.0.0:3000"
+        with self.assertRaises(ValueError):
+            protected_checkpoint_save(self.center, [self.host], policy)
+        self.assertNotIn("checkpoint_save", self.center)
+        self.assertNotIn("checkpoint_save", self.host)

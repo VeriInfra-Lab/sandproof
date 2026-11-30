@@ -78,7 +78,6 @@ impl LifecycleReceiver for RegisteredHost {
             })
             .cloned()
             .ok_or(ReceiveError::Unavailable)?;
-        let generation = call.dispatch.parent.incarnation;
         self.facade
             .lifecycle()
             .drive_checkpoint_capture(
@@ -88,6 +87,8 @@ impl LifecycleReceiver for RegisteredHost {
                 call.observe,
                 config.isolated_validation.descriptor_digest,
                 move |host, parent| {
+                    use sandproof_controller_service::application::ApplicationError;
+
                     let control = host
                         .prepare_branch_control(
                             parent.sandbox(),
@@ -96,15 +97,21 @@ impl LifecycleReceiver for RegisteredHost {
                             &config.native_pin,
                             1,
                         )?
-                        .ok_or(
-                            sandproof_controller_service::application::ApplicationError::Conflict,
-                        )?;
+                        .ok_or(ApplicationError::Conflict)?;
+                    let runtime = control
+                        .runtime_id()
+                        .try_into()
+                        .map_err(|_| ApplicationError::Conflict)?;
+                    let generation = parent
+                        .generation()
+                        .try_into()
+                        .map_err(|_| ApplicationError::Conflict)?;
                     let guest = NativeSaveGuest(
                         control,
                         std::time::Duration::from_millis(config.stream_timeout_ms.get()),
                     );
                     if !call.observe {
-                        guest.require_checkpoint_probe(&config.runtime, generation)?;
+                        guest.require_checkpoint_probe(&runtime, generation)?;
                     }
                     Ok((
                         guest,
@@ -113,7 +120,7 @@ impl LifecycleReceiver for RegisteredHost {
                             scope: config.scope,
                             template: config.template,
                             tool: config.tool,
-                            runtime: config.runtime,
+                            runtime,
                             generation,
                         },
                     ))
@@ -255,7 +262,7 @@ impl NativeSaveGuest {
     fn require_checkpoint_probe(
         &self,
         runtime_id: &sandproof_protocol::ResourceId,
-        generation: sandproof_protocol::lifecycle::IncarnationId,
+        generation: std::num::NonZeroU64,
     ) -> Result<(), sandproof_controller_service::application::ApplicationError> {
         use sandproof_controller_service::application::ApplicationError;
         use sandproof_host_service::CheckpointGuestPort;

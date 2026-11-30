@@ -31,7 +31,6 @@ pub(super) struct CheckpointSaveFile {
     pub scope: sandproof_protocol::ResourceId,
     pub template: sandproof_protocol::lifecycle::ContentDigest,
     pub tool: sandproof_protocol::lifecycle::ContentDigest,
-    pub runtime: sandproof_protocol::ResourceId,
     pub native_pin: sandproof_protocol::ResourceId,
     pub local_descriptor_digest: sandproof_protocol::lifecycle::ContentDigest,
     pub max_checkpoints: std::num::NonZeroU32,

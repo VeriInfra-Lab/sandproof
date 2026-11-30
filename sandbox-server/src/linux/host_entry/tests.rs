@@ -319,7 +319,6 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
         "scope": "workspace",
         "template": vec![1; 32],
         "tool": vec![2; 32],
-        "runtime": "vm-runtime",
         "native_pin": "startup",
         "local_descriptor_digest": vec![9; 32],
         "max_checkpoints": 8,

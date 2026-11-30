@@ -15,6 +15,12 @@ pub struct NativeBranchControl {
 }
 
 impl NativeBranchControl {
+    /// Original runtime resource ID used to resolve this VMM's private socket.
+    #[must_use]
+    pub fn runtime_id(&self) -> &str {
+        &self.vm
+    }
+
     /// Connect a material export or import to the original protected VMM.
     ///
     /// # Errors

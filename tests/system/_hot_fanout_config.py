@@ -11,6 +11,7 @@ _require_assertions()
 from copy import deepcopy
 import hashlib
 import json
+from ipaddress import ip_address
 from pathlib import Path
 import re
 
@@ -86,3 +87,41 @@ def protected_configs(center, hosts, receipt):
         "limits": {"max_batches": max_batches, "max_branches_per_vm": max_branches, "first_port": 31000},
         "template_revisions": [revision],
     }
+
+
+def protected_checkpoint_save(center, hosts, policy):
+    """Project the Gate A grant into the existing protected deployment files."""
+    [host] = hosts
+    [staged] = center["templates"]["templates"]
+    [registration] = center["template_registrations"]
+    [credential] = center["credentials"]
+    [budget] = center["tenants"]
+    deployment = center["deployment_id"]
+    host_node = host["inbox"]["node"]
+    if (staged["owner"] != 1 or credential["tenant"] != 1 or budget["tenant"] != "1"
+            or host_node["deployment_id"] != deployment
+            or not ip_address(center["bind"].rsplit(":", 1)[0].strip("[]")).is_loopback
+            or "checkpoint_save" in center or "checkpoint_save" in host):
+        raise ValueError("checkpoint validation requires one fresh isolated deployment")
+    pin = host["native"]["hot_fanout"]["template"]
+    [revision] = center["branching"]["template_revisions"]
+    if registration["revision"] != revision or registration["template_id"] != staged["template_id"]:
+        raise ValueError("checkpoint template differs from the registered startup template")
+    expected_fields = {"scope", "storage_bytes", "limits", "root", "tool_sha256",
+                       "max_checkpoints", "max_bytes", "stream_timeout_ms"}
+    if (set(policy) != expected_fields
+            or not Path(policy["root"]).is_absolute()
+            or re.fullmatch(r"[0-9a-f]{64}", policy["tool_sha256"]) is None
+            or not 0 < policy["storage_bytes"] <= min(
+                policy["max_bytes"], policy["limits"]["max_storage_bytes_per_owner"])):
+        raise ValueError("invalid protected checkpoint material policy")
+    digest = list(descriptor_digest(staged))
+    validation = dict(deployment=deployment, tenant=1, descriptor_digest=digest)
+    center["checkpoint_save"] = dict(revision=revision, scope=policy["scope"],
+        storage_bytes=policy["storage_bytes"], limits=deepcopy(policy["limits"]),
+        isolated_validation=validation)
+    host["checkpoint_save"] = dict(revision=revision, scope=policy["scope"], root=str(policy["root"]),
+        template=digest, tool=list(bytes.fromhex(policy["tool_sha256"])),
+        native_pin=pin["checkpoint_id"], local_descriptor_digest=pin["descriptor_digest"],
+        max_checkpoints=policy["max_checkpoints"], max_bytes=policy["max_bytes"],
+        stream_timeout_ms=policy["stream_timeout_ms"], isolated_validation=deepcopy(validation))

@@ -65,9 +65,12 @@
 摘要使用已登记的完整 `TemplateBinding::canonical_digest()`。中心模板绑定的 `owner` 使用该租户，
 部署只登记该租户的凭证和预算。宿主 `checkpoint_save.local_descriptor_digest` 与
 `native.hot_fanout.template.descriptor_digest` 使用同一份本地缓存路径及本地 owner 投影的摘要，
-并令启动检查点 ID 与 `checkpoint_save.native_pin` 相等。复用
-[受保护模板配置入口](../tests/system/_hot_fanout_config.py)计算投影。先从同一来宾读回原启动探测，再确认
-`checkpoint_probe` 报告实际 `runtime_id`、原运行代和 `available`，随后才初派保存。
+并令启动检查点 ID 与 `checkpoint_save.native_pin` 相等。现有隔离
+[部署装配](../tests/system/_runtime_services.py)以 `hot_fanout` 接收已封存的最终启动镜像回执，
+以 `checkpoint_save` 接收 scope、材料根、工具清单摘要和两端预算。
+[模板配置投影](../tests/system/_hot_fanout_config.py)在原部署配置封存前填充两端配置。
+同一 VMM 先完成原启动探测；首次保存的 `checkpoint_probe` 使用原 VMM ID、本地运行代与
+`available`，中心 incarnation 与目标代按原计划分别核对。
 该配置只用于一次独立租约，产品凭证与批准另行登记。
 来宾字节和宿主传输由组件夹具提供；SDK 跨层文件边界及真实冷恢复按下面的产品路径取证。
 

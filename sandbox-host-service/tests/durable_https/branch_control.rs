@@ -907,6 +907,7 @@ mod checkpoint_save {
             let call = self.0.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_slice(request).unwrap();
             assert_eq!(request["plan"]["max_material_bytes"], 128);
+            assert_eq!(request["plan"]["generation"], 1);
             if call == 0 {
                 assert_eq!(request["operation"], "checkpoint_capture");
                 return Err(ApplicationError::OutcomeUnknown);
@@ -986,7 +987,7 @@ mod checkpoint_save {
     + Send
     + 'static {
         move |_: &local::TestHost,
-              _: &sandproof_controller_service::application::HostBranchParent| {
+              parent: &sandproof_controller_service::application::HostBranchParent| {
             Ok((
                 Guest(invoke),
                 CheckpointGuestBinding {
@@ -995,7 +996,7 @@ mod checkpoint_save {
                     template: ContentDigest::from_sha256([1; 32]),
                     tool: ContentDigest::from_sha256([2; 32]),
                     runtime: "vm-runtime".try_into().unwrap(),
-                    generation: 1.try_into().unwrap(),
+                    generation: parent.generation().try_into().unwrap(),
                 },
             ))
         }
@@ -1027,6 +1028,7 @@ mod checkpoint_save {
         let fixture = Fixture::new().await;
         let root = material_root(&fixture);
         let dispatch = dispatch(&fixture);
+        assert_ne!(dispatch.parent.incarnation.get(), 1);
         let calls = Arc::new(AtomicUsize::new(0));
         let digest = ContentDigest::from_sha256(local::template().digest);
         let wrong_template = fixture
