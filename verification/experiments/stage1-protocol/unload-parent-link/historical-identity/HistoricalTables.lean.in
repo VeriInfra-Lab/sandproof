@@ -1,0 +1,93 @@
+import HistoricalActivation
+import SandboxModel.Lifecycle.Protocol.SourceOrigin.WitnessSupport
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+open sandbox_controller_core
+
+/-- Reuse the finite Store loop at its one immutable lookup key. -/
+private theorem get_at_key [DecidableEq K] (eq : core.cmp.PartialEq K K) (rows : store.Store K V)
+    (key : K) (compares : ∀ stored, eq.eq stored key = .ok (decide (stored = key))) :
+    store.Store.get eq rows key = .ok (Foundations.tableLookup key rows.entries.val) := by
+  let lawful : core.cmp.PartialEq K K := { eq := fun l r => .ok (decide (l = r)) }
+  have step (index : Usize) : store.Store.get_loop.body eq rows key index =
+      store.Store.get_loop.body lawful rows key index := by
+    unfold store.Store.get_loop.body
+    simp only [core.cmp.impls.PartialEqShared.eq, compares, lawful]
+  have same : store.Store.get eq rows key = store.Store.get lawful rows key := by
+    unfold store.Store.get store.Store.get_loop
+    simp only [step]
+  rw [same, WitnessSupport.get_agrees]
+  exact Foundations.LoopCallbacks.original_get_refines lawful (by intro _ _; rfl) _ key
+
+private theorem copy_agrees (eq : core.cmp.PartialEq K K) (copy : core.marker.Copy V)
+    (rows : store.Store K V) (key : K) :
+    store.Store.get_copy eq copy rows key = store.Store.get eq rows key := by
+  unfold store.Store.get_copy store.Store.get_copy_loop store.Store.get store.Store.get_loop
+  have step (index : Usize) : store.Store.get_copy_loop.body eq rows key index =
+      store.Store.get_loop.body eq rows key index := rfl
+  simp only [step]
+
+private theorem command_eq (stored : model.Command) (i : Identity) :
+    model.Command.Insts.CoreCmpPartialEqCommand.eq stored (activation i) =
+      .ok (by classical exact decide (stored = activation i)) := by
+  classical
+  cases stored <;>
+    simp [model.Command.Insts.CoreCmpPartialEqCommand.eq, model.Command.read_discriminant, activation,
+      ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
+      core.cmp.impls.PartialEqU64.eq, lift]
+  split_ifs <;> simp_all
+
+private theorem logical_eq (stored : model.LogicalEffectId) (i : Identity) :
+    model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq stored ⟨activation i⟩ =
+      .ok (by classical exact decide (stored = ⟨activation i⟩)) := by
+  classical
+  cases stored
+  simp [model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq, command_eq]
+
+private theorem effect_eq (stored : model.EffectId) (i : Identity) (n : U64) :
+    model.EffectId.Insts.CoreCmpPartialEqEffectId.eq stored ⟨⟨activation i⟩, n⟩ =
+      .ok (by classical exact decide (stored = ⟨⟨activation i⟩, n⟩)) := by
+  classical
+  cases stored
+  simp [model.EffectId.Insts.CoreCmpPartialEqEffectId.eq, logical_eq]
+  split_ifs <;> simp_all
+
+theorem logical_contents (w : World) (i : Identity) :
+    logicalAt w i = .ok (by classical exact Foundations.tableLookup ⟨activation i⟩ w.logical_effects.entries.val) := by
+  classical
+  unfold logicalAt
+  rw [copy_agrees]
+  exact get_at_key _ _ _ (fun k => logical_eq k i)
+
+theorem effect_contents (w : World) (i : Identity) (n : U64) :
+    effectAt w i n = .ok (by classical exact Foundations.tableLookup ⟨⟨activation i⟩, n⟩ w.effects.entries.val) := by
+  classical
+  exact get_at_key _ _ _ (fun k => effect_eq k i n)
+
+/-- Both effect-table lookups on this activation return a value for every finite World. -/
+theorem activation_total (w : World) (i : Identity) :
+    ∃ observed, effect.effect_succeeded_check w (activation i) = .ok observed := by
+  classical
+  have clone : model.Command.Insts.CoreCloneClone.clone (activation i) = .ok (activation i) := by
+    simp [activation, model.Command.Insts.CoreCloneClone.clone, ids.SandboxId.Insts.CoreCloneClone.clone,
+      ids.VmId.Insts.CoreCloneClone.clone, core.clone.impls.CloneU64.clone, lift]
+  unfold effect.effect_succeeded_check
+  simp only [clone, bind_tc_ok]
+  change ∃ _, (logicalAt w i >>= _) = _
+  rw [logical_contents]
+  simp only [bind_tc_ok]
+  cases Foundations.tableLookup (⟨activation i⟩ : model.LogicalEffectId) w.logical_effects.entries.val <;>
+    simp only [bind_tc_ok] <;> (change ∃ _, (effectAt w i _ >>= _) = _; rw [effect_contents])
+  all_goals
+    simp only [bind_tc_ok]
+    split <;> try exact ⟨_, rfl⟩
+    split <;> try exact ⟨_, rfl⟩
+    split <;> exact ⟨_, rfl⟩
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.logical_contents
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.effect_contents
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.activation_total

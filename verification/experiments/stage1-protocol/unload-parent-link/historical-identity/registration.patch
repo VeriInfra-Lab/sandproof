@@ -1,0 +1,179 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -393,8 +393,8 @@
+ CRATE_CASES = ('schema-leaves', 'envelope-schema', 'envelope-bytes', 'json-wire')
+ NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 707
+-AUDIT_DECLARATION_COUNT = 3027
++AUDIT_TEMPLATE_COUNT = 716
++AUDIT_DECLARATION_COUNT = 3045
+
+
+ def native_labels(profile='full'):
+--- a/verification/experiments/stage1-protocol/unload_audits.py
++++ b/verification/experiments/stage1-protocol/unload_audits.py
+@@ -15,7 +15,11 @@
+                 'completion-correct', 'completion-ignore-status', 'shared-completion-correct', 'shared-completion-ignore-status',
+                 'record-completion-correct', 'record-completion-ignore-status',
+                 'ledger-result-correct', 'ledger-result-ignore-status',
+-                'continued-history-correct', 'continued-history-ignore-status')
++                'continued-history-correct', 'continued-history-ignore-status',
++                'historical-identity-correct', 'historical-identity-same-operation')
++HISTORICAL_IDENTITY = {
++    'historical-identity/' + name for name in ('HistoricalSpec', 'HistoricalActivation', 'HistoricalTables', 'HistoricalCase')
++}
+ CONTINUED_HISTORY = {
+     'continued-history/' + name for name in
+     ('PendingIdentity', 'PendingContinued', 'HistorySnapshot', 'HistoryParentPort', 'PendingParentCase')
+@@ -42,6 +46,10 @@
+     'ledger-result-ignore-status': LEDGER_RESULT | {'ledger-result/LedgerWrong'},
+     'continued-history-correct': CONTINUED_HISTORY | {'continued-history/HistoryParentCorrect'},
+     'continued-history-ignore-status': CONTINUED_HISTORY | {'continued-history/HistoryParentWrong'},
++    'historical-identity-correct': HISTORICAL_IDENTITY | {
++        'historical-identity/' + name for name in
++        ('HistoricalGuard', 'HistoricalPlans', 'HistoricalTotal', 'HistoricalParent', 'HistoricalWitness')},
++    'historical-identity-same-operation': HISTORICAL_IDENTITY | {'historical-identity/HistoricalWrong'},
+     'begin': {'started-transaction/UnloadStartedTransaction', 'world-begin/UnloadWorldBegin'},
+     'prefix': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontier'},
+     'prefix-reordered': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontierReordered'},
+--- a/verification/experiments/stage1-protocol/test_registered.py
++++ b/verification/experiments/stage1-protocol/test_registered.py
+@@ -644,7 +644,8 @@
+             'shared-completion-correct', 'shared-completion-ignore-status',
+             'record-completion-correct', 'record-completion-ignore-status',
+             'ledger-result-correct', 'ledger-result-ignore-status',
+-            'continued-history-correct', 'continued-history-ignore-status'])
++            'continued-history-correct', 'continued-history-ignore-status',
++            'historical-identity-correct', 'historical-identity-same-operation'])
+
+     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
+         with tempfile.TemporaryDirectory() as directory:
+--- a/verification/experiments/stage1-protocol/unload_parent_transaction.py
++++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+@@ -72,6 +72,8 @@
+             raise ValueError('parent transaction native input differs: ' + name)
+     pending = load(PACKAGE/'continued-history/native.py')
+     result['pending_history'] = pending.run(project, output/'pending-history-native', result)
++    recovery = load(PACKAGE/'historical-identity/native.py')
++    result['historical_identity'] = recovery.run(project, output/'historical-identity-native', result)
+     business = project / probe_prepare_iterators.prepare.SOURCE
+     original = business.read_text()
+     prefix = probe_prepare_iterators.rewrite(original, 'json-boundary')
+@@ -298,6 +300,26 @@
+         checked = json.loads((folder/'physical/checked.json').read_bytes())
+         result['commands'].extend(checked['commands'])
+         result['cases'][case] = dict(checked['actual'], complete=True)
++    recovery = load(PACKAGE/'historical-identity/native.py')
++    command(result, env, ROOT, captures, 'historical-identity-input-regressions',
++            [sys.executable, PACKAGE/'historical-identity/test_inputs.py'])
++    history_sources = {}
++    for variant in ('correct', 'same-operation'):
++        case = 'historical-identity-' + variant
++        folder = output/case
++        parent_args = (['--parent', revisions['parent'], '--native', captures/'completion-correct']
++                       if variant == 'correct' else [])
++        command(result, env, ROOT, captures, case + '-check', [sys.executable,
++            PACKAGE/'historical-identity/check.py', '--variant', variant, '--output', folder,
++            '--packages', packages, '--lean-mcp', mcp, '--tools', tools, *parent_args])
++        admission = json.loads((folder/'result.json').read_bytes())
++        if admission.get('complete') is not True or admission['variant'] != variant:
++            raise ValueError('incomplete historical reader capture: ' + variant)
++        history_sources[variant] = admission['rust']
++        checked = json.loads((folder/'physical/checked.json').read_bytes())
++        result['commands'].extend(admission['commands'] + checked['commands'])
++        result['cases'][case] = dict(checked['actual'], complete=True)
++    recovery.validate(receipt['historical_identity'], history_sources)
+     check_parent_audits(ROOT, result, output)
+
+
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2785,3 +2785,9 @@
+ 取得事务连接后，原 continuation 读取器在 SQLite 调用前返回空值，父调用返回
+ UnresolvedAction，跳过最终观察编码。Pending Create 的同一合同在真实忽略状态版上被反驳。
+ [条件、提供方和物理检查入口](../verification/experiments/stage1-protocol/unload-parent-link/continued-history/README.md)。
++
++### #635 · 首次 Unload 的失败 Pause 历史恢复
++
++真实解码值上的历史身份精确对应当前失败 Pause、来源计划、完整账本操作及本次激活回执。
++历史条件不成立且原操作尚未完成时，实际父调用在取得事务连接后返回 UnresolvedAction，
++并跳过 continuation 的 SQLite 查询和最终观察请求。见[切片、实际检查范围与验收入口](../verification/experiments/stage1-protocol/unload-parent-link/historical-identity/README.md)。
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -861,7 +861,7 @@
+ 71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+ 1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
+-cb183207937d9d9b1a58a0311671870608fd15441b39d365cfc5af0a6c29bb19  verification/experiments/stage1-protocol/registered.py
++f34f0cc2b3b8d96a17ad350430a5a8674423a8b9dd7d56efe5fbb561bc05c960  verification/experiments/stage1-protocol/registered.py
+ 397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
+ a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
+ fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
+@@ -996,7 +996,7 @@
+ 46e1c1b071aaf03f5834cc3d03dd3e31d381b3d745510d26f8c3eef6e4ca5fa0  verification/experiments/stage1-protocol/terminal-binding/prepare.py
+ 4eb94c981d8bd6ec3cee2ea082195f0674c3310f09e4423e3b2f47c8a5ff0115  verification/experiments/stage1-protocol/terminal-binding/roots.rs.in
+ d17fe50c422ca1b425de04b2b3c5d2c4ece1e709db8c091bc19ad09d3529002b  verification/experiments/stage1-protocol/test_manifest_validation_formal.py
+-fc9d0ad49fb3014ee3452d1e242a3dea1acf003a5ddbbe3e8a603dfd91d9a09c  verification/experiments/stage1-protocol/test_registered.py
++b3ff74fb2c4234b387af1f6f111edb0a5578c3ecd9a08932d9fa9256883849a2  verification/experiments/stage1-protocol/test_registered.py
+ efd023b98a9b795b4fa2d6a268f314917f376a6b39cd57d1802e81b1993973c9  verification/experiments/stage1-protocol/test_replay_formal.py
+ 63954d49c5951541c853e6bb87d8a280652076484a4e7164363537fe3b607782  verification/experiments/stage1-protocol/test_source_views.py
+ 503754f5a4eba7b399076d00887e51596eacd9c4a32b85e34fe0cf76d0259ff7  verification/experiments/stage1-protocol/unload-current-captures.json
+@@ -1015,7 +1015,7 @@
+ 284f8453a17451f153cae997ed232f6315e8070b0d6caaa93590ec81c072fc40  verification/experiments/stage1-protocol/unload-observation/test_drivers.py
+ 7ebb902f46ac7ba31b82b9496091b1305a97ee096c0dc01ec14c428d18c15448  verification/experiments/stage1-protocol/unload-observation/tests/contract.rs
+ 621b3e78e670107e2b7c88fbc7e1eaca69e50e430b0d99ca524e3e2af3d991cb  verification/experiments/stage1-protocol/unload_audit_driver.py
+-d476ad979ffdbf34e158b65be776d9f32cd5d35ac9a1e0cde84bc680bcce90cf  verification/experiments/stage1-protocol/unload_audits.py
++9d71a19a9677efd7ed6886811807238a9256f999881724ba8af25c2975c8e8cc  verification/experiments/stage1-protocol/unload_audits.py
+ 81b12c9a303fe4293b00a85271950f6c7c40380847a2bb7a759f47f2d716d835  verification/experiments/stage1-protocol/unload_current_capture.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ bfe39b44a5bbcd38f44ec479443a7456c2c7d2cdf85b8678259f343f25865656  controller-core/Cargo.toml
+@@ -1082,7 +1082,7 @@
+ 2fafbfa1abdabf6bab24e0cb34e738c718bfc1c2ff1817e079fbf757dee30ca6  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/ParentSuccess.lean.in
+ 0ae766305b253556e247543c5555e2d52c5702535bca374aaa12edd1e9fc3b73  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/FunsExternal.lean.in
+ f2c08705c6aa17c04427671ce4c6e0ad2e10bc81465e809b0f51425b0a8bfd60  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/TypesExternal.lean.in
+-73cbb2341d316837eb97a5abefe369580c0a8a36f95a955d902c839a7f316a8b  verification/experiments/stage1-protocol/unload_parent_transaction.py
++62e61135f2839cebd0b7d219b40f7b0a56aead6546757ea0614b22adf81414ad  verification/experiments/stage1-protocol/unload_parent_transaction.py
+ 506d1b9f1a2b487bfe821ba8075fbf39a69f9f4a472195f177f828fb90b42090  SandboxModel/Foundations/Cloning.lean
+ ef3cfe1fd47e444a87e44fb9aac092954823bca5a19abedff69ddfdf1553b70a  SandboxModel/Lifecycle/Protocol/SourceLive/Core.lean
+ b5e9d71c71c45ace75616eb2948c9f8e6ad9997d6cb0362081d60dfb9740f3e5  SandboxModel/Lifecycle/Protocol/SourceLive/Guard.lean
+@@ -1546,3 +1546,19 @@
+ cd6f38e39c76765d22c153597c3192a0bed186801d77f57208e3727cc2ca6fdd  verification/experiments/stage1-protocol/unload-parent-link/continued-history/row-attributes.json
+ ceafb80921e4174301fd36d4891a95114bb9821ca0d47c1ef6244c90a19682f2  verification/experiments/stage1-protocol/unload-parent-link/continued-history/sources.py
+ 19fb56eb70e20f375b2cc82c050834fc87e7f744e9ae1b2ab7cc35d3495d9c83  verification/experiments/stage1-protocol/unload-parent-link/continued-history/test_inputs.py
++d29a9b9c66be38b0619041491761d0bf1ea62ee63caf730e97371e922d213532  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalActivation.lean.in
++4ed93fa1b03dfafc02039408640a31059b338e89a248506ffa317647ad9add1a  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalCase.lean.in
++9fa3e8855ae090cbf2836d3b6c5af17fee085b1728ab069abc965e2d7099f7cc  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalGuard.lean.in
++c963933bb1a3636241fd1024e911e1a729c48a770c25c2c5e20ab904edf80309  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalParent.lean.in
++c264539a0941666219ff8b2739a8c2b2d7d6721d22d311abe91344b31eccef71  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalPlans.lean.in
++398aaca06697ab702f3ada013dc5a80dfc7535a4ebc6fa9344909fa6473bd9ad  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalSpec.lean.in
++0fb66cf6ef9c2ce93471c1ae07a41912f920249b12e2993e7bbd5e5492d906ef  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalTables.lean.in
++0e2b32567e37adcc448632d5f9e72b4ee4c669b4e92cf7ab1f94320ae4c92d1f  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalTotal.lean.in
++1356db55f4bdaaf9411038ee860face6860dc9b6e30fa4d6cbb79add774c3494  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalWitness.lean.in
++2b39cb3460028bf11e2e169e2291c315b78f6143a0c82619928bd615c9becf89  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalWrong.lean.in
++57ce650dda6e09bfe8087e92c2294e1ed952ada7cca51fa50ffc2b10514c5f74  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/capture.py
++96c3d707f5d39a7282bd8cf9dc1b27a76af47e8cb2a07b6e3bf9716b49ada844  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/check.py
++d344d1540d57d6511497e25b86dce1c6bc0880831904be2fabe1c0ee64ab4824  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/native-test.rs.in
++9a99bfa8d37aa832dc8e941f9da10f3085e381495ea8f96aac36c87fefdb3865  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/native.py
++864f7c64c6b977b07cd8d26180ef24ec27f4010824817e73e17d81b5858afb1e  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/preparation.py
++277fb5a1f13b1110bc946a50b41b0540ca5aa10af74075e7befb090093afdb2f  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/test_inputs.py
+--- a/verification/v3-transaction-source-inputs.sha256
++++ b/verification/v3-transaction-source-inputs.sha256
+@@ -342,7 +342,7 @@
+ 0750324493f8f67e15ef16b22f40ec7b766f8713b07cb2ad0cd7e8d814fe757c  verification/experiments/stage1-protocol/protocol-record/standard-read/TypesExternal.lean.in
+ c57b890e1f5eee5827316279b76e4cf8d7f8f16b34c6f5bf01015eb6f993a472  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Funs.lean
+ c3d0a193cba91a5aa663cb257ce7902162f2f4128afe49f0fa3eddff674f6e2f  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Types.lean
+-cb183207937d9d9b1a58a0311671870608fd15441b39d365cfc5af0a6c29bb19  verification/experiments/stage1-protocol/registered.py
++f34f0cc2b3b8d96a17ad350430a5a8674423a8b9dd7d56efe5fbb561bc05c960  verification/experiments/stage1-protocol/registered.py
+ 178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1  verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in
+ b1f5519d7696c27e1b5779234d5bbfaefdd04a29471ab923f26291a19bebcc1d  verification/experiments/stage1-protocol/retention-lane/LaneModel.lean.in
+ 3f8771a4d4f4ac647bcc0c44ca6e30f2ea919f7f20e51fa4a12304480e055343  verification/experiments/stage1-protocol/retention-lane/LaneProofs.lean.in
+@@ -359,7 +359,7 @@
+ c58afadae676c43611cb3c2add28d3ab16689edf4fd8f39ae15c65b5dc196a9a  verification/experiments/stage1-protocol/standard-blob/external/TypesExternal.lean.in
+ 6981041caf19b6337b4f8d698f7c89fdc0a07001fc47d2f8d339d33809769a10  verification/experiments/stage1-protocol/terminal-binding/TerminalModel.lean.in
+ 4eab7a6b86efb3a29c0fb238123aa9076d831e6e7687191782f7ba62c38f2678  verification/experiments/stage1-protocol/terminal-binding/TerminalProofs.lean.in
+-d476ad979ffdbf34e158b65be776d9f32cd5d35ac9a1e0cde84bc680bcce90cf  verification/experiments/stage1-protocol/unload_audits.py
++9d71a19a9677efd7ed6886811807238a9256f999881724ba8af25c2975c8e8cc  verification/experiments/stage1-protocol/unload_audits.py
+ 17c85107a0cd1cfc480053649eb76562b4bf559a81bf9708ad3ab0803193872f  verification/experiments/stage1-protocol/v3-transaction-source.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ 5dc493724618578053b3a838c39153279ba80fcadd605d909e79040d04c8298b  verification/sqlite-inputs.sha256

@@ -1,0 +1,65 @@
+import HistoricalTables
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical.Case
+open sandbox_controller_core
+
+def pauseKey : model.OperationKey := ⟨1#u64, 4#u64⟩
+def operation : model.Operation := ⟨4#u64, 4#u64, .Pause, .Failed .Cancelled⟩
+def binding : Binding := Values.anchor.local
+def snapshot : Native :=
+  { Values.anchor.native with
+    epoch := 4#u64
+    generation := 2#u64
+    current_operation := some operation }
+def identity : Identity := ⟨pauseKey, 4#u64, 2#u64, 5#u64⟩
+def saved : capture.continuation.OriginalContinuation :=
+  ⟨5#u64, ⟨Values.digest, Values.digest, .NeverReleased none⟩⟩
+def hand : capture.CaptureHandoff := ⟨.NotRegistered, .Capturing, true, true, some saved, none⟩
+def plan : Plan :=
+  { Values.plan with key := pauseKey, epoch := 4#u64, generation := 2#u64, capture := some hand }
+def origin : Plan := { Values.plan with generation := 2#u64 }
+def row : Ledger := { Values.row with operation, input := .Pause 4#u64 }
+def effectId : model.EffectId := ⟨⟨activation identity⟩, 0#u64⟩
+
+def worldWith (entry : Ledger) (status : model.EffectStatus) : World :=
+  { Values.world with
+    operation_plans := ⟨alloc.vec.Vec.from [(pauseKey, plan), (Values.key, origin)] (by simp; scalar_tac)⟩
+    operations := ⟨Values.singleton (pauseKey, entry)⟩
+    effects := ⟨Values.singleton (effectId, status)⟩ }
+
+def world : World := worldWith row (.Acknowledged (.Succeeded 7#u64))
+
+theorem eligible : Eligible binding snapshot operation 5#u64 := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem distinct_operations : operation.id ≠ binding.operation := by decide
+
+theorem candidate_exact : candidate binding snapshot operation 5#u64 = identity := rfl
+
+theorem logical_empty (entry : Ledger) (status : model.EffectStatus) :
+    logicalAt (worldWith entry status) identity = .ok none := by
+  rw [logical_contents]
+  rfl
+
+theorem selected_effect (entry : Ledger) (status : model.EffectStatus) :
+    effectAt (worldWith entry status) identity 0#u64 = .ok (some status) := by
+  classical
+  rw [effect_contents]
+  simp [worldWith, Values.singleton, effectId, Foundations.tableLookup]
+
+theorem recorded : Recorded world binding operation identity := by
+  refine ⟨plan, ?_, origin, ?_, hand, rfl, saved, rfl, rfl, rfl, rfl, rfl, rfl, row, ?_, rfl, ?_⟩
+  · rw [WitnessSupport.plan_contents]
+    rfl
+  · rw [WitnessSupport.plan_contents]
+    rfl
+  · rw [WitnessSupport.row_contents]
+    rfl
+  · exact (activation_iff world identity).mpr
+      ⟨none, logical_empty _ _, 7#u64, selected_effect _ _⟩
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical.Case
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.Case.distinct_operations
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.Case.recorded

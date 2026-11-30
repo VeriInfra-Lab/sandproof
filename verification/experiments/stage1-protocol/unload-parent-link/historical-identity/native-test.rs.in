@@ -1,0 +1,77 @@
+#[test]
+fn proof_failed_pause_recovers_the_distinct_original_continuation_from_reopened_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let (mut journal, resume) = material_quota::resumed_with_scene_budget(&path);
+    let unload = material_quota::next_unload(&resume, 2);
+    let work = material_quota::continue_explicit_no_request(&mut journal, &unload);
+    drop(journal);
+
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let tx = super::super::WorldTransaction::begin(
+        &mut journal.journal.connection,
+        &journal.committed_world,
+    )
+    .unwrap();
+    let world = tx.world();
+    let base = super::super::readiness::snapshot::base_snapshot(
+        &tx,
+        &journal.namespace,
+        &world,
+        &resume,
+        &v3::context(),
+    )
+    .unwrap();
+    let local = base.view.local.unwrap();
+    let native = base.view.native.unwrap();
+    let op = native.current_operation.unwrap();
+    let identity = work.identity();
+    assert_eq!(op.kind, core::OperationKind::Pause);
+    assert!(matches!(op.status, core::OperationStatus::Failed(_)));
+    assert_eq!(op.id, identity.key.operation);
+    assert_ne!(op.id, local.operation);
+    assert_eq!(
+        full::continued_identity(&world, local, &native),
+        Some(identity),
+        "a continued Pause must retain its own operation and the distinct execution origin"
+    );
+    let (returned, _, _) =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+            .unwrap()
+            .unwrap();
+    assert_eq!(returned.identity(), identity);
+
+    let rejects = |view: &NativeCreateSnapshot| {
+        assert_eq!(full::continued_identity(&world, local, view), None);
+    };
+    let mut changed = native.clone();
+    changed.current_operation = None;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.owner.0 += 1;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.phase = core::Phase::Pausing;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.terminal = true;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed
+        .uncertain_actions
+        .push(core::EffectId::initial(identity.activation_command()));
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.current_operation.as_mut().unwrap().kind = core::OperationKind::Resume;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.current_operation.as_mut().unwrap().status = core::OperationStatus::Succeeded;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.current_operation.as_mut().unwrap().epoch += 1;
+    rejects(&changed);
+    let mut changed = native.clone();
+    changed.current_vm = None;
+    rejects(&changed);
+}
