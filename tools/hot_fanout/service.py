@@ -14,10 +14,14 @@ from .linux import MAX_MESSAGE, _decode, _encode, _packet, _receive
 CONTROL_PORT = 770
 
 
-def _dispatch(owner, message):
+def _dispatch(owner, message, checkpoint=None):
     if type(message) is not dict:
         raise ValueError("invalid fan-out operation")
     operation = message.get("operation")
+    if checkpoint is not None and isinstance(operation, str) and operation.startswith("checkpoint_"):
+        return checkpoint.dispatch(message)
+    if owner is None:
+        raise ValueError("fan-out is disabled for this guest")
     if operation == "probe" and message.keys() == {"operation"}:
         return owner.probe()
     if operation == "start" and message.keys() == {"operation", "plan"}:
@@ -31,16 +35,90 @@ def _dispatch(owner, message):
     raise ValueError("invalid fan-out operation")
 
 
-def _reply(owner, connection, receive, send):
+TRANSFER_SECONDS = 90
+
+
+class _MaterialReader:
+    def __init__(self, connection, length, deadline, last):
+        self.connection = connection
+        self.remaining = length
+        self.deadline = deadline
+        self.last = last
+
+    def read(self, size):
+        if self.remaining:
+            data = _read_exact(self.connection, min(self.remaining, size), self.deadline)
+            self.remaining -= len(data)
+            return data
+        if self.last:
+            self.connection.settimeout(_remaining(self.deadline))
+            return self.connection.recv(1)
+        return b""
+
+
+def _material_exchange(owner, connection, message):
+    from .checkpoint import Plan, VERSION
+    from .checkpoint_material import BLOCK, MAX_HOST_PLAN_BYTES, _host_records
+
+    operation = message["operation"]
+    reading = operation == "checkpoint_material_read"
+    expected = {"operation", "version", "plan", "ordinal"} if reading else {
+        "operation", "version", "plan", "original_operation", "original_source",
+    }
+    if message.keys() != expected or type(message["version"]) is not int or message["version"] != VERSION:
+        raise ValueError("invalid checkpoint material request")
+    plan = Plan.parse(message["plan"])
+    deadline = time.monotonic() + TRANSFER_SECONDS
+    if reading:
+        ordinal = message["ordinal"]
+        with owner.export_materials(plan) as export:
+            if type(ordinal) is not int or not 0 <= ordinal < len(export.readers):
+                raise ValueError("invalid material ordinal")
+            connection.settimeout(_remaining(deadline))
+            _write_frame(connection, {"status": "stream", "plan": plan.wire(),
+                                      "ordinal": ordinal, "file": export.files[ordinal]})
+            for chunk in iter(lambda: export.readers[ordinal].read(BLOCK), b""):
+                connection.settimeout(_remaining(deadline))
+                connection.sendall(chunk)
+        return
+    count = int.from_bytes(_read_exact(connection, 4, deadline), "big")
+    if not 0 < count <= MAX_HOST_PLAN_BYTES:
+        raise ValueError("invalid host adoption manifest length")
+    manifest = bytes(_read_exact(connection, count, deadline))
+    original_operation, original_source = message["original_operation"], message["original_source"]
+    records = _host_records(plan, manifest, original_operation, original_source)
+    readers = tuple(_MaterialReader(connection, row["bytes"], deadline, index == len(records) - 1)
+                    for index, row in enumerate(records))
+    owner.import_materials(plan, manifest, original_operation, original_source, readers)
+    if any(reader.remaining for reader in readers):
+        # An existing verified import can return before consuming duplicate
+        # bytes. Drain exact framing before acknowledging the replay.
+        from .checkpoint_material import _hash_stream
+        for reader, row in zip(readers, records, strict=True):
+            if _hash_stream(reader, row["bytes"]) != bytes(row["sha256"]):
+                raise ValueError("replayed material bytes differ from adoption")
+    connection.settimeout(_remaining(deadline))
+    _write_frame(connection, {"status": "imported", "plan": plan.wire()})
+
+
+def _reply(owner, connection, receive, send, checkpoint=None):
     connection.settimeout(1)
     try:
         try:
             message = receive(connection)
             if message is None:
                 return
-            result = _dispatch(owner, message)
+            if (checkpoint is not None and receive is _read_frame and type(message) is dict
+                    and message.get("operation") in ("checkpoint_material_read", "checkpoint_material_import")):
+                try:
+                    _material_exchange(checkpoint, connection, message)
+                except (ValueError, RecursionError, RuntimeError):
+                    return
+                return
+            result = _dispatch(owner, message, checkpoint)
         except (ValueError, RecursionError):
             result = {"status": "rejected"}
+        connection.settimeout(1)
         send(connection, result)
     except OSError:
         # Disconnect, timeout, or a filesystem error is an inconclusive
@@ -48,13 +126,17 @@ def _reply(owner, connection, receive, send):
         return
 
 
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("fan-out control exchange expired")
+    return remaining
+
+
 def _read_exact(connection, size, deadline):
     result = bytearray()
     while len(result) < size:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("fan-out control read expired")
-        connection.settimeout(remaining)
+        connection.settimeout(_remaining(deadline))
         chunk = connection.recv(size - len(result))
         if not chunk:
             raise OSError("fan-out control exchange ended")
@@ -76,7 +158,7 @@ def _write_frame(connection, value):
     connection.sendall(len(payload).to_bytes(4, "big") + payload)
 
 
-def serve_vsock(owner):
+def serve_vsock(owner, *, checkpoint=None):
     """Serve host-originated requests only on Firecracker's VM-private channel."""
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener:
         listener.bind((socket.VMADDR_CID_ANY, CONTROL_PORT))
@@ -85,7 +167,7 @@ def serve_vsock(owner):
             connection, peer = listener.accept()
             with connection:
                 if peer[0] == socket.VMADDR_CID_HOST:
-                    _reply(owner, connection, _read_frame, _write_frame)
+                    _reply(owner, connection, _read_frame, _write_frame, checkpoint)
 
 
 def _firecracker_exchange(connection, request, deadline):
