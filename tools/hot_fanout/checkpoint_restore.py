@@ -140,6 +140,10 @@ class RestoreGuest:
     def lock(self):
         return self.owner.lock
 
+    def has_pending_effects(self):
+        return any(json.loads(path.read_bytes())["phase"] not in {"source_continuing", "source_exited"}
+                   for path in self.directory.glob("*.json"))
+
     def export_materials(self, plan):
         return self.owner.export_materials(plan)
 
@@ -157,9 +161,7 @@ class RestoreGuest:
             if type(request) is not dict or type(request.get("operation")) is not str:
                 raise ValueError("invalid restore request")
             action = request["operation"]
-            if action == "checkpoint_bind_runtime" and any(
-                    json.loads(path.read_bytes())["phase"] not in {"source_continuing", "source_exited"}
-                    for path in self.directory.glob("*.json")):
+            if action == "checkpoint_bind_runtime" and self.has_pending_effects():
                 raise ValueError("restore source has pending effects")
             if action in _OPERATIONS:
                 return self._dispatch(action, request)

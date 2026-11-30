@@ -33,7 +33,8 @@ class WorkspaceStartupTests(unittest.TestCase):
             listener.listen()
             port = listener.getsockname()[1]
             entry = Registration(Source(pid, pid, root, root, (), root), pid, root, port, root, ())
-            with patch("tools.hot_fanout.workspace_registry._sdk_cgroups_readonly", return_value=True):
+            with (patch("tools.hot_fanout.workspace_registry._sdk_cgroups_readonly", return_value=True),
+                  patch("tools.hot_fanout.workspace_registry._workspace_matches", return_value=True)):
                 self.assertTrue(WorkspaceRegistry._sdk_quiescent(entry))
                 client.connect(("127.0.0.1", port))
                 conn, _ = listener.accept()
@@ -66,7 +67,8 @@ class WorkspaceStartupTests(unittest.TestCase):
             req = {"operation": "checkpoint_freeze_whole_vm_branches", "version": 1, "freeze": freeze}
             observed = dict(req, operation="checkpoint_observe_whole_vm_branches")
             with CheckpointGuest(root / "journal", "vm-c", 9, None, max_plans=8) as owner:
-                guest = WholeVmGuest(SimpleNamespace(owner=owner), fanout)
+                checkpoint = SimpleNamespace(owner=owner, has_pending_effects=lambda: False)
+                guest = WholeVmGuest(checkpoint, fanout)
                 with self.assertRaises(ValueError):
                     guest.dispatch(observed)
                 (data / "unattributed").mkdir()

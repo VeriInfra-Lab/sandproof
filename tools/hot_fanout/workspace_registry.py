@@ -10,7 +10,7 @@ import stat
 import subprocess
 
 from .checkpoint import Target, _public_id, _runtime
-from .checkpoint_linux import Process, Source, _pids, _wait, source_matches
+from .checkpoint_linux import Process, Source, _pids, _wait, _workspace_matches, source_matches
 from .control import private_directory, sync_directory
 from .linux import _decode, _owns_tcp_listener, _write_control
 
@@ -141,14 +141,17 @@ class WorkspaceRegistry:
                         or not sdk.current()):
                     raise ValueError("unexpected stock SDK executable")
             source = Source(worker, worker, work, merged, (), merged)
-            if (not source_matches(source) or not _sdk_cgroups_readonly(sdk)
+            if (not source_matches(source) or not _workspace_matches(sdk, merged)
+                    or not _sdk_cgroups_readonly(sdk)
                     or not _owns_tcp_listener(gate, row["port"], observe=True)):
                 raise ValueError("workspace worker or SDK endpoint cannot be verified")
             self.entries[target] = Registration(source, sdk, gate, row["port"], health,
                                                 (work_key, gate_key, merged_key))
-        original = [{"target": row["target"], "worker": vars(entry.source.worker), "sdk": vars(entry.sdk),
-                     "scope": [list(identity) for identity in entry.identities], "endpoint": entry.port}
-                    for row, entry in zip(profile["targets"], self.entries.values(), strict=True)]
+        original = {"profile": profile, "members": [
+            {"worker": vars(entry.source.worker), "sdk": vars(entry.sdk),
+             "scope": [list(identity) for identity in entry.identities]}
+            for entry in self.entries.values()
+        ]}
         record = self.state / "registration"
         if record.exists():
             if _decode(record.read_bytes()) != original:
@@ -194,7 +197,8 @@ class WorkspaceRegistry:
 
     @staticmethod
     def _sdk_quiescent(entry):
-        if (not entry.sdk.current() or not _sdk_cgroups_readonly(entry.sdk)
+        if (not entry.sdk.current() or not _workspace_matches(entry.sdk, entry.source.merged)
+                or not _sdk_cgroups_readonly(entry.sdk)
                 or _pids(entry.gate) != {entry.sdk.pid}
                 or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
             return False
@@ -276,6 +280,9 @@ class WorkspaceRegistry:
 
     def release_if_held(self, plan, target):
         if self.held(target):
+            entry = self._entry(target)
+            if not self._prove(plan, entry.source, target):
+                raise OSError("original source application cannot be confirmed")
             self.release(plan, target)
 
     @contextmanager
@@ -285,8 +292,11 @@ class WorkspaceRegistry:
         self.release(plan, plan.target)
 
     def prove_continuity(self, plan, source):
-        entry = self._entry(plan.target)
-        if source != entry.source or not self.fenced(plan, plan.target) or not source_matches(source):
+        return self._prove(plan, source, plan.target)
+
+    def _prove(self, plan, source, target):
+        entry = self._entry(target)
+        if source != entry.source or not self.fenced(plan, target) or not source_matches(source):
             return False
         try:
             subprocess.run([str(entry.health), str(source.worker.pid), str(source.worker.start_ticks),
@@ -295,4 +305,4 @@ class WorkspaceRegistry:
                            cwd=source.merged, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
         except subprocess.SubprocessError:
             return False
-        return self.fenced(plan, plan.target) and source_matches(source)
+        return self.fenced(plan, target) and source_matches(source)

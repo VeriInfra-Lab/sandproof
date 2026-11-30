@@ -68,8 +68,9 @@ class WholeVmGuest:
                                            "generation": freeze["source_generation"]}))
         if freeze["members"] or not self._empty():
             raise ValueError("live branch roster has no verified ingress freeze")
-        if any(json.loads(path.read_bytes()).get("phase") != "discarded"
-               for path in self.owner.state.glob("*.json")):
+        if (self.checkpoint.has_pending_effects() or any(
+                json.loads(path.read_bytes()).get("phase") != "discarded"
+                for path in self.owner.state.glob("*.json"))):
             raise ValueError("workspace has pending capture or candidate work")
         if self.path.exists():
             if json.loads(self.path.read_bytes()) != freeze:
