@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import role_facts
 from _gate_a_guest_assets import verify_assets
+from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, wait_running
 from _gate_a_save_config import validate_profile, value_or_error as need
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
@@ -234,10 +235,24 @@ def exercise(runtime, deadline, report):
     report['template_registration'] = runtime.template_registration
     client = PublicUnloadScenario(runtime.services.sdk_url, runtime.owner_key, runtime.foreign_key,
                                   runtime.services.center_config['deployment_id'], deadline)
+    processes = runtime.services.processes
+    write_once(runtime.root / 'gate-a-ready-processes.json', processes.observe())
     report['phase'] = 'create'
     accepted = client.create(runtime.create_parameters())
     report['create'] = accepted
-    running = client.wait_running()
+    write_once(runtime.root / 'gate-a-original-create.json',
+               dict(acceptance=accepted, request=client.create_request))
+    report['phase'] = 'create-startup'
+    try:
+        running = wait_running(client, runtime.root, accepted)
+    except CreateStartupFailure as error:
+        report['create_startup'] = dict(reason=error.reason)
+        try:
+            report['create_startup'].update(failure_logs(runtime.root, processes.logs,
+                runtime.services.host_configs[0]['native']['bounded_host'].get('console_policy')))
+        except (OSError, ValueError) as diagnostic_error:
+            report['create_startup']['diagnostic_error'] = type(diagnostic_error).__name__
+        raise
     incarnation = runtime.original_create(client, running, deadline)
     physical = runtime.record_running(client.session, deadline)
     report['source'] = physical['source']
