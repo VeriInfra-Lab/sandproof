@@ -2,6 +2,89 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 训练检查点宿主存储退额（#1180）
+
+明确的宿主输出空间错误只有在确切暂存清理和同步后才提交失败身份并结算本地名额。
+失败终态复制原 SQLite 计划全文。同键原文经完整比较后读回失败，旧摘要行继续围住原键及存档。
+该工程切片未抽取 SQLite、文件系统、失败退额及旧行迁移，材料条件模型保持原范围。
+
+#1197 的来源比对绑定宿主候选 `05805cd23fc8faf07362b75a829aa887bb267a3c`、
+树 `73d93d39f9466902fa62a3dbed69d909468dc2cb` 和官方基线 `d18303a1`。
+固定工具实际重抽 StandardRecord、首次 Unload 分类器和公开 journal。
+三个 Funs 及分类器 Types 与旧输入逐字节相同。另两份 Types 仅
+`CrashPoint`、`CrashInjector` 的源码坐标变化，当前输入登记原重抽字节，
+保留历史生成文件和历史来源行的私有名称视图。
+
+正式快进头 `cb8f4ed22f0495223070759bc719d878bf1c6ef6`，树
+`c029417abe05fae41748c34e6e0b33c702f81d66`，在 ning 用同一工具重抽三根。
+事务调用方、首次 Unload 和公开 journal 的生成目录分别为 5、4、5 份，均与
+`05805cd2` 的实际生成目录逐字节一致。两次新运行分别保留在
+`pr1197-final-tx-4s7ouqgn` 和 `pr1197-final-public-yb9fu0fe`。
+
+独立准入提交 `a6a5d5ff96614338924297b1370f64018f44393e` 未修改生产 Rust。
+ning 的 `pr1197-tx-current-kernel-aihf8y44` 构建原事务六根，52 份实际文件的
+Lean 内核与注册服务诊断完成，原 result SHA-256 为
+`e26dc90138fb98ba90da513d483357a4ddceac73cc3021cf67376ef51ed9ff40`。
+来源行的 `pr1197-source-rows-kernel-1gxcyd17` 检查了原三根及其导入闭包，
+共 29 份实际 Lean 文件及 35 项审计，内核和注册服务诊断通过。原 result
+SHA-256 为 `08cd51f38e15a31b5a2a7ee4085a93e0fc9da31e0ca5cb347279f749b9308a7a`。
+`pr1197-tx-native.1L2Xm5lb` 保留原正确版、交换单元和前移鉴权错误版的
+原断言及恢复版，以及九项来源行断言。两个错误实现均实际编译并在原断言退出
+101。上述结果是原事务及来源行的定向证据，公开 Unload 的联合调用与全部登记下游
+仍按对应入口验收。完整 V3 事务来源范围仍需要同一树的完整原生封口。
+此节不签收 #1197 的失败重放全文、来宾和实际产品冷恢复。
+
+## 训练检查点公共协议与既有 V3 证明
+
+#1178 的共享消息候选为 `d5bde4d82551c065c40dfe36175882e33fee9a64`，
+树为 `ddd7898f0195c1907bc0d6fa9a5843e3465fdb04`，基线为 `e58a7cea`。
+新增模块在协议 crate 根的末尾导出，原生命周期协议的定义、调用及源码位置保持原样。
+
+ning 从该提交重新编译协议库和抽取包，对 request、manifest、carriers 三个原入口
+运行登记版本的 Charon 和 Aeneas。三个规范 LLBC 及全部 11 份生成文件（含翻译清单和外部
+模板）与既有登记逐项一致。原始目录为
+`/data2/sandproof/runs/pr1191-v3-extract.1GeM8snL`，抽取 `result.json` 的 SHA-256 为
+`5e32b0337bd209e032a03e4c0773db2cc5fd4bf8a80ded3208e5a651f59e76f1`。
+该比较适用于原 V3 的上述三个入口。新消息的业务操作和宿主、来宾、中心之间的持久决定需各自提供证据。
+
+同一源码的原生负例保存在 `/data2/sandproof/runs/pr1191-original-negatives.hfiQi9HR`；
+`negative/result.json` 的 SHA-256 为 `b25028b1dc12b53bcca69ef83d698b65d115fed74ddb7d66c898c98f1f5b6d4c`。
+same-incarnation、key-only-replay、skip-capture-binding、session-only-envelope 四项使用原断言，
+正确版和恢复版均退出 0，错误版均退出 101。该试次覆盖原 Rust 错误分支。
+统筹验收提交为 `c4eab160fa8549d71b8c1b34d3a016bc332a48b5`，业务源码仍为上述候选。
+更新当前 V3 输入集合后，`formal.py --case correct` 通过三份正确视图的 Lean 内核、
+服务及审计；carriers、request、manifest 各检查 6、22、19 份文件。原结果在
+`/data2/sandproof/runs/pr1191-formal-correct.pZ2xN29h/formal/result.json`，
+SHA-256 为 `b7e3a6a642195bbcbb99d32ed4e75eb44735d96ffc062f96529017987385917a`。
+四个配对的原形式错误版在 `/data2/sandproof/runs/pr1191-formal-negatives.Pb5as840`
+按用例名保存原结果，每路 4 核、两路并行。各入口从原生错误版本和归档重建对应视图，
+通过各自的内核、原服务和依赖审计。此次范围限 V3 协议组件的上述五个 case。
+同一业务源码的生产 JSON 检查在 `/data2/sandproof/runs/pr1191-json-sources.pQDzPvPB`
+重新生成 accepted 入口和 schema-result 的四份物理 Lean 输入，全部与历史视图逐字节一致。
+`984f3f0a` 的正式读回从原目录核对 15 份登记文件和 10 份物理文件，结果保存在
+`/data2/sandproof/validation/pr1191-json-readback.kqL0VGL2/readback/result.json`，
+SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`。
+
+`fd5c103e` 将新增协议模块纳入 StandardRecord 编译输入，对 `releasing` 和
+`current_operation` 两个只读方法执行原捕获、内核和服务检查。
+`/data2/sandproof/runs/pr1191-standard-read.z3FQ6zze/standard-read/result.json`
+记录实际运行，SHA-256 为 `433ef39519f19e61120a82c835c86063c93d96549813a543e2fbff7cc5df8dbf`。
+此候选的 full、protocol-convergence 和 create-delivery 均可列出登记计划。
+`1f7652fe` 的首次 Unload 来源流定向夹具在 ning 从原 World 与独立 SQL 读回原始请求：
+`/data2/sandproof/runs/pr1191-startup.T4UIEIAH` 中的原 Rust 断言与
+`StartupProviderParent.lean` 通过。相对 `e58a7cea`，十份关联外层校验表均已核对
+新增失配集合为空；此前存在的失配保留原身份，详见
+`/data2/sandproof/validation/pr1191-remaining.fufwPXKw/comparison.json`。
+
+当前事务编译的协议根覆盖项及新增成员另登记在 `652701e5`。
+同一原工具对事务调用方和 Unload 分类器各重抽一次，两组 Types/Funs 均逐字节匹配原输出；
+来源行的两个入口也重新抽取为透明函数，通过原实现审查及历史标识符提供者的连接检查。
+对应比较文件分别在 `/data2/sandproof/runs/pr1191-tx-capture-synmwlss` 与
+`/data2/sandproof/runs/pr1191-rows-capture-lyt4e725`。二者保留各自的原始 LLBC 和命令证据。
+`/data2/sandproof/runs/pr1191-tx-native.iGI4sYyl` 的原生事务组件包含正确版、交换单元、
+鉴权顺序错误版和恢复版，原生来源行组件的九项断言通过。
+完整 V3 事务来源包仍要求同候选普通功能及原生组件回执。该包、分支持久化与产品系统验收分别记录。
+
 ## 历史 Unload 重放与当前连接的授权撤销
 
 Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。

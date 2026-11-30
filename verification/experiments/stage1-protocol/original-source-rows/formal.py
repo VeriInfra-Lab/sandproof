@@ -1,5 +1,6 @@
 """Recheck the current original-source-rows slice inside the existing formal suite."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -54,6 +55,38 @@ def materialize(source, destination):
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
+
+
+def metadata_view(project, history):
+    historical = read(history/'name-metadata-plan.json')
+    lib = project/rel(historical['source'])
+    current = read(HERE/'current-metadata.json')
+    original_sha = sha(lib)
+    registration = b'#![feature(register_tool)]\n#![register_tool(charon)]\n'
+    renames = historical['renames']
+    require(len(renames) == 2, 'name metadata changed')
+    original = checked(lib, original_sha).read_bytes()
+    if original_sha == historical['original_sha256']:
+        view = checked(history/'metadata-view-lib.rs', historical['view_sha256']).read_bytes()
+    else:
+        require(original_sha == current['source_sha256'], 'current source-row crate root differs')
+        view = registration + original
+        for rename in renames:
+            header = rename['source_header'].encode()
+            tag = ('#[charon::rename("'+rename['name']+'")]\n').encode()
+            require(view.count(header) == 1, 'ambiguous current From metadata')
+            view = view.replace(header, tag+header, 1)
+        require(hashlib.sha256(view).hexdigest() == current['view_sha256'],
+                'current extraction metadata differs')
+    require(view.startswith(registration), 'name metadata registration changed')
+    restored = view.removeprefix(registration)
+    for rename in renames:
+        header = rename['source_header'].encode()
+        tag = ('#[charon::rename("'+rename['name']+'")]\n').encode()
+        require(restored.count(tag+header) == 1, 'ambiguous original From metadata')
+        restored = restored.replace(tag+header, header, 1)
+    require(restored == original, 'extraction metadata changed Rust source bytes')
+    return lib, original_sha, original, view
 
 
 def run(output, scope, lock_path, lock_fd):
@@ -193,19 +226,7 @@ def run(output, scope, lock_path, lock_fd):
         charon, aeneas = toolroot/'aeneas/charon/bin/charon', toolroot/'aeneas/bin/aeneas'
         checked(charon.resolve(strict=True), fixed['charon']['binary_sha256'])
         checked(aeneas.resolve(strict=True), fixed['aeneas']['binary_sha256'])
-        meta = read(history/'name-metadata-plan.json')
-        lib = checked(project/rel(meta['source']), meta['original_sha256'])
-        original = lib.read_bytes()
-        view = checked(history/'metadata-view-lib.rs', meta['view_sha256']).read_bytes()
-        registration = b'#![feature(register_tool)]\n#![register_tool(charon)]\n'
-        require(view.startswith(registration) and len(meta['renames']) == 2, 'name metadata changed')
-        restored = view.removeprefix(registration)
-        for rename in meta['renames']:
-            header = rename['source_header'].encode()
-            tag = ('#[charon::rename("'+rename['name']+'")]\n').encode()
-            require(restored.count(tag+header) == 1, 'ambiguous original From metadata')
-            restored = restored.replace(tag+header, header, 1)
-        require(restored == original, 'extraction metadata changed Rust source bytes')
+        lib, original_sha, original, view = metadata_view(project, history)
 
         llbc = artifacts/'original_source_generic.llbc'
         generated = artifacts/'generated'
@@ -221,7 +242,7 @@ def run(output, scope, lock_path, lock_fd):
         finally:
             require(lib.read_bytes() == view, 'private metadata view changed during extraction')
             lib.write_bytes(original)
-        checked(lib, meta['original_sha256'])
+        checked(lib, original_sha)
         raw = read(llbc)
         admitted = load('rows_ir_admission', history/'admit-original-source.py').audit(raw, cfg, artifacts)
         load('rows_actual_source', history/'actual-source-audit.py').check(raw, cfg, artifacts)

@@ -64,10 +64,13 @@
   "current_file_overrides": {
     "controller-service/src/application/coordinator/lifecycle_intent.rs": "eb4f85ee7db504205ba1aa91315b86120e150558c35b7342e9a6eddaef01a87a",
     "controller-service/src/controller/lifecycle_inbox/recording.rs": "dc28175e1f72b6d482b75452d2903b949f3d97dfc0546f77ecc414dd273cedfa",
-    "controller-service/src/host_contract.rs": "5b94f7e4b3e7e3bf140462e7f43462af7aec698e524a3c9e58eff13001bb2d5d"
+    "controller-service/src/host_contract.rs": "5b94f7e4b3e7e3bf140462e7f43462af7aec698e524a3c9e58eff13001bb2d5d",
+    "sandbox-protocol/src/lib.rs": "cef562a9d8f219cd8e2032de10e9d9911de1202a7e793273d316378e0a4e82a5",
+    "controller-service/src/lib.rs": "445508fdf7e6a85b1ea28be436aeadd583699afb15062193e6ca9fb5eb31bca9"
   },
   "additional_current_files": {
-    "controller-service/src/controller/branching.rs": "74df2ce73bc26fe6484788fecc3b309d69e45df64d550a56ca2b40cf8a681ac3"
+    "controller-service/src/controller/branching.rs": "4e0b5d920f77c399b10940420dd874301d5e36c3fca5763676d44839179fcac2",
+    "sandbox-protocol/src/checkpoint.rs": "428457b1df265e955eb70f598c860d6817329d70f3e3599e1d1226f28aff5f16"
   },
   "entry": "ControllerJournal::record_lifecycle_intent",
   "after_begin": "same WorldTransaction, original namespace, unit StandardRecordCodec",

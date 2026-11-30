@@ -1,4 +1,5 @@
 //! Private training checkpoint materials in the original host journal.
+mod failed;
 mod files;
 mod ownership;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
@@ -335,7 +336,10 @@ fn load_exact(
     connection: &Connection,
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<Option<Saved>, JournalError> {
-    let saved = load(connection, "operation=?1", [plan.key()?])?;
+    let (canonical, _) = plan.encoding()?;
+    let key = plan.key()?;
+    failed::reject_replay(connection, &key, plan.checkpoint.as_str(), &canonical)?;
+    let saved = load(connection, "operation=?1", [key])?;
     if saved.as_ref().is_some_and(|saved| saved.plan != *plan) {
         return Err(JournalError::Conflict);
     }
@@ -474,12 +478,13 @@ impl ControllerJournal {
         let identity = files::root_identity(root)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if let Some(original) = registered(&tx)? {
-            return if original == (identity, limits) {
-                Ok(())
-            } else {
-                Err(JournalError::Conflict)
-            };
+            if original != (identity, limits) {
+                return Err(JournalError::Conflict);
+            }
+            failed::ensure_plan_column(&tx)?;
+            return tx.commit();
         }
+        failed::ensure_plan_column(&tx)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
@@ -511,9 +516,10 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         let (count, used): (u32, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(CASE WHEN retired.removed=1 THEN 0 ELSE material.reserved_bytes END),0)
+            "SELECT count(*),coalesce(sum(material.reserved_bytes),0)
                 FROM host_checkpoint_material AS material
-                LEFT JOIN host_checkpoint_material_retirement AS retired ON retired.checkpoint=material.checkpoint",
+                LEFT JOIN host_checkpoint_material_retirement AS retired ON retired.checkpoint=material.checkpoint
+                WHERE retired.removed IS NOT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -587,7 +593,8 @@ impl ControllerJournal {
     /// Open and consume one original export connection at a time.
     ///
     /// # Errors
-    /// Keeps the original plan charged if export, validation or persistence fail.
+    /// Keeps the original plan charged on an uncertain failure. A proven host
+    /// space failure retains its replay identity and releases its material charge.
     pub fn stage_checkpoint_material_streams<R: Read>(
         &mut self,
         root: &Path,
@@ -600,7 +607,14 @@ impl ControllerJournal {
         if saved.seal.is_some() {
             return Ok(saved.status());
         }
-        let seal = files::stage(root, saved.digest, &plan.files, connect)?;
+        let seal = match files::stage(root, saved.digest, &plan.files, connect) {
+            Ok(seal) => seal,
+            Err(files::StageError::Unknown(error)) => return Err(error),
+            Err(files::StageError::OutputSpace(error)) => {
+                self.finish_material_space_failure(root, plan, saved.digest)?;
+                return Err(error.into());
+            }
+        };
         #[cfg(test)]
         tests::exit_at("data_synced");
         let encoded = seal.encode()?;
@@ -614,6 +628,34 @@ impl ControllerJournal {
         }
         tx.commit()?;
         Ok(HostCheckpointMaterialStatus::Sealed)
+    }
+
+    fn finish_material_space_failure(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        staged_digest: ContentDigest,
+    ) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
+        if original.seal.is_some() || original.digest != staged_digest {
+            return Err(JournalError::Conflict);
+        }
+        let key = plan.key()?;
+        failed::copy_original(&tx, &key)?;
+        tx.execute(
+            "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
+            [plan.checkpoint.as_str()],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
+            [key],
+        )?;
+        if removed != 1 {
+            return Err(JournalError::Conflict);
+        }
+        tx.commit()
     }
 
     /// Atomically publish the sealed directory before committing adoption.
