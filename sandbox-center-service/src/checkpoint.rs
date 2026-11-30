@@ -28,6 +28,9 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+mod restore;
+pub use restore::CheckpointRestoreHost;
+
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
 const MAX_RECORD_BYTES: usize = 96 * 1024;

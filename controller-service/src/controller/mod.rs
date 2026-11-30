@@ -61,7 +61,8 @@ pub(crate) use checkpoint_material::PreparationBinding;
 pub use checkpoint_material::{
     CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
     CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
-    CheckpointMaterialWork, CheckpointPreparation, CheckpointPreparationStatus, CheckpointReadMaterial, HostCheckpointAdoption,
+    CheckpointMaterialWork, CheckpointPreparation, CheckpointPreparationStatus,
+    CheckpointReadMaterial, HostCheckpointAdoption,
     HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
     HostCheckpointMaterialStatus,
 };

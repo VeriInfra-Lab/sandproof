@@ -1,5 +1,6 @@
 //! Mandatory production ports share one original facade and trusted cache.
 mod checkpoint_preparation;
+mod checkpoint_restore;
 
 use super::cache::TemplateCache;
 use axum::{
