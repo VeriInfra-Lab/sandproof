@@ -54,6 +54,10 @@ const REFERENCE_SQL: &str = "CREATE TABLE host_checkpoint_material_parent (
 )";
 const INDEX_SQL: &str =
     "CREATE INDEX host_checkpoint_material_by_parent ON host_checkpoint_material_parent(parent)";
+const FAILED_SQL: &str = "CREATE TABLE IF NOT EXISTS host_checkpoint_material_failed (
+    operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
+    checkpoint TEXT UNIQUE NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32)
+)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostCheckpointMaterialLimits {
@@ -341,6 +345,27 @@ fn load_exact(
     connection: &Connection,
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<Option<Saved>, JournalError> {
+    let (canonical, _) = plan.encoding()?;
+    let failed: Option<(Vec<u8>, String, Vec<u8>)> = connection
+        .query_row(
+            "SELECT operation,checkpoint,digest FROM host_checkpoint_material_failed
+             WHERE operation=?1 OR checkpoint=?2 LIMIT 1",
+            params![plan.key()?, plan.checkpoint.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((operation, checkpoint, hash)) = failed {
+        return Err(
+            if operation == plan.key()?
+                && checkpoint == plan.checkpoint.as_str()
+                && hash == digest(&canonical).as_bytes()
+            {
+                JournalError::OperationFailed
+            } else {
+                JournalError::Conflict
+            },
+        );
+    }
     let saved = load(connection, "operation=?1", [plan.key()?])?;
     if saved.as_ref().is_some_and(|saved| saved.plan != *plan) {
         return Err(JournalError::Conflict);
@@ -516,12 +541,10 @@ impl ControllerJournal {
     pub fn upgrade_checkpoint_preparations(&mut self, root: &Path) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
-        let preparation_installed = preparation::install(&tx)?;
-        let fence_installed = restore_fence::configure(&tx)?;
-        if preparation_installed || fence_installed {
-            tx.commit()?;
-        }
-        Ok(())
+        tx.execute_batch(FAILED_SQL)?;
+        preparation::install(&tx)?;
+        restore_fence::configure(&tx)?;
+        tx.commit()
     }
 
     /// Register a provisioned private storage directory. Reopening uses the
@@ -546,11 +569,13 @@ impl ControllerJournal {
                 return Err(JournalError::Conflict);
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
+            tx.execute_batch(FAILED_SQL)?;
             preparation::install(&tx)?;
             restore_fence::configure(&tx)?;
             return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
+        tx.execute_batch(FAILED_SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
@@ -590,9 +615,10 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         let (count, used): (u32, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(CASE WHEN retired.removed=1 THEN 0 ELSE material.reserved_bytes END),0)
+            "SELECT count(*),coalesce(sum(material.reserved_bytes),0)
                 FROM host_checkpoint_material AS material
-                LEFT JOIN host_checkpoint_material_retirement AS retired ON retired.checkpoint=material.checkpoint",
+                LEFT JOIN host_checkpoint_material_retirement AS retired ON retired.checkpoint=material.checkpoint
+                WHERE retired.removed IS NOT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -673,7 +699,8 @@ impl ControllerJournal {
     /// Open and consume one original export connection at a time.
     ///
     /// # Errors
-    /// Keeps the original plan charged if export, validation or persistence fail.
+    /// Keeps the original plan charged on an uncertain failure. A proven host
+    /// space failure retains its replay identity and releases its material charge.
     pub fn stage_checkpoint_material_streams<R: Read>(
         &mut self,
         root: &Path,
@@ -686,7 +713,40 @@ impl ControllerJournal {
         if saved.seal.is_some() {
             return Ok(saved.status());
         }
-        let seal = files::stage(root, saved.digest, &plan.files, connect)?;
+        let seal = match files::stage(root, saved.digest, &plan.files, connect) {
+            Ok(seal) => seal,
+            Err(files::StageError::Unknown(error)) => return Err(error),
+            Err(files::StageError::OutputSpace(error)) => {
+                let tx =
+                    WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+                bound_root(&tx, root)?;
+                let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
+                if original.seal.is_some() || original.digest != saved.digest {
+                    return Err(JournalError::Conflict);
+                }
+                tx.execute(
+                    "INSERT INTO host_checkpoint_material_failed VALUES(?1,?2,?3)",
+                    params![
+                        plan.key()?,
+                        plan.checkpoint.as_str(),
+                        saved.digest.as_bytes()
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
+                    [plan.checkpoint.as_str()],
+                )?;
+                let removed = tx.execute(
+                    "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
+                    [plan.key()?],
+                )?;
+                if removed != 1 {
+                    return Err(JournalError::Conflict);
+                }
+                tx.commit()?;
+                return Err(error.into());
+            }
+        };
         #[cfg(test)]
         tests::exit_at("data_synced");
         let encoded = seal.encode()?;

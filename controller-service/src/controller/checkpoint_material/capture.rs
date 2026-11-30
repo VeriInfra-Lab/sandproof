@@ -29,6 +29,18 @@ fn recorded(tx: &Connection, operation: &[u8]) -> Result<Option<Vec<u8>>, Journa
         .optional()?)
 }
 
+fn require_not_failed(tx: &Connection, operation: &[u8]) -> Result<(), JournalError> {
+    let failed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_material_failed WHERE operation=?1)",
+        [operation],
+        |row| row.get(0),
+    )?;
+    if failed {
+        return Err(JournalError::OperationFailed);
+    }
+    Ok(())
+}
+
 pub(super) fn check_capture_binding(
     tx: &Connection,
     operation: &[u8],
@@ -52,7 +64,8 @@ pub(super) fn pending_capture_usage(
         "SELECT count(*),coalesce(sum(c.budget),0)
          FROM host_checkpoint_capture c
          LEFT JOIN host_checkpoint_material m ON m.operation=c.operation
-         WHERE m.operation IS NULL AND c.operation != ?1",
+         LEFT JOIN host_checkpoint_material_failed f ON f.operation=c.operation
+         WHERE m.operation IS NULL AND f.operation IS NULL AND c.operation != ?1",
         [except],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -76,11 +89,21 @@ pub(super) fn check_parent_unload_captures(
     if !installed {
         return Ok(());
     }
-    let mut select = tx.prepare(
+    let failure_schema: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_checkpoint_material_failed')",
+        [],
+        |row| row.get(0),
+    )?;
+    let terminal_filter = if failure_schema {
+        "AND NOT EXISTS(SELECT 1 FROM host_checkpoint_material_failed f WHERE f.operation=c.operation)"
+    } else {
+        ""
+    };
+    let mut select = tx.prepare(&format!(
         "SELECT c.operation,c.intent FROM host_checkpoint_capture c
          LEFT JOIN host_checkpoint_material m ON m.operation=c.operation
-         WHERE m.operation IS NULL LIMIT ?1",
-    )?;
+         WHERE m.operation IS NULL {terminal_filter} LIMIT ?1",
+    ))?;
     let rows = select.query_map([i64::from(limits.max_checkpoints) + 1], |row| {
         Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
     })?;
@@ -122,11 +145,13 @@ impl ControllerJournal {
         let limits = bound_root(&tx, root)?;
         if let Some(original) = recorded(&tx, &operation)? {
             return if original == binding {
+                require_not_failed(&tx, &operation)?;
                 Ok(false)
             } else {
                 Err(JournalError::Conflict)
             };
         }
+        require_not_failed(&tx, &operation)?;
         if load(&tx, "operation=?1", [&operation])?.is_some() {
             return Err(JournalError::Conflict);
         }
@@ -140,9 +165,9 @@ impl ControllerJournal {
             Some((&expected.execution.session, expected.execution.incarnation)),
         )?;
         let (count, used): (u32, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(CASE WHEN r.removed=1 THEN 0 ELSE m.reserved_bytes END),0)
+            "SELECT count(*),coalesce(sum(m.reserved_bytes),0)
              FROM host_checkpoint_material m LEFT JOIN host_checkpoint_material_retirement r
-             ON m.checkpoint=r.checkpoint",
+             ON m.checkpoint=r.checkpoint WHERE r.removed IS NOT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -173,8 +198,12 @@ impl ControllerJournal {
         self.world()?;
         let conn = &self.journal.connection;
         bound_root(conn, root)?;
-        match recorded(conn, &key(intent)?)? {
-            Some(binding) if binding == serde_json::to_vec(intent)? => Ok(true),
+        let operation = key(intent)?;
+        match recorded(conn, &operation)? {
+            Some(binding) if binding == serde_json::to_vec(intent)? => {
+                require_not_failed(conn, &operation)?;
+                Ok(true)
+            }
             Some(_) => Err(JournalError::Conflict),
             None => Ok(false),
         }
@@ -192,6 +221,7 @@ impl ControllerJournal {
         let expected = serde_json::to_vec(intent)?;
         match recorded(conn, &operation)? {
             Some(binding) if binding == expected => {
+                require_not_failed(conn, &operation)?;
                 Ok(load(conn, "operation=?1", [operation])?.map(|row| row.plan))
             }
             Some(_) => Err(JournalError::Conflict),

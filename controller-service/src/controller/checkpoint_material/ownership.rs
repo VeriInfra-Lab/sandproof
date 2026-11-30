@@ -288,7 +288,7 @@ pub(super) fn pin_reader(
                 return Err(JournalError::Conflict);
             }
             let count: i64 = tx.query_row(
-                "SELECT count(*) FROM host_checkpoint_material_reader",
+                "SELECT count(*) FROM host_checkpoint_material_reader WHERE finished=0",
                 [],
                 |r| r.get(0),
             )?;
