@@ -1,0 +1,41 @@
+import RecoveredSandboxWitness
+import RetainedFullConnection
+import RecoveredReceiptGuard
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+
+abbrev Base := SandproofUnloadContinuedReady.Representations
+abbrev rowReps (base : Base) := reps (recordReps (RecoveredQuestion.questionReps base))
+abbrev Row (base : Base) := @RecordSelect.Row (rowReps base)
+abbrev WorkValue (base : Base) :=
+  @SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.SourceWork (rowReps base)
+abbrev Req (base : Base) := @SandproofUnloadContinuedReady.capture.source.SourceObservationRequirement (rowReps base)
+abbrev Full := SourceEndAccessorModel.Full
+abbrev Error := SourceEndReceiptModel.Journal
+abbrev Question := SourceEndAccessorModel.Question
+abbrev Reply (α : Type) := Result (core.result.Result α Error)
+abbrev Net := SandproofSourceOriginRust.sandbox_controller_core.model.NetworkPolicy
+abbrev FileRef := SandproofSourceOriginRust.sandbox_controller_core.model.FilePolicyRef
+abbrev Hand := SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff
+abbrev Saved := SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.OriginalContinuation
+
+abbrev SavedCall := core.ops.function.FnOnce (Hand → Result (Option Saved)) Hand (Option Saved)
+abbrev originalSaved := SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation
+
+/-- A witness for the external Rust function-item shim on the one function passed by work. -/
+def applySaved : SavedCall := ⟨fun f h => f h⟩
+
+/-- Quantification over these later calls makes the prefix independent of their outcomes. -/
+structure Later (base : Base) where
+  dispatchSaved : SavedCall
+  onOriginal : ∀ h, dispatchSaved.call_once originalSaved h = originalSaved h
+  validate : Row base → SourceOrigin.World → Reply Unit
+  receipt : Row base → Reply (Option ReceiptGuard.Saved)
+  compareReceipt : core.cmp.PartialEq ReceiptGuard.Saved ReceiptGuard.Saved
+  requirement : WorkValue base → Result (Req base)
+  cloneRequirement : Req base → Result (Req base)
+  cloneNetwork : Net → Result Net
+  construct : SourceOrigin.Identity → Full → Req base → ReceiptGuard.Saved → Net → FileRef → Result Question
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent

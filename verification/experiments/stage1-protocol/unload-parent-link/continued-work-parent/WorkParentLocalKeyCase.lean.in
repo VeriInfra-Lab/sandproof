@@ -1,0 +1,48 @@
+import WorkParentActual
+import WorkParentObservation
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase
+
+abbrev wrong (base : Base) :=
+  @Actual.controller.lifecycle_inbox.source_work.full.continuation.work ⟨base⟩
+
+variable (base : Base) (seed : Row base) (box : RecoveredQuestion.OriginSandbox)
+local notation "r" => row base seed
+local notation "w" => RecoveredSandbox.oneSandbox box
+
+theorem local_key_result :
+    wrong base (calls base) r w = .ok (.Ok (some (answer base seed box
+      {id.key with operation := SourceOrigin.Historical.Case.binding.operation}))) := by
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  have keyRead := picked base seed
+  have planRead := plan_read box
+  have boxRead := (RecoveredSandbox.history_with_one_sandbox box).2
+  have fullRead := full_read base seed
+  unfold keyOf at keyRead
+  unfold planAt at planRead
+  unfold fullOf at fullRead
+  have capture : plan.capture = some hand := rfl
+  have continuation : hand.original_continuation = some saved := rfl
+  have eqVm := SourceSavedQuestionProof.option_vm_eq (some saved.vm) (some saved.vm)
+  simp only [wrong, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+    keyRead, planRead, core.option.Option.ok_or, bind_tc_ok, core.result.Result.Insts.CoreOpsTry.branch,
+    capture, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, calls, applySaved,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    continuation, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, compares_self,
+    eqVm, decide_true, boxRead, fullRead, SourceSavedQuestionProof.clone_full]
+  simp [answer, SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source]
+  rfl
+
+include seed box in
+theorem local_operation_refutes : ¬ ConstructorCall base (wrong base) := by
+  intro contract
+  have equal := (expected base seed box (wrong base) contract).symm.trans (local_key_result base seed box)
+  simp only [Result.ok.injEq, core.result.Result.Ok.injEq, Option.some.injEq] at equal
+  have keys := congrArg (fun q : Question => q.identity.key.operation) equal
+  have distinct : id.key.operation ≠ SourceOrigin.Historical.Case.binding.operation := by decide
+  exact distinct keys
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase.local_key_result
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase.local_operation_refutes
