@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import sqlite3
 import stat
 import time
@@ -20,6 +22,30 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def original_redis_read(address, password, key, limit, timeout):
+    """Only AUTH and a bounded GET of the configured original authority."""
+    def request(*fields):
+        values = tuple(field.encode() for field in fields)
+        return f'*{len(values)}\r\n'.encode() + b''.join(
+            f'${len(value)}\r\n'.encode() + value + b'\r\n' for value in values)
+
+    require(type(password) is str and 0 < len(password) <= 512
+            and type(limit) is int and 0 < limit <= 16 * 1024**2, 'invalid protected Redis read bounds')
+    with socket.create_connection(address, timeout=timeout) as connection:
+        connection.sendall(request('AUTH', password) + request('GET', key))
+        with connection.makefile('rb') as source:
+            require(source.readline(32) == b'+OK\r\n', 'original Redis authentication unconfirmed')
+            header = source.readline(32)
+            require(re.fullmatch(rb'\$(?:0|[1-9][0-9]{0,8})\r\n', header),
+                    'original Redis authority bulk reply unavailable')
+            length = int(header[1:-2])
+            require(0 < length <= limit, 'original Redis authority reply exceeds its bound')
+            raw = source.read(length)
+            require(len(raw) == length and source.read(2) == b'\r\n',
+                    'original Redis authority reply was incomplete')
+    return json.loads(raw)
+
+
 class Stores:
     """Read the protected Redis business block and host SQLite transactions."""
     def __init__(self, profile, deadline):
@@ -32,21 +58,30 @@ class Stores:
         address, port = redis['address'].rsplit(':', 1)
         require(address == '127.0.0.1' and port.isdecimal() and 0 < int(port) < 65536,
                 'original dedicated Redis listener required')
-        cli = trusted_path(Path(redis['cli']))
-        with cli.open('rb') as stream:
-            meta = os.fstat(stream.fileno())
-            require(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= 16 * 1024**2
-                    and os.path.samestat(meta, cli.lstat())
-                    and hashlib.file_digest(stream, 'sha256').hexdigest() == redis['cli_sha256'],
-                    'Redis readback binary differs from the approved original')
-        self.command = [str(cli), '-h', address, '-p', port, '--raw', 'GET',
-                        'sandproof:authority:' + path_id(profile['create']['key']['deployment'])]
-        self.env = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'REDISCLI_AUTH': redis['password']}
+        self.address = (address, int(port))
+        self.key = 'sandproof:authority:' + path_id(profile['create']['key']['deployment'])
+        self.password = redis['password']
         self.limit = min(redis['max_block_bytes'], 16 * 1024**2)
+        self.command = None
+        if 'cli' in redis:
+            cli = trusted_path(Path(redis['cli']))
+            with cli.open('rb') as stream:
+                meta = os.fstat(stream.fileno())
+                require(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= 16 * 1024**2
+                        and os.path.samestat(meta, cli.lstat())
+                        and hashlib.file_digest(stream, 'sha256').hexdigest() == redis['cli_sha256'],
+                        'Redis readback binary differs from the approved original')
+            self.command = [str(cli), '-h', address, '-p', port, '--raw', 'GET', self.key]
+            self.env = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'REDISCLI_AUTH': self.password}
+        else:
+            require(redis['username'] == 'default', 'original Redis default protected user required')
 
     def state(self):
-        value = bounded_json_command(self.command, self.env, timeout=min(10, remaining(self.deadline)),
-                                     max_bytes=self.limit)
+        timeout = min(10, remaining(self.deadline))
+        if self.command is None:
+            value = original_redis_read(self.address, self.password, self.key, self.limit, timeout)
+        else:
+            value = bounded_json_command(self.command, self.env, timeout=timeout, max_bytes=self.limit)
         return value['metadata']['checkpoints']
 
     def matching(self, key):

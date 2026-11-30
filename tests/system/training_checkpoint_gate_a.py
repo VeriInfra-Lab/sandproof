@@ -4,7 +4,6 @@ import hashlib
 import importlib.metadata
 import json
 import os
-import re
 from pathlib import Path
 import socket
 import stat
@@ -325,13 +324,9 @@ def exercise(runtime, deadline, report):
                              operation=key, checkpoint=cid, result=view)
     host = runtime.services.host_configs[0]
     node = host['inbox']['node']
-    store = None
-    if runtime.args.redis_cli:
-        store = Stores(dict(create=accepted, database=host['native']['database'], node=node,
-            redis=dict(runtime.services.center_config['redis'], cli=runtime.args.redis_cli,
-                       cli_sha256=runtime.args.redis_cli_sha256)), deadline)
-        store.center(key, request, view)
-        [redis_observation['record']] = store.matching(key)
+    store = Stores(dict(create=accepted, database=host['native']['database'], node=node,
+                        redis=runtime.services.center_config['redis']), deadline)
+    [redis_observation['record']] = store.matching(key)
     bundle = dict(kind='gate-a-public-saved-b-v1', candidate=report['identity']['candidate']['candidate'],
         source=dict(execution=expected['execution'], sdk=b,
                     sdk_after_save=workload_witness(workload.observe(client.sdk()), 12), physical=physical),
@@ -375,13 +370,7 @@ def main():
     parser.add_argument('--tools-manifest', type=Path, required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
-    parser.add_argument('--redis-cli', type=Path, help='fixed independent Redis authority reader')
-    parser.add_argument('--redis-cli-sha256')
     args = parser.parse_args()
-    need((args.redis_cli is None) == (args.redis_cli_sha256 is None)
-         and (args.redis_cli_sha256 is None or re.fullmatch('[0-9a-f]{64}', args.redis_cli_sha256))
-         and (not args.cold_fork or args.redis_cli is not None),
-         'cold Fork requires the independently pinned Redis reader')
     need(0 < args.scenario_timeout <= 3600 and os.access('/dev/kvm', os.R_OK | os.W_OK),
          'approved finite Linux KVM invocation required')
     sdk = importlib.metadata.distribution('e2b')

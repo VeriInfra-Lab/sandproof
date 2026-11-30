@@ -111,8 +111,8 @@ Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包
 证据包、原 Save intent、宿主 SQLite 与逐件归档材料。证据包保存原 SDK PID/start ticks、RAM nonce、
 FD 偏移、marker、原 Redis 键和原 SQLite manifest 字节。包、数据库和材料均须保留在私有目录。
 
-主控可让输入渲染器和门 A 驱动同时使用 `--cold-fork`，并给驱动提供预核对的
-`--redis-cli` 和 `--redis-cli-sha256`。该片保留两个顺序会话的额度，物理部署仍只有一个位置。
+门 A 驱动通过受保护回环连接只读核对原 Redis 业务键。主控可让输入渲染器和门 A 驱动同时使用
+`--cold-fork`。该片保留两个顺序会话的额度，物理部署仍只有一个位置。
 原运行物理退出后，由公开历史 Fork 在原登记宿主上创建一个新私有承载 VM。其只读 reader、
 准备摘要、真实 VMM 身份和原 B 摘要与 Redis 相符，固定 SDK 见证原 RAM nonce、marker 及 FD
 12→13，再用 SDK 撤销唯一分支，核对承载 VM 退出和原 B 仍可读。需使用已含正式历史

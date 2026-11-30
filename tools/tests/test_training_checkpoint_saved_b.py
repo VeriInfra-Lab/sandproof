@@ -1,18 +1,20 @@
 """No-KVM tests for binding a public B to the cold consumer and private export."""
 from copy import deepcopy
 from hashlib import sha256
+import io
 import json
 from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/system'))
 
 from _gate_a_saved_b import match_saved_b, verify_files, workload_witness
 from _hot_fanout_config import protected_checkpoint_cold
+from _training_checkpoint_stores import original_redis_read
 from training_checkpoint_saved_b_verify import verify_sql
 
 
@@ -135,3 +137,23 @@ class PublicSavedBTests(unittest.TestCase):
         self.assertEqual(center['checkpoint_save']['historical_fork']['cold_create']['template_digest'], [9] * 32)
         self.assertEqual(host['checkpoint_preparation']['root'], host['checkpoint_save']['root'])
         self.assertIs(host['checkpoint_save']['historical_fork'], True)
+
+    def test_direct_redis_only_authenticates_and_reads_the_exact_bounded_key(self):
+        address = ('127.0.0.1', 1234)
+        key = 'sandproof:authority:deployment'
+        transport = MagicMock()
+        connection = transport.__enter__.return_value
+        input_stream = connection.makefile.return_value
+        input_stream.__enter__.return_value = io.BytesIO(b'+OK\r\n$7\r\n{"b":1}\r\n')
+        with patch('_training_checkpoint_stores.socket.create_connection', return_value=transport) as connect:
+            self.assertEqual(original_redis_read(address, 'fixture', key, 64, 1), {'b': 1})
+        connect.assert_called_once_with(address, timeout=1)
+        connection.sendall.assert_called_once_with(
+            b'*2\r\n$4\r\nAUTH\r\n$7\r\nfixture\r\n'
+            b'*2\r\n$3\r\nGET\r\n$30\r\nsandproof:authority:deployment\r\n')
+        for frame, failure in ((b'-ERR\r\n', 'authentication'), (b'+OK\r\n$-1\r\n', 'bulk reply'),
+                               (b'+OK\r\n$100\r\n', 'exceeds'), (b'+OK\r\n$7\r\n{}', 'incomplete')):
+            input_stream.__enter__.return_value = io.BytesIO(frame)
+            with patch('_training_checkpoint_stores.socket.create_connection', return_value=transport):
+                with self.assertRaisesRegex(ValueError, failure):
+                    original_redis_read(address, 'fixture', key, 64, 1)

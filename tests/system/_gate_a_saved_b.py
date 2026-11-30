@@ -58,17 +58,17 @@ def match_saved_b(bundle, operation, source, expected_node):
             and redis['result'] == view and type(redis['pid']) is int and redis['pid'] > 0
             and type(redis['start_time_ticks']) is int and redis['start_time_ticks'] > 0,
             'original Redis query did not read the exact public Save')
-    if 'record' in redis:
-        record = redis['record']
-        registered, progress = record['plan'], record['progress']
-        adoption = progress['disposition']
-        require(registered['operation'] == operation and registered['request'] == request
-                and registered['host'] == expected_node and progress['state'] == 'finished'
-                and progress['result_expires_at_ms'] == view['result_expires_at_ms']
-                and adoption['kind'] == 'adopted' and bytes(adoption['manifest']).hex() == digest
-                and adoption['reserved_bytes'] == host['adopted_bytes']
-                and adoption['physical_parents'] == plan['physical_parents'],
-                'independent Redis adoption differs from host bytes')
+    require('record' in redis, 'independent original Redis Save record required')
+    record = redis['record']
+    registered, progress = record['plan'], record['progress']
+    adoption = progress['disposition']
+    require(registered['operation'] == operation and registered['request'] == request
+            and registered['host'] == expected_node and progress['state'] == 'finished'
+            and progress['result_expires_at_ms'] == view['result_expires_at_ms']
+            and adoption['kind'] == 'adopted' and bytes(adoption['manifest']).hex() == digest
+            and adoption['reserved_bytes'] == host['adopted_bytes']
+            and adoption['physical_parents'] == plan['physical_parents'],
+            'independent Redis adoption differs from host bytes')
     baseline = workload_witness(bundle['source']['sdk'], 12)
     require(bundle['source']['execution'] == source and bundle['source']['sdk_after_save'] == baseline,
             'original SDK source changed around Save')
@@ -122,8 +122,7 @@ def consume(runtime, client, routes, workload, path, pin, key, source, original,
     bundle = original_json(path, 2 * 1024**2, expected_sha256=pin)
     node = runtime.services.host_configs[0]['inbox']['node']
     checkpoint = match_saved_b(bundle, key, source, node)
-    require(bundle['source']['physical'] == original and 'record' in bundle['redis']
-            and not original_process(original['source']), 'original source is not retired or lacks independent Redis')
+    require(bundle['source']['physical'] == original and not original_process(original['source']), 'original physical source retirement differs')
     verify_files(bundle, Path(bundle['adoption']['protected_path']), original=True)
     require(client.read_json('GET', PREFIX + '/checkpoints/' + path_id(checkpoint['checkpoint']),
                              key=client.owner_key) == checkpoint, 'source retirement changed the exact public B')
