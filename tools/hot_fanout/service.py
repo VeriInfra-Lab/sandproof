@@ -225,14 +225,17 @@ def serve(owner, endpoint):
 
 
 def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
-                          max_branches, max_batches, ports, workload=None):
+                          max_branches, max_batches, ports, workload=None, checkpoint=None):
     """Use at the trusted workload's single-threaded preparation boundary."""
+    if endpoint is not None and checkpoint is not None:
+        raise ValueError("workspace checkpoint requires the host-only vsock")
     with GuestFanout(state, checkpoint_id, backend, max_branches=max_branches,
                      max_batches=max_batches, ports=ports) as owner:
-        backend.attach_prepared_donor(workload, manager_fds=(owner._lock,))
+        locks = (owner._lock,) if checkpoint is None else (owner._lock, checkpoint.lock)
+        backend.attach_prepared_donor(workload, manager_fds=locks)
         try:
             if endpoint is None:
-                serve_vsock(owner)
+                serve_vsock(owner, checkpoint=checkpoint)
             else:
                 serve(owner, endpoint)
         finally:

@@ -4,6 +4,7 @@ The DeltaFS ioctl layout and checkpoint mode follow DeltaBox at
 1054de552758229f34daebd34f696da0d56e7919 (MIT, DELTABOX-LICENSE).
 """
 
+from contextlib import contextmanager
 import ctypes
 from dataclasses import asdict, dataclass
 import fcntl
@@ -29,6 +30,15 @@ WORKSPACE = "/work"
 DEADLINE = 5
 
 
+@contextmanager
+def _process_directory(pid):
+    fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True)
 class Process:
     pid: int
@@ -37,11 +47,18 @@ class Process:
 
     @classmethod
     def read(cls, pid):
-        proc = Path("/proc") / str(pid)
-        _, _, fields = (proc / "stat").read_text().rpartition(") ")
-        if not fields or fields.split()[0] in ("Z", "X"):
+        with _process_directory(pid) as directory:
+            return cls._read_directory(pid, directory)
+
+    @classmethod
+    def _read_directory(cls, pid, directory):
+        with os.fdopen(os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=directory)) as stream:
+            _, _, fields = stream.read().rpartition(") ")
+        values = fields.split()
+        if len(values) <= 19 or values[0] in ("Z", "X"):
             raise ProcessLookupError("checkpoint process is gone")
-        return cls(pid, int(fields.split()[19]), (proc / "ns/pid").stat().st_ino)
+        namespace = os.stat("ns/pid", dir_fd=directory).st_ino
+        return cls(pid, int(values[19]), namespace)
 
     def current(self):
         try:
@@ -125,6 +142,14 @@ def _workspace_matches(init, merged):
         return False
 
 
+def source_matches(source):
+    worker = source.worker
+    return (worker.pid_namespace == source.init.pid_namespace and worker.current()
+            and _pids(source.scope) == {worker.pid}
+            and _workspace_matches(source.init, source.merged)
+            and _workspace_matches(worker, source.merged))
+
+
 def _check_workload_files(process):
     root = process / "root"
     workspace = WORKSPACE + "/"
@@ -168,13 +193,17 @@ def _criu(init, action, images, work, *options, scope=None):
         raise ProcessLookupError("checkpoint namespace keeper exited")
     fds = []
     try:
-        namespace_args = []
-        for kind, option in (("mnt", "mount"), ("pid", "pid"), ("net", "net")):
-            fd = os.open(f"/proc/{init.pid}/ns/{kind}", os.O_RDONLY)
-            fds.append(fd)
-            namespace_args.append(f"--{option}=/proc/self/fd/{fd}")
-        if not init.current() or os.fstat(fds[1]).st_ino != init.pid_namespace:
-            raise ProcessLookupError("checkpoint namespace changed")
+        with _process_directory(init.pid) as directory:
+            if init != Process._read_directory(init.pid, directory):
+                raise ProcessLookupError("checkpoint namespace keeper changed")
+            namespace_args = []
+            for kind, option in (("mnt", "mount"), ("pid", "pid"), ("net", "net")):
+                fd = os.open(f"ns/{kind}", os.O_RDONLY, dir_fd=directory)
+                fds.append(fd)
+                namespace_args.append(f"--{option}=/proc/self/fd/{fd}")
+            if (init != Process._read_directory(init.pid, directory)
+                    or os.fstat(fds[1]).st_ino != init.pid_namespace):
+                raise ProcessLookupError("checkpoint namespace changed")
         argv = [NSENTER, *namespace_args, "--", CRIU, "--no-default-config", action,
                 "-D", str(images), "-W", str(work), "--shell-job", "--file-locks",
                 "--manage-cgroups=ignore", *map(str, options)]
@@ -262,9 +291,7 @@ class LinuxCheckpoint:
         slot = self.paths / plan.operation_id
         with self.capture_boundary(plan) as source:
             worker = source.worker
-            if (worker.pid_namespace != source.init.pid_namespace or not worker.current()
-                    or _pids(source.scope) != {worker.pid}
-                    or not _workspace_matches(source.init, source.merged)):
+            if not source_matches(source):
                 raise ValueError("unsupported workload scope")
             process = Path("/proc") / str(worker.pid)
             if (sum(1 for _ in (process / "task").iterdir()) != 1
@@ -313,6 +340,9 @@ class LinuxCheckpoint:
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         self.materials.import_adopted(plan, host_manifest, original_operation, original_source, readers)
 
+    def observe_import(self, plan):
+        return self.materials.imported(plan).prepare == plan
+
     def _prepare(self, plan):
         imported = self.materials.imported(plan)
         material = self.material_mounts.mount(plan, imported)
@@ -325,7 +355,10 @@ class LinuxCheckpoint:
         slot.mkdir(mode=0o700)
         _criu(candidate.init, "restore", material.images, slot, "--restore-detached",
               "--leave-stopped", scope=candidate.scope)
-        receipt = self._candidate_receipt(plan, candidate)
+        occupancy = self.material_mounts.occupancy(imported)
+        if occupancy != material.occupancy:
+            raise OSError("checkpoint material occupancy changed while preparing")
+        receipt = self._candidate_receipt(plan, candidate, occupancy)
         if receipt is None:
             raise OSError("CRIU candidate not present in its exact scope")
         _write_receipt(slot, receipt)
@@ -335,14 +368,19 @@ class LinuxCheckpoint:
         if receipt is None or plan.kind == "capture":
             return receipt
         candidate = self.candidate_lookup(plan)
-        observed = self._candidate_receipt(plan, candidate)
+        imported = self.materials.imported(plan, verify=False)
+        occupancy = self.material_mounts.occupancy(imported)
+        observed = self._candidate_receipt(plan, candidate, occupancy)
         return observed if observed == receipt else None
 
     @staticmethod
-    def _candidate_receipt(plan, candidate):
+    def _candidate_receipt(plan, candidate, occupancy):
         # A successful CRIU tool reply alone is insufficient. The retained
         # scope must contain just the namespace keeper and one stopped worker.
         if candidate is None or not _workspace_matches(candidate.init, candidate.merged):
+            return None
+        scope = candidate.scope.stat(follow_symlinks=False)
+        if not stat.S_ISDIR(scope.st_mode):
             return None
         pids = _pids(candidate.scope)
         if candidate.init.pid not in pids:
@@ -352,10 +390,14 @@ class LinuxCheckpoint:
         if len(workers) != 1:
             return None
         worker, = workers
-        if _state(worker.pid) != "T" or not _workspace_matches(worker, candidate.merged):
+        if (_state(worker.pid) != "T" or not _workspace_matches(worker, candidate.merged)
+                or not candidate.init.current() or _pids(candidate.scope) != pids
+                or not os.path.samestat(scope, candidate.scope.stat(follow_symlinks=False))):
             return None
-        return {"workspace": WORKSPACE, "process": asdict(worker),
-                "material_sha256": plan.material_sha256}
+        return {"workspace": WORKSPACE, "process": asdict(worker), "keeper": asdict(candidate.init),
+                "scope": {"device": scope.st_dev, "inode": scope.st_ino},
+                "material_sha256": plan.material_sha256,
+                "material_occupancy": [asdict(volume) for volume in occupancy]}
 
     def discard(self, plan):
         # The template must kill the exact reserved cgroup, verify emptiness

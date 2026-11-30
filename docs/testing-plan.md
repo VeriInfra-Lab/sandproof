@@ -74,6 +74,7 @@ HTTP、持久化和实机分别按下面的产品路径取证。
 
 离线装配用 [build_workspace_checkpoint_guest.py](../tools/build_workspace_checkpoint_guest.py) 的 `--assets`、`--inventory-sha256`、`--output`。
 受信材料目录提供 `inputs.json`，按文件名登记 `bytes` 和 `sha256`，包含 `rootfs.ext4`、`kernel`、`criu-real`、动态加载器 `loader` 及 CRIU 依赖的实际 SONAME 文件。装配器用[原型输入锁](../references/checkpoint-guest.json)核对前三项，并用独立提供的清单摘要核对全量输入。使用受信 Linux x86_64 的 e2fsprogs 对私有镜像装配，读回并比对安装的字节、原 envd 和输出摘要；装配不会启用监听器。
+重建修订 `lane8-criu411` 通过独立的[修订输入锁](../references/checkpoint-guest-lane8-criu411.json)指定原型锁、线 8 原回执、六件运行依赖和独立清单摘要。装配命令增加 `--revision lane8-criu411`，并使用锁中的 `E2FSPROGS_FAKE_TIME`。两次独立构建都比较整盘摘要和逐件读回；只在实际摘要相等时记录镜像字节等价。该修订仍使用原型内核和基盘的原版 envd。
 固定模板启动时在自己的私有工作盘运行 `probe_workspace_tools`，以实机 CRIU check 和独立测试 OverlayFS 的 DeltaFS ioctl 验证配置。该回执只用于证明能力探测，仍须核对模板与宿主设备及实际监听器。原型核验的是 QEMU/KVM 使用的内核；候选 Firecracker 启动、裁剪配置、动态依赖封存和第二次干净装配需要各自原始回执。
 
 [材料专项回归](../tools/tests/test_checkpoint_material.py)覆盖错作用域、操作变更、超额、截断、多余与错摘要字节、原导入重放，以及真实 ext4 镜像中的文件内容、硬链接、属主、xattr。真实白化设备、受保护属性、挂载和 CRIU 恢复仍使用下述 KVM 场景。

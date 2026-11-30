@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "revision": "lane8-criu411",
+  "profile": "deltafs-criu-workspace-lane8-criu411",
+  "pilot_lock_sha256": "69149c925843c98c84566aa053dd740678d1a2fc7618a014fde2efc7305e4c81",
+  "lane8_receipt_sha256": "54aa897ec6db055a5a93486f708af8f821a78e164c29d9d66bc5a8cc7ca35fb5",
+  "source": {
+    "bytes": 1443390,
+    "sha256": "a5338fe696395843543e6e09c85ccaf36614bf172c26fe8506191b7b930d2dae"
+  },
+  "adapted_recipe": {
+    "bytes": 937,
+    "sha256": "f06ff431d7787048e6d379f8f33887f8c8289976bba31d6f06c64ba794fce252"
+  },
+  "toolchain": {
+    "bytes": 2608,
+    "sha256": "ddc17e012abab27881e01d6c3f64c3e6116507c5a723c83df2c67b6c0388c3f9"
+  },
+  "e2fsprogs_fake_time": 1796032100,
+  "inventory_sha256": "84099db8feaaec209468e9a878265952699d280a679ea661fb6c297afbd0d32f",
+  "envd": {
+    "bytes": 11505788,
+    "sha256": "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab"
+  },
+  "runtime": {
+    "criu-real": {
+      "bytes": 6397616,
+      "sha256": "a12c690f33791abc302869189e166f6e601b42de1bf6974248e9b5ad3df54a5b"
+    },
+    "loader": {
+      "bytes": 236616,
+      "sha256": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f"
+    },
+    "libc.so.6": {
+      "bytes": 2129424,
+      "sha256": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a"
+    },
+    "libnet.so.1": {
+      "bytes": 96704,
+      "sha256": "7806190e348a47b80619e53c6cad8e9d156422a6e19d7230fc93f1044c4eff87"
+    },
+    "libnl-3.so.200": {
+      "bytes": 133944,
+      "sha256": "afcb69e2ef0b46c2ce7b7483848332fa9462776d33163f64209acf01f86eddd7"
+    },
+    "libprotobuf-c.so.1": {
+      "bytes": 39016,
+      "sha256": "1b56fcc1ca69d7fd7986c0c326a559ab0db87d3df9a3362b745ba021334dcef1"
+    }
+  }
+}
