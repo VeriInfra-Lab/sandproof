@@ -309,7 +309,17 @@ impl LinuxWorker {
         if let Some(pin) = self.require_hot_fanout_pin(&secret)? {
             let runtime = self.runtime(binding.sandbox, binding.vm)?;
             let identity = runtime.source_process_identity(&name)?;
-            self.verify_guest_checkpoint_control(&runtime, &name, &identity, &secret)?;
+            let reply = runtime.exchange_hot_fanout_control(
+                &name,
+                &identity,
+                br#"{"operation":"probe"}"#,
+                Duration::from_secs(2),
+            )?;
+            if !hot_checkpoint_matches(&reply, pin) {
+                return Err(
+                    "hot fan-out checkpoint is not ready with its approved identity".into(),
+                );
+            }
             if pin.checkpoint_bootstrap {
                 let initial = Self::initial_binding(&name, binding.generation, pin)?;
                 let exchange = |request: &[u8]| {

@@ -12,7 +12,7 @@ use sandproof_protocol::{
 };
 use std::num::{NonZeroU16, NonZeroU64};
 
-fn adopt(
+pub(super) fn adopt(
     authority: &SharedBusinessAuthority,
     owner: &TenantId,
     expected: &TargetPrecondition,
