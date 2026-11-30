@@ -454,6 +454,7 @@ mod hot_fanout_tests {
             descriptor_digest: template.canonical_digest().unwrap(),
             checkpoint_id: "trained".into(),
             max_branches: 4,
+            checkpoint_bootstrap: false,
         };
         assert!(
             approved_hot_template(None, Some(&template))
@@ -495,6 +496,7 @@ mod hot_fanout_tests {
             descriptor_digest: template.canonical_digest().unwrap(),
             checkpoint_id: "trained".into(),
             max_branches: 4,
+            checkpoint_bootstrap: false,
         };
         assert!(approved_hot_template(Some(&pin), Some(&template)).is_err());
         for (checkpoint, count) in [("", 4), ("a/b", 4), ("trained", 0), ("trained", 65)] {

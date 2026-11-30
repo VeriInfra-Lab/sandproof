@@ -91,6 +91,9 @@ pub struct HotFanoutTemplate {
     pub descriptor_digest: [u8; 32],
     pub checkpoint_id: String,
     pub max_branches: u8,
+    /// Require the host-only initial checkpoint runtime binding at cold boot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_bootstrap: bool,
 }
 
 impl HotFanoutTemplate {
