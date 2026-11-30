@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -163,26 +164,138 @@ def original_roles(data, root, cgroup, candidate, configuration_sha256, stack, p
     return expected, live, facts
 
 
-def owner_query(config, accepted):
-    owner_id = accepted['key']['owner']
-    require(type(owner_id) is str and re.fullmatch(r'[1-9][0-9]*', owner_id) is not None,
-            'noncanonical original owner')
-    [owner] = [row['secret'] for row in config['credentials'] if type(row['tenant']) is int and str(row['tenant']) == owner_id]
-    require(re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', config['bind'])
-            and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', accepted['session'])
-            and config['deployment_id'] == accepted['key']['deployment'], 'foreign original owner API')
-    req = urllib.request.Request('http://' + config['bind'] + '/sandproof/lifecycle/sessions/'
-                                + accepted['session'], headers={'X-API-Key': owner})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
-        raw = response.read(65537)
-    require(len(raw) <= 65536, 'public query response exceeds bound')
-    current = json.loads(raw)
+def validate_cleaned(current, accepted):
     require(current['session'] == accepted['session'] and current['phase'] == 'cleaned'
             and current['current_version'] > accepted['accepted_version']
             and current['operation'] != accepted['key']
             and all(current['operation'][key] == accepted['key'][key] for key in ('owner', 'deployment')),
             'original owner did not observe an authoritative replacement Cleaned')
     return current
+
+
+def owner_lookup(config, accepted):
+    owner_id = accepted['key']['owner']
+    require(type(owner_id) is str and re.fullmatch(r'[1-9][0-9]{0,19}', owner_id) is not None,
+            'noncanonical original owner')
+    owners = [row['secret'] for row in config['credentials']
+              if type(row['tenant']) is int and str(row['tenant']) == owner_id]
+    require(len(owners) == 1, 'unknown or duplicate original owner credential')
+    require(re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', config['bind'])
+            and re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', accepted['session'])
+            and config['deployment_id'] == accepted['key']['deployment'], 'foreign original owner API')
+    req = urllib.request.Request('http://' + config['bind'] + '/sandproof/lifecycle/sessions/'
+                                + accepted['session'], headers={'X-API-Key': owners[0]})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
+            raw = response.read(65537)
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code != 404:
+            raise
+        return dict(http_status=404, observed_at_unix_ns=time.time_ns(), view=None)
+    require(len(raw) <= 65536, 'public query response exceeds bound')
+    return dict(http_status=200, observed_at_unix_ns=time.time_ns(),
+                view=validate_cleaned(json.loads(raw), accepted))
+
+
+def prior_cleaned_evidence(path, pin, job, accepted):
+    require(path.parent == job / 'coordinator-query' and re.fullmatch(r'[0-9]{19}\.json', path.name)
+            and re.fullmatch(r'[0-9a-f]{64}', pin), 'protected independent original owner readback required')
+    private_path(path.parent, directory=True)
+    before = regular(path).stat()
+    require(0 < before.st_size <= 65536, 'independent owner readback exceeds bound')
+    raw = path.read_bytes()
+    after = path.stat()
+    require(hashlib.sha256(raw).hexdigest() == pin and os.path.samestat(before, after)
+            and (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                == (before.st_size, before.st_mtime_ns, before.st_ctime_ns),
+            'independent original Cleaned bytes changed')
+    observed_at = int(path.stem)
+    require(abs(before.st_mtime_ns - observed_at) <= 2 * 10**9 and observed_at <= time.time_ns(),
+            'independent owner readback clock does not match original file')
+    return dict(http_status=200, observed_at_unix_ns=observed_at,
+                view=validate_cleaned(json.loads(raw), accepted), independent_path=str(path),
+                sha256=pin, original_utf8=raw.decode('utf-8'))
+
+
+def public_evidence(config, accepted, previous):
+    latest = owner_lookup(config, accepted)
+    if latest['http_status'] == 200:
+        require(previous is None or previous['view'] == latest['view'],
+                'original public Cleaned identity changed')
+        return dict(cleaned=previous or latest, latest=latest)
+    require(previous is not None, 'current original owner 404 has no protected prior 200 Cleaned')
+    retention_ms = config['bounds']['result_retention_ms']
+    require(type(retention_ms) is int and retention_ms > 0, 'original result retention policy required')
+    elapsed_ns = latest['observed_at_unix_ns'] - previous['observed_at_unix_ns']
+    require(elapsed_ns >= retention_ms * 10**6, 'original owner 404 predates conservative retention bound')
+    return dict(cleaned=previous, latest=latest, policy_retention_ms=retention_ms,
+                first_absence_observed_unix_ns=latest['observed_at_unix_ns'],
+                last_presence_observed_unix_ns=previous['observed_at_unix_ns'])
+
+
+def node_capacity(readiness, expected_node):
+    """Recognize the original one-slot trial's delayed instance release."""
+    require(readiness['schema_version'] == 1, 'unknown original center readiness schema')
+    node = readiness['node']
+    require(node['identity'] == expected_node and node['mode'] == 'accepting',
+            'original registered node is foreign or not accepting')
+    free, limit = node['free'], node['limit']
+    require(set(free) == set(limit) == set(ZERO)
+            and all(type(n) is int and n >= 0 for n in (*free.values(), *limit.values()))
+            and limit['instances'] == 1 and free['instances'] in (0, 1)
+            and all(free[field] == limit[field] for field in ZERO if field != 'instances'),
+            'original node capacity differs beyond the one pending instance')
+    return free['instances'] == limit['instances']
+
+
+def read_capacity(roles, group, host):
+    binary, path, _ = roles['host-0']
+    readiness = command(binary, path, group, action='observe-center', timeout=15)
+    return readiness, node_capacity(readiness, host['inbox']['node'])
+
+
+def retain_first_absence(earlier, latest):
+    if 'first_absence_observed_unix_ns' in earlier and 'first_absence_observed_unix_ns' in latest:
+        latest = latest | {'first_absence_observed_unix_ns': min(
+            earlier['first_absence_observed_unix_ns'], latest['first_absence_observed_unix_ns'])}
+    return latest
+
+
+def center_original_result(audit, config, host, accepted, public):
+    require(audit['deployment'] == config['deployment_id'] and audit['reserved_resources'] == ZERO,
+            'original center charge remains or is foreign')
+    require(len(audit['sandboxes']) <= 1, 'unexpected second trial session in original Redis authority')
+    if audit['sandboxes']:
+        [row] = audit['sandboxes']
+        require(row['create']['binding']['session'] == accepted['session'], 'foreign original session in audit')
+        [create] = [value for value in row['operations'] if value['binding']['key'] == accepted['key']]
+        require(row['released'] is True and row['phase'] == 'cleaned'
+                and create['accepted_version'] == accepted['accepted_version'] and create['operation']['kind'] == 'create',
+                'original Redis lookup lost the original keyed Create')
+        return dict(state='retained-keyed-create', create=create)
+    require(public['latest']['http_status'] == 404 and 'policy_retention_ms' in public,
+            'original Redis session absent without independently observed expiry')
+    clean = public['cleaned']['view']
+    matching = []
+    for lane in audit['retention_lanes']:
+        terminal = lane['last_retired']
+        if lane['node'] != host['inbox']['node'] or terminal is None:
+            continue
+        intent = terminal['request']
+        binding = intent['request']['binding']
+        retained = intent['retention']
+        if (terminal['status'] == 'cleaned' and binding['session'] == accepted['session']
+                and binding['key'] == clean['operation'] and binding['node'] == host['inbox']['node']
+                and intent['accepted_version'] == clean['current_version']
+                and intent['request']['operation']['kind'] == 'destroy'
+                and lane['retention_slot'] == retained['slot'] and lane['retired_through'] == retained['window']):
+            matching.append(lane)
+    require(len(matching) == 1, 'original Redis audit lacks exact terminal retirement witness')
+    return dict(state='retired-original-window', lane=matching[0],
+                configured_retention_ms=public['policy_retention_ms'],
+                last_presence_observed_unix_ns=public['last_presence_observed_unix_ns'],
+                first_absence_observed_unix_ns=public['first_absence_observed_unix_ns'])
 
 
 def host_live_readback(config, root, accepted):
@@ -373,8 +486,7 @@ def recover(args, keeper, stack):
             'original candidate, approval, lease, or volume does not match')
     check_lease(lease)
     native = regular(job / 'trial/storage/control/native.lock')
-    lock_fd = take_lock(native, stack)
-    lock = os.fstat(lock_fd)
+    lock = native.stat() if args.check_capacity else os.fstat(take_lock(native, stack))
     require(stamp(control / 'native.lock') == stamp(native) and
             quota['native_lock_identity'] == record(deployment)['native_lock_identity'] ==
             dict(device=lock.st_dev, inode=lock.st_ino, owner_uid=lock.st_uid),
@@ -419,21 +531,26 @@ def recover(args, keeper, stack):
     no_uid_processes(range(uid, uid + host['native']['bounded_host']['maintenance']['max_host_slots']))
     no_uid_processes((65532, 65533), allowed=tuple(proc.pid for proc in live.values()))
     require(ns not in run('/usr/sbin/ip', 'netns', 'list'), 'original named netns remains')
+    if args.check_capacity:
+        host_live_readback(host, root, accepted)
+        readiness, available = read_capacity(roles, cgroup, host)
+        print(json.dumps(dict(candidate=args.candidate, operation=accepted['key'],
+                              capacity='released' if available else 'retained-instance',
+                              node=readiness['node'])))
+        return 0 if available else 75
+    independent = (prior_cleaned_evidence(args.prior_cleaned, args.prior_cleaned_sha256, job, accepted)
+                   if args.prior_cleaned is not None else None)
     if args.resume:
         observed = record(args.archive / 'observation.json')
         require(observed['candidate'] == args.candidate and observed['original_create'] == accepted['key']
                 and record(args.archive / 'admission.json') == admission, 'foreign archived original acceptance')
-        current = record(args.archive / 'public_cleaned.json')
-        if 'center' in live:
-            require(owner_query(center, accepted) == current, 'original public owner readback changed')
+        public = record(args.archive / 'public_evidence.json')
+        require(independent is None or independent == public['cleaned'], 'original independent prior 200 changed')
     else:
-        current = owner_query(center, accepted)
-        binary, path, _ = roles['host-0']
-        readiness = command(binary, path, cgroup, action='observe-center')
-        node = readiness['node']
-        require(node['identity'] == host['inbox']['node'] and node['mode'] == 'accepting'
-                and node['free'] == node['limit'], 'original live center still reports charged node capacity')
+        public = public_evidence(center, accepted, independent)
+        readiness, available = read_capacity(roles, cgroup, host)
         write_once(args.archive / 'original-center-readiness.json', readiness)
+        require(available, 'original live center still reports charged instance capacity')
     health = host_live_readback(host, root, accepted)
     image = regular(control / 'volume.xfs')
     storage_receipt = record(control / 'storage.json')
@@ -444,7 +561,7 @@ def recover(args, keeper, stack):
                      '--capture-settings', str(inputs / 'capture-settings.json'))
     if not args.resume:
         write_once(args.archive / 'storage-before.json', json.loads(run(*storage_check)))
-        for name, value in dict(failed_trial=failure, public_cleaned=current, host_before=health, managers=facts,
+        for name, value in dict(failed_trial=failure, public_evidence=public, host_before=health, managers=facts,
                                 storage=storage_receipt, candidate=candidate, projection=projection,
                                 installation=record(deployment), quota=quota, admission=admission).items():
             write_once(args.archive / (name + '.json'), value)
@@ -468,8 +585,23 @@ def recover(args, keeper, stack):
         return
     check_lease(lease)
     check_groups()
-    require(('center' not in live or owner_query(center, accepted) == current) and
-            host_live_readback(host, root, accepted) == health, 'original readback changed before stop')
+    require(host_live_readback(host, root, accepted) == health, 'original readback changed before stop')
+    last_lookup = args.archive / 'center-lookup-before-stop.json'
+    last_capacity = args.archive / 'center-capacity-before-stop.json'
+    if 'center' in live:
+        readiness, available = read_capacity(roles, cgroup, host)
+        require(available, 'original reserved instance has not returned before stop')
+        if not last_lookup.exists():
+            latest = public_evidence(center, accepted, public['cleaned'])
+            receipt(args.archive, 'center-lookup-before-stop', retain_first_absence(public, latest))
+        if not last_capacity.exists():
+            receipt(args.archive, 'center-capacity-before-stop', readiness)
+    public = record(last_lookup)
+    # Existing recovery archives can predate this witness. On resumed work
+    # whose center was already stopped the original pre-effects readiness is
+    # still sealed and independently audited after exit.
+    readiness = record(last_capacity if last_capacity.exists() else args.archive / 'original-center-readiness.json')
+    require(node_capacity(readiness, host['inbox']['node']), 'sealed original readiness still held the instance')
     require(set(service_cgroup.observe(cgroup)['pids']) == {proc.pid for proc in live.values()},
             'manager cohort changed before stop')
     stop_role('center', args.archive, live, facts, keeper['boot_id'])
@@ -481,14 +613,9 @@ def recover(args, keeper, stack):
         require('redis' in live, 'original Redis unavailable before sealed keyed audit')
         binary, path, uid_center = roles['center']
         center_audit = command(binary, path, cgroup, uid=uid_center, gid=uid_center)
-    require(center_audit['deployment'] == center['deployment_id']
-            and center_audit['reserved_resources'] == ZERO, 'original center charge remains or is foreign')
-    [row] = [row for row in center_audit['sandboxes'] if row['create']['binding']['session'] == accepted['session']]
-    [create] = [value for value in row['operations'] if value['binding']['key'] == accepted['key']]
-    require(row['released'] is True and row['phase'] == 'cleaned'
-            and create['accepted_version'] == accepted['accepted_version'] and create['operation']['kind'] == 'create',
-            'original Redis lookup lost the original keyed Create')
+    retirement = center_original_result(center_audit, center, host, accepted, public)
     receipt(args.archive, 'center-after', center_audit)
+    receipt(args.archive, 'center-original-result', retirement)
     receipt(args.archive, 'host-after', host_offline_audit(host, roles, cgroup, health, accepted))
     stop_role('redis', args.archive, live, facts, keeper['boot_id'])
     archive_aof(roles['redis'][1], args.archive)
@@ -558,23 +685,34 @@ def main():
     parser.add_argument('--job', type=Path, required=True)
     parser.add_argument('--candidate', required=True)
     parser.add_argument('--lease', required=True)
-    parser.add_argument('--archive', type=Path, required=True)
-    parser.add_argument('--settle', action='store_true')
+    parser.add_argument('--archive', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--settle', action='store_true')
+    mode.add_argument('--check-capacity', action='store_true',
+                      help='read original capacity without manual/native locks; 75 if the instance is held')
     parser.add_argument('--resume', action='store_true', help='continue a sealed archive before physical removal')
+    parser.add_argument('--prior-cleaned', type=Path, help='independent original owner HTTP 200 Cleaned')
+    parser.add_argument('--prior-cleaned-sha256')
     parser.add_argument('--manual-lock-fd', type=int)
     parser.add_argument('--namespace-fd', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     require(os.geteuid() == 0 and args.job.parent == RUNS and re.fullmatch(r'gate-a-[A-Za-z0-9]+', args.job.name)
             and re.fullmatch(r'[0-9a-f]{40}', args.candidate) and re.fullmatch(r'[0-9a-f]{64}', args.lease)
-            and args.archive.parent == args.job and re.fullmatch(r'recovery-[A-Za-z0-9-]+', args.archive.name),
+            and (args.check_capacity or (args.archive is not None and args.archive.parent == args.job
+                 and re.fullmatch(r'recovery-[A-Za-z0-9-]+', args.archive.name))),
             'exact protected original trial, candidate, lease and fresh archive required')
+    require(not args.check_capacity or (not args.resume and args.manual_lock_fd is None
+            and args.archive is None and args.prior_cleaned is None),
+            'capacity observation uses only the original trial, candidate and lease')
+    require((args.prior_cleaned is None) == (args.prior_cleaned_sha256 is None),
+            'both prior Cleaned path and SHA-256 are required')
     private_path(args.job, directory=True)
     keeper = record(args.job / 'preserved-mount-namespace.json')
     require(keeper['boot_id'] == BOOT_ID.read_text().strip()
             and re.fullmatch(r'/run/sb\.[A-Za-z0-9]{4}', keeper['alias']), 'original boot or alias changed')
     with ExitStack() as stack:
-        lock = take_lock(regular(MANUAL_LOCK, uid=MANUAL_LOCK.stat().st_uid), stack,
-                         inherited=args.manual_lock_fd)
+        lock = None if args.check_capacity else take_lock(
+            regular(MANUAL_LOCK, uid=MANUAL_LOCK.stat().st_uid), stack, inherited=args.manual_lock_fd)
         if args.namespace_fd is None:
             proc = Path('/proc') / str(keeper['pid'])
             fd = os.open(proc / 'ns/mnt', os.O_RDONLY)
@@ -583,13 +721,15 @@ def main():
                     and os.readlink(f'/proc/self/fd/{fd}') == keeper['mount_namespace'],
                     'keeper PID, start ticks or mount namespace changed')
             forwarded = [*sys.argv[1:], '--namespace-fd', str(fd)]
-            if args.manual_lock_fd is None:
+            if lock is not None and args.manual_lock_fd is None:
                 forwarded += ['--manual-lock-fd', str(lock)]
             return subprocess.run(('/usr/bin/nsenter', f'--mount=/proc/self/fd/{fd}', '--',
                                    sys.executable, '-B', __file__, *forwarded),
-                                  pass_fds=(fd, lock), check=False).returncode
+                                  pass_fds=(fd,) if lock is None else (fd, lock), check=False).returncode
         require(os.readlink(f'/proc/self/fd/{args.namespace_fd}') == keeper['mount_namespace'],
                 'lost bound original mount namespace descriptor')
+        if args.check_capacity:
+            return recover(args, keeper, stack)
         if args.resume:
             require(args.settle, '--resume requires --settle')
             private_path(args.archive, directory=True)

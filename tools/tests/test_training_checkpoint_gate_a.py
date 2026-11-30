@@ -1,6 +1,7 @@
 """No-KVM regression for the protected Save setup and material readback."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -147,11 +148,14 @@ class GateAStartupTests(unittest.TestCase):
         opener.open.return_value.__exit__ = Mock(return_value=False)
         opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(current).encode()
         with patch.object(recover.urllib.request, 'build_opener', return_value=opener):
-            self.assertEqual(recover.owner_query(config, self.accepted), current)
+            self.assertEqual(recover.owner_lookup(config, self.accepted)['view'], current)
             sent = opener.open.call_args.args[0]
             self.assertEqual(sent.headers['X-api-key'], 'fixture-credential')
+            self.assertEqual(sent.full_url, 'http://127.0.0.1:80/sandproof/lifecycle/sessions/sandbox-1')
+            with self.assertRaisesRegex(ValueError, 'foreign original owner API'):
+                recover.owner_lookup(dict(config, bind='127.0.1:80'), self.accepted)
             with self.assertRaisesRegex(ValueError, 'noncanonical'):
-                recover.owner_query(config, dict(self.accepted, key=dict(self.key, owner='01')))
+                recover.owner_lookup(config, dict(self.accepted, key=dict(self.key, owner='01')))
         self.assertEqual(opener.open.call_count, 1)
 
     def test_resume_rejects_a_manager_exit_without_its_stop_intent(self):
@@ -164,7 +168,78 @@ class GateAStartupTests(unittest.TestCase):
                 recover.stop_role('center', output, {}, dict(center=original), 'boot')
             self.assertFalse((output / 'center-exit.json').exists())
             recover.write_once(output / 'center-stop-intent.json', original | {'boot_id': 'boot'})
-            with patch.object(recover, 'original_process', return_value=False):
+            local_record = recover.record
+            with patch.object(recover, 'original_process', return_value=False), patch.object(
+                    recover, 'record', side_effect=lambda path: local_record(path, uid=os.geteuid())):
                 recover.stop_role('center', output, {}, dict(center=original), 'boot')
             self.assertEqual(json.loads((output / 'center-exit.json').read_text()),
                              original | {'boot_id': 'boot'})
+
+    def test_aged_public_404_requires_exact_prior_200_and_actual_redis_retirement(self):
+        import training_checkpoint_gate_a_recover as recover
+
+        config = dict(deployment_id='fixture', bounds=dict(result_retention_ms=300000))
+        key = dict(self.key, window=2, sequence=2)
+        clean = dict(session=self.accepted['session'], operation=key, current_version=2, phase='cleaned')
+        prior = dict(http_status=200, observed_at_unix_ns=10**9, view=clean)
+        absent = dict(http_status=404, observed_at_unix_ns=301 * 10**9, view=None)
+        with patch.object(recover, 'owner_lookup', return_value=absent):
+            with self.assertRaisesRegex(ValueError, 'no protected prior 200'):
+                recover.public_evidence(config, self.accepted, None)
+            expired = recover.public_evidence(config, self.accepted, prior)
+            with self.assertRaisesRegex(ValueError, 'predates'):
+                recover.public_evidence(config, self.accepted, prior | {'observed_at_unix_ns': 2 * 10**9})
+        node = dict(deployment_id='fixture', node_id='runtime', node_generation=1)
+        host = dict(inbox=dict(node=node))
+        terminal = dict(status='cleaned', request=dict(accepted_version=2,
+            retention=dict(slot=1, window=1), request=dict(
+                binding=dict(session=self.accepted['session'], key=key, node=node),
+                operation=dict(kind='destroy'))))
+        lane = dict(node=node, retention_slot=1, retired_through=1, last_retired=terminal)
+        audit = dict(deployment='fixture', reserved_resources=recover.ZERO, sandboxes=[], retention_lanes=[lane])
+        ret = recover.center_original_result(audit, config, host, self.accepted, expired)
+        self.assertEqual(ret['state'], 'retired-original-window')
+        self.assertEqual(ret['first_absence_observed_unix_ns'], absent['observed_at_unix_ns'])
+        with self.assertRaisesRegex(ValueError, 'lacks exact terminal retirement'):
+            recover.center_original_result(dict(audit, retention_lanes=[]), config, host, self.accepted, expired)
+        with self.assertRaisesRegex(ValueError, 'charge remains'):
+            recover.center_original_result(dict(audit, reserved_resources=dict(recover.ZERO, instances=1)),
+                                           config, host, self.accepted, expired)
+
+    def test_third_trial_cleaned_can_precede_instance_release_and_the_original_404(self):
+        import training_checkpoint_gate_a_recover as recover
+
+        node = dict(deployment_id='fixture', node_id='host-runtime', node_generation=1)
+        limit = dict(instances=1, cpu=2, memory_bytes=3221225472, disk_bytes=10737418240)
+        clean = dict(session=self.accepted['session'], operation=dict(self.key, window=2, sequence=2),
+                     current_version=2, phase='cleaned')
+        config = dict(deployment_id='fixture', bounds=dict(result_retention_ms=300000))
+        t0 = 1796058107059847056
+        original_200 = dict(http_status=200, observed_at_unix_ns=t0, view=clean)
+        expired = dict(http_status=404, observed_at_unix_ns=t0 + 299_999 * 10**6, view=None)
+        with patch.object(recover, 'owner_lookup', return_value=original_200):
+            before = recover.public_evidence(config, self.accepted, None)
+        readiness = dict(schema_version=1, node=dict(identity=node, mode='accepting', limit=limit,
+                                                      free=dict(limit, instances=0)))
+        self.assertEqual(before['latest']['http_status'], 200)
+        self.assertFalse(recover.node_capacity(readiness, node))
+        with self.assertRaisesRegex(ValueError, 'capacity differs beyond'):
+            recover.node_capacity(dict(readiness, node=dict(readiness['node'], free=dict(limit, cpu=1))), node)
+        with self.assertRaisesRegex(ValueError, 'foreign'):
+            recover.node_capacity(readiness, dict(node, node_generation=2))
+        with patch.object(recover, 'owner_lookup', return_value=expired):
+            with self.assertRaisesRegex(ValueError, 'predates conservative retention'):
+                recover.public_evidence(config, self.accepted, before['cleaned'])
+        settled = dict(readiness, node=dict(readiness['node'], free=limit))
+        self.assertTrue(recover.node_capacity(settled, node))
+        absent = dict(expired, observed_at_unix_ns=1796058418529882072)
+        with patch.object(recover, 'owner_lookup', return_value=absent):
+            terminal = recover.public_evidence(config, self.accepted, before['cleaned'])
+        self.assertEqual(terminal['cleaned'], original_200)
+        self.assertEqual(terminal['latest']['http_status'], 404)
+        later = dict(terminal, first_absence_observed_unix_ns=1796058419033420963)
+        self.assertEqual(recover.retain_first_absence(terminal, later)['first_absence_observed_unix_ns'],
+                         absent['observed_at_unix_ns'])
+        with self.assertRaisesRegex(ValueError, 'charge remains'):
+            recover.center_original_result(dict(deployment='fixture',
+                reserved_resources=dict(recover.ZERO, instances=1)), config, {}, self.accepted, terminal)

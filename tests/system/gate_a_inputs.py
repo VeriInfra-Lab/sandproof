@@ -33,7 +33,7 @@ def read_original(path, digest, upper=65536):
     return original_json(private_path(path), upper, expected_sha256=digest)
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False):
     data = directory / 'data'
     run = data / 'r'
     native = copy.deepcopy(seed['native'])
@@ -75,11 +75,12 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve):
     native['host_resources']['memory_max_bytes'] = shape['host_memory_bytes']
     for field in ('firecracker', 'jailer'):
         trusted_path(Path(native[field]))
-    native = complete_runtime(native, slots=1, inbox_sessions=1)
+    retained = 2 if cold_fork else 1
+    native = complete_runtime(native, slots=1, inbox_sessions=retained)
     native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
     captures = [instantiate_copy_limits(capture, native, catalog)
                 for capture in bind_settings(seed['capture_profile'], [run])]
-    overlap = require_capacity(captures[0], native, 1)
+    overlap = require_capacity(captures[0], native, retained)
     project_floor = ((overlap + STORE_BYTES + 1023) // 1024) * 1024
 
     ids = identities(*role_ids, uid_base=native['uid_base'])
@@ -117,6 +118,7 @@ def main():
         parser.add_argument('--'+field, required=True)
     for field in ('center-uid', 'center-gid', 'redis-uid', 'redis-gid', 'host-reserve-bytes'):
         parser.add_argument('--'+field, type=int, required=True)
+    parser.add_argument('--cold-fork', action='store_true', help='budget two retained sessions on one physical slot')
     a = parser.parse_args()
     git = ['git', '-C', str(ROOT)]
     need(os.geteuid() == 0 and a.host_reserve_bytes > 0
@@ -131,7 +133,7 @@ def main():
                      deployment_directory(a.storage_parent),
                      dict(center=trusted_path(a.center), host=trusted_path(a.host)),
                      check_material(a.redis_material, protected=True),
-                     (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes)
+                     (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork)
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

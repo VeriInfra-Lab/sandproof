@@ -1,7 +1,9 @@
 """Public checkpoint test client for the #1178 shared operation envelope."""
 from copy import deepcopy
+from http.client import HTTPConnection
+import json
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch
 from training_checkpoint_acceptance import require
@@ -31,7 +33,7 @@ class CheckpointRoutes:
         # request has subsequently changed the lifecycle client's window.
         return dict(self.lifecycle.key(request['sequence']), window=request['window'])
 
-    def submit(self, request):
+    def path(self, request):
         action = request['action']
         path = PREFIX + '/checkpoint-operations'
         if action['kind'] == 'fork':
@@ -41,23 +43,44 @@ class CheckpointRoutes:
             else:
                 path = PREFIX + '/sessions/' + path_id(
                     source['expected']['execution']['session']) + '/branch-batches'
-        value = self.lifecycle.read_json('POST', path, key=self.lifecycle.owner_key,
+        return path
+
+    def submit(self, request):
+        value = self.lifecycle.read_json('POST', self.path(request), key=self.lifecycle.owner_key,
                                          body=request, status=202)
         require(value == {'operation': self.key(request)}, 'acceptance changed the original key')
         return value
 
-    def wait(self, request):
+    def submit_without_reply(self, request):
+        """Send the original request once and abandon its HTTP response."""
+        address = urlsplit(self.lifecycle.base_url)
+        require(address.scheme == 'http' and address.hostname == '127.0.0.1' and address.port,
+                'original isolated public listener required')
+        connection = HTTPConnection(address.hostname, address.port, timeout=min(30, self.lifecycle.remaining()))
+        try:
+            connection.request('POST', self.path(request), body=json.dumps(request).encode(),
+                               headers={'X-API-Key': self.lifecycle.owner_key,
+                                        'Content-Type': 'application/json', 'Connection': 'close'})
+        finally:
+            connection.close()
+
+    def query_path(self, request):
+        key = self.key(request)
+        return f"{PREFIX}/operations/{key['window']}/{key['sequence']}"
+
+    def wait(self, request, *, awaiting_acceptance=False):
         key = self.key(request)
         while True:
             try:
                 value = self.lifecycle.read_json(
-                    'GET', f"{PREFIX}/operations/{key['window']}/{key['sequence']}",
+                    'GET', self.query_path(request),
                     key=self.lifecycle.owner_key)
             except PublicStatusMismatch as error:
                 # A 500 leaves the result unknown. Query the same key only.
-                if error.actual != 500:
+                if error.actual != 500 and not (awaiting_acceptance and error.actual == 404):
                     raise
             else:
+                awaiting_acceptance = False
                 require(value['operation'] == key, 'query changed the original key')
                 state = value['outcome']['state']
                 if state in ('ready', 'failed'):
