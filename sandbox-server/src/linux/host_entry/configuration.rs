@@ -147,6 +147,7 @@ impl HostConfig {
                     let pin = configured.template();
                     pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
                         || pin.checkpoint_id != saved.native_pin.as_str()
+                        || pin.checkpoint_scope.as_ref() != Some(&saved.scope)
                 })
                 || !saved.root.is_absolute()
                 || saved.stream_timeout_ms.get() > 86_400_000

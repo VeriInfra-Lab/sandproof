@@ -1,10 +1,14 @@
 //! First boot only. Restore owns a separate runtime binding protocol.
 use super::NodeResult;
+use sandproof_protocol::{ResourceId, checkpoint::host::InitialWorkspaceTarget};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
 const OBSERVE: &str = "checkpoint_observe_initial_runtime";
 const BIND: &str = "checkpoint_bind_initial_runtime";
+const REGISTER: &str = "checkpoint_register_workspace";
+const OBSERVE_WORKSPACE: &str = "checkpoint_observe_workspace";
 
 #[derive(Serialize)]
 pub(super) struct InitialBinding<'a> {
@@ -75,6 +79,53 @@ impl InitialBinding<'_> {
         }
         if self.status(&exchange(&query)?)? != Status::Bound {
             return Err("initial runtime binding remains unconfirmed".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_workspace(
+        &self,
+        workspace: &InitialWorkspaceTarget,
+        scope: &ResourceId,
+        may_install: bool,
+        mut exchange: impl FnMut(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<()> {
+        let registration = json!({
+            "runtime": {"runtime_id": self.runtime_id, "generation": self.generation},
+            "scope": scope, "slot": "original", "create": workspace.create,
+            "target": {"session_id": workspace.session, "kind": "session",
+                       "target_id": workspace.session, "generation": 1},
+        });
+        let request = |action: &str| {
+            serde_json::to_vec(&json!({
+                "operation": action, "version": 1, "registration": registration,
+            }))
+        };
+        let registered =
+            json!({"version": 1, "status": "registered", "registration": registration});
+        let unknown = json!({"version": 1, "status": "unknown", "registration": registration});
+        let validate = |raw: &[u8]| -> NodeResult<bool> {
+            let reply: Value = serde_json::from_slice(raw)?;
+            if reply == registered {
+                return Ok(true);
+            }
+            if reply == unknown {
+                return Ok(false);
+            }
+            Err("workspace reply differs from original accepted Create and target".into())
+        };
+        let query = request(OBSERVE_WORKSPACE)?;
+        if validate(&exchange(&query)?)? {
+            return Ok(());
+        }
+        if !may_install {
+            return Err("original workspace registration is not observed".into());
+        }
+        if let Ok(reply) = exchange(&request(REGISTER)?) {
+            validate(&reply)?;
+        }
+        if !validate(&exchange(&query)?)? {
+            return Err("original workspace registration remains unconfirmed".into());
         }
         Ok(())
     }
@@ -164,6 +215,61 @@ mod tests {
                 Ok(raw.clone())
             });
             assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn workspace_replays_exact_create_and_refuses_a_changed_generation_or_key() {
+        let binding = fixture();
+        let workspace: InitialWorkspaceTarget = serde_json::from_value(json!({
+            "create": {"deployment":"deployment-a", "owner":"7", "window":3, "sequence":9},
+            "session":"session-original"
+        }))
+        .unwrap();
+        let scope = "training-workspace".try_into().unwrap();
+        let mut installed = false;
+        let mut writes = 0;
+        let mut exchange = |raw: &[u8]| {
+            let wire: Value = serde_json::from_slice(raw).unwrap();
+            let registration = &wire["registration"];
+            assert_eq!(registration["create"]["sequence"], 9);
+            assert_eq!(registration["target"]["target_id"], "session-original");
+            assert_eq!(registration["target"]["generation"], 1);
+            assert_eq!(registration["runtime"]["generation"], 4);
+            if wire["operation"] == REGISTER {
+                installed = true;
+                writes += 1;
+                return Err("lost registration reply".into());
+            }
+            assert_eq!(wire["operation"], OBSERVE_WORKSPACE);
+            Ok(
+                serde_json::to_vec(&json!({"version":1, "registration":registration,
+                "status": if installed {"registered"} else {"unknown"}}))
+                .unwrap(),
+            )
+        };
+        binding
+            .confirm_workspace(&workspace, &scope, true, &mut exchange)
+            .unwrap();
+        binding
+            .confirm_workspace(&workspace, &scope, false, &mut exchange)
+            .unwrap();
+        assert_eq!(writes, 1);
+        for field in ["runtime", "create"] {
+            assert!(
+                binding
+                    .confirm_workspace(&workspace, &scope, true, |raw| {
+                        let wire: Value = serde_json::from_slice(raw).unwrap();
+                        assert_eq!(wire["operation"], OBSERVE_WORKSPACE);
+                        let mut registration = wire["registration"].clone();
+                        registration[field] = json!({});
+                        Ok(serde_json::to_vec(
+                            &json!({"version":1,"status":"registered","registration":registration}),
+                        )
+                        .unwrap())
+                    })
+                    .is_err()
+            );
         }
     }
 }
