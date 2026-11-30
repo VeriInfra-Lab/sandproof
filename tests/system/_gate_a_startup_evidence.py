@@ -1,9 +1,10 @@
 """Private evidence for the one original Gate A Create attempt."""
 
+from collections import Counter
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
+import re
 import stat
 import time
 
@@ -34,19 +35,74 @@ def log_window(path, *, offset=0):
         os.close(fd)
 
 
-def failure_logs(root, logs, console_policy):
+def activation_fault_lines(text, binding=None):
+    scope = () if binding is None else tuple(
+        f'{field}=Some({binding[field]})' for field in ('sandbox', 'generation', 'vm'))
+    return [line for line in text.splitlines() if line.startswith('controller_fault ')
+            and 'command=Some(ActivateVm)' in line.split()
+            and all(field in line.split() for field in scope)]
+
+
+def activation_projection(lines, *, correlation):
+    """Distinguish original Execute from observations without inferring guest state."""
+    native, rows = set(), []
+    for line in lines:
+        fields = dict(part.split('=', 1) for part in line.split()[1:] if '=' in part)
+        identity = tuple(fields.get(name, '') for name in ('sandbox', 'operation', 'generation', 'vm'))
+        if not all(re.fullmatch(r'Some\([0-9]+\)', value) for value in identity):
+            continue
+        native.add(tuple(int(value[5:-1]) for value in identity))
+        check = fields.get('activation_check')
+        if check == 'None':
+            check = None
+        rows.append(dict(stage=fields.get('stage'), check=check, kind=fields.get('kind'),
+                         io_kind=fields.get('io_kind'), guest_http_status=fields.get('guest_http_status')))
+    if len(native) != 1 or len(rows) != len(lines):
+        return dict(correlation='ambiguous' if lines else 'unobserved', rows=len(lines))
+    [identity] = native
+    counts = Counter((row['stage'], row['check']) for row in rows)
+    return dict(correlation=correlation, rows=len(rows),
+        native=dict(zip(('sandbox', 'operation', 'generation', 'vm'), identity)),
+        first_execute=next((row for row in rows if row['stage'] == 'Execute'), None),
+        last_observe=next((row for row in reversed(rows) if row['stage'] == 'Observe'), None),
+        checks=[dict(stage=stage, check=check, rows=count) for (stage, check), count in counts.items()])
+
+
+def ready_host_log(logs):
+    try:
+        window = log_window(logs / 'host-0.log')
+    except (OSError, ValueError) as error:
+        return dict(unavailable=type(error).__name__, errno=getattr(error, 'errno', None))
+    return {key: window[key] for key in ('device', 'inode', 'end')}
+
+
+def failure_logs(root, logs, console_policy, *, ready=None):
     windows = {}
     for name in ROLE_LOGS:
         try:
             windows[name] = log_window(logs / name)
         except (OSError, ValueError) as error:
             windows[name] = dict(unavailable=type(error).__name__, errno=getattr(error, 'errno', None))
+    activation = dict(correlation='unbound', rows=0)
+    activation_log = None
+    if ready is not None and 'end' in ready:
+        try:
+            window = log_window(logs / 'host-0.log', offset=ready['end'])
+            if ((window['device'], window['inode']) == (ready['device'], ready['inode'])
+                    and window['end'] >= ready['end']):
+                activation_log = window
+                activation = activation_projection(activation_fault_lines(window['text']),
+                    correlation='original-host-after-readiness')
+                activation['window'] = {key: window[key] for key in
+                    ('device', 'inode', 'start', 'end', 'sha256', 'truncated')}
+        except (OSError, ValueError) as error:
+            activation['unavailable'] = type(error).__name__
     # The bounded deployment supports only discard. In particular a host fault
     # is neither proof of guest boot nor a substitute for guest serial bytes.
-    result = dict(role_logs=windows, guest_console=dict(policy=console_policy,
+    result = dict(role_logs=windows, activation=activation, activation_log=activation_log, guest_console=dict(policy=console_policy,
                   state='discarded-by-runtime' if console_policy == 'discard' else 'unobserved'))
     write_once(root / 'gate-a-create-logs.json', result)
-    return dict(guest_console=result['guest_console'], role_logs=list(windows))
+    return dict(guest_console=result['guest_console'], role_logs=list(windows), activation=activation)
 
 
 class CreateStartupFailure(RuntimeError):

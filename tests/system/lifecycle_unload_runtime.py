@@ -16,6 +16,7 @@ _require_assertions()
 
 from contextlib import closing
 import copy
+import errno
 import fcntl
 import hashlib
 import json
@@ -298,16 +299,32 @@ def continued_capture_question(question,accepted,records,source):
     return copy.deepcopy(record)
 
 
-def original_process(source):
+def original_process(source, *, pidfd=None):
     if source['boot_id']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
         raise ValueError('foreign original source boot')
-    proc=Path('/proc')/str(source['pid'])
+    proc_stat=Path('/proc')/str(source['pid'])/'stat'
     try:
-        fields=(proc/'stat').read_text().rsplit(')',1)[1].split()
+        try:
+            raw=proc_stat.read_text()
+        except ProcessLookupError as error:
+            if error.errno!=errno.ESRCH:
+                raise
+            if pidfd is not None and pidfd_exited(pidfd):
+                return False
+            # Linux may return ESRCH after opening stat during real exit.
+            # Without a confirmed pidfd exit, re-read to establish absence or
+            # PID reuse. An unresolved second read error remains unknown.
+            raw=proc_stat.read_text()
     except FileNotFoundError:
+        if pidfd is not None and not pidfd_exited(pidfd):
+            raise ValueError('original stat is absent but its bound pidfd has not exited')
         return False
+    fields=raw.rsplit(')',1)[1].split()
     # A zombie still holds process identity/capacity; it is not a released PID.
-    return int(fields[19])==source['start_time_ticks']
+    same=int(fields[19])==source['start_time_ticks']
+    if not same and pidfd is not None and not pidfd_exited(pidfd):
+        raise ValueError('original PID changed but its bound pidfd has not exited')
+    return same
 
 
 def pidfd_exited(descriptor,timeout_ms=0):

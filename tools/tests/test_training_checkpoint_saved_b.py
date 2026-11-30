@@ -123,7 +123,7 @@ class PublicSavedBTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'SDK worker'):
                 workload_witness(wrong, 12)
 
-    def test_cold_enables_registration_only_for_two_sequential_sessions_in_one_slot(self):
+    def test_cold_enables_registration_for_two_retained_sessions_and_explicit_slots(self):
         center = dict(bounds=dict(max_sandboxes=2), templates=dict(templates=[dict(resources=dict(
             cpu_count=2, host_memory_bytes=200, disk_bytes=300))]), checkpoint_save=dict(revision='workspace'))
         host = dict(checkpoint_save=dict(template=[9] * 32, root='/private/material', stream_timeout_ms=90000),
@@ -133,26 +133,43 @@ class PublicSavedBTests(unittest.TestCase):
         wrong['inbox']['max_sessions'] = 1
         with self.assertRaisesRegex(ValueError, 'two retained sessions'):
             protected_checkpoint_cold(center, [wrong], deadlines)
+        gate_b_center, gate_b_host = deepcopy(center), deepcopy(host)
+        gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 2
+        protected_checkpoint_cold(gate_b_center, [gate_b_host], deadlines)
+        self.assertEqual(gate_b_center['checkpoint_save']['historical_fork']['trust_domain'], 'gate-b-cold')
+        gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 3
+        with self.assertRaisesRegex(ValueError, 'one or two exact physical slots'):
+            protected_checkpoint_cold(deepcopy(center), [gate_b_host], deadlines)
         protected_checkpoint_cold(center, [host], deadlines)
         self.assertEqual(center['checkpoint_save']['historical_fork']['cold_create']['template_digest'], [9] * 32)
         self.assertEqual(host['checkpoint_preparation']['root'], host['checkpoint_save']['root'])
         self.assertIs(host['checkpoint_save']['historical_fork'], True)
 
-    def test_direct_redis_only_authenticates_and_reads_the_exact_bounded_key(self):
+    def test_direct_redis_uses_original_hash_read_and_bounded_payload(self):
         address = ('127.0.0.1', 1234)
         key = 'sandproof:authority:deployment'
         transport = MagicMock()
         connection = transport.__enter__.return_value
         input_stream = connection.makefile.return_value
-        input_stream.__enter__.return_value = io.BytesIO(b'+OK\r\n$7\r\n{"b":1}\r\n')
+        preface = b'+OK\r\n*3\r\n:0\r\n$2\r\n42\r\n'
+        input_stream.__enter__.return_value = io.BytesIO(preface+b'$7\r\n{"b":1}\r\n')
         with patch('_training_checkpoint_stores.socket.create_connection', return_value=transport) as connect:
-            self.assertEqual(original_redis_read(address, 'fixture', key, 64, 1), {'b': 1})
+            parsed, observation = original_redis_read(address, 'fixture', key, 64, 1)
+        self.assertEqual(parsed, {'b': 1})
+        self.assertEqual(observation['format'], 11)
+        self.assertEqual(observation['revision'], 42)
+        self.assertEqual(observation['sha256'], sha256(b'{"b":1}').hexdigest())
         connect.assert_called_once_with(address, timeout=1)
-        connection.sendall.assert_called_once_with(
-            b'*2\r\n$4\r\nAUTH\r\n$7\r\nfixture\r\n'
-            b'*2\r\n$3\r\nGET\r\n$30\r\nsandproof:authority:deployment\r\n')
-        for frame, failure in ((b'-ERR\r\n', 'authentication'), (b'+OK\r\n$-1\r\n', 'bulk reply'),
-                               (b'+OK\r\n$100\r\n', 'exceeds'), (b'+OK\r\n$7\r\n{}', 'incomplete')):
+        sent, = connection.sendall.call_args.args
+        self.assertIn(b'$7\r\nEVAL_RO\r\n', sent)
+        self.assertIn(b"redis.call('HGET', KEYS[1], 'payload')", sent)
+        self.assertTrue(sent.endswith(b'$30\r\nsandproof:authority:deployment\r\n$10\r\ndeployment\r\n$2\r\n11\r\n$2\r\n64\r\n'))
+        for frame, failure in ((b'-ERR\r\n', 'authentication'),
+                               (b'+OK\r\n*1\r\n:3\r\n', 'hash rejected'),
+                               (preface+b'$-1\r\n', 'bulk reply'),
+                               (preface+b'$100\r\n', 'exceeds'),
+                               (preface+b'$7\r\n{}', 'incomplete'),
+                               (preface.replace(b'42', b'01')+b'$7\r\n{"b":1}\r\n', 'revision')):
             input_stream.__enter__.return_value = io.BytesIO(frame)
             with patch('_training_checkpoint_stores.socket.create_connection', return_value=transport):
                 with self.assertRaisesRegex(ValueError, failure):

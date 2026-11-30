@@ -21,7 +21,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import command, process_facts, role_facts
-from _gate_a_startup_evidence import ROLE_LOGS, log_window
+from _gate_a_startup_evidence import ROLE_LOGS, activation_fault_lines, activation_projection, log_window
 from lifecycle_unload_runtime import checked_source_records, material_source_charge, original_process
 from sdk_c02_acceptance import processes_in_uid_range
 from tools import service_cgroup
@@ -234,6 +234,34 @@ def public_evidence(config, accepted, previous):
                 last_presence_observed_unix_ns=previous['observed_at_unix_ns'])
 
 
+def node_capacity(readiness, expected_node):
+    """Recognize the original one-slot trial's delayed instance release."""
+    require(readiness['schema_version'] == 1, 'unknown original center readiness schema')
+    node = readiness['node']
+    require(node['identity'] == expected_node and node['mode'] == 'accepting',
+            'original registered node is foreign or not accepting')
+    free, limit = node['free'], node['limit']
+    require(set(free) == set(limit) == set(ZERO)
+            and all(type(n) is int and n >= 0 for n in (*free.values(), *limit.values()))
+            and limit['instances'] == 1 and free['instances'] in (0, 1)
+            and all(free[field] == limit[field] for field in ZERO if field != 'instances'),
+            'original node capacity differs beyond the one pending instance')
+    return free['instances'] == limit['instances']
+
+
+def read_capacity(roles, group, host):
+    binary, path, _ = roles['host-0']
+    readiness = command(binary, path, group, action='observe-center', timeout=15)
+    return readiness, node_capacity(readiness, host['inbox']['node'])
+
+
+def retain_first_absence(earlier, latest):
+    if 'first_absence_observed_unix_ns' in earlier and 'first_absence_observed_unix_ns' in latest:
+        latest = latest | {'first_absence_observed_unix_ns': min(
+            earlier['first_absence_observed_unix_ns'], latest['first_absence_observed_unix_ns'])}
+    return latest
+
+
 def center_original_result(audit, config, host, accepted, public):
     require(audit['deployment'] == config['deployment_id'] and audit['reserved_resources'] == ZERO,
             'original center charge remains or is foreign')
@@ -330,18 +358,15 @@ def archive_logs(output, root, roles, host, accepted, policy):
     if redis.exists():
         logs['redis-configured.log'] = log_window(redis)
     binding = host['context']['binding']
-    scope = (f"sandbox=Some({binding['sandbox']})", f"generation=Some({binding['generation']})",
-             f"vm=Some({binding['vm']})")
-    faults = [line for line in logs['host-0.log']['text'].splitlines()
-              if line.startswith('controller_fault ') and 'command=Some(ActivateVm)' in line
-              and all(field in line.split() for field in scope)]
+    faults = activation_fault_lines(logs['host-0.log']['text'], binding)
+    activation = activation_projection(faults, correlation='original-retired-slot')
     operations = sorted({m.group(1) for line in faults if (m := re.search(r'\boperation=Some\((\d+)\)', line))})
     require(len(operations) <= 1, 'ambiguous original native ActivateVm operation')
     write_once(output / 'startup-logs.json', dict(original_create=accepted, native_slot_binding=binding,
         native_activate_operation=operations[0] if operations else None, activate_faults=faults,
-        captured_logs=logs, guest_console=dict(policy=policy,
+        activation=activation, captured_logs=logs, guest_console=dict(policy=policy,
             state='discarded-by-runtime' if policy == 'discard' else 'unobserved')))
-    return len(faults)
+    return activation
 
 
 def archive_aof(redis_config, output):
@@ -410,10 +435,11 @@ def stop_role(name, output, live, facts, boot_id):
     else:
         require(intent.exists() and record(intent) == source,
                 'original role vanished without its recorded stop intent')
+    bound_pidfd = live[name].fd if name in live else None
     deadline = time.monotonic() + 2
-    while original_process(source) and time.monotonic() < deadline:
+    while original_process(source, pidfd=bound_pidfd) and time.monotonic() < deadline:
         time.sleep(.05)
-    require(not original_process(source), 'original role PID/start clock still present')
+    require(not original_process(source, pidfd=bound_pidfd), 'original role PID/start clock still present')
     receipt(output, name + '-exit', source)
 
 
@@ -458,8 +484,7 @@ def recover(args, keeper, stack):
             'original candidate, approval, lease, or volume does not match')
     check_lease(lease)
     native = regular(job / 'trial/storage/control/native.lock')
-    lock_fd = take_lock(native, stack)
-    lock = os.fstat(lock_fd)
+    lock = native.stat() if args.check_capacity else os.fstat(take_lock(native, stack))
     require(stamp(control / 'native.lock') == stamp(native) and
             quota['native_lock_identity'] == record(deployment)['native_lock_identity'] ==
             dict(device=lock.st_dev, inode=lock.st_ino, owner_uid=lock.st_uid),
@@ -504,6 +529,13 @@ def recover(args, keeper, stack):
     no_uid_processes(range(uid, uid + host['native']['bounded_host']['maintenance']['max_host_slots']))
     no_uid_processes((65532, 65533), allowed=tuple(proc.pid for proc in live.values()))
     require(ns not in run('/usr/sbin/ip', 'netns', 'list'), 'original named netns remains')
+    if args.check_capacity:
+        host_live_readback(host, root, accepted)
+        readiness, available = read_capacity(roles, cgroup, host)
+        print(json.dumps(dict(candidate=args.candidate, operation=accepted['key'],
+                              capacity='released' if available else 'retained-instance',
+                              node=readiness['node'])))
+        return 0 if available else 75
     independent = (prior_cleaned_evidence(args.prior_cleaned, args.prior_cleaned_sha256, job, accepted)
                    if args.prior_cleaned is not None else None)
     if args.resume:
@@ -514,12 +546,9 @@ def recover(args, keeper, stack):
         require(independent is None or independent == public['cleaned'], 'original independent prior 200 changed')
     else:
         public = public_evidence(center, accepted, independent)
-        binary, path, _ = roles['host-0']
-        readiness = command(binary, path, cgroup, action='observe-center')
-        node = readiness['node']
-        require(node['identity'] == host['inbox']['node'] and node['mode'] == 'accepting'
-                and node['free'] == node['limit'], 'original live center still reports charged node capacity')
+        readiness, available = read_capacity(roles, cgroup, host)
         write_once(args.archive / 'original-center-readiness.json', readiness)
+        require(available, 'original live center still reports charged instance capacity')
     health = host_live_readback(host, root, accepted)
     image = regular(control / 'volume.xfs')
     storage_receipt = record(control / 'storage.json')
@@ -536,16 +565,22 @@ def recover(args, keeper, stack):
             write_once(args.archive / (name + '.json'), value)
         for name in ('blocks.txt', 'inodes.txt', 'state.txt'):
             write_once(args.archive / (name + '.json'), log_window(quotas / name))
-        for name in ('gate-a-original-create', 'gate-a-create-failure', 'gate-a-create-logs'):
+        for name in ('gate-a-ready-processes', 'gate-a-ready-host-log', 'gate-a-original-create',
+                     'gate-a-create-failure', 'gate-a-create-logs'):
             evidence = root / (name + '.json')
             if evidence.exists():
-                write_once(args.archive / evidence.name, record(evidence, limit=2 * 1024**2))
-        faults = archive_logs(args.archive, root, roles, health, accepted,
+                original = record(evidence, limit=2 * 1024**2)
+                if name == 'gate-a-original-create':
+                    require(original['acceptance'] == accepted, 'archived original Create key differs')
+                if name == 'gate-a-create-failure':
+                    require(original['original_create'] == accepted, 'archived Create failure names another key')
+                write_once(args.archive / evidence.name, original)
+        activation = archive_logs(args.archive, root, roles, health, accepted,
                               host['native']['bounded_host'].get('console_policy'))
         archive_database(Path(host['native']['database']), args.archive / 'host-before.sqlite')
         write_once(args.archive / 'observation.json', dict(candidate=args.candidate, session=accepted['session'],
             original_create=accepted['key'], public_phase='cleaned', slot_phase='Free',
-            vm_cgroup_empty=True, activate_fault_rows=faults, guest_console_policy=host['native']
+            vm_cgroup_empty=True, activate_fault_rows=activation['rows'], activation=activation, guest_console_policy=host['native']
             ['bounded_host'].get('console_policy'), physical_teardown=False))
         seal(args.archive, 'before-effects.sha256.json')
     else:
@@ -556,9 +591,21 @@ def recover(args, keeper, stack):
     check_groups()
     require(host_live_readback(host, root, accepted) == health, 'original readback changed before stop')
     last_lookup = args.archive / 'center-lookup-before-stop.json'
-    if 'center' in live and not last_lookup.exists():
-        receipt(args.archive, 'center-lookup-before-stop', public_evidence(center, accepted, public['cleaned']))
+    last_capacity = args.archive / 'center-capacity-before-stop.json'
+    if 'center' in live:
+        readiness, available = read_capacity(roles, cgroup, host)
+        require(available, 'original reserved instance has not returned before stop')
+        if not last_lookup.exists():
+            latest = public_evidence(center, accepted, public['cleaned'])
+            receipt(args.archive, 'center-lookup-before-stop', retain_first_absence(public, latest))
+        if not last_capacity.exists():
+            receipt(args.archive, 'center-capacity-before-stop', readiness)
     public = record(last_lookup)
+    # Existing recovery archives can predate this witness. On resumed work
+    # whose center was already stopped the original pre-effects readiness is
+    # still sealed and independently audited after exit.
+    readiness = record(last_capacity if last_capacity.exists() else args.archive / 'original-center-readiness.json')
+    require(node_capacity(readiness, host['inbox']['node']), 'sealed original readiness still held the instance')
     require(set(service_cgroup.observe(cgroup)['pids']) == {proc.pid for proc in live.values()},
             'manager cohort changed before stop')
     stop_role('center', args.archive, live, facts, keeper['boot_id'])
@@ -642,8 +689,11 @@ def main():
     parser.add_argument('--job', type=Path, required=True)
     parser.add_argument('--candidate', required=True)
     parser.add_argument('--lease', required=True)
-    parser.add_argument('--archive', type=Path, required=True)
-    parser.add_argument('--settle', action='store_true')
+    parser.add_argument('--archive', type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--settle', action='store_true')
+    mode.add_argument('--check-capacity', action='store_true',
+                      help='read original capacity without manual/native locks; 75 if the instance is held')
     parser.add_argument('--resume', action='store_true', help='continue a sealed archive before physical removal')
     parser.add_argument('--prior-cleaned', type=Path, help='independent original owner HTTP 200 Cleaned')
     parser.add_argument('--prior-cleaned-sha256')
@@ -652,8 +702,12 @@ def main():
     args = parser.parse_args()
     require(os.geteuid() == 0 and args.job.parent == RUNS and re.fullmatch(r'gate-a-[A-Za-z0-9]+', args.job.name)
             and re.fullmatch(r'[0-9a-f]{40}', args.candidate) and re.fullmatch(r'[0-9a-f]{64}', args.lease)
-            and args.archive.parent == args.job and re.fullmatch(r'recovery-[A-Za-z0-9-]+', args.archive.name),
+            and (args.check_capacity or (args.archive is not None and args.archive.parent == args.job
+                 and re.fullmatch(r'recovery-[A-Za-z0-9-]+', args.archive.name))),
             'exact protected original trial, candidate, lease and fresh archive required')
+    require(not args.check_capacity or (not args.resume and args.manual_lock_fd is None
+            and args.archive is None and args.prior_cleaned is None),
+            'capacity observation uses only the original trial, candidate and lease')
     require((args.prior_cleaned is None) == (args.prior_cleaned_sha256 is None),
             'both prior Cleaned path and SHA-256 are required')
     private_path(args.job, directory=True)
@@ -661,8 +715,8 @@ def main():
     require(keeper['boot_id'] == BOOT_ID.read_text().strip()
             and re.fullmatch(r'/run/sb\.[A-Za-z0-9]{4}', keeper['alias']), 'original boot or alias changed')
     with ExitStack() as stack:
-        lock = take_lock(regular(MANUAL_LOCK, uid=MANUAL_LOCK.stat().st_uid), stack,
-                         inherited=args.manual_lock_fd)
+        lock = None if args.check_capacity else take_lock(
+            regular(MANUAL_LOCK, uid=MANUAL_LOCK.stat().st_uid), stack, inherited=args.manual_lock_fd)
         if args.namespace_fd is None:
             proc = Path('/proc') / str(keeper['pid'])
             fd = os.open(proc / 'ns/mnt', os.O_RDONLY)
@@ -671,13 +725,15 @@ def main():
                     and os.readlink(f'/proc/self/fd/{fd}') == keeper['mount_namespace'],
                     'keeper PID, start ticks or mount namespace changed')
             forwarded = [*sys.argv[1:], '--namespace-fd', str(fd)]
-            if args.manual_lock_fd is None:
+            if lock is not None and args.manual_lock_fd is None:
                 forwarded += ['--manual-lock-fd', str(lock)]
             return subprocess.run(('/usr/bin/nsenter', f'--mount=/proc/self/fd/{fd}', '--',
                                    sys.executable, '-B', __file__, *forwarded),
-                                  pass_fds=(fd, lock), check=False).returncode
+                                  pass_fds=(fd,) if lock is None else (fd, lock), check=False).returncode
         require(os.readlink(f'/proc/self/fd/{args.namespace_fd}') == keeper['mount_namespace'],
                 'lost bound original mount namespace descriptor')
+        if args.check_capacity:
+            return recover(args, keeper, stack)
         if args.resume:
             require(args.settle, '--resume requires --settle')
             private_path(args.archive, directory=True)

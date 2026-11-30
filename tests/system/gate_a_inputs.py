@@ -33,7 +33,9 @@ def read_original(path, digest, upper=65536):
     return original_json(private_path(path), upper, expected_sha256=digest)
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False):
+    need(not gate_b or cold_fork, 'Gate B requires the same-deployment cold Fork slice')
+    slots = 2 if gate_b else 1
     data = directory / 'data'
     run = data / 'r'
     native = copy.deepcopy(seed['native'])
@@ -64,19 +66,20 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                     max_artifact_bytes_global=asset_bytes, max_artifact_bytes_per_tenant=asset_bytes)
     catalog['templates'] = [binding]
     catalog['compute_limits'].update(
-        max_vcpus_per_tenant=shape['cpu_count'], max_vcpus_global=shape['cpu_count'],
-        max_memory_bytes_per_tenant=shape['host_memory_bytes'], max_memory_bytes_global=shape['host_memory_bytes'])
+        max_vcpus_per_tenant=slots * shape['cpu_count'], max_vcpus_global=slots * shape['cpu_count'],
+        max_memory_bytes_per_tenant=slots * shape['host_memory_bytes'],
+        max_memory_bytes_global=slots * shape['host_memory_bytes'])
     original_cleanup = native['cleanup_reserve_bytes']
     native.update(database=str(run/'db/controller.db'), node_state_dir=str(run/'state'),
                   chroot_base=str(run/'p/v'), templates=catalog,
-                  kernel=kernel['path'], rootfs=disk['path'], max_active_global=1, max_active_per_tenant=1,
-                  vcpu_count=shape['cpu_count'], max_disk_bytes_global=disk['size_bytes'] + original_cleanup,
-                  max_disk_bytes_per_tenant=disk['size_bytes'])
+                  kernel=kernel['path'], rootfs=disk['path'], max_active_global=slots, max_active_per_tenant=slots,
+                  vcpu_count=shape['cpu_count'], max_disk_bytes_global=slots * disk['size_bytes'] + original_cleanup,
+                  max_disk_bytes_per_tenant=slots * disk['size_bytes'])
     native['host_resources']['memory_max_bytes'] = shape['host_memory_bytes']
     for field in ('firecracker', 'jailer'):
         trusted_path(Path(native[field]))
     retained = 2 if cold_fork else 1
-    native = complete_runtime(native, slots=1, inbox_sessions=retained)
+    native = complete_runtime(native, slots=slots, inbox_sessions=retained)
     native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
     captures = [instantiate_copy_limits(capture, native, catalog)
                 for capture in bind_settings(seed['capture_profile'], [run])]
@@ -100,7 +103,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                 tool_sha256=donor['tool_sha256'], root=str(run/'checkpoint-materials'),
                 storage_bytes=SAVE_BYTES, max_checkpoints=1, max_bytes=STORE_BYTES, stream_timeout_ms=90000,
                 limits=dict(max_operations=4, max_storage_bytes_per_owner=STORE_BYTES,
-                            max_executions_per_owner=1, default_retention_ms=600000,
+                            max_executions_per_owner=3 if gate_b else 1, default_retention_ms=600000,
                             max_retention_ms=1200000, result_retention_ms=600000))
     observed = plan(profile, directory, image_bytes=None, host_reserve_bytes=host_reserve)
     summary = dict(project=project, capture_overlap_floor_bytes=overlap,
@@ -119,6 +122,7 @@ def main():
     for field in ('center-uid', 'center-gid', 'redis-uid', 'redis-gid', 'host-reserve-bytes'):
         parser.add_argument('--'+field, type=int, required=True)
     parser.add_argument('--cold-fork', action='store_true', help='budget two retained sessions on one physical slot')
+    parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
     a = parser.parse_args()
     git = ['git', '-C', str(ROOT)]
     need(os.geteuid() == 0 and a.host_reserve_bytes > 0
@@ -128,12 +132,13 @@ def main():
          'root-owned staging for the clean exact reviewed candidate required')
     output = private_path(a.output, directory=True)
     receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
-    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']))
-    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt,
-                     deployment_directory(a.storage_parent),
+    storage = deployment_directory(a.storage_parent)
+    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']),
+                  projected_root=storage.parent / 'donor', gate_b=a.gate_b)
+    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt, storage,
                      dict(center=trusted_path(a.center), host=trusted_path(a.host)),
                      check_material(a.redis_material, protected=True),
-                     (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork)
+                     (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork, gate_b=a.gate_b)
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

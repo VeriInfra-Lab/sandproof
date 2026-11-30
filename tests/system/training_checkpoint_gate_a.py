@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _center_host_services import role_facts
 from _gate_a_guest_assets import verify_assets
 from _gate_a_saved_b import consume, match_saved_b, workload_witness
-from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, wait_running
+from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, ready_host_log, wait_running
 from _gate_a_save_config import validate_profile, value_or_error as need
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
@@ -43,7 +43,7 @@ class GateARuntime(UnloadRuntime):
         policy = validate_profile(self.scope_profile)
         receipt = original_json(private_path(args.hot_receipt), 65536, expected_sha256=args.hot_receipt_sha256)
         tools = original_json(private_path(args.tools_manifest), 65536, expected_sha256=receipt['tool_sha256'])
-        verify_assets(receipt, tools)
+        verify_assets(receipt, tools, projected_root=root.parents[2] / 'donor', gate_b=args.gate_b)
         material = private_path(self.scope_profile['root'], directory=True)
         shape = receipt['binding']['resources']
         need(catalog['templates'] == [receipt['binding']] and 'fault_case' not in receipt
@@ -55,6 +55,11 @@ class GateARuntime(UnloadRuntime):
         count = 2 if args.cold_fork else 1
         cold = ({field: self.inputs[field] for field in ('startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms')}
                 if args.cold_fork else None)
+        slots = 2 if args.gate_b else 1
+        need(native['bounded_host']['maintenance']['max_host_slots'] == native['max_active_global']
+             == native['max_active_per_tenant'] == slots
+             and self.scope_profile['limits']['max_executions_per_owner'] == (3 if args.gate_b else 1),
+             'protected checkpoint profile differs from the selected physical slot and execution bounds')
         capture = self.captures[0]
         project = capture['material_project']
         need(material == root / 'checkpoint-materials' and not any(material.iterdir())
@@ -245,6 +250,8 @@ def exercise(runtime, deadline, report):
                                   runtime.services.center_config['deployment_id'], deadline)
     processes = runtime.services.processes
     write_once(runtime.root / 'gate-a-ready-processes.json', processes.observe())
+    ready_log = ready_host_log(processes.logs)
+    write_once(runtime.root / 'gate-a-ready-host-log.json', ready_log)
     report['phase'] = 'create'
     parameters = runtime.create_parameters()
     if runtime.args.cold_fork:
@@ -261,7 +268,7 @@ def exercise(runtime, deadline, report):
         report['create_startup'] = dict(reason=error.reason)
         try:
             report['create_startup'].update(failure_logs(runtime.root, processes.logs,
-                runtime.services.host_configs[0]['native']['bounded_host'].get('console_policy')))
+                runtime.services.host_configs[0]['native']['bounded_host'].get('console_policy'), ready=ready_log))
         except (OSError, ValueError) as diagnostic_error:
             report['create_startup']['diagnostic_error'] = type(diagnostic_error).__name__
         raise
@@ -327,6 +334,7 @@ def exercise(runtime, deadline, report):
     store = Stores(dict(create=accepted, database=host['native']['database'], node=node,
                         redis=runtime.services.center_config['redis']), deadline)
     [redis_observation['record']] = store.matching(key)
+    redis_observation['authority'] = store.last_read
     bundle = dict(kind='gate-a-public-saved-b-v1', candidate=report['identity']['candidate']['candidate'],
         source=dict(execution=expected['execution'], sdk=b,
                     sdk_after_save=workload_witness(workload.observe(client.sdk()), 12), physical=physical),
@@ -370,7 +378,9 @@ def main():
     parser.add_argument('--tools-manifest', type=Path, required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
+    parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
     args = parser.parse_args()
+    need(not args.gate_b or args.cold_fork, 'Gate B requires the same-deployment cold Fork slice')
     need(0 < args.scenario_timeout <= 3600 and os.access('/dev/kvm', os.R_OK | os.W_OK),
          'approved finite Linux KVM invocation required')
     sdk = importlib.metadata.distribution('e2b')
@@ -378,7 +388,8 @@ def main():
          'fixed original SDK is required')
     original_json(private_path(args.fixture), 1024**2, expected_sha256=args.fixture_sha256)
     root = private_path(args.run_root, directory=True)
-    report = dict(kind='production-gate-a-save', scope='isolated-single-save', sdk_commit=SDK_COMMIT,
+    report = dict(kind='production-gate-b-cold-fork' if args.gate_b else 'production-gate-a-save',
+                  scope='same-deployment-cold-fork' if args.gate_b else 'isolated-single-save', sdk_commit=SDK_COMMIT,
                   complete=False, phase='admission')
     runtime = None
     try:

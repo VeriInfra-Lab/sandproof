@@ -105,17 +105,18 @@ def verify_files(bundle, directory, *, original):
     return paths
 
 
-def prove_new_carrier(carrier, original, execution):
+def prove_new_carrier(carrier, original, execution, *, slots=1):
     old, new = original['source'], carrier['source']
+    old_position, new_position = original['context']['position'], carrier['context']['position']
     require(carrier['session'] == execution['session']
             and carrier['session'] != original['session']
             and new['boot_id'] == old['boot_id']
             and new['resource_id'] != old['resource_id']
-            and carrier['context']['position'] == original['context']['position']
+            and all(type(position) is int and 0 <= position < slots for position in (old_position, new_position))
             and carrier['context']['binding']['vm'] != original['context']['binding']['vm']
             and (new['pid'], new['start_time_ticks']) != (old['pid'], old['start_time_ticks'])
             and original_process(new) and not original_process(old),
-            'cold Fork did not use a fresh VMM in the same original host slot')
+            'cold Fork did not use a fresh VMM in the original protected host pool')
 
 
 def consume(runtime, client, routes, workload, path, pin, key, source, original, store, deadline):
@@ -154,7 +155,7 @@ def consume(runtime, client, routes, workload, path, pin, key, source, original,
     require(host['completed'] == 1 and host['evidence'] == redis['prepared'],
             'cold Fork lacks the original host preparation receipt')
     carrier = runtime.record_running(execution['session'], deadline)
-    prove_new_carrier(carrier, original, execution)
+    prove_new_carrier(carrier, original, execution, slots=runtime.services.native_pools[0]['bounded_host']['maintenance']['max_host_slots'])
     require(client.call('GET', '/sandboxes/' + path_id(execution['session']), key=client.owner_key)[0] == 404,
             'managed cold carrier exposed an independent public SDK route')
     ident = execution['target']['branch']

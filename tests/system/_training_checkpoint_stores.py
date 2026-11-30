@@ -13,7 +13,6 @@ import time
 from _training_checkpoint_routes import path_id
 from lifecycle_unload_runtime import remaining
 from tools.check_kvm_host import trusted_path
-from tools.ci_e2e_prepare import bounded_json_command
 from tools.system_acceptance import private_path
 from training_checkpoint_acceptance import integer, require
 
@@ -23,27 +22,45 @@ def fingerprint(value):
 
 
 def original_redis_read(address, password, key, limit, timeout):
-    """Only AUTH and a bounded GET of the configured original authority."""
+    """Apply the production store's exact hash read script in Redis read-only mode."""
     def request(*fields):
         values = tuple(field.encode() for field in fields)
         return f'*{len(values)}\r\n'.encode() + b''.join(
             f'${len(value)}\r\n'.encode() + value + b'\r\n' for value in values)
 
-    require(type(password) is str and 0 < len(password) <= 512
-            and type(limit) is int and 0 < limit <= 16 * 1024**2, 'invalid protected Redis read bounds')
+    def bulk(source, maximum):
+        header = source.readline(32)
+        require(re.fullmatch(rb'\$[1-9][0-9]{0,8}\r\n', header), 'original Redis bulk reply unavailable')
+        length = int(header[1:-2])
+        require(length <= maximum, 'original Redis authority reply exceeds its bound')
+        raw = source.read(length)
+        require(len(raw) == length and source.read(2) == b'\r\n',
+                'original Redis authority reply was incomplete')
+        return raw
+
+    prefix = 'sandproof:authority:'
+    require(key.startswith(prefix) and path_id(key.removeprefix(prefix)) == key.removeprefix(prefix)
+            and type(password) is str and 0 < len(password) <= 512
+            and type(limit) is int and 0 < limit <= 16*1024**2, 'invalid protected Redis read bounds')
+    checkout = Path(__file__).resolve().parents[2]
+    original = (checkout/'sandbox-center-store/src/scripts.rs').read_text()
+    read_script, = re.findall(r'pub\(crate\) const READ: &str = r"([^"]+)";', original)
+    protocol = (checkout/'sandbox-protocol/src/internal.rs').read_text()
+    store_format, = re.findall(r'^pub const CENTER_STORE_FORMAT_VERSION: u32 = ([1-9][0-9]*);$',
+                              protocol, re.MULTILINE)
     with socket.create_connection(address, timeout=timeout) as connection:
-        connection.sendall(request('AUTH', password) + request('GET', key))
+        connection.sendall(request('AUTH', password) + request('EVAL_RO', read_script, '1', key,
+                           key.removeprefix(prefix), store_format, str(limit)))
         with connection.makefile('rb') as source:
             require(source.readline(32) == b'+OK\r\n', 'original Redis authentication unconfirmed')
-            header = source.readline(32)
-            require(re.fullmatch(rb'\$(?:0|[1-9][0-9]{0,8})\r\n', header),
-                    'original Redis authority bulk reply unavailable')
-            length = int(header[1:-2])
-            require(0 < length <= limit, 'original Redis authority reply exceeds its bound')
-            raw = source.read(length)
-            require(len(raw) == length and source.read(2) == b'\r\n',
-                    'original Redis authority reply was incomplete')
-    return json.loads(raw)
+            require(source.readline(32) == b'*3\r\n' and source.readline(32) == b':0\r\n',
+                    'original Redis authority hash rejected by the protected read script')
+            revision = bulk(source, 20)
+            raw = bulk(source, limit)
+    require(re.fullmatch(rb'[1-9][0-9]{0,19}', revision) and int(revision) < 2**64,
+            'invalid original Redis authority revision')
+    return json.loads(raw), dict(observed_unix_ns=time.time_ns(), format=int(store_format),
+                                 revision=int(revision), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
 
 
 class Stores:
@@ -62,7 +79,8 @@ class Stores:
         self.key = 'sandproof:authority:' + path_id(profile['create']['key']['deployment'])
         self.password = redis['password']
         self.limit = min(redis['max_block_bytes'], 16 * 1024**2)
-        self.command = None
+        self.last_read = None
+        require(redis.get('username', 'default') == 'default', 'original Redis default protected user required')
         if 'cli' in redis:
             cli = trusted_path(Path(redis['cli']))
             with cli.open('rb') as stream:
@@ -71,17 +89,10 @@ class Stores:
                         and os.path.samestat(meta, cli.lstat())
                         and hashlib.file_digest(stream, 'sha256').hexdigest() == redis['cli_sha256'],
                         'Redis readback binary differs from the approved original')
-            self.command = [str(cli), '-h', address, '-p', port, '--raw', 'GET', self.key]
-            self.env = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'REDISCLI_AUTH': self.password}
-        else:
-            require(redis['username'] == 'default', 'original Redis default protected user required')
 
     def state(self):
-        timeout = min(10, remaining(self.deadline))
-        if self.command is None:
-            value = original_redis_read(self.address, self.password, self.key, self.limit, timeout)
-        else:
-            value = bounded_json_command(self.command, self.env, timeout=timeout, max_bytes=self.limit)
+        value, self.last_read = original_redis_read(self.address, self.password, self.key, self.limit,
+                                                   min(10, remaining(self.deadline)))
         return value['metadata']['checkpoints']
 
     def matching(self, key):
