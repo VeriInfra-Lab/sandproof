@@ -216,3 +216,5 @@ fn verify_guest_reply(response: &[u8], expected: &Value) -> Result<(), JournalEr
     }
     Ok(())
 }
+
+mod preparation;

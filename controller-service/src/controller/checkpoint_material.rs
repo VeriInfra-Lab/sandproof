@@ -1,11 +1,14 @@
 //! Private training checkpoint materials in the original host journal.
 mod files;
 mod ownership;
+mod preparation;
 pub use ownership::{
     CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetired,
     CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
 };
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
+pub(crate) use preparation::PreparationBinding;
+pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -501,9 +504,8 @@ impl ControllerJournal {
         destination: &LifecycleAccessIdentity,
         context: &AuthenticatedCenterContext,
         now: i64,
-    ) -> Result<(), JournalError> {
-        self.current_branch_parent(destination, context, now)?;
-        Ok(())
+    ) -> Result<crate::application::HostBranchParent, JournalError> {
+        self.current_branch_parent(destination, context, now)
     }
 
     /// Register a provisioned private storage directory. Reopening uses the
@@ -533,6 +535,7 @@ impl ControllerJournal {
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
+        tx.execute_batch(preparation::SQL)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

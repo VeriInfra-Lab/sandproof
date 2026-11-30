@@ -68,6 +68,21 @@ impl NodeHost {
             .prepare_branch_control(sandbox, vm, generation, checkpoint, count)
     }
 
+    /// Connect only to the VMM selected independently from its original
+    /// committed Prepare/Activate receipts. The application retains the exact
+    /// native generation's helper gate throughout the exchange.
+    ///
+    /// # Errors
+    /// Refuses an absent, replaced or otherwise unverifiable source process.
+    pub fn checkpoint_candidate_control(
+        &self,
+        carrier: &sandproof_controller_service::application::HostBranchParent,
+        source: &sandproof_controller_service::capture::SourceProcessIdentity,
+    ) -> Result<crate::NativeBranchControl, ApplicationError> {
+        self.worker
+            .checkpoint_candidate_control(carrier.sandbox(), carrier.vm(), source)
+    }
+
     /// Pause only the source of an already committed and claimed `FreezeVm`.
     /// The service independently binds the full external operation to this
     /// native action and supplies the requirement from the original saved work.

@@ -649,7 +649,7 @@ fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
     let original_evidence = retired.digest().unwrap();
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
     assert!(matches!(
-        journal.with_checkpoint_reader(&fixture.material, &reader, |_| Ok(())),
+        journal.with_checkpoint_reader(&fixture.material, reader, |_| Ok(())),
         Err(JournalError::Conflict),
     ));
     drop(journal);
@@ -837,4 +837,194 @@ fn interrupted_removal_resumes_under_the_original_sealed_directory() {
             .is_some()
     );
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
+}
+
+fn preparation_fixture(
+    saved: &HostCheckpointAdoption,
+    candidate_plans: Vec<ContentDigest>,
+) -> (
+    CheckpointPreparation,
+    crate::application::HostBranchParent,
+    crate::capture::SourceProcessIdentity,
+) {
+    use crate::capture::SourceProcessIdentity;
+    use sandproof_protocol::lifecycle::{CenterIdentity, PROTOCOL_VERSION};
+
+    let mut reader = material_work(saved, 2);
+    reader.destination = Some(LifecycleAccessIdentity {
+        protocol_version: PROTOCOL_VERSION,
+        center: CenterIdentity {
+            deployment: reader.node.deployment_id.clone(),
+            center: "center".try_into().unwrap(),
+        },
+        node: reader.node.clone(),
+        session: "carrier".try_into().unwrap(),
+        operation: saved.operation.clone(),
+        accepted_version: 1,
+        incarnation: saved.source.incarnation,
+    });
+    let carrier = serde_json::from_value(serde_json::json!({
+        "node": reader.node, "sandbox": 1, "owner": 1, "vm": 1, "generation": 1
+    }))
+    .unwrap();
+    let process = SourceProcessIdentity {
+        pid: 11,
+        start_time_ticks: 30,
+        boot_id: "original-boot".into(),
+    };
+    let original = CheckpointPreparation {
+        reader,
+        original_prepare: digest(b"original prepare"),
+        runtime_id: "vm-fixture".try_into().unwrap(),
+        runtime_generation: NonZeroU64::new(1).unwrap(),
+        candidate_plans,
+    };
+    (original, carrier, process)
+}
+
+#[test]
+fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
+    use crate::capture::SourceProcessIdentity;
+
+    let (fixture, mut journal) = Fixture::new(2);
+    let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    let (original, carrier, process) =
+        preparation_fixture(&saved, vec![digest(b"first plan"), digest(b"second plan")]);
+    let binding = PreparationBinding {
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    let read = |journal: &ControllerJournal| {
+        journal
+            .checkpoint_preparation(&fixture.material, &binding)
+            .unwrap()
+    };
+    assert_eq!(read(&journal), CheckpointPreparationStatus::Absent);
+    assert!(
+        journal
+            .require_checkpoint_preparation_reader(&original.reader)
+            .is_err()
+    );
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.claim_checkpoint_preparation(&fixture.material, &binding),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    journal
+        .require_checkpoint_preparation_reader(&original.reader)
+        .unwrap();
+    assert_eq!(
+        read(&journal),
+        CheckpointPreparationStatus::Unknown(vec![None, None])
+    );
+    assert!(
+        journal
+            .claim_checkpoint_preparation(&fixture.material, &binding)
+            .is_err()
+    );
+
+    let reused_pid = SourceProcessIdentity {
+        start_time_ticks: process.start_time_ticks + 1,
+        ..process.clone()
+    };
+    let replacement = PreparationBinding {
+        process: &reused_pid,
+        ..binding
+    };
+    assert!(matches!(
+        journal.checkpoint_preparation(&fixture.material, &replacement),
+        Err(JournalError::Conflict)
+    ));
+    let mut changed = original.clone();
+    changed.candidate_plans.reverse();
+    let reordered = PreparationBinding {
+        original: &changed,
+        ..binding
+    };
+    assert!(matches!(
+        journal.checkpoint_preparation(&fixture.material, &reordered),
+        Err(JournalError::Conflict)
+    ));
+
+    let first = digest(b"first verified preparation");
+    let second = digest(b"second verified preparation");
+    let partial = CheckpointPreparationStatus::Unknown(vec![None, Some(second)]);
+    assert_eq!(
+        journal
+            .record_checkpoint_preparation(&binding, vec![None, Some(second)])
+            .unwrap(),
+        partial
+    );
+    assert!(matches!(
+        journal.record_checkpoint_preparation(&binding, vec![Some(first), Some(first)]),
+        Err(JournalError::InvalidHostEvidence)
+    ));
+    assert_eq!(read(&journal), partial);
+    let prepared = CheckpointPreparationStatus::Prepared(vec![first, second]);
+    assert_eq!(
+        journal
+            .record_checkpoint_preparation(&binding, vec![Some(first), None])
+            .unwrap(),
+        prepared
+    );
+    drop(journal);
+    assert_eq!(read(&fixture.reopen()), prepared);
+}
+
+#[test]
+fn preparation_claim_failure_rolls_back_the_original_reader() {
+    let (fixture, mut journal) = Fixture::new(1);
+    let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    let reader = &original.reader;
+    let binding = PreparationBinding {
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER fail_preparation BEFORE INSERT ON host_checkpoint_preparation
+         BEGIN SELECT RAISE(ABORT,'injected after reader insertion'); END",
+        )
+        .unwrap();
+    assert!(
+        journal
+            .claim_checkpoint_preparation(&fixture.material, &binding)
+            .is_err()
+    );
+    assert_eq!(
+        journal
+            .checkpoint_preparation(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointPreparationStatus::Absent
+    );
+    assert!(
+        journal
+            .require_checkpoint_preparation_reader(reader)
+            .is_err()
+    );
+    journal
+        .journal
+        .connection
+        .execute_batch("DROP TRIGGER fail_preparation")
+        .unwrap();
+    journal
+        .with_checkpoint_reader(&fixture.material, reader, |_| Ok(()))
+        .unwrap();
+    assert!(matches!(
+        journal.claim_checkpoint_preparation(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .checkpoint_preparation(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointPreparationStatus::Absent
+    );
 }

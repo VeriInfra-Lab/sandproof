@@ -54,13 +54,15 @@ pub use checkpoint::{
     CheckpointInfo, CheckpointProgress, HostReleaseWitness, MaintenanceConfig, RetirementCandidate,
 };
 #[cfg(unix)]
+pub(crate) use checkpoint_material::PreparationBinding;
+#[cfg(unix)]
 pub use checkpoint_material::{
     CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialFile,
     CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialRetired,
     CheckpointMaterialRetirement, CheckpointMaterialSource, CheckpointMaterialTarget,
-    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    CheckpointMaterialWork, CheckpointPreparation, CheckpointPreparationStatus,
+    CheckpointReadMaterial, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 
 #[cfg(test)]
