@@ -1,7 +1,7 @@
 //! Pure bounded template metadata and lifecycle cross-reference checks.
 use super::private_builds::{PrivateBuildConfig, PrivateBuilds};
 use super::publication::GlobalPublication;
-use crate::checkpoint::{CheckpointLedger, CheckpointLimits};
+use crate::checkpoint::{CheckpointLedger, CheckpointLimits, CheckpointOwnerRetention};
 use crate::{BranchBatchLimits, PublicTemplate, branch_batch::BranchBatchLedger};
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, LanePhase};
@@ -90,7 +90,9 @@ impl RegistryMetadata {
             self.branch_batches
                 .as_ref()
                 .map(|ledger| (ledger.limits(), ledger.templates())),
-            self.checkpoints.as_ref().map(CheckpointLedger::config),
+            self.checkpoints
+                .as_ref()
+                .map(CheckpointLedger::protected_configuration),
         ))
     }
     /// Internal validation remains hidden even after its active pin settles.
@@ -186,9 +188,24 @@ impl RegistryMetadata {
     /// # Errors
     /// Unregistered templates, invalid capacity and repeated provisioning are refused.
     pub fn with_checkpoints(
+        self,
+        limits: CheckpointLimits,
+        templates: Vec<ResourceId>,
+    ) -> Result<Self, PortError> {
+        self.with_checkpoint_owner_retention(limits, templates, Vec::new())
+    }
+
+    /// Explicitly provision checkpoint persistence with per-owner material deadlines.
+    /// Owners without an override use the deployment defaults. The owner must
+    /// be registered on the attached center and overrides cannot raise its cap.
+    ///
+    /// # Errors
+    /// Refuses unregistered templates, invalid policies and repeat provisioning.
+    pub fn with_checkpoint_owner_retention(
         mut self,
         limits: CheckpointLimits,
         templates: Vec<ResourceId>,
+        owner_retention: Vec<CheckpointOwnerRetention>,
     ) -> Result<Self, PortError> {
         if self.checkpoints.is_some() {
             return Err(PortError::Conflict);
@@ -200,8 +217,10 @@ impl RegistryMetadata {
         }) {
             return Err(PortError::Invalid);
         }
-        self.checkpoints =
-            Some(CheckpointLedger::new(limits, templates).map_err(|_| PortError::Invalid)?);
+        self.checkpoints = Some(
+            CheckpointLedger::new(limits, templates, owner_retention)
+                .map_err(|_| PortError::Invalid)?,
+        );
         Ok(self)
     }
 

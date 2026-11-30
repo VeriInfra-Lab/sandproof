@@ -708,7 +708,7 @@ impl SharedBusinessAuthority {
             }
         }
         let result_expires_at_ms = now_ms
-            .checked_add(ledger.config().0.result_retention_ms)
+            .checked_add(ledger.limits().result_retention_ms)
             .ok_or(PortError::Invalid)?;
         authority
             .decide(|confirmed| {
@@ -820,11 +820,9 @@ fn build_plan(
         return Err(PortError::NotFound);
     }
     let checkpoint_expires_at_ms = if let Action::Checkpoint { retention_ms, .. } = request.action {
-        let limits = ledger.config().0;
-        let duration = retention_ms.map_or(limits.default_retention_ms, std::num::NonZeroU64::get);
-        if duration > limits.max_retention_ms {
-            return Err(PortError::Invalid);
-        }
+        let duration = ledger
+            .material_retention(owner, retention_ms)
+            .ok_or(PortError::Invalid)?;
         Some(now_ms.checked_add(duration).ok_or(PortError::Invalid)?)
     } else {
         None

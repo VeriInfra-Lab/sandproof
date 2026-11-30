@@ -1,7 +1,8 @@
 use super::*;
 use sandproof_center_service::checkpoint::{
-    Allocation, CandidateEvidence, CheckpointLimits, CheckpointReceipt, ForkPlacement,
-    ForkRouteRegistration, HostDisposition, RecoverySelection, RestoreSourceRelease, WorkPosition,
+    Allocation, CandidateEvidence, CheckpointLimits, CheckpointOwnerRetention, CheckpointReceipt,
+    ForkPlacement, ForkRouteRegistration, HostDisposition, RecoverySelection, RestoreSourceRelease,
+    WorkPosition,
 };
 use sandproof_controller_service::application::branching::{BranchBatchIdentity, BranchTarget};
 use sandproof_protocol::{
@@ -48,10 +49,24 @@ fn running_with_limits(
     fanout: u16,
     max_operations: u16,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
-    let mut state = envelope();
+    let (mut authority, limit) =
+        checkpoint_authority(fixture, proxy, max_operations, &["8"], Vec::new());
+    let owner = "8".try_into().unwrap();
+    let expected = running_target(&mut authority, &owner);
+    (authority, limit, owner, expected)
+}
+
+fn checkpoint_authority(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    max_operations: u16,
+    owners: &[&str],
+    owner_retention: Vec<CheckpointOwnerRetention>,
+) -> (SharedBusinessAuthority, usize) {
+    let mut state = envelope_with_owners(owners);
     state.metadata = state
         .metadata
-        .with_checkpoints(
+        .with_checkpoint_owner_retention(
             CheckpointLimits {
                 max_operations,
                 max_storage_bytes_per_owner: 100,
@@ -61,6 +76,7 @@ fn running_with_limits(
                 result_retention_ms: 2000,
             },
             vec!["base-r1".try_into().unwrap()],
+            owner_retention,
         )
         .unwrap();
     state.metadata = state
@@ -82,11 +98,16 @@ fn running_with_limits(
         &state,
     )
     .unwrap();
-    let mut authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
-    let owner: TenantId = "8".try_into().unwrap();
-    let parameters = cached_base_parameters(&authority);
+    (
+        SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap()),
+        limit,
+    )
+}
+
+fn running_target(authority: &mut SharedBusinessAuthority, owner: &TenantId) -> TargetPrecondition {
+    let parameters = cached_base_parameters(authority);
     let create = authority
-        .create_current(&owner, &parameters, validation_policy(), 0)
+        .create_current(owner, &parameters, validation_policy(), 0)
         .unwrap();
     authority
         .accept_lifecycle_create_observation(&observed_ready(&create))
@@ -106,15 +127,10 @@ fn running_with_limits(
         incarnation: target_incarnation,
         generation: 1.try_into().unwrap(),
     };
-    (
-        authority,
-        limit,
-        owner,
-        TargetPrecondition {
-            execution,
-            version: create.accepted_version,
-        },
-    )
+    TargetPrecondition {
+        execution,
+        version: create.accepted_version,
+    }
 }
 
 fn save(
@@ -149,6 +165,58 @@ fn operation(owner: &TenantId, request: &Request) -> OperationKey {
         window: request.window,
         sequence: request.sequence,
     }
+}
+
+#[test]
+fn registered_owners_have_independent_checkpoint_retention() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let owner: TenantId = "8".try_into().unwrap();
+    let other: TenantId = "9".try_into().unwrap();
+    let (mut authority, _) = checkpoint_authority(
+        &fixture,
+        &proxy,
+        8,
+        &["8", "9"],
+        vec![CheckpointOwnerRetention {
+            owner: owner.clone(),
+            default_retention_ms: 300,
+            max_retention_ms: 500,
+        }],
+    );
+    let expected = running_target(&mut authority, &owner);
+    let other_target = running_target(&mut authority, &other);
+    let (request, allocation, _) = save(&expected, 1, "owner-short");
+    let (mut too_long, too_long_allocation, _) = save(&expected, 2, "owner-too-long");
+    too_long.action = Action::Checkpoint {
+        expected,
+        retention_ms: std::num::NonZeroU64::new(501),
+    };
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &too_long, too_long_allocation, NOW),
+        Err(PortError::Invalid)
+    );
+    let first = authority
+        .accept_checkpoint_operation(&owner, &request, allocation, NOW)
+        .unwrap();
+    let (other_request, other_allocation, _) = save(&other_target, 1, "owner-default");
+    let second = authority
+        .accept_checkpoint_operation(&other, &other_request, other_allocation, NOW)
+        .unwrap();
+    assert_eq!(
+        authority
+            .claim_checkpoint_dispatch(&first.operation)
+            .unwrap()
+            .checkpoint_expires_at_ms,
+        Some(NOW + 300),
+    );
+    assert_eq!(
+        authority
+            .claim_checkpoint_dispatch(&second.operation)
+            .unwrap()
+            .checkpoint_expires_at_ms,
+        Some(NOW + 3000),
+    );
 }
 
 #[test]
