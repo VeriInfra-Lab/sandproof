@@ -173,7 +173,8 @@ impl SharedBusinessAuthority {
             .as_ref()
             .and_then(|batches| batches.frozen_unload(unload));
         if frozen.is_some_and(|row| row.capture_receipt.is_none())
-            && (observation.outcome.unloaded().is_some() || observation.outcome.continued().is_some())
+            && (observation.outcome.unloaded().is_some()
+                || observation.outcome.continued().is_some())
         {
             // A base-VM observation cannot prove that all old branch pins thawed.
             return Err(DecisionError::Conflict.into());
