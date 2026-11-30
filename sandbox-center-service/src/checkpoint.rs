@@ -26,6 +26,7 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
@@ -85,6 +86,15 @@ impl CheckpointLimits {
             && self.default_retention_ms <= self.max_retention_ms
             && self.result_retention_ms != 0
     }
+}
+
+/// Protected material retention for one registered owner within the deployment cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointOwnerRetention {
+    pub owner: TenantId,
+    pub default_retention_ms: u64,
+    pub max_retention_ms: u64,
 }
 
 /// Proposed allocation from the protected caller. No proposal is used during replay.
@@ -241,6 +251,8 @@ impl Deletion {
 pub(crate) struct CheckpointLedger {
     limits: CheckpointLimits,
     templates: Vec<ResourceId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owner_retention: Vec<CheckpointOwnerRetention>,
     records: Vec<Record>,
 }
 
@@ -756,10 +768,13 @@ impl CheckpointLedger {
     pub(crate) fn new(
         limits: CheckpointLimits,
         templates: Vec<ResourceId>,
+        mut owner_retention: Vec<CheckpointOwnerRetention>,
     ) -> Result<Self, DecisionError> {
+        owner_retention.sort_unstable_by(|a, b| a.owner.as_str().cmp(b.owner.as_str()));
         let ledger = Self {
             limits,
             templates,
+            owner_retention,
             records: Vec::new(),
         };
         if !ledger.config_valid() {
@@ -776,10 +791,57 @@ impl CheckpointLedger {
                 .iter()
                 .enumerate()
                 .all(|(index, template)| !self.templates[..index].contains(template))
+            && self.owner_retention.iter().all(|policy| {
+                policy.default_retention_ms > 0
+                    && policy.default_retention_ms <= policy.max_retention_ms
+                    && policy.max_retention_ms <= self.limits.max_retention_ms
+            })
+            && self
+                .owner_retention
+                .windows(2)
+                .all(|pair| pair[0].owner.as_str() < pair[1].owner.as_str())
     }
 
-    pub(crate) fn config(&self) -> (CheckpointLimits, &[ResourceId]) {
-        (self.limits, &self.templates)
+    pub(crate) const fn limits(&self) -> CheckpointLimits {
+        self.limits
+    }
+
+    pub(crate) fn protected_configuration(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Configuration<'a> {
+            Deployment(CheckpointLimits, &'a [ResourceId]),
+            Owners(
+                CheckpointLimits,
+                &'a [ResourceId],
+                &'a [CheckpointOwnerRetention],
+            ),
+        }
+        if self.owner_retention.is_empty() {
+            Configuration::Deployment(self.limits, &self.templates)
+        } else {
+            Configuration::Owners(self.limits, &self.templates, &self.owner_retention)
+        }
+    }
+
+    pub(crate) fn material_retention(
+        &self,
+        owner: &TenantId,
+        requested: Option<NonZeroU64>,
+    ) -> Option<u64> {
+        let (default, maximum) = self
+            .owner_retention
+            .iter()
+            .find(|policy| policy.owner == *owner)
+            .map_or(
+                (
+                    self.limits.default_retention_ms,
+                    self.limits.max_retention_ms,
+                ),
+                |policy| (policy.default_retention_ms, policy.max_retention_ms),
+            );
+        let duration = requested.map_or(default, NonZeroU64::get);
+        (duration <= maximum).then_some(duration)
     }
 
     pub(crate) fn required_bytes(&self) -> usize {
@@ -1066,6 +1128,7 @@ impl CheckpointLedger {
 
     pub(crate) fn valid_for(&self, center: &CenterState) -> bool {
         self.config_valid()
+            && self.owner_retention.iter().all(|policy| center.tenant_is_registered(&policy.owner))
             && self.records.len() <= usize::from(self.limits.max_operations)
             && self.records.iter().enumerate().all(|(index, row)| {
                 let plan = &row.plan;
