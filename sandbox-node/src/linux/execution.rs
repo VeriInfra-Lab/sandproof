@@ -328,7 +328,8 @@ impl LinuxWorker {
                             &name,
                             &identity,
                             request,
-                            Duration::from_secs(2),
+                            // The protected registration may start its original unit.
+                            Duration::from_secs(9),
                         )
                         .map_err(Into::into)
                 };
