@@ -2,9 +2,9 @@ use crate::cache::{
     CACHE_PATH, CACHE_REQUEST_BYTES, CACHE_RESPONSE_BYTES, CacheAvailability, CacheReceiver,
     CacheRequest,
 };
-use sandproof_controller_service::application::branching::{BranchResumeCleanup, BranchResumeCleanupReceipt};
 use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
 use crate::checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement};
+use crate::frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply};
 use crate::status::{
     HostStatus, STATUS_PATH, STATUS_REQUEST_BYTES, STATUS_RESPONSE_BYTES, StatusReceiver,
     StatusRequest,
@@ -23,6 +23,9 @@ use hyper::{
 use sandproof_controller_service::application::branching::{
     BRANCH_CONTROL_PATH, BRANCH_DATA_PATH_PREFIX, BRANCH_DATA_SELECTOR_HEADER,
     BranchAccessIdentity, BranchAccessSelector, BranchControlReply, BranchControlRequest,
+};
+use sandproof_controller_service::application::branching::{
+    BranchResumeCleanup, BranchResumeCleanupReceipt,
 };
 use sandproof_protocol::internal::{
     DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX, NodeIdentity, PROBE_BODY_BYTES,
@@ -126,6 +129,15 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
                 .await
                 .map(|reply| reply.map(sandproof_protocol::checkpoint::host::SaveOutcome::Adopted))
         }
+    }
+
+    /// Advance the original admitted branch-bearing Unload or Resume.
+    fn frozen_lifecycle(
+        &self,
+        _call: FrozenLifecycleCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<FrozenLifecycleReply, ReceiveError>> + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
     }
 
     /// Reconfirm an already recorded appended close on the original restored target.
@@ -441,6 +453,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
             || request.uri().path() == crate::checkpoint_retirement::PATH
+            || request.uri().path() == crate::frozen_lifecycle::PATH
             || request.uri().path() == crate::branch_resume_cleanup::PATH
             || request.uri().path() == crate::checkpoint_preparation::PATH
             || request.uri().path() == crate::checkpoint_restore::PHASE_PATH
@@ -483,6 +496,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 lifecycle::Call::ActivateRestore
             } else if request.uri().path() == crate::checkpoint_retirement::PATH {
                 lifecycle::Call::CheckpointRetirement
+            } else if request.uri().path() == crate::frozen_lifecycle::PATH {
+                lifecycle::Call::FrozenLifecycle
             } else if request.uri().path() == crate::branch_resume_cleanup::PATH {
                 lifecycle::Call::BranchResumeCleanup
             } else if request.uri().path() == crate::checkpoint_preparation::PATH {

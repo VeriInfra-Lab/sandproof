@@ -359,6 +359,34 @@ impl LifecycleReceiver for RegisteredHost {
             })
     }
 
+    async fn frozen_lifecycle(
+        &self,
+        call: sandproof_internal::frozen_lifecycle::FrozenLifecycleCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::frozen_lifecycle::FrozenLifecycleReply, ReceiveError> {
+        use sandproof_internal::frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply};
+        let lifecycle = self.facade.lifecycle();
+        match call {
+            FrozenLifecycleCall::Unload(roster) => lifecycle
+                .drive_frozen_branch_unload(roster, context)
+                .await
+                .map(FrozenLifecycleReply::Unload),
+            FrozenLifecycleCall::Resume(permit) => lifecycle
+                .drive_frozen_branch_resume(permit, context, self.compute)
+                .await
+                .map(FrozenLifecycleReply::Resume),
+        }
+        .map_err(|error| match error {
+            sandproof_controller_service::application::ApplicationError::Conflict => {
+                ReceiveError::Conflict
+            }
+            sandproof_controller_service::application::ApplicationError::QuotaExceeded => {
+                ReceiveError::Capacity
+            }
+            _ => ReceiveError::Unavailable,
+        })
+    }
+
     async fn branch_resume_cleanup(
         &self,
         work: sandproof_controller_service::application::branching::BranchResumeCleanup,

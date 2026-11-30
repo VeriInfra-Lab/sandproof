@@ -15,6 +15,7 @@ pub mod checkpoint_restore;
 pub mod checkpoint_retirement;
 mod client;
 pub mod diagnostic;
+pub mod frozen_lifecycle;
 pub mod lifecycle;
 #[cfg(unix)]
 mod protected_files;

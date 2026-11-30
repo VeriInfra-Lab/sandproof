@@ -144,23 +144,43 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         if !matches!(phase, SessionPhase::Creating | SessionPhase::Running) {
             return Err(PortError::Conflict.into());
         }
+        let freeze_branches = self.uses_frozen_branch_lifecycle(owner, session)?;
         if self.is_resumed_execution(&current)? {
             let observation = self.current_resume_observation_before(&current, deadline)?;
-            let intent = self
+            let authority = self
                 .authority
                 .lock()
-                .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_public_resumed_unload(owner, session, request, &observation, self.now()?)?;
-            return Ok(intent);
+                .map_err(|_| PortError::OutcomeUnknown)?;
+            let now = self.now()?;
+            return Ok(if freeze_branches {
+                authority.accept_frozen_branch_resumed_unload(
+                    owner,
+                    session,
+                    request,
+                    &observation,
+                    now,
+                )?
+            } else {
+                authority.accept_public_resumed_unload(
+                    owner,
+                    session,
+                    request,
+                    &observation,
+                    now,
+                )?
+            });
         }
         let observation = self.current_create_observation_before(&current, deadline)?;
         let now = self.now()?;
-        let intent = self
+        let authority = self
             .authority
             .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_public_unload(owner, session, request, &observation, now)?;
-        Ok(intent)
+            .map_err(|_| PortError::OutcomeUnknown)?;
+        Ok(if freeze_branches {
+            authority.accept_frozen_branch_unload(owner, session, request, &observation, now)?
+        } else {
+            authority.accept_public_unload(owner, session, request, &observation, now)?
+        })
     }
 
     /// # Errors
@@ -222,6 +242,16 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let _projection = sandproof_center_store::DiagnosticScope::step(
             sandproof_center_store::DiagnosticStep::Projection,
         );
+        if matches!(phase, SessionPhase::Unloading | SessionPhase::Resuming) {
+            let deadline = self.reply_deadline()?;
+            if self.reconcile_frozen_lifecycle(intent, deadline)?.is_some() {
+                return self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?
+                    .query_public_lifecycle(owner, session);
+            }
+        }
         if phase == SessionPhase::Running
             && matches!(intent.request.operation, LifecycleOperation::Unload { .. })
         {

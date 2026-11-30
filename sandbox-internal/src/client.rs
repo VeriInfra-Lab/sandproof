@@ -28,6 +28,7 @@ mod checkpoint_preparation;
 mod checkpoint_restore;
 mod checkpoint_retirement;
 mod data;
+mod frozen_lifecycle;
 mod lifecycle;
 mod status;
 

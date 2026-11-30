@@ -5,6 +5,7 @@ use super::{
 };
 use sandproof_controller_service::application::branching::BranchResumeCleanup;
 use crate::checkpoint_preparation::{BODY_BYTES as PREPARATION_BODY_BYTES, PreparationCall};
+use crate::frozen_lifecycle::{BODY_BYTES as FROZEN_BYTES, FrozenLifecycleCall};
 use crate::lifecycle::{CREATE_OBSERVATION_BODY_BYTES, CenterPeerRegistration, REQUEST_BODY_BYTES};
 use http_body_util::Collected;
 use sandproof_controller_service::application::branching::{
@@ -31,6 +32,7 @@ pub(super) enum Call {
     ActivateRestore,
     HistoricalPrepare,
     CheckpointRetirement,
+    FrozenLifecycle,
     BranchResumeCleanup,
     CheckpointPreparation,
 }
@@ -45,6 +47,7 @@ impl Call {
             Self::HistoricalPrepare => HISTORICAL_PREPARE_BYTES,
             Self::BranchControl => BRANCH_CONTROL_BODY_BYTES,
             Self::CheckpointRetirement => crate::checkpoint_retirement::BODY_BYTES,
+            Self::FrozenLifecycle => FROZEN_BYTES,
             Self::BranchResumeCleanup => crate::branch_resume_cleanup::BODY_BYTES,
             Self::CheckpointPreparation => PREPARATION_BODY_BYTES,
             Self::Validation => crate::template::VALIDATION_REQUEST_BODY_BYTES,
@@ -100,6 +103,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     if matches!(call, Call::CheckpointRetirement) {
         return checkpoint_retirement(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::FrozenLifecycle) {
+        return frozen_lifecycle(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::BranchResumeCleanup) {
         return branch_resume_cleanup(&body.to_bytes(), context, handler).await;
@@ -310,6 +316,26 @@ async fn checkpoint_retirement<H: LifecycleReceiver>(
         {
             json_response(&receipt, BODY_BYTES)
         }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn frozen_lifecycle<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    let Ok(call) = serde_json::from_slice::<FrozenLifecycleCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.frozen_lifecycle(call.clone(), context).await {
+        Ok(reply) if reply.matches(&call) => json_response(&reply, FROZEN_BYTES),
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())

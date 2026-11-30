@@ -176,6 +176,8 @@ struct DeploymentFile {
     artifact_service: artifacts::ArtifactFile,
     branching: Option<BranchingFile>,
     checkpoint_save: Option<CheckpointSaveFile>,
+    #[serde(default)]
+    whole_machine_branch_lifecycle: bool,
 }
 
 /// Validated ingredients only. No `Debug`/`Serialize` exposes user/Redis keys.
@@ -184,6 +186,8 @@ struct DeploymentFile {
 pub struct CenterAssemblyInputs {
     pub application: CenterConfig,
     pub branching_enabled: bool,
+    pub whole_machine_branch_lifecycle:
+        Option<sandproof_protocol::checkpoint::host::IsolatedSaveValidation>,
     pub checkpoint_save: Option<crate::CheckpointSavePolicy>,
     pub bind: SocketAddr,
     pub credentials: Vec<ApiCredential>,
@@ -447,6 +451,15 @@ impl CenterAssemblyInputs {
         file.data_transfer.validate().map_err(|_| invalid())?;
         let admission = RequestAdmission::new(file.request_admission).map_err(|_| invalid())?;
         validate_checkpoint_isolation(&file)?;
+        let whole_machine_branch_lifecycle = if file.whole_machine_branch_lifecycle {
+            let saved = file.checkpoint_save.as_ref().ok_or_else(invalid)?;
+            if saved.historical_fork.is_none() || file.branching.is_none() {
+                return Err(invalid());
+            }
+            Some(saved.isolated_validation.clone())
+        } else {
+            None
+        };
         let credentials = credentials(file.credentials, &file.tenants)?;
         let token_key = data_token_key(&file.data_token_key, owner)?;
         let registration = lifecycle_registration(
@@ -499,6 +512,7 @@ impl CenterAssemblyInputs {
         Ok(Self {
             application,
             branching_enabled,
+            whole_machine_branch_lifecycle,
             checkpoint_save,
             bind: file.bind,
             credentials,

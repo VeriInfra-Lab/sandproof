@@ -21,6 +21,31 @@ use sandproof_protocol::{
 };
 
 impl SharedBusinessAuthority {
+    pub(crate) fn persisted_frozen_unload(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+    ) -> Result<Option<BranchSnapshot>, PortError> {
+        Ok(self
+            .snapshot()?
+            .metadata
+            .branch_batches
+            .as_ref()
+            .and_then(|batches| batches.frozen_unload(intent))
+            .map(|row| row.snapshot.clone()))
+    }
+
+    pub(crate) fn has_frozen_resume(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+    ) -> Result<bool, PortError> {
+        Ok(self
+            .snapshot()?
+            .metadata
+            .branch_batches
+            .as_ref()
+            .is_some_and(|batches| batches.frozen_resume(intent).is_some()))
+    }
+
     /// Commit the original complete capture and the authenticated host's
     /// matching drain receipt in the same transaction.
     ///
@@ -166,31 +191,6 @@ impl SharedBusinessAuthority {
         Ok(frozen.install.as_ref().ok_or(PortError::NotFound)?.work())
     }
 
-    /// Drive one pending close against the host registered for the original Resume.
-    ///
-    /// # Errors
-    /// An unreadable host result or unknown authority leaves the same close pending.
-    pub async fn drive_registered_branch_resume_cleanup(
-        &self,
-        hosts: &crate::transport::RegisteredHosts,
-        resume: &AcceptedLifecycleIntent,
-    ) -> Result<bool, PortError> {
-        let node = &resume.request.binding.node;
-        let Some(work) = self.branch_resume_cleanup_work(node, resume)?.into_iter().next() else {
-            return Ok(false);
-        };
-        let Some(receipt) = hosts
-            .client(node)?
-            .branch_resume_cleanup(&work)
-            .await
-            .map_err(|_| PortError::OutcomeUnknown)?
-        else {
-            return Ok(false);
-        };
-        self.confirm_branch_resume_cleanup(node, &receipt)?;
-        Ok(true)
-    }
-
     /// Settle only the original appended close, once the new generation has
     /// given positive evidence of actual removal.
     ///
@@ -236,6 +236,25 @@ impl SharedBusinessAuthority {
         receipt: &BranchResumeReceipt,
         now: impl FnOnce() -> Result<u64, PortError>,
     ) -> Result<(), PortError> {
+        self.confirm_branch_resume_inner(node, receipt, now, false)
+    }
+
+    pub(crate) fn confirm_branch_resume_ready(
+        &self,
+        node: &NodeIdentity,
+        receipt: &BranchResumeReceipt,
+        now: impl FnOnce() -> Result<u64, PortError>,
+    ) -> Result<(), PortError> {
+        self.confirm_branch_resume_inner(node, receipt, now, true)
+    }
+
+    fn confirm_branch_resume_inner(
+        &self,
+        node: &NodeIdentity,
+        receipt: &BranchResumeReceipt,
+        now: impl FnOnce() -> Result<u64, PortError>,
+        require_settled_closes: bool,
+    ) -> Result<(), PortError> {
         let resume = &receipt.permit.resume;
         let observation = &receipt.observation;
         let CurrentResumeReadiness::Observed { facts } = &observation.readiness else {
@@ -278,6 +297,9 @@ impl SharedBusinessAuthority {
                         .ok_or(DecisionError::NotFound)?;
                     settle_reconciled_receipts(batches, receipt, install)?;
                     return Ok((next, ()));
+                }
+                if require_settled_closes && install.pending() {
+                    return Err(DecisionError::Conflict.into());
                 }
                 let now_ms = now().map_err(super::to_authority)?;
                 let selected = permit(current, resume, now_ms)?;
@@ -385,7 +407,9 @@ pub(super) fn freeze_unload(
     let snapshot = ledger
         .observe_branch_snapshot(&intent, source_incarnation)
         .map_err(map_error)?;
-    ledger.freeze(snapshot).map_err(map_error)?;
+    if !snapshot.members().is_empty() {
+        ledger.freeze(snapshot).map_err(map_error)?;
+    }
     Ok((next, intent))
 }
 
