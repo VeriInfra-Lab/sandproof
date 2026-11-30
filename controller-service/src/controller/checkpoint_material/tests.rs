@@ -649,7 +649,7 @@ fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
     let original_evidence = retired.digest().unwrap();
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
     assert!(matches!(
-        journal.with_checkpoint_reader(&fixture.material, reader, |_| Ok(())),
+        journal.with_checkpoint_reader(&fixture.material, &reader, |_| Ok(())),
         Err(JournalError::Conflict),
     ));
     drop(journal);
