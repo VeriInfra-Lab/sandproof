@@ -9,7 +9,16 @@ use super::{
 mod initial_listener;
 use initial_listener::InitialBinding;
 use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
-use std::{error::Error, fmt, io::Write};
+use std::{
+    error::Error,
+    fmt,
+    io::{self, Write},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const DONOR_PROBE: &[u8] = br#"{"operation":"probe"}"#;
+const DONOR_ATTEMPT: Duration = Duration::from_secs(2);
+const DONOR_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActivationCheck {
@@ -129,6 +138,43 @@ fn require_hot_checkpoint(reply: &[u8], pin: &HotFanoutTemplate) -> NodeResult<(
         return Err(RuntimeError::IdentityMismatch("approved hot fan-out checkpoint").into());
     }
     Ok(())
+}
+
+fn startup_remaining(deadline: Instant) -> NodeResult<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(RuntimeError::TimedOut("original checkpoint Create deadline").into());
+    }
+    Ok(remaining)
+}
+
+fn wait_for_original_donor(
+    pin: &HotFanoutTemplate,
+    deadline: Instant,
+    mut probe: impl FnMut(Duration) -> NodeResult<Vec<u8>>,
+) -> NodeResult<()> {
+    loop {
+        match probe(startup_remaining(deadline)?.min(DONOR_ATTEMPT)) {
+            Ok(reply) => {
+                startup_remaining(deadline)?;
+                return require_hot_checkpoint(&reply, pin);
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<RuntimeError>(),
+                    Some(RuntimeError::Io(io))
+                        if matches!(io.kind(), io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut)
+                ) =>
+            {
+                thread::sleep(startup_remaining(deadline)?.min(DONOR_POLL));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl LinuxWorker {
@@ -405,7 +451,7 @@ impl LinuxWorker {
         let before = self
             .running(sandbox, vm)
             .during(ActivationCheck::RunningVm)?;
-        self.initialize_guest(&binding)?;
+        self.initialize_guest(&binding, epoch)?;
         self.start_template_once(sandbox, vm, &before)
             .during(ActivationCheck::TemplateStartup)?;
         let after = self
@@ -420,7 +466,7 @@ impl LinuxWorker {
         Ok(after)
     }
 
-    fn initialize_guest(&self, binding: &SlotBinding) -> NodeResult<()> {
+    fn initialize_guest(&self, binding: &SlotBinding, epoch: core::Epoch) -> NodeResult<()> {
         let name = self.vm_name(binding.vm);
         let secret = self
             .secret_for_vm(binding.sandbox, binding.vm)
@@ -436,37 +482,66 @@ impl LinuxWorker {
             let identity = runtime
                 .source_process_identity(&name)
                 .during(ActivationCheck::SourceIdentity)?;
-            let reply = runtime
-                .exchange_hot_fanout_control(
-                    &name,
-                    &identity,
-                    br#"{"operation":"probe"}"#,
-                    Duration::from_secs(2),
-                )
-                .during(ActivationCheck::DonorProbe)?;
-            require_hot_checkpoint(&reply, pin).during(ActivationCheck::DonorProbe)?;
             if pin.checkpoint_bootstrap {
+                let deadline = Self::checkpoint_startup_deadline(&secret)
+                    .during(ActivationCheck::DonorProbe)?;
+                let exchange = |request: &[u8], timeout: Duration| -> NodeResult<Vec<u8>> {
+                    self.require_fence(binding.sandbox, epoch, false)?;
+                    if self.binding_for_workspace(binding.sandbox, binding.generation)? != *binding
+                        || self.require_hot_fanout_pin(
+                            &self.secret(binding.sandbox, binding.generation)?,
+                        )? != Some(pin)
+                    {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "original checkpoint slot or pin changed",
+                        )
+                        .into());
+                    }
+                    Ok(runtime.exchange_hot_fanout_control(
+                        &name,
+                        &identity,
+                        request,
+                        timeout.min(startup_remaining(deadline)?),
+                    )?)
+                };
+                wait_for_original_donor(pin, deadline, |timeout| exchange(DONOR_PROBE, timeout))
+                    .during(ActivationCheck::DonorProbe)?;
                 let initial = Self::initial_binding(&name, binding.generation, pin)
                     .during(ActivationCheck::InitialRuntime)?;
-                let exchange = |request: &[u8]| {
-                    runtime
-                        .exchange_hot_fanout_control(
-                            &name,
-                            &identity,
-                            request,
-                            // The protected registration may start its original unit.
-                            Duration::from_secs(9),
-                        )
-                        .map_err(Into::into)
-                };
+                // The protected registration may start its original unit.
+                let exchange = |request: &[u8]| exchange(request, Duration::from_secs(9));
                 initial
                     .confirm(true, exchange)
                     .during(ActivationCheck::InitialRuntime)?;
                 Self::confirm_workspace(&initial, &secret, pin, true, exchange)
                     .during(ActivationCheck::WorkspaceRegistration)?;
+            } else {
+                let reply = runtime
+                    .exchange_hot_fanout_control(&name, &identity, DONOR_PROBE, DONOR_ATTEMPT)
+                    .during(ActivationCheck::DonorProbe)?;
+                require_hot_checkpoint(&reply, pin).during(ActivationCheck::DonorProbe)?;
             }
         }
         Ok(())
+    }
+
+    fn checkpoint_startup_deadline(secret: &super::GuestSecret) -> NodeResult<Instant> {
+        let deadline_ms = secret
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.startup_deadline_ms)
+            .ok_or("original checkpoint Create deadline is missing")?;
+        let monotonic = Instant::now();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let remaining = Duration::from_millis(deadline_ms.get())
+            .checked_sub(now)
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(RuntimeError::TimedOut(
+                "original checkpoint Create deadline",
+            ))?;
+        monotonic
+            .checked_add(remaining)
+            .ok_or_else(|| "original checkpoint Create deadline exceeds clock range".into())
     }
 
     // Continuation checks a pre-existing listener without binding a new identity.
@@ -733,6 +808,11 @@ impl LinuxWorker {
 mod hot_checkpoint_tests {
     use super::*;
     use sandproof_controller_service::application::fault::FaultKind;
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        os::unix::net::{UnixListener, UnixStream},
+    };
 
     #[test]
     fn activation_fault_retains_the_failed_check_and_only_safe_source_fields() {
@@ -815,5 +895,162 @@ mod hot_checkpoint_tests {
         ] {
             assert!(require_hot_checkpoint(reply, &pin).is_err());
         }
+    }
+
+    #[test]
+    fn eager_envd_and_delayed_donor_keep_the_original_activate() {
+        let envd = TcpListener::bind("127.0.0.1:0").unwrap();
+        let envd_address = envd.local_addr().unwrap();
+        let ready = thread::spawn(move || {
+            let (mut socket, _) = envd.accept().unwrap();
+            let mut request = [0; b"GET /health HTTP/1.0\r\n\r\n".len()];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"GET /health HTTP/1.0\r\n\r\n");
+            socket
+                .write_all(b"HTTP/1.0 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        let mut client = TcpStream::connect(envd_address).unwrap();
+        client.write_all(b"GET /health HTTP/1.0\r\n\r\n").unwrap();
+        let mut health = String::new();
+        client.read_to_string(&mut health).unwrap();
+        ready.join().unwrap();
+        assert_eq!(health, "HTTP/1.0 204 No Content\r\n\r\n");
+
+        let pin = HotFanoutTemplate {
+            descriptor_digest: [1; 32],
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor");
+        let listener = UnixListener::bind(&path).unwrap();
+        let binding = InitialBinding {
+            runtime_id: "vm-990a86273577bb04-0",
+            generation: 1.try_into().unwrap(),
+            checkpoint_id: &pin.checkpoint_id,
+        };
+        let expected_binding = serde_json::to_value(&binding).unwrap();
+        let worker = thread::spawn(move || {
+            let mut bound = false;
+            for (index, expected) in [
+                "probe",
+                "probe",
+                "probe",
+                "checkpoint_observe_initial_runtime",
+                "checkpoint_bind_initial_runtime",
+                "checkpoint_observe_initial_runtime",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut connect = [0; 12];
+                socket.read_exact(&mut connect).unwrap();
+                assert_eq!(&connect, b"CONNECT 770\n");
+                if index < 2 {
+                    continue;
+                }
+                socket.write_all(b"OK 1\n").unwrap();
+                let mut len = [0; 4];
+                socket.read_exact(&mut len).unwrap();
+                let mut request = vec![0; u32::from_be_bytes(len) as usize];
+                socket.read_exact(&mut request).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["operation"], expected);
+                let response = if expected == "probe" {
+                    serde_json::json!({
+                        "status": "checkpoint_ready", "checkpoint_id": "workspace-start",
+                        "max_branches": 4
+                    })
+                } else {
+                    assert_eq!(request["binding"], expected_binding);
+                    if expected == "checkpoint_bind_initial_runtime" {
+                        assert!(!bound);
+                        bound = true;
+                    }
+                    serde_json::json!({
+                        "version": 1, "binding": expected_binding,
+                        "status": if bound { "bound" } else { "unbound" }
+                    })
+                };
+                let response = serde_json::to_vec(&response).unwrap();
+                socket
+                    .write_all(&u32::try_from(response.len()).unwrap().to_be_bytes())
+                    .unwrap();
+                socket.write_all(&response).unwrap();
+            }
+        });
+        let exchange = |request: &[u8], timeout| -> NodeResult<Vec<u8>> {
+            let mut socket = UnixStream::connect(&path)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.write_all(b"CONNECT 770\n")?;
+            let mut acknowledgement = [0; 5];
+            socket
+                .read_exact(&mut acknowledgement)
+                .map_err(RuntimeError::Io)?;
+            assert_eq!(&acknowledgement, b"OK 1\n");
+            socket.write_all(&u32::try_from(request.len())?.to_be_bytes())?;
+            socket.write_all(request)?;
+            let mut len = [0; 4];
+            socket.read_exact(&mut len)?;
+            let mut response = vec![0; u32::from_be_bytes(len) as usize];
+            socket.read_exact(&mut response)?;
+            Ok(response)
+        };
+        // The old single exchange reproduces the original VM startup ordering failure.
+        let first = exchange(DONOR_PROBE, DONOR_ATTEMPT).unwrap_err();
+        assert!(
+            matches!(first.downcast_ref::<RuntimeError>(), Some(RuntimeError::Io(err))
+            if err.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let deadline = Instant::now() + DONOR_ATTEMPT;
+        wait_for_original_donor(&pin, deadline, |timeout| exchange(DONOR_PROBE, timeout)).unwrap();
+        binding
+            .confirm(true, |request| {
+                exchange(request, startup_remaining(deadline)?)
+            })
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn donor_probe_refuses_bad_pin_changed_identity_and_expired_window() {
+        let pin = HotFanoutTemplate {
+            descriptor_digest: [1; 32],
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let deadline = Instant::now() + DONOR_ATTEMPT;
+        let mut attempts = 0;
+        assert!(
+            wait_for_original_donor(&pin, deadline, |_| {
+                attempts += 1;
+                Ok(
+                    br#"{"status":"checkpoint_ready","checkpoint_id":"other","max_branches":4}"#
+                        .to_vec(),
+                )
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+        assert!(
+            wait_for_original_donor(&pin, deadline, |_| {
+                attempts += 1;
+                Err(RuntimeError::IdentityMismatch("test original VM changed").into())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 2);
+        assert!(
+            wait_for_original_donor(&pin, Instant::now(), |_| {
+                panic!("no probe may start after the accepted deadline");
+            })
+            .is_err()
+        );
     }
 }

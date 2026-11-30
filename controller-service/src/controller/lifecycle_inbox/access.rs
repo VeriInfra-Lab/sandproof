@@ -272,15 +272,33 @@ impl ControllerJournal {
         let Some(session) = session else {
             return Ok(None);
         };
-        let entry = session.entries.iter().find(|entry| {
-            entry.intent.accepted_version == session.current_version
-                && entry.local_operation == Some(key.operation)
-                && matches!(&entry.intent.request.operation, LifecycleOperation::Create { target_incarnation, .. }
-                    if session.incarnation == Some(*target_incarnation))
-        }).filter(|_| !session.terminal && session.refusal.is_none()).ok_or(JournalError::Conflict)?;
+        let (entry, startup_deadline_ms) = session
+            .entries
+            .iter()
+            .find_map(|entry| {
+                let LifecycleOperation::Create {
+                    create,
+                    target_incarnation,
+                    ..
+                } = &entry.intent.request.operation
+                else {
+                    return None;
+                };
+                (entry.intent.accepted_version == session.current_version
+                    && entry.local_operation == Some(key.operation)
+                    && session.incarnation == Some(*target_incarnation))
+                .then_some((entry, create.startup_deadline_ms))
+            })
+            .filter(|_| !session.terminal && session.refusal.is_none())
+            .ok_or(JournalError::Conflict)?;
         let target = sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
             create: entry.intent.request.binding.key.clone(),
             session: entry.intent.request.binding.session.clone(),
+            startup_deadline_ms: Some(
+                startup_deadline_ms
+                    .try_into()
+                    .map_err(|_| JournalError::CorruptStore)?,
+            ),
         };
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
