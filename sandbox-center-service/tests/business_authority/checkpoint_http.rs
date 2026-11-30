@@ -18,6 +18,10 @@ impl Clock for FixedClock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original HTTP operation is observed through Redis acceptance and adoption"
+)]
 async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoption() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
@@ -29,6 +33,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         CheckpointSavePolicy {
             scope: "workspace".try_into().unwrap(),
             storage_bytes: 100.try_into().unwrap(),
+            historical_fork: None,
         },
     ));
     let router = router_with_admission(
@@ -162,6 +167,7 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
             CheckpointSavePolicy {
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
+                historical_fork: None,
             },
         )),
         public_credentials(),

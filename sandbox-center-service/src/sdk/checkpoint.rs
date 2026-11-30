@@ -17,6 +17,15 @@ use std::{num::NonZeroU64, sync::Arc};
 pub struct CheckpointSavePolicy {
     pub scope: ResourceId,
     pub storage_bytes: NonZeroU64,
+    pub historical_fork: Option<CheckpointHistoricalForkPolicy>,
+}
+
+/// Protected, single-tenant history integration parameters.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointHistoricalForkPolicy {
+    pub trust_domain: ResourceId,
+    pub cold_create: sandproof_protocol::lifecycle::CreateParameters,
 }
 
 /// Mounted with the original checkpoint ledger and the matching capture driver.
@@ -52,6 +61,40 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
                 .logically_delete_checkpoint(&owner, &request, self.application.now()?);
+        }
+        if matches!(
+            &request.action,
+            Action::Fork {
+                source: sandproof_protocol::checkpoint::ForkSource::Checkpoint { .. },
+                ..
+            }
+        ) {
+            let policy = self
+                .policy
+                .historical_fork
+                .as_ref()
+                .ok_or(PortError::Conflict)?;
+            let tenant = owner
+                .as_str()
+                .parse::<u64>()
+                .map_err(|_| PortError::Invalid)?;
+            let batch = format!(
+                "hf-{:016x}-{:016x}-{:016x}",
+                tenant,
+                request.window.get(),
+                request.sequence.get()
+            );
+            let provision = crate::business::HistoricalForkProvision {
+                batch: batch.as_str().try_into().map_err(|_| PortError::Invalid)?,
+                trust_domain: policy.trust_domain.clone(),
+                cold_create: Some(policy.cold_create.clone()),
+            };
+            return self
+                .application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_historical_fork(&owner, &request, &provision, self.application.now()?);
         }
         if !matches!(request.action, Action::Checkpoint { .. }) {
             return Err(PortError::Conflict);

@@ -241,7 +241,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Err(PortError::NotFound);
         }
         Self::branch_route(&view, selector, self.now()?)?;
-        let parent = view.find(tenant, selector.batch.parent.as_protocol_id())?;
+        let parent = view
+            .state
+            .lifecycle_session(tenant, &selector.batch.parent)
+            .ok_or(PortError::NotFound)?;
         let (_, create) = original_create(parent)?;
         let template = view.bound_template(&create.template_revision, &create.template_digest)?;
         Ok(Some(Session {
@@ -259,10 +262,12 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         selector: &BranchAccessSelector,
         now: u64,
     ) -> Result<DataRoute, PortError> {
-        let parent = view.find(
-            &selector.operation.owner,
-            selector.batch.parent.as_protocol_id(),
-        )?;
+        // The selector comes from the confirmed branch ledger. A platform
+        // carrier can be hidden from all root routes and still host it.
+        let parent = view
+            .state
+            .lifecycle_session(&selector.operation.owner, &selector.batch.parent)
+            .ok_or(PortError::NotFound)?;
         let route = route_for_record(&view.state, parent, now)?;
         if view.checkpoint_fenced(&route.identity, Some(&selector.branch)) {
             return Err(PortError::Busy);

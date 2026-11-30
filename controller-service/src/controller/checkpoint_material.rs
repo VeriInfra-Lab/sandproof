@@ -2,10 +2,13 @@
 mod capture;
 mod files;
 mod ownership;
+mod preparation;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
+pub(crate) use preparation::PreparationBinding;
+pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::{ControllerJournal, transaction::WorldTransaction};
 use crate::JournalError;
@@ -15,7 +18,7 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{
         AuthenticatedCenterContext, CaptureId, ContentDigest, IncarnationId,
-        LifecycleAccessIdentity, OperationKey, SessionId,
+        LifecycleAccessIdentity, OperationBinding, OperationKey, SessionId,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -431,6 +434,43 @@ fn require_physical_parents(
     Ok(())
 }
 
+/// Run after the original inbox has tentatively recorded the authenticated
+/// new Unload, before committing that same world transaction.
+pub(super) fn check_parent_unload(
+    tx: &WorldTransaction<'_>,
+    binding: &OperationBinding,
+    incarnation: IncarnationId,
+) -> Result<(), JournalError> {
+    let Some((_, limits)) = registered(tx)? else {
+        return Ok(());
+    };
+    let mut query = tx.prepare(
+        "SELECT checkpoint FROM host_checkpoint_material AS material
+         WHERE phase != 2 OR EXISTS(
+             SELECT 1 FROM host_checkpoint_material_retirement AS retired
+             WHERE retired.checkpoint=material.checkpoint AND retired.removed=0)
+         LIMIT ?1",
+    )?;
+    let rows = query.query_map([i64::from(limits.max_checkpoints) + 1], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for (index, checkpoint) in rows.enumerate() {
+        if index >= limits.max_checkpoints as usize {
+            return Err(JournalError::CorruptStore);
+        }
+        let saved = load(tx, "checkpoint=?1", [checkpoint?])?.ok_or(JournalError::CorruptStore)?;
+        let source = &saved.plan.source;
+        if source.node == binding.node
+            && source.session == binding.session
+            && source.incarnation == incarnation
+            && saved.plan.operation.owner == binding.key.owner
+        {
+            return Err(JournalError::Conflict);
+        }
+    }
+    ownership::check_parent_unload_readers(tx, binding, incarnation, limits)
+}
+
 impl ControllerJournal {
     pub(crate) fn checkpoint_material_node_is_current(&self, node: &NodeIdentity) -> bool {
         self.active_host_epoch
@@ -457,6 +497,28 @@ impl ControllerJournal {
         Ok(())
     }
 
+    pub(crate) fn require_checkpoint_reader_destination(
+        &self,
+        destination: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        now: i64,
+    ) -> Result<crate::application::HostBranchParent, JournalError> {
+        self.current_branch_parent(destination, context, now)
+    }
+
+    /// Upgrade a previously registered material root in the original journal.
+    ///
+    /// # Errors
+    /// Refuses absent registration, wrong inode or unknown schema.
+    pub fn upgrade_checkpoint_preparations(&mut self, root: &Path) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        if preparation::install(&tx)? {
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     /// Register a provisioned private storage directory. Reopening uses the
     /// existing journal and requires the same root identity and limits.
     ///
@@ -475,17 +537,18 @@ impl ControllerJournal {
         let identity = files::root_identity(root)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if let Some(original) = registered(&tx)? {
-            return if original == (identity, limits) {
-                tx.execute_batch(capture::CAPTURE_SQL)?;
-                tx.commit()
-            } else {
-                Err(JournalError::Conflict)
-            };
+            if original != (identity, limits) {
+                return Err(JournalError::Conflict);
+            }
+            preparation::install(&tx)?;
+            tx.execute_batch(capture::CAPTURE_SQL)?;
+            return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
+        preparation::install(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],
@@ -510,6 +573,12 @@ impl ControllerJournal {
         if let Some(saved) = load_exact(&tx, plan)? {
             return Ok(HostCheckpointMaterialReservation::Existing(saved.status()));
         }
+        super::lifecycle_inbox::require_checkpoint_work_compatible(
+            &tx,
+            &plan.source.node,
+            &plan.operation.owner,
+            Some((&plan.source.session, plan.source.incarnation)),
+        )?;
         if load(&tx, "checkpoint=?1", [plan.checkpoint.as_str()])?.is_some() {
             return Err(JournalError::Conflict);
         }
@@ -688,4 +757,5 @@ impl ControllerJournal {
         let files = files::open_published(root, saved.digest, &seal)?;
         Ok((saved.plan, files))
     }
+
 }

@@ -819,6 +819,48 @@ mod tests {
     }
 
     #[test]
+    fn zero_active_routes_do_not_release_unsettled_parent_work() {
+        let mut ledger = BranchBatchLedger::new(
+            BranchBatchLimits {
+                max_batches: 4,
+                max_branches_per_vm: 3,
+                first_port: 31_000,
+            },
+            vec!["template-a".try_into().unwrap()],
+        )
+        .unwrap();
+        let original = batch();
+        let parent = &original.identity.parent;
+        assert!(!ledger.blocks_parent_unload(parent));
+        ledger
+            .start(
+                original.operation.clone(),
+                original.identity.clone(),
+                original.request.clone(),
+                original.plan.clone(),
+            )
+            .unwrap();
+        assert!(ledger.active_routes().is_empty());
+        assert!(ledger.blocks_parent_unload(parent));
+
+        ledger
+            .find_mut(&original.operation)
+            .unwrap()
+            .begin_cleanup(BranchStartFailure::GuestSetupFailed);
+        let saved = serde_json::to_vec(&ledger).unwrap();
+        let mut reopened: BranchBatchLedger = serde_json::from_slice(&saved).unwrap();
+        assert!(reopened.active_routes().is_empty());
+        assert!(reopened.blocks_parent_unload(parent));
+        reopened
+            .find_mut(&original.operation)
+            .unwrap()
+            .confirm_cleanup(&original.identity)
+            .unwrap();
+        assert!(reopened.active_routes().is_empty());
+        assert!(!reopened.blocks_parent_unload(parent));
+    }
+
+    #[test]
     fn active_ports_remain_reserved_until_cleanup_and_old_ids_are_not_reused() {
         let mut ledger = BranchBatchLedger::new(
             BranchBatchLimits {

@@ -17,6 +17,21 @@ pub struct RegisteredHosts {
     pub(crate) runtime: Handle,
 }
 impl RegisteredHosts {
+    /// Send one original checkpoint work call to its registered host.
+    ///
+    /// # Errors
+    /// A failed call is an unknown result. The authority may read the same
+    /// immutable plan; this adapter never retries Prepare.
+    pub async fn checkpoint_preparation(
+        &self,
+        call: &sandproof_internal::checkpoint_preparation::PreparationCall,
+    ) -> Result<sandproof_internal::checkpoint_preparation::PreparationReply, PortError> {
+        self.client(&call.plan.carrier.node)?
+            .checkpoint_preparation(call)
+            .await
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+
     /// Protected candidate preparation, never a public address/URL selector.
     /// # Errors
     /// Unknown results remain replayable for the SAME immutable cache request.

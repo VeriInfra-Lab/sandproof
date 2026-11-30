@@ -1,9 +1,10 @@
 use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
 use crate::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
-    CheckpointMaterialWork, CheckpointReadMaterial, ControllerJournal, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus, JournalError,
+    CheckpointMaterialFile, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
+    ControllerJournal, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    JournalError,
 };
 use sandproof_protocol::{
     internal::NodeIdentity,
@@ -122,6 +123,38 @@ impl<H: ControllerHost> ControllerApplication<H> {
         })
     }
 
+    /// Check the original Create template associated with a private fork carrier.
+    ///
+    /// # Errors
+    /// Foreign, changed or unregistered carriers cannot run checkpoint work.
+    pub fn require_checkpoint_fork_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.with_checkpoint_journal(context, &claim.node, |journal| {
+            let carrier = journal
+                .require_checkpoint_reader_destination(
+                    &claim.destination,
+                    context,
+                    self.clock.now_ms()?,
+                )
+                .map_err(map_journal)?;
+            if !journal
+                .checkpoint_validation_template_matches(
+                    &claim.destination,
+                    &claim.template_revision,
+                    &descriptor,
+                )
+                .map_err(map_journal)?
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            Ok(carrier)
+        })
+    }
+
     /// Stream the exact saved graph under the original restore/fork operation.
     ///
     /// # Errors
@@ -134,6 +167,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
+            if let Some(destination) = &work.destination {
+                journal
+                    .require_checkpoint_reader_destination(
+                        destination,
+                        context,
+                        self.clock.now_ms()?,
+                    )
+                    .map_err(map_journal)?;
+            }
             journal
                 .with_checkpoint_reader(root, work, transfer)
                 .map_err(map_journal)
@@ -149,7 +191,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         root: &Path,
         work: &CheckpointMaterialWork,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<CheckpointMaterialReaderReleased, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
             journal
                 .finish_checkpoint_reader(root, work)

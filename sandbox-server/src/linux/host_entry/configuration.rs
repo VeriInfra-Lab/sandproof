@@ -21,6 +21,7 @@ pub(super) struct HostConfig {
     pub(super) template_cache: PhysicalTemplateCache,
     pub(super) artifact_source: ArtifactSource,
     pub(super) checkpoint_save: Option<CheckpointSaveFile>,
+    pub(super) checkpoint_preparation: Option<CheckpointPreparationFile>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -37,6 +38,15 @@ pub(super) struct CheckpointSaveFile {
     pub max_bytes: std::num::NonZeroU64,
     pub stream_timeout_ms: std::num::NonZeroU64,
     pub isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
+    #[serde(default)]
+    pub historical_fork: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointPreparationFile {
+    pub(super) root: PathBuf,
+    pub(super) stream_timeout_ms: std::num::NonZeroU64,
 }
 
 #[derive(Deserialize)]
@@ -149,10 +159,24 @@ impl HostConfig {
                         || pin.checkpoint_id != saved.native_pin.as_str()
                         || pin.checkpoint_scope.as_ref() != Some(&saved.scope)
                 })
+                || (saved.historical_fork
+                    && self
+                        .checkpoint_preparation
+                        .as_ref()
+                        .is_none_or(|preparation| preparation.root != saved.root))
                 || !saved.root.is_absolute()
                 || saved.stream_timeout_ms.get() > 86_400_000
         }) {
             return Err("invalid isolated checkpoint validation registration".into());
+        }
+        if self
+            .checkpoint_preparation
+            .as_ref()
+            .is_some_and(|preparation| {
+                !preparation.root.is_absolute() || preparation.stream_timeout_ms.get() > 86_400_000
+            })
+        {
+            return Err("invalid protected checkpoint preparation configuration".into());
         }
         let contract = DeploymentContract::validate(&self.native)?;
         self.template_cache.validate()?;

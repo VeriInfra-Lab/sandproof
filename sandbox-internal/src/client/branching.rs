@@ -82,3 +82,49 @@ impl InternalClient {
             .map_err(|_| TransportError::Deadline)?
     }
 }
+
+impl InternalClient {
+    /// Prepare or observe the exact historical host batch over registered mTLS.
+    ///
+    /// # Errors
+    /// Unknown or different responses provide no candidate evidence.
+    pub async fn historical_prepare(
+        &self,
+        request: &sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
+    ) -> Result<
+        sandproof_controller_service::application::branching::historical::HistoricalPrepareReply,
+        TransportError,
+    > {
+        use sandproof_controller_service::application::branching::historical::{
+            HISTORICAL_PREPARE_BYTES, HISTORICAL_PREPARE_PATH, HistoricalPrepareReply,
+        };
+        if !request.matches_node(&self.endpoint.node) {
+            return Err(TransportError::Rejected);
+        }
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        let work = async {
+            let encoded = encode_bounded(request, HISTORICAL_PREPARE_BYTES)
+                .map_err(|_| TransportError::Rejected)?;
+            let bytes = self
+                .exchange_bytes(
+                    HISTORICAL_PREPARE_PATH,
+                    encoded,
+                    HISTORICAL_PREPARE_BYTES,
+                    HISTORICAL_PREPARE_BYTES,
+                )
+                .await?;
+            let reply: HistoricalPrepareReply =
+                serde_json::from_slice(&bytes).map_err(|_| TransportError::InvalidResponse)?;
+            if !reply.matches(request) {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(reply)
+        };
+        timeout(self.limits.request_timeout, work)
+            .await
+            .map_err(|_| TransportError::Deadline)?
+    }
+}

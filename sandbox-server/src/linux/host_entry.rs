@@ -269,6 +269,12 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
             )
             .map_err(|_| "failed to establish original checkpoint material budget")?;
     }
+    if let Some(preparation) = &config.checkpoint_preparation {
+        private_root_path(&preparation.root)?;
+        application
+            .upgrade_checkpoint_preparations(&preparation.root)
+            .map_err(|_| "failed to upgrade the registered checkpoint material root")?;
+    }
     // Register due termination/revocation in short transactions only. Slow
     // recovery belongs to the bounded per-session driver after assembly; one
     // unknown or large VM must not delay every other session's control path.
@@ -290,7 +296,9 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         compute: driver.compute,
         node: config.inbox.node.clone(),
         retention_slots: config.inbox.max_sessions,
+        native_namespace: config.native.namespace.clone(),
         checkpoint_save: config.checkpoint_save,
+        checkpoint_preparation: config.checkpoint_preparation,
     };
     Ok(ActivatedHost {
         receiver,
