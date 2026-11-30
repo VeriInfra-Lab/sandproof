@@ -189,7 +189,7 @@ class Stores:
                 return dict(readers=0, plans=[])
             if not matches:
                 return None
-            [original, binding, finished, prep, evidence] = matches
+            [(original, binding, finished, prep, evidence)] = matches
             current = json.loads(binding)
             require(current['operation'] == json.loads(original) == key and current['node'] == self.node
                     and current['material']['checkpoint'] == checkpoint
