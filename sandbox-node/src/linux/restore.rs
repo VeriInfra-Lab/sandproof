@@ -35,6 +35,25 @@ fn finish_permitted_activation(
     Ok(after)
 }
 
+// Both activation and its observation-only recovery require fresh guest
+// readiness on the same loaded candidate and the same generation credential.
+fn confirm_restore_authorization(
+    original: &LoadedSnapshotObservation,
+    mut observe: impl FnMut() -> NodeResult<LoadedSnapshotObservation>,
+    verify_services: impl FnOnce(&sandbox_runtime::RuntimeProcessIdentity) -> NodeResult<()>,
+    credential_is_current: impl FnOnce() -> NodeResult<bool>,
+) -> NodeResult<LoadedSnapshotObservation> {
+    let running = observe()?;
+    if running.process != original.process || running.state != LoadedSnapshotState::Running {
+        return Err("restore activation original candidate not observed Running".into());
+    }
+    verify_services(&running.process)?;
+    if observe()? != running || !credential_is_current()? {
+        return Err("restore candidate or credential changed while checking guest services".into());
+    }
+    Ok(running)
+}
+
 // The original core queues ApplyFilePolicy AFTER ActivateVm. Observe only that
 // same running candidate; checking the disk neither activates nor pauses it.
 fn observe_running_file_policy(
@@ -376,6 +395,9 @@ impl LinuxWorker {
             )?
         } else {
             let launch = self.secret(context.sandbox, context.generation)?;
+            // Snapshot load can reconnect the device while the restored
+            // guest listener still holds the source generation. Require a
+            // supported generation handoff before admitting this profile.
             if launch.hot_fanout.is_some() {
                 return Err("whole-VM restore is not enabled for hot fan-out parents".into());
             }
@@ -486,27 +508,24 @@ impl LinuxWorker {
         let before = context.observe()?;
         let secret = self.secret(context.sandbox, context.generation)?;
         let confirm = || {
-            let after = context.observe()?;
-            if after.process != before.process
-                || after.state != LoadedSnapshotState::Running
-                || self.guest_file_status(&context.name, &secret.token)? != "200"
-            {
-                return Err("restore activation/current guest credential not observed".into());
-            }
-            self.verify_guest_checkpoint_control(
-                &context.runtime,
-                &context.name,
-                &after.process,
-                &secret,
-            )?;
-            if context.observe()? != after
-                || self.secret(context.sandbox, context.generation)? != secret
-            {
-                return Err(
-                    "restore candidate or credential changed while checking guest services".into(),
-                );
-            }
-            Ok(after)
+            confirm_restore_authorization(
+                &before,
+                || context.observe(),
+                |process| {
+                    if self.guest_file_status(&context.name, &secret.token)? != "200" {
+                        return Err(
+                            "restore activation/current guest credential not observed".into()
+                        );
+                    }
+                    self.verify_guest_checkpoint_control(
+                        &context.runtime,
+                        &context.name,
+                        process,
+                        &secret,
+                    )
+                },
+                || Ok(self.secret(context.sandbox, context.generation)? == secret),
+            )
         };
         let after = if observe_only {
             confirm()?
