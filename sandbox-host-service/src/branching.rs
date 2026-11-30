@@ -235,6 +235,9 @@ fn drive<H: ControllerHost, B>(
         operation: request.operation.clone(),
         batch: request.batch.clone(),
     };
+    if app.host_branch_release_recorded(request, context, &key)? {
+        return Ok(BranchControlStatus::Released {});
+    }
     let parent = &request.parent;
     let batch_id = &request.batch.batch;
     let reserve = matches!(

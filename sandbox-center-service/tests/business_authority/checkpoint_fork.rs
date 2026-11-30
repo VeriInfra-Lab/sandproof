@@ -518,6 +518,9 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
         app.resolve_data_route(&sessions[ordinal].envd_access_token)
             .map(|_| ())
     });
+    let last = &targets[1].sandbox;
+    app.kill(owner.as_str(), last.as_str()).unwrap();
+    assert_managed_carrier_waits_for_last_release(&authority, &owner, &carrier_session, last);
 }
 
 fn assert_release_preserves_sibling(
@@ -550,4 +553,65 @@ fn assert_release_preserves_sibling(
         .unwrap();
     assert_eq!(route(0), Err(PortError::NotFound));
     assert_eq!(route(1), Ok(()));
+}
+
+fn assert_managed_carrier_waits_for_last_release(
+    authority: &SharedBusinessAuthority,
+    owner: &TenantId,
+    carrier: &sandproof_protocol::lifecycle::SessionId,
+    last: &sandproof_protocol::SandboxId,
+) {
+    use sandproof_controller_service::application::branching::{
+        BranchControlAction, BranchControlReply, BranchControlStatus,
+    };
+    let pending = || {
+        authority.pending_branch_work(NOW).unwrap().into_iter()
+        .find(|work| matches!(&work.action, BranchControlAction::Release { branch: Some(id) } if id == last))
+    };
+    let release = pending().unwrap();
+    let state = || authority.snapshot().unwrap();
+    authority.reclaim_idle_historical_parent().unwrap();
+    assert!(
+        !state()
+            .center
+            .lifecycle_session(owner, carrier)
+            .unwrap()
+            .terminating()
+    );
+    assert_eq!(pending(), Some(release.clone()));
+
+    let reply = BranchControlReply {
+        original: release.clone(),
+        status: BranchControlStatus::Released {},
+    };
+    authority
+        .observe_branch_work(&release, &reply, NOW)
+        .unwrap();
+    authority.reclaim_idle_historical_parent().unwrap();
+    let snapshot = state();
+    let terminating = snapshot.center.lifecycle_session(owner, carrier).unwrap();
+    assert!(terminating.terminating());
+    let terminal = cleaned_observation(terminating.operations().last().unwrap().intent());
+    authority.reclaim_idle_historical_parent().unwrap();
+    assert_eq!(
+        state()
+            .center
+            .lifecycle_session(owner, carrier)
+            .unwrap()
+            .operations()
+            .last()
+            .unwrap()
+            .intent(),
+        terminating.operations().last().unwrap().intent()
+    );
+    SharedBusinessAuthority::clone(authority)
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    assert!(
+        state()
+            .center
+            .lifecycle_session(owner, carrier)
+            .unwrap()
+            .released()
+    );
 }
