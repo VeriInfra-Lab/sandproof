@@ -63,9 +63,9 @@ HTTP、持久化和实机分别按下面的产品路径取证。
 
 ### 训练检查点宿主材料组件（#1180）
 
-以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。失败的候选保留原占额与物理依赖，已接管父本仍可读。
+以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。未知或清理未证的候选保留原占额与物理依赖，已接管父本仍可读。另核对只有宿主输出的明确空间失败在原暂存清理并同步后退额，源读同 errno 不退额。
 
-组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_keeps_previous_checkpoint_and_charge`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
+组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_releases_exact_child_after_reopen`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。独立 inode 硬限用例为 `actual_mkdir_inode_limit_releases_exact_child_after_reopen`，在目标暂存目录 mkdir 被内核拒绝时同时读取项目 inode 达限和全盘余量。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
 
 传输组件通过受保护宿主调用入口核对原父运行代，并以真实 Unix 字节流检查断线后读取仍持久存在。物理回收组件验证 A→B→C 的原先后继、已截止后新引用拒绝、已有读者保留、错位目录继续持额和重开后复用原回收结果。来宾文件层格式与真实 vsock 导入、导出由 #1179 联验。
 
