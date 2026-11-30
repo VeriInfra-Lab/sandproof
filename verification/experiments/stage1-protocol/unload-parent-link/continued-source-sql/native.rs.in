@@ -1,0 +1,109 @@
+#[test]
+fn proof_recovered_pause_preserves_missing_metadata_error() {
+    fn first_error<T>(reply: Result<T, JournalError>) -> &'static str {
+        match reply {
+            Err(JournalError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
+                "QueryReturnedNoRows"
+            }
+            Err(JournalError::CorruptStore) => "CorruptStore",
+            Err(_) => "other error",
+            Ok(_) => "success",
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let (mut journal, resume) = material_quota::resumed_with_scene_budget(&path);
+    let failed = material_quota::next_unload(&resume, 2);
+    let previous = material_quota::continue_explicit_no_request(&mut journal, &failed);
+    let request = material_quota::next_unload(&failed, 3);
+    journal
+        .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let active = journal.active_host_epoch.clone();
+    let tx = super::super::WorldTransaction::begin(
+        &mut journal.journal.connection,
+        &journal.committed_world,
+    )
+    .unwrap();
+    let world = tx.world();
+    let inbox = super::super::codec::load(&tx).unwrap().unwrap();
+    let sources = codec::load(&tx).unwrap().unwrap();
+    let (s, e) = inbox.find(&request).unwrap().unwrap();
+    let state = inbox.state(s, e);
+    assert!(
+        state.current
+            && !state.terminal
+            && inbox.sessions[s].entries[e].unload_resolution.is_none()
+    );
+    let local = state.local.unwrap();
+    assert_eq!(active, inbox.host_epoch_observation);
+    assert!(active.is_some());
+    let origin = &inbox.sessions[s].current_execution_origin().unwrap().intent;
+    assert_eq!(origin, &resume);
+    let view = super::super::readiness::snapshot::base_snapshot(
+        &tx,
+        &journal.namespace,
+        &world,
+        origin,
+        &inbox.config.context(),
+    )
+    .unwrap()
+    .view;
+    let native = view.native.unwrap();
+    assert!(!native.has_completed_original_execution(local));
+    assert_ne!(native.current_operation.unwrap().id, local.operation);
+    let (healthy, _, _) =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+            .unwrap()
+            .unwrap();
+    assert_eq!(healthy.identity(), previous.identity());
+    tx.execute_batch("SAVEPOINT missing_metadata").unwrap();
+    assert_eq!(
+        tx.execute("DELETE FROM controller_source_work WHERE id=1", [])
+            .unwrap(),
+        1
+    );
+    let count: i64 = tx
+        .query_row("SELECT count(*) FROM controller_source_work", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    let record_rows: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM controller_source_work_records",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(record_rows > 0);
+    let reader =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native);
+    let result = snapshot::current::<Evidence>(
+        &tx,
+        &journal.namespace,
+        &request,
+        10,
+        snapshot::CurrentSource {
+            world: &world,
+            inbox: &inbox,
+            limits: &sources.config,
+            active: active.as_ref(),
+        },
+    );
+    assert_eq!(
+        (first_error(reader), first_error(result)),
+        ("QueryReturnedNoRows", "QueryReturnedNoRows"),
+        "continued reader and parent must preserve QueryReturnedNoRows before rejecting the source count"
+    );
+    tx.execute_batch("ROLLBACK TO missing_metadata; RELEASE missing_metadata")
+        .unwrap();
+    let (restored, _, _) =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+            .unwrap()
+            .unwrap();
+    assert_eq!(restored.identity(), previous.identity());
+}
