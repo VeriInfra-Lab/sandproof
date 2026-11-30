@@ -63,6 +63,8 @@ def build(args):
                                          "sha256": pilot["envd"]["base_image_sha256"]})
         disk.chmod(0o600)
         _command("/usr/sbin/e2fsck", "-fn", disk)
+        if "Inode:" not in debugfs(disk, "stat /opt"):
+            debugfs(disk, "mkdir /opt", writable=True)
         for directory in (PLATFORM, DROP_IN, PRODUCT_CONFIG):
             if "Inode:" in debugfs(disk, f"stat {directory}"):
                 raise ValueError("product startup path already exists in tool image")
