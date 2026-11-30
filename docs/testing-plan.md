@@ -101,6 +101,40 @@ C 批将 `--batch B` 改为 `--batch C`。私有目录包含 `public-http.json`�
 `closeout.json`，由持有实际运行租约的监督者供应。读回核对摘要与结构，真实性由原监督
 回执和各源共同支持。合成读回测试、原型 SQLite 试验及已有热分支结果各自单独登记。
 
+### 首个 B 的来宾能力试次
+
+[计划与运行入口](../tests/system/training_checkpoint_guest_probe.py) 只运行一次 B。主控在批准候选整合
+线 2 的 770 协议（含 `checkpoint_material_observe`）后，于独占租约对固定 Firecracker、内核、CRIU、
+envd、10 GiB 镜像及原版 SDK 逐项核对。[暂存入口](../tests/system/training_checkpoint_guest_stage.py)
+从受保护镜像建立一次性副本，写入独立试次的 init 和 Firecracker 配置。示例参数如下。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py --plan
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_stage.py \
+  --image "$APPROVED_GUEST_IMAGE" --image-sha256 "$APPROVED_IMAGE_SHA256" \
+  --kernel "$APPROVED_KERNEL" --kernel-sha256 "$APPROVED_KERNEL_SHA256" \
+  --sdk-site "$PINNED_SDK_SITE" --output "$PRIVATE_SHORT_FIXTURE"
+```
+
+已批准以内置方式提供 vsock 时省略 `--modules`，已批准独立模块资产时加该开关。
+主控使用原物理宿主准入与当前实验租约，从 `$PRIVATE_SHORT_FIXTURE` 启动受控 Firecracker
+`--no-api --config-file firecracker.json`，由原监督者持有 VMM 进程并将本次启动独立记录在
+该目录的私有 `serial.log`。释放由主控按同一 VMM 和租约身份收尾。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
+  --vsock "$PRIVATE_SHORT_FIXTURE/b.sock" --serial "$PRIVATE_SHORT_FIXTURE/serial.log" \
+  --ci-state-root "$CI_STATE_ROOT" --lease "$EXISTING_HOST_LEASE" \
+  --image-sha256 "$STAGED_IMAGE_SHA256" --output "$PRIVATE_B_EVIDENCE"
+```
+
+通过真实 770 导出原 CRIU/DeltaFS ext4 材料到宿主，逐件验证长度、EOF 和 SHA-256 并同步；
+在同一 VMM 内确认原 SDK 工作负载、工作区和来宾侧原始材料已经销毁后，只从宿主留存的完整材料
+导入一份全新的私有候选。原版 SDK 核对 B 的 12→13、打开文件偏移、磁盘标记和原进程内 nonce，
+与原 C 的 20 对照。结果区分明确的无 vsock、模块 ABI 拒绝、CRIU 能力或恢复拒绝、
+DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定。首次 B 可在当前受保护工作区策略
+拒绝连续捕获时独立通过。该来宾试次不签收正式中心、宿主账本或跨 VMM 恢复。
+
 ## 第一阶段生命周期验收
 
 以下 E1–E16 是第一阶段完成判据；各场景是否通过仅按 issue/PR 的精确版本证据判断，不把旧 S/DC/DK 或两题成绩迁记为通过。首次卸载后查询 Unloaded 的成功只覆盖这条有限链，不完成 E1 的恢复连续性或整个故障矩阵。原基础/兼容/晋升检查继续保留，后文旧 V1 描述是既有工程检查，不扩大第一阶段证明目标。每批记录同一源码、工具/FC/guest/镜像/CPU/内核/文件系统指纹、故障点、操作键、持久与物理轨迹及精确残留。

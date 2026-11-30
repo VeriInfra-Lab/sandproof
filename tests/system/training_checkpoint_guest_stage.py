@@ -1,0 +1,116 @@
+"""Stage a disposable training checkpoint guest disk; does not boot it."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+
+from training_checkpoint_guest_probe import ROOT
+
+SDK_PIN = 'ccaf9fc0ffe6ac39c7ec786af7608ab1de19467b'
+INIT = """#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+trap 'sync; reboot -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+test -c /dev/null || mount -t devtmpfs devtmpfs /dev
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -o remount,rw /
+mkdir -p /work /opt/checkpoint-b-fixture
+tar -xf /sandproof-b-fixture.tar -C /opt/checkpoint-b-fixture
+cd /opt/checkpoint-b-fixture
+export PYTHONPATH=/opt/checkpoint-b-fixture/deps
+exec /usr/bin/python3 -u tests/system/training_checkpoint_guest_fixture.py @MODULES@
+"""
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def omit_cache(info):
+    return None if '__pycache__' in Path(info.name).parts else info
+
+
+def stage(args):
+    if not re.fullmatch('[0-9a-f]{64}', args.image_sha256) or digest(args.image) != args.image_sha256:
+        raise ValueError('approved base guest image fingerprint mismatch')
+    if not re.fullmatch('[0-9a-f]{64}', args.kernel_sha256) or digest(args.kernel) != args.kernel_sha256:
+        raise ValueError('approved guest kernel fingerprint mismatch')
+    if args.image.stat().st_size != 10 * 1024**3:
+        raise ValueError('fixed 10 GiB gear is required')
+    provenance = json.loads((args.sdk_site / 'e2b-2.51.0.dist-info/direct_url.json').read_bytes())
+    if provenance['vcs_info']['commit_id'] != SDK_PIN:
+        raise ValueError('fixed SDK site and installed dependencies required')
+    modules = ROOT / 'tools/hot_fanout'
+    for name in ('checkpoint.py', 'checkpoint_linux.py', 'checkpoint_candidate.py', 'checkpoint_material.py'):
+        if not (modules / name).is_file():
+            raise ValueError('integrated lane 2 backend checkout required')
+    os.umask(0o077)
+    args.output.mkdir(mode=0o700)
+    output = args.output.resolve()
+    disk = output / 'root.ext4'
+    uds = output / 'b.sock'
+    if len(os.fsencode(uds)) > 100:
+        raise ValueError('Firecracker UDS requires a short private fixture path')
+    cp = shutil.which('cp')
+    if cp is None:
+        raise OSError('GNU cp missing')
+    subprocess.run([cp, '--sparse=always', '--reflink=auto', str(args.image), str(disk)],
+                   check=True, timeout=90)
+    disk.chmod(0o600)
+    with tarfile.open(output / 'payload.tar', 'x', dereference=True) as payload:
+        payload.add(args.sdk_site, arcname='deps', filter=omit_cache)
+        payload.add(ROOT / 'tools/__init__.py', arcname='tools/__init__.py')
+        payload.add(modules, arcname='tools/hot_fanout', filter=omit_cache)
+        for name in ('training_checkpoint_guest_probe.py', 'training_checkpoint_guest_fixture.py',
+                     '_training_checkpoint_workload.py', '_training_checkpoint_worker.py'):
+            payload.add(ROOT / 'tests/system' / name, arcname='tests/system/' + name)
+    (output / 'init').write_text(INIT.replace('@MODULES@', '--modules' if args.modules else ''))
+    for command in ('write payload.tar /sandproof-b-fixture.tar', 'write init /sandproof-b-init',
+                    'set_inode_field /sandproof-b-init mode 0100755'):
+        subprocess.run(['/usr/sbin/debugfs', '-w', '-R', command, str(disk)], cwd=output,
+                       check=True, timeout=90)
+    for name, source in (('sandproof-b-fixture.tar', 'payload.tar'), ('sandproof-b-init', 'init')):
+        path = output / 'readback'
+        subprocess.run(['/usr/sbin/debugfs', '-R', f'dump /{name} readback', str(disk)], cwd=output,
+                       check=True, timeout=90)
+        if digest(path) != digest(output / source):
+            raise ValueError('staged guest payload did not read back')
+        path.unlink()
+    boot = {
+        'boot-source': {'kernel_image_path': str(args.kernel.resolve()),
+                        'boot_args': 'console=ttyS0 reboot=k panic=1 pci=off acpi=off init=/sandproof-b-init'},
+        'drives': [{'drive_id': 'root', 'path_on_host': str(disk), 'is_root_device': True,
+                    'is_read_only': False}],
+        'machine-config': {'vcpu_count': 4, 'mem_size_mib': 2048},
+        'vsock': {'guest_cid': 3, 'uds_path': str(uds)},
+    }
+    (output / 'firecracker.json').write_text(json.dumps(boot, indent=2) + '\n')
+    receipt = dict(kernel_sha256=args.kernel_sha256, image_sha256=args.image_sha256, staged_sha256=digest(disk), sdk_commit=SDK_PIN,
+                   staged_disk=str(disk), module_load=args.modules)
+    (output / 'staged.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    print(json.dumps(receipt))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('image', 'kernel', 'sdk-site', 'output'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--image-sha256', required=True)
+    parser.add_argument('--kernel-sha256', required=True)
+    parser.add_argument('--modules', action='store_true')
+    return stage(parser.parse_args())
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
