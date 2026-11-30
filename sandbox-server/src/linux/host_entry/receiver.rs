@@ -89,6 +89,11 @@ impl LifecycleReceiver for RegisteredHost {
         call: HistoricalPrepareCall,
         context: AuthenticatedCenterContext,
     ) -> Result<HistoricalPrepareReply, ReceiveError> {
+        use sandproof_controller_service::application::{
+            CheckpointPreparationStatus::Prepared,
+            branching::historical::HistoricalPrepareResult,
+        };
+
         let claim = &call.material;
         let config = self
             .checkpoint_save
@@ -133,10 +138,6 @@ impl LifecycleReceiver for RegisteredHost {
                     carrier.generation(),
                 )
                 .await?;
-            use sandproof_controller_service::application::{
-                CheckpointPreparationStatus::Prepared,
-                branching::historical::HistoricalPrepareResult,
-            };
             if call.selected.is_empty() {
                 return Ok(HistoricalPrepareReply {
                     original: call,

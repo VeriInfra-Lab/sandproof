@@ -62,7 +62,7 @@ impl RegisteredHost {
         .await
     }
 
-    /// Discard B only in the confirmed KeepSource phase. Exact guest discard
+    /// Discard B only in the confirmed `KeepSource` phase. Exact guest discard
     /// may still be unknown. Local material closure remains a separate action.
     pub(crate) async fn checkpoint_restore_discard(
         &self,
