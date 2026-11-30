@@ -316,7 +316,7 @@ impl ControllerJournal {
     }
 
     /// Observe branch identities for the exact current accepted Unload, under
-    /// the same original SQLite read snapshot. The caller still must bind the
+    /// the same original `SQLite` read snapshot. The caller still must bind the
     /// result to its capture work and cross-check the center and drained routes.
     /// # Errors
     /// Missing, stale or changed authority and unfinished branch work refuse.

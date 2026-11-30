@@ -351,6 +351,34 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 | V7/V8 公开入口与数据 | 正式 create/query/unload/resume/destroy、owner/运行代校验、旧凭据拒绝与恢复重授权已接通；#712 真实在途写入撤销/排空代表已通过 | 完整鉴权/参数/Writer、锁/任务/SQL/relay 到实际调用及业务不变量仍须证明；不覆盖全部 Guest 协议或任意断线交错 |
 | V9 系统组合 | #683 正常两用户/两会话/两轮链，#693/#700 的恢复/继续分支及 #712 有限工程清单均有精确版本证据 | LC-G1–6、LC-P1–14、LC-I1–10 的真实系统组合与条件进展未闭合；完整 E1–E16/论文矩阵、两题发布验收及 test/main 晋升分别后置 |
 
+#1181/#1185 的中心候选继续调用原 `CenterAuthority::decide` 和 Redis 整包络 CAS。
+[CenterPublication](../SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
+其阶段投影来自 [中心记录](../sandbox-center-service/src/checkpoint.rs) 的
+`Record::is_duplicate`、`Record::observe` 和 `Record::view`。
+检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
+读者、物理后继和精确退额的实际 Redis 变更在
+[material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
+中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
+线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。
+`checkpoint_fork_routes` 再核对原载体和版本，SDK 及实际宿主路由登记需在组合候选验收。
+`finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
+中心 `confirm_checkpoint_reader_release` 绑定这些字段及稳定摘要。
+这两条桥接暂沿用条件模型，未产生 Rust 抽取或 Lean 实现对应。
+实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
+局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
+原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
+当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
+
+#1187 的中心整机发布候选把原 Unload 冻结名单、宿主捕获回执和原 Resume 发布写进
+已有 Redis 包络。[整机发布事务](../sandbox-center-service/src/business/authority/branch_restore.rs)
+在同一 CAS 重查寿命、原捕获和活动分支，同时提交目标代、撤销成员的退额与新路由。
+普通观察走同一围栏。原 Unload/Resume 部分合同和历史冻结范围继续按登记版本使用。
+原批次名单表示、Redis/宿主分布式对应与新 VMM 的实际回执生产者仍需联验；
+中心定向回归使用真实 Redis 与受控的宿主回执。
+[WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+在确认名单槽位的假设下建模撤销、到期与原选择重查。该局部条件不提供 Rust、Redis 或宿主实现对应。
+
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`
 身份按明确影响核对复用，不称七场都在 b81 重跑。续期组合另有真实 Redis 正反回归。

@@ -60,6 +60,24 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 实际隔离范围及 API 见[模块合同](module-contracts.md#单-vm-训练热分支1026开发候选)。
 
 
+## 训练分支持久检查点验收（#1178、#1182）
+
+[公开夹具](../sandbox-protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
+分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
+已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
+目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
+`cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
+HTTP、持久化和实机分别按下面的产品路径取证。
+
+- 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK
+  核对内存步数、工作区字节和打开文件偏移属于同一步，并检查后台命令与并发文件写入边界。
+- 在材料发布、宿主接管和中心发布前后分别丢回复或退出。查询原操作并比对登记、派发和回执，
+  验证 B 仅在两层的持久条件齐备时可见，半成品不可读，A 可独立恢复。核对跨 owner、过期、
+  非法目标与未支持范围的拒绝，以及固定 SDK commands/files 的原请求。
+- 以同一初始 B/C 分别验证原地回滚与历史派生：核对逻辑目标、父 VM 运行代、目标代、撤销凭据、
+  新分支 ID、预留及退额；覆盖父 VM 离线后在同宿主恢复、删除与已有引用竞争、多分支部分失败收尾。
+  证据按确切候选记录，原型的本地账本结果与产品实机回执分开。
+
 ### 训练检查点宿主材料组件（#1180）
 
 以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。失败的候选保留原占额与物理依赖，已接管父本仍可读。
@@ -67,6 +85,10 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_keeps_previous_checkpoint_and_charge`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
 
 传输组件通过受保护宿主调用入口核对原父运行代，并以真实 Unix 字节流检查断线后读取仍持久存在。物理回收组件验证 A→B→C 的原先后继、已截止后新引用拒绝、已有读者保留、错位目录继续持额和重开后复用原回收结果。来宾文件层格式与真实 vsock 导入、导出由 #1179 联验。
+
+### 检查点跨库材料退额组件（#1185）
+
+以原 Redis 业务包络、原宿主 SQLite 和一次性材料目录检查同一保存键的截止、已有宿主读者、物理删除、丢回执、宿主重新打开和中心退还原上界。在正常链中宿主只回报原接管的实际字节，中心仍保留完整上界直至 Redis 确认。另拒绝异令牌和不同实际字节。入口为 `sandproof-center-service/test:business_authority checkpoint::original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound`；受控调用替代节点传输，真实产品 mTLS 与 KVM 另验。
 
 ## 第一阶段生命周期验收
 

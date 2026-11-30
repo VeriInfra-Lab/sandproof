@@ -1,7 +1,11 @@
 //! Credential-free branch identities for the original whole-VM lifecycle.
 use super::{BranchAccessSelector, BranchRelayPort, BranchTarget, MAX_HOT_FANOUT_BRANCHES};
-use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, IncarnationId, LifecycleOperation};
+use sandproof_protocol::lifecycle::{
+    AcceptedLifecycleIntent, ContentDigest, IncarnationId, LifecycleOperation, ResumeObservation,
+    UnloadObservation,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,7 +17,8 @@ pub struct BranchSnapshotMember {
 
 /// Observation of the branch membership for one exact Unload. This value
 /// contains no guest token and never grants a route or a restore action.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BranchSnapshot {
     unload: AcceptedLifecycleIntent,
     members: Vec<BranchSnapshotMember>,
@@ -69,6 +74,14 @@ impl BranchSnapshot {
         &self.members
     }
 
+    /// # Errors
+    /// Returns the canonical receipt encoding error.
+    pub fn digest(&self) -> Result<ContentDigest, serde_json::Error> {
+        Ok(ContentDigest::from_sha256(
+            Sha256::digest(serde_json::to_vec(self)?).into(),
+        ))
+    }
+
     /// Verify the original source and its destination. Both ledgers must also
     /// confirm their own current request and the original committed manifest.
     #[must_use]
@@ -107,9 +120,48 @@ impl BranchSnapshot {
 
 /// Current branch disposition. Before route publication all discarded members
 /// need exact cleanup and retained members need fresh generation authorization.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BranchResumeSelection {
     pub target_incarnation: IncarnationId,
     pub retained: Vec<BranchSnapshotMember>,
     pub discard: Vec<BranchSnapshotMember>,
+}
+
+/// Original center permission for the exact captured image and target runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchResumePermit {
+    pub resume: AcceptedLifecycleIntent,
+    pub frozen_members: ContentDigest,
+    pub selection: BranchResumeSelection,
+}
+
+/// The authenticated host's durable capture result, after original drain and exit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchFreezeReceipt {
+    pub frozen_members: ContentDigest,
+    pub drained: ContentDigest,
+    pub observation: UnloadObservation,
+}
+
+/// Each digest seals the host journal outcome for that exact selected member.
+/// In retained order the outcomes prove new-generation authorization and
+/// readiness; in discard order they prove complete removal from the loaded VM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchResumeReceipt {
+    pub permit: BranchResumePermit,
+    pub observation: ResumeObservation,
+    pub retained_receipts: Vec<BranchResumeMemberReceipt>,
+    pub discard_receipts: Vec<BranchResumeMemberReceipt>,
+}
+
+/// Receipt from the exact native candidate and frozen member under the permit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchResumeMemberReceipt {
+    pub member: BranchSnapshotMember,
+    pub durable_outcome: ContentDigest,
 }

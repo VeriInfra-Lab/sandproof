@@ -35,6 +35,13 @@ const RESOURCES: Resources = Resources {
 pub(super) fn authority(
     fixture: &engine::Engine,
 ) -> (SharedBusinessAuthority, PublicCreateRequest) {
+    authority_at(fixture, fixture.address)
+}
+
+pub(super) fn authority_at(
+    fixture: &engine::Engine,
+    address: std::net::SocketAddrV4,
+) -> (SharedBusinessAuthority, PublicCreateRequest) {
     let node = NodeIdentity {
         deployment_id: engine::deployment(),
         node_id: "host-a".try_into().unwrap(),
@@ -84,8 +91,9 @@ pub(super) fn authority(
         metadata: branch_registry(descriptor.clone(), revision.clone()),
     };
     let (ledger, _) = RedisLedger::initialize(
-        engine::endpoint(fixture.address),
-        engine::Engine::config(state.required_block_bytes()),
+        engine::endpoint(address),
+        // Allow one additional frozen roster in these fixture deployments.
+        engine::Engine::config(state.required_block_bytes() + 16 * 1024),
         fixture.lease(),
         &state,
     )

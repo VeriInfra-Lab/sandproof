@@ -1,5 +1,6 @@
 use super::*;
 use crate::controller::{tests_support, transaction};
+use crate::{CheckpointMaterialCutoff, CheckpointMaterialRetirement};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;

@@ -125,6 +125,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Ok(None);
         }
         let template = view.bound_template(&create.template_revision, &create.template_digest)?;
+        let route = route_for_record(&view.state, record, self.now()?)?;
+        if view.checkpoint_fenced(&route.identity, None) {
+            return Err(PortError::Busy);
+        }
         self.detail_for_record(&view.state, &tenant, record, template)
             .map(Some)
     }
@@ -189,6 +193,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             }
             let route = route_for_record(&view.state, record, now)?;
             if self.tokens.verify(&route.identity, token) {
+                if view.checkpoint_fenced(&route.identity, None) {
+                    return Err(PortError::Busy);
+                }
                 if result.is_some() {
                     return Err(PortError::Busy);
                 }
@@ -257,6 +264,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             selector.batch.parent.as_protocol_id(),
         )?;
         let route = route_for_record(&view.state, parent, now)?;
+        if view.checkpoint_fenced(&route.identity, Some(&selector.branch)) {
+            return Err(PortError::Busy);
+        }
         if !selector.matches_parent(&route.identity) {
             return Err(PortError::NotFound);
         }
