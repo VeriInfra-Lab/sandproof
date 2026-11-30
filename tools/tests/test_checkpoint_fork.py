@@ -169,6 +169,17 @@ class HistoricalForkTests(unittest.TestCase):
         self.assertTrue(guest.blocks_fanout())
         self.listeners.replace.assert_called_once()
 
+    def test_frozen_roster_excludes_a_branch_closed_before_snapshot(self):
+        guest, freeze, _ = self.frozen_pair()
+        members = freeze["freeze"]["members"]
+        original = {"operation": "release", "batch_id": "history", "branch_id": members[0]["target"]["sandbox"]}
+        closed = _dispatch(None, original, self.fork)
+        self.assertEqual(closed["released"], [original["branch_id"]])
+        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "physical-roster-differs")
+        current = dict(freeze, freeze=dict(freeze["freeze"], members=members[1:]))
+        self.assertEqual(guest.dispatch(current)["status"], "frozen")
+        self.assertEqual(self.listeners.freeze.call_count, 1)
+
 
 class HistoricalRelayTests(unittest.TestCase):
     def test_sdk_relay_preserves_both_streams_and_write_half_close(self):

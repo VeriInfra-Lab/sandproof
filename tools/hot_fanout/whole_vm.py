@@ -54,8 +54,12 @@ class WholeVmGuest:
 
     def blocks_fanout(self):
         row = self._saved()
-        return row is not None and (not row["members"] or len(row["installed"]) != len(row["members"])
-                                   or any(item["proof"] is None for item in row["installed"].values()))
+        if row is None:
+            return False
+        if not row["members"]:
+            return self.owner.runtime == self._runtime(row["freeze"])
+        return (len(row["installed"]) != len(row["members"])
+                or any(item["proof"] is None for item in row["installed"].values()))
 
     def branch_control(self, message):
         if self.historical is None:
@@ -189,6 +193,9 @@ class WholeVmGuest:
         if branches != sorted(set(branches)) or len({port for _, port in identities}) != len(branches):
             raise ValueError("noncanonical frozen branch roster")
         row = self._saved()
+        if (row is not None and row["freeze"] != freeze and action == _FREEZE
+                and self.owner.runtime != self._runtime(row["freeze"]) and not self.blocks_fanout()):
+            row = None
         if row is None:
             if action == _OBSERVE:
                 return self._fault("freeze-observe", "original-roster-not-recorded")
@@ -294,7 +301,9 @@ class WholeVmGuest:
             else:
                 if (record.get("installed_runtime") != list(current)
                         or record["phase"] != "ready"
-                        or hashlib.sha256(record["token"].encode()).hexdigest() != work["credential_sha256"]):
+                        or hashlib.sha256(record["token"].encode()).hexdigest() != work["credential_sha256"]
+                        or not self.historical.listeners.ready(plan, record["prepared"], port,
+                                                               record["token"], record["binding"])):
                     if "fault" in original:
                         return {"version": VERSION, "status": "unknown", "fault": original["fault"]}
                     return self._fault("install-observe", "original-listener-unconfirmed", branch=branch)
