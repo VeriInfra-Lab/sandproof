@@ -82,8 +82,8 @@ AUDITS.add('SandboxModel.Stage1Protocol.ValidatedUnload.validated_unloads_mapped
 AUDITS.update('SandproofActualRecordRust.ValidatedUnloadMapping.'+n for n in (
     'loaded_unloads', 'successful_state', 'successful_dispatch', 'no_action_iff_older', 'target_iff_current'))
 
-SHA = {'Types': '6c311fa06db63d48c43ca33fe50f096d186e65165a847fd2e7532df29aa05113',
-       'Funs': '126609d05e094ecfa445c512bfccd4e11a85c2cc796a67df09b14a5d43f861af'}
+SHA = {'Types': 'db97009e871f38f0a63b65375f6a876736292ef6bf45bf7bf1dfe06aec60cdc6',
+       'Funs': 'a0f22ba475ab2ac45b8475697e41ddcf235816b43aa737f3a16c1a03871de486'}
 BINDERS = {'Types': b'variable [FileHandle]',
            'Funs': b'variable [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]'}
 NAMESPACE = b'namespace SandproofActualRecordRust\n'
