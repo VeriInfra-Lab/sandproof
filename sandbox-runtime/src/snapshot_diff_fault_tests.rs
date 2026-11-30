@@ -39,6 +39,7 @@ impl Fixture {
         let runtime = Runtime {
             config: RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "diff-fault-fixture".into(),
                 console_policy: None,
                 host_slot: None,

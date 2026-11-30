@@ -1,6 +1,6 @@
 //! One source for actual startup configuration and source-profile checks.
 //! Mutable credentials and `InstanceStart` are deliberately separate effects.
-use super::{HOT_FANOUT_VSOCK, RuntimeConfig, RuntimeError};
+use super::{HOT_FANOUT_VSOCK, RuntimeConfig, RuntimeError, WorkcheckpointKernel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -17,6 +17,8 @@ pub(super) struct BootPlan {
     mmds: Option<Mmds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vsock: Option<Vsock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workcheckpoint_kernel: Option<WorkcheckpointKernel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,10 +94,12 @@ impl BootPlan {
                 network_interfaces: vec!["eth0".into()],
             }),
             vsock: None,
+            workcheckpoint_kernel: None,
         };
         if config.workcheckpoint_legacy_mmio {
             plan.boot.boot_args.push_str(" acpi=off");
             plan.enable_hot_fanout();
+            plan.workcheckpoint_kernel = config.workcheckpoint_kernel;
         }
         plan
     }

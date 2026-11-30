@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 fn config(networked: bool) -> RuntimeConfig {
     RuntimeConfig {
         workcheckpoint_legacy_mmio: false,
+        workcheckpoint_kernel: None,
         guest_instance_id: "guest-instance".into(),
         console_policy: None,
         host_slot: None,
@@ -82,6 +83,29 @@ fn legacy_mmio_launch_readback_and_digest_require_the_same_boot_profile() {
     assert!(check(&legacy, &report).is_ok());
     assert!(check(&legacy, &old_hot).is_err());
     assert!(check(&ordinary, &report).is_err());
+    let mut memcg = legacy.clone();
+    memcg.workcheckpoint_kernel = Some(crate::WorkcheckpointKernel::MemcgStableV1);
+    let memcg_plan = BootPlan::for_hot_fanout(&memcg);
+    assert_eq!(memcg_plan, BootPlan::for_runtime(&memcg));
+    assert_ne!(memcg_plan.digest().unwrap(), plan.digest().unwrap());
+    assert!(check(&memcg, &report).is_ok());
+    assert!(check(&memcg, &old_hot).is_err());
+    let mut memcg_launch_args = None;
+    memcg_plan
+        .configure(|path, body| {
+            if path == "/boot-source" {
+                memcg_launch_args = Some(body["boot_args"].clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(memcg_launch_args, launch_args);
+    assert_eq!(
+        serde_json::from_value::<RuntimeConfig>(serde_json::to_value(&memcg).unwrap()).unwrap(),
+        memcg
+    );
+    memcg.workcheckpoint_legacy_mmio = false;
+    assert!(crate::Runtime::validate_physical_values(&memcg).is_err());
     assert!(
         BootPlan::for_hot_fanout(&ordinary)
             .check_full_configuration(&serde_json::to_vec(&old_hot).unwrap(), false)
@@ -89,6 +113,9 @@ fn legacy_mmio_launch_readback_and_digest_require_the_same_boot_profile() {
     );
     let saved_ordinary = serde_json::to_value(&ordinary).unwrap();
     assert!(saved_ordinary.get("workcheckpoint_legacy_mmio").is_none());
+    assert!(saved_ordinary.get("workcheckpoint_kernel").is_none());
+    let saved_legacy = serde_json::to_value(&legacy).unwrap();
+    assert!(saved_legacy.get("workcheckpoint_kernel").is_none());
     assert_eq!(
         serde_json::from_value::<RuntimeConfig>(saved_ordinary).unwrap(),
         ordinary

@@ -190,6 +190,26 @@ pub const WORKCHECKPOINT_LEGACY_KERNEL_SHA256: &str =
     "0ba5e9ee744bcb2bac3391e967cf36cfeb10fd3add067055321cb136cd5004c0";
 pub const WORKCHECKPOINT_LEGACY_KERNEL_BYTES: u64 = 45_348_080;
 
+/// Additional kernels for exact protected workcheckpoint revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkcheckpointKernel {
+    MemcgStableV1,
+}
+
+impl WorkcheckpointKernel {
+    /// SHA-256 and length of the exact admitted ELF.
+    #[must_use]
+    pub const fn identity(self) -> (&'static str, u64) {
+        match self {
+            Self::MemcgStableV1 => (
+                "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e",
+                45_435_440,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -198,6 +218,9 @@ pub struct RuntimeConfig {
     /// Protected launch choice derived from the admitted workcheckpoint template.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workcheckpoint_legacy_mmio: bool,
+    /// Absent for the original workcheckpoint profile and for ordinary launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcheckpoint_kernel: Option<WorkcheckpointKernel>,
     /// Explicit discard is required by the full bounded deployment policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_policy: Option<ConsolePolicy>,
@@ -223,6 +246,20 @@ pub struct RuntimeConfig {
     /// SHA-512 hex digest of the envd access token. Only used with a private
     /// namespace; the raw token must never enter Firecracker metadata.
     pub access_token_hash: Option<String>,
+}
+
+impl RuntimeConfig {
+    fn workcheckpoint_kernel_identity(&self) -> Option<(&'static str, u64)> {
+        self.workcheckpoint_legacy_mmio.then(|| {
+            self.workcheckpoint_kernel.map_or(
+                (
+                    WORKCHECKPOINT_LEGACY_KERNEL_SHA256,
+                    WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+                ),
+                WorkcheckpointKernel::identity,
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +384,11 @@ impl Runtime {
 
     fn validate_physical_values(config: &RuntimeConfig) -> Result<(), RuntimeError> {
         validate_id(&config.guest_instance_id)?;
+        if config.workcheckpoint_kernel.is_some() && !config.workcheckpoint_legacy_mmio {
+            return Err(RuntimeError::InvalidConfiguration(
+                "workcheckpoint kernel profile requires protected legacy MMIO",
+            ));
+        }
         if config
             .host_slot
             .as_ref()
@@ -697,8 +739,8 @@ impl Runtime {
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
-        if self.config.workcheckpoint_legacy_mmio {
-            verify_workcheckpoint_legacy_kernel(&mut kernel)?;
+        if let Some((sha256, bytes)) = self.config.workcheckpoint_kernel_identity() {
+            verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
             crate::snapshot_store::matches_entry(&directory, OsStr::new("vmlinux"), &kernel)?;
         }
         clone_private_disk(
@@ -1786,17 +1828,21 @@ fn copy_private_kernel(
     Ok(output)
 }
 
-fn verify_workcheckpoint_legacy_kernel(file: &mut File) -> Result<(), RuntimeError> {
+fn verify_workcheckpoint_legacy_kernel(
+    file: &mut File,
+    sha256: &str,
+    bytes: u64,
+) -> Result<(), RuntimeError> {
     use sha2::{Digest, Sha256};
 
     let before = file.metadata()?;
-    if before.len() != WORKCHECKPOINT_LEGACY_KERNEL_BYTES {
+    if before.len() != bytes {
         return Err(RuntimeError::IdentityMismatch(
             "workcheckpoint kernel length",
         ));
     }
     file.rewind()?;
-    let mut reader = file.take(WORKCHECKPOINT_LEGACY_KERNEL_BYTES + 1);
+    let mut reader = file.take(bytes + 1);
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     loop {
@@ -1807,7 +1853,7 @@ fn verify_workcheckpoint_legacy_kernel(file: &mut File) -> Result<(), RuntimeErr
         hash.update(&buffer[..count]);
     }
     if reader.limit() != 1
-        || format!("{:x}", hash.finalize()) != WORKCHECKPOINT_LEGACY_KERNEL_SHA256
+        || format!("{:x}", hash.finalize()) != sha256
         || FileStamp::from_metadata(&before)
             != FileStamp::from_metadata(&reader.get_ref().metadata()?)
     {
@@ -2095,6 +2141,7 @@ mod tests {
         let runtime = Runtime {
             config: RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2149,6 +2196,7 @@ mod tests {
         let runtime = Runtime {
             config: RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2227,6 +2275,7 @@ mod tests {
         let runtime = Runtime {
             config: RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2343,21 +2392,29 @@ mod tests {
 
     #[test]
     fn workcheckpoint_kernel_verification_rejects_wrong_copy_even_at_the_right_length() {
-        let mut file = tempfile::tempfile().unwrap();
-        file.write_all(b"wrong kernel").unwrap();
-        assert!(matches!(
-            verify_workcheckpoint_legacy_kernel(&mut file),
-            Err(RuntimeError::IdentityMismatch(
-                "workcheckpoint kernel length"
-            ))
-        ));
-        file.set_len(WORKCHECKPOINT_LEGACY_KERNEL_BYTES).unwrap();
-        assert!(matches!(
-            verify_workcheckpoint_legacy_kernel(&mut file),
-            Err(RuntimeError::IdentityMismatch(
-                "workcheckpoint kernel bytes"
-            ))
-        ));
+        for (sha256, bytes) in [
+            (
+                WORKCHECKPOINT_LEGACY_KERNEL_SHA256,
+                WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+            ),
+            WorkcheckpointKernel::MemcgStableV1.identity(),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"wrong kernel").unwrap();
+            assert!(matches!(
+                verify_workcheckpoint_legacy_kernel(&mut file, sha256, bytes),
+                Err(RuntimeError::IdentityMismatch(
+                    "workcheckpoint kernel length"
+                ))
+            ));
+            file.set_len(bytes).unwrap();
+            assert!(matches!(
+                verify_workcheckpoint_legacy_kernel(&mut file, sha256, bytes),
+                Err(RuntimeError::IdentityMismatch(
+                    "workcheckpoint kernel bytes"
+                ))
+            ));
+        }
     }
 
     #[test]

@@ -5,8 +5,13 @@ use super::{
     TemplateBinding, artifact_file_digest, check_trusted_path, core, fs, hash_token,
     launch_observation,
 };
-use sandbox_runtime::RuntimeError;
+use sandbox_runtime::{RuntimeError, WorkcheckpointKernel};
 use sandproof_protocol::checkpoint::host::InitialWorkspaceTarget;
+
+const MEMCG_STABLE_REVISION: &str = "memcg-stable-v1";
+const MEMCG_STABLE_ROOTFS_SHA256: &str =
+    "4744e72567e92336955ca20017bd8977f0e8037dac26fb9ffc264d0eb5df1c5d";
+const MEMCG_STABLE_ROOTFS_BYTES: u64 = 10_737_418_240;
 
 fn initial_workspace<'a>(
     pin: Option<&HotFanoutTemplate>,
@@ -34,13 +39,16 @@ fn approved_hot_template<'a>(
     template: Option<&TemplateBinding>,
 ) -> NodeResult<Option<&'a HotFanoutTemplate>> {
     let (Some(pin), Some(template)) = (configured, template) else {
+        workcheckpoint_boot(configured, template)?;
         return Ok(None);
     };
     let digest = template
         .canonical_digest()
         .map_err(|_| "invalid protected template descriptor")?;
     if digest != pin.descriptor_digest {
-        if pin.checkpoint_bootstrap && template.template_id == "workcheckpoint" {
+        if template.template_id == "workcheckpoint"
+            && (pin.checkpoint_bootstrap || template.revision == MEMCG_STABLE_REVISION)
+        {
             return Err("workcheckpoint differs from the approved descriptor".into());
         }
         return Ok(None);
@@ -55,25 +63,45 @@ fn approved_hot_template<'a>(
     {
         return Err("unsupported hot fan-out template descriptor".into());
     }
-    workcheckpoint_legacy_mmio(Some(pin), Some(template))?;
+    workcheckpoint_boot(Some(pin), Some(template))?;
     Ok(Some(pin))
 }
 
-pub(super) fn workcheckpoint_legacy_mmio(
+pub(super) fn workcheckpoint_boot(
     pin: Option<&HotFanoutTemplate>,
     template: Option<&TemplateBinding>,
-) -> NodeResult<bool> {
-    let Some(template) = template.filter(|template| {
-        template.template_id == "workcheckpoint" && pin.is_some_and(|pin| pin.checkpoint_bootstrap)
-    }) else {
-        return Ok(false);
+) -> NodeResult<(bool, Option<WorkcheckpointKernel>)> {
+    let Some(template) = template.filter(|template| template.template_id == "workcheckpoint")
+    else {
+        return Ok((false, None));
     };
-    if template.kernel.sha256 != sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256
-        || template.kernel.size_bytes != sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES
-    {
+    let kernel = if template.revision == MEMCG_STABLE_REVISION {
+        let pin = pin
+            .filter(|pin| pin.checkpoint_bootstrap && pin.is_valid())
+            .ok_or("workcheckpoint MEMCG requires a protected template registration")?;
+        if template.canonical_digest().ok() != Some(pin.descriptor_digest)
+            || template.rootfs.sha256 != MEMCG_STABLE_ROOTFS_SHA256
+            || template.rootfs.size_bytes != MEMCG_STABLE_ROOTFS_BYTES
+        {
+            return Err("workcheckpoint MEMCG requires the registered stable rootfs".into());
+        }
+        Some(WorkcheckpointKernel::MemcgStableV1)
+    } else if pin.is_some_and(|pin| pin.checkpoint_bootstrap) {
+        None
+    } else {
+        return Ok((false, None));
+    };
+    let (sha256, bytes) = kernel.map_or(
+        (
+            sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256,
+            sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+        ),
+        WorkcheckpointKernel::identity,
+    );
+    if template.kernel.sha256 != sha256 || template.kernel.size_bytes != bytes {
         return Err("workcheckpoint legacy MMIO requires the approved kernel identity".into());
     }
-    Ok(true)
+    Ok((true, kernel))
 }
 
 impl LinuxWorker {
@@ -580,14 +608,23 @@ mod hot_fanout_tests {
             checkpoint_scope: Some("workspace".try_into().unwrap()),
         };
         let selected = approved_hot_template(Some(&pin), Some(&template)).unwrap();
-        assert!(workcheckpoint_legacy_mmio(selected, Some(&template)).unwrap());
-        assert!(!workcheckpoint_legacy_mmio(None, Some(&template)).unwrap());
+        assert_eq!(
+            workcheckpoint_boot(selected, Some(&template)).unwrap(),
+            (true, None)
+        );
+        assert_eq!(
+            workcheckpoint_boot(None, Some(&template)).unwrap(),
+            (false, None)
+        );
         let old_pin = HotFanoutTemplate {
             checkpoint_bootstrap: false,
             checkpoint_scope: None,
             ..pin.clone()
         };
-        assert!(!workcheckpoint_legacy_mmio(Some(&old_pin), Some(&template)).unwrap());
+        assert_eq!(
+            workcheckpoint_boot(Some(&old_pin), Some(&template)).unwrap(),
+            (false, None)
+        );
 
         template.kernel.sha256 = "a".repeat(64);
         assert!(approved_hot_template(Some(&pin), Some(&template)).is_err());
@@ -600,7 +637,75 @@ mod hot_fanout_tests {
         template.template_id = "another-product".into();
         pin.descriptor_digest = template.canonical_digest().unwrap();
         let selected = approved_hot_template(Some(&pin), Some(&template)).unwrap();
-        assert!(!workcheckpoint_legacy_mmio(selected, Some(&template)).unwrap());
+        assert_eq!(
+            workcheckpoint_boot(selected, Some(&template)).unwrap(),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn memcg_legacy_mmio_requires_the_registered_stable_revision_and_assets() {
+        let mut template = descriptor();
+        template.template_id = "workcheckpoint".into();
+        template.revision = MEMCG_STABLE_REVISION.into();
+        let kernel = WorkcheckpointKernel::MemcgStableV1;
+        let (sha256, bytes) = kernel.identity();
+        template.kernel.sha256 = sha256.into();
+        template.kernel.size_bytes = bytes;
+        template.rootfs.sha256 = MEMCG_STABLE_ROOTFS_SHA256.into();
+        template.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        template.resources = ResourceShape {
+            cpu_count: 2,
+            memory_mib: 2048,
+            disk_bytes: MEMCG_STABLE_ROOTFS_BYTES,
+            host_memory_bytes: 3072 * 1024 * 1024,
+        };
+        let pin_for = |template: &TemplateBinding| HotFanoutTemplate {
+            descriptor_digest: template.canonical_digest().unwrap(),
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let pin = pin_for(&template);
+        let selected = approved_hot_template(Some(&pin), Some(&template)).unwrap();
+        assert_eq!(
+            workcheckpoint_boot(selected, Some(&template)).unwrap(),
+            (true, Some(kernel))
+        );
+        assert!(approved_hot_template(None, Some(&template)).is_err());
+        let unprotected = HotFanoutTemplate {
+            checkpoint_bootstrap: false,
+            checkpoint_scope: None,
+            ..pin.clone()
+        };
+        assert!(approved_hot_template(Some(&unprotected), Some(&template)).is_err());
+
+        let mut changed = template.clone();
+        changed.kernel.path = "/other/kernel".into();
+        assert!(workcheckpoint_boot(Some(&pin), Some(&changed)).is_err());
+        assert!(approved_hot_template(Some(&pin), Some(&changed)).is_err());
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_ok());
+
+        changed = template.clone();
+        changed.revision = "memcg-stable-v2".into();
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_err());
+        changed = template.clone();
+        changed.kernel.size_bytes += 1;
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_err());
+        changed.kernel.size_bytes = bytes;
+        changed.kernel.sha256 = "a".repeat(64);
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_err());
+        changed.kernel.sha256 = sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256.into();
+        changed.kernel.size_bytes = sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES;
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_err());
+        changed = template.clone();
+        changed.rootfs.sha256 = "b".repeat(64);
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_err());
+        changed.rootfs.sha256 = template.rootfs.sha256;
+        changed.rootfs.size_bytes += 1;
+        changed.resources.disk_bytes = changed.rootfs.size_bytes;
+        assert!(approved_hot_template(Some(&pin_for(&changed)), Some(&changed)).is_err());
     }
 
     #[test]
