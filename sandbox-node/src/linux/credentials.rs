@@ -219,7 +219,9 @@ impl LinuxWorker {
         generation: core::Generation,
         options: &CreateOptions,
     ) -> NodeResult<bool> {
-        self.has_lifecycle_launch_secret(sandbox, generation, options, None)
+        Ok(self
+            .bound_launch_secret(sandbox, generation, options)?
+            .is_some())
     }
 
     pub(crate) fn has_lifecycle_launch_secret(
@@ -229,19 +231,32 @@ impl LinuxWorker {
         options: &CreateOptions,
         workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
     ) -> NodeResult<bool> {
-        if !self.has_secret(sandbox, generation)? {
+        let Some(stored) = self.bound_launch_secret(sandbox, generation, options)? else {
             return Ok(false);
-        }
-        let stored = self.secret(sandbox, generation)?;
-        if stored.env_vars != options.env_vars || stored.template != options.template {
-            return Err("stored template or initialization differs from admitted create".into());
-        }
+        };
         if initial_workspace(self.require_hot_fanout_pin(&stored)?, workspace)?
             != stored.workspace.as_ref()
         {
             return Err("stored workspace target differs from accepted Create".into());
         }
         Ok(true)
+    }
+
+    fn bound_launch_secret(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+    ) -> NodeResult<Option<GuestSecret>> {
+        if !self.has_secret(sandbox, generation)? {
+            return Ok(None);
+        }
+        let stored = self.secret(sandbox, generation)?;
+        if stored.env_vars != options.env_vars || stored.template != options.template {
+            return Err("stored template or initialization differs from admitted create".into());
+        }
+        self.require_hot_fanout_pin(&stored)?;
+        Ok(Some(stored))
     }
 
     /// Classify only a target credential fault after its original index binding
