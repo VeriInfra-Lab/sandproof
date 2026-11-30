@@ -128,9 +128,10 @@ def main():
          'root-owned staging for the clean exact reviewed candidate required')
     output = private_path(a.output, directory=True)
     receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
-    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']))
-    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt,
-                     deployment_directory(a.storage_parent),
+    storage = deployment_directory(a.storage_parent)
+    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']),
+                  projected_root=storage.parent / 'donor')
+    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt, storage,
                      dict(center=trusted_path(a.center), host=trusted_path(a.host)),
                      check_material(a.redis_material, protected=True),
                      (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork)

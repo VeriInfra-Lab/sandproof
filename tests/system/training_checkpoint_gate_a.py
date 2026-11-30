@@ -43,7 +43,7 @@ class GateARuntime(UnloadRuntime):
         policy = validate_profile(self.scope_profile)
         receipt = original_json(private_path(args.hot_receipt), 65536, expected_sha256=args.hot_receipt_sha256)
         tools = original_json(private_path(args.tools_manifest), 65536, expected_sha256=receipt['tool_sha256'])
-        verify_assets(receipt, tools)
+        verify_assets(receipt, tools, projected_root=root.parents[2] / 'donor')
         material = private_path(self.scope_profile['root'], directory=True)
         shape = receipt['binding']['resources']
         need(catalog['templates'] == [receipt['binding']] and 'fault_case' not in receipt
