@@ -1325,9 +1325,37 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
     authority
         .observe_checkpoint_operation(&host, &fork_receipt, NOW)
         .unwrap();
+    let Allocation::Fork { placement } = &fork_receipt.plan.allocation else {
+        panic!("original Fork placement required");
+    };
+    let state = authority.snapshot().unwrap();
+    let carrier = state
+        .center
+        .lifecycle_session(&owner, &placement.batch.parent)
+        .unwrap();
+    let current = carrier.operations().last().unwrap().intent();
+    let LifecycleOperation::Create {
+        target_incarnation, ..
+    } = current.request.operation
+    else {
+        panic!("running fixture uses the original Create carrier");
+    };
+    assert_eq!(current.accepted_version, placement.version);
+    assert_eq!(target_incarnation, placement.batch.incarnation);
+    assert_eq!(current.request.binding.node, fork_receipt.plan.host);
+    let destination = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+        protocol_version: current.request.binding.protocol_version,
+        center: current.center.clone(),
+        node: current.request.binding.node.clone(),
+        session: current.request.binding.session.clone(),
+        operation: current.request.binding.key.clone(),
+        accepted_version: current.accepted_version,
+        incarnation: target_incarnation,
+    };
     let reader = CheckpointMaterialWork {
         operation: fork_key.clone(),
         node: host.clone(),
+        destination: Some(destination),
         material: CheckpointMaterialBinding {
             checkpoint: host_plan.checkpoint.clone(),
             manifest: adopted.manifest_sha256,
