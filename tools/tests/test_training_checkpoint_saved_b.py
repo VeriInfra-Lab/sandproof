@@ -1,0 +1,137 @@
+"""No-KVM tests for binding a public B to the cold consumer and private export."""
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/system'))
+
+from _gate_a_saved_b import match_saved_b, verify_files, workload_witness
+from _hot_fanout_config import protected_checkpoint_cold
+from training_checkpoint_saved_b_verify import verify_sql
+
+
+def evidence():
+    operation = dict(deployment='deployment', owner='1', window=1, sequence=2)
+    node = dict(deployment_id='deployment', node_id='runtime', node_generation=1)
+    source = dict(target=dict(kind='original', session='sandbox-1'),
+                  session='sandbox-1', incarnation=1, generation=1)
+    action = dict(kind='checkpoint', expected=dict(execution=source, version=1), retention_ms=None)
+    request = dict(protocol_version=1, window=1, sequence=2, action=action)
+    checkpoint = dict(checkpoint='B', captured=source, save_method='physical',
+                      scope='training-workspace', template_revision='workspace')
+    view = dict(operation=operation, result_expires_at_ms=45,
+                outcome=dict(state='ready', completion=dict(kind='saved', checkpoint=checkpoint)))
+    intent = dict(operation=operation, request=request, node=node, checkpoint='B')
+    files = [dict(name=name, kind=kind, bytes=len(data), sha256=list(sha256(data).digest()))
+             for name, kind, data in [('process', 'process_image', b'process'),
+                                      ('layer-00', 'file_layer', b'layer')]]
+    plan = dict(operation=operation, checkpoint='B', template_revision='workspace',
+                scope='training-workspace', physical_parents=[], files=files, logical_parent=None,
+                accepted_request=list(json.dumps(intent).encode()),
+                source=dict(node=node, session='sandbox-1', incarnation=1, generation=1,
+                            target=dict(kind='root'), capture=2, writer='B'))
+    raw = json.dumps(plan)
+    digest = sha256(raw.encode()).hexdigest()
+    seal = dict(directory=dict(device=2, inode=3), files=[{}, {}])
+    adopted = dict(operation=operation, checkpoint='B', manifest_sha256=digest,
+                   manifest_utf8=raw, plan=plan, seal=seal, adopted_bytes=12)
+    redis_plan = dict(operation=operation, request=request, host=node)
+    progress = dict(state='finished', result_expires_at_ms=45,
+                    disposition=dict(kind='adopted', manifest=list(bytes.fromhex(digest)),
+                                     reserved_bytes=12, physical_parents=[]))
+    sdk = dict(pid=12, start_ticks=200, nonce='ab' * 32, counter=12, offset=12, file='twelve')
+    bundle = dict(kind='gate-a-public-saved-b-v1', adoption=adopted,
+        source=dict(execution=source, sdk=sdk, sdk_after_save=dict(sdk)),
+        save=dict(acceptance=dict(operation=operation), request=request, result=view),
+        redis=dict(operation=operation, checkpoint='B', result=view, pid=18, start_time_ticks=101,
+                   record=dict(plan=redis_plan, progress=progress)))
+    return bundle, operation, source, node
+
+
+class PublicSavedBTests(unittest.TestCase):
+    def test_actual_sql_row_and_independent_public_source_are_bound(self):
+        bundle, operation, source, node = evidence()
+        self.assertEqual(match_saved_b(bundle, operation, source, node)['checkpoint'], 'B')
+        adoption = bundle['adoption']
+        with TemporaryDirectory() as temp:
+            db = Path(temp) / 'controller.db'
+            with sqlite3.connect(db) as conn:
+                conn.execute('CREATE TABLE host_checkpoint_material '
+                             '(checkpoint,operation,plan,digest,reserved_bytes,seal,phase)')
+                seal = json.dumps(adoption['seal']).encode()
+                conn.execute('INSERT INTO host_checkpoint_material VALUES (?,?,?,?,?,?,?)',
+                    ('B', json.dumps(operation), adoption['manifest_utf8'].encode(),
+                     bytes.fromhex(adoption['manifest_sha256']), adoption['adopted_bytes'],
+                     (len(seal).to_bytes(2, 'big') + seal).ljust(8192, b'\0'), 2))
+            db.chmod(0o600)
+            verify_sql(db, adoption)
+            with sqlite3.connect(db) as conn:
+                conn.execute('UPDATE host_checkpoint_material SET operation=?',
+                             (json.dumps(dict(operation, sequence=7)),))
+            with self.assertRaisesRegex(ValueError, 'SQLite key'):
+                verify_sql(db, adoption)
+
+    def test_wrong_save_key_source_node_redis_and_manifest_are_rejected(self):
+        bundle, operation, source, node = evidence()
+        for reason, expected_key, expected_source, expected_node in (
+                ('Save operation', dict(operation, sequence=7), source, node),
+                ('Save source', operation, dict(source, incarnation=3), node),
+                ('protected node', operation, source, dict(node, node_generation=2))):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                match_saved_b(bundle, expected_key, expected_source, expected_node)
+        altered = deepcopy(bundle)
+        altered['adoption']['manifest_utf8'] += ' '
+        with self.assertRaisesRegex(ValueError, 'manifest SHA-256'):
+            match_saved_b(altered, operation, source, node)
+        altered = deepcopy(bundle)
+        altered['redis']['record']['progress']['disposition']['manifest'] = [1] * 32
+        with self.assertRaisesRegex(ValueError, 'Redis adoption'):
+            match_saved_b(altered, operation, source, node)
+
+    def test_copied_bytes_and_private_sdk_witness(self):
+        bundle, _, _, _ = evidence()
+
+        def read_check(path, maximum, *, mode):
+            data = path.read_bytes()
+            self.assertEqual(path.stat().st_mode & 0o777, mode)
+            self.assertLessEqual(len(data), maximum)
+            return dict(bytes=len(data), sha256=list(sha256(data).digest()))
+
+        with TemporaryDirectory() as temp, patch('_gate_a_saved_b.checked_file', side_effect=read_check):
+            files = Path(temp)
+            for i, data in enumerate((b'process', b'layer')):
+                path = files / str(i)
+                path.write_bytes(data)
+                path.chmod(0o400)
+            verify_files(bundle, files, original=False)
+            (files / '1').chmod(0o600)
+            (files / '1').write_bytes(b'other')
+            (files / '1').chmod(0o400)
+            with self.assertRaisesRegex(ValueError, 'material SHA-256'):
+                verify_files(bundle, files, original=False)
+        exact = bundle['source']['sdk']
+        self.assertEqual(workload_witness(exact, 12), exact)
+        for wrong in (dict(exact, offset=13), dict(exact, nonce='bad'), dict(exact, pid=True)):
+            with self.assertRaisesRegex(ValueError, 'SDK worker'):
+                workload_witness(wrong, 12)
+
+    def test_cold_enables_registration_only_for_two_sequential_sessions_in_one_slot(self):
+        center = dict(bounds=dict(max_sandboxes=2), templates=dict(templates=[dict(resources=dict(
+            cpu_count=2, host_memory_bytes=200, disk_bytes=300))]), checkpoint_save=dict(revision='workspace'))
+        host = dict(checkpoint_save=dict(template=[9] * 32, root='/private/material', stream_timeout_ms=90000),
+                    inbox=dict(max_sessions=2), native=dict(bounded_host=dict(maintenance=dict(max_host_slots=1))))
+        deadlines = dict(startup_timeout_ms=120000, timeout_ms=200000, max_lifetime_ms=240000)
+        wrong = deepcopy(host)
+        wrong['inbox']['max_sessions'] = 1
+        with self.assertRaisesRegex(ValueError, 'two retained sessions'):
+            protected_checkpoint_cold(center, [wrong], deadlines)
+        protected_checkpoint_cold(center, [host], deadlines)
+        self.assertEqual(center['checkpoint_save']['historical_fork']['cold_create']['template_digest'], [9] * 32)
+        self.assertEqual(host['checkpoint_preparation']['root'], host['checkpoint_save']['root'])
+        self.assertIs(host['checkpoint_save']['historical_fork'], True)

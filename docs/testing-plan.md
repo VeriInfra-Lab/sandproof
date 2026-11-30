@@ -107,7 +107,16 @@ Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包
 内存见证和文件偏移后，驱动先保留原 Save 请求及键，再检查 202、原操作 ready、公开 B 查询、
 宿主 SQLite 接管和逐卷 seal/摘要。重启中心并保留同一 Redis 后重查原键和 B，再核对精确重放。
 原运行资源退出和结算后，保留已发布 B 与原部署租约，供主控执行原文件系统收尾。
-本入口的签收范围是 Save，公开恢复、分叉及完整 B/C 各由原场景签收。
+保存完成后，[独立核验入口](../tests/system/training_checkpoint_saved_b_verify.py)可读取受保护
+证据包、原 Save intent、宿主 SQLite 与逐件归档材料。证据包保存原 SDK PID/start ticks、RAM nonce、
+FD 偏移、marker、原 Redis 键和原 SQLite manifest 字节。包、数据库和材料均须保留在私有目录。
+
+主控可让输入渲染器和门 A 驱动同时使用 `--cold-fork`，并给驱动提供预核对的
+`--redis-cli` 和 `--redis-cli-sha256`。该片保留两个顺序会话的额度，物理部署仍只有一个位置。
+原运行物理退出后，由公开历史 Fork 在原登记宿主上创建一个新私有承载 VM。其只读 reader、
+准备摘要、真实 VMM 身份和原 B 摘要与 Redis 相符，固定 SDK 见证原 RAM nonce、marker 及 FD
+12→13，再用 SDK 撤销唯一分支，核对承载 VM 退出和原 B 仍可读。需使用已含正式历史
+Fork 接收器和对应来宾 hook 的精确组合。门 B 的并存、分支独立和故障片仍独立签收。
 
 ### 门 B 的公开 Restore 与历史 Fork
 

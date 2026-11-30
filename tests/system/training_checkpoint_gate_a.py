@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import stat
@@ -16,11 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import role_facts
 from _gate_a_guest_assets import verify_assets
+from _gate_a_saved_b import consume, match_saved_b, workload_witness
 from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, wait_running
 from _gate_a_save_config import validate_profile, value_or_error as need
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
 from _training_checkpoint_routes import CheckpointRoutes, path_id
+from _training_checkpoint_stores import Stores
 from _training_checkpoint_workload import CheckpointWorkload
 from hot_fanout_host import SDK_COMMIT
 from lifecycle_unload_runtime import (
@@ -50,6 +53,9 @@ class GateARuntime(UnloadRuntime):
                  == list(descriptor_digest(receipt['binding']))
              and shape['memory_mib'] == 2048 and shape['disk_bytes'] == 10 * 1024**3,
              'one approved, non-faulting 2 GiB/10 GiB template required')
+        count = 2 if args.cold_fork else 1
+        cold = ({field: self.inputs[field] for field in ('startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms')}
+                if args.cold_fork else None)
         capture = self.captures[0]
         project = capture['material_project']
         need(material == root / 'checkpoint-materials' and not any(material.iterdir())
@@ -61,7 +67,7 @@ class GateARuntime(UnloadRuntime):
              and Path(native['database']) == root / 'db/controller.db'
              and Path(native['node_state_dir']) == root / 'state'
              and Path(native['chroot_base']) == root / 'p/v'
-             and self.scope_profile['max_bytes'] <= project['hard_bytes'] - require_capacity(capture, native, 1),
+             and self.scope_profile['max_bytes'] <= project['hard_bytes'] - require_capacity(capture, native, count),
              'exact trial material root and approved quota headroom required')
         lsattr = project['lsattr']
         tool = Path(lsattr['path'])
@@ -73,9 +79,9 @@ class GateARuntime(UnloadRuntime):
              and 'P' in fields[1] and fields[2] == str(material),
              'checkpoint material root does not inherit the approved project quota')
         self.services = RuntimeServices.prepare(args, root, [native], [catalog], self.owner_key,
-            '127.0.0.1:' + str(free_loopback_port()), args.service_cgroup_record, 1,
+            '127.0.0.1:' + str(free_loopback_port()), args.service_cgroup_record, count,
             registry_config=self.inputs['registry'], activation_ceiling_bytes=self.inputs['activation_ceiling_bytes'],
-            hot_fanout=receipt, checkpoint_save=policy)
+            hot_fanout=receipt, checkpoint_save=policy, checkpoint_cold=cold)
         self.material_binding = self.services.host_configs[0]['checkpoint_save']
         self.template_registration = descriptor_facts(self.services, receipt)
         self.configs = self.role_configuration_facts()
@@ -173,7 +179,7 @@ def same_vmm_probes(runtime, physical, create_key, deadline):
     return [expected for _, expected in checks]
 
 
-def adoption(conn, root, key, request, checkpoint, profile):
+def adoption(conn, root, key, request, checkpoint, profile, *, export_plan=False):
     row = conn.execute('SELECT operation,plan,digest,reserved_bytes,seal,phase '
                        'FROM host_checkpoint_material WHERE checkpoint=?', (checkpoint['checkpoint'],)).fetchone()
     need(row is not None, 'published B has no original SQLite material registration')
@@ -221,8 +227,11 @@ def adoption(conn, root, key, request, checkpoint, profile):
              and (seen['device'], seen['inode']) == (meta.st_dev, meta.st_ino)
              and seen['sha256'] == item['sha256'] and seal['files'][index] == identity,
              'adopted bytes or inode differ from the original sealed manifest')
-    return dict(operation=key, checkpoint=checkpoint['checkpoint'], manifest_sha256=digest.hex(),
-                adopted_bytes=reserved, seal=seal, plan=plan)
+    evidence = dict(operation=key, checkpoint=checkpoint['checkpoint'], manifest_sha256=digest.hex(),
+                    adopted_bytes=reserved, seal=seal, plan=plan)
+    if export_plan:
+        evidence.update(manifest_utf8=raw.decode(), protected_path=str(directory))
+    return evidence
 
 
 def exercise(runtime, deadline, report):
@@ -238,7 +247,11 @@ def exercise(runtime, deadline, report):
     processes = runtime.services.processes
     write_once(runtime.root / 'gate-a-ready-processes.json', processes.observe())
     report['phase'] = 'create'
-    accepted = client.create(runtime.create_parameters())
+    parameters = runtime.create_parameters()
+    if runtime.args.cold_fork:
+        need(runtime.services.center_config['checkpoint_save']['historical_fork']['cold_create'] == parameters,
+             'cold carrier Create parameters differ from the original authenticated catalog')
+    accepted = client.create(parameters)
     report['create'] = accepted
     write_once(runtime.root / 'gate-a-original-create.json',
                dict(acceptance=accepted, request=client.create_request))
@@ -263,8 +276,7 @@ def exercise(runtime, deadline, report):
     workload = CheckpointWorkload('/work', name=runtime.scope_profile['workload'])
     # The approved product template provides the registered single worker.
     # Launching a second SDK worker would not witness that registered Source.
-    b = workload.observe(client.sdk())
-    need(b['counter'] == b['offset'] == 12 and b['file'] == 'twelve', 'original registered B workload not present')
+    b = workload_witness(workload.observe(client.sdk()), 12)
     write_once(runtime.root / 'gate-a-source-before.json', b)
     report['source_before'] = {name: b[name] for name in ('counter', 'offset', 'file', 'pid', 'start_ticks')}
     routes = CheckpointRoutes(client)
@@ -291,13 +303,15 @@ def exercise(runtime, deadline, report):
          'publicly visible B does not match the original saved result')
     report['operation'] = view
     report['phase'] = 'sqlite-adoption'
-    report['host_adoption'] = runtime._host_snapshot(client.session, deadline,
+    adopted = runtime._host_snapshot(client.session, deadline,
         lambda _audit, _local, _lifetime, conn: adoption(
             conn, Path(runtime.scope_profile['root']), key, request, checkpoint,
-            dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes'])))
+            dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes']), export_plan=True))
+    report['host_adoption'] = {name: value for name, value in adopted.items() if name != 'manifest_utf8'}
     report['phase'] = 'redis-original-query'
     processes = runtime.services.processes
     original_redis = processes.children['redis']
+    redis_process = processes.observe()['redis']
     processes.stop('center')
     processes.start('center')
     runtime.services.wait_ready(timeout=min(remaining(deadline), 900), for_admission=False)
@@ -305,7 +319,29 @@ def exercise(runtime, deadline, report):
          and routes.wait(request) == view
          and client.read_json('GET', PREFIX + '/checkpoints/' + path_id(cid), key=client.owner_key) == checkpoint,
          'original Redis publication was not read back after restarting the center')
+    need(processes.observe()['redis'] == redis_process, 'original Redis process identity changed')
     report['redis_original_query'] = dict(redis_pid=original_redis.pid, operation=key, checkpoint=cid)
+    redis_observation = dict(pid=original_redis.pid, start_time_ticks=redis_process['start_time_ticks'],
+                             operation=key, checkpoint=cid, result=view)
+    host = runtime.services.host_configs[0]
+    node = host['inbox']['node']
+    store = None
+    if runtime.args.redis_cli:
+        store = Stores(dict(create=accepted, database=host['native']['database'], node=node,
+            redis=dict(runtime.services.center_config['redis'], cli=runtime.args.redis_cli,
+                       cli_sha256=runtime.args.redis_cli_sha256)), deadline)
+        store.center(key, request, view)
+        [redis_observation['record']] = store.matching(key)
+    bundle = dict(kind='gate-a-public-saved-b-v1', candidate=report['identity']['candidate']['candidate'],
+        source=dict(execution=expected['execution'], sdk=b,
+                    sdk_after_save=workload_witness(workload.observe(client.sdk()), 12), physical=physical),
+        save=dict(request=request, acceptance=report['acceptance'], result=view),
+        redis=redis_observation, adoption=adopted)
+    match_saved_b(bundle, key, expected['execution'], node)
+    saved_b = runtime.root / 'gate-a-saved-b.json'
+    write_once(saved_b, bundle)
+    pin = bytes(checked_file(saved_b, 2 * 1024**2)['sha256']).hex()
+    report['saved_b_sha256'] = pin
     report['phase'] = 'replay'
     need(routes.submit(request) == report['acceptance'] and routes.wait(request) == view,
          'original exact Save replay differs')
@@ -313,6 +349,10 @@ def exercise(runtime, deadline, report):
     client.destroy(client.query())
     client.wait_cleaned()
     report['destroy'] = runtime.destroy_evidence(client.session, deadline)
+    if runtime.args.cold_fork:
+        report['phase'] = 'cold-public-fork'
+        report['cold'] = consume(runtime, client, routes, workload, saved_b, pin, key, expected['execution'],
+                                 physical, store, deadline)
     report['settlement'] = runtime.settlement_evidence(deadline)
     need(runtime.role_configuration_facts() == runtime.configs, 'protected role files changed')
     retained = Path(runtime.scope_profile['root']) / ('adopted-' + report['host_adoption']['manifest_sha256'])
@@ -334,7 +374,14 @@ def main():
     parser.add_argument('--fixture-sha256', required=True)
     parser.add_argument('--tools-manifest', type=Path, required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
+    parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
+    parser.add_argument('--redis-cli', type=Path, help='fixed independent Redis authority reader')
+    parser.add_argument('--redis-cli-sha256')
     args = parser.parse_args()
+    need((args.redis_cli is None) == (args.redis_cli_sha256 is None)
+         and (args.redis_cli_sha256 is None or re.fullmatch('[0-9a-f]{64}', args.redis_cli_sha256))
+         and (not args.cold_fork or args.redis_cli is not None),
+         'cold Fork requires the independently pinned Redis reader')
     need(0 < args.scenario_timeout <= 3600 and os.access('/dev/kvm', os.R_OK | os.W_OK),
          'approved finite Linux KVM invocation required')
     sdk = importlib.metadata.distribution('e2b')

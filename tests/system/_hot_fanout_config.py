@@ -127,3 +127,26 @@ def protected_checkpoint_save(center, hosts, policy):
         native_pin=pin["checkpoint_id"], local_descriptor_digest=pin["descriptor_digest"],
         max_checkpoints=policy["max_checkpoints"], max_bytes=policy["max_bytes"],
         stream_timeout_ms=policy["stream_timeout_ms"], isolated_validation=deepcopy(validation))
+
+def protected_checkpoint_cold(center, hosts, deadlines):
+    """Enable just the protected historical carrier for the single-slot Gate A cold slice."""
+    [host] = hosts
+    [staged] = center["templates"]["templates"]
+    saved = center["checkpoint_save"]
+    accepted = host["checkpoint_save"]
+    if (center["bounds"]["max_sandboxes"] != 2 or host["inbox"]["max_sessions"] != 2
+            or host["native"]["bounded_host"]["maintenance"]["max_host_slots"] != 1
+            or set(deadlines) != {"startup_timeout_ms", "timeout_ms", "max_lifetime_ms"}
+            or not 0 < deadlines["startup_timeout_ms"] <= deadlines["max_lifetime_ms"]
+            or not 0 < deadlines["timeout_ms"] <= deadlines["max_lifetime_ms"]
+            or "checkpoint_preparation" in host or "historical_fork" in saved):
+        raise ValueError("cold proof needs two retained sessions, one exact physical slot and fixed deadlines")
+    shape = staged["resources"]
+    cold_create = dict(template_revision=saved["revision"], template_digest=accepted["template"],
+        resources=dict(instances=1, cpu=shape["cpu_count"], memory_bytes=shape["host_memory_bytes"],
+                       disk_bytes=shape["disk_bytes"]),
+        options=list(b'{"env_vars":{},"metadata":{"scenario":"live-unload"},"networking":{"allow_internet_access":false,"network":null}}'),
+        **deadlines)
+    saved["historical_fork"] = dict(trust_domain="gate-a-cold", cold_create=cold_create)
+    accepted["historical_fork"] = True
+    host["checkpoint_preparation"] = dict(root=accepted["root"], stream_timeout_ms=accepted["stream_timeout_ms"])
