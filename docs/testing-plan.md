@@ -101,6 +101,43 @@ C 批将 `--batch B` 改为 `--batch C`。私有目录包含 `public-http.json`�
 `closeout.json`，由持有实际运行租约的监督者供应。读回核对摘要与结构，真实性由原监督
 回执和各源共同支持。合成读回测试、原型 SQLite 试验及已有热分支结果各自单独登记。
 
+### 门 A 的单次产品 Save
+
+[门 A 驱动](../tests/system/training_checkpoint_gate_a.py) 使用 #1030 的真实受保护角色
+暂存、原 HostLease、模板登记、独立 Redis 和固定 E2B SDK。主控提供同一整合候选的实际中心及
+宿主程序、批准的热 donor 回执、最终产品 guest 资产和已装好的原配额文件系统。产品模板须在同一
+VMM 的 770 提供原热启动和工作区探测，并让原受保护登记的 B 工作负载接受 SDK 观察。
+运行目录需要空的原 `db`、`state`、`p`，及独立空的 `checkpoint-materials`。材料根须与原配额在同一
+设备，且其目录项目编号和继承标志均从实际文件系统读回。主控在配额凭据中登记 Save 的额外物理上限。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
+  --center "$CENTER" --host "$HOST" --candidate-manifest "$CANDIDATE_MANIFEST" \
+  --redis-material "$REDIS_MATERIAL" --tls-material "$TLS_MATERIAL" \
+  --service-staging-parent "$STAGING_PARENT" --service-cgroup-record "$SERVICE_CGROUP" \
+  --capture-settings "$CAPTURE_SETTINGS" --center-uid "$CENTER_UID" --center-gid "$CENTER_GID" \
+  --redis-uid "$REDIS_UID" --redis-gid "$REDIS_GID" \
+  --quota-receipt "$QUOTA_RECEIPT" --quota-receipt-sha256 "$QUOTA_SHA256" \
+  --deployment-receipt "$DEPLOYMENT_RECEIPT" --deployment-receipt-sha256 "$DEPLOYMENT_SHA256" \
+  --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" \
+  --ci-state-root /var/lib/sandproof-ci/supervisor --native-lock "$ORIGINAL_NATIVE_LOCK" \
+  --hot-receipt "$HOT_RECEIPT" --hot-receipt-sha256 "$HOT_SHA256" \
+  --save-profile "$SAVE_PROFILE" --save-profile-sha256 "$SAVE_PROFILE_SHA256"
+```
+
+主控独立核准的 Save profile 记录 `scope`（受保护工作区），`workload`（原 B 工作负载名称的
+32 位十六进制后缀），`runtime`（本轮唯一原 VMM 资源 ID），`root`（材料根），
+`template` 和 `tool`（批准的 32 字节摘要数组），`storage_bytes`（单次上限），
+`max_checkpoints`、`max_bytes`、`stream_timeout_ms`（宿主上限）及中心 `limits`。
+中心 limits 含 `max_operations`、`max_storage_bytes_per_owner`、`max_executions_per_owner`、
+`default_retention_ms`、`max_retention_ms` 和 `result_retention_ms`。
+
+两次探测匹配同一原 socket inode、原 VMM PID 和实际 incarnation。通过原 SDK 读取 B 的内容、
+内存见证和文件偏移后，驱动先保留原 Save 请求及键，再检查 202、原操作 ready、公开 B 查询、
+宿主 SQLite 接管和逐卷 seal/摘要。重启中心并保留同一 Redis 后重查原键和 B，再核对精确重放。
+原运行资源退出和结算后，保留已发布 B 与原部署租约，供主控执行原文件系统收尾。
+本入口的签收范围是 Save，公开恢复、分叉及完整 B/C 各由原场景签收。
+
 ### 首个 B 的来宾能力试次
 
 [计划与运行入口](../tests/system/training_checkpoint_guest_probe.py) 只运行一次 B。主控在批准候选整合
@@ -149,7 +186,9 @@ DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定
 成功的 check 继续原 DeltaFS 和捕获路径。取得原 SDK B 见证和捕获回执时分别立即持久记录
 `source-before.json` 与 `capture-receipt.json`，后续失败保留这两个文件及其摘要。
 源退休未定时按源身份、SDK 推进、第二次捕获、两类 scope 退出、envd 退出和材料去除记录
-有限错误与已确认步骤。首次 B 可在当前受保护工作区策略
+有限错误与已确认步骤。原 worker 仅在异常退出时打开来宾串口输出原文件操作、errno 和身份；
+退休侧另读原 PID/start、pidfd、进程状态和原 cgroup。冷导入未定时记录客户端已写字节、
+来宾已读字节、原接收检查点与实际 errno。首次 B 可在当前受保护工作区策略
 拒绝连续捕获时独立通过。该来宾试次不签收正式中心、宿主账本或跨 VMM 恢复。
 
 #### 使用原 B 材料的独立冷导入

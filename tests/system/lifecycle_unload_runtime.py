@@ -1683,7 +1683,7 @@ def retained_deployment_lease(args,quota):
     return HostLease(args.ci_state_root,identity)
 
 
-def prepare(args):
+def prepare(args, *, runtime_factory=UnloadRuntime):
     if os.geteuid()!=0:
         raise ValueError('approved isolated root host required')
     os.umask(0o077)
@@ -1734,7 +1734,7 @@ def prepare(args):
         write_once(private_path(quota['deployment_control'],directory=True)/'scenario-starting.json',
             dict(identity=lease.identity,boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                  pid=os.getpid(),start_time_ticks=process_start_ticks(os.getpid())))
-        runtime=UnloadRuntime(args,fixture,root,captures,quota,lease,lock)
+        runtime=runtime_factory(args,fixture,root,captures,quota,lease,lock)
         write_once(root/'lifecycle-unload-admission.json',dict(operator_pid=os.getpid(),
             operator_start_time_ticks=process_start_ticks(os.getpid()),identity=lease.identity,
             boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),

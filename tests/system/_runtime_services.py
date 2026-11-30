@@ -180,7 +180,7 @@ class RuntimeServices:
     @classmethod
     def prepare(cls,args,root,native_pools,registered_catalogs,key,public_address,record,
                 retained_sessions,private_builds=None,registry_config=None,extra_credentials=None,
-                activation_ceiling_bytes=None,hot_fanout=None):
+                activation_ceiling_bytes=None,hot_fanout=None,checkpoint_save=None):
         redis_operation_timeout_ms=validate_redis_operation_timeout_ms(args.redis_operation_timeout_ms)
         if os.geteuid()!=0 or not 1<=len(native_pools)<=2 or len(native_pools)!=len(registered_catalogs):
             raise ValueError('explicit isolated root host cohort required')
@@ -316,6 +316,9 @@ class RuntimeServices:
         if hot_fanout is not None:
             from _hot_fanout_config import protected_configs
             protected_configs(center,host_configs,hot_fanout)
+        if checkpoint_save is not None:
+            from _gate_a_save_config import protected_checkpoint_save
+            protected_checkpoint_save(center,host_configs,checkpoint_save)
         center['redis']['writer_root']=str(layout['writer'])
         write_role(layout['center_control']/'token.key',secrets.token_bytes(32),uid=ids['center'][0],gid=ids['center'][1])
         center_path=layout['center_control']/'center.json'
