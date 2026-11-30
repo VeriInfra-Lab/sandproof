@@ -4,14 +4,14 @@ use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
 use sandproof_controller_service::application::branching::{
     BranchBatchIdentity, BranchControlAction, BranchControlReply, BranchControlRequest,
-    BranchControlStatus, BranchStartFailure, BranchTarget, PublicBranchBatch,
-    PublicBranchBatchRequest,
+    BranchControlStatus, BranchResumeSelection, BranchSnapshot, BranchStartFailure, BranchTarget,
+    PublicBranchBatch, PublicBranchBatchRequest,
 };
 use sandproof_protocol::{
     ResourceId, SandboxId, TenantId,
     lifecycle::{
-        ContentDigest, IncarnationId, LifecycleOperation, OperationKey, RequestSequence,
-        RequestWindowId, SessionId,
+        AcceptedLifecycleIntent, ContentDigest, IncarnationId, LifecycleOperation, OperationKey,
+        RequestSequence, RequestWindowId, SessionId,
     },
 };
 
@@ -387,6 +387,99 @@ impl SharedBusinessAuthority {
             .ok_or(PortError::NotFound)?;
         record.require_identity(identity).map_err(port_error)?;
         record.target(sandbox).cloned().ok_or(PortError::NotFound)
+    }
+
+    /// Observe published branch membership for the exact accepted Unload.
+    /// The original acceptance transaction must still carry any future
+    /// capability to admit active branches. This read cannot supply it.
+    /// # Errors
+    /// Stale, foreign and unfinished work cannot produce a freeze observation.
+    pub fn observe_lifecycle_branch_snapshot(
+        &self,
+        unload: &AcceptedLifecycleIntent,
+    ) -> Result<BranchSnapshot, PortError> {
+        let LifecycleOperation::Unload {
+            source_incarnation, ..
+        } = unload.request.operation
+        else {
+            return Err(PortError::Conflict);
+        };
+        let binding = &unload.request.binding;
+        let current = self.snapshot()?;
+        let parent = current
+            .center
+            .lifecycle_session(&binding.key.owner, &binding.session)
+            .ok_or(PortError::NotFound)?;
+        if parent.phase() != sandproof_center_core::SessionPhase::Unloading
+            || parent
+                .operations()
+                .last()
+                .is_none_or(|row| row.intent() != unload)
+        {
+            return Err(PortError::Conflict);
+        }
+        current
+            .metadata
+            .branch_batches
+            .as_ref()
+            .ok_or(PortError::Conflict)?
+            .observe_branch_snapshot(unload, source_incarnation)
+            .map_err(port_error)
+    }
+
+    /// Recheck captured identities against the original current Resume and
+    /// stored branch revocations. This selection cannot grant a data route.
+    /// # Errors
+    /// Unknown ledger state or a changed source, manifest or destination
+    /// refuse the entire selection.
+    pub fn observe_lifecycle_branch_resume(
+        &self,
+        snapshot: &BranchSnapshot,
+        resume: &AcceptedLifecycleIntent,
+        now_ms: u64,
+    ) -> Result<BranchResumeSelection, PortError> {
+        let target = snapshot
+            .resume_incarnation(resume)
+            .ok_or(PortError::Conflict)?;
+        let LifecycleOperation::Resume {
+            manifest_digest, ..
+        } = resume.request.operation
+        else {
+            return Err(PortError::Conflict);
+        };
+        let binding = &resume.request.binding;
+        let current = self.snapshot()?;
+        let parent = current
+            .center
+            .lifecycle_session(&binding.key.owner, &binding.session)
+            .ok_or(PortError::NotFound)?;
+        if parent.phase() != sandproof_center_core::SessionPhase::Resuming
+            || parent
+                .operations()
+                .last()
+                .is_none_or(|row| row.intent() != resume)
+        {
+            return Err(PortError::Conflict);
+        }
+        let facts = parent
+            .operations()
+            .iter()
+            .find(|row| row.intent() == snapshot.unload())
+            .and_then(|row| row.unloaded())
+            .and_then(|observation| observation.outcome.unloaded())
+            .filter(|facts| facts.manifest_digest == manifest_digest)
+            .ok_or(PortError::Conflict)?;
+        if now_ms < facts.started_at_ms || !current.center.node_is_reachable(&binding.node, now_ms)
+        {
+            return Err(PortError::Conflict);
+        }
+        current
+            .metadata
+            .branch_batches
+            .as_ref()
+            .ok_or(PortError::Conflict)?
+            .select_resumed_branches(snapshot, target, now_ms < facts.end_at_ms)
+            .map_err(port_error)
     }
 
     fn change_branch_batch(

@@ -1,4 +1,8 @@
 //! Wire types for same-VM training fan-out.
+#[path = "branch_snapshot.rs"]
+mod branch_snapshot;
+pub use branch_snapshot::{BranchResumeSelection, BranchSnapshot, BranchSnapshotMember};
+
 use sandproof_protocol::{
     ResourceId, SandboxId,
     internal::NodeIdentity,

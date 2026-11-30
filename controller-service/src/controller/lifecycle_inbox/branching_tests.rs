@@ -361,6 +361,94 @@ fn pending_and_closing_guest_work_both_block_native_parent_unload() {
     );
 }
 
+#[test]
+fn branch_snapshot_contains_only_published_routes_and_rejects_partial_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut journal, parent, context) = running(&directory.path().join("db"));
+    journal.configure_host_branching(LIMITS).unwrap();
+    let native = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let original = key(&parent, "batch-a", 10);
+    let planned = [target("a", 31_000), target("b", 31_001)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &original, &planned, NOW)
+        .unwrap();
+    let unload = unload_parent(&parent);
+    assert!(matches!(
+        journal.observe_lifecycle_branch_snapshot(&unload, &context, NOW),
+        Err(JournalError::Conflict)
+    ));
+    let inspect = |journal: &ControllerJournal| {
+        crate::controller::branching::observe_branch_snapshot(
+            &journal.journal.connection,
+            &unload,
+            native.sandbox(),
+            native.vm(),
+            native.generation(),
+        )
+    };
+    assert!(matches!(inspect(&journal), Err(JournalError::Conflict)));
+    journal
+        .publish_host_branch_batch(&parent, &context, &original, &planned, NOW)
+        .unwrap();
+    let frozen = inspect(&journal).unwrap();
+    assert_eq!(frozen.members().len(), 2);
+    assert!(
+        serde_json::to_value(&frozen).unwrap()["members"][0]
+            .get("token")
+            .is_none()
+    );
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    let branch = Some(&planned[0].sandbox);
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &original,
+            NOW,
+            HostBranchClose::Begin(branch),
+        )
+        .unwrap();
+    assert!(matches!(inspect(&journal), Err(JournalError::Conflict)));
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &original,
+            NOW,
+            HostBranchClose::ConfirmGone(branch),
+        )
+        .unwrap();
+    assert_eq!(inspect(&journal).unwrap().members(), &frozen.members()[1..]);
+    let remaining = Some(&planned[1].sandbox);
+    for close in [
+        HostBranchClose::Begin(remaining),
+        HostBranchClose::ConfirmGone(remaining),
+    ] {
+        journal
+            .change_host_branch_close(&parent, &context, &original, NOW, close)
+            .unwrap();
+    }
+    journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    assert!(
+        journal
+            .observe_lifecycle_branch_snapshot(&unload, &context, NOW)
+            .unwrap()
+            .members()
+            .is_empty()
+    );
+    assert!(matches!(
+        journal.observe_lifecycle_branch_snapshot(&unload, &context, i64::MAX),
+        Err(JournalError::Conflict)
+    ));
+}
+
 fn material_plan(
     parent: &LifecycleAccessIdentity,
 ) -> crate::controller::checkpoint_material::HostCheckpointMaterialPlan {

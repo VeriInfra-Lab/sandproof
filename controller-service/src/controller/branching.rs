@@ -1,7 +1,8 @@
 //! Native training batch ownership. The guest sees only the original host plan.
 use super::{ControllerJournal, transaction::WorldTransaction};
 use crate::application::branching::{
-    BranchAccessIdentity, BranchBatchIdentity, BranchRelayPort, BranchTarget, valid_ready_targets,
+    BranchAccessIdentity, BranchAccessSelector, BranchBatchIdentity, BranchRelayPort,
+    BranchSnapshot, BranchSnapshotMember, BranchTarget, valid_ready_targets,
 };
 use crate::{InternalLocalBinding, JournalError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,7 +12,7 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, AuthenticatedCenterContext, ContentDigest, IncarnationId,
-        LifecycleAccessIdentity, OperationBinding, OperationKey,
+        LifecycleAccessIdentity, LifecycleOperation, OperationBinding, OperationKey,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -540,12 +541,13 @@ pub(super) fn retire_closed_parent(
     Ok(())
 }
 
-pub(super) fn check_parent_unload(
-    tx: &WorldTransaction<'_>,
+fn visit_parent_branches(
+    connection: &Connection,
     binding: &OperationBinding,
     source_incarnation: IncarnationId,
+    mut visit: impl FnMut(BatchRecord) -> Result<(), JournalError>,
 ) -> Result<(), JournalError> {
-    let Some(limits) = read_limits(tx)? else {
+    let Some(limits) = read_limits(connection)? else {
         return Ok(());
     };
     let execution = digest(&(
@@ -554,7 +556,7 @@ pub(super) fn check_parent_unload(
         source_incarnation,
         &binding.key.owner,
     ))?;
-    let mut statement = tx.prepare(
+    let mut statement = connection.prepare(
         "SELECT operation,parent,execution,record,sha256 FROM controller_host_branch_batches WHERE execution=?1 LIMIT ?2",
     )?;
     let rows = statement.query_map(
@@ -581,11 +583,71 @@ pub(super) fn check_parent_unload(
         {
             return Err(JournalError::CorruptStore);
         }
-        if original.holds_any() {
-            return Err(JournalError::Conflict);
-        }
+        visit(original)?;
     }
     Ok(())
+}
+
+pub(super) fn check_parent_unload(
+    tx: &WorldTransaction<'_>,
+    binding: &OperationBinding,
+    source_incarnation: IncarnationId,
+) -> Result<(), JournalError> {
+    visit_parent_branches(tx, binding, source_incarnation, |record| {
+        if record.holds_any() {
+            return Err(JournalError::Conflict);
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn observe_branch_snapshot(
+    connection: &Connection,
+    unload: &AcceptedLifecycleIntent,
+    sandbox: core::SandboxId,
+    vm: core::VmId,
+    generation: core::Generation,
+) -> Result<BranchSnapshot, JournalError> {
+    let LifecycleOperation::Unload {
+        source_incarnation, ..
+    } = unload.request.operation
+    else {
+        return Err(JournalError::Conflict);
+    };
+    let mut members = Vec::new();
+    visit_parent_branches(
+        connection,
+        &unload.request.binding,
+        source_incarnation,
+        |record| {
+            if !record.holds_any() {
+                return Ok(());
+            }
+            if record.parent.sandbox != sandbox
+                || record.parent.vm != vm
+                || record.parent.generation != generation
+                || record.phase != HostBranchBatchPhase::Ready
+            {
+                return Err(JournalError::Conflict);
+            }
+            for (target, credential) in record.targets.into_iter().zip(record.credentials) {
+                match credential.phase {
+                    BranchPhase::Released => (),
+                    BranchPhase::Closing => return Err(JournalError::Conflict),
+                    BranchPhase::Active => members.push(BranchSnapshotMember {
+                        selector: BranchAccessSelector {
+                            batch: record.key.batch.clone(),
+                            operation: record.key.operation.clone(),
+                            branch: target.sandbox.clone(),
+                        },
+                        target,
+                    }),
+                }
+            }
+            Ok(())
+        },
+    )?;
+    BranchSnapshot::from_observation(unload, members).ok_or(JournalError::CorruptStore)
 }
 
 impl ControllerJournal {

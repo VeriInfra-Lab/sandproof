@@ -315,6 +315,71 @@ impl ControllerJournal {
         >(transaction, intent, context, crashes)
     }
 
+    /// Observe branch identities for the exact current accepted Unload, under
+    /// the same original SQLite read snapshot. The caller still must bind the
+    /// result to its capture work and cross-check the center and drained routes.
+    /// # Errors
+    /// Missing, stale or changed authority and unfinished branch work refuse.
+    pub fn observe_lifecycle_branch_snapshot(
+        &self,
+        unload: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        now_ms: i64,
+    ) -> Result<crate::application::branching::BranchSnapshot, JournalError> {
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        authenticated(&inbox, unload, context)?;
+        if self
+            .active_host_epoch
+            .as_ref()
+            .is_none_or(|epoch| epoch.node != unload.request.binding.node)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let (session, entry) = inbox.find(unload)?.ok_or(JournalError::Conflict)?;
+        if inbox.sessions[session].entries[entry]
+            .unload_resolution
+            .as_ref()
+            .and_then(unload_resolution::UnloadResolution::result)
+            .is_some()
+        {
+            return Err(JournalError::Conflict);
+        }
+        let state = inbox.state(session, entry);
+        let local = state
+            .local
+            .filter(|_| state.current && !state.terminal)
+            .ok_or(JournalError::Conflict)?;
+        let row = world
+            .sandbox_record(local.sandbox)
+            .filter(|row| {
+                !row.terminal
+                    && row.owner == local.owner
+                    && matches!(row.phase, core::Phase::Running | core::Phase::Pausing)
+            })
+            .ok_or(JournalError::Conflict)?;
+        let lifetime =
+            super::admission::read_lifetime(&tx, &self.namespace, local.sandbox, local.owner)
+                .map_err(|_| JournalError::CorruptStore)?
+                .ok_or(JournalError::Conflict)?;
+        if now_ms < 0 || now_ms >= lifetime.deadline_ms {
+            return Err(JournalError::Conflict);
+        }
+        let vm = row.current_vm.ok_or(JournalError::Conflict)?;
+        let frozen = super::branching::observe_branch_snapshot(
+            &tx,
+            unload,
+            local.sandbox,
+            vm,
+            row.generation,
+        )?;
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(frozen)
+    }
+
     /// Exact original canonical request and current order. Returned local IDs
     /// are data; the dispatcher must still claim its original durable action.
     /// # Errors

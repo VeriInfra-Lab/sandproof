@@ -3,12 +3,13 @@
 //! and a current parent check at the caller.
 use sandproof_controller_service::application::branching::{
     BranchAccessSelector, BranchBatchIdentity, BranchControlAction, BranchRelayPort,
-    BranchStartFailure, BranchTarget, MAX_HOT_FANOUT_BRANCHES, PublicBranchBatch,
-    PublicBranchBatchRequest, PublicBranchBatchResult, valid_ready_targets,
+    BranchResumeSelection, BranchSnapshot, BranchSnapshotMember, BranchStartFailure, BranchTarget,
+    MAX_HOT_FANOUT_BRANCHES, PublicBranchBatch, PublicBranchBatchRequest, PublicBranchBatchResult,
+    valid_ready_targets,
 };
 use sandproof_protocol::{
     ResourceId, SandboxId, TenantId,
-    lifecycle::{ContentDigest, IncarnationId, OperationKey, SessionId},
+    lifecycle::{ContentDigest, IncarnationId, LifecycleOperation, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -555,6 +556,101 @@ impl BranchBatchLedger {
         }
     }
 
+    pub(crate) fn observe_branch_snapshot(
+        &self,
+        unload: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        incarnation: IncarnationId,
+    ) -> Result<BranchSnapshot, BatchError> {
+        let source = &unload.request.binding;
+        let mut members = Vec::new();
+        for record in &self.batches {
+            if !record.same_execution(&source.key.owner, &source.session, incarnation)
+                || record.reserved() == 0
+            {
+                continue;
+            }
+            if record.parent_exit.is_some() {
+                return Err(BatchError::WrongPhase);
+            }
+            let State::Ready { branches } = &record.state else {
+                return Err(BatchError::WrongPhase);
+            };
+            for (target, phase) in record.plan.iter().zip(branches) {
+                match phase {
+                    BranchPhase::Released => (),
+                    BranchPhase::Revoking => return Err(BatchError::WrongPhase),
+                    BranchPhase::Active => members.push(BranchSnapshotMember {
+                        selector: BranchAccessSelector {
+                            batch: record.identity.clone(),
+                            operation: record.operation.clone(),
+                            branch: target.sandbox.clone(),
+                        },
+                        target: target.clone(),
+                    }),
+                }
+            }
+        }
+        BranchSnapshot::from_observation(unload, members).ok_or(BatchError::Identity)
+    }
+
+    pub(crate) fn select_resumed_branches(
+        &self,
+        snapshot: &BranchSnapshot,
+        target_incarnation: IncarnationId,
+        unexpired: bool,
+    ) -> Result<BranchResumeSelection, BatchError> {
+        let source = &snapshot.unload().request.binding;
+        let LifecycleOperation::Unload {
+            source_incarnation, ..
+        } = snapshot.unload().request.operation
+        else {
+            return Err(BatchError::Identity);
+        };
+        for record in &self.batches {
+            if !record.same_execution(&source.key.owner, &source.session, source_incarnation)
+                || record.reserved() == 0
+            {
+                continue;
+            }
+            let State::Ready { branches } = &record.state else {
+                return Err(BatchError::WrongPhase);
+            };
+            if record.plan.iter().zip(branches).any(|(target, phase)| {
+                *phase != BranchPhase::Released
+                    && !snapshot.members().iter().any(|member| {
+                        member.selector.operation == record.operation && member.target == *target
+                    })
+            }) {
+                return Err(BatchError::Identity);
+            }
+        }
+        let mut selection = BranchResumeSelection {
+            target_incarnation,
+            retained: Vec::new(),
+            discard: Vec::new(),
+        };
+        for member in snapshot.members() {
+            let row = self
+                .find(&member.selector.operation)
+                .ok_or(BatchError::Identity)?;
+            row.require_identity(&member.selector.batch)?;
+            let original = row
+                .plan
+                .iter()
+                .find(|target| target.sandbox == member.selector.branch)
+                .ok_or(BatchError::Identity)?;
+            if original != &member.target {
+                return Err(BatchError::Identity);
+            }
+            if unexpired && row.target(&member.selector.branch).is_some() {
+                selection.retained.push(member.clone());
+            } else {
+                selection.discard.push(member.clone());
+            }
+        }
+        Ok(selection)
+    }
+
     pub(crate) fn active_routes(&self) -> Vec<BranchAccessSelector> {
         let mut routes = Vec::new();
         for batch in &self.batches {
@@ -674,6 +770,98 @@ mod tests {
             2,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn snapshot_resume_keeps_only_captured_active_unexpired_members() {
+        let mut ledger = BranchBatchLedger::new(
+            BranchBatchLimits {
+                max_batches: 4,
+                max_branches_per_vm: 3,
+                first_port: 31_000,
+            },
+            vec!["template-a".try_into().unwrap()],
+        )
+        .unwrap();
+        let first = batch();
+        let accepted: sandproof_protocol::lifecycle::AcceptedLifecycleIntent =
+            serde_json::from_value(serde_json::json!({
+                "request": {
+                    "binding": {
+                        "protocol_version": sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+                        "node": {"deployment_id":"deployment","node_id":"node","node_generation":1},
+                        "session":"parent-a",
+                        "key":{"deployment":"deployment","owner":"tenant-a","window":1,"sequence":5},
+                        "expected":{"state":"version","version":3}
+                    },
+                    "operation":{"kind":"unload","source_incarnation":3,"capture":1}
+                },
+                "accepted_version":4,
+                "center":{"deployment":"deployment","center":"center"},
+                "retention":{"slot":1,"window":1}
+            })).unwrap();
+        let op = first.operation.clone();
+        let id = first.identity.clone();
+        let plan = first.plan.clone();
+        ledger
+            .start(op.clone(), id.clone(), first.request, plan.clone())
+            .unwrap();
+        assert!(
+            ledger
+                .observe_branch_snapshot(&accepted, id.incarnation)
+                .is_err()
+        );
+        ledger.find_mut(&op).unwrap().publish(&id, &plan).unwrap();
+        let snapshot = ledger
+            .observe_branch_snapshot(&accepted, id.incarnation)
+            .unwrap();
+        assert_eq!(snapshot.members().len(), 2);
+        let target = 4.try_into().unwrap();
+        let incomplete =
+            BranchSnapshot::from_observation(&accepted, vec![snapshot.members()[1].clone()])
+                .unwrap();
+        assert!(matches!(
+            ledger.select_resumed_branches(&incomplete, target, true),
+            Err(BatchError::Identity)
+        ));
+        assert_eq!(
+            ledger
+                .select_resumed_branches(&snapshot, target, true)
+                .unwrap()
+                .retained,
+            snapshot.members()
+        );
+        ledger
+            .find_mut(&op)
+            .unwrap()
+            .begin_release(&plan[0].sandbox)
+            .unwrap();
+        assert!(
+            ledger
+                .observe_branch_snapshot(&accepted, id.incarnation)
+                .is_err()
+        );
+        let selected = ledger
+            .select_resumed_branches(&snapshot, target, true)
+            .unwrap();
+        assert_eq!(selected.retained, snapshot.members()[1..]);
+        assert_eq!(selected.discard, snapshot.members()[..1]);
+        ledger
+            .find_mut(&op)
+            .unwrap()
+            .confirm_release(&id, &plan[0].sandbox)
+            .unwrap();
+        assert_eq!(
+            ledger
+                .select_resumed_branches(&snapshot, target, true)
+                .unwrap(),
+            selected
+        );
+        let expired = ledger
+            .select_resumed_branches(&snapshot, target, false)
+            .unwrap();
+        assert!(expired.retained.is_empty());
+        assert_eq!(expired.discard, snapshot.members());
     }
 
     #[test]
