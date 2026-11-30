@@ -8,8 +8,10 @@ pub use sandproof_controller_service::{
     CheckpointMaterialRetirement as MaterialRetirement,
 };
 use sandproof_protocol::{
-    ResourceId, TenantId, checkpoint::CheckpointId, internal::NodeIdentity,
-    lifecycle::ContentDigest,
+    ResourceId, TenantId,
+    checkpoint::CheckpointId,
+    internal::NodeIdentity,
+    lifecycle::{ContentDigest, OperationKey},
 };
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +127,42 @@ impl Record {
 }
 
 impl CheckpointLedger {
+    fn has_material_references(
+        &self,
+        owner: &TenantId,
+        checkpoint: &CheckpointId,
+        adoption: ContentDigest,
+    ) -> bool {
+        self.find_checkpoint_reader(owner, checkpoint)
+            || self.records.iter().any(|child| {
+                child.plan.operation.owner == *owner
+                    && child.holds_parents()
+                    && child.plan.physical_parents.iter().any(|parent| {
+                        parent.checkpoint == *checkpoint && parent.adoption == adoption
+                    })
+            })
+    }
+
+    pub(crate) fn pending_retirements(&self, now_ms: u64) -> Vec<OperationKey> {
+        self.records
+            .iter()
+            .filter(|row| {
+                if let Some(status) = &row.retirement {
+                    return status.evidence.is_none();
+                }
+                row.saved().is_some_and(|(saved, _, adoption)| {
+                    (row.deletion.is_some() || now_ms >= saved.checkpoint_expires_at_ms)
+                        && !self.has_material_references(
+                            &row.plan.operation.owner,
+                            &saved.checkpoint,
+                            adoption,
+                        )
+                })
+            })
+            .map(|row| row.plan.operation.clone())
+            .collect()
+    }
+
     pub(crate) fn begin_retirement(
         &mut self,
         owner: &TenantId,
@@ -141,22 +179,36 @@ impl CheckpointLedger {
                         .is_some_and(|(saved, _, _)| saved.checkpoint == *checkpoint)
             })
             .ok_or(DecisionError::NotFound)?;
+        self.begin_retirement_at(index, now_ms)
+    }
+
+    pub(crate) fn begin_retirement_for_save(
+        &mut self,
+        saving_operation: &OperationKey,
+        now_ms: u64,
+    ) -> Result<MaterialRetirement, DecisionError> {
+        let index = self
+            .records
+            .iter()
+            .position(|row| row.plan.operation == *saving_operation && row.saved().is_some())
+            .ok_or(DecisionError::NotFound)?;
+        self.begin_retirement_at(index, now_ms)
+    }
+
+    fn begin_retirement_at(
+        &mut self,
+        index: usize,
+        now_ms: u64,
+    ) -> Result<MaterialRetirement, DecisionError> {
         let row = &self.records[index];
         if let Some(retirement) = &row.retirement {
             return Ok(retirement.permit.clone());
         }
+        let (saved, _, adoption) = row.saved().ok_or(DecisionError::NotFound)?;
         let permit = row
             .retirement_permit(now_ms)
             .ok_or(DecisionError::Conflict)?;
-        if self.find_checkpoint_reader(owner, checkpoint)
-            || self.records.iter().any(|child| {
-                child.plan.operation.owner == *owner
-                    && child.holds_parents()
-                    && child.plan.physical_parents.iter().any(|parent| {
-                        parent.checkpoint == *checkpoint && parent.adoption == permit.adoption
-                    })
-            })
-        {
+        if self.has_material_references(&row.plan.operation.owner, &saved.checkpoint, adoption) {
             return Err(DecisionError::Conflict);
         }
         self.records[index].retirement = Some(MaterialRetirementStatus {
