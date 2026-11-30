@@ -561,6 +561,23 @@ fn material_work(receipt: &HostCheckpointAdoption, sequence: u64) -> CheckpointM
     }
 }
 
+fn material_retirement(
+    receipt: &HostCheckpointAdoption,
+    sequence: u64,
+) -> CheckpointMaterialRetirement {
+    let work = material_work(receipt, sequence);
+    CheckpointMaterialRetirement {
+        saving_operation: receipt.operation.clone(),
+        host: work.node,
+        checkpoint: work.material.checkpoint,
+        manifest: work.material.manifest,
+        adoption: work.material.adoption,
+        cutoff: CheckpointMaterialCutoff::Deleted {
+            operation: work.operation,
+        },
+    }
+}
+
 #[test]
 fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
     use std::net::Shutdown;
@@ -587,7 +604,7 @@ fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
         .adopt_checkpoint_materials(&fixture.material, &a)
         .unwrap();
     let reader = material_work(&receipt, 2);
-    let delete = material_work(&receipt, 3);
+    let delete = material_retirement(&receipt, 3);
     let failed = journal.with_checkpoint_reader(&fixture.material, &reader, |_| {
         Err::<(), _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
     });
@@ -596,7 +613,7 @@ fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
     let mut journal = fixture.reopen();
     assert_eq!(
         journal
-            .retire_checkpoint_materials(&fixture.material, &delete)
+            .retire_checkpoint_materials(&fixture.material, &delete, 50)
             .unwrap(),
         None
     );
@@ -623,24 +640,25 @@ fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
         .finish_checkpoint_reader(&fixture.material, &reader)
         .unwrap();
     let retired = journal
-        .retire_checkpoint_materials(&fixture.material, &delete)
+        .retire_checkpoint_materials(&fixture.material, &delete, 50)
         .unwrap()
         .unwrap();
     assert_eq!(retired.released_bytes, receipt.reserved_bytes);
-    assert_eq!(retired.work, delete);
+    assert_eq!(retired.retirement, delete);
+    let original_evidence = retired.digest().unwrap();
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
     assert!(matches!(
         journal.with_checkpoint_reader(&fixture.material, &reader, |_| Ok(())),
         Err(JournalError::Conflict),
     ));
     drop(journal);
-    assert_eq!(
-        fixture
-            .reopen()
-            .retire_checkpoint_materials(&fixture.material, &delete)
-            .unwrap(),
-        Some(retired)
-    );
+    let replay = fixture
+        .reopen()
+        .retire_checkpoint_materials(&fixture.material, &delete, 50)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay, retired);
+    assert_eq!(replay.digest().unwrap(), original_evidence);
 }
 
 #[test]
@@ -658,10 +676,15 @@ fn retired_ancestor_remains_pinned_until_last_physical_successor_retires() {
     journal
         .reserve_checkpoint_materials(&fixture.material, &b)
         .unwrap();
-    let remove_a = material_work(&original, 10);
+    let mut remove_a = material_retirement(&original, 10);
+    remove_a.cutoff = CheckpointMaterialCutoff::Expired { at_ms: 50 };
+    assert!(matches!(
+        journal.retire_checkpoint_materials(&fixture.material, &remove_a, 49),
+        Err(JournalError::InvalidHostEvidence),
+    ));
     assert_eq!(
         journal
-            .retire_checkpoint_materials(&fixture.material, &remove_a)
+            .retire_checkpoint_materials(&fixture.material, &remove_a, 50)
             .unwrap(),
         None
     );
@@ -682,10 +705,10 @@ fn retired_ancestor_remains_pinned_until_last_physical_successor_retires() {
         receipt_sha256: child.digest().unwrap(),
     });
     let grandchild = fixture.save(&mut journal, &c);
-    let remove_b = material_work(&child, 11);
+    let remove_b = material_retirement(&child, 11);
     assert_eq!(
         journal
-            .retire_checkpoint_materials(&fixture.material, &remove_b)
+            .retire_checkpoint_materials(&fixture.material, &remove_b, 50)
             .unwrap(),
         None
     );
@@ -705,22 +728,22 @@ fn retired_ancestor_remains_pinned_until_last_physical_successor_retires() {
     journal
         .finish_checkpoint_reader(&fixture.material, &reader)
         .unwrap();
-    let remove_c = material_work(&grandchild, 13);
+    let remove_c = material_retirement(&grandchild, 13);
     assert!(
         journal
-            .retire_checkpoint_materials(&fixture.material, &remove_c)
+            .retire_checkpoint_materials(&fixture.material, &remove_c, 50)
             .unwrap()
             .is_some()
     );
     assert!(
         journal
-            .retire_checkpoint_materials(&fixture.material, &remove_b)
+            .retire_checkpoint_materials(&fixture.material, &remove_b, 50)
             .unwrap()
             .is_some()
     );
     assert!(
         journal
-            .retire_checkpoint_materials(&fixture.material, &remove_a)
+            .retire_checkpoint_materials(&fixture.material, &remove_a, 50)
             .unwrap()
             .is_some()
     );
@@ -731,10 +754,10 @@ fn missing_directory_and_unknown_retirement_never_make_release_receipt() {
     let (fixture, mut journal) = Fixture::new(1);
     let a = plan("a", 1);
     let original = fixture.save(&mut journal, &a);
-    let delete = material_work(&original, 2);
+    let delete = material_retirement(&original, 2);
     transaction::fail_next_commit(true);
     assert!(matches!(
-        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        journal.retire_checkpoint_materials(&fixture.material, &delete, 50),
         Err(JournalError::CommitUncertain(_)),
     ));
     let adopted = fs::read_dir(&fixture.material)
@@ -750,7 +773,7 @@ fn missing_directory_and_unknown_retirement_never_make_release_receipt() {
     .unwrap();
     for _ in 0..2 {
         assert!(matches!(
-            journal.retire_checkpoint_materials(&fixture.material, &delete),
+            journal.retire_checkpoint_materials(&fixture.material, &delete, 50),
             Err(JournalError::Io(_)),
         ));
     }
@@ -771,10 +794,10 @@ fn interrupted_removal_resumes_under_the_original_sealed_directory() {
     let (fixture, mut journal) = Fixture::new(1);
     let plan = plan("a", 1);
     let adopted = fixture.save(&mut journal, &plan);
-    let delete = material_work(&adopted, 2);
+    let delete = material_retirement(&adopted, 2);
     transaction::fail_next_commit(true);
     assert!(matches!(
-        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        journal.retire_checkpoint_materials(&fixture.material, &delete, 50),
         Err(JournalError::CommitUncertain(_)),
     ));
     let saved = load_exact(&journal.journal.connection, &plan)
@@ -792,7 +815,7 @@ fn interrupted_removal_resumes_under_the_original_sealed_directory() {
     drop(journal);
     let mut journal = fixture.reopen();
     assert!(matches!(
-        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        journal.retire_checkpoint_materials(&fixture.material, &delete, 50),
         Err(JournalError::InvalidHostEvidence),
     ));
     assert_eq!(fs::read(tomb.join("1")).unwrap(), LAYER);
@@ -800,7 +823,7 @@ fn interrupted_removal_resumes_under_the_original_sealed_directory() {
     fs::remove_file(tomb.join("foreign")).unwrap();
     transaction::fail_next_commit(false);
     assert!(matches!(
-        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        journal.retire_checkpoint_materials(&fixture.material, &delete, 50),
         Err(JournalError::CommitUncertain(_)),
     ));
     assert_eq!(fs::read_dir(&tomb).unwrap().count(), 0);
@@ -808,7 +831,7 @@ fn interrupted_removal_resumes_under_the_original_sealed_directory() {
     assert!(
         fixture
             .reopen()
-            .retire_checkpoint_materials(&fixture.material, &delete)
+            .retire_checkpoint_materials(&fixture.material, &delete, 50)
             .unwrap()
             .is_some()
     );

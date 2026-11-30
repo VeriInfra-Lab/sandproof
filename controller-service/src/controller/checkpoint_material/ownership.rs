@@ -1,5 +1,6 @@
 use super::{
-    ControllerJournal, HostCheckpointMaterialPlan, Saved, WorldTransaction, bound_root, files, load,
+    ControllerJournal, HostCheckpointMaterialPlan, Saved, WorldTransaction, bound_root, digest,
+    files, load,
 };
 use crate::JournalError;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -56,7 +57,7 @@ impl CheckpointMaterialBinding {
     }
 }
 
-/// The operation is the original restore, fork, delete or trusted expiry key.
+/// The operation is the original restore or fork key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckpointMaterialWork {
@@ -65,12 +66,41 @@ pub struct CheckpointMaterialWork {
     pub material: CheckpointMaterialBinding,
 }
 
+/// The center's exact durable cutoff, keyed by the original save even for expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CheckpointMaterialCutoff {
+    Deleted { operation: OperationKey },
+    Expired { at_ms: u64 },
+}
+
+/// Private retirement permit from the authenticated center.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointMaterialRetirement {
+    pub saving_operation: OperationKey,
+    pub host: NodeIdentity,
+    pub checkpoint: ResourceId,
+    pub manifest: ContentDigest,
+    pub adoption: ContentDigest,
+    pub cutoff: CheckpointMaterialCutoff,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckpointMaterialRetired {
-    pub work: CheckpointMaterialWork,
-    pub node: NodeIdentity,
+    pub retirement: CheckpointMaterialRetirement,
     pub released_bytes: u64,
+}
+
+impl CheckpointMaterialRetired {
+    /// Stable physical evidence digest carried by the center's original permit.
+    ///
+    /// # Errors
+    /// Returns the original receipt encoding error, if any.
+    pub fn digest(&self) -> Result<ContentDigest, JournalError> {
+        Ok(digest(&serde_json::to_vec(self)?))
+    }
 }
 
 /// A borrowed host reader can copy bytes and inspect the original ordered plan.
@@ -148,17 +178,17 @@ fn reader(
 
 fn retire_row(
     connection: &Connection,
-    work: &CheckpointMaterialWork,
+    permit: &CheckpointMaterialRetirement,
 ) -> Result<Option<bool>, JournalError> {
     let row: Option<(Vec<u8>, bool)> = connection
         .query_row(
             "SELECT binding,removed FROM host_checkpoint_material_retirement WHERE checkpoint=?1",
-            [work.material.checkpoint.as_str()],
+            [permit.checkpoint.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     match row {
-        Some((original, removed)) if original == serde_json::to_vec(work)? => Ok(Some(removed)),
+        Some((original, removed)) if original == serde_json::to_vec(permit)? => Ok(Some(removed)),
         Some(_) => Err(JournalError::Conflict),
         None => Ok(None),
     }
@@ -277,18 +307,31 @@ impl ControllerJournal {
     pub fn retire_checkpoint_materials(
         &mut self,
         root: &Path,
-        work: &CheckpointMaterialWork,
+        permit: &CheckpointMaterialRetirement,
+        now_ms: i64,
     ) -> Result<Option<CheckpointMaterialRetired>, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
-        let saved = work.material.load(&tx, &work.operation, &work.node)?;
+        let saved = load(
+            &tx,
+            "operation=?1",
+            [serde_json::to_vec(&permit.saving_operation)?],
+        )?
+        .ok_or(JournalError::InvalidHostEvidence)?;
+        if !saved.adopted
+            || saved.plan.checkpoint != permit.checkpoint
+            || saved.plan.source.node != permit.host
+            || saved.digest != permit.manifest
+            || saved.receipt().digest()? != permit.adoption
+        {
+            return Err(JournalError::InvalidHostEvidence);
+        }
         let receipt = CheckpointMaterialRetired {
-            work: work.clone(),
-            node: saved.plan.source.node.clone(),
+            retirement: permit.clone(),
             released_bytes: saved.reserved.unsigned_abs(),
         };
         let seal = saved.seal.as_ref().ok_or(JournalError::CorruptStore)?;
-        match retire_row(&tx, work)? {
+        match retire_row(&tx, permit)? {
             Some(true) => {
                 drop(tx);
                 files::finish_retirement(root, saved.digest, seal)?;
@@ -296,8 +339,23 @@ impl ControllerJournal {
             }
             Some(false) => drop(tx),
             None => {
+                match &permit.cutoff {
+                    CheckpointMaterialCutoff::Deleted { operation } => {
+                        if operation == &permit.saving_operation
+                            || operation.owner != permit.saving_operation.owner
+                            || operation.deployment != permit.saving_operation.deployment
+                        {
+                            return Err(JournalError::InvalidHostEvidence);
+                        }
+                    }
+                    CheckpointMaterialCutoff::Expired { at_ms } => {
+                        if *at_ms == 0 || !u64::try_from(now_ms).is_ok_and(|now| now >= *at_ms) {
+                            return Err(JournalError::InvalidHostEvidence);
+                        }
+                    }
+                }
                 tx.execute("INSERT INTO host_checkpoint_material_retirement(checkpoint,binding) VALUES(?1,?2)",
-                    params![work.material.checkpoint.as_str(), serde_json::to_vec(work)?])?;
+                    params![permit.checkpoint.as_str(), serde_json::to_vec(permit)?])?;
                 tx.commit()?;
             }
         }
@@ -306,7 +364,7 @@ impl ControllerJournal {
             OR EXISTS(SELECT 1 FROM host_checkpoint_material_parent AS edge WHERE edge.parent=?1
                 AND NOT EXISTS(SELECT 1 FROM host_checkpoint_material_retirement AS retired
                     WHERE retired.checkpoint=edge.child AND retired.removed=1))",
-            [work.material.checkpoint.as_str()], |r| r.get(0),
+            [permit.checkpoint.as_str()], |r| r.get(0),
         )?;
         if held {
             return Ok(None);
@@ -314,7 +372,7 @@ impl ControllerJournal {
         files::remove_published(root, saved.digest, seal)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let changed = tx.execute("UPDATE host_checkpoint_material_retirement SET removed=1 WHERE checkpoint=?1 AND removed=0",
-            [work.material.checkpoint.as_str()])?;
+            [permit.checkpoint.as_str()])?;
         if changed != 1 {
             return Err(JournalError::Conflict);
         }

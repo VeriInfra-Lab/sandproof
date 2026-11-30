@@ -2,8 +2,8 @@
 mod files;
 mod ownership;
 pub use ownership::{
-    CheckpointMaterialBinding, CheckpointMaterialRetired, CheckpointMaterialWork,
-    CheckpointReadMaterial,
+    CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
 };
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 #[cfg(test)]

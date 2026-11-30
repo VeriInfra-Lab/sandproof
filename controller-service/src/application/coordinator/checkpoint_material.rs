@@ -1,7 +1,7 @@
 use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
 use crate::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialWork,
-    CheckpointReadMaterial, ControllerJournal, HostCheckpointAdoption,
+    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
+    CheckpointMaterialWork, CheckpointReadMaterial, ControllerJournal, HostCheckpointAdoption,
     HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
     HostCheckpointMaterialStatus, JournalError,
 };
@@ -166,11 +166,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         context: &AuthenticatedCenterContext,
         root: &Path,
-        work: &CheckpointMaterialWork,
+        permit: &CheckpointMaterialRetirement,
     ) -> Result<Option<CheckpointMaterialRetired>, ApplicationError> {
-        self.with_checkpoint_journal(context, &work.node, |journal| {
+        self.with_checkpoint_journal(context, &permit.host, |journal| {
             journal
-                .retire_checkpoint_materials(root, work)
+                .retire_checkpoint_materials(root, permit, self.clock.now_ms()?)
                 .map_err(map_journal)
         })
     }

@@ -1,8 +1,8 @@
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialWork,
-    CheckpointReadMaterial, HostCheckpointAdoption, HostCheckpointMaterialPlan,
-    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
+    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 use std::{io::Read, path::PathBuf};
@@ -108,11 +108,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         &self,
         context: AuthenticatedCenterContext,
         root: PathBuf,
-        work: CheckpointMaterialWork,
+        retirement: CheckpointMaterialRetirement,
     ) -> Result<Option<CheckpointMaterialRetired>, ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {
-            app.retire_checkpoint_materials(&context, &root, &work)
+            app.retire_checkpoint_materials(&context, &root, &retirement)
         })
         .await
     }
