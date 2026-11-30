@@ -1,0 +1,85 @@
+import RecoveredQuestionInputs
+import HistoricalCase
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.Case
+open SourceOrigin.Historical
+open RecordSelect
+
+/-- Keep the failed Pause, origin plan and activation effect of #1161. Only the stored end receipt changes. -/
+def saved := { SourceOrigin.Historical.Case.saved with
+  end_receipt := { SourceOrigin.Historical.Case.saved.end_receipt with
+    work_binding := SourceWorkMatch.Values.digest, end_binding := SourceWorkMatch.Values.otherDigest } }
+def hand := { SourceOrigin.Historical.Case.hand with original_continuation := some saved }
+def plan := { SourceOrigin.Historical.Case.plan with capture := some hand }
+def world := { SourceOrigin.Historical.Case.world with operation_plans :=
+  ⟨alloc.vec.Vec.from [(SourceOrigin.Historical.Case.pauseKey, plan), (SourceOrigin.Values.key, SourceOrigin.Historical.Case.origin)]
+    (by simp; scalar_tac)⟩ }
+
+local notation "HId" => SourceOrigin.Historical.Case.identity
+local notation "B" => SourceOrigin.Historical.Case.binding
+local notation "V" => SourceOrigin.Historical.Case.snapshot
+
+theorem lookup : SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan world (HId).key =
+    .ok (some plan) := by rw [SourceOrigin.WitnessSupport.plan_contents]; rfl
+
+theorem recovered : SourceOrigin.history world B V = .ok (some HId) := by
+  apply (success_iff world B V HId).mpr
+  refine ⟨SourceOrigin.Historical.Case.operation, 5#u64, SourceOrigin.Historical.Case.eligible,
+    SourceOrigin.Historical.Case.candidate_exact, ?_⟩
+  refine ⟨plan, lookup, SourceOrigin.Historical.Case.origin, ?_, hand, rfl, saved, rfl,
+    rfl, rfl, rfl, rfl, rfl, SourceOrigin.Historical.Case.row, ?_, rfl, ?_⟩
+  · rw [SourceOrigin.WitnessSupport.plan_contents]
+    rfl
+  · rw [SourceOrigin.WitnessSupport.row_contents]
+    rfl
+  · apply (activation_iff world HId).mpr
+    refine ⟨none, ?_, 7#u64, ?_⟩
+    · rw [logical_contents]
+      rfl
+    · classical
+      rw [effect_contents]
+      simp [world, SourceOrigin.Historical.Case.world, SourceOrigin.Historical.Case.worldWith,
+        SourceOrigin.Values.singleton, SourceOrigin.Historical.Case.effectId, Foundations.tableLookup, attempt]
+
+def captured := { SourceEndReceiptValues.returnedCapture with operation := (HId).key.operation }
+
+variable (base : Representations)
+local notation "Q" => questionReps base
+local notation "R" => reps (recordReps Q)
+
+def row (seed : @Row R) : @Row R :=
+  letI : Representations := R
+  {seed with capture := some captured, work := {seed.work with anchor :=
+    {seed.work.anchor with «local» := ⟨(B).sandbox, (B).owner, (B).operation⟩}}}
+
+def sources (seed : @Row R) (s : @Sources R) : @Sources R :=
+  letI : Representations := R
+  {s with records := .from [row base seed] (by simp; scalar_tac)}
+
+theorem first (seed : @Row R) (s : @Sources R) :
+    RecoveredRecord.First Q HId (sources base seed s) (row base seed) := by
+  letI : Representations := R
+  simp [RecoveredRecord.First, sources, row, captured, List.findIdx_cons, RecordKey.matchesKey, RecordKey.fields,
+    RecoveredRecord.readerIdentity, SourceOrigin.Historical.Case.identity, SourceOrigin.Historical.Case.pauseKey,
+    SourceOrigin.Historical.Case.binding, SourceOrigin.Values.anchor]
+
+/-- The same recorded world, first record and independent bindings exercise either constructor. -/
+def OnFirst (ctor : SourceEndAccessorModel.Constructor)
+    (seed : @Row R) (sandbox : OriginSandbox) : Prop :=
+    ctor (identity (HId).key plan.epoch plan.generation saved.vm) captured.full (requirement base (row base seed))
+        (receipt saved.end_receipt) (policy sandbox.policy) ⟨sandbox.file_policy.digest⟩ =
+      .ok (⟨identity (HId).key (HId).epoch (HId).generation (HId).vm, captured.full, requirement base (row base seed),
+        receipt saved.end_receipt, policy sandbox.policy, ⟨sandbox.file_policy.digest⟩⟩ : SourceEndAccessorModel.Question)
+
+theorem on_first (ctor : SourceEndAccessorModel.Constructor) (contract : Contract base ctor)
+    (seed : @Row R) (s : @Sources R) (sandbox : OriginSandbox) : OnFirst base ctor seed sandbox := by
+  exact contract world B V HId (sources base seed s) (row base seed) (HId).key plan hand saved captured
+    sandbox recovered (first base seed s) (RecoveredRecord.first_key Q HId _ _ (first base seed s)) lookup rfl rfl rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.Case
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.Case.lookup
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.Case.recovered
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.Case.first
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.Case.on_first

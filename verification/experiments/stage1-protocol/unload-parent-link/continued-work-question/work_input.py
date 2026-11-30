@@ -19,3 +19,17 @@ def local_key(source):
     if source.count(ORIGINAL) != 1 or LOCAL_KEY in source:
         raise ValueError('expected one original operation key at the work request constructor')
     return source.replace(ORIGINAL, LOCAL_KEY)
+
+CTOR_SOURCE = Path('controller-service/src/capture/continuation.rs')
+RECEIPT_FIELD = b'            source,\n            end_receipt,\n            network_policy,'
+SWAPPED = RECEIPT_FIELD.replace(b'            end_receipt,', b'''            end_receipt: CaptureWorkEndReceipt {
+                work_binding: end_receipt.end_binding,
+                end_binding: end_receipt.work_binding,
+                ..end_receipt
+            },''')
+
+
+def swap_receipt(source):
+    if source.count(RECEIPT_FIELD) != 1 or SWAPPED in source:
+        raise ValueError('expected a unique original receipt at the work constructor')
+    return source.replace(RECEIPT_FIELD, SWAPPED)

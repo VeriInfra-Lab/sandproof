@@ -1,0 +1,23 @@
+import RecoveredQuestionCase
+import SourceEndAccessorConstructorWrong
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion
+open RecordSelect
+
+variable (base : Representations)
+local notation "R" => reps (recordReps (questionReps base))
+local notation "Wrong" => SourceEndAccessorConstructorWrongActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+
+theorem swapped_refutes (seed : @Row R) (s : @Sources R) (sandbox : OriginSandbox) :
+    ¬ Contract base Wrong := by
+  intro contract
+  have h := Case.on_first base Wrong contract seed s sandbox
+  have bindings := congrArg (fun q : SourceEndAccessorModel.Question => q.end_receipt.work_binding)
+    (Result.ok_injective h)
+  change SourceWorkMatch.Values.otherDigest = SourceWorkMatch.Values.digest at bindings
+  exact (by decide : SourceWorkMatch.Values.otherDigest ≠ SourceWorkMatch.Values.digest) bindings
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.swapped_refutes

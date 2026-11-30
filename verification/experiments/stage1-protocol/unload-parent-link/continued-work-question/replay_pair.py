@@ -39,10 +39,8 @@ def replay(captures, native_dir, tools, output):
     cfg = profile()
     target, _, aeneas = selection.fixed_tools(tools)
     receipt = json.loads((native_dir/'result.json').read_bytes())
-    if (receipt.get('complete') is not True or receipt.get('setup') != native.SETUP or receipt.get('test') != native.READ
-            or receipt.get('fragment') != selection.digest(native.HERE/'native.rs.in')
-            or set(receipt.get('cases', {})) != set(native.CASES)):
-        raise ValueError('expected all three completed native observations')
+    include_accessor = 'swap-receipt-bindings' in receipt['cases']
+    rows = native.read_native(receipt, native_dir, include_accessor=include_accessor)
     output.mkdir(mode=0o700)
     audit = dict(complete=False, commands=[])
     try:
@@ -68,15 +66,9 @@ def replay(captures, native_dir, tools, output):
             hashes[variant] = hashlib.sha256(rust).hexdigest()
             if raw['rust'] != hashes[variant]:
                 raise ValueError('capture differs from the expected exact Rust in ' + variant)
-        for name in native.CASES:
-            row = receipt['cases'][name]
-            log = native_dir/name/'test.log'
-            tests = [call for call in receipt['commands'] if Path(call['log']).parts[-2:] == (name, 'test.log')]
-            if (row['rust'] != hashes['original' if name == 'restored' else name]
-                    or row['exit_code'] != (101 if name == 'local-key' else 0) or len(tests) != 1
-                    or tests[0]['exit_code'] != row['exit_code'] or tests[0]['log_sha256'] != selection.digest(log)):
-                raise ValueError('work capture and native assertion disagree in ' + name)
-            native.check_output(log.read_text(), name)
+        for name, row in rows.items():
+            if row['rust'] != hashes['local-key' if name == 'local-key' else 'original']:
+                raise ValueError('native and extracted work differ in ' + name)
         compare_outputs(output/'original', output/'local-key')
         audit['complete'] = True
     finally:
