@@ -1,0 +1,405 @@
+"""CRIU 4.1.1 and DeltaFS execution for the protected single-workspace profile.
+
+The DeltaFS ioctl layout and checkpoint mode follow DeltaBox at
+1054de552758229f34daebd34f696da0d56e7919 (MIT, DELTABOX-LICENSE).
+"""
+
+import ctypes
+from dataclasses import asdict, dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from .control import private_directory, sync_directory
+from .linux import OVERLAY_PATH, _checked, _mount
+
+CRIU = "/usr/lib/sandproof-checkpoint/criu"
+NSENTER = "/usr/bin/nsenter"
+ENV = {"LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+WORKSPACE = "/work"
+DEADLINE = 5
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    start_ticks: int
+    pid_namespace: int
+
+    @classmethod
+    def read(cls, pid):
+        proc = Path("/proc") / str(pid)
+        _, _, fields = (proc / "stat").read_text().rpartition(") ")
+        if not fields or fields.split()[0] in ("Z", "X"):
+            raise ProcessLookupError("checkpoint process is gone")
+        return cls(pid, int(fields.split()[19]), (proc / "ns/pid").stat().st_ino)
+
+    def current(self):
+        try:
+            return self == self.read(self.pid)
+        except FileNotFoundError:
+            return False
+        except ProcessLookupError:
+            return False
+
+
+@dataclass(frozen=True)
+class Source:
+    """Trusted template binding. The dedicated cgroup contains the workload only."""
+
+    init: Process
+    worker: Process
+    scope: Path
+    merged: Path
+    lowers: tuple[Path, ...]
+    upper: Path
+
+
+@dataclass(frozen=True)
+class Material:
+    """The host material importer holds a verified, immutable dependency lease."""
+
+    checkpoint_id: str
+    sha256: str
+    images: Path
+    lowers: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A private, network-isolated namespace with only its keeper initially live."""
+
+    init: Process
+    scope: Path
+    merged: Path
+
+
+class _IoctlArgs(ctypes.Structure):
+    _fields_ = [("options", ctypes.c_uint64), ("options_len", ctypes.c_uint32)]
+
+
+def _delta_checkpoint(merged, lowers, upper, work):
+    paths = (merged, *lowers, upper, work)
+    if any(not OVERLAY_PATH.fullmatch(str(p)) or p.resolve(strict=True) != p for p in paths):
+        raise ValueError("invalid DeltaFS layer path")
+    options = os.fsencode(f"lowerdir={':'.join(map(str, lowers))},upperdir={upper},"
+                          f"workdir={work},ovl_kind=ckpt")
+    if not 0 < len(options) < os.sysconf("SC_PAGE_SIZE"):
+        raise ValueError("DeltaFS option length exceeds kernel limit")
+    buffer = ctypes.create_string_buffer(options)
+    args = _IoctlArgs(ctypes.addressof(buffer), len(options))
+    command = (1 << 30) | (ctypes.sizeof(args) << 16) | (ord("O") << 8) | 1
+    directory = os.open(merged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.ioctl(directory, command, args)
+    finally:
+        os.close(directory)
+
+
+def _pids(scope):
+    return {int(pid) for pid in (scope / "cgroup.procs").read_text().splitlines()}
+
+
+def _state(pid):
+    with (Path("/proc") / str(pid) / "status").open() as source:
+        for line in source:
+            if line.startswith("State:"):
+                return line.split()[1]
+    raise OSError("checkpoint process state unavailable")
+
+
+def _wait(condition):
+    until = time.monotonic() + DEADLINE
+    while not condition():
+        if time.monotonic() >= until:
+            raise TimeoutError("checkpoint observation expired")
+        time.sleep(0.02)
+
+
+def _workspace_matches(init, merged):
+    if not init.current():
+        return False
+    with_workspace = Path("/proc") / str(init.pid) / "root" / WORKSPACE.lstrip("/")
+    try:
+        return os.path.samestat(with_workspace.stat(), merged.stat()) and init.current()
+    except FileNotFoundError:
+        return False
+
+
+def _check_workload_files(process):
+    root = process / "root"
+    workspace = WORKSPACE + "/"
+    for link in (process / "fd").iterdir():
+        name = os.readlink(link)
+        information = link.stat()
+        if name == "/dev/null" and os.path.samestat(information, (root / "dev/null").stat()):
+            continue
+        if (not name.startswith(workspace) or not stat.S_ISREG(information.st_mode)
+                or not os.path.samestat(information, (root / name.lstrip("/")).stat())):
+            raise ValueError("open descriptor is outside the checkpoint file profile")
+    with (process / "maps").open() as mappings:
+        for line in mappings:
+            protection = line.split(None, 2)[1]
+            if protection[1] == "w" and protection[3] == "s":
+                raise ValueError("shared writable mappings are outside the checkpoint profile")
+
+
+def _run_tool(argv, *, fds=(), timeout=30):
+    child = subprocess.Popen(
+        argv, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, pass_fds=fds, start_new_session=True,
+    )
+    try:
+        if child.wait(timeout) != 0:
+            raise OSError("checkpoint tool exited unsuccessfully")
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            child.wait(timeout=DEADLINE)
+        except subprocess.TimeoutExpired:
+            pass
+        raise OSError("checkpoint tool timed out") from error
+
+
+def _criu(init, action, images, work, *options, scope=None):
+    if not init.current():
+        raise ProcessLookupError("checkpoint namespace keeper exited")
+    fds = []
+    try:
+        namespace_args = []
+        for kind, option in (("mnt", "mount"), ("pid", "pid"), ("net", "net")):
+            fd = os.open(f"/proc/{init.pid}/ns/{kind}", os.O_RDONLY)
+            fds.append(fd)
+            namespace_args.append(f"--{option}=/proc/self/fd/{fd}")
+        if not init.current() or os.fstat(fds[1]).st_ino != init.pid_namespace:
+            raise ProcessLookupError("checkpoint namespace changed")
+        argv = [NSENTER, *namespace_args, "--", CRIU, "--no-default-config", action,
+                "-D", str(images), "-W", str(work), "--shell-job", "--file-locks",
+                "--manage-cgroups=ignore", *map(str, options)]
+        if scope is not None:
+            # setns changes namespace membership, not cgroup ownership. Place
+            # the launcher in the reserved scope before it can fork CRIU.
+            membership = os.open(scope / "cgroup.procs", os.O_WRONLY | os.O_NOFOLLOW)
+            fds.append(membership)
+            argv = [sys.executable, "-I", "-c",
+                    "import os,sys; os.write(int(sys.argv[1]), b'0'); "
+                    "os.close(int(sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])",
+                    str(membership), *argv]
+        _run_tool(argv, fds=fds)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def _write_receipt(slot, receipt):
+    with (slot / "complete.new").open("x", encoding="utf-8") as ready:
+        json.dump(receipt, ready, separators=(",", ":"))
+        ready.flush()
+        os.fsync(ready.fileno())
+    (slot / "complete.new").rename(slot / "complete")
+    sync_directory(slot)
+    sync_directory(slot.parent)
+
+
+def _read_receipt(slot):
+    try:
+        return json.loads((slot / "complete").read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def _sync_filesystem(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.syncfs(fd) != 0:
+            raise OSError(ctypes.get_errno(), "sync checkpoint filesystem")
+    finally:
+        os.close(fd)
+
+
+class LinuxCheckpoint:
+    """Trusted template callbacks provide the protected resource bindings.
+
+    capture_boundary(plan) is a context manager entered with SDK streams drained
+    and new writers fenced. candidate_scope(plan, material) reserves and
+    records the private mount/cgroup before launching the namespace keeper.
+    candidate_lookup(plan) and candidate_retire(plan) use that same reservation.
+    All callbacks are local to the protected template, never taken from JSON.
+    """
+
+    def __init__(self, paths, *, capability, capture_boundary, material_lookup,
+                 candidate_scope, candidate_lookup, candidate_retire):
+        self.paths = Path(paths)
+        private_directory(self.paths)
+        self.capability = capability
+        self.capture_boundary = capture_boundary
+        self.material_lookup = material_lookup
+        self.candidate_scope = candidate_scope
+        self.candidate_lookup = candidate_lookup
+        self.candidate_retire = candidate_retire
+
+    def available(self):
+        return bool(self.capability())
+
+    def execute(self, plan):
+        if plan.kind == "capture":
+            self._capture(plan)
+        else:
+            self._prepare(plan)
+
+    def _capture(self, plan):
+        # This profile has one original active upper. Its next upper must be
+        # reconciled by the protected template before another capture.
+        if any((slot / "upper").is_dir() for slot in self.paths.iterdir()):
+            raise ValueError("checkpoint source upper requires reconciliation")
+        self._capture_once(plan)
+
+    def _capture_once(self, plan):
+        slot = self.paths / plan.operation_id
+        with self.capture_boundary(plan) as source:
+            worker = source.worker
+            if (worker.pid_namespace != source.init.pid_namespace or not worker.current()
+                    or _pids(source.scope) != {worker.pid}
+                    or not _workspace_matches(source.init, source.merged)):
+                raise ValueError("unsupported workload scope")
+            process = Path("/proc") / str(worker.pid)
+            if (sum(1 for _ in (process / "task").iterdir()) != 1
+                    or (process / "task" / str(worker.pid) / "children").read_text().strip()
+                    or _state(worker.pid) not in ("R", "S")):
+                raise ValueError("unsupported workload activity")
+            slot.mkdir(mode=0o700)
+            # Upper/work must share a filesystem with the old upper. The
+            # protected template configures paths on the workspace backing disk.
+            for name in ("images", "logs", "upper", "work"):
+                (slot / name).mkdir(mode=0o700)
+            fd = os.pidfd_open(worker.pid)
+            try:
+                if not worker.current():
+                    raise ProcessLookupError("checkpoint workload changed")
+                signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                try:
+                    _wait(lambda: _state(worker.pid) == "T")
+                    if (not worker.current() or _pids(source.scope) != {worker.pid}
+                            or sum(1 for _ in (process / "task").iterdir()) != 1
+                            or (process / "task" / str(worker.pid) / "children").read_text().strip()
+                            or not _workspace_matches(worker, source.merged)):
+                        raise ValueError("checkpoint workload scope changed")
+                    _check_workload_files(process)
+                    values = next(row.split()[1:] for row in (process / "status").read_text().splitlines()
+                                  if row.startswith("NSpid:"))
+                    _criu(source.init, "dump", slot / "images", slot / "logs",
+                          "-t", int(values[-1]), "--leave-stopped")
+                    _delta_checkpoint(source.merged, source.lowers, slot / "upper", slot / "work")
+                    _sync_filesystem(source.upper)
+                    _sync_filesystem(slot / "images")
+                finally:
+                    signal.pidfd_send_signal(fd, signal.SIGCONT)
+            finally:
+                os.close(fd)
+        self._capture_receipt(slot, plan, source, worker)
+
+    def _capture_receipt(self, slot, plan, source, worker):
+        receipt = {"workspace": WORKSPACE, "process": asdict(worker),
+                   "checkpoint_id": plan.checkpoint_id, "images": str(slot / "images"),
+                   "file_layers": [str(path) for path in (source.upper, *source.lowers)]}
+        _write_receipt(slot, receipt)
+
+    def _prepare(self, plan):
+        material = self.material_lookup(plan)
+        if (material.checkpoint_id, material.sha256) != (plan.checkpoint_id, plan.material_sha256):
+            raise ValueError("checkpoint material binding mismatch")
+        candidate = self.candidate_scope(plan, material)
+        if not _workspace_matches(candidate.init, candidate.merged):
+            raise ValueError("candidate workspace mismatch")
+        slot = self.paths / plan.operation_id
+        slot.mkdir(mode=0o700)
+        _criu(candidate.init, "restore", material.images, slot, "--restore-detached",
+              "--leave-stopped", scope=candidate.scope)
+        receipt = self._candidate_receipt(plan, candidate)
+        if receipt is None:
+            raise OSError("CRIU candidate not present in its exact scope")
+        _write_receipt(slot, receipt)
+
+    def observe(self, plan):
+        receipt = _read_receipt(self.paths / plan.operation_id)
+        if receipt is None or plan.kind == "capture":
+            return receipt
+        candidate = self.candidate_lookup(plan)
+        observed = self._candidate_receipt(plan, candidate)
+        return observed if observed == receipt else None
+
+    @staticmethod
+    def _candidate_receipt(plan, candidate):
+        # A successful CRIU tool reply alone is insufficient. The retained
+        # scope must contain just the namespace keeper and one stopped worker.
+        if candidate is None or not _workspace_matches(candidate.init, candidate.merged):
+            return None
+        pids = _pids(candidate.scope)
+        if candidate.init.pid not in pids:
+            return None
+        workers = [Process.read(pid) for pid in pids - {candidate.init.pid}]
+        workers = [worker for worker in workers if worker.pid_namespace == candidate.init.pid_namespace]
+        if len(workers) != 1:
+            return None
+        worker, = workers
+        if _state(worker.pid) != "T" or not _workspace_matches(worker, candidate.merged):
+            return None
+        return {"workspace": WORKSPACE, "process": asdict(worker),
+                "material_sha256": plan.material_sha256}
+
+    def discard(self, plan):
+        # The template must kill the exact reserved cgroup, verify emptiness
+        # and remove the private mount before reporting success.
+        return self.candidate_retire(plan)
+
+
+def probe_workspace_tools(scratch):
+    """Run once at protected startup on the actual checkpoint backing filesystem."""
+    if os.uname().machine != "x86_64" or not hasattr(os, "pidfd_open"):
+        raise ValueError("unsupported checkpoint guest tools")
+    _run_tool([CRIU, "check", "--no-default-config"], timeout=DEADLINE)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Keep the exact probe tree on an inconclusive unmount. Automatic
+    # recursive deletion would otherwise traverse a still-mounted overlay.
+    scratch = Path(scratch)
+    private_directory(scratch)
+    slot = Path(tempfile.mkdtemp(prefix="delta-probe-", dir=scratch))
+    base, upper, work = (slot / name for name in ("base", "upper", "work"))
+    next_upper, next_work, root = (slot / name for name in ("next-upper", "next-work", "root"))
+    for path in (base, upper, work, next_upper, next_work, root):
+        path.mkdir(mode=0o700)
+    options = (f"lowerdir={base},upperdir={upper},workdir={work},"
+               "index=off,metacopy=off,redirect_dir=off")
+    _mount(libc, "overlay", root, "overlay", options=options)
+    try:
+        marker = root / "marker"
+        marker.write_bytes(b"before")
+        _delta_checkpoint(root, (base,), next_upper, next_work)
+        marker.write_bytes(b"after")
+        if (upper / "marker").read_bytes() != b"before" or marker.read_bytes() != b"after":
+            raise ValueError("DeltaFS did not preserve the previous file layer")
+    finally:
+        _checked(libc.umount2(os.fsencode(root), 0), "unmount DeltaFS probe")
+        # Only these scratch directories belong to this probe.
+        shutil.rmtree(slot)
+
+def serve_workspace_checkpoint(*, journal, runtime_id, generation, backend,
+                               max_plans, fanout=None):
+    """Run on the protected template's manager, after the boot bindings exist."""
+    from .checkpoint import CheckpointGuest
+    from .service import serve_vsock
+
+    with CheckpointGuest(journal, runtime_id, generation, backend, max_plans=max_plans) as owner:
+        serve_vsock(fanout, checkpoint=owner)

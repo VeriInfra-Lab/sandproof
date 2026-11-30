@@ -1,0 +1,161 @@
+import copy
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from tools.build_workspace_checkpoint_guest import LOCK, _manifest
+from tools.hot_fanout.checkpoint import CheckpointGuest
+from tools.hot_fanout.service import _dispatch
+
+SAMPLES = json.loads((Path(__file__).parent / "fixtures/checkpoint_guest_v1.json").read_bytes())
+
+
+class Effects:
+    def __init__(self):
+        self.executions = []
+        self.discards = []
+        self.effects = {}
+        self.lost_reply = False
+        self.cleanup_ready = True
+        self.ready = True
+
+    def available(self):
+        return self.ready
+
+    def execute(self, plan):
+        self.executions.append(plan.operation_id)
+        sample = next(case["reply"] for case in SAMPLES if case["request"].get("plan") == plan.wire())
+        self.effects[plan.operation_id] = sample["receipt"]
+        if self.lost_reply:
+            raise OSError("response lost after effect")
+
+    def observe(self, plan):
+        return self.effects.get(plan.operation_id)
+
+    def discard(self, plan):
+        self.discards.append(plan.operation_id)
+        if self.cleanup_ready:
+            self.effects.pop(plan.operation_id, None)
+        return self.cleanup_ready
+
+
+class CheckpointGuestTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.backend = Effects()
+
+    def owner(self, generation=9, max_plans=8):
+        return CheckpointGuest(self.state, "vm-c", generation, self.backend, max_plans=max_plans)
+
+    def test_wire_examples_and_legacy_dispatch(self):
+        class Legacy:
+            def probe(self):
+                return {"status": "checkpoint_ready"}
+
+        with self.owner() as owner:
+            for case in SAMPLES:
+                self.assertEqual(_dispatch(Legacy(), case["request"], owner), case["reply"])
+            self.assertEqual(_dispatch(Legacy(), {"operation": "probe"}, owner),
+                             {"status": "checkpoint_ready"})
+        self.assertEqual(self.backend.executions, ["op-save", "op-restore"])
+        self.assertEqual(self.backend.discards, ["op-restore"])
+
+    def test_same_plan_observes_lost_reply_after_reopen(self):
+        self.backend.lost_reply = True
+        prepare = SAMPLES[2]
+        with self.owner() as owner:
+            self.assertEqual(owner.dispatch(prepare["request"])["status"], "unknown")
+        with self.owner() as owner:
+            self.assertEqual(owner.dispatch(SAMPLES[3]["request"]), prepare["reply"])
+            self.assertEqual(owner.dispatch(prepare["request"]), prepare["reply"])
+        self.assertEqual(self.backend.executions, ["op-restore"])
+
+    def test_discard_fences_late_prepare_and_reports_unclean_scope(self):
+        self.backend.cleanup_ready = False
+        with self.owner() as owner:
+            self.assertEqual(owner.dispatch(SAMPLES[4]["request"])["status"], "unknown")
+            self.assertEqual(owner.dispatch(SAMPLES[2]["request"])["status"], "unknown")
+        self.backend.cleanup_ready = True
+        with self.owner() as owner:
+            self.assertEqual(owner.dispatch(SAMPLES[3]["request"]), SAMPLES[4]["reply"])
+            self.assertEqual(owner.dispatch(SAMPLES[2]["request"]), SAMPLES[4]["reply"])
+        self.assertEqual(self.backend.executions, [])
+
+    def test_wrong_runtime_version_target_and_changed_original_are_rejected(self):
+        with self.owner() as owner:
+            for field, value in (("runtime_id", "another-vm"), ("generation", True),
+                                 ("operation_id", "../op-restore")):
+                request = copy.deepcopy(SAMPLES[2]["request"])
+                request["plan"][field] = value
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    owner.dispatch(request)
+            request = copy.deepcopy(SAMPLES[2]["request"])
+            request["version"] = 2
+            with self.assertRaises(ValueError):
+                owner.dispatch(request)
+            self.assertEqual(self.backend.executions, [])
+            owner.dispatch(SAMPLES[2]["request"])
+            request = copy.deepcopy(SAMPLES[2]["request"])
+            request["plan"]["target"]["generation"] += 1
+            with self.assertRaises(ValueError):
+                owner.dispatch(request)
+        with self.assertRaises(ValueError):
+            self.owner(generation=10)
+
+    def test_absence_and_unavailable_are_distinct_from_success(self):
+        with self.owner() as owner:
+            self.assertEqual(owner.dispatch(SAMPLES[3]["request"])["status"], "unknown")
+            self.backend.ready = False
+            self.assertEqual(owner.dispatch(SAMPLES[0]["request"])["status"], "unavailable")
+            self.assertEqual(owner.dispatch(SAMPLES[2]["request"])["status"], "unavailable")
+            self.backend.ready = True
+            self.assertEqual(owner.dispatch(SAMPLES[2]["request"]), SAMPLES[2]["reply"])
+
+    def test_distinct_plan_cannot_reuse_candidate_and_cleanup_keeps_history_slot(self):
+        request = copy.deepcopy(SAMPLES[2]["request"])
+        request["plan"]["operation_id"] = "replacement"
+        with self.owner(max_plans=1) as owner:
+            owner.dispatch(SAMPLES[4]["request"])
+            with self.assertRaises(ValueError):
+                owner.dispatch(request)
+            request["plan"]["candidate_id"] = "other-candidate"
+            with self.assertRaises(ValueError):
+                owner.dispatch(request)
+        self.assertEqual(self.backend.executions, [])
+
+
+class CheckpointGuestInventoryTests(unittest.TestCase):
+    def test_inventory_requires_pinned_binary_and_exact_library_allowlist(self):
+        lock = json.loads(LOCK.read_bytes())
+        entries = {
+            name: {"bytes": 1, "sha256": sha256}
+            for name, sha256 in (
+                ("rootfs.ext4", lock["envd"]["base_image_sha256"]),
+                ("kernel", lock["deltafs"]["pilot_kernel_sha256"]),
+                ("criu-real", lock["criu"]["pilot_binary_sha256"]),
+                ("loader", "1" * 64),
+                ("libnet.so.1", "2" * 64),
+            )
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            assets = Path(temporary)
+
+            def digest():
+                data = json.dumps(entries).encode()
+                (assets / "inputs.json").write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+
+            self.assertEqual(_manifest(assets, digest(), lock), entries)
+            with self.assertRaises(ValueError):
+                _manifest(assets, "3" * 64, lock)
+            entries["../libnet.so.1"] = entries.pop("libnet.so.1")
+            with self.assertRaises(ValueError):
+                _manifest(assets, digest(), lock)
+            entries["libnet.so.1"] = entries.pop("../libnet.so.1")
+            entries["criu-real"]["sha256"] = "4" * 64
+            with self.assertRaises(ValueError):
+                _manifest(assets, digest(), lock)
