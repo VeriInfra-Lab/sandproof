@@ -240,13 +240,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         dispatch: &SaveDispatch,
         root: &Path,
-        validation_template: sandproof_protocol::lifecycle::ContentDigest,
     ) -> Result<Option<HostCheckpointMaterialPlan>, ApplicationError> {
         if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
             return Err(ApplicationError::Conflict);
         }
         self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
-            require_validation_template(journal, dispatch, validation_template)?;
             journal
                 .checkpoint_capture_plan(root, &dispatch.intent)
                 .map_err(map_journal)

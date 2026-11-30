@@ -1097,7 +1097,7 @@ mod checkpoint_save {
                 dispatch,
                 root,
                 true,
-                digest,
+                ContentDigest::from_sha256([2; 32]),
                 |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
                     panic!("adoption observation must not prepare a guest")
                 },

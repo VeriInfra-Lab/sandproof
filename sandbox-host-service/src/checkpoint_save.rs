@@ -62,9 +62,9 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) -> Result<Option<SaveAdoption>, ApplicationError> {
         let permit = self.work_permit(observe)?;
         self.execute_blocking(permit, move |app| {
+            // A sealed original plan may be reconciled after its source retires.
             if observe
-                && let Some(plan) =
-                    app.checkpoint_capture_plan(&context, &dispatch, &root, validation_template)?
+                && let Some(plan) = app.checkpoint_capture_plan(&context, &dispatch, &root)?
             {
                 let status = app.reconcile_checkpoint_materials(&context, &root, &plan)?;
                 return match status {
