@@ -1,0 +1,108 @@
+import RecoveredSandboxLookup
+import RecoveredWorldView
+import RecoveredQuestionCase
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox
+open sandbox_controller_core
+open SandboxModel.Foundations
+
+/-- Byte-identical World::sandbox_record body on the very same generated World as history.
+    WitnessSupport.get_agrees already ties the generic Store::get to the checked original loop. -/
+theorem source_sandbox_contents (w : SourceOrigin.World) (key : ids.SandboxId) :
+    model.World.sandbox_record w key = .ok (tableLookup key w.sandboxes.entries.val) := by
+  unfold model.World.sandbox_record
+  rw [SourceOrigin.WitnessSupport.get_agrees]
+  exact SandboxModel.Foundations.LoopCallbacks.original_get_refines
+    ids.SandboxId.Insts.CoreCmpPartialEqSandboxId (by intro a b; rfl) _ key
+
+theorem same_query (raw : CaptureCallerRust.sandbox_controller_core.model.World) (w : SourceOrigin.World)
+    (key : ids.SandboxId) (agree : SameSandboxRows raw w) :
+    (do let row ← CaptureCallerRust.sandbox_controller_core.model.World.sandbox_record raw key; .ok (row.map fields)) =
+    (do let row ← model.World.sandbox_record w key; .ok (row.map expectedFields)) := by
+  rw [source_sandbox_contents]
+  simp only [bind_tc_ok]
+  exact lookup_policies raw w key agree
+
+/-- The existing actual recovered-identity witness has no sandbox entry. -/
+theorem history_without_sandbox :
+    let w := RecoveredQuestion.Case.world
+    let i := SourceOrigin.Historical.Case.identity
+    SourceOrigin.history w SourceOrigin.Historical.Case.binding SourceOrigin.Historical.Case.snapshot = .ok (some i) ∧
+      model.World.sandbox_record w i.key.sandbox = .ok none := by
+  exact ⟨RecoveredQuestion.Case.recovered, (source_sandbox_contents _ _).trans (by rfl)⟩
+
+/-- The successful decoded history observation reads plans, operations and effects. -/
+theorem history_with_sandboxes (w : SourceOrigin.World) (rows : store.Store ids.SandboxId model.SandboxRecord)
+    (b : SourceOrigin.Historical.Binding) (v : SourceOrigin.Native) (i : SourceOrigin.Identity) :
+    SourceOrigin.history {w with sandboxes := rows} b v = .ok (some i) ↔
+      SourceOrigin.history w b v = .ok (some i) := by
+  rw [SourceOrigin.Historical.success_iff, SourceOrigin.Historical.success_iff]
+  rfl
+
+def oneSandbox (row : model.SandboxRecord) : SourceOrigin.World :=
+  { RecoveredQuestion.Case.world with sandboxes :=
+      ⟨SourceOrigin.Values.singleton (SourceOrigin.Historical.Case.identity.key.sandbox, row)⟩ }
+
+theorem history_with_one_sandbox (row : model.SandboxRecord) :
+    let w := oneSandbox row
+    let i := SourceOrigin.Historical.Case.identity
+    SourceOrigin.history w SourceOrigin.Historical.Case.binding SourceOrigin.Historical.Case.snapshot = .ok (some i) ∧
+      model.World.sandbox_record w i.key.sandbox = .ok (some row) := by
+  refine ⟨(history_with_sandboxes _ _ _ _ _).mpr RecoveredQuestion.Case.recovered, ?_⟩
+  rw [source_sandbox_contents]
+  simp [oneSandbox, SourceOrigin.Values.singleton, tableLookup]
+
+open SandproofUnloadContinuedReady RecordSelect
+variable (base : Representations)
+local notation "Q" => RecoveredQuestion.questionReps base
+local notation "R" => reps (recordReps Q)
+local notation "Ctor" => SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+
+/-- Composition of the two actual value providers on the recovered World.
+    Returning none here denotes an absent sandbox at the lookup boundary. -/
+theorem constructor_after_lookup (w : SourceOrigin.World) (b : SourceOrigin.Historical.Binding)
+    (v : SourceOrigin.Native) (id : SourceOrigin.Identity) (s : @Sources R) (row : @Row R)
+    (recovered : SourceOrigin.history w b v = .ok (some id)) (first : RecoveredRecord.First Q id s row) :
+    letI : Representations := R
+    ∃ plan hand saved captured,
+      model.World.operation_plan w id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ row.capture = some captured ∧
+      (do let box ← model.World.sandbox_record w id.key.sandbox
+          match box with
+          | none => .ok none
+          | some sandbox =>
+            let question ← Ctor (RecoveredQuestion.identity id.key plan.epoch plan.generation saved.vm)
+              captured.full (RecoveredQuestion.requirement base row) (RecoveredQuestion.receipt saved.end_receipt)
+              (RecoveredQuestion.policy sandbox.policy) ⟨sandbox.file_policy.digest⟩
+            .ok (some question)) =
+        .ok ((tableLookup id.key.sandbox w.sandboxes.entries.val).map fun sandbox =>
+          (⟨RecoveredQuestion.identity id.key id.epoch id.generation id.vm, captured.full,
+            RecoveredQuestion.requirement base row, RecoveredQuestion.receipt saved.end_receipt,
+            RecoveredQuestion.policy sandbox.policy, ⟨sandbox.file_policy.digest⟩⟩ : SourceEndAccessorModel.Question)) := by
+  letI : Representations := R
+  obtain ⟨key, plan, hand, saved, rkey, lookup, cap, cont, k, ep, gen, vm⟩ :=
+    RecoveredRecord.retained_plan Q w b v id s row recovered first
+  subst key
+  cases retained : row.capture with
+  | none =>
+    rw [RecordKey.projection] at rkey
+    simp [RecordKey.fields, retained] at rkey
+  | some captured =>
+    refine ⟨plan, hand, saved, captured, lookup, cap, cont, rfl, ?_⟩
+    rw [source_sandbox_contents]
+    simp only [bind_tc_ok]
+    cases tableLookup id.key.sandbox w.sandboxes.entries.val with
+    | none => rfl
+    | some sandbox =>
+      have make := RecoveredQuestion.of_constructor base Ctor SourceEndAccessorProof.constructor_complete_contract
+        w b v id s row id.key plan hand saved captured sandbox recovered first rkey lookup cap cont retained
+      simp only [make, bind_tc_ok, Option.map_some]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.source_sandbox_contents
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.same_query
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.history_without_sandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.history_with_sandboxes
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.history_with_one_sandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.constructor_after_lookup

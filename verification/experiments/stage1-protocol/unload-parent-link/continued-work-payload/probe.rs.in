@@ -1,0 +1,93 @@
+#[test]
+fn proof_read_recovered_payload() {
+    let db = std::path::PathBuf::from(std::env::var_os("SANDPROOF_RECORD_PLAN_DB").unwrap());
+    let journal = v3::open(&db.join("journal"));
+    let world = journal.world().unwrap();
+    let rows = journal.lifecycle_source_work(&v3::config().node).unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected a single source")
+    };
+    let capture = row.capture.as_ref().unwrap();
+    assert!(capture.worker.is_none());
+    assert_eq!(
+        full::proof_work_key(row),
+        Some(core::OperationKey {
+            sandbox: row.source_sandbox(),
+            operation: capture.operation,
+        })
+    );
+    let mut missing = row.clone();
+    missing.capture = None;
+    assert_eq!(full::proof_work_key(&missing), None);
+    assert_eq!(missing.full_capture(), None);
+    full::proof_take_work_constructions();
+    assert!(matches!(
+        full::proof_recovered_work(&missing, &world),
+        Ok(None)
+    ));
+    assert_eq!(full::proof_take_work_constructions(), 0);
+    full::validate_record(row, &world).unwrap();
+    let plan = world
+        .operation_plan(full::proof_work_key(row).unwrap())
+        .unwrap();
+    let saved = plan.capture.unwrap().original_continuation().unwrap();
+    assert_ne!(
+        saved.end_receipt.work_binding,
+        saved.end_receipt.end_binding
+    );
+    assert_eq!(
+        row.capture_work_end_receipt().unwrap(),
+        Some(saved.end_receipt)
+    );
+    assert_eq!(row.work.anchor.native.current_vm, Some(saved.vm));
+    let sandbox = world.sandbox_record(plan.key.sandbox).unwrap();
+    let absent = world.proof_without_recovered_sandbox(plan.key.sandbox);
+    assert!(absent.sandbox_record(plan.key.sandbox).is_none());
+    assert_eq!(absent.operation_plan(plan.key), Some(plan));
+    full::validate_record(row, &absent).unwrap();
+    assert!(matches!(
+        full::proof_recovered_work(row, &absent),
+        Err(JournalError::CorruptStore)
+    ));
+    assert_eq!(full::proof_take_work_constructions(), 0);
+    let same_full = row.full_capture() == Some(&capture.full);
+    let result = full::proof_recovered_work(row, &world);
+    let constructions = full::proof_take_work_constructions();
+    let status = match result {
+        Ok(Some(question)) => {
+            assert_eq!(question.identity().key, plan.key);
+            assert_eq!(question.identity().epoch, plan.epoch);
+            assert_eq!(question.identity().generation, plan.generation);
+            assert_eq!(question.identity().vm, saved.vm);
+            assert_eq!(question.full(), &capture.full);
+            assert_eq!(question.source(), row.work.requirement());
+            let got = question.end_receipt();
+            assert_eq!(got.end, saved.end_receipt.end);
+            assert_eq!(
+                (
+                    got.work_binding == saved.end_receipt.work_binding,
+                    got.work_binding == saved.end_receipt.end_binding,
+                    got.end_binding == saved.end_receipt.end_binding,
+                    got.end_binding == saved.end_receipt.work_binding
+                ),
+                (true, false, true, false),
+                "the recovered question must preserve both receipt bindings"
+            );
+            assert_eq!(question.network_policy(), &sandbox.policy);
+            assert_eq!(constructions, 1);
+            assert_eq!(
+                question.file_policy().digest.value(),
+                sandbox.file_policy.digest.value(),
+                "the recovered question must use the selected sandbox file policy"
+            );
+            "question"
+        }
+        Err(JournalError::CorruptStore) => "CorruptStore",
+        other => panic!("unexpected work outcome: {other:?}"),
+    };
+    assert_eq!(
+        (same_full, status, constructions),
+        (true, "question", 1),
+        "key and Full come from the same retained capture"
+    );
+}

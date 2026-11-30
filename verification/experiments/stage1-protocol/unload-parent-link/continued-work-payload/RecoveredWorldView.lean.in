@@ -1,0 +1,7 @@
+import SandproofSourceOrigin.Funs
+
+open Aeneas Aeneas.Std
+namespace SandproofSourceOriginRust.sandbox_controller_core
+-- INSERT WORLD SANDBOX ACCESSOR
+
+end SandproofSourceOriginRust.sandbox_controller_core
