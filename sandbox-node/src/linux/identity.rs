@@ -36,6 +36,10 @@ impl LinuxWorker {
         let secret = self.secret_for_vm(sandbox, vm)?;
         let observed = self.observation_config(sandbox, vm, secret.template.as_ref())?;
         Ok(RuntimeConfig {
+            workcheckpoint_legacy_mmio: super::credentials::workcheckpoint_legacy_mmio(
+                secret.hot_fanout.as_ref(),
+                secret.template.as_ref(),
+            )?,
             guest_instance_id: observed.guest_instance_id,
             console_policy: observed.console_policy,
             jailer: observed.jailer,

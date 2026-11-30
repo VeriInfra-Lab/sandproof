@@ -67,7 +67,7 @@ struct Vsock {
 impl BootPlan {
     pub(super) fn for_runtime(config: &RuntimeConfig) -> Self {
         let networked = config.access_token_hash.is_some();
-        Self {
+        let mut plan = Self {
             machine: Machine {
                 vcpu_count: config.vcpu_count,
                 mem_size_mib: config.memory_mib,
@@ -92,16 +92,25 @@ impl BootPlan {
                 network_interfaces: vec!["eth0".into()],
             }),
             vsock: None,
+        };
+        if config.workcheckpoint_legacy_mmio {
+            plan.boot.boot_args.push_str(" acpi=off");
+            plan.enable_hot_fanout();
         }
+        plan
     }
 
     pub(super) fn for_hot_fanout(config: &RuntimeConfig) -> Self {
         let mut plan = Self::for_runtime(config);
-        plan.vsock = Some(Vsock {
+        plan.enable_hot_fanout();
+        plan
+    }
+
+    fn enable_hot_fanout(&mut self) {
+        self.vsock = Some(Vsock {
             guest_cid: 3,
             uds_path: format!("/{HOT_FANOUT_VSOCK}"),
         });
-        plan
     }
 
     pub(super) fn has_checkpoint_device(&self) -> bool {
