@@ -439,11 +439,15 @@ impl SharedBusinessAuthority {
         {
             return Err(PortError::Conflict);
         }
-        current
+        let ledger = current
             .metadata
             .branch_batches
             .as_ref()
-            .ok_or(PortError::Conflict)?
+            .ok_or(PortError::Conflict)?;
+        if let Some(row) = ledger.frozen_unload(unload) {
+            return Ok(row.snapshot.clone());
+        }
+        ledger
             .observe_branch_snapshot(unload, source_incarnation)
             .map_err(port_error)
     }
@@ -459,48 +463,8 @@ impl SharedBusinessAuthority {
         resume: &AcceptedLifecycleIntent,
         now_ms: u64,
     ) -> Result<BranchResumeSelection, PortError> {
-        let target = snapshot
-            .resume_incarnation(resume)
-            .ok_or(PortError::Conflict)?;
-        let LifecycleOperation::Resume {
-            manifest_digest, ..
-        } = resume.request.operation
-        else {
-            return Err(PortError::Conflict);
-        };
-        let binding = &resume.request.binding;
-        let current = self.snapshot()?;
-        let parent = current
-            .center
-            .lifecycle_session(&binding.key.owner, &binding.session)
-            .ok_or(PortError::NotFound)?;
-        if parent.phase() != sandproof_center_core::SessionPhase::Resuming
-            || parent
-                .operations()
-                .last()
-                .is_none_or(|row| row.intent() != resume)
-        {
-            return Err(PortError::Conflict);
-        }
-        let facts = parent
-            .operations()
-            .iter()
-            .find(|row| row.intent() == snapshot.unload())
-            .and_then(|row| row.unloaded())
-            .and_then(|observation| observation.outcome.unloaded())
-            .filter(|facts| facts.manifest_digest == manifest_digest)
-            .ok_or(PortError::Conflict)?;
-        if now_ms < facts.started_at_ms || !current.center.node_is_reachable(&binding.node, now_ms)
-        {
-            return Err(PortError::Conflict);
-        }
-        current
-            .metadata
-            .branch_batches
-            .as_ref()
-            .ok_or(PortError::Conflict)?
-            .select_resumed_branches(snapshot, target, now_ms < facts.end_at_ms)
-            .map_err(port_error)
+        super::branch_restore::select_branches(&self.snapshot()?, snapshot, resume, now_ms)
+            .map_err(|error| authority_error(error.into()))
     }
 
     fn change_branch_batch(
@@ -516,12 +480,15 @@ impl SharedBusinessAuthority {
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let record = next
+                let batches = next
                     .metadata
                     .branch_batches
                     .as_mut()
-                    .and_then(|ledger| ledger.find_mut(operation))
                     .ok_or(DecisionError::NotFound)?;
+                if batches.shields_frozen_batch(operation) {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let record = batches.find_mut(operation).ok_or(DecisionError::NotFound)?;
                 change(current, record).map_err(to_authority)?;
                 Ok((next, ()))
             })
@@ -667,7 +634,7 @@ pub(super) fn live_incarnation(
     }
 }
 
-fn map_error(error: BatchError) -> DecisionError {
+pub(super) fn map_error(error: BatchError) -> DecisionError {
     match error {
         BatchError::Capacity => DecisionError::Capacity,
         BatchError::InvalidTargets => DecisionError::Invalid,

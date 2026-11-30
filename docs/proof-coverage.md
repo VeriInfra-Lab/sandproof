@@ -370,6 +370,13 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
 当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
 
+#1187 的中心整机发布候选把原 Unload 冻结名单、宿主捕获回执和原 Resume 发布写进
+已有 Redis 包络。[整机发布事务](../sandbox-center-service/src/business/authority/branch_restore.rs)
+在同一 CAS 重查寿命、原捕获和活动分支，同时提交目标代、撤销成员的退额与新路由。
+普通观察走同一围栏。原 Unload/Resume 部分合同和历史冻结范围继续按登记版本使用。
+原批次名单表示、Redis/宿主分布式对应与新 VMM 的实际回执生产者仍需联验；
+中心定向回归使用真实 Redis 与受控的宿主回执，继承的 Lean 页不证明这个新增事务。
+
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`
 身份按明确影响核对复用，不称七场都在 b81 重跑。续期组合另有真实 Redis 正反回归。

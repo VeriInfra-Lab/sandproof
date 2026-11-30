@@ -1,6 +1,6 @@
 use super::{
     ControllerJournal, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, Saved,
-    WorldTransaction, bound_root, digest, files, load,
+    WorldTransaction, bound_root, files, load,
 };
 use crate::{
     CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,

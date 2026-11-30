@@ -7,6 +7,15 @@
 mod engine;
 #[path = "branch_parent_exit/support.rs"]
 mod support;
+#[path = "branch_parent_exit/whole_machine.rs"]
+mod whole_machine;
+
+#[allow(
+    dead_code,
+    reason = "only the exact Redis CAS write-loss arm is needed"
+)]
+#[path = "../../sandbox-center-store/tests/support/reply_loss.rs"]
+mod reply_loss;
 
 use sandproof_api::PortError;
 use sandproof_center_service::{AuthorityPort, LifecyclePolicy, business::SharedBusinessAuthority};

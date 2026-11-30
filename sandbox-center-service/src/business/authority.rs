@@ -22,6 +22,7 @@ use sandproof_protocol::lifecycle::{
 };
 use sandproof_protocol::{ResourceId, SandboxId, TenantId, internal::NodeIdentity};
 use std::sync::{Arc, Mutex};
+mod branch_restore;
 mod branching;
 mod checkpoint;
 mod lifecycle;
@@ -542,10 +543,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         &mut self,
         observation: &sandproof_protocol::lifecycle::ResumeObservation,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .accept_lifecycle_resume_observation(observation)
+        self.commit_resume_observation(observation)
     }
     fn accept_lifecycle_create_refusal(
         &mut self,
@@ -573,10 +571,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         observation: &sandproof_protocol::lifecycle::UnloadObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .accept_lifecycle_unload_observation(observation, now_ms)
+        self.commit_unload_observation(observation, now_ms)
     }
     fn accept_lifecycle_terminal_observation(
         &mut self,

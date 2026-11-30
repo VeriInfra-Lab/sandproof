@@ -1,6 +1,8 @@
 //! Decisions for one training batch. Persist transitions in the center authority
 //! before dispatch or publication. Guest observations require trusted transport
 //! and a current parent check at the caller.
+mod frozen;
+pub(crate) use frozen::FrozenBranches;
 use sandproof_controller_service::application::branching::{
     BranchAccessSelector, BranchBatchIdentity, BranchControlAction, BranchRelayPort,
     BranchResumeSelection, BranchSnapshot, BranchSnapshotMember, BranchStartFailure, BranchTarget,
@@ -324,6 +326,8 @@ pub(crate) struct BranchBatchLedger {
     limits: BranchBatchLimits,
     templates: Vec<ResourceId>,
     batches: Vec<BranchBatchRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frozen: Vec<FrozenBranches>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,8 +371,15 @@ impl BranchBatchLedger {
     }
 
     pub(crate) fn required_bytes(&self) -> usize {
-        usize::from(self.limits.max_batches)
-            .saturating_mul(usize::from(self.limits.max_branches_per_vm) * 384 + 2048)
+        let max_members = usize::from(self.limits.max_branches_per_vm);
+        let branch_records =
+            usize::from(self.limits.max_batches).saturating_mul(max_members * 384 + 2048);
+        // Charge room for the full frozen membership at the acceptance CAS.
+        branch_records.saturating_add(
+            self.frozen
+                .len()
+                .saturating_mul(max_members * 1024 + 8 * 1024),
+        )
     }
 
     pub(crate) fn new(
@@ -382,6 +393,7 @@ impl BranchBatchLedger {
             limits,
             templates,
             batches: Vec::new(),
+            frozen: Vec::new(),
         })
     }
 
@@ -469,7 +481,10 @@ impl BranchBatchLedger {
     /// unresolved work and current-window result independent of record age.
     pub(crate) fn retire_closed(&mut self, is_closed: impl Fn(&OperationKey) -> bool) {
         self.batches.retain(|batch| {
-            batch.parent_exit.is_some() || batch.reserved() != 0 || !is_closed(&batch.operation)
+            batch.parent_exit.is_some()
+                || batch.reserved() != 0
+                || self.frozen.iter().any(|row| row.holds(&batch.operation))
+                || !is_closed(&batch.operation)
         });
     }
 
@@ -540,6 +555,12 @@ impl BranchBatchLedger {
     }
 
     pub(crate) fn retire_cleaned_parents(&mut self, center: &sandproof_center_core::CenterState) {
+        self.frozen.retain(|row| {
+            let binding = &row.snapshot.unload().request.binding;
+            center
+                .lifecycle_session(&binding.key.owner, &binding.session)
+                .is_some_and(|parent| !parent.released())
+        });
         for batch in &mut self.batches {
             if (batch.reserved() != 0 || batch.parent_exit.is_some())
                 && center
@@ -654,7 +675,7 @@ impl BranchBatchLedger {
     pub(crate) fn active_routes(&self) -> Vec<BranchAccessSelector> {
         let mut routes = Vec::new();
         for batch in &self.batches {
-            if batch.parent_exit.is_some() {
+            if batch.parent_exit.is_some() || self.shields_frozen_batch(&batch.operation) {
                 continue;
             }
             let State::Ready { branches } = &batch.state else {
@@ -680,6 +701,15 @@ impl BranchBatchLedger {
         self.limits.is_valid()
             && valid_templates(&self.templates)
             && self.batches.len() <= usize::from(self.limits.max_batches)
+            && self.frozen.len() <= usize::from(self.limits.max_batches)
+            && self.frozen.iter().enumerate().all(|(index, row)| {
+                let binding = &row.snapshot.unload().request.binding;
+                row.valid()
+                    && row.snapshot.members().len() <= usize::from(self.limits.max_branches_per_vm)
+                    && self.frozen[..index]
+                        .iter()
+                        .all(|earlier| !earlier.owns(&binding.key.owner, &binding.session))
+            })
             && self.batches.iter().enumerate().all(|(index, batch)| {
                 batch.is_valid()
                     && batch

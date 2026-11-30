@@ -605,8 +605,7 @@ fn adopted_material_allows_unload_after_exact_pending_reader_is_settled() {
 #[test]
 fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
     use crate::controller::checkpoint_material::{
-        CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetirement,
-        CheckpointMaterialWork,
+        CheckpointMaterialBinding, CheckpointMaterialWork,
     };
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("db");
@@ -638,13 +637,13 @@ fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
     journal
         .with_checkpoint_reader(&root, &reader, |_| Ok(()))
         .unwrap();
-    let retirement = CheckpointMaterialRetirement {
+    let retirement = crate::CheckpointMaterialRetirement {
         saving_operation: plan.operation,
         host: plan.source.node,
         checkpoint: plan.checkpoint,
         manifest: saved.manifest_sha256,
         adoption: saved.digest().unwrap(),
-        cutoff: CheckpointMaterialCutoff::Expired {
+        cutoff: crate::CheckpointMaterialCutoff::Expired {
             at_ms: NOW.unsigned_abs(),
         },
     };
