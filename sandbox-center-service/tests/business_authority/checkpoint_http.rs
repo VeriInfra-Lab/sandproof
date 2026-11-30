@@ -18,6 +18,10 @@ impl Clock for FixedClock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original HTTP operation is observed through Redis acceptance and adoption"
+)]
 async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoption() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
