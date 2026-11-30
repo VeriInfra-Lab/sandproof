@@ -1,0 +1,82 @@
+import WorkParentSpec
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase
+
+abbrev id := SourceOrigin.Historical.Case.identity
+abbrev saved := RecoveredQuestion.Case.saved
+abbrev plan := RecoveredQuestion.Case.plan
+abbrev hand := RecoveredQuestion.Case.hand
+abbrev captured := RecoveredQuestion.Case.captured
+
+variable (base : Base)
+abbrev row (seed : Row base) : Row base :=
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  let r := RecoveredQuestion.Case.row base seed
+  {r with work := {r.work with anchor := {(r).work.anchor with native :=
+    {(r).work.anchor.native with current_vm := some saved.vm}}}}
+
+def compare : core.cmp.PartialEq ReceiptGuard.Saved ReceiptGuard.Saved where
+  eq a b := CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq
+    (ReceiptGuard.castReceipt (RecoveredQuestion.receipt a)) (ReceiptGuard.castReceipt (RecoveredQuestion.receipt b))
+  ne a b := ReceiptGuard.different a (RecoveredQuestion.receipt b)
+
+theorem compares_self : compare.eq saved.end_receipt saved.end_receipt = .ok true := by
+  simp [compare, EndComparison.receipt_eq]
+
+def transport (q : Req base) : SourceEndAccessorModel.Requirement :=
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  ⟨q.work_binding, q.node, q.host_bootstrap, ⟨RecoveredQuestion.resourceKind q.resource.kind, q.resource.id⟩,
+    ⟨q.source.pid, q.source.start_time_ticks, q.source.boot_id⟩, q.limits⟩
+
+/-- Supply successful earlier observations. The last port is the original request constructor
+    with the complete value conversions used in the recovered-question contract. -/
+def calls : Later base :=
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  { dispatchSaved := applySaved
+    onOriginal := fun _ => rfl
+    validate := fun _ _ => .ok (.Ok ())
+    receipt := fun _ => .ok (.Ok (some saved.end_receipt))
+    compareReceipt := compare
+    requirement := fun work => .ok work.requirement
+    cloneRequirement := Result.ok
+    cloneNetwork := Result.ok
+    construct := fun i full q e policy file =>
+      SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+        (RecoveredQuestion.identity i.key i.epoch i.generation i.vm) full (transport base q)
+        (RecoveredQuestion.receipt e) (RecoveredQuestion.policy policy) ⟨file.digest⟩ }
+
+theorem picked (seed : Row base) : keyOf base (row base seed) = .ok (some id.key) :=
+  (RecordKey.projection (RecoveredQuestion.questionReps base) (row base seed)).trans (by rfl)
+
+theorem full_read (seed : Row base) : fullOf base (row base seed) = .ok (some captured.full) :=
+  (RetainedFull.reads_selected_full (RecoveredQuestion.questionReps base) (row base seed)).trans (by rfl)
+
+theorem plan_read (box : RecoveredQuestion.OriginSandbox) :
+    planAt (RecoveredSandbox.oneSandbox box) id.key = .ok (some plan) := by
+  unfold planAt
+  rw [SourceOrigin.WitnessSupport.plan_contents]
+  rfl
+
+variable (seed : Row base) (box : RecoveredQuestion.OriginSandbox)
+local notation "r" => row base seed
+local notation "w" => RecoveredSandbox.oneSandbox box
+
+def answer (k : Key) : Question :=
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  ⟨RecoveredQuestion.identity k plan.epoch plan.generation saved.vm, captured.full,
+    transport base (row base seed).work.requirement, RecoveredQuestion.receipt saved.end_receipt,
+    RecoveredQuestion.policy box.policy, ⟨box.file_policy.digest⟩⟩
+
+theorem expected (run : Run base) (provides : ConstructorCall base run) :
+    run (calls base) r w = .ok (.Ok (some (answer base seed box id.key))) := by
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  have made := provides (calls base) r w id.key plan hand saved saved.end_receipt box captured.full
+    (r).work.requirement (r).work.requirement box.policy (picked base seed) (plan_read box)
+    rfl rfl rfl rfl compares_self rfl (RecoveredSandbox.history_with_one_sandbox box).2
+    (full_read base seed) rfl rfl rfl
+  simpa only [calls, SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source,
+    bind_tc_ok, answer] using made
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.LocalCase.expected

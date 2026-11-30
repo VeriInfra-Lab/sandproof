@@ -1,0 +1,45 @@
+import RecoveredWorkPorts
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+
+abbrev Key := RecordKey.OriginKey
+abbrev Plan := SandproofSourceOriginRust.sandbox_controller_core.model.OperationPlan
+abbrev planAt := SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan
+abbrev keyOf (base : Base) := RecordKeyActual.key (RecoveredQuestion.questionReps base)
+
+variable (base : Base)
+local notation "Root" => Row base → SourceOrigin.World → Reply (Option Question)
+
+/-- These four exits are determined before validation, the receipt getter and construction. -/
+def Prefix (run : Later base → Root) : Prop :=
+  ∀ (late : Later base) (row : Row base) world,
+    (keyOf base row = .ok none → run late row world = .ok (.Ok none)) ∧
+    (∀ key, keyOf base row = .ok (some key) →
+      (planAt world key = .ok none → run late row world = .ok (.Err .CorruptStore)) ∧
+      (∀ plan, planAt world key = .ok (some plan) →
+        (plan.capture = none → run late row world = .ok (.Ok none)) ∧
+        (∀ hand, plan.capture = some hand → hand.original_continuation = none →
+          run late row world = .ok (.Ok none))))
+
+abbrev sandboxAt := SandproofSourceOriginRust.sandbox_controller_core.model.World.sandbox_record
+abbrev fullOf (base : Base) := RetainedFullActual.read (RecoveredQuestion.questionReps base)
+abbrev Run (base : Base) := Later base → Row base → SourceOrigin.World → Reply (Option Question)
+
+/-- When the preceding calls succeed, the parent passes precisely these arguments to its constructor.
+    The constructor and its result, including interpreter failure or divergence, stay arbitrary. -/
+def ConstructorCall (base : Base) (run : Run base) : Prop :=
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  ∀ (late : Later base) (row : Row base) world key plan hand saved observed box full req copy net,
+    keyOf base row = .ok (some key) → planAt world key = .ok (some plan) →
+    plan.capture = some hand → hand.original_continuation = some saved →
+    late.validate row world = .ok (.Ok ()) → late.receipt row = .ok (.Ok (some observed)) →
+    late.compareReceipt.eq saved.end_receipt observed = .ok true →
+    row.work.anchor.native.current_vm = some saved.vm → sandboxAt world key.sandbox = .ok (some box) →
+    fullOf base row = .ok (some full) → late.requirement row.work = .ok req →
+    late.cloneRequirement req = .ok copy → late.cloneNetwork box.policy = .ok net →
+    run late row world = (do
+      let answer ← late.construct ⟨key, plan.epoch, plan.generation, saved.vm⟩ full copy observed net box.file_policy
+      .ok (.Ok (some answer)))
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
