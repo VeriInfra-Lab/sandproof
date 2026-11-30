@@ -296,6 +296,7 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         compute: driver.compute,
         node: config.inbox.node.clone(),
         retention_slots: config.inbox.max_sessions,
+        native_namespace: config.native.namespace.clone(),
         checkpoint_save: config.checkpoint_save,
         checkpoint_preparation: config.checkpoint_preparation,
     };

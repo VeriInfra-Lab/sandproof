@@ -26,7 +26,9 @@ use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{Acceptance, Action, Failure, ForkSource, Request, TargetExecution, TargetId},
     internal::NodeIdentity,
-    lifecycle::{ContentDigest, CreateParameters, LifecycleAccessIdentity, LifecycleOperation},
+    lifecycle::{
+        ContentDigest, CreateParameters, LifecycleAccessIdentity, LifecycleOperation, OperationKey,
+    },
 };
 
 /// Only a protected provisioner supplies the VM shape, template and trust
@@ -56,7 +58,10 @@ impl SharedBusinessAuthority {
     ) -> Result<CheckpointPlan, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
-        current.metadata.checkpoints.as_ref()
+        current
+            .metadata
+            .checkpoints
+            .as_ref()
             .and_then(|ledger| ledger.find(operation))
             .map(crate::checkpoint::Record::plan)
             .filter(|plan| plan.historical.is_some())
@@ -292,19 +297,27 @@ impl SharedBusinessAuthority {
         if host != &plan.host {
             return Err(PortError::Conflict);
         }
-        let reader = reader.map(|receipt| {
-            if &receipt.node != host || receipt.operation != plan.operation
-                || !matches!(observation, HistoricalForkObservation::Routed(_)) {
-                return Err(PortError::Conflict);
-            }
-            Ok(crate::checkpoint::ReaderRelease {
-                operation: receipt.operation.clone(),
-                checkpoint: receipt.checkpoint.as_str().try_into().map_err(|_| PortError::Invalid)?,
-                adoption: receipt.adoption,
-                manifest: Some(receipt.manifest),
-                evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
+        let reader = reader
+            .map(|receipt| {
+                if &receipt.node != host
+                    || receipt.operation != plan.operation
+                    || !matches!(observation, HistoricalForkObservation::Routed(_))
+                {
+                    return Err(PortError::Conflict);
+                }
+                Ok(crate::checkpoint::ReaderRelease {
+                    operation: receipt.operation.clone(),
+                    checkpoint: receipt
+                        .checkpoint
+                        .as_str()
+                        .try_into()
+                        .map_err(|_| PortError::Invalid)?,
+                    adoption: receipt.adoption,
+                    manifest: Some(receipt.manifest),
+                    evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
+                })
             })
-        }).transpose()?;
+            .transpose()?;
         let operation = &plan.operation;
         let identity = history.batch.batch_identity();
         let targets = &history.batch.placement().targets;
@@ -326,8 +339,12 @@ impl SharedBusinessAuthority {
                 if record.is_duplicate(&receipt)? {
                     if let Some(reader) = &reader {
                         let mut next = current.clone();
-                        next.metadata.checkpoints.as_mut().and_then(|ledger| ledger.find_mut(operation))
-                            .ok_or(DecisionError::NotFound)?.release_reader(host, reader)?;
+                        next.metadata
+                            .checkpoints
+                            .as_mut()
+                            .and_then(|ledger| ledger.find_mut(operation))
+                            .ok_or(DecisionError::NotFound)?
+                            .release_reader(host, reader)?;
                         return Ok((next, ()));
                     }
                     return Ok((current.clone(), ()));
@@ -367,7 +384,8 @@ impl SharedBusinessAuthority {
                 let expires = now_ms
                     .checked_add(ledger.config().0.result_retention_ms)
                     .ok_or(DecisionError::Invalid)?;
-                let record = next.metadata
+                let record = next
+                    .metadata
                     .checkpoints
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(operation))

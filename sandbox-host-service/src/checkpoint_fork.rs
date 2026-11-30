@@ -50,19 +50,19 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ///
     /// # Errors
     /// Foreign carriers and unregistered templates cannot continue.
-    pub async fn historical_fork_generation(
+    pub async fn historical_fork_carrier(
         &self,
         context: AuthenticatedCenterContext,
         material: ForkReadIntent,
         descriptor: ContentDigest,
-    ) -> Result<NonZeroU64, ReceiveError> {
+    ) -> Result<HostBranchParent, ReceiveError> {
         let permit = self.work_permit(false).map_err(receive_error)?;
         self.execute_blocking(permit, move |app| {
-            app.require_checkpoint_fork_carrier(&context, &material, descriptor)?
-                .try_into().map_err(|_| ApplicationError::Conflict)
-        }).await.map_err(receive_error)
+            app.require_checkpoint_fork_carrier(&context, &material, descriptor)
+        })
+        .await
+        .map_err(receive_error)
     }
-
 
     /// Drive private preparation using the same carrier reservation that the
     /// original branch router requires. No route is armed by this operation.
@@ -88,11 +88,9 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         );
         let permit = self.work_permit(discard).map_err(receive_error)?;
         self.execute_blocking(permit, move |app| {
-            let generation = app.require_checkpoint_fork_carrier(
-                &context, &call.material, binding.descriptor,
-            )?;
+            app.require_checkpoint_fork_carrier(&context, &call.material, binding.descriptor)?;
             let request = &call.branches;
-            let plans = binding.guest_plans(&call, generation)?;
+            let plans = binding.guest_plans(&call)?;
             let work = historical_fork_reader_work(&call.material)
                 .map_err(|_| ApplicationError::Invalid)?;
             let key = HostBranchBatchKey {
@@ -134,7 +132,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     HistoricalPrepareResult::Pending {}
                 }
             } else if activate {
-                if !matches!(phase, HostBranchBatchPhase::Pending | HostBranchBatchPhase::Ready) {
+                if !matches!(
+                    phase,
+                    HostBranchBatchPhase::Pending | HostBranchBatchPhase::Ready
+                ) {
                     return Err(ApplicationError::Conflict);
                 }
                 let private = if phase == HostBranchBatchPhase::Pending {
@@ -143,11 +144,26 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     None
                 };
                 match activate_preparation(control.driver(), &call, plans, private.as_deref())? {
-                    HistoricalPrepareResult::Prepared { receipts: registrations } => {
-                        app.publish_host_branch_batch(&request.parent, &context, &key, &request.targets)?;
-                        crate::branching::arm_observed_routes(app, request, &context, &request.targets)?;
+                    HistoricalPrepareResult::Prepared {
+                        receipts: registrations,
+                    } => {
+                        app.publish_host_branch_batch(
+                            &request.parent,
+                            &context,
+                            &key,
+                            &request.targets,
+                        )?;
+                        crate::branching::arm_observed_routes(
+                            app,
+                            request,
+                            &context,
+                            &request.targets,
+                        )?;
                         let reader = app.finish_checkpoint_reader(&context, &root, &work)?;
-                        HistoricalPrepareResult::Routed { registrations, reader }
+                        HistoricalPrepareResult::Routed {
+                            registrations,
+                            reader,
+                        }
                     }
                     result => result,
                 }
@@ -179,58 +195,60 @@ fn receive_error(error: ApplicationError) -> ReceiveError {
 }
 
 impl HistoricalPrepareBinding {
-/// Build the same candidate plans for protected preparation, activation and discard.
-///
-/// # Errors
-/// Invalid native bindings or guest identifiers refuse the entire batch.
-pub fn guest_plans(&self, call: &HistoricalPrepareCall, generation: u64) -> Result<Vec<Value>, ApplicationError> {
-    let claim = &call.material;
-    let session = call.branches.parent.session.as_protocol_id().as_str();
-    let runtime = self.runtime.as_str();
-    let scope = claim.scope.as_str();
-    let checkpoint = claim.checkpoint.as_str();
-    if [session, runtime, scope, checkpoint]
-        .into_iter()
-        .any(|id| !crate::branching::guest_identifier(id))
-        || self.max_material_bytes.get() > i64::MAX as u64
-        || *claim.manifest.as_bytes() == [0; 32]
-        || *claim.adoption.as_bytes() == [0; 32]
-    {
-        return Err(ApplicationError::Invalid);
-    }
-    let mut manifest = String::with_capacity(64);
-    for byte in claim.manifest.as_bytes() {
-        write!(manifest, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    call.branches
-        .targets
-        .iter()
-        .map(|target| {
-            let branch = target.sandbox.as_str();
-            if !crate::branching::guest_identifier(branch) || !branch.starts_with("branch-") {
-                return Err(ApplicationError::Invalid);
-            }
-            Ok(json!({
-                "kind": "prepare",
-                "operation_id": branch,
-                "candidate_id": branch,
-                "runtime_id": runtime,
-                "generation": generation,
-                "scope": scope,
-                "max_material_bytes": self.max_material_bytes,
-                "checkpoint_id": checkpoint,
-                "material_sha256": manifest,
-                "target": {
-                    "session_id": session,
-                    "kind": "branch",
-                    "target_id": branch,
-                    "generation": 1
+    /// Build the same candidate plans for protected preparation, activation and discard.
+    ///
+    /// # Errors
+    /// Invalid native bindings or guest identifiers refuse the entire batch.
+    pub fn guest_plans(
+        &self,
+        call: &HistoricalPrepareCall,
+    ) -> Result<Vec<Value>, ApplicationError> {
+        let claim = &call.material;
+        let session = call.branches.parent.session.as_protocol_id().as_str();
+        let runtime = self.runtime.as_str();
+        let scope = claim.scope.as_str();
+        let checkpoint = claim.checkpoint.as_str();
+        if [session, runtime, scope, checkpoint]
+            .into_iter()
+            .any(|id| !crate::branching::guest_identifier(id))
+            || self.max_material_bytes.get() > i64::MAX as u64
+            || *claim.manifest.as_bytes() == [0; 32]
+            || *claim.adoption.as_bytes() == [0; 32]
+        {
+            return Err(ApplicationError::Invalid);
+        }
+        let mut manifest = String::with_capacity(64);
+        for byte in claim.manifest.as_bytes() {
+            write!(manifest, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        call.branches
+            .targets
+            .iter()
+            .map(|target| {
+                let branch = target.sandbox.as_str();
+                if !crate::branching::guest_identifier(branch) || !branch.starts_with("branch-") {
+                    return Err(ApplicationError::Invalid);
                 }
-            }))
-        })
-        .collect()
-}
-
+                Ok(json!({
+                    "kind": "prepare",
+                    "operation_id": branch,
+                    "candidate_id": branch,
+                    "runtime_id": runtime,
+                    "generation": call.branches.parent.incarnation,
+                    "scope": scope,
+                    "max_material_bytes": self.max_material_bytes,
+                    "checkpoint_id": checkpoint,
+                    "material_sha256": manifest,
+                    "target": {
+                        "session_id": session,
+                        "kind": "branch",
+                        "target_id": branch,
+                        "generation": 1
+                    }
+                }))
+            })
+            .collect()
+    }
 }
 
 fn drive_preparation(
@@ -318,7 +336,6 @@ fn discard_preparation(
     Ok((receipts.len() == expected).then_some(receipts))
 }
 
-
 fn activate_preparation(
     guest: &impl HistoricalPrepareGuest,
     call: &HistoricalPrepareCall,
@@ -342,21 +359,33 @@ fn activate_preparation(
             command["access_token"] = json!(branch.token());
         }
         let encoded = serde_json::to_vec(&command).map_err(|_| ApplicationError::Invalid)?;
-        let raw = guest.exchange(&encoded).map_err(|_| ApplicationError::OutcomeUnknown)?;
-        let reply: Value = serde_json::from_slice(&raw).map_err(|_| ApplicationError::OutcomeUnknown)?;
+        let raw = guest
+            .exchange(&encoded)
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        let reply: Value =
+            serde_json::from_slice(&raw).map_err(|_| ApplicationError::OutcomeUnknown)?;
         if reply["version"] != 1 || reply["original"] != original {
             return Err(ApplicationError::OutcomeUnknown);
         }
         let stable = serde_json::to_vec(&reply).map_err(|_| ApplicationError::Invalid)?;
         let digest = historical_guest_reply_digest(&stable);
         match reply["status"].as_str() {
-            Some("routed") if reply["listener"]["pid"].as_u64().is_some_and(|pid| pid > 0)
-                && reply["listener"]["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0)
-                && reply["listener"]["pid_namespace"].as_u64().is_some_and(|ns| ns > 0) => {
+            Some("routed")
+                if reply["listener"]["pid"].as_u64().is_some_and(|pid| pid > 0)
+                    && reply["listener"]["start_ticks"]
+                        .as_u64()
+                        .is_some_and(|ticks| ticks > 0)
+                    && reply["listener"]["pid_namespace"]
+                        .as_u64()
+                        .is_some_and(|ns| ns > 0) =>
+            {
                 receipts.push(digest);
             }
             Some("failed") => {
-                return Ok(HistoricalPrepareResult::Unavailable { ordinal, receipt: digest });
+                return Ok(HistoricalPrepareResult::Unavailable {
+                    ordinal,
+                    receipt: digest,
+                });
             }
             _ => return Ok(HistoricalPrepareResult::Pending {}),
         }
@@ -364,15 +393,22 @@ fn activate_preparation(
     let batch = &call.branches.batch.batch;
     let observe = serde_json::to_vec(&json!({"operation": "observe", "batch_id": batch}))
         .map_err(|_| ApplicationError::Invalid)?;
-    let observation = guest.exchange(&observe).map_err(|_| ApplicationError::OutcomeUnknown)?;
-    let observation: Value = serde_json::from_slice(&observation)
+    let observation = guest
+        .exchange(&observe)
         .map_err(|_| ApplicationError::OutcomeUnknown)?;
-    let branches: Vec<_> = call.branches.targets.iter().map(|target|
-        json!({"branch_id": target.sandbox, "port": target.port})
-    ).collect();
-    if observation != json!({
-        "status": "ready", "batch_id": batch, "branches": branches, "released": [],
-    }) {
+    let observation: Value =
+        serde_json::from_slice(&observation).map_err(|_| ApplicationError::OutcomeUnknown)?;
+    let branches: Vec<_> = call
+        .branches
+        .targets
+        .iter()
+        .map(|target| json!({"branch_id": target.sandbox, "port": target.port}))
+        .collect();
+    if observation
+        != json!({
+            "status": "ready", "batch_id": batch, "branches": branches, "released": [],
+        })
+    {
         return Ok(HistoricalPrepareResult::Pending {});
     }
     Ok(HistoricalPrepareResult::Prepared { receipts })

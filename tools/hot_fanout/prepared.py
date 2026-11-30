@@ -106,6 +106,7 @@ def serve_prepared_checkpoint(
     default_workdir="/home/ubuntu",
     workspace=None,
     historical_fork=False,
+    historical_envd=None,
 ):
     """Called from the administrator-installed template at its first safe point.
 
@@ -133,12 +134,14 @@ def serve_prepared_checkpoint(
     CGROUP.mkdir()
     backend = LinuxGuest(WORK / "branches", CGROUP, lowers, envd,
                          default_user=default_user, default_workdir=default_workdir)
-    if type(historical_fork) is not bool or (historical_fork and workspace is None):
+    if (type(historical_fork) is not bool or (historical_fork and workspace is None)
+            or (historical_envd is not None and not historical_fork)):
         raise ValueError("historical SDK branches require a protected workspace")
     with (nullcontext() if workspace is None else prepared_workspace(**workspace)) as checkpoint:
         if historical_fork:
             from .checkpoint_fork import BranchListeners, HistoricalForkGuest
-            listeners = BranchListeners(checkpoint.backend, backend, WORK / "historical-listeners")
+            listeners = BranchListeners(checkpoint.backend, backend, WORK / "historical-listeners",
+                                        workspace_envd=historical_envd)
             checkpoint = HistoricalForkGuest(checkpoint, listeners)
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches,

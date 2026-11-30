@@ -35,6 +35,7 @@ pub(super) struct RegisteredHost {
     pub(super) compute: ComputeLimits,
     pub(super) node: NodeIdentity,
     pub(super) retention_slots: u16,
+    pub(super) native_namespace: String,
     pub(super) checkpoint_save: Option<super::configuration::CheckpointSaveFile>,
     pub(super) checkpoint_preparation: Option<super::configuration::CheckpointPreparationFile>,
 }
@@ -45,12 +46,24 @@ impl LifecycleReceiver for RegisteredHost {
         context: AuthenticatedCenterContext,
     ) -> Result<BranchControlReply, ReceiveError> {
         use sandproof_controller_service::application::branching::BranchControlAction;
-        let checkpoint = self.checkpoint_save.as_ref().filter(|config| {
-            config.historical_fork && request.batch.checkpoint != config.native_pin
-                && request.operation.owner.as_str() == config.isolated_validation.tenant.get().to_string()
-                && matches!(request.action, BranchControlAction::Observe {}
-                    | BranchControlAction::Release { branch: Some(_) })
-        }).map_or_else(|| request.batch.checkpoint.clone(), |config| config.native_pin.clone());
+        let checkpoint = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                config.historical_fork
+                    && request.batch.checkpoint != config.native_pin
+                    && request.operation.owner.as_str()
+                        == config.isolated_validation.tenant.get().to_string()
+                    && matches!(
+                        request.action,
+                        BranchControlAction::Observe {}
+                            | BranchControlAction::Release { branch: Some(_) }
+                    )
+            })
+            .map_or_else(
+                || request.batch.checkpoint.clone(),
+                |config| config.native_pin.clone(),
+            );
         let count = request.targets.len();
         self.facade
             .lifecycle()
@@ -81,21 +94,45 @@ impl LifecycleReceiver for RegisteredHost {
             .checkpoint_save
             .as_ref()
             .filter(|config| {
-                config.historical_fork && config.revision == claim.template_revision
+                config.historical_fork
+                    && config.revision == claim.template_revision
                     && config.scope == claim.scope
                     && config.isolated_validation.tenant.get().to_string()
                         == claim.reader.owner.as_str()
             })
             .cloned()
             .ok_or(ReceiveError::Unavailable)?;
+        let carrier = self
+            .facade
+            .lifecycle()
+            .historical_fork_carrier(
+                context.clone(),
+                call.material.clone(),
+                config.isolated_validation.descriptor_digest,
+            )
+            .await?;
+        let runtime = NodeHost::checkpoint_runtime_id(&self.native_namespace, carrier.vm());
         let binding = sandproof_host_service::HistoricalPrepareBinding {
-            runtime: config.runtime.clone(),
+            runtime: runtime
+                .as_str()
+                .try_into()
+                .map_err(|_| ReceiveError::Conflict)?,
             descriptor: config.isolated_validation.descriptor_digest,
             max_material_bytes: config.max_bytes,
         };
-        if !matches!(call.branches.action,
-            sandproof_controller_service::application::branching::BranchControlAction::Release { .. }) {
-            let result = self.historical_preparation_state(&context, &call, &config.root, &binding).await?;
+        if !matches!(
+            call.branches.action,
+            sandproof_controller_service::application::branching::BranchControlAction::Release { .. }
+        ) {
+            let result = self
+                .historical_preparation_state(
+                    &context,
+                    &call,
+                    &config.root,
+                    &binding,
+                    carrier.generation(),
+                )
+                .await?;
             use sandproof_controller_service::application::{
                 CheckpointPreparationStatus::Prepared,
                 branching::historical::HistoricalPrepareResult,
@@ -116,27 +153,21 @@ impl LifecycleReceiver for RegisteredHost {
         let count = call.branches.targets.len();
         self.facade
             .lifecycle()
-            .prepare_historical_fork(
-                context,
-                call,
-                config.root,
-                binding,
-                move |host, parent| {
-                    let native = host.prepare_branch_control(
-                        parent.sandbox(),
-                        parent.vm(),
-                        parent.generation(),
-                        &config.native_pin,
-                        count,
-                    )?;
-                    Ok(native.map(|driver| {
-                        NativeSaveGuest(
-                            driver,
-                            std::time::Duration::from_millis(config.stream_timeout_ms.get()),
-                        )
-                    }))
-                },
-            )
+            .prepare_historical_fork(context, call, config.root, binding, move |host, parent| {
+                let native = host.prepare_branch_control(
+                    parent.sandbox(),
+                    parent.vm(),
+                    parent.generation(),
+                    &config.native_pin,
+                    count,
+                )?;
+                Ok(native.map(|driver| {
+                    NativeSaveGuest(
+                        driver,
+                        std::time::Duration::from_millis(config.stream_timeout_ms.get()),
+                    )
+                }))
+            })
             .await
     }
 

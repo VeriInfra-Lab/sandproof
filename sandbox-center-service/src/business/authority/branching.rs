@@ -271,13 +271,15 @@ impl SharedBusinessAuthority {
                 let action = record.next_action()?;
                 let (operation, batch, targets) = record.recorded_plan();
                 // Preparing, activating and failure cleanup use the protected
-                // checkpoint driver. Published branches share the existing release path.
-                if !matches!(&action, BranchControlAction::Release { branch: Some(_) })
-                    && current
-                        .metadata
-                        .checkpoints
-                        .as_ref()
-                        .is_some_and(|ledger| ledger.shares_historical_batch(record))
+                // checkpoint driver. Published branches share observation and release.
+                if matches!(
+                    &action,
+                    BranchControlAction::Start {} | BranchControlAction::Release { branch: None }
+                ) && current
+                    .metadata
+                    .checkpoints
+                    .as_ref()
+                    .is_some_and(|ledger| ledger.shares_historical_batch(record))
                 {
                     return None;
                 }

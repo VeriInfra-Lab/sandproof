@@ -17,8 +17,10 @@ from .checkpoint import Plan, VERSION
 from .checkpoint_linux import Process, _pids
 from .checkpoint_restore import LinuxRestoreEffects, _process
 from .control import identifier, private_directory, sync_directory
-from .linux import _owns_tcp_listener, _root, _spawn_member, _status, _wait_exit, pin_envd
+from .linux import ENVD_SHA256, _owns_tcp_listener, _root, _spawn_member, _status, _wait_exit, pin_envd
 
+# Same isolated SDK 0.9.0 bytes recorded in the workspace guest asset lock.
+WORKSPACE_ENVD_SHA256 = "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab"
 ROUTE = "checkpoint_fork_route"
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
 
@@ -84,9 +86,11 @@ def _binary_digest(value):
 
 
 class BranchListeners:
-    def __init__(self, checkpoint, native, data):
+    def __init__(self, checkpoint, native, data, workspace_envd=None):
         self.checkpoint = checkpoint
         self.native = native
+        self.envd = native.envd if workspace_envd is None else Path(workspace_envd)
+        self.envd_sha256 = ENVD_SHA256 if workspace_envd is None else WORKSPACE_ENVD_SHA256
         self.data = Path(data)
         self.effects = LinuxRestoreEffects(None, checkpoint.candidate_lookup)
         private_directory(self.data)
@@ -122,7 +126,7 @@ class BranchListeners:
             listener.bind(("0.0.0.0", port))
             listener.listen(16)
             relay = _spawn_member(candidate.scope, lambda: _relay(listener, netns, port))
-        envd = pin_envd(native.envd)
+        envd = pin_envd(self.envd, self.envd_sha256)
         pinned_image = os.fstat(envd)
         read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
         try:

@@ -53,7 +53,7 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
             sandproof_controller_service::application::branching::historical::HistoricalPrepareReply,
             ReceiveError,
         >,
-    > + Send {
+    > + Send{
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 

@@ -7,7 +7,7 @@ use super::{
 
 impl LinuxWorker {
     pub(super) fn vm_name(&self, vm: core::VmId) -> String {
-        format!("vm-{}-{}", self.config.namespace, vm.0)
+        super::super::NodeHost::checkpoint_runtime_id(&self.config.namespace, vm)
     }
 
     pub(super) fn slot_path(&self, slot: core::NetSlotId) -> PathBuf {

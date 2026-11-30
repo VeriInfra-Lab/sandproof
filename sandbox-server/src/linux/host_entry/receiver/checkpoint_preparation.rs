@@ -108,22 +108,29 @@ impl RegisteredHost {
         call: &sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
         root: &std::path::Path,
         binding: &sandproof_host_service::HistoricalPrepareBinding,
+        native_generation: u64,
     ) -> Result<CheckpointPreparationStatus, ReceiveError> {
         use sandproof_controller_service::application::branching::BranchControlAction;
         use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
-        let config = self.checkpoint_preparation.as_ref()
+        let config = self
+            .checkpoint_preparation
+            .as_ref()
             .filter(|configuration| configuration.root == root)
             .ok_or(ReceiveError::Unavailable)?;
-        let generation = self.facade.lifecycle().historical_fork_generation(
-            context.clone(), call.material.clone(), binding.descriptor,
-        ).await?;
-        let guest_plans = binding.guest_plans(call, generation.get()).map_err(|_| ReceiveError::Conflict)?;
-        let candidate_plans = guest_plans.iter().map(|plan| {
-            let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
-            Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
-        }).collect::<Result<_, ReceiveError>>()?;
+        let generation = NonZeroU64::new(native_generation).ok_or(ReceiveError::Conflict)?;
+        let guest_plans = binding
+            .guest_plans(call)
+            .map_err(|_| ReceiveError::Conflict)?;
+        let candidate_plans = guest_plans
+            .iter()
+            .map(|plan| {
+                let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
+                Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
+            })
+            .collect::<Result<_, ReceiveError>>()?;
         let original = CheckpointPreparation {
-            reader: historical_fork_reader_work(&call.material).map_err(|_| ReceiveError::Conflict)?,
+            reader: historical_fork_reader_work(&call.material)
+                .map_err(|_| ReceiveError::Conflict)?,
             original_prepare: call.original_prepare,
             runtime_id: binding.runtime.clone(),
             runtime_generation: generation,
@@ -138,10 +145,19 @@ impl RegisteredHost {
         let timeout = Duration::from_millis(config.stream_timeout_ms.get());
         let claim = call.material.clone();
         self.checkpoint_preparation(
-            context.clone(), root.to_owned(), original, action,
-            move |driver, _, permission| run_historical_candidates(driver, &guest_plans, timeout, permission, &claim),
-        ).await.map_err(|error| match error {
-            ApplicationError::Conflict | ApplicationError::Invalid | ApplicationError::NotFound => ReceiveError::Conflict,
+            context.clone(),
+            root.to_owned(),
+            original,
+            action,
+            move |driver, _, permission| {
+                run_historical_candidates(driver, &guest_plans, timeout, permission, &claim)
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            ApplicationError::Conflict | ApplicationError::Invalid | ApplicationError::NotFound => {
+                ReceiveError::Conflict
+            }
             ApplicationError::QuotaExceeded => ReceiveError::Capacity,
             _ => ReceiveError::Unavailable,
         })
@@ -195,8 +211,14 @@ fn run_historical_candidates(
     claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
 ) -> Result<Vec<Option<ContentDigest>>, JournalError> {
     if let CheckpointPreparationIo::Prepare(materials) = permission {
-        let source = sandproof_host_service::checkpoint_material::checked_fork_material(materials, claim)?;
-        return run_candidates(guest, plans, timeout, CheckpointPreparationIo::Prepare(std::slice::from_mut(source)));
+        let source =
+            sandproof_host_service::checkpoint_material::checked_fork_material(materials, claim)?;
+        return run_candidates(
+            guest,
+            plans,
+            timeout,
+            CheckpointPreparationIo::Prepare(std::slice::from_mut(source)),
+        );
     }
     run_candidates(guest, plans, timeout, permission)
 }

@@ -2,7 +2,9 @@
 use crate::{
     CenterApplication, HostPort, RegisteredHosts, TemplateProvider,
     business::{HistoricalForkObservation, SharedBusinessAuthority},
-    checkpoint::{Allocation, CandidateEvidence, CheckpointPlan, ForkRouteRegistration, WorkPosition},
+    checkpoint::{
+        Allocation, CandidateEvidence, CheckpointPlan, ForkRouteRegistration, WorkPosition,
+    },
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
@@ -105,7 +107,11 @@ fn settle_reply(
         return Err(PortError::Conflict);
     }
     authority.observe_historical_fork_with_reader(
-        &reply.authenticated_node, plan, &reply.observation, reply.reader.as_ref(), now,
+        &reply.authenticated_node,
+        plan,
+        &reply.observation,
+        reply.reader.as_ref(),
+        now,
     )
 }
 
@@ -149,10 +155,20 @@ impl HistoricalForkHost for RegisteredHosts {
             return Err(PortError::Invalid);
         };
         let (material, action, selected) = match work {
-            HistoricalHostWork::Prepare(material) => (material, BranchControlAction::Start {}, &[][..]),
-            HistoricalHostWork::Observe(material) => (material, BranchControlAction::Observe {}, &[][..]),
-            HistoricalHostWork::Discard(material) => (material, BranchControlAction::Release { branch: None }, &[][..]),
-            HistoricalHostWork::Activate(material, selected) => (material, BranchControlAction::Start {}, selected),
+            HistoricalHostWork::Prepare(material) => {
+                (material, BranchControlAction::Start {}, &[][..])
+            }
+            HistoricalHostWork::Observe(material) => {
+                (material, BranchControlAction::Observe {}, &[][..])
+            }
+            HistoricalHostWork::Discard(material) => (
+                material,
+                BranchControlAction::Release { branch: None },
+                &[][..],
+            ),
+            HistoricalHostWork::Activate(material, selected) => {
+                (material, BranchControlAction::Start {}, selected)
+            }
         };
         let client = self.client(&original.host)?;
         let call = HistoricalPrepareCall {
@@ -194,12 +210,23 @@ impl HistoricalForkHost for RegisteredHosts {
             ),
             (
                 BranchControlAction::Start {},
-                HistoricalPrepareResult::Routed { registrations, reader: closed },
+                HistoricalPrepareResult::Routed {
+                    registrations,
+                    reader: closed,
+                },
             ) if registrations.len() == selected.len() => {
                 reader = Some(closed);
-                HistoricalForkObservation::Routed(selected.iter().cloned().zip(registrations)
-                    .map(|(candidate, registration)| ForkRouteRegistration { candidate, registration })
-                    .collect())
+                HistoricalForkObservation::Routed(
+                    selected
+                        .iter()
+                        .cloned()
+                        .zip(registrations)
+                        .map(|(candidate, registration)| ForkRouteRegistration {
+                            candidate,
+                            registration,
+                        })
+                        .collect(),
+                )
             }
             (
                 BranchControlAction::Start {},

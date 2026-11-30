@@ -931,7 +931,8 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         .finish_checkpoint_reader(fixture.context.clone(), material.clone(), reader)
         .await
         .unwrap();
-    exercise_historical_preparation(fixture, material, read).await;
+    let fixture = exercise_historical_preparation(fixture, material.clone(), read.clone()).await;
+    exercise_historical_activation(fixture, material, read).await;
 }
 
 #[cfg(unix)]
@@ -939,7 +940,7 @@ async fn exercise_historical_preparation(
     mut fixture: Fixture,
     material: std::path::PathBuf,
     mut read: sandproof_protocol::checkpoint::host::ForkReadIntent,
-) {
+) -> Fixture {
     use sandproof_controller_service::application::branching::historical::{
         HistoricalPrepareCall, HistoricalPrepareResult,
     };
@@ -963,7 +964,9 @@ async fn exercise_historical_preparation(
             HistoricalPrepareCall {
                 branches,
                 material: read.clone(),
-                original_prepare: sandproof_protocol::lifecycle::ContentDigest::from_sha256([7; 32]),
+                original_prepare: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                    [7; 32],
+                ),
                 selected: Vec::new(),
             },
             material.clone(),
@@ -1013,6 +1016,131 @@ async fn exercise_historical_preparation(
             "checkpoint_discard/branch-second",
         ]
     );
+    fixture
+}
+
+#[cfg(unix)]
+async fn exercise_historical_activation(
+    mut fixture: Fixture,
+    material: std::path::PathBuf,
+    mut read: sandproof_protocol::checkpoint::host::ForkReadIntent,
+) {
+    use sandproof_controller_service::application::branching::historical::{
+        HistoricalPrepareCall, HistoricalPrepareResult,
+    };
+    use sandproof_host_service::HistoricalPrepareBinding;
+    use sandproof_protocol::lifecycle::ContentDigest;
+
+    let mut creation = local::request();
+    let descriptor = ContentDigest::from_sha256(local::create_mut(&mut creation).template_digest);
+    fixture.request.operation.sequence = 17_u64.try_into().unwrap();
+    fixture.request.batch.batch = "historical-live".try_into().unwrap();
+    fixture.request.targets[0].sandbox = "branch-live-first".try_into().unwrap();
+    fixture.request.targets[1].sandbox = "branch-live-second".try_into().unwrap();
+    read.reader = fixture.request.operation.clone();
+    let credentials = Arc::new(Mutex::new(Vec::new()));
+    let drive = |selected| {
+        let branches = fixture.request.clone();
+        let credentials = Arc::clone(&credentials);
+        let expected = branches.targets.clone();
+        fixture.lifecycle.prepare_historical_fork(
+            fixture.context.clone(),
+            HistoricalPrepareCall {
+                branches,
+                material: read.clone(),
+                original_prepare: ContentDigest::from_sha256([8; 32]),
+                selected,
+            },
+            material.clone(),
+            HistoricalPrepareBinding {
+                runtime: "boot".try_into().unwrap(),
+                descriptor,
+                max_material_bytes: 1024_u64.try_into().unwrap(),
+            },
+            move |_, _| {
+                Ok(Some(ActivationGuest {
+                    expected,
+                    credentials,
+                }))
+            },
+        )
+    };
+    let HistoricalPrepareResult::Prepared { receipts } = drive(Vec::new()).await.unwrap().result
+    else {
+        panic!("missing original preparations")
+    };
+    assert!(!fixture.route_open(0));
+    assert!(!fixture.route_open(1));
+    let routed = drive(receipts.clone()).await.unwrap();
+    assert!(
+        matches!(&routed.result, HistoricalPrepareResult::Routed { registrations, reader }
+        if registrations.len() == 2 && reader.operation == read.reader)
+    );
+    for (index, secret) in credentials.lock().unwrap().iter().enumerate() {
+        assert_eq!(fixture.route_credential(index).as_ref(), Some(secret));
+    }
+    assert_eq!(credentials.lock().unwrap().len(), 2);
+    assert_eq!(drive(receipts).await.unwrap(), routed);
+    assert_eq!(credentials.lock().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+struct ActivationGuest {
+    expected: Vec<sandproof_controller_service::application::branching::BranchTarget>,
+    credentials: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl sandproof_host_service::HistoricalPrepareGuest for ActivationGuest {
+    fn exchange(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+        let command: Value = serde_json::from_slice(bytes)?;
+        let plan = &command["plan"];
+        let reply = match command["operation"].as_str().unwrap() {
+            "checkpoint_prepare" => json!({
+                "version": 1, "plan": plan, "status": "prepared",
+                "receipt": {
+                    "material_sha256": plan["material_sha256"], "workspace": "/work",
+                    "process": {"pid": 2, "start_ticks": 1, "pid_namespace": 1},
+                    "keeper": {"pid": 3, "start_ticks": 1, "pid_namespace": 1},
+                    "scope": {"device": 1, "inode": 2}, "material_occupancy": [],
+                },
+            }),
+            "checkpoint_fork_route" => {
+                if let Some(token) = command["access_token"].as_str() {
+                    self.credentials.lock().unwrap().push(token.to_owned());
+                }
+                json!({
+                    "version": 1, "original": command["original"], "status": "routed",
+                    "listener": {"pid": 4, "start_ticks": 1, "pid_namespace": 1},
+                })
+            }
+            "observe" => {
+                let branches: Vec<_> = self
+                    .expected
+                    .iter()
+                    .map(|target| json!({"branch_id": target.sandbox, "port":target.port}))
+                    .collect();
+                json!({"status":"ready", "batch_id":command["batch_id"], "branches":branches,"released":[]})
+            }
+            _ => panic!("unexpected historical activation command"),
+        };
+        Ok(serde_json::to_vec(&reply)?)
+    }
+
+    fn import(
+        &self,
+        material: &mut sandproof_controller_service::CheckpointReadMaterial,
+        _plan: &Value,
+    ) -> Result<(), sandproof_controller_service::JournalError> {
+        assert_eq!(
+            checkpoint_import_fixture(std::slice::from_mut(material))?,
+            b"xx"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(unix)]

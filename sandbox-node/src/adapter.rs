@@ -68,6 +68,12 @@ impl NodeHost {
             .prepare_branch_control(sandbox, vm, generation, checkpoint, count)
     }
 
+    /// Format the protected VM name shared with the guest boot configuration.
+    #[must_use]
+    pub fn checkpoint_runtime_id(namespace: &str, vm: core::VmId) -> String {
+        format!("vm-{namespace}-{}", vm.0)
+    }
+
     /// Connect only to the VMM selected independently from its original
     /// committed Prepare/Activate receipts. The application retains the exact
     /// native generation's helper gate throughout the exchange.

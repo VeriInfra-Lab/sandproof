@@ -323,7 +323,7 @@ def _owns_tcp_listener(cgroup, port, *, observe=False):
     return bool(listening) and listening == origins
 
 
-def pin_envd(path):
+def pin_envd(path, expected_sha256=ENVD_SHA256):
     envd = os.memfd_create("sandproof-envd", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
         # Execute the checked bytes even if the configured path is later
@@ -342,7 +342,7 @@ def pin_envd(path):
                 raise ValueError("fan-out envd grew while copying the executable")
         os.lseek(envd, 0, os.SEEK_SET)
         with os.fdopen(os.dup(envd), "rb") as payload:
-            if hashlib.file_digest(payload, "sha256").hexdigest() != ENVD_SHA256:
+            if hashlib.file_digest(payload, "sha256").hexdigest() != expected_sha256:
                 raise ValueError("fan-out envd does not match the pinned build")
         os.fchmod(envd, 0o500)
         fcntl.fcntl(envd, fcntl.F_ADD_SEALS,

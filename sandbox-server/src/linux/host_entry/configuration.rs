@@ -159,8 +159,11 @@ impl HostConfig {
                     pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
                         || pin.checkpoint_id != saved.native_pin.as_str()
                 })
-                || (saved.historical_fork && self.checkpoint_preparation.as_ref()
-                    .is_none_or(|preparation| preparation.root != saved.root))
+                || (saved.historical_fork
+                    && self
+                        .checkpoint_preparation
+                        .as_ref()
+                        .is_none_or(|preparation| preparation.root != saved.root))
                 || !saved.root.is_absolute()
                 || saved.stream_timeout_ms.get() > 86_400_000
         }) {

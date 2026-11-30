@@ -61,7 +61,10 @@ impl HistoricalPrepareReply {
         self.original == *call
             && match &self.result {
                 HistoricalPrepareResult::Prepared { receipts } => exact_receipts(receipts, call),
-                HistoricalPrepareResult::Routed { registrations, reader } => {
+                HistoricalPrepareResult::Routed {
+                    registrations,
+                    reader,
+                } => {
                     !call.selected.is_empty()
                         && exact_receipts(registrations, call)
                         && exact_reader(reader, call)
