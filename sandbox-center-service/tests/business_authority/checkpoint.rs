@@ -11,6 +11,9 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, LifecycleOperation, OperationKey},
 };
 
+#[path = "checkpoint_http.rs"]
+mod http;
+
 const NOW: u64 = 20;
 
 fn running(
