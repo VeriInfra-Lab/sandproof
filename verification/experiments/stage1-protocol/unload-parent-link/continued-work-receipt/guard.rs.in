@@ -1,0 +1,30 @@
+    full::validate_record(row, &world).unwrap();
+    let actual = row.capture_work_end_receipt().unwrap().unwrap();
+    let core::capture::CaptureWorkEnd::NoRequest { seal } = saved.end_receipt.end else {
+        panic!("saved fixture must contain the original no-request seal");
+    };
+    assert_eq!(actual.work_binding, saved.end_receipt.work_binding);
+    assert_eq!(actual.end_binding, saved.end_receipt.end_binding);
+    assert_eq!(Some(saved.vm), row.work.anchor.native.current_vm);
+    let kind = match actual.end {
+        core::capture::CaptureWorkEnd::NoRequest { seal: same } if same == seal => "NoRequest",
+        core::capture::CaptureWorkEnd::Returned { seal: same } if same == seal => "Returned",
+        _ => panic!("different seal payload or unexpected End variant"),
+    };
+    let classify = |result: Result<bool, JournalError>| match result {
+        Ok(true) => "original question",
+        Ok(false) => "absent or different question",
+        Err(JournalError::CorruptStore) => "CorruptStore",
+        Err(_) => "other error",
+    };
+    full::proof_take_work_constructions();
+    let direct = full::proof_recovered_work(row, &world)
+        .map(|q| q.is_some_and(|q| q.end_receipt() == saved.end_receipt));
+    let direct_count = full::proof_take_work_constructions();
+    let reader = full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+        .map(|q| q.is_some_and(|(q, _, _)| q.end_receipt() == saved.end_receipt));
+    assert_eq!(
+        (kind, classify(direct), direct_count, classify(reader), full::proof_take_work_constructions()),
+        ("NoRequest", "original question", 1, "original question", 2),
+        "the saved no-request receipt must reach the question unchanged"
+    );

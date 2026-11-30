@@ -1,0 +1,67 @@
+import RecoveredEndEquality
+import RecoveredQuestionInputs
+import SourceEndAccessorProof
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard
+
+abbrev Saved := SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt
+abbrev Observed := SourceEndAccessorModel.Receipt
+abbrev Getter := SourceEndReceiptModel.Ports → SourceEndReceiptModel.Record → Result SourceEndReceiptModel.Reply
+
+local notation "CC" => CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt
+abbrev CheckedSeal := CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureSealEnd
+abbrev ObservedSeal := SourceRetireTypes.sandbox_controller_core.capture.continuation.CaptureSealEnd
+
+def castSeal (s : ObservedSeal) : CheckedSeal := ⟨s.attempt, s.workspace, s.snapshot, ⟨s.manifest.digest⟩⟩
+def restoreSeal (s : CheckedSeal) : ObservedSeal := ⟨s.attempt, s.workspace, s.snapshot, ⟨s.manifest.digest⟩⟩
+
+def castReceipt (r : Observed) : CC :=
+  ⟨r.work_binding, r.end_binding, match r.end with
+    | .NeverReleased s => .NeverReleased (s.map castSeal)
+    | .NoRequest s => .NoRequest (castSeal s)
+    | .Returned s => .Returned (castSeal s)⟩
+
+def restoreReceipt (r : CC) : Observed :=
+  ⟨r.work_binding, r.end_binding, match r.end with
+    | .NeverReleased s => .NeverReleased (s.map restoreSeal)
+    | .NoRequest s => .NoRequest (restoreSeal s)
+    | .Returned s => .Returned (restoreSeal s)⟩
+
+theorem round_trip (r : Observed) : restoreReceipt (castReceipt r) = r := by
+  rcases r with ⟨w, e, t⟩
+  cases t with
+  | NeverReleased s => cases s <;> rfl
+  | NoRequest _ => rfl
+  | Returned _ => rfl
+
+def different (saved : Saved) (got : Observed) : Result Bool :=
+  CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.ne
+    (castReceipt (RecoveredQuestion.receipt saved)) (castReceipt got)
+
+theorem compare (saved : Saved) (got : Observed) :
+    different saved got = .ok (by classical exact decide (RecoveredQuestion.receipt saved ≠ got)) := by
+  classical
+  have injective : Function.Injective castReceipt := fun _ _ same =>
+    (round_trip _).symm.trans ((congrArg restoreReceipt same).trans (round_trip _))
+  rw [different, EndComparison.receipt_ne]
+  simp [injective.eq_iff]
+
+/-- For the source receipt expected on this row, predict the actual saved-vs-read comparison. -/
+def Contract (get : Getter) : Prop :=
+  ∀ io row (saved : Saved) expected, SourceEndReceiptModel.Representable row →
+    SourceEndReceiptModel.outcome io row = .ok (.Ok (some expected)) →
+      ∃ observed, get io row = .ok (.Ok (some observed)) ∧
+        different saved observed = .ok (by classical exact decide (RecoveredQuestion.receipt saved ≠ expected))
+
+abbrev Original := SourceEndAccessorActual.controller.lifecycle_inbox.source_work.full.end.SourceWorkRecord.capture_work_end_receipt
+
+theorem correct : Contract Original := by
+  intro io row saved expected represented success
+  exact ⟨expected, (SourceEndAccessorProof.getter_actual_contract io row represented).trans success, compare saved expected⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.round_trip
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.compare
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.correct

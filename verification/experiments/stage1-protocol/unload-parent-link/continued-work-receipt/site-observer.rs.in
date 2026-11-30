@@ -1,0 +1,18 @@
+
+#[cfg(test)]
+std::thread_local! {
+    static PROOF_WORK_CONSTRUCTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn proof_take_work_constructions() -> u32 {
+    PROOF_WORK_CONSTRUCTIONS.with(|count| count.replace(0))
+}
+
+#[cfg(test)]
+fn proof_observe_work_question(
+    question: crate::capture::OriginalContinueWorkRequest,
+) -> crate::capture::OriginalContinueWorkRequest {
+    PROOF_WORK_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
+    question
+}
