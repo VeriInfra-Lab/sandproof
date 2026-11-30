@@ -194,7 +194,83 @@ pub struct CheckpointCaptureGate<B> {
     _gate: std::fs::File,
 }
 
+/// Original staging driver, with independent process evidence for exit checks.
+pub struct CheckpointStagingGate<B> {
+    pub capture: CheckpointCaptureGate<B>,
+    pub source: Option<crate::capture::SourceProcessIdentity>,
+}
+
 impl<H: ControllerHost> ControllerApplication<H> {
+    /// Reopen only the original Save's management gate for staging retirement.
+    ///
+    /// # Errors
+    /// Changed identity, an unconfirmed exit or an unavailable gate leaves the
+    /// original obligation pending. No capture admission occurs here.
+    pub fn prepare_checkpoint_staging_retirement<B>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        adoption: &HostCheckpointAdoption,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
+        prepare: impl FnOnce(&H, &crate::application::HostBranchParent) -> Result<B, ApplicationError>,
+    ) -> Result<Option<CheckpointStagingGate<B>>, ApplicationError> {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if !inner
+            .journal
+            .checkpoint_material_node_is_current(&dispatch.intent.node)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let plan = inner
+            .journal
+            .checkpoint_capture_plan(root, &dispatch.intent)
+            .map_err(map_journal)?
+            .ok_or(ApplicationError::Conflict)?;
+        adoption
+            .for_save(&dispatch.intent, &plan)
+            .map_err(map_journal)?;
+        let status = inner
+            .journal
+            .checkpoint_material_status(root, &plan)
+            .map_err(map_journal)?;
+        if !matches!(status, Some(HostCheckpointMaterialStatus::Adopted(original)) if *original == *adoption)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let Some(route) = inner
+            .journal
+            .checkpoint_staging_route(&dispatch.parent, context)
+            .map_err(map_journal)?
+        else {
+            return Ok(None);
+        };
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
+        let native = inner
+            .journal
+            .current_branch_parent(&route, context, self.clock.now_ms()?)
+            .map_err(map_journal)?;
+        let gate = inner
+            .host
+            .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let driver = prepare(&inner.host, &native)?;
+        let source = inner
+            .journal
+            .source_for_capture::<H::Evidence>(native.sandbox())
+            .ok();
+        Ok(Some(CheckpointStagingGate {
+            capture: CheckpointCaptureGate {
+                driver,
+                _gate: gate,
+            },
+            source,
+        }))
+    }
+
     /// Validate and reserve the original key and worst-case bytes before capture.
     ///
     /// # Errors

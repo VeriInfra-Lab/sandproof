@@ -99,6 +99,73 @@ impl ControllerJournal {
         tx.commit()?;
         Ok(local)
     }
+
+    /// Resolve the same physical incarnation after an adopted Save. A newer
+    /// access key may select that incarnation, but never a replacement VM.
+    /// A missing/currently inaccessible execution alone is not exit evidence.
+    pub(crate) fn checkpoint_staging_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        use sandproof_protocol::lifecycle::TerminalStatus;
+
+        original
+            .validate(context)
+            .map_err(|_| JournalError::Conflict)?;
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        codec::validate(&tx, &world)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        inbox.verify_context(context)?;
+        let Some(session) = inbox.sessions.iter().find(|session| {
+            session.id == original.session && session.owner == original.operation.owner
+        }) else {
+            if inbox.lanes.iter().any(|lane| {
+                lane.last_retired.as_ref().is_some_and(|last| {
+                    let binding = &last.request.request.binding;
+                    last.status == TerminalStatus::Cleaned
+                        && last.request.center == original.center
+                        && binding.session == original.session
+                        && binding.key.owner == original.operation.owner
+                        && binding.node == original.node
+                        && last.request.accepted_version > original.accepted_version
+                })
+            }) {
+                return Ok(None);
+            }
+            return Err(JournalError::UnresolvedAction);
+        };
+        if !session.entries.iter().any(|entry| {
+            let binding = &entry.intent.request.binding;
+            entry.intent.accepted_version == original.accepted_version
+                && binding.key == original.operation
+                && binding.node == original.node
+        }) {
+            return Err(JournalError::Conflict);
+        }
+        let current = &session
+            .last_entry()
+            .ok_or(JournalError::CorruptStore)?
+            .intent;
+        if session.terminal {
+            return if destroy_cleaned(&tx, &world, &inbox, current, context)? {
+                Ok(None)
+            } else {
+                Err(JournalError::UnresolvedAction)
+            };
+        }
+        if session.incarnation != Some(original.incarnation)
+            || current.request.binding.node != original.node
+        {
+            return Err(JournalError::UnresolvedAction);
+        }
+        let mut route = original.clone();
+        route.operation = current.request.binding.key.clone();
+        route.accepted_version = current.accepted_version;
+        Ok(Some(route))
+    }
 }
 
 // Shared by readonly observation, durable confirmation and retirement. This
