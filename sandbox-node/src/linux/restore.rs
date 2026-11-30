@@ -6,6 +6,9 @@ use super::{
 };
 use crate::ProtectedHostEpochSource;
 use sandbox_runtime::{LoadedSnapshotObservation, LoadedSnapshotState};
+#[path = "restore_listener.rs"]
+mod restore_listener;
+use restore_listener::ListenerBinding;
 use sandproof_controller_service::capture::{
     RestoreActivationPermit, RestoreCandidateExitObservation, RestoreWorkRequest,
     SourceProcessIdentity,
@@ -507,6 +510,12 @@ impl LinuxWorker {
     ) -> NodeResult<ObservedResult> {
         let before = context.observe()?;
         let secret = self.secret(context.sandbox, context.generation)?;
+        let listener = self
+            .require_hot_fanout_pin(&secret)?
+            .map(|_| {
+                ListenerBinding::for_restore(context.work, context.action, &context.work_digest)
+            })
+            .transpose()?;
         let confirm = || {
             confirm_restore_authorization(
                 &before,
@@ -517,12 +526,15 @@ impl LinuxWorker {
                             "restore activation/current guest credential not observed".into()
                         );
                     }
-                    self.verify_guest_checkpoint_control(
-                        &context.runtime,
-                        &context.name,
-                        process,
-                        &secret,
-                    )
+                    if let Some(listener) = &listener {
+                        listener.observe(|request| {
+                            context
+                                .runtime
+                                .query_checkpoint_control(&context.name, process, request)
+                                .map_err(Into::into)
+                        })?;
+                    }
+                    Ok(())
                 },
                 || Ok(self.secret(context.sandbox, context.generation)? == secret),
             )
@@ -550,7 +562,18 @@ impl LinuxWorker {
                 },
                 // RAM already contains the template process. Only rotate
                 // authorization; never dispatch startup a second time.
-                || self.initialize_guest_authorization(&context.name, &secret),
+                || {
+                    self.initialize_guest_authorization(&context.name, &secret)?;
+                    if let Some(listener) = &listener {
+                        listener.bind(|request| {
+                            context
+                                .runtime
+                                .bind_checkpoint_control(&context.name, &before.process, request)
+                                .map_err(Into::into)
+                        })?;
+                    }
+                    Ok(())
+                },
                 confirm,
             )?
         };

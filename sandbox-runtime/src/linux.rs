@@ -1453,18 +1453,39 @@ impl Runtime {
         id: &str,
         expected: &RuntimeProcessIdentity,
     ) -> Result<Vec<u8>, RuntimeError> {
+        self.query_checkpoint_control(id, expected, br#"{"operation":"probe"}"#)
+    }
+
+    /// Read the current management listener under this runtime's shared gate.
+    /// # Errors
+    /// Gate contention, a changed VMM/socket or an unknown exchange refuses.
+    pub fn query_checkpoint_control(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        request: &[u8],
+    ) -> Result<Vec<u8>, RuntimeError> {
         let _gate = self
             .config
             .host_slot
             .as_ref()
             .map(|slot| slot.helper_gate.try_acquire_shared(Some(slot)))
             .transpose()?;
-        self.exchange_hot_fanout_control(
-            id,
-            expected,
-            br#"{"operation":"probe"}"#,
-            Duration::from_secs(2),
-        )
+        self.exchange_hot_fanout_control(id, expected, request, Duration::from_secs(2))
+    }
+
+    /// Initialize a new management identity under the original exclusive gate.
+    /// The caller checks its durable Restore activation permit and exact work.
+    /// # Errors
+    /// An unknown exchange supplies no readiness evidence.
+    pub fn bind_checkpoint_control(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        request: &[u8],
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let _gate = self.acquire_helper_gate()?;
+        self.exchange_hot_fanout_control(id, expected, request, Duration::from_secs(2))
     }
 
     /// Connect to the protected control socket of this exact opted-in VMM.

@@ -113,7 +113,7 @@ impl Fixture {
     }
 }
 
-fn plan(id: &str, sequence: u64) -> HostCheckpointMaterialPlan {
+pub(in crate::controller) fn plan(id: &str, sequence: u64) -> HostCheckpointMaterialPlan {
     let deployment = sandproof_protocol::DeploymentId::try_from("deployment").unwrap();
     HostCheckpointMaterialPlan {
         operation: OperationKey {
@@ -558,6 +558,7 @@ fn material_work(receipt: &HostCheckpointAdoption, sequence: u64) -> CheckpointM
             manifest: receipt.manifest_sha256,
             adoption: receipt.digest().unwrap(),
         },
+        destination: None,
     }
 }
 
