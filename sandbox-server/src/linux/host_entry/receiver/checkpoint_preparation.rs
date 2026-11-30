@@ -204,12 +204,31 @@ enum GuestStatus {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Process {
-    #[serde(rename = "pid")]
-    _pid: NonZeroU32,
+    pid: NonZeroU32,
     #[serde(rename = "start_ticks")]
     _start_ticks: NonZeroU64,
-    #[serde(rename = "pid_namespace")]
-    _pid_namespace: NonZeroU64,
+    pid_namespace: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedScope {
+    #[serde(rename = "device")]
+    _device: u64,
+    #[serde(rename = "inode")]
+    _inode: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedReceipt {
+    workspace: String,
+    material_sha256: String,
+    process: Process,
+    keeper: Process,
+    #[serde(rename = "scope")]
+    _scope: PreparedScope,
+    material_occupancy: Vec<Value>,
 }
 
 fn verify_candidate_result(
@@ -221,12 +240,21 @@ fn verify_candidate_result(
         return Err(JournalError::InvalidHostEvidence);
     }
     match (reply.status, reply.receipt) {
-        (GuestStatus::Prepared, Some(receipt))
-            if receipt["workspace"] == "/work"
-                && receipt["material_sha256"] == plan["material_sha256"] =>
-        {
-            serde_json::from_value::<Process>(receipt["process"].clone())?;
-            let bytes = serde_json::to_vec(&(plan, &receipt))?;
+        (GuestStatus::Prepared, Some(receipt)) => {
+            let fact: PreparedReceipt = serde_json::from_value(receipt.clone())?;
+            if fact.workspace != "/work"
+                || plan["material_sha256"].as_str() != Some(fact.material_sha256.as_str())
+                || fact.process.pid == fact.keeper.pid
+                || fact.process.pid_namespace != fact.keeper.pid_namespace
+                || !(1..=32).contains(&fact.material_occupancy.len())
+            {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+            // This is the same complete, canonical guest reply fingerprint
+            // used by the historical fork dispatcher.
+            let bytes = serde_json::to_vec(&json!({
+                "version": 1, "plan": plan, "status": "prepared", "receipt": receipt,
+            }))?;
             Ok(Some(ContentDigest::from_sha256(
                 Sha256::digest(bytes).into(),
             )))
@@ -247,15 +275,23 @@ mod tests {
             "version":1,"plan":plan,"status":"prepared",
             "receipt":{
                 "workspace":"/work", "material_sha256":"digest",
-                "process":{"pid":11,"start_ticks":1200,"pid_namespace":19}
+                "process":{"pid":11,"start_ticks":1200,"pid_namespace":19},
+                "keeper":{"pid":10,"start_ticks":1100,"pid_namespace":19},
+                "scope":{"device":0,"inode":9},
+                "material_occupancy":[{"mount_id":20}]
             }
         });
         let check =
             |reply: &Value| verify_candidate_result(&serde_json::to_vec(reply).unwrap(), &plan);
-        assert!(check(&reply).unwrap().is_some());
+        let full_reply = serde_json::to_vec(&reply).unwrap();
+        let expected = ContentDigest::from_sha256(Sha256::digest(full_reply).into());
+        assert_eq!(check(&reply).unwrap(), Some(expected));
         reply["receipt"]["process"]["start_ticks"] = json!(0);
         assert!(check(&reply).is_err());
         reply["receipt"]["process"]["start_ticks"] = json!(1200);
+        reply["receipt"]["keeper"]["pid_namespace"] = json!(20);
+        assert!(check(&reply).is_err());
+        reply["receipt"]["keeper"]["pid_namespace"] = json!(19);
         reply["plan"]["operation_id"] = json!("other");
         assert!(check(&reply).is_err());
         let unknown = json!({"version":1,"plan":plan,"status":"unknown"});
