@@ -435,10 +435,11 @@ def stop_role(name, output, live, facts, boot_id):
     else:
         require(intent.exists() and record(intent) == source,
                 'original role vanished without its recorded stop intent')
+    bound_pidfd = live[name].fd if name in live else None
     deadline = time.monotonic() + 2
-    while original_process(source) and time.monotonic() < deadline:
+    while original_process(source, pidfd=bound_pidfd) and time.monotonic() < deadline:
         time.sleep(.05)
-    require(not original_process(source), 'original role PID/start clock still present')
+    require(not original_process(source, pidfd=bound_pidfd), 'original role PID/start clock still present')
     receipt(output, name + '-exit', source)
 
 

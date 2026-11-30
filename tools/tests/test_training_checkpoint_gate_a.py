@@ -1,4 +1,5 @@
 """No-KVM regression for the protected Save setup and material readback."""
+import errno
 import hashlib
 import json
 import os
@@ -281,3 +282,32 @@ class GateAStartupTests(unittest.TestCase):
         self.assertEqual(result['native'], {'sandbox': 1, 'operation': 1, 'generation': 1, 'vm': 0})
         self.assertEqual(activation_projection(activation_fault_lines(before + after), correlation='same-host'),
                          {'correlation': 'ambiguous', 'rows': 4})
+
+    def test_original_stat_esrch_needs_exact_exit_confirmation(self):
+        import lifecycle_unload_runtime as runtime
+
+        source = dict(pid=1234, start_time_ticks=987, boot_id='boot')
+        esrch = ProcessLookupError(errno.ESRCH, 'original stat task gone')
+        absent = FileNotFoundError(errno.ENOENT, 'original stat missing')
+        forbidden = PermissionError(errno.EACCES, 'original stat unreadable')
+        live = '1234 (original) S ' + '0 ' * 18 + '987'
+        with patch.object(Path, 'read_text', side_effect=['boot', esrch]), patch.object(
+                runtime, 'pidfd_exited', return_value=True) as exited:
+            self.assertFalse(runtime.original_process(source, pidfd=8))
+            exited.assert_called_once_with(8)
+        with patch.object(Path, 'read_text', side_effect=['boot', esrch, absent]):
+            self.assertFalse(runtime.original_process(source))
+        with patch.object(Path, 'read_text', side_effect=['boot', esrch, live]):
+            self.assertTrue(runtime.original_process(source))
+        with patch.object(Path, 'read_text', side_effect=['boot', esrch, esrch]), patch.object(
+                runtime, 'pidfd_exited', return_value=False):
+            with self.assertRaises(ProcessLookupError):
+                runtime.original_process(source, pidfd=8)
+        with patch.object(Path, 'read_text', side_effect=['boot', forbidden]):
+            with self.assertRaises(PermissionError):
+                runtime.original_process(source)
+        with patch.object(Path, 'read_text', side_effect=['old-boot', esrch]), patch.object(
+                runtime, 'pidfd_exited', return_value=True) as exited:
+            with self.assertRaisesRegex(ValueError, 'foreign original source boot'):
+                runtime.original_process(source, pidfd=8)
+            exited.assert_not_called()
