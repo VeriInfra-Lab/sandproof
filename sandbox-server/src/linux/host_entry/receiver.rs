@@ -44,7 +44,13 @@ impl LifecycleReceiver for RegisteredHost {
         request: BranchControlRequest,
         context: AuthenticatedCenterContext,
     ) -> Result<BranchControlReply, ReceiveError> {
-        let checkpoint = request.batch.checkpoint.clone();
+        use sandproof_controller_service::application::branching::BranchControlAction;
+        let checkpoint = self.checkpoint_save.as_ref().filter(|config| {
+            config.historical_fork && request.batch.checkpoint != config.native_pin
+                && request.operation.owner.as_str() == config.isolated_validation.tenant.get().to_string()
+                && matches!(request.action, BranchControlAction::Observe {}
+                    | BranchControlAction::Release { branch: Some(_) })
+        }).map_or_else(|| request.batch.checkpoint.clone(), |config| config.native_pin.clone());
         let count = request.targets.len();
         self.facade
             .lifecycle()
@@ -75,13 +81,38 @@ impl LifecycleReceiver for RegisteredHost {
             .checkpoint_save
             .as_ref()
             .filter(|config| {
-                config.revision == claim.template_revision
+                config.historical_fork && config.revision == claim.template_revision
                     && config.scope == claim.scope
                     && config.isolated_validation.tenant.get().to_string()
                         == claim.reader.owner.as_str()
             })
             .cloned()
             .ok_or(ReceiveError::Unavailable)?;
+        let binding = sandproof_host_service::HistoricalPrepareBinding {
+            runtime: config.runtime.clone(),
+            descriptor: config.isolated_validation.descriptor_digest,
+            max_material_bytes: config.max_bytes,
+        };
+        if !matches!(call.branches.action,
+            sandproof_controller_service::application::branching::BranchControlAction::Release { .. }) {
+            let result = self.historical_preparation_state(&context, &call, &config.root, &binding).await?;
+            use sandproof_controller_service::application::{
+                CheckpointPreparationStatus::Prepared,
+                branching::historical::HistoricalPrepareResult,
+            };
+            if call.selected.is_empty() {
+                return Ok(HistoricalPrepareReply {
+                    original: call,
+                    result: match result {
+                        Prepared(receipts) => HistoricalPrepareResult::Prepared { receipts },
+                        _ => HistoricalPrepareResult::Pending {},
+                    },
+                });
+            }
+            if !matches!(result, Prepared(ref receipts) if *receipts == call.selected) {
+                return Err(ReceiveError::Conflict);
+            }
+        }
         let count = call.branches.targets.len();
         self.facade
             .lifecycle()
@@ -89,11 +120,7 @@ impl LifecycleReceiver for RegisteredHost {
                 context,
                 call,
                 config.root,
-                sandproof_host_service::HistoricalPrepareBinding {
-                    runtime: config.runtime,
-                    descriptor: config.isolated_validation.descriptor_digest,
-                    max_material_bytes: config.max_bytes,
-                },
+                binding,
                 move |host, parent| {
                     let native = host.prepare_branch_control(
                         parent.sandbox(),

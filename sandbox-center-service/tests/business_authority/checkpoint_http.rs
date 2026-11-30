@@ -29,6 +29,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         CheckpointSavePolicy {
             scope: "workspace".try_into().unwrap(),
             storage_bytes: 100.try_into().unwrap(),
+            historical_fork: None,
         },
     ));
     let router = router_with_admission(
@@ -162,6 +163,7 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
             CheckpointSavePolicy {
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
+                historical_fork: None,
             },
         )),
         public_credentials(),

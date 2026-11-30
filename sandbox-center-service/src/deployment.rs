@@ -120,6 +120,7 @@ struct CheckpointSaveFile {
     scope: sandproof_protocol::ResourceId,
     storage_bytes: std::num::NonZeroU64,
     isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
+    historical_fork: Option<crate::CheckpointHistoricalForkPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -517,6 +518,7 @@ fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyEr
             || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
             || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
             || !file.bind.ip().is_loopback()
+            || (saved.historical_fork.is_some() && file.branching.is_none())
         {
             return Err(AssemblyError::InvalidConfiguration);
         }
@@ -537,6 +539,13 @@ fn checkpoint_registration(
         .map_err(|_| AssemblyError::InvalidConfiguration)?;
     if saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
         || descriptor.owner != Some(grant.tenant.get())
+        || saved.historical_fork.as_ref().is_some_and(|profile| {
+            profile.cold_create.template_revision != saved.revision
+                || &profile.cold_create.template_digest != grant.descriptor_digest.as_bytes()
+                || profile.cold_create.startup_timeout_ms == 0
+                || profile.cold_create.timeout_ms == 0
+                || profile.cold_create.timeout_ms > profile.cold_create.max_lifetime_ms
+        })
     {
         return Err(AssemblyError::InvalidConfiguration);
     }
@@ -548,6 +557,7 @@ fn checkpoint_registration(
         Some(crate::CheckpointSavePolicy {
             scope: saved.scope,
             storage_bytes: saved.storage_bytes,
+            historical_fork: saved.historical_fork,
         }),
     ))
 }

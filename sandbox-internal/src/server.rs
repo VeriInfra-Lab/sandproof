@@ -53,7 +53,7 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
             sandproof_controller_service::application::branching::historical::HistoricalPrepareReply,
             ReceiveError,
         >,
-    > + Send{
+    > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
@@ -64,6 +64,9 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError>,
     > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
     /// The original prepare declaration and read-only reconciliation are private.
     fn checkpoint_preparation(
         &self,

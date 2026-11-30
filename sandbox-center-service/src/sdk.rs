@@ -1,7 +1,7 @@
 //! E2B wire adapter only. SDK DTOs, HTTP parsing, error mapping and list cursor
 //! serialization stay in sandproof-api; global business decisions live here.
 mod checkpoint;
-pub use checkpoint::{CenterCheckpointPort, CheckpointSavePolicy};
+pub use checkpoint::{CenterCheckpointPort, CheckpointHistoricalForkPolicy, CheckpointSavePolicy};
 
 use crate::{AuthorityPort, CenterApplication, HostPort, TemplateProvider};
 use sandproof_api::{

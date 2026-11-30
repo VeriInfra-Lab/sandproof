@@ -50,6 +50,20 @@ pub enum HistoricalForkObservation {
 }
 
 impl SharedBusinessAuthority {
+    pub(crate) fn historical_fork_plan(
+        &self,
+        operation: &OperationKey,
+    ) -> Result<CheckpointPlan, PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        current.metadata.checkpoints.as_ref()
+            .and_then(|ledger| ledger.find(operation))
+            .map(crate::checkpoint::Record::plan)
+            .filter(|plan| plan.historical.is_some())
+            .cloned()
+            .ok_or(PortError::NotFound)
+    }
+
     pub(crate) fn historical_fork_destination(
         &self,
         plan: &CheckpointPlan,
@@ -263,10 +277,34 @@ impl SharedBusinessAuthority {
         observation: &HistoricalForkObservation,
         now_ms: u64,
     ) -> Result<(), PortError> {
+        self.observe_historical_fork_with_reader(host, plan, observation, None, now_ms)
+    }
+
+    pub(crate) fn observe_historical_fork_with_reader(
+        &self,
+        host: &NodeIdentity,
+        plan: &CheckpointPlan,
+        observation: &HistoricalForkObservation,
+        reader: Option<&sandproof_controller_service::CheckpointMaterialReaderReleased>,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
         let history = plan.historical.as_ref().ok_or(PortError::Invalid)?;
         if host != &plan.host {
             return Err(PortError::Conflict);
         }
+        let reader = reader.map(|receipt| {
+            if &receipt.node != host || receipt.operation != plan.operation
+                || !matches!(observation, HistoricalForkObservation::Routed(_)) {
+                return Err(PortError::Conflict);
+            }
+            Ok(crate::checkpoint::ReaderRelease {
+                operation: receipt.operation.clone(),
+                checkpoint: receipt.checkpoint.as_str().try_into().map_err(|_| PortError::Invalid)?,
+                adoption: receipt.adoption,
+                manifest: Some(receipt.manifest),
+                evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
+            })
+        }).transpose()?;
         let operation = &plan.operation;
         let identity = history.batch.batch_identity();
         let targets = &history.batch.placement().targets;
@@ -286,6 +324,12 @@ impl SharedBusinessAuthority {
                     .ok_or(DecisionError::NotFound)?;
                 let record = ledger.find(operation).ok_or(DecisionError::NotFound)?;
                 if record.is_duplicate(&receipt)? {
+                    if let Some(reader) = &reader {
+                        let mut next = current.clone();
+                        next.metadata.checkpoints.as_mut().and_then(|ledger| ledger.find_mut(operation))
+                            .ok_or(DecisionError::NotFound)?.release_reader(host, reader)?;
+                        return Ok((next, ()));
+                    }
                     return Ok((current.clone(), ()));
                 }
                 if matches!(
@@ -323,12 +367,15 @@ impl SharedBusinessAuthority {
                 let expires = now_ms
                     .checked_add(ledger.config().0.result_retention_ms)
                     .ok_or(DecisionError::Invalid)?;
-                next.metadata
+                let record = next.metadata
                     .checkpoints
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(operation))
-                    .ok_or(DecisionError::NotFound)?
-                    .observe(&receipt, expires);
+                    .ok_or(DecisionError::NotFound)?;
+                record.observe(&receipt, expires);
+                if let Some(reader) = &reader {
+                    record.release_reader(host, reader)?;
+                }
                 Ok((next, ()))
             })
             .map_err(authority_error)

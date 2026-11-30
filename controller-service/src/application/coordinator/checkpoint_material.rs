@@ -132,9 +132,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
         descriptor: sandproof_protocol::lifecycle::ContentDigest,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<u64, ApplicationError> {
         self.with_checkpoint_journal(context, &claim.node, |journal| {
-            journal
+            let carrier = journal
                 .require_checkpoint_reader_destination(
                     &claim.destination,
                     context,
@@ -151,7 +151,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::Conflict);
             }
-            Ok(())
+            Ok(carrier.generation())
         })
     }
 

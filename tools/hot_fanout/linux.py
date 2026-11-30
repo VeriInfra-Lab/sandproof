@@ -34,6 +34,7 @@ SYS_CLONE3 = 435  # Linux x86_64 and aarch64.
 MS_NOSUID = 2
 MS_NODEV = 4
 MS_NOEXEC = 8
+MS_BIND = 4096
 MS_REC = 16384
 MS_PRIVATE = 1 << 18
 PR_SET_NO_NEW_PRIVS = 38
@@ -91,7 +92,7 @@ def _restrict(libc, last_cap):
     _checked(libc.capset(ctypes.byref(header), data), "set fan-out capabilities")
 
 
-def _root(libc, slot, lowers, last_cap):
+def _root(libc, slot, lowers, last_cap, *, workspace=None):
     _checked(libc.unshare(CLONE_NEWNS), "create fan-out mount namespace")
     _mount(libc, None, "/", flags=MS_PRIVATE | MS_REC)
     options = (f"lowerdir={':'.join(map(str, lowers))},upperdir={slot / 'upper'},"
@@ -100,6 +101,12 @@ def _root(libc, slot, lowers, last_cap):
         raise ValueError("fan-out overlay paths exceed kernel option limit")
     merged = slot / "root"
     _mount(libc, "overlay", merged, "overlay", options=options)
+    if workspace is not None:
+        work = merged / "work"
+        work.mkdir(exist_ok=True)
+        if not stat.S_ISDIR(work.lstat().st_mode):
+            raise ValueError("branch workspace mountpoint must be a directory")
+        _mount(libc, workspace, work, flags=MS_BIND)
     os.chdir(merged)
     _pivot(libc)
     for target in ("/dev", "/proc", "/run", "/tmp"):
@@ -190,6 +197,7 @@ def _spawn_member(cgroup, work):
         api.PyOS_AfterFork_Parent()
         if pid < 0:
             raise OSError(error, "clone3 into fan-out cgroup")
+        return pid
     finally:
         os.close(fd)
 
@@ -315,6 +323,36 @@ def _owns_tcp_listener(cgroup, port, *, observe=False):
     return bool(listening) and listening == origins
 
 
+def pin_envd(path):
+    envd = os.memfd_create("sandproof-envd", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        # Execute the checked bytes even if the configured path is later
+        # replaced. The donor and its children cannot modify the payload.
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        pinned = os.open(path, flags)
+        with os.fdopen(pinned, "rb") as source, os.fdopen(os.dup(envd), "wb") as target:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError("fan-out envd must be a regular executable image")
+            if os.fstat(source.fileno()).st_size > 64 * 1024 * 1024:
+                raise ValueError("fan-out envd executable image too large")
+            expected = os.fstat(source.fileno()).st_size
+            for _ in range((expected + 1024 * 1024 - 1) // (1024 * 1024)):
+                target.write(source.read(1024 * 1024))
+            if source.read(1):
+                raise ValueError("fan-out envd grew while copying the executable")
+        os.lseek(envd, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(envd), "rb") as payload:
+            if hashlib.file_digest(payload, "sha256").hexdigest() != ENVD_SHA256:
+                raise ValueError("fan-out envd does not match the pinned build")
+        os.fchmod(envd, 0o500)
+        fcntl.fcntl(envd, fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+        return envd
+    except BaseException:
+        os.close(envd)
+        raise
+
+
 class LinuxGuest:
     """Bind one pre-prepared live donor and frozen root layers to the guest gate."""
 
@@ -358,29 +396,8 @@ class LinuxGuest:
             if int(fd.name) > 2 and int(fd.name) not in manager_fds:
                 raise ValueError("fan-out checkpoint requires closed nonstandard descriptors")
 
-        envd = os.memfd_create("sandproof-envd", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        envd = pin_envd(self.envd)
         try:
-            # Execute the checked bytes even if the configured path is later
-            # replaced. The donor and its children cannot modify the payload.
-            flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-            pinned = os.open(self.envd, flags)
-            with os.fdopen(pinned, "rb") as source, os.fdopen(os.dup(envd), "wb") as target:
-                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                    raise ValueError("fan-out envd must be a regular executable image")
-                if os.fstat(source.fileno()).st_size > 64 * 1024 * 1024:
-                    raise ValueError("fan-out envd executable image too large")
-                expected = os.fstat(source.fileno()).st_size
-                for _ in range((expected + 1024 * 1024 - 1) // (1024 * 1024)):
-                    target.write(source.read(1024 * 1024))
-                if source.read(1):
-                    raise ValueError("fan-out envd grew while copying the executable")
-            os.lseek(envd, 0, os.SEEK_SET)
-            with os.fdopen(os.dup(envd), "rb") as payload:
-                if hashlib.file_digest(payload, "sha256").hexdigest() != ENVD_SHA256:
-                    raise ValueError("fan-out envd does not match the pinned build")
-            os.fchmod(envd, 0o500)
-            fcntl.fcntl(envd, fcntl.F_ADD_SEALS,
-                        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
             manager, donor = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             try:
                 self.donor = os.fork()

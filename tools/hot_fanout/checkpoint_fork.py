@@ -1,0 +1,359 @@
+"""Historical branch activation on the existing, authenticated guest listener."""
+
+from dataclasses import asdict
+import ctypes
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import socket
+import threading
+import time
+
+from .checkpoint import Plan, VERSION
+from .checkpoint_linux import Process, _pids
+from .checkpoint_restore import LinuxRestoreEffects, _process
+from .control import identifier, private_directory, sync_directory
+from .linux import _owns_tcp_listener, _root, _spawn_member, _status, _wait_exit, pin_envd
+
+ROUTE = "checkpoint_fork_route"
+ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
+
+
+def _close_extra(keep):
+    for entry in Path("/proc/self/fd").iterdir():
+        fd = int(entry.name)
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _port(value):
+    if type(value) is not int or not 31000 <= value < 31100:
+        raise ValueError("invalid original branch port")
+    return value
+
+
+def _bridge(incoming, netns, port, slots):
+    try:
+        with incoming:
+            # Socket creation (and therefore its network namespace) must be
+            # done by the branch worker after entering the pinned namespace.
+            os.setns(netns, 0)
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as inside:
+                readers = [incoming, inside]
+                incoming.settimeout(10)
+                inside.settimeout(10)
+                while readers:
+                    ready, _, _ = select.select(readers, [], [], 300)
+                    if not ready:
+                        break
+                    for source in ready:
+                        destination = inside if source is incoming else incoming
+                        block = source.recv(64 * 1024)
+                        if block:
+                            destination.sendall(block)
+                        else:
+                            readers.remove(source)
+                            destination.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+    finally:
+        slots.release()
+
+
+def _relay(listener, netns, port):
+    _close_extra({listener.fileno(), netns})
+    slots = threading.BoundedSemaphore(16)
+    while True:
+        incoming, _ = listener.accept()
+        if not slots.acquire(blocking=False):
+            incoming.close()
+            continue
+        threading.Thread(target=_bridge, args=(incoming, netns, port, slots), daemon=True).start()
+
+
+def _binary_digest(value):
+    blob = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return list(hashlib.sha256(blob).digest())
+
+
+class BranchListeners:
+    def __init__(self, checkpoint, native, data):
+        self.checkpoint = checkpoint
+        self.native = native
+        self.data = Path(data)
+        self.effects = LinuxRestoreEffects(None, checkpoint.candidate_lookup)
+        private_directory(self.data)
+
+    def launch(self, plan, receipt, port, token):
+        candidate = self.checkpoint.candidate_lookup(plan)
+        if candidate is None or self.effects.candidate_state(plan, receipt) != "T":
+            raise ValueError("original historical process is no longer stopped")
+        keeper = candidate.init
+        scope = Path("/proc") / str(keeper.pid) / "ns"
+        # Kernel namespace file descriptors pin the actual namespaces. Recheck
+        # both the keeper and original stopped worker after opening them.
+        netns = os.open(scope / "net", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            pidns = os.open(scope / "pid", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                return self._start(plan, receipt, candidate, port, token, netns, pidns)
+            finally:
+                os.close(pidns)
+        finally:
+            os.close(netns)
+
+    def _start(self, plan, receipt, candidate, port, token, netns, pidns):
+        if (os.fstat(pidns).st_ino != candidate.init.pid_namespace
+                or self.effects.candidate_state(plan, receipt) != "T"):
+            raise ValueError("candidate namespaces changed")
+        slot = self.data / plan.candidate_id
+        slot.mkdir(mode=0o700)
+        for directory in ("root", "upper", "work"):
+            (slot / directory).mkdir(mode=0o700)
+        native = self.native
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("0.0.0.0", port))
+            listener.listen(16)
+            relay = _spawn_member(candidate.scope, lambda: _relay(listener, netns, port))
+        envd = pin_envd(native.envd)
+        pinned_image = os.fstat(envd)
+        read, write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            def launch():
+                os.setns(netns, 0)
+                os.setns(pidns, 0)
+                child = os.fork()
+                if child:
+                    os.write(write, str(child).encode())
+                    _close_extra(set())
+                    os._exit(max(0, _wait_exit(child)))
+                _close_extra({envd})
+                _root(ctypes.CDLL(None, use_errno=True), slot, native.lowers, native.last_cap,
+                      workspace=candidate.merged)
+                os.execve(envd, ["envd", "-isnotfc", "-no-cgroups", "-port", str(port)], ENV)
+
+            _spawn_member(candidate.scope, launch)
+            if not select.select([read], [], [], 2)[0]:
+                raise TimeoutError("branch envd launch unconfirmed")
+            envd_pid = int(os.read(read, 32))
+        finally:
+            os.close(read)
+            os.close(write)
+            os.close(envd)
+        binding = {"envd": asdict(Process.read(envd_pid)), "relay": asdict(Process.read(relay)),
+                   "image": [pinned_image.st_dev, pinned_image.st_ino]}
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                if (self._present(candidate, port, binding)
+                        and _status(port, "GET", "/health", 0.25) == 204):
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(0.02)
+        else:
+            raise TimeoutError("branch listener unavailable")
+        init = json.dumps({"accessToken": token, "defaultUser": native.default_user,
+                           "defaultWorkdir": "/work"})
+        if (_status(port, "POST", "/init", 0.5, body=init) != 204
+                or not self.ready(plan, receipt, port, token, binding, states={"T"})):
+            raise ValueError("branch SDK initialization failed")
+        self.effects.candidate_signal(plan, receipt)
+        while time.monotonic() < deadline + 1:
+            if self.ready(plan, receipt, port, token, binding, states={"R", "S"}):
+                return binding
+            time.sleep(0.02)
+        raise TimeoutError("historical process did not resume")
+
+    @staticmethod
+    def _present(candidate, port, binding):
+        envd, relay = (_process(binding[key]) for key in ("envd", "relay"))
+        pids = _pids(candidate.scope)
+        if (not envd.current() or not relay.current() or not {envd.pid, relay.pid} <= pids
+                or envd.pid_namespace != candidate.init.pid_namespace):
+            return False
+        process = Path("/proc") / str(envd.pid)
+        image = (process / "exe").stat()
+        work = (process / "root/work").stat()
+        return ([image.st_dev, image.st_ino] == binding["image"]
+                and os.path.samestat(work, candidate.merged.stat())
+                and _owns_tcp_listener(candidate.scope, port))
+
+    def ready(self, plan, receipt, port, token, binding, *, states=None):
+        candidate = self.checkpoint.candidate_lookup(plan)
+        if candidate is None:
+            return False
+        if states is not None and self.effects.candidate_state(plan, receipt) not in states:
+            return False
+        return (self._present(candidate, port, binding)
+                and _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=token) == 200)
+
+    def clean(self, plan):
+        # CRIU cleanup kills the entire original cgroup, including relay and
+        # envd. Prove its separately mounted root is now gone before removing it.
+        path = self.data / plan.candidate_id
+        if self.checkpoint.candidate_lookup(plan) is not None:
+            return False
+        if path.exists():
+            shutil.rmtree(path)
+            sync_directory(self.data)
+        return not path.exists()
+
+
+class HistoricalForkGuest:
+    def __init__(self, owner, listeners):
+        self.owner = owner
+        self.listeners = listeners
+        self.directory = owner.state / "fork"
+        private_directory(self.directory)
+        sync_directory(owner.state)
+
+    def __getattr__(self, name):
+        return getattr(self.owner, name)
+
+    def _path(self, plan):
+        return self.directory / (plan.operation_id + ".json")
+
+    def _store(self, path, row):
+        self.owner._write(path, row)
+        sync_directory(self.directory)
+
+    def dispatch(self, request):
+        with self.owner.requests:
+            if request.get("operation") == ROUTE:
+                return self._route(request)
+            if request.get("operation") == "checkpoint_discard":
+                plan = Plan.parse(request["plan"])
+                if plan.target.kind == "branch":
+                    return self._discard(request, plan)
+            return self.owner.dispatch(request)
+
+    def _discard(self, request, plan):
+        path = self._path(plan)
+        row = self.owner._row(path, plan)
+        if row is not None and row["phase"] != "released":
+            row["phase"] = "closing"
+            self._store(path, row)
+        result = self.owner.dispatch(request)
+        if result.get("status") == "discarded":
+            if not self.listeners.clean(plan):
+                return {**result, "status": "unknown"}
+            if row is not None and row["phase"] != "released":
+                row["phase"] = "released"
+                row.pop("token", None)
+                self._store(path, row)
+        return result
+
+    def _route(self, request):
+        fields = {"operation", "version", "original"}
+        if (request.keys() not in (fields, fields | {"access_token"})
+                or type(request["version"]) is not int or request["version"] != VERSION):
+            raise ValueError("invalid historical activation")
+        original = request["original"]
+        if type(original) is not dict or original.keys() != {
+                "batch_id", "ordinal", "count", "plan", "prepared", "port"}:
+            raise ValueError("invalid original branch registration")
+        identifier(original["batch_id"])
+        ordinal, count, port = original["ordinal"], original["count"], _port(original["port"])
+        if type(ordinal) is not int or type(count) is not int or not 0 <= ordinal < count <= 64:
+            raise ValueError("invalid branch ordinal")
+        plan = Plan.parse(original["plan"])
+        self.owner._check_plan(plan)
+        if (plan.kind != "prepare" or plan.target.kind != "branch"
+                or plan.target.target_id != plan.candidate_id or plan.target.generation != 1):
+            raise ValueError("invalid exact branch plan")
+        path = self._path(plan)
+        row = self.owner._row(path, plan)
+        reply = {"version": VERSION, "original": original}
+        token = request.get("access_token")
+        if row is not None:
+            if (row["original"] != original
+                    or (token is not None and row.get("token") not in (None, token))):
+                raise ValueError("original branch registration changed")
+            if row["phase"] == "ready":
+                return self._observe_ready(plan, row, reply)
+            if row["phase"] == "launching":
+                # The original activation may already have started. Fence
+                # further starts and let the host drive exact full cleanup.
+                row["phase"] = "failed"
+                self._store(path, row)
+            return dict(reply, status="failed")
+        if type(token) is not str or not 1 <= len(token) <= 128:
+            return dict(reply, status="unknown")
+        prepared = self.owner.dispatch({"operation": "checkpoint_observe", "version": VERSION,
+                                        "plan": plan.wire()})
+        if prepared.get("status") != "prepared" or _binary_digest(prepared) != original["prepared"]:
+            return dict(reply, status="unknown")
+        for old in self._batch(original["batch_id"]):
+            if (old["original"]["ordinal"] == ordinal or old["original"]["count"] != count
+                    or old["original"]["port"] == port):
+                raise ValueError("duplicate original branch position")
+        row = {"plan": plan.wire(), "original": original, "prepared": prepared["receipt"],
+               "token": token, "phase": "launching"}
+        self._store(path, row)
+        try:
+            row["binding"] = self.listeners.launch(plan, row["prepared"], port, token)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            row["phase"] = "failed"
+            self._store(path, row)
+            return dict(reply, status="failed")
+        row["phase"] = "ready"
+        self._store(path, row)
+        return self._observe_ready(plan, row, reply)
+
+    def _observe_ready(self, plan, row, reply):
+        try:
+            if self.listeners.ready(plan, row["prepared"], row["original"]["port"],
+                                    row["token"], row["binding"]):
+                return dict(reply, status="routed", listener=row["binding"]["envd"])
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            pass
+        return dict(reply, status="unknown")
+
+    def _batch(self, batch_id):
+        identifier(batch_id)
+        rows = [json.loads(path.read_bytes()) for path in self.directory.glob("*.json")]
+        selected = [row for row in rows if row["original"]["batch_id"] == batch_id]
+        return sorted(selected, key=lambda row: row["original"]["ordinal"])
+
+    def branch_control(self, message):
+        """Use the original SDK route's Observe and Release on this guest."""
+        with self.owner.requests:
+            if message.get("operation") not in ("observe", "release"):
+                return None
+            batch_id = message.get("batch_id")
+            rows = self._batch(batch_id)
+            if not rows:
+                return None
+            if message["operation"] == "release":
+                if message.keys() != {"operation", "batch_id", "branch_id"}:
+                    raise ValueError("historical release requires one original ID")
+                branch = identifier(message["branch_id"])
+                matches = [row for row in rows if row["plan"]["candidate_id"] == branch]
+                if len(matches) != 1:
+                    raise ValueError("historical release changes the original branch")
+                plan = Plan.parse(matches[0]["plan"])
+                self._discard({"operation": "checkpoint_discard", "version": VERSION,
+                               "plan": plan.wire()}, plan)
+                rows = self._batch(batch_id)
+            elif message.keys() != {"operation", "batch_id"}:
+                raise ValueError("invalid historical branch observation")
+            active, released = [], []
+            for row in rows:
+                plan = Plan.parse(row["plan"])
+                if row["phase"] == "released":
+                    released.append(plan.candidate_id)
+                elif row["phase"] == "ready" and self._observe_ready(plan, row, {})["status"] == "routed":
+                    active.append({"branch_id": plan.candidate_id, "port": row["original"]["port"]})
+            if len(active) + len(released) != rows[0]["original"]["count"]:
+                return {"status": "pending", "batch_id": batch_id}
+            if not active:
+                return {"status": "released", "batch_id": batch_id}
+            return {"status": "ready", "batch_id": batch_id, "branches": active, "released": released}

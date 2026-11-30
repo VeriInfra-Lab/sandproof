@@ -723,7 +723,7 @@ fn checkpoint_export_fixture(
 fn checkpoint_import_fixture(
     materials: &mut [sandproof_controller_service::CheckpointReadMaterial],
 ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
-    use sandproof_host_service::checkpoint_material::send_historical_fork_material;
+    use sandproof_host_service::checkpoint_material::{import_guest_request, verify_guest_import};
     use std::fmt::Write as _;
     let material = &mut materials[0];
     let raw_digest = material.plan().manifest_sha256()?;
@@ -963,6 +963,8 @@ async fn exercise_historical_preparation(
             HistoricalPrepareCall {
                 branches,
                 material: read.clone(),
+                original_prepare: sandproof_protocol::lifecycle::ContentDigest::from_sha256([7; 32]),
+                selected: Vec::new(),
             },
             material.clone(),
             HistoricalPrepareBinding {

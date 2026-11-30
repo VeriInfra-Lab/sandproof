@@ -17,6 +17,9 @@ pub const HISTORICAL_PREPARE_BYTES: usize = 16 * 1024;
 pub struct HistoricalPrepareCall {
     pub branches: BranchControlRequest,
     pub material: ForkReadIntent,
+    pub original_prepare: ContentDigest,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<ContentDigest>,
 }
 
 impl HistoricalPrepareCall {
@@ -27,6 +30,10 @@ impl HistoricalPrepareCall {
             && self.material.reader == self.branches.operation
             && self.material.destination == self.branches.parent
             && self.material.checkpoint.as_str() == self.branches.batch.checkpoint.as_str()
+            && *self.original_prepare.as_bytes() != [0; 32]
+            && (self.selected.is_empty()
+                || (matches!(self.branches.action, BranchControlAction::Start {})
+                    && exact_receipts(&self.selected, self)))
             && matches!(
                 self.branches.action,
                 BranchControlAction::Start {}
@@ -54,13 +61,13 @@ impl HistoricalPrepareReply {
         self.original == *call
             && match &self.result {
                 HistoricalPrepareResult::Prepared { receipts } => exact_receipts(receipts, call),
+                HistoricalPrepareResult::Routed { registrations, reader } => {
+                    !call.selected.is_empty()
+                        && exact_receipts(registrations, call)
+                        && exact_reader(reader, call)
+                }
                 HistoricalPrepareResult::Discarded { receipts, reader } => {
-                    exact_receipts(receipts, call)
-                        && reader.operation == call.material.reader
-                        && reader.node == call.material.node
-                        && reader.checkpoint.as_str() == call.material.checkpoint.as_str()
-                        && reader.manifest == call.material.manifest
-                        && reader.adoption == call.material.adoption
+                    exact_receipts(receipts, call) && exact_reader(reader, call)
                 }
                 HistoricalPrepareResult::Unavailable { ordinal, receipt } => {
                     *ordinal < call.branches.targets.len() && *receipt.as_bytes() != [0; 32]
@@ -81,10 +88,22 @@ pub enum HistoricalPrepareResult {
         ordinal: usize,
         receipt: ContentDigest,
     },
+    Routed {
+        registrations: Vec<ContentDigest>,
+        reader: CheckpointMaterialReaderReleased,
+    },
     Discarded {
         receipts: Vec<ContentDigest>,
         reader: CheckpointMaterialReaderReleased,
     },
+}
+
+fn exact_reader(reader: &CheckpointMaterialReaderReleased, call: &HistoricalPrepareCall) -> bool {
+    reader.operation == call.material.reader
+        && reader.node == call.material.node
+        && reader.checkpoint.as_str() == call.material.checkpoint.as_str()
+        && reader.manifest == call.material.manifest
+        && reader.adoption == call.material.adoption
 }
 
 fn exact_receipts(receipts: &[ContentDigest], call: &HistoricalPrepareCall) -> bool {

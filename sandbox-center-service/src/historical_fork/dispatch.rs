@@ -2,7 +2,7 @@
 use crate::{
     CenterApplication, HostPort, RegisteredHosts, TemplateProvider,
     business::{HistoricalForkObservation, SharedBusinessAuthority},
-    checkpoint::{Allocation, CandidateEvidence, CheckpointPlan, WorkPosition},
+    checkpoint::{Allocation, CandidateEvidence, CheckpointPlan, ForkRouteRegistration, WorkPosition},
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
@@ -15,12 +15,13 @@ pub struct HistoricalHostReceipt {
     pub authenticated_node: NodeIdentity,
     pub original: CheckpointPlan,
     pub observation: HistoricalForkObservation,
+    pub reader: Option<sandproof_controller_service::CheckpointMaterialReaderReleased>,
 }
 
 pub enum HistoricalHostWork<'a> {
     Prepare(&'a ForkReadIntent),
     Observe(&'a ForkReadIntent),
-    Activate(&'a [CandidateEvidence]),
+    Activate(&'a ForkReadIntent, &'a [CandidateEvidence]),
     Discard(&'a ForkReadIntent),
 }
 
@@ -56,7 +57,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let now = self.now()?;
         let (plan, initial) = match authority.claim_historical_fork_dispatch(operation, now) {
             Ok(plan) => (plan, true),
-            Err(PortError::Conflict) => (authority.checkpoint_reconciliation(operation)?, false),
+            Err(PortError::Conflict) => (authority.historical_fork_plan(operation)?, false),
             Err(error) => return Err(error),
         };
         let current = authority.checkpoint_work(&plan.host, operation)?;
@@ -77,7 +78,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 material = claim()?;
                 HistoricalHostWork::Observe(&material)
             }
-            WorkPosition::Selected { candidates } => HistoricalHostWork::Activate(candidates),
+            WorkPosition::Selected { candidates } => {
+                material = claim()?;
+                HistoricalHostWork::Activate(&material, candidates)
+            }
             WorkPosition::CleaningUp { .. } => {
                 material = claim()?;
                 HistoricalHostWork::Discard(&material)
@@ -87,16 +91,22 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let Some(reply) = host.drive_fork(&plan, work)? else {
             return Ok(());
         };
-        if reply.original != plan {
-            return Err(PortError::Conflict);
-        }
-        authority.observe_historical_fork(
-            &reply.authenticated_node,
-            &plan,
-            &reply.observation,
-            self.now()?,
-        )
+        settle_reply(&authority, &plan, reply, self.now()?)
     }
+}
+
+fn settle_reply(
+    authority: &SharedBusinessAuthority,
+    plan: &CheckpointPlan,
+    reply: HistoricalHostReceipt,
+    now: u64,
+) -> Result<(), PortError> {
+    if reply.original != *plan {
+        return Err(PortError::Conflict);
+    }
+    authority.observe_historical_fork_with_reader(
+        &reply.authenticated_node, plan, &reply.observation, reply.reader.as_ref(), now,
+    )
 }
 
 fn read_intent(
@@ -138,13 +148,11 @@ impl HistoricalForkHost for RegisteredHosts {
         let Allocation::Fork { placement } = &original.allocation else {
             return Err(PortError::Invalid);
         };
-        let (material, action) = match work {
-            HistoricalHostWork::Prepare(material) => (material, BranchControlAction::Start {}),
-            HistoricalHostWork::Observe(material) => (material, BranchControlAction::Observe {}),
-            HistoricalHostWork::Discard(material) => {
-                (material, BranchControlAction::Release { branch: None })
-            }
-            HistoricalHostWork::Activate(_) => return Ok(None),
+        let (material, action, selected) = match work {
+            HistoricalHostWork::Prepare(material) => (material, BranchControlAction::Start {}, &[][..]),
+            HistoricalHostWork::Observe(material) => (material, BranchControlAction::Observe {}, &[][..]),
+            HistoricalHostWork::Discard(material) => (material, BranchControlAction::Release { branch: None }, &[][..]),
+            HistoricalHostWork::Activate(material, selected) => (material, BranchControlAction::Start {}, selected),
         };
         let client = self.client(&original.host)?;
         let call = HistoricalPrepareCall {
@@ -156,12 +164,16 @@ impl HistoricalForkHost for RegisteredHosts {
                 action: action.clone(),
             },
             material: material.clone(),
+            original_prepare: sandproof_controller_service::application::branching::historical::
+                historical_guest_reply_digest(&serde_json::to_vec(original).map_err(|_| PortError::Invalid)?),
+            selected: selected.iter().map(|candidate| candidate.prepared).collect(),
         };
         let result = self
             .runtime
             .block_on(client.historical_prepare(&call))
             .map_err(|_| PortError::OutcomeUnknown)?
             .result;
+        let mut reader = None;
         let observation = match (action, result) {
             (_, HistoricalPrepareResult::Pending {}) => return Ok(None),
             (
@@ -180,6 +192,15 @@ impl HistoricalForkHost for RegisteredHosts {
                     })
                     .collect(),
             ),
+            (
+                BranchControlAction::Start {},
+                HistoricalPrepareResult::Routed { registrations, reader: closed },
+            ) if registrations.len() == selected.len() => {
+                reader = Some(closed);
+                HistoricalForkObservation::Routed(selected.iter().cloned().zip(registrations)
+                    .map(|(candidate, registration)| ForkRouteRegistration { candidate, registration })
+                    .collect())
+            }
             (
                 BranchControlAction::Start {},
                 HistoricalPrepareResult::Unavailable { ordinal, receipt },
@@ -201,6 +222,7 @@ impl HistoricalForkHost for RegisteredHosts {
             authenticated_node: original.host.clone(),
             original: original.clone(),
             observation,
+            reader,
         }))
     }
 }

@@ -265,8 +265,7 @@ impl RestoreGuestTransport for &sandproof_node::NativeBranchControl {
         let mut stream = self
             .open_checkpoint_material(request, std::time::Duration::from_secs(60))
             .map_err(|_| JournalError::UnresolvedAction)?;
-        material.write_import_payload(&mut stream)?;
-        stream.finish_upload()?;
+        super::write_guest_import(material, &mut stream)?;
         Ok(stream.reply()?)
     }
 

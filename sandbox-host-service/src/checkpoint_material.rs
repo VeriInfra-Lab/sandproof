@@ -198,7 +198,11 @@ pub fn verify_guest_export(
     )
 }
 
-pub(crate) fn checked_fork_material<'a>(
+/// Verify the original B source before lending its one self-contained material.
+///
+/// # Errors
+/// Mismatched capture identity or unsupported physical ancestry refuses import.
+pub fn checked_fork_material<'a>(
     graph: &'a mut [CheckpointReadMaterial],
     claim: &ForkReadIntent,
 ) -> Result<&'a mut CheckpointReadMaterial, JournalError> {

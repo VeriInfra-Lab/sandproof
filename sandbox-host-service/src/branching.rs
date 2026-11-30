@@ -372,7 +372,7 @@ fn probe_exited_parent<H: ControllerHost, B>(
     Ok(BranchControlStatus::ParentExited { source })
 }
 
-fn arm_observed_routes<H: ControllerHost>(
+pub(crate) fn arm_observed_routes<H: ControllerHost>(
     app: &ControllerApplication<H>,
     request: &BranchControlRequest,
     context: &AuthenticatedCenterContext,
