@@ -378,7 +378,6 @@ impl Record {
         }
         Some(match self.progress {
             Progress::Queued {} | Progress::Claimed {} => RecoverySelection::Undecided,
-            Progress::CleaningUp {} => RecoverySelection::KeepSource,
             Progress::Decided {}
             | Progress::Finished {
                 disposition: HostDisposition::Activated {},
@@ -391,7 +390,8 @@ impl Record {
                     },
                 ..
             } => RecoverySelection::TargetEnded,
-            Progress::Finished {
+            Progress::CleaningUp {}
+            | Progress::Finished {
                 disposition: HostDisposition::Cleaned { .. },
                 ..
             } => RecoverySelection::KeepSource,
@@ -700,6 +700,12 @@ impl CheckpointLedger {
     ) -> Result<(), DecisionError> {
         self.records.retain(|row| {
             !row.cleaned()
+                || (row.recovery_selection() == Some(RecoverySelection::TargetEnded)
+                    && target(&row.plan.request.action).is_some_and(|target| {
+                        center
+                            .lifecycle_session(&row.plan.operation.owner, &target.execution.session)
+                            .is_some()
+                    }))
                 || row.view(now_ms).is_some()
                 || !center
                     .public_request_window(&row.plan.operation.owner)

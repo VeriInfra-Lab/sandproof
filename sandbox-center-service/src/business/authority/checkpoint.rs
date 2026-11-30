@@ -269,7 +269,7 @@ impl SharedBusinessAuthority {
 
     /// # Errors
     /// A missing or changed plan, or Redis that cannot reconfirm the prior CAS,
-    /// supplies no choice. Only KeepSource permits continuing the original C,
+    /// supplies no choice. Only `KeepSource` permits continuing the original C,
     /// subject to the host's independent identity and readiness checks.
     pub fn checkpoint_restore_selection(
         &self,

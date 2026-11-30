@@ -110,6 +110,10 @@ fn operation(owner: &TenantId, request: &Request) -> OperationKey {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original operation and its duplicate, stale and quota cases"
+)]
 fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
