@@ -59,7 +59,13 @@ impl RegisteredHost {
         else {
             return Err(ReceiveError::Conflict);
         };
-        if !dispatch.valid() || !matches!(expected.execution.target, TargetId::Original { .. }) {
+        // The persisted native branch record owns the initial execution.
+        // A selected replacement needs its own installed route before it can
+        // be used as the source of another Restore.
+        if !dispatch.valid()
+            || (matches!(expected.execution.target, TargetId::Branch { .. })
+                && expected.execution.generation.get() != 1)
+        {
             return Err(ReceiveError::Conflict);
         }
         let carrier = self
@@ -234,7 +240,7 @@ impl RegisteredHost {
             root,
             original,
             CheckpointRestoreIngress::Read,
-            |plan, mut guest, _, _| plan.guest().observe_source(&mut guest),
+            |plan, mut guest, _, _, _| plan.guest().observe_source(&mut guest),
         )
         .await
     }
@@ -256,18 +262,19 @@ impl RegisteredHost {
             return Err(ApplicationError::Conflict);
         }
         let plan = original.clone();
-        let ingress = CheckpointRestoreIngress::Close(Box::new(move |mut guest, credential| {
-            if !observe_only
-                && !plan
-                    .guest()
-                    .bind_source_credential(credential, &mut guest)?
-            {
-                return Ok(None);
-            }
-            plan.guest()
-                .reserve_coexistence(source, observe_only, &mut guest)
-        }));
-        self.restore_control(context, root, original, ingress, |_, _, _, _| Ok(()))
+        let ingress =
+            CheckpointRestoreIngress::Close(Box::new(move |mut guest, credential, port| {
+                if !observe_only
+                    && !plan
+                        .guest()
+                        .bind_registered_source_credential(credential, port, &mut guest)?
+                {
+                    return Ok(None);
+                }
+                plan.guest()
+                    .reserve_coexistence(source, observe_only, &mut guest)
+            }));
+        self.restore_control(context, root, original, ingress, |_, _, _, _, _| Ok(()))
             .await
     }
 
@@ -286,7 +293,7 @@ impl RegisteredHost {
             root,
             original,
             CheckpointRestoreIngress::KeepSource,
-            move |plan, mut guest, _, _| plan.guest().discard(&progress, &mut guest),
+            move |plan, mut guest, _, _, _| plan.guest().discard(&progress, &mut guest),
         )
         .await
     }
@@ -318,7 +325,7 @@ impl RegisteredHost {
             root,
             original,
             ingress,
-            move |plan, mut guest, local, assignment| {
+            move |plan, mut guest, local, assignment, _| {
                 let prepared = if matches!(
                     progress.next_action(),
                     Some(RecoveryAction::ActivateCandidate | RecoveryAction::RetireSource)
@@ -366,7 +373,7 @@ impl RegisteredHost {
             root,
             original,
             CheckpointRestoreIngress::SelectedSdk(Some(port)),
-            move |plan, mut guest, local, assignment| {
+            move |plan, mut guest, local, assignment, _| {
                 plan.guest().drive_registered_effect(
                     &progress,
                     source,
@@ -407,7 +414,7 @@ impl RegisteredHost {
             root,
             original,
             ingress,
-            move |plan, mut guest, local, assignment| {
+            move |plan, mut guest, local, assignment, source_port| {
                 use sandproof_host_service::checkpoint_material::restore::RestoreGuestEffect;
                 use sandproof_node::branch_recovery::{ActionOutcome, RecoveryReceipt};
 
@@ -447,8 +454,11 @@ impl RegisteredHost {
                 {
                     return Err(JournalError::InvalidHostEvidence);
                 }
-                if !selection_effect && route.is_none() {
-                    return Err(JournalError::UnresolvedAction);
+                if !selection_effect {
+                    let route = route.as_ref().ok_or(JournalError::UnresolvedAction)?;
+                    if source_port.is_some_and(|port| route.port != port.nonzero()) {
+                        return Err(JournalError::InvalidHostEvidence);
+                    }
                 }
                 Ok(route)
             },
@@ -467,18 +477,11 @@ impl RegisteredHost {
             &NativeBranchControl,
             CheckpointPreparationStatus,
             Option<&RestoreSdkAssignment>,
+            Option<BranchRelayPort>,
         ) -> Result<T, JournalError>
         + Send
         + 'static,
     ) -> Result<T, ApplicationError> {
-        // The current carrier data gateway owns only the original session
-        // endpoint. A branch must use its own durable selector and relay port.
-        if !matches!(
-            &original.guest().recovery_plan().source.execution.target,
-            TargetId::Original { .. }
-        ) {
-            return Err(ApplicationError::Conflict);
-        }
         let runtime = original.preparation().runtime_id.clone();
         if original.preparation().reader.node != self.node {
             return Err(ApplicationError::Conflict);
@@ -497,7 +500,9 @@ impl RegisteredHost {
                     }
                     Ok(driver)
                 },
-                move |guest, status, assignment| apply(original, guest, status, assignment),
+                move |guest, status, assignment, source_port| {
+                    apply(original, guest, status, assignment, source_port)
+                },
             )
             .await
     }

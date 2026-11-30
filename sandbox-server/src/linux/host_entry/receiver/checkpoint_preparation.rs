@@ -70,6 +70,7 @@ impl RegisteredHost {
                     CheckpointPreparationDomain::Restore
                 }
             },
+            restore_branch: None,
             reader: CheckpointMaterialWork {
                 operation: original.operation.clone(),
                 node: original.carrier.node.clone(),
@@ -138,6 +139,7 @@ impl RegisteredHost {
             .collect::<Result<_, ReceiveError>>()?;
         let original = CheckpointPreparation {
             domain: CheckpointPreparationDomain::Fork,
+            restore_branch: None,
             reader: historical_fork_reader_work(&call.material)
                 .map_err(|_| ReceiveError::Conflict)?,
             original_prepare: call.original_prepare,

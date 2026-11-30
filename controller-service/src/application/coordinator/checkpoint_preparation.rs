@@ -1,6 +1,7 @@
 use super::{
     ApplicationError, ControllerApplication, ControllerHost,
-    checkpoint_restore_control::require_original_restore_drain, map_journal,
+    checkpoint_restore_control::{require_restore_drain, resolve_restore_branch},
+    map_journal,
 };
 use crate::{
     CheckpointReadMaterial, JournalError,
@@ -92,7 +93,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .source_for_capture::<H::Evidence>(carrier.sandbox())
             .map_err(map_journal)?;
+        let branch = resolve_restore_branch(
+            &inner,
+            destination,
+            context,
+            self.clock.now_ms()?,
+            original,
+            &carrier,
+        )?;
         let binding = PreparationBinding {
+            branch: branch.as_ref().map(|(scope, _)| scope),
             original,
             carrier: &carrier,
             process: &process,
@@ -126,7 +136,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            require_original_restore_drain(&inner, &carrier)?;
+            require_restore_drain(&inner, &carrier, binding.branch)?;
         }
         let driver = connect(&inner.host, &carrier, &process)?;
         let generation = carrier.generation();

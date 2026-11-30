@@ -9,11 +9,12 @@ mod restore_sdk;
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
-pub(crate) use preparation::PreparationBinding;
 pub use preparation::{
     CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
 };
+pub(crate) use preparation::{PreparationBinding, RestoreBranchScope};
 pub(crate) use restore_fence::RestoreFenceStatus;
+pub(super) use restore_fence::branch_ingress_closed;
 pub use restore_sdk::RestoreSdkAssignment;
 #[cfg(test)]
 pub(super) mod tests;

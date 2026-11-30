@@ -1116,6 +1116,7 @@ fn preparation_fixture(
     };
     let original = CheckpointPreparation {
         domain: CheckpointPreparationDomain::Fork,
+        restore_branch: None,
         reader,
         original_prepare: digest(b"original prepare"),
         runtime_id: "vm-fixture".try_into().unwrap(),
@@ -1134,6 +1135,7 @@ fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
     let (original, carrier, process) =
         preparation_fixture(&saved, vec![digest(b"first plan"), digest(b"second plan")]);
     let binding = PreparationBinding {
+        branch: None,
         original: &original,
         carrier: &carrier,
         process: &process,
@@ -1249,6 +1251,7 @@ fn preparation_claim_failure_rolls_back_the_original_reader() {
     let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
     let reader = &original.reader;
     let binding = PreparationBinding {
+        branch: None,
         original: &original,
         carrier: &carrier,
         process: &process,
@@ -1322,6 +1325,7 @@ fn known_material_library_upgrades_in_place_and_fails_closed_on_missing_installe
     assert_readable(&fixture, &journal, &adoption);
     let (plan, carrier, process) = preparation_fixture(&adoption, vec![digest(b"restore")]);
     let binding = PreparationBinding {
+        branch: None,
         original: &plan,
         carrier: &carrier,
         process: &process,
@@ -1376,6 +1380,7 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
         preparation_fixture(&saved, vec![digest(b"restore plan")]);
     original.domain = CheckpointPreparationDomain::Restore;
     let binding = PreparationBinding {
+        branch: None,
         original: &original,
         carrier: &carrier,
         process: &process,
@@ -1462,6 +1467,118 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
 }
 
 #[test]
+fn branch_restore_fence_recovers_lost_commit_without_fencing_sibling() {
+    use super::{RestoreBranchScope, RestoreFenceStatus};
+    use crate::application::branching::{BranchAccessSelector, BranchBatchIdentity};
+
+    let (fixture, mut journal) = Fixture::new(1);
+    let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    let (mut original, carrier, process) =
+        preparation_fixture(&saved, vec![digest(b"branch restore plan")]);
+    original.domain = CheckpointPreparationDomain::Restore;
+    let original_branch: sandproof_protocol::SandboxId = "branch-c".try_into().unwrap();
+    original.restore_branch = Some(original_branch.clone());
+    let parent = original.reader.destination.as_ref().unwrap();
+    let mut batch_operation = original.reader.operation.clone();
+    batch_operation.sequence = 50.try_into().unwrap();
+    let scope = RestoreBranchScope {
+        selector: BranchAccessSelector {
+            batch: BranchBatchIdentity {
+                parent: parent.session.clone(),
+                incarnation: parent.incarnation,
+                checkpoint: "checkpoint-a".try_into().unwrap(),
+                batch: "original-batch".try_into().unwrap(),
+            },
+            operation: batch_operation,
+            branch: original_branch,
+        },
+        port: 31_001,
+    };
+    let sibling = RestoreBranchScope {
+        selector: BranchAccessSelector {
+            branch: "branch-sibling".try_into().unwrap(),
+            ..scope.selector.clone()
+        },
+        port: 31_002,
+    };
+    let binding = PreparationBinding {
+        branch: Some(&scope),
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.bind_checkpoint_restore_fence(
+            &fixture.material,
+            &binding,
+            Some(digest(b"host hold"))
+        ),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    let blocked = |journal: &ControllerJournal, scope: &RestoreBranchScope| {
+        journal
+            .checkpoint_restore_branch_ingress_closed(&scope.selector)
+            .unwrap()
+    };
+    assert!(blocked(&journal, &scope));
+    assert!(!blocked(&journal, &sibling));
+    assert!(
+        !journal
+            .checkpoint_restore_ingress_closed(carrier.sandbox(), carrier.generation())
+            .unwrap()
+    );
+    let mut changed = original.clone();
+    changed.restore_branch = Some(sibling.selector.branch.clone());
+    let foreign = PreparationBinding {
+        branch: Some(&sibling),
+        original: &changed,
+        ..binding
+    };
+    assert!(matches!(
+        journal.bind_checkpoint_restore_fence(&fixture.material, &foreign, None),
+        Err(JournalError::Conflict)
+    ));
+    assert!(journal.reopen_checkpoint_restore_source(&foreign).is_err());
+    let wrong_port = RestoreBranchScope {
+        selector: scope.selector.clone(),
+        port: sibling.port,
+    };
+    let wrong_port = PreparationBinding {
+        branch: Some(&wrong_port),
+        ..binding
+    };
+    assert!(matches!(
+        journal.bind_checkpoint_restore_fence(&fixture.material, &wrong_port, None),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .bind_checkpoint_restore_fence(&fixture.material, &binding, None)
+            .unwrap(),
+        RestoreFenceStatus::Closed
+    );
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.reopen_checkpoint_restore_source(&binding),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    assert_eq!(
+        journal
+            .bind_checkpoint_restore_fence(&fixture.material, &binding, None)
+            .unwrap(),
+        RestoreFenceStatus::SourceOpen
+    );
+    assert!(!blocked(&journal, &scope));
+    assert!(!blocked(&journal, &sibling));
+}
+
+#[test]
 fn restore_sdk_assignment_recovers_exact_old_row_and_never_mints_on_read() {
     use crate::application::branching::BranchRelayPort;
 
@@ -1469,6 +1586,7 @@ fn restore_sdk_assignment_recovers_exact_old_row_and_never_mints_on_read() {
     let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
     let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
     let binding = PreparationBinding {
+        branch: None,
         original: &original,
         carrier: &carrier,
         process: &process,

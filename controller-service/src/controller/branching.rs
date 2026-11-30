@@ -1,7 +1,10 @@
 //! Native training batch ownership. The guest sees only the original host plan.
-use super::{ControllerJournal, transaction::WorldTransaction};
+use super::{
+    ControllerJournal, checkpoint_material::branch_ingress_closed, transaction::WorldTransaction,
+};
 use crate::application::branching::{
-    BranchAccessIdentity, BranchBatchIdentity, BranchRelayPort, BranchTarget, valid_ready_targets,
+    BranchAccessIdentity, BranchAccessSelector, BranchBatchIdentity, BranchRelayPort, BranchTarget,
+    valid_ready_targets,
 };
 use crate::{InternalLocalBinding, JournalError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -873,7 +876,7 @@ impl ControllerJournal {
         ready: &[BranchTarget],
         now_ms: i64,
     ) -> Result<(), JournalError> {
-        self.change_host_branch_batch(identity, context, key, now_ms, |record| {
+        self.change_host_branch_batch(identity, context, key, now_ms, |_, record| {
             if record.targets != ready
                 || !matches!(
                     record.phase,
@@ -903,7 +906,15 @@ impl ControllerJournal {
         now_ms: i64,
         close: HostBranchClose<'_>,
     ) -> Result<(), JournalError> {
-        self.change_host_branch_batch(identity, context, key, now_ms, |record| record.close(close))
+        let scope = match close {
+            HostBranchClose::Begin(scope) | HostBranchClose::ConfirmGone(scope) => scope,
+        };
+        self.change_host_branch_batch(identity, context, key, now_ms, |connection, record| {
+            if branch_ingress_closed(connection, key, scope)? {
+                return Err(JournalError::Conflict);
+            }
+            record.close(close)
+        })
     }
 
     pub(crate) fn host_branch_closing_ports(
@@ -961,7 +972,7 @@ impl ControllerJournal {
         context: &AuthenticatedCenterContext,
         key: &HostBranchBatchKey,
         now_ms: i64,
-        apply: impl FnOnce(&mut BatchRecord) -> Result<(), JournalError>,
+        apply: impl FnOnce(&Connection, &mut BatchRecord) -> Result<(), JournalError>,
     ) -> Result<(), JournalError> {
         if !key.matches_parent(identity) {
             return Err(JournalError::Conflict);
@@ -972,9 +983,75 @@ impl ControllerJournal {
         let mut original =
             read_record(&tx, &key.operation, limits)?.ok_or(JournalError::Conflict)?;
         original.require_key(key, &parent)?;
-        apply(&mut original)?;
+        apply(&tx, &mut original)?;
         save(&tx, &original, limits, false)?;
         tx.commit()
+    }
+
+    pub(crate) fn resolve_checkpoint_restore_branch(
+        &self,
+        destination: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        now_ms: i64,
+        parent: &HostBranchParent,
+        branch: &SandboxId,
+    ) -> Result<(BranchAccessSelector, HostBranchRoute), JournalError> {
+        let connection = &self.journal.connection;
+        let limits = read_limits(connection)?.ok_or(JournalError::UnsupportedStore)?;
+        let parent_digest = digest(parent)?;
+        let mut query = connection.prepare(
+            "SELECT operation,parent,execution,record,sha256 FROM controller_host_branch_batches WHERE parent=?1 LIMIT ?2",
+        )?;
+        let rows = query.query_map(
+            params![parent_digest.as_slice(), u32::from(limits.max_batches) + 1],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        let mut selector = None;
+        for (index, row) in rows.enumerate() {
+            let record = load(row?, limits)?;
+            if index >= usize::from(limits.max_batches) || &record.parent != parent {
+                return Err(JournalError::CorruptStore);
+            }
+            if record.phase != HostBranchBatchPhase::Ready {
+                continue;
+            }
+            let Ok(index) = record.branch_index(branch) else {
+                continue;
+            };
+            if record.credentials[index].phase != BranchPhase::Active {
+                continue;
+            }
+            if selector.is_some() {
+                return Err(JournalError::Conflict);
+            }
+            selector = Some(BranchAccessSelector {
+                batch: record.key.batch,
+                operation: record.key.operation,
+                branch: branch.clone(),
+            });
+        }
+        let selector = selector.ok_or(JournalError::Conflict)?;
+        let route = self.host_branch_data_route(
+            &BranchAccessIdentity {
+                parent: destination.clone(),
+                selector: selector.clone(),
+            },
+            context,
+            sandproof_protocol::DataKind::Exec,
+            now_ms,
+        )?;
+        if route.parent() != parent {
+            return Err(JournalError::Conflict);
+        }
+        Ok((selector, route))
     }
 
     /// Resolve one ready branch under the current native parent's authority.

@@ -116,6 +116,92 @@ fn target(id: &str, port: u16) -> BranchTarget {
 }
 
 #[test]
+fn restore_branch_source_resolves_only_its_original_native_selector_and_sdk_port() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut journal, parent, context) = running(&directory.path().join("db"));
+    let key = key(&parent, "batch-a", 10);
+    let planned = [target("branch-c", 31_001), target("sibling", 31_002)];
+    journal.configure_host_branching(LIMITS).unwrap();
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &planned, NOW)
+        .unwrap();
+    let original = journal
+        .pending_host_branch_guest_plan(&parent, &context, &key, NOW)
+        .unwrap();
+    let carrier = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &planned, NOW)
+        .unwrap();
+    let (selector, route) = journal
+        .resolve_checkpoint_restore_branch(&parent, &context, NOW, &carrier, &planned[0].sandbox)
+        .unwrap();
+    assert_eq!(
+        selector,
+        access(&parent, &key, &planned[0].sandbox).selector
+    );
+    assert_eq!(route.port().nonzero(), planned[0].port);
+    assert!(route.token() == original[0].token());
+    assert!(route.token() != original[1].token());
+    let mut foreign = parent.clone();
+    foreign.session = "foreign-session".try_into().unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &foreign,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &key,
+            NOW,
+            HostBranchClose::Begin(Some(&planned[0].sandbox)),
+        )
+        .unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[1].sandbox,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn host_branch_reservation_replays_exact_private_plan_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");

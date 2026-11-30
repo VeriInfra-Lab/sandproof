@@ -67,7 +67,7 @@ pub use checkpoint_material::{
     HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 #[cfg(unix)]
-pub(crate) use checkpoint_material::{PreparationBinding, RestoreFenceStatus};
+pub(crate) use checkpoint_material::{PreparationBinding, RestoreBranchScope, RestoreFenceStatus};
 
 #[cfg(test)]
 use crate::{AdmissionError, AdmissionLimits};

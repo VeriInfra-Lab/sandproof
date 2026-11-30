@@ -4,14 +4,15 @@ use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, JournalError,
     application::{
         CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationIo,
-        CheckpointPreparationStatus, CheckpointRestoreIngress, HostBranchParent, RestoreSdkAssignment,
+        CheckpointPreparationStatus, CheckpointRestoreIngress, HostBranchParent,
+        RestoreSdkAssignment, branching::BranchRelayPort,
     },
     capture::SourceProcessIdentity,
 };
 use sandproof_node::branch_recovery::{RecoveryAction, RecoveryProgress};
 use sandproof_protocol::{
     checkpoint::{
-        Action,
+        Action, TargetId,
         restore::{RestoreDispatch, RestorePreparationReceipt, RestorePreparationStatus},
     },
     lifecycle::{AuthenticatedCenterContext, ContentDigest},
@@ -74,6 +75,10 @@ impl RegisteredRestorePlan {
             dispatch: original.clone(),
             preparation: CheckpointPreparation {
                 domain: CheckpointPreparationDomain::Restore,
+                restore_branch: match &expected.execution.target {
+                    TargetId::Original { .. } => None,
+                    TargetId::Branch { branch } => Some(branch.clone()),
+                },
                 reader,
                 original_prepare: original.original_prepare,
                 runtime_id: runtime,
@@ -201,6 +206,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             &B,
             CheckpointPreparationStatus,
             Option<&RestoreSdkAssignment>,
+            Option<BranchRelayPort>,
         ) -> Result<T, JournalError>
         + Send
         + 'static,

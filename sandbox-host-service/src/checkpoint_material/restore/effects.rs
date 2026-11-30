@@ -155,14 +155,32 @@ impl RestoreGuestPlan {
         credential: &str,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<bool, JournalError> {
+        self.bind_registered_source_credential(credential, None, guest)
+    }
+
+    /// In addition to SDK authentication, bind the port of a derived source to
+    /// the original host branch selector.
+    ///
+    /// # Errors
+    /// A changed or unconfirmed branch listener grants no ingress authority.
+    pub fn bind_registered_source_credential(
+        &self,
+        credential: &str,
+        port: Option<sandproof_controller_service::application::branching::BranchRelayPort>,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<bool, JournalError> {
         let runtime = json!({
             "runtime_id": self.wire["runtime_id"], "generation": self.wire["generation"],
         });
         let target = self.source_target();
-        let request = serde_json::to_vec(&json!({
+        let mut request = json!({
             "operation": "checkpoint_restore_bind_source_credential", "version": VERSION,
             "runtime": runtime, "target": target, "access_token": credential,
-        }))?;
+        });
+        if let Some(port) = port {
+            request["source_port"] = json!(port.get());
+        }
+        let request = serde_json::to_vec(&request)?;
         // Parse failure may be caused by a foreign response; never include
         // the protected payload in any returned diagnostic.
         let raw = guest.exchange(&request)?;
@@ -170,6 +188,9 @@ impl RestoreGuestPlan {
             serde_json::from_slice(&raw).map_err(|_| JournalError::InvalidHostEvidence)?;
         let mut expected =
             json!({"version": VERSION, "runtime": runtime, "target": target, "status": "bound"});
+        if let Some(port) = port {
+            expected["source_port"] = json!(port.get());
+        }
         if reply == expected {
             return Ok(true);
         }

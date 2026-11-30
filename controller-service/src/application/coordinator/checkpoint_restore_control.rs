@@ -6,17 +6,22 @@ use super::{
 };
 use crate::{
     JournalError,
-    application::{HostBranchParent, branching::BranchRelayPort},
+    application::{HostBranchParent, HostBranchRoute, branching::BranchRelayPort},
     capture::SourceProcessIdentity,
     controller::{
         CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
-        PreparationBinding, RestoreFenceStatus, RestoreSdkAssignment,
+        PreparationBinding, RestoreBranchScope, RestoreFenceStatus, RestoreSdkAssignment,
     },
 };
-use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
+use sandproof_protocol::lifecycle::{
+    AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity,
+};
 use std::path::Path;
 
-type Admission<B> = Box<dyn FnOnce(&B, &str) -> Result<Option<ContentDigest>, JournalError> + Send>;
+type Admission<B> = Box<
+    dyn FnOnce(&B, &str, Option<BranchRelayPort>) -> Result<Option<ContentDigest>, JournalError>
+        + Send,
+>;
 
 /// Policy for access to the exact original carrier's private control channel.
 pub enum CheckpointRestoreIngress<B> {
@@ -53,6 +58,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             &B,
             CheckpointPreparationStatus,
             Option<&RestoreSdkAssignment>,
+            Option<BranchRelayPort>,
         ) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
         let work = &original.reader;
@@ -85,11 +91,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .source_for_capture::<H::Evidence>(carrier.sandbox())
             .map_err(map_journal)?;
+        let branch = resolve_restore_branch(
+            &inner,
+            destination,
+            context,
+            self.clock.now_ms()?,
+            original,
+            &carrier,
+        )?;
         let binding = PreparationBinding {
+            branch: branch.as_ref().map(|(scope, _)| scope),
             original,
             carrier: &carrier,
             process: &process,
         };
+        let source_port = branch.as_ref().map(|(_, route)| route.port());
         let prior = inner
             .journal
             .checkpoint_preparation(root, &binding)
@@ -113,12 +129,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .journal
                     .verify_checkpoint_restore_material(root, work)
                     .map_err(map_journal)?;
-                let credential = data_credentials::verify_target(
-                    &inner,
-                    carrier.sandbox(),
-                    carrier.generation(),
-                )?;
-                let Some(reservation) = admitted(&driver, &credential).map_err(map_journal)? else {
+                let credential = match &branch {
+                    Some((_, route)) => route.token().to_owned(),
+                    None => data_credentials::verify_target(
+                        &inner,
+                        carrier.sandbox(),
+                        carrier.generation(),
+                    )?,
+                };
+                let Some(reservation) =
+                    admitted(&driver, &credential, source_port).map_err(map_journal)?
+                else {
                     return Err(ApplicationError::OutcomeUnknown);
                 };
                 connect(&inner.host, &carrier, &process)?;
@@ -127,20 +148,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         .journal
                         .bind_checkpoint_restore_fence(root, &binding, Some(reservation));
                 if result.is_ok() || matches!(result, Err(JournalError::CommitUncertain(_))) {
-                    revoke_original_routes(&inner, carrier.sandbox());
+                    revoke_restore_routes(&inner, &carrier, binding.branch);
                 }
                 fence = result.map_err(map_journal)?;
             }
             let source_already_open = fence == RestoreFenceStatus::SourceOpen && reopen_source;
             if source_already_open {
-                let observed = apply(&driver, prior, None).map_err(map_journal)?;
+                let observed = apply(&driver, prior, None, source_port).map_err(map_journal)?;
                 connect(&inner.host, &carrier, &process)?;
+                if let Some(scope) = binding.branch {
+                    inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
+                }
                 return Ok(observed);
             }
             if fence != RestoreFenceStatus::Closed {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            require_original_restore_drain(&inner, &carrier)?;
+            require_restore_drain(&inner, &carrier, binding.branch)?;
         }
         if keep_source
             && inner
@@ -173,7 +197,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         } else {
             None
         };
-        let observed = apply(&driver, prior, assignment.as_ref()).map_err(map_journal)?;
+        let observed =
+            apply(&driver, prior, assignment.as_ref(), source_port).map_err(map_journal)?;
         connect(&inner.host, &carrier, &process)?;
         if reopen_source {
             inner
@@ -181,15 +206,75 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .reopen_checkpoint_restore_source(&binding)
                 .map_err(map_journal)?;
         }
+        if reopen_source && let Some(scope) = binding.branch {
+            inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
+        }
         Ok(observed)
     }
 }
 
-pub(super) fn require_original_restore_drain<H: ControllerHost>(
+pub(super) fn resolve_restore_branch<H: ControllerHost>(
+    inner: &Inner<H>,
+    destination: &LifecycleAccessIdentity,
+    context: &AuthenticatedCenterContext,
+    now: i64,
+    original: &CheckpointPreparation,
+    carrier: &HostBranchParent,
+) -> Result<Option<(RestoreBranchScope, HostBranchRoute)>, ApplicationError> {
+    let Some(branch) = &original.restore_branch else {
+        return Ok(None);
+    };
+    if original.domain != CheckpointPreparationDomain::Restore {
+        return Err(ApplicationError::Conflict);
+    }
+    let (selector, route) = inner
+        .journal
+        .resolve_checkpoint_restore_branch(destination, context, now, carrier, branch)
+        .map_err(map_journal)?;
+    Ok(Some((
+        RestoreBranchScope {
+            selector,
+            port: route.port().get(),
+        },
+        route,
+    )))
+}
+
+fn revoke_restore_routes<H: ControllerHost>(
     inner: &Inner<H>,
     carrier: &HostBranchParent,
+    branch: Option<&RestoreBranchScope>,
+) {
+    if let Some(branch) = branch {
+        if let Some(pins) = inner.restore_branch_pin(carrier.sandbox(), &branch.selector) {
+            pins.revoke();
+        }
+    } else {
+        revoke_original_routes(inner, carrier.sandbox());
+    }
+}
+
+pub(super) fn require_restore_drain<H: ControllerHost>(
+    inner: &Inner<H>,
+    carrier: &HostBranchParent,
+    branch: Option<&RestoreBranchScope>,
 ) -> Result<(), ApplicationError> {
-    revoke_original_routes(inner, carrier.sandbox());
+    revoke_restore_routes(inner, carrier, branch);
+    if let Some(branch) = branch {
+        if inner
+            .restore_branch_pin(carrier.sandbox(), &branch.selector)
+            .is_some_and(|pins| !pins.drained())
+            || !inner.host.branch_data_gate_drained(
+                carrier.sandbox(),
+                carrier.vm(),
+                carrier.generation(),
+                BranchRelayPort::new(branch.port).ok_or(ApplicationError::Conflict)?,
+            )?
+        {
+            return Err(ApplicationError::Busy);
+        }
+        return Ok(());
+    }
     if inner
         .original_data_drains
         .get(&carrier.sandbox().0)

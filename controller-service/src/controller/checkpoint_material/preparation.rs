@@ -1,8 +1,12 @@
 //! Original restore/fork preparation claims in the host `SQLite` authority.
 use super::{CheckpointMaterialWork, ControllerJournal, WorldTransaction, bound_root, ownership};
-use crate::{JournalError, application::HostBranchParent, capture::SourceProcessIdentity};
+use crate::{
+    JournalError,
+    application::{HostBranchParent, branching::BranchAccessSelector},
+    capture::SourceProcessIdentity,
+};
 use rusqlite::{Connection, OptionalExtension, params};
-use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
+use sandproof_protocol::{ResourceId, SandboxId, lifecycle::ContentDigest};
 use serde::Serialize;
 use std::{collections::HashSet, num::NonZeroU64, path::Path};
 
@@ -38,6 +42,9 @@ pub struct CheckpointPreparation {
     // Keep the original serialized row identical across the upgrade.
     #[serde(skip)]
     pub domain: CheckpointPreparationDomain,
+    /// Branch identity from the accepted Restore, when C is a derived branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_branch: Option<SandboxId>,
     pub reader: CheckpointMaterialWork,
     /// Digest of the immutable accepted key, inputs and allocation before dispatch.
     pub original_prepare: ContentDigest,
@@ -56,7 +63,14 @@ pub enum CheckpointPreparationStatus {
     Prepared(Vec<ContentDigest>),
 }
 
+#[derive(Serialize)]
+pub(crate) struct RestoreBranchScope {
+    pub(crate) selector: BranchAccessSelector,
+    pub(crate) port: u16,
+}
+
 pub(crate) struct PreparationBinding<'a> {
+    pub(crate) branch: Option<&'a RestoreBranchScope>,
     pub(crate) original: &'a CheckpointPreparation,
     pub(crate) carrier: &'a HostBranchParent,
     pub(crate) process: &'a SourceProcessIdentity,
@@ -70,7 +84,9 @@ impl PreparationBinding<'_> {
     pub(super) fn key_and_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), JournalError> {
         let work = self.original;
         let plans = &work.candidate_plans;
-        if !present(&work.original_prepare)
+        if self.branch.map(|branch| &branch.selector.branch) != work.restore_branch.as_ref()
+            || (self.branch.is_some() && work.domain != CheckpointPreparationDomain::Restore)
+            || !present(&work.original_prepare)
             || !(1..=usize::from(crate::application::branching::MAX_HOT_FANOUT_BRANCHES))
                 .contains(&plans.len())
             || !plans.iter().all(present)
@@ -85,7 +101,10 @@ impl PreparationBinding<'_> {
         }
         Ok((
             serde_json::to_vec(&work.reader.operation)?,
-            serde_json::to_vec(&(work, self.carrier, self.process))?,
+            match self.branch {
+                Some(branch) => serde_json::to_vec(&(work, self.carrier, self.process, branch))?,
+                None => serde_json::to_vec(&(work, self.carrier, self.process))?,
+            },
         ))
     }
 }
