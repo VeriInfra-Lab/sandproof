@@ -1,4 +1,5 @@
 //! Private training checkpoint materials in the original host journal.
+mod failed;
 mod files;
 mod ownership;
 pub use ownership::{
@@ -51,11 +52,6 @@ const REFERENCE_SQL: &str = "CREATE TABLE host_checkpoint_material_parent (
 )";
 const INDEX_SQL: &str =
     "CREATE INDEX host_checkpoint_material_by_parent ON host_checkpoint_material_parent(parent)";
-
-const FAILED_SQL: &str = "CREATE TABLE IF NOT EXISTS host_checkpoint_material_failed (
-    operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
-    checkpoint TEXT UNIQUE NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32)
-)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostCheckpointMaterialLimits {
@@ -344,27 +340,9 @@ fn load_exact(
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<Option<Saved>, JournalError> {
     let (canonical, _) = plan.encoding()?;
-    let failed: Option<(Vec<u8>, String, Vec<u8>)> = connection
-        .query_row(
-            "SELECT operation,checkpoint,digest FROM host_checkpoint_material_failed
-             WHERE operation=?1 OR checkpoint=?2 LIMIT 1",
-            params![plan.key()?, plan.checkpoint.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((operation, checkpoint, hash)) = failed {
-        return Err(
-            if operation == plan.key()?
-                && checkpoint == plan.checkpoint.as_str()
-                && hash == digest(&canonical).as_bytes()
-            {
-                JournalError::OperationFailed
-            } else {
-                JournalError::Conflict
-            },
-        );
-    }
-    let saved = load(connection, "operation=?1", [plan.key()?])?;
+    let key = plan.key()?;
+    failed::reject_replay(connection, &key, plan.checkpoint.as_str(), &canonical)?;
+    let saved = load(connection, "operation=?1", [key])?;
     if saved.as_ref().is_some_and(|saved| saved.plan != *plan) {
         return Err(JournalError::Conflict);
     }
@@ -506,10 +484,10 @@ impl ControllerJournal {
             if original != (identity, limits) {
                 return Err(JournalError::Conflict);
             }
-            tx.execute_batch(FAILED_SQL)?;
+            failed::ensure_plan_column(&tx)?;
             return tx.commit();
         }
-        tx.execute_batch(FAILED_SQL)?;
+        failed::ensure_plan_column(&tx)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
@@ -636,33 +614,7 @@ impl ControllerJournal {
             Ok(seal) => seal,
             Err(files::StageError::Unknown(error)) => return Err(error),
             Err(files::StageError::OutputSpace(error)) => {
-                let tx =
-                    WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-                bound_root(&tx, root)?;
-                let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
-                if original.seal.is_some() || original.digest != saved.digest {
-                    return Err(JournalError::Conflict);
-                }
-                tx.execute(
-                    "INSERT INTO host_checkpoint_material_failed VALUES(?1,?2,?3)",
-                    params![
-                        plan.key()?,
-                        plan.checkpoint.as_str(),
-                        saved.digest.as_bytes()
-                    ],
-                )?;
-                tx.execute(
-                    "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
-                    [plan.checkpoint.as_str()],
-                )?;
-                let removed = tx.execute(
-                    "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
-                    [plan.key()?],
-                )?;
-                if removed != 1 {
-                    return Err(JournalError::Conflict);
-                }
-                tx.commit()?;
+                self.finish_material_space_failure(root, plan, saved.digest)?;
                 return Err(error.into());
             }
         };
@@ -679,6 +631,34 @@ impl ControllerJournal {
         }
         tx.commit()?;
         Ok(HostCheckpointMaterialStatus::Sealed)
+    }
+
+    fn finish_material_space_failure(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        staged_digest: ContentDigest,
+    ) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
+        if original.seal.is_some() || original.digest != staged_digest {
+            return Err(JournalError::Conflict);
+        }
+        let key = plan.key()?;
+        failed::copy_original(&tx, &key)?;
+        tx.execute(
+            "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
+            [plan.checkpoint.as_str()],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
+            [key],
+        )?;
+        if removed != 1 {
+            return Err(JournalError::Conflict);
+        }
+        tx.commit()
     }
 
     /// Atomically publish the sealed directory before committing adoption.

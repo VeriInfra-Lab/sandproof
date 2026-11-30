@@ -537,6 +537,10 @@ fn actual_enospc_releases_exact_child_after_reopen() {
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     drop(journal);
     let mut journal = fixture.reopen();
+    assert_eq!(
+        failed_plan_bytes(&journal, &b),
+        Some(b.encoding().unwrap().0)
+    );
     assert!(matches!(
         journal.checkpoint_material_status(&fixture.material, &b),
         Err(JournalError::OperationFailed)
@@ -649,6 +653,10 @@ fn actual_mkdir_inode_limit_releases_exact_child_after_reopen() {
     }
     drop(journal);
     let mut journal = fixture.reopen();
+    assert_eq!(
+        failed_plan_bytes(&journal, &b),
+        Some(b.encoding().unwrap().0)
+    );
     assert!(matches!(
         journal.checkpoint_material_status(&fixture.material, &b),
         Err(JournalError::OperationFailed),
@@ -697,6 +705,188 @@ fn material_retirement(
             operation: work.operation,
         },
     }
+}
+
+fn failed_plan_bytes(
+    journal: &ControllerJournal,
+    original: &HostCheckpointMaterialPlan,
+) -> Option<Vec<u8>> {
+    journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT plan FROM host_checkpoint_material_failed WHERE operation=?1",
+            [original.key().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn failed_material_replay_pins_canonical_plan_after_releasing_parents_and_slot() {
+    let (fixture, mut journal) = Fixture::new(2);
+    let a = plan("a", 1);
+    let adopted = fixture.save(&mut journal, &a);
+    let mut b = plan("b", 2);
+    b.physical_parents.push(CheckpointMaterialParent {
+        checkpoint: a.checkpoint.clone(),
+        kind: CheckpointMaterialKind::FileLayer,
+        receipt_sha256: adopted.digest().unwrap(),
+    });
+    journal
+        .reserve_checkpoint_materials(&fixture.material, &b)
+        .unwrap();
+    let accepted: Vec<u8> = journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT plan FROM host_checkpoint_material WHERE operation=?1",
+            [b.key().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    journal
+        .finish_material_space_failure(&fixture.material, &b, b.manifest_sha256().unwrap())
+        .unwrap();
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    assert_eq!(failed_plan_bytes(&journal, &b), Some(accepted));
+    assert!(matches!(
+        journal.checkpoint_material_status(&fixture.material, &b),
+        Err(JournalError::OperationFailed)
+    ));
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&fixture.material, &plan("c", 3))
+            .unwrap(),
+        HostCheckpointMaterialReservation::Accepted
+    );
+    assert_readable(&fixture, &journal, &adopted);
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &material_retirement(&adopted, 4), 50)
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        journal.stage_checkpoint_material_streams::<&[u8]>(&fixture.material, &b, |_, _| panic!(
+            "terminal failure must never reopen exports"
+        )),
+        Err(JournalError::OperationFailed)
+    ));
+    drop(journal);
+
+    // Alter only the canonical bytes via an external connection, leaving the
+    // indexed operation, checkpoint and digest equal to the replay request.
+    let mut different = b.clone();
+    different.accepted_request.push(b' ');
+    let external = Connection::open(&fixture.database).unwrap();
+    external
+        .execute(
+            "UPDATE host_checkpoint_material_failed SET plan=?2 WHERE operation=?1",
+            params![b.key().unwrap(), different.encoding().unwrap().0],
+        )
+        .unwrap();
+    drop(external);
+    let mut journal = fixture.reopen();
+    assert!(matches!(
+        journal.checkpoint_material_status(&fixture.material, &b),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &b),
+        Err(JournalError::Conflict)
+    ));
+}
+
+#[test]
+fn legacy_digest_only_failed_row_fences_without_reissuing_or_certifying_replay() {
+    let (fixture, journal) = Fixture::new(1);
+    let failed = plan("old", 1);
+    let connection = &journal.journal.connection;
+    connection
+        .execute_batch("DROP TABLE host_checkpoint_material_failed")
+        .unwrap();
+    connection.execute_batch(failed::LEGACY_SQL).unwrap();
+    connection
+        .execute(
+            "INSERT INTO host_checkpoint_material_failed VALUES(?1,?2,?3)",
+            params![
+                failed.key().unwrap(),
+                failed.checkpoint.as_str(),
+                failed.manifest_sha256().unwrap().as_bytes()
+            ],
+        )
+        .unwrap();
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    assert!(matches!(
+        journal.checkpoint_material_status(&fixture.material, &failed),
+        Err(JournalError::UnresolvedAction)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &failed),
+        Err(JournalError::UnresolvedAction)
+    ));
+    let mut different = failed.clone();
+    different.accepted_request.push(b' ');
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &different),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &plan("old", 2)),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &plan("different", 1)),
+        Err(JournalError::Conflict)
+    ));
+    let next = plan("next", 2);
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&fixture.material, &next)
+            .unwrap(),
+        HostCheckpointMaterialReservation::Accepted
+    );
+    // A new unrelated failure can complete the additive migration even before
+    // configure is replayed. The old fence and already retired charge survive.
+    journal
+        .finish_material_space_failure(&fixture.material, &next, next.manifest_sha256().unwrap())
+        .unwrap();
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    journal
+        .configure_checkpoint_materials(
+            &fixture.material,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 1,
+                max_bytes: 1_048_576,
+            },
+        )
+        .unwrap();
+    assert_eq!(failed_plan_bytes(&journal, &failed), None);
+    assert_eq!(
+        failed_plan_bytes(&journal, &next),
+        Some(next.encoding().unwrap().0)
+    );
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &failed),
+        Err(JournalError::UnresolvedAction)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &next),
+        Err(JournalError::OperationFailed)
+    ));
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&fixture.material, &plan("new", 3))
+            .unwrap(),
+        HostCheckpointMaterialReservation::Accepted
+    );
 }
 
 #[test]
