@@ -1,0 +1,101 @@
+{
+  "original_sha256": "df07263dbbbd185ce57d61a77493aeba63b677518daa763c9b6192e3c1dfbd61",
+  "isolated_sha256": "5a5a2e7555d35be9501141338eb7cb746bfa719797f0d17840eedaebd6bcaabe",
+  "edits": [
+    {
+      "offset": 1901,
+      "before": "@[discriminant isize, rust_type \"rusqlite::types::value_ref::ValueRef\"]\n",
+      "after": "@[rust_type \"rusqlite::types::value_ref::ValueRef\"]\n"
+    },
+    {
+      "offset": 2526,
+      "before": "@[discriminant isize, rust_type \"rusqlite::types::value::Value\"]\n",
+      "after": "@[rust_type \"rusqlite::types::value::Value\"]\n"
+    },
+    {
+      "offset": 3121,
+      "before": "@[discriminant isize, rust_type \"rusqlite::types::to_sql::ToSqlOutput\"]\n",
+      "after": "@[rust_type \"rusqlite::types::to_sql::ToSqlOutput\"]\n"
+    },
+    {
+      "offset": 5489,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::auxiliary::AuxiliaryReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::auxiliary::AuxiliaryReject\"]\n"
+    },
+    {
+      "offset": 6534,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::capture::continuation::CaptureReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::capture::continuation::CaptureReject\"]\n"
+    },
+    {
+      "offset": 8285,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::worker::WorkerReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::worker::WorkerReject\"]\n"
+    },
+    {
+      "offset": 9719,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::scheduler::SchedulerReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::scheduler::SchedulerReject\"]\n"
+    },
+    {
+      "offset": 11630,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::request::Reject\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::request::Reject\"]\n"
+    },
+    {
+      "offset": 13127,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::recovery_monitor::RuntimeReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::recovery_monitor::RuntimeReject\"]\n"
+    },
+    {
+      "offset": 13760,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::publication::PublicationReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::publication::PublicationReject\"]\n"
+    },
+    {
+      "offset": 15528,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::maintenance::windows::WindowReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::maintenance::windows::WindowReject\"]\n"
+    },
+    {
+      "offset": 16686,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::maintenance::slots::SlotReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::maintenance::slots::SlotReject\"]\n"
+    },
+    {
+      "offset": 17607,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::maintenance::retirement::RetirementReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::maintenance::retirement::RetirementReject\"]\n"
+    },
+    {
+      "offset": 19161,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::maintenance::MaintenanceReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::maintenance::MaintenanceReject\"]\n"
+    },
+    {
+      "offset": 20512,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::effect::EffectReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::effect::EffectReject\"]\n"
+    },
+    {
+      "offset": 22090,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::controller::ControllerReject\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::controller::ControllerReject\"]\n"
+    },
+    {
+      "offset": 23537,
+      "before": "@[discriminant isize, rust_type \"sandproof_protocol::ContractError\"]\n",
+      "after": "@[rust_type \"sandproof_protocol::ContractError\"]\n"
+    },
+    {
+      "offset": 25077,
+      "before": "@[discriminant isize]\n",
+      "after": ""
+    },
+    {
+      "offset": 25457,
+      "before": "@[discriminant isize]\n",
+      "after": ""
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+import HistorySqlCase
+import SourceLoadErrors
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix
+open SourceOrigin
+open SourceKeyEncode (Fields)
+open SandproofUnloadContinuedReady
+
+theorem version_prepare_error (base : Representations) {Node : Type} {f : Fields}
+    (a : Adapters base Node f) (ports : SourceMetadataView.Ports Node f) (conn : SandproofSqliteSession.Connection)
+    (e : SandproofSqliteSession.SqlError)
+    (failure : conn.current.single.canonical.prepare SourceMetadataView.queryVersionSql = .ok (.Err e)) :
+    load base a ports conn = .ok (.Err (@JournalError.Sqlite (reps base) e)) := by
+  have read : SourceMetadataView.queryVersion (SqlConnection.connection conn a.noRows) = .ok (.Err ⟨e, false⟩) := by
+    simp [SourceMetadataView.queryVersion, SourceMetadataView.queryZero,
+      SandproofSourceRowSqlSelect.rusqlite.Connection.query_row, SqlConnection.connection, failure]
+  unfold load
+  rw [SourceLoadErrors.actual_loader_is_parent, SourceMetadata.version_error_is_first _ _ _ read]
+  simp only [bind_tc_ok]
+
+
+theorem numbers_error (base : Representations) (ops : @Operations (reps base)) {Node : Type} {f : Fields}
+    (a : Adapters base Node f) (ports : SourceMetadataView.Ports Node f)
+    {E : Type} (host : @host_contract.HostEvidence (reps base) E) (serde : serde_core.de.DeserializeOwned E) :
+    NumbersContract base ops a ports host serde := by
+  letI : Representations := reps base
+  letI : Operations := install base (calls base ops a ports)
+  intro conn world ns b v op vm binding db eligible recorded stage count e countReply numbersReply
+  apply reader_load_error base ops a ports host serde conn world ns b v op vm _ eligible recorded
+  unfold load
+  rw [SourceLoadErrors.numbers_error_precedes_count_guard ports db stage count e countReply numbersReply]
+  simp only [bind_tc_ok]
+
+/-- The very same concrete recovered history and missing row used by the negative root. -/
+theorem case_missing_row (base : Representations) (ops : @Operations (reps base))
+    (f : Fields) (a : Adapters base Unit f) :
+    letI : Representations := reps base
+    letI : Operations := install base (calls base ops a (SourceMetadataSpec.samplePorts f))
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E) (ns : Str),
+      let b := SourceOrigin.Historical.Case.binding
+      controller.lifecycle_inbox.source_work.full.continuation.ready_records host serde SqlCase.connection
+        SourceOrigin.Historical.Case.world ns ⟨b.sandbox, b.owner, b.operation⟩ SourceOrigin.Historical.Case.snapshot =
+        .ok (.Err (.Sqlite SourceLoadErrorsSpec.noRows.original)) := by
+  letI : Representations := reps base
+  let ports := SourceMetadataSpec.samplePorts f
+  letI : Operations := install base (calls base ops a ports)
+  intro E host serde ns b
+  exact numbers_error base ops a ports host serde SqlCase.connection SourceOrigin.Historical.Case.world ns
+    ⟨b.sandbox, b.owner, b.operation⟩ SourceOrigin.Historical.Case.snapshot SourceOrigin.Historical.Case.operation
+    5#u64 SourceOrigin.Historical.Case.eligible SourceOrigin.Historical.Case.recorded (SqlCase.formatPrefix f a.noRows)
+    0#i64 ⟨SourceLoadErrorsSpec.noRows.original, a.noRows SourceLoadErrorsSpec.noRows.original⟩
+    (SqlCase.count_zero a.noRows) (SqlCase.missing_row a.noRows)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix.version_prepare_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix.numbers_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix.case_missing_row

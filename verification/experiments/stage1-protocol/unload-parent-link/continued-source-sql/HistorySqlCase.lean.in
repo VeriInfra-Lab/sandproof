@@ -1,0 +1,84 @@
+import HistorySqlReader
+import HistoricalCase
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.SqlCase
+open SourceKeyEncode (Fields)
+open SourceMetadataView SourceMetadataSpec SourceLoadErrorsSpec
+
+/-- One session observation on the same issued statements as the installed reader.
+The count row is zero and the id=1 read carries the original missing-row error.
+The original sample supplies the version, existence and the two DDL rows. -/
+def single : SandproofSqliteSession.SingleReadView where
+  canonical := emptyMetadataDb.canonical
+  statementObject := emptyMetadataDb.statementObject
+  columns := emptyMetadataDb.columns
+  invalidIndex := emptyMetadataDb.invalidIndex
+  expectedRow := fun sql statement =>
+    if sql = queryCountSql then
+      .ok (.Ok ⟨2, statement, fun _ => .Integer 0#i64, fun n _ _ => ⟨n.val⟩⟩)
+    else if sql = queryNumbersSql then .ok (.Err noRows.original)
+    else match sampleRows 8192#i64 sql statement.canonical.arguments with
+      | some columns => .ok (.Ok ⟨2, statement, fun n => SqlConnection.originalValue (columns n),
+          fun n _ _ => ⟨n.val⟩⟩)
+      | none => .ok (.Err sampleError.original)
+
+def connection : SandproofSqliteSession.Connection where
+  current := ⟨single, fun _ _ => False, fun _ _ _ => .fail .panic,
+    fun _ _ _ => ⟨fun _ => .fail .panic⟩⟩
+  step := fun _ _ _ _ => .fail .panic
+
+abbrev db (classify : SandproofSqliteSession.SqlError → Bool) := SqlConnection.connection connection classify
+
+private theorem distinct_queries :
+    (queryVersionSql ≠ queryCountSql ∧ queryVersionSql ≠ queryNumbersSql) ∧
+    (queryExistsSql ≠ queryCountSql ∧ queryExistsSql ≠ queryNumbersSql) ∧
+    (schemaSql ≠ queryCountSql ∧ schemaSql ≠ queryNumbersSql) := by
+  constructor
+  · constructor <;> distinct_sql
+  constructor <;> constructor <;> distinct_sql
+
+open SourceMetadataView.controller.lifecycle_inbox.source_work.codec
+
+macro "reduce_connection" : tactic =>
+  `(tactic|
+    (dsimp only [db, SqlConnection.connection, connection, single, emptyMetadataDb]
+     reduce_sample_columns
+     all_goals simp only [distinct_queries.1.1, distinct_queries.1.2, distinct_queries.2.1.1,
+       distinct_queries.2.1.2, distinct_queries.2.2.1, distinct_queries.2.2.2, if_false,
+       if_true, bind_tc_ok, SqlConnection.row, SqlConnection.statement, SqlConnection.originalStatement,
+       SqlConnection.value, SqlConnection.originalValue]
+     all_goals try reduce_sample_columns
+     all_goals try rfl))
+
+def formatPrefix (f : Fields) (classify : SandproofSqliteSession.SqlError → Bool) :
+    FormatPrefix (samplePorts f) (db classify) where
+  presence := true
+  version := by
+    unfold queryVersion load.closure.Insts.CoreOpsFunctionFnOnceTupleSharedRowResultI64Error
+    reduce_connection
+  existsReply := by
+    unfold queryExists load.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedRowResultBoolError
+    reduce_connection
+  schemaSource := by
+    unfold SourceMetadataView.schema SourceMetadataView.controller.lifecycle_inbox.source_work.codec.schema
+    change (do let result ← querySchema (samplePorts f).text (db classify) sourceName; _) = _
+    reduce_connection
+  schemaWork := by
+    unfold SourceMetadataView.schema SourceMetadataView.controller.lifecycle_inbox.source_work.codec.schema
+    change (do let result ← querySchema (samplePorts f).text (db classify) workName; _) = _
+    reduce_connection
+
+theorem count_zero (classify : SandproofSqliteSession.SqlError → Bool) :
+    queryCount (db classify) = .ok (.Ok 0#i64) := by
+  unfold queryCount load.closure_2.Insts.CoreOpsFunctionFnOnceTupleSharedRowResultI64Error
+  reduce_connection
+
+theorem missing_row (classify : SandproofSqliteSession.SqlError → Bool) :
+    queryNumbers (db classify) = .ok (.Err ⟨noRows.original, classify noRows.original⟩) := by
+  unfold queryNumbers
+  reduce_connection
+
+end SandboxModel.Stage1Protocol.UnloadHistory.SqlCase
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlCase.count_zero
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlCase.missing_row

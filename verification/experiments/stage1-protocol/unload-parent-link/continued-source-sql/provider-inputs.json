@@ -1,0 +1,33 @@
+{
+  "history": {
+    "root": "HistoricalWitness",
+    "files": 73,
+    "inventory": "d931c28b1cb06521be6f396dc7258a4cc696877707d2fc1801da85f5a8d7ca95"
+  },
+  "codec": {
+    "original": {
+      "root": "SourceLoadErrors",
+      "files": 61,
+      "inventory": "a414836a8877a1adf5afbddf7157430d74a2bf0ce6ff47f0ae3c97c7e9870f37"
+    },
+    "early-count-guard": {
+      "root": "SourceLoadErrorsNegative",
+      "files": 61,
+      "inventory": "6f6cd68fc0c29010409697b2106353c3c581272f76105bf0aeeec0880abbf524"
+    }
+  },
+  "rust": [
+    "controller-core/src/controller.rs",
+    "controller-core/src/lib.rs",
+    "controller-service/src/capture.rs",
+    "controller-service/src/capture/source.rs",
+    "controller-service/src/controller/capacity.rs",
+    "controller-service/src/controller/lifecycle_inbox.rs",
+    "controller-service/src/controller/lifecycle_inbox/source_work.rs",
+    "controller-service/src/controller/lifecycle_inbox/source_work/codec.rs",
+    "controller-service/src/controller/mod.rs",
+    "controller-service/src/lib.rs",
+    "sandbox-protocol/src/internal.rs",
+    "sandbox-protocol/src/lib.rs"
+  ]
+}
