@@ -141,6 +141,9 @@ class RestoreGuest:
     def lock(self):
         return self.owner.lock
 
+    def __getattr__(self, name):
+        return getattr(self.owner, name)
+
     def has_pending_effects(self):
         return any(json.loads(path.read_bytes())["phase"] not in {"source_continuing", "source_exited"}
                    for path in self.directory.glob("*.json"))

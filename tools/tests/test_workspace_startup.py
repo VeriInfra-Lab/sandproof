@@ -137,11 +137,9 @@ class WorkspaceStartupTests(unittest.TestCase):
             with CheckpointGuest(root / "journal", "vm-c", 9, None, max_plans=8) as owner:
                 checkpoint = SimpleNamespace(owner=owner, has_pending_effects=lambda: False)
                 guest = WholeVmGuest(checkpoint, fanout)
-                with self.assertRaises(ValueError):
-                    guest.dispatch(observed)
+                self.assertEqual(guest.dispatch(observed)["fault"]["code"], "original-roster-not-recorded")
                 (data / "unattributed").mkdir()
-                with self.assertRaises(ValueError):
-                    guest.dispatch(req)
+                self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
                 self.assertFalse(guest.blocks_fanout())
                 (data / "unattributed").rmdir()
                 with self.assertRaises(ValueError):

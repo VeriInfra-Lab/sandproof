@@ -307,7 +307,7 @@ class LinuxCheckpoint:
 
     def __init__(self, paths, *, capability, capture_boundary, materials, material_mounts,
                  candidate_scope, candidate_lookup, candidate_retire, prove_continuity=None,
-                 capture_mode="stable"):
+                 capture_mode="stable", candidate_absent=None):
         self.paths = Path(paths)
         private_directory(self.paths)
         self.capability = capability
@@ -317,6 +317,7 @@ class LinuxCheckpoint:
         self.candidate_scope = candidate_scope
         self.candidate_lookup = candidate_lookup
         self.candidate_retire = candidate_retire
+        self.candidate_absent = candidate_absent
         if capture_mode not in ("stable", "delta"):
             raise ValueError("invalid protected capture mode")
         self.capture_mode = capture_mode

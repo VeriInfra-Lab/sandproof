@@ -109,3 +109,7 @@ class CandidateScopes:
                     raise OSError(error, "unmount private checkpoint workspace")
             shutil.rmtree(slot)
         return not scope.exists() and not slot.exists()
+
+    def absent(self, plan):
+        slot, scope = self._paths(plan)
+        return not scope.exists() and not slot.exists()

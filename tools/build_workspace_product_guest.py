@@ -53,7 +53,7 @@ StandardError=null
 """
 
 
-def _isolated_gate_a(disk, scratch):
+def _isolated_gate_a(disk, scratch, *, historical=False):
     account = [row.split(":") for row in debugfs(disk, "cat /etc/passwd").splitlines()
                if row.startswith("ubuntu:")]
     if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
@@ -83,7 +83,13 @@ def _isolated_gate_a(disk, scratch):
     worker = modules / "gate_a_worker.py"
     if digest(worker) != GATE_A_WORKER_SHA256:
         raise ValueError("original nested workload has changed")
-    return [(GATE_A_PROFILE, PRODUCT_CONFIG + "/workspace.json", 0o400),
+    profile = GATE_A_PROFILE
+    if historical:
+        config = json.loads(GATE_A_PROFILE.read_bytes())
+        config.update(max_plans=64, max_bytes=1024**3)
+        profile = scratch / "isolated-bc.json"
+        profile.write_text(json.dumps(config, indent=2) + "\n")
+    return [(profile, PRODUCT_CONFIG + "/workspace.json", 0o400),
             (worker, f"{INSTALL}/gate-a-worker.py", 0o444),
             (modules / "gate_a_health.py", f"{INSTALL}/gate-a-health", 0o500),
             (unit, WORKER_UNIT, 0o444)]
@@ -126,9 +132,11 @@ def build(args):
                 raise ValueError("product startup path already exists in tool image")
             debugfs(disk, f"mkdir {directory}", writable=True)
         exe, unit, start, gate = (root / name for name in ("checkpoint.pyz", "unit", "start", "gate"))
+        extras = (", historical_fork=True, historical_envd='/usr/local/bin/envd'"
+                  if args.isolated_bc else "")
         bootstrap = WORKLOAD.replace("workload=on_branch)",
                                       "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
-                                      "                          envd_sha256=ENVD_PIN, whole_vm=True)")
+                                      f"                          envd_sha256=ENVD_PIN, whole_vm=True{extras})")
         prefix = ("from tools.hot_fanout.workspace_startup import startup_workspace\n"
                   f"CHECKPOINT = {args.checkpoint!r}\nBRANCHES = {args.max_branches}\n"
                   f"BATCHES = {args.max_batches}\nENVD_PIN = {lock['envd']['sha256']!r}\n")
@@ -145,8 +153,8 @@ def build(args):
             copied = root / name
             verified_copy(source, copied, {"bytes": source.stat().st_size, "sha256": expected})
             items.append((copied, f"{INSTALL}/{name}", 0o400))
-        if args.isolated_gate_a:
-            items.extend(_isolated_gate_a(disk, root))
+        if args.isolated_gate_a or args.isolated_bc:
+            items.extend(_isolated_gate_a(disk, root, historical=args.isolated_bc))
         elif args.profile is not None:
             if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
                 raise ValueError("protected workspace profile requires a pinned bounded file")
@@ -195,8 +203,9 @@ def build(args):
                      "max_branches": args.max_branches},
         "max_batches": args.max_batches, "max_branches_per_vm": args.max_branches},
         "envd_sha256": lock["envd"]["sha256"], "tool_sha256": digest(manifest),
-        "workspace_profile_installed": args.profile is not None or args.isolated_gate_a,
-        "isolated_gate_a": args.isolated_gate_a, "product_launch_approved": False}
+        "workspace_profile_installed": args.profile is not None or args.isolated_gate_a or args.isolated_bc,
+        "isolated_gate_a": args.isolated_gate_a, "isolated_bc": args.isolated_bc,
+        "product_launch_approved": False}
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
     manifest.chmod(0o400)
     receipt.chmod(0o400)
@@ -214,6 +223,7 @@ def main():
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--profile", type=Path)
     profile.add_argument("--isolated-gate-a", action="store_true")
+    profile.add_argument("--isolated-bc", action="store_true")
     parser.add_argument("--profile-sha256")
     print(build(parser.parse_args()))
 

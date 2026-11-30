@@ -22,11 +22,15 @@ def _dispatch(owner, message, checkpoint=None):
     operation = message.get("operation")
     if checkpoint is not None and isinstance(operation, str) and operation.startswith("checkpoint_"):
         return checkpoint.dispatch(message)
-    if owner is None:
-        raise ValueError("fan-out is disabled for this guest")
     if (operation in {"start", "observe", "release"} and checkpoint is not None
             and getattr(checkpoint, "blocks_fanout", lambda: False)()):
         raise ValueError("fan-out is held for a whole-VM freeze")
+    if checkpoint is not None and operation in {"observe", "release"}:
+        historical = getattr(checkpoint, "branch_control", lambda _: None)(message)
+        if historical is not None:
+            return historical
+    if owner is None:
+        raise ValueError("fan-out is disabled for this guest")
     if operation == "probe" and message.keys() == {"operation"}:
         return owner.probe()
     if operation == "start" and message.keys() == {"operation", "plan"}:

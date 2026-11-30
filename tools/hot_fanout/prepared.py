@@ -69,7 +69,8 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                                                           volume_sizes=volume_sizes),
                               material_mounts=MaterialMounts(root / "mounts"),
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
-                              candidate_retire=candidates.retire, prove_continuity=prove_continuity)
+                              candidate_retire=candidates.retire, prove_continuity=prove_continuity,
+                              candidate_absent=candidates.absent)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id) as owner:
         if registry is None:
@@ -112,6 +113,8 @@ def serve_prepared_checkpoint(
     workspace=None,
     envd_sha256=ENVD_SHA256,
     whole_vm=False,
+    historical_fork=False,
+    historical_envd=None,
 ):
     """Called from the administrator-installed template at its first safe point.
 
@@ -141,6 +144,11 @@ def serve_prepared_checkpoint(
                          default_user=default_user, default_workdir=default_workdir,
                          envd_sha256=envd_sha256)
     with (nullcontext() if workspace is None else prepared_workspace(**workspace)) as checkpoint:
+        if historical_fork and checkpoint is not None:
+            from .checkpoint_fork import BranchListeners, HistoricalForkGuest
+            listeners = BranchListeners(checkpoint.backend, backend, WORK / "historical-listeners",
+                                        workspace_envd=historical_envd)
+            checkpoint = HistoricalForkGuest(checkpoint, listeners)
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches,
                               ports=PORTS, workload=workload, checkpoint=checkpoint, whole_vm=whole_vm)

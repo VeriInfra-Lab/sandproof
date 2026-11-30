@@ -75,7 +75,7 @@ def _manifest(assets, sha256, lock, revision=None):
 def _payload(output, *, entrypoint=None):
     files = ["tools/__init__.py", *("tools/hot_fanout/" + name for name in (
         "__init__.py", "checkpoint.py", "checkpoint_candidate.py", "checkpoint_linux.py",
-        "checkpoint_material.py", "checkpoint_restore.py", "control.py", "linux.py", "prepared.py",
+        "checkpoint_fork.py", "checkpoint_material.py", "checkpoint_restore.py", "control.py", "linux.py", "prepared.py",
         "service.py", "whole_vm.py", "workspace_registry.py", "workspace_startup.py", "DELTABOX-LICENSE",
     ))]
     with zipfile.ZipFile(output, "x") as archive:

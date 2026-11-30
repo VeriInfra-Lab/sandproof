@@ -192,11 +192,11 @@ class CheckpointGuest:
         stage.replace(path)
         sync_directory(self.state)
 
-    def dispatch(self, request):
+    def dispatch(self, request, *, frozen_roster=()):
         with self.requests:
-            return self._dispatch(request)
+            return self._dispatch(request, frozen_roster=frozen_roster)
 
-    def _dispatch(self, request):
+    def _dispatch(self, request, *, frozen_roster=()):
         if self.lock is None:
             raise OSError("checkpoint journal is closed")
         if type(request.get("version")) is not int or request["version"] != VERSION:
@@ -205,7 +205,7 @@ class CheckpointGuest:
         if operation in {"checkpoint_observe_initial_runtime", "checkpoint_bind_initial_runtime"}:
             return self._initial_runtime(operation, request)
         if operation in {"checkpoint_bind_runtime", "checkpoint_observe_runtime_binding"}:
-            return self._runtime_binding(operation, request)
+            return self._runtime_binding(operation, request, frozen_roster)
         if operation == "checkpoint_probe":
             if request.keys() != {"operation", "version", "runtime"}:
                 raise ValueError("invalid checkpoint probe")
@@ -260,7 +260,7 @@ class CheckpointGuest:
             self.close()
             raise
 
-    def _runtime_binding(self, operation, request):
+    def _runtime_binding(self, operation, request, frozen_roster):
         if request.keys() != {"operation", "version", "binding"}:
             raise ValueError("invalid checkpoint runtime binding request")
         binding = request["binding"]
@@ -274,7 +274,8 @@ class CheckpointGuest:
         else:
             self._check_runtime(previous)
             if len(self.bindings) >= self.max_plans or any(
-                json.loads(path.read_bytes())["phase"] != "discarded" for path in self.state.glob("*.json")
+                path.stem not in frozen_roster and json.loads(path.read_bytes())["phase"] != "discarded"
+                for path in self.state.glob("*.json")
             ):
                 raise ValueError("checkpoint runtime has unsettled work or binding history is full")
             bindings = [*self.bindings, binding]
