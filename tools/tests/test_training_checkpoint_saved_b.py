@@ -123,7 +123,7 @@ class PublicSavedBTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'SDK worker'):
                 workload_witness(wrong, 12)
 
-    def test_cold_enables_registration_only_for_two_sequential_sessions_in_one_slot(self):
+    def test_cold_enables_registration_for_two_retained_sessions_and_explicit_slots(self):
         center = dict(bounds=dict(max_sandboxes=2), templates=dict(templates=[dict(resources=dict(
             cpu_count=2, host_memory_bytes=200, disk_bytes=300))]), checkpoint_save=dict(revision='workspace'))
         host = dict(checkpoint_save=dict(template=[9] * 32, root='/private/material', stream_timeout_ms=90000),
@@ -133,6 +133,13 @@ class PublicSavedBTests(unittest.TestCase):
         wrong['inbox']['max_sessions'] = 1
         with self.assertRaisesRegex(ValueError, 'two retained sessions'):
             protected_checkpoint_cold(center, [wrong], deadlines)
+        gate_b_center, gate_b_host = deepcopy(center), deepcopy(host)
+        gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 2
+        protected_checkpoint_cold(gate_b_center, [gate_b_host], deadlines)
+        self.assertEqual(gate_b_center['checkpoint_save']['historical_fork']['trust_domain'], 'gate-b-cold')
+        gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 3
+        with self.assertRaisesRegex(ValueError, 'one or two exact physical slots'):
+            protected_checkpoint_cold(deepcopy(center), [gate_b_host], deadlines)
         protected_checkpoint_cold(center, [host], deadlines)
         self.assertEqual(center['checkpoint_save']['historical_fork']['cold_create']['template_digest'], [9] * 32)
         self.assertEqual(host['checkpoint_preparation']['root'], host['checkpoint_save']['root'])

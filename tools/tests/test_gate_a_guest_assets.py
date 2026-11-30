@@ -88,3 +88,30 @@ class GateAGuestAssetsTests(unittest.TestCase):
         changed['binding']['revision'] = 'gate-a-v1'
         with self.assertRaisesRegex(ValueError, 'requires its approved Gate A revision'):
             verify_assets(changed, tools)
+
+    def test_memcg_donor_is_admitted_only_for_gate_b_with_original_registration(self):
+        fixtures = Path(__file__).resolve().parent / 'fixtures'
+        receipt = json.loads((fixtures / 'gate-b-memcg-receipt.json').read_bytes())
+        tools = json.loads((fixtures / 'gate-b-memcg-tools.json').read_bytes())
+        verify_assets(receipt, tools, gate_b=True)
+        with self.assertRaisesRegex(ValueError, 'isolated Gate A'):
+            verify_assets(receipt, tools)
+        with self.assertRaisesRegex(ValueError, 'isolated Gate B'):
+            verify_assets(*self.recycle_assets(), gate_b=True)
+
+        root = Path('/run/sb.B1Ab/donor')
+        binding = receipt['binding']
+        binding['kernel']['path'] = str(root / 'kernel')
+        binding['rootfs']['path'] = str(root / 'rootfs.ext4')
+        receipt['native_hot_fanout']['template']['descriptor_digest'] = list(descriptor_digest(binding))
+        verify_assets(receipt, tools, projected_root=root, gate_b=True)
+        with self.assertRaisesRegex(ValueError, 'asset path differs'):
+            verify_assets(receipt, tools, projected_root=Path('/run/sb.B2Ab/donor'), gate_b=True)
+        changed = deepcopy(tools)
+        changed['files']['/usr/lib/sandproof-checkpoint/runtime.zip']['sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'Gate B memcg tool manifest'):
+            verify_assets(receipt, changed, projected_root=root, gate_b=True)
+        binding['rootfs']['sha256'] = '0' * 64
+        receipt['native_hot_fanout']['template']['descriptor_digest'] = list(descriptor_digest(binding))
+        with self.assertRaisesRegex(ValueError, 'Gate B memcg registration'):
+            verify_assets(receipt, tools, projected_root=root, gate_b=True)
