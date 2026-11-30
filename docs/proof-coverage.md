@@ -2,6 +2,25 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 训练检查点公共协议与既有 V3 证明
+
+#1178 的共享消息候选为 `d5bde4d82551c065c40dfe36175882e33fee9a64`，
+树为 `ddd7898f0195c1907bc0d6fa9a5843e3465fdb04`，基线为 `e58a7cea`。
+新增模块在协议 crate 根的末尾导出，原生命周期协议的定义、调用及源码位置保持原样。
+
+ning 从该提交重新编译协议库和抽取包，对 request、manifest、carriers 三个原入口
+运行登记版本的 Charon 和 Aeneas。三个规范 LLBC 及全部 11 份生成文件（含翻译清单和外部
+模板）与既有登记逐项一致。原始目录为
+`/data2/sandproof/runs/pr1191-v3-extract.1GeM8snL`，抽取 `result.json` 的 SHA-256 为
+`5e32b0337bd209e032a03e4c0773db2cc5fd4bf8a80ded3208e5a651f59e76f1`。
+该比较适用于原 V3 的上述三个入口。新消息的业务操作和宿主、来宾、中心之间的持久决定需各自提供证据。
+
+同一源码的原生负例保存在 `/data2/sandproof/runs/pr1191-original-negatives.hfiQi9HR`；
+`negative/result.json` 的 SHA-256 为 `b25028b1dc12b53bcca69ef83d698b65d115fed74ddb7d66c898c98f1f5b6d4c`。
+same-incarnation、key-only-replay、skip-capture-binding、session-only-envelope 四项使用原断言，
+正确版和恢复版均退出 0，错误版均退出 101。该试次覆盖原 Rust 错误分支。
+原 Lean 结论仍受其登记条件约束。当前候选的正式输入准入、内核与服务检查、生产 JSON 对应及系统验收分别登记。
+
 ## 历史 Unload 重放与当前连接的授权撤销
 
 Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。
