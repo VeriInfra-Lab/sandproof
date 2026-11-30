@@ -302,7 +302,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 return Ok(());
             }
             inner.revoke_data(sandbox);
-            if !super::execution::local_routes_dropped(&inner, sandbox) {
+            if !super::execution::local_routes_dropped(&inner, sandbox)
+                || inner
+                    .branch_data_pins
+                    .get(&sandbox.0)
+                    .is_some_and(|branches| branches.values().any(|pins| !pins.drained()))
+            {
                 return Err(ApplicationError::Busy);
             }
             inner

@@ -840,6 +840,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
             manifest: receipt.manifest_sha256,
             adoption: receipt.digest().unwrap(),
         },
+        destination: None,
     };
     let bytes = fixture
         .lifecycle

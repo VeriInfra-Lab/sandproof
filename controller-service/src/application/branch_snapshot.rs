@@ -1,0 +1,114 @@
+//! Credential-free branch identities for the original whole-VM lifecycle.
+use super::{BranchAccessSelector, BranchRelayPort, BranchTarget, MAX_HOT_FANOUT_BRANCHES};
+use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, IncarnationId, LifecycleOperation};
+use serde::Serialize;
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BranchSnapshotMember {
+    pub selector: BranchAccessSelector,
+    pub target: BranchTarget,
+}
+
+/// Observation of the branch membership for one exact Unload. This value
+/// contains no guest token and never grants a route or a restore action.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BranchSnapshot {
+    unload: AcceptedLifecycleIntent,
+    members: Vec<BranchSnapshotMember>,
+}
+
+impl BranchSnapshot {
+    /// Build the canonical membership from the original host or center ledger.
+    /// Repeated IDs and ports cannot be represented as a single frozen set.
+    #[must_use]
+    pub fn from_observation(
+        unload: &AcceptedLifecycleIntent,
+        mut members: Vec<BranchSnapshotMember>,
+    ) -> Option<Self> {
+        let LifecycleOperation::Unload {
+            source_incarnation, ..
+        } = unload.request.operation
+        else {
+            return None;
+        };
+        let source = &unload.request.binding;
+        let mut branches = HashSet::new();
+        let mut ports = HashSet::new();
+        if members.len() > usize::from(MAX_HOT_FANOUT_BRANCHES)
+            || !members.iter().all(|member| {
+                let selector = &member.selector;
+                selector.batch.parent == source.session
+                    && selector.batch.incarnation == source_incarnation
+                    && selector.operation.owner == source.key.owner
+                    && selector.operation.deployment == source.key.deployment
+                    && selector.operation != source.key
+                    && selector.branch == member.target.sandbox
+                    && BranchRelayPort::new(member.target.port.get()).is_some()
+                    && branches.insert(&member.target.sandbox)
+                    && ports.insert(member.target.port)
+            })
+        {
+            return None;
+        }
+        members.sort_unstable_by(|a, b| a.target.sandbox.as_str().cmp(b.target.sandbox.as_str()));
+        Some(Self {
+            unload: unload.clone(),
+            members,
+        })
+    }
+
+    #[must_use]
+    pub const fn unload(&self) -> &AcceptedLifecycleIntent {
+        &self.unload
+    }
+
+    #[must_use]
+    pub fn members(&self) -> &[BranchSnapshotMember] {
+        &self.members
+    }
+
+    /// Verify the original source and its destination. Both ledgers must also
+    /// confirm their own current request and the original committed manifest.
+    #[must_use]
+    pub fn resume_incarnation(&self, resume: &AcceptedLifecycleIntent) -> Option<IncarnationId> {
+        let LifecycleOperation::Unload {
+            source_incarnation,
+            capture,
+        } = self.unload.request.operation
+        else {
+            return None;
+        };
+        let LifecycleOperation::Resume {
+            source_incarnation: source,
+            capture: captured,
+            target_incarnation,
+            ..
+        } = resume.request.operation
+        else {
+            return None;
+        };
+        let old = &self.unload.request.binding;
+        let new = &resume.request.binding;
+        (resume.center == self.unload.center
+            && resume.retention == self.unload.retention
+            && new.node == old.node
+            && new.session == old.session
+            && new.key.owner == old.key.owner
+            && new.key.deployment == old.key.deployment
+            && resume.accepted_version > self.unload.accepted_version
+            && source == source_incarnation
+            && captured == capture
+            && target_incarnation.get() > source.get())
+        .then_some(target_incarnation)
+    }
+}
+
+/// Current branch disposition. Before route publication all discarded members
+/// need exact cleanup and retained members need fresh generation authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchResumeSelection {
+    pub target_incarnation: IncarnationId,
+    pub retained: Vec<BranchSnapshotMember>,
+    pub discard: Vec<BranchSnapshotMember>,
+}

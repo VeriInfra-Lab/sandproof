@@ -40,6 +40,23 @@
 - 对照 N 台独立 VM 执行相同任务。分别报告热起点准备时间、开始请求至最后一条分支完成 SDK 文件和命令的时间、
   包含起点准备的总时间、实际内存和磁盘峰值。记清缓存条件、总资源预算、轨迹写入量和热起点复用次数。
 
+#1186 的定向组件检查覆盖零活动路由但仍处于创建或清理的批次，以及重新连接管理 socket 时拒绝旧端点。
+整机恢复实机检查应在同一会话执行 pause/resume，观察新 VMM、真实管理监听和 envd 都就绪，再使用
+原预备起点派生并执行 SDK 命令。待公开保存接通后再增加保存 B 后派生的路径。分别记录两个入口的实际结果。
+
+现有固定 Firecracker 1.16.1 的继续原机切片使用 [hot_fanout_host.py](../tests/system/hot_fanout_host.py)。
+沿用其获批素材和独占 KVM 调度，增加 `--firecracker-sha256 <批准的二进制摘要>`，
+分别以 `--vsock-capture-boundary before-snapshot-create` 和
+`--vsock-capture-boundary after-snapshot-create` 启动两次独立运行，每次使用新的输出目录。
+前者观察 Paused 后未发送快照请求就继续原机，后者观察真实 SnapshotCreate 成功响应和新材料后继续原机。
+每次核对原 VMM 的受保护 socket 对端、原来宾监听身份和新建管理连接，独立记录 Running 与管理探测结果。
+探测失败的结果为不可用并返回非零，仍保留报告、串口和原进程退出证据。这一离线切片使用预置只读监听器，
+产品 envd 授权、来宾运行代换绑和原操作收尾仍由整机组合验收见证。
+同一入口的 `--vsock-capture-boundary restore-new-vmm` 额外在原 VMM 已确认退出后启动独立的
+Firecracker 进程，加载完整快照。新宿主端点和运行状态核对后，来宾只读探针必须读回快照中的监听器身份。
+产品新管理代须通过自己的保护初始化并拒绝旧计划，单凭上述物理读回无法发布。
+
+
 实际隔离范围及 API 见[模块合同](module-contracts.md#单-vm-训练热分支1026开发候选)。
 
 
