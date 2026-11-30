@@ -3,11 +3,22 @@ use crate::lifecycle_dispatch::{CurrentObservationError, time_left};
 use crate::{AuthorityPort, CenterApplication, HostPort, TemplateProvider};
 use sandproof_api::PortError;
 use sandproof_internal::frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply};
-use sandproof_protocol::TenantId;
 use sandproof_protocol::lifecycle::{
     AcceptedLifecycleIntent, CurrentResumeReadiness, LifecycleOperation, SessionId,
 };
+use sandproof_protocol::{TenantId, checkpoint::host::IsolatedSaveValidation};
 use std::time::Instant;
+
+pub(crate) fn matches_frozen_create(
+    scope: &IsolatedSaveValidation,
+    owner: &TenantId,
+    original: &AcceptedLifecycleIntent,
+) -> bool {
+    owner.as_str().parse::<u64>().ok() == Some(scope.tenant.get())
+        && original.center.deployment == scope.deployment
+        && matches!(&original.request.operation, LifecycleOperation::Create {create, ..}
+            if &create.template_digest == scope.descriptor_digest.as_bytes())
+}
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
     pub(super) fn uses_frozen_branch_lifecycle(
@@ -27,9 +38,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .and_then(|record| record.operations().first())
             .ok_or(PortError::NotFound)?
             .intent();
-        Ok(original.center.deployment == scope.deployment
-            && matches!(&original.request.operation, LifecycleOperation::Create {create, ..}
-                if &create.template_digest == scope.descriptor_digest.as_bytes()))
+        Ok(matches_frozen_create(scope, owner, original))
     }
 
     /// None selects ordinary work. A pending protected operation never falls back.

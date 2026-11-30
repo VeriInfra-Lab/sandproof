@@ -84,7 +84,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
-            .replay_public_unload(&owner, session, request)?
+            .replay_public_unload_in_scope(
+                &owner,
+                session,
+                request,
+                self.whole_machine_branch_lifecycle.as_ref(),
+            )?
         {
             return Ok(acceptance(intent));
         }
@@ -102,7 +107,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                         .authority
                         .lock()
                         .map_err(|_| PortError::OutcomeUnknown)?
-                        .replay_public_unload(&owner, session, request)?;
+                        .replay_public_unload_in_scope(
+                            &owner,
+                            session,
+                            request,
+                            self.whole_machine_branch_lifecycle.as_ref(),
+                        )?;
                     if let Some(intent) = replay {
                         return Ok(acceptance(intent));
                     }

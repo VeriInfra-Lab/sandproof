@@ -279,6 +279,19 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
         disabled.unload_lifecycle("8", session, &unload),
         Err(PortError::Conflict)
     );
+    let wrong_descriptor = application(
+        &authority,
+        host.clone(),
+        clock.clone(),
+        Some(IsolatedSaveValidation {
+            descriptor_digest: digest(24),
+            ..scope.clone()
+        }),
+    );
+    assert_eq!(
+        wrong_descriptor.unload_lifecycle("8", session, &unload),
+        Err(PortError::Conflict)
+    );
     drop(disabled);
     let app = application(&authority, host.clone(), clock.clone(), Some(scope));
     let accepted = app.unload_lifecycle("8", session, &unload).unwrap();
