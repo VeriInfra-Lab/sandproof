@@ -330,7 +330,7 @@ impl Runtime {
             let (sha256, bytes) = self
                 .config
                 .workcheckpoint_kernel_identity()
-                .ok_or_else(|| error("missing protected restore kernel profile"))?;
+                .ok_or_else(|| invalid("missing protected restore kernel profile"))?;
             verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
             matches_entry(root, OsStr::new("vmlinux"), &kernel)?;
         }
