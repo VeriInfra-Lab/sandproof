@@ -1,0 +1,241 @@
+use super::{CheckpointMaterialFile, ContentDigest, JournalError, MAX_SEAL_BYTES};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write as _,
+    fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Directory {
+    device: u64,
+    inode: u64,
+}
+
+impl Directory {
+    fn read(path: &Path) -> Result<Self, JournalError> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    len: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+impl FileIdentity {
+    fn read(meta: &Metadata) -> Result<Self, JournalError> {
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o777 != 0o400 {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_ns: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_ns: meta.ctime_nsec(),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Seal {
+    directory: Directory,
+    files: Vec<FileIdentity>,
+}
+
+impl Seal {
+    // The reservation charges the original SQL budget for the entire fixed
+    // storage slot before any file IO starts.
+    pub(super) fn encode(&self) -> Result<Vec<u8>, JournalError> {
+        let json = serde_json::to_vec(self)?;
+        if json.len() > MAX_SEAL_BYTES - 2 {
+            return Err(JournalError::MaintenanceCapacity);
+        }
+        let len = u16::try_from(json.len()).map_err(|_| JournalError::MaintenanceCapacity)?;
+        let mut encoded = vec![0; MAX_SEAL_BYTES];
+        encoded[..2].copy_from_slice(&len.to_be_bytes());
+        encoded[2..2 + json.len()].copy_from_slice(&json);
+        Ok(encoded)
+    }
+
+    pub(super) fn decode(
+        bytes: &[u8],
+        plan: &[CheckpointMaterialFile],
+    ) -> Result<Self, JournalError> {
+        if bytes.len() != MAX_SEAL_BYTES {
+            return Err(JournalError::CorruptStore);
+        }
+        let end = 2 + usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        if end > bytes.len() || bytes[end..].iter().any(|&byte| byte != 0) {
+            return Err(JournalError::CorruptStore);
+        }
+        let seal: Self = serde_json::from_slice(&bytes[2..end])?;
+        if seal.files.len() != plan.len()
+            || seal.files.iter().zip(plan).any(|(file, expected)| {
+                file.len != expected.bytes.get() || file.device != seal.directory.device
+            })
+        {
+            return Err(JournalError::CorruptStore);
+        }
+        Ok(seal)
+    }
+}
+
+pub(super) fn root_identity(root: &Path) -> Result<Vec<u8>, JournalError> {
+    if !root.is_absolute() || root.canonicalize()? != root {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(serde_json::to_vec(&Directory::read(root)?)?)
+}
+
+fn directory(root: &Path, digest: ContentDigest, prefix: &str) -> PathBuf {
+    let mut name = String::from(prefix);
+    for byte in digest.as_bytes() {
+        write!(name, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    root.join(name)
+}
+
+fn copy_one(
+    source: &mut dyn Read,
+    mut copy: &File,
+    expected: &CheckpointMaterialFile,
+    buffer: &mut [u8],
+) -> Result<FileIdentity, JournalError> {
+    let mut remaining = expected.bytes.get();
+    let mut hasher = Sha256::new();
+    while remaining > 0 {
+        let limit = usize::try_from(remaining.min(buffer.len() as u64))
+            .expect("read size bounded by buffer");
+        let count = match source.read(&mut buffer[..limit]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        copy.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    if source.read(&mut buffer[..1])? != 0
+        || ContentDigest::from_sha256(hasher.finalize().into()) != expected.sha256
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    copy.set_permissions(Permissions::from_mode(0o400))?;
+    copy.sync_all()?;
+    FileIdentity::read(&copy.metadata()?)
+}
+
+pub(super) fn stage(
+    root: &Path,
+    digest: ContentDigest,
+    plan: &[CheckpointMaterialFile],
+    inputs: &mut [&mut dyn Read],
+) -> Result<Seal, JournalError> {
+    if inputs.len() != plan.len() {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    let path = directory(root, digest, "stage-");
+    if exists(&directory(root, digest, "adopted-"))? || exists(&path)? {
+        return Err(JournalError::Conflict);
+    }
+    DirBuilder::new().mode(0o700).create(&path)?;
+    let directory = Directory::read(&path)?;
+    let mut files = Vec::with_capacity(plan.len());
+    let mut buffer = vec![0; 64 * 1024];
+    for (index, (expected, source)) in plan.iter().zip(inputs).enumerate() {
+        let copy = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path.join(index.to_string()))?;
+        files.push(copy_one(*source, &copy, expected, &mut buffer)?);
+    }
+    File::open(&path)?.sync_all()?;
+    File::open(root)?.sync_all()?;
+    Ok(Seal { directory, files })
+}
+
+fn exists(path: &Path) -> Result<bool, JournalError> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn open_exact(path: &Path, seal: &Seal) -> Result<Vec<File>, JournalError> {
+    if Directory::read(path)? != seal.directory {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    let entry_count = fs::read_dir(path)?
+        .take(seal.files.len() + 1)
+        .try_fold(0, |count, entry| entry.map(|_| count + 1))?;
+    if entry_count != seal.files.len() {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    let mut files = Vec::with_capacity(seal.files.len());
+    for (index, expected) in seal.files.iter().enumerate() {
+        let entry = path.join(index.to_string());
+        if &FileIdentity::read(&entry.symlink_metadata()?)? != expected {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        let file = File::open(entry)?;
+        if &FileIdentity::read(&file.metadata()?)? != expected {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+pub(super) fn open_published(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<Vec<File>, JournalError> {
+    if exists(&directory(root, digest, "stage-"))? {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    open_exact(&directory(root, digest, "adopted-"), seal)
+}
+
+pub(super) fn publish(root: &Path, digest: ContentDigest, seal: &Seal) -> Result<(), JournalError> {
+    let staged = directory(root, digest, "stage-");
+    let published = directory(root, digest, "adopted-");
+    if exists(&published)? {
+        open_published(root, digest, seal)?;
+    } else {
+        // The private root is exclusively managed under the original journal's
+        // host lease. Both names are in this root and on its filesystem.
+        open_exact(&staged, seal)?;
+        fs::rename(&staged, &published)?;
+        open_published(root, digest, seal)?;
+    }
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
