@@ -55,6 +55,8 @@
 [HTTP／Redis／SQLite 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)
 使用原中心权威、原宿主材料接管和真实文件目录。依次注入 Redis 接受丢回复、宿主提交后丢回复及
 错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
+公开逻辑删除用同一 HTTP 入口和原 Redis 账本。用例核对新键版本 400、跨 owner 404、同参重放
+202 和异参 409。原操作查询返回 `Deleted` 及原留存截止，B 立即关闭新读取，存储占额在物理退役前保留。
 [宿主捕获接管回归](../sandbox-host-service/tests/durable_https/branch_control.rs)从原宿主 application
 验证初派丢回复、原捕获观察、两个独立本地 socket 流、 SQLite 重开和原接管重放。
 中心和宿主的装配回归分别核对隔离门 A 描述符与运行 pin，覆盖未配置、同名替换资产、

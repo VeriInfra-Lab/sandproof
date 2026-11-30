@@ -1,4 +1,4 @@
-//! Public save and read operations backed by the original Redis authority.
+//! Public save, logical delete and reads backed by the original Redis authority.
 
 use crate::{
     CenterApplication, HostPort, TemplateProvider, application::tenant_id,
@@ -19,8 +19,7 @@ pub struct CheckpointSavePolicy {
     pub storage_bytes: NonZeroU64,
 }
 
-/// Stage A only. Construct with a configured checkpoint ledger and mount
-/// publicly once the matching host driver can publish and reconcile captures.
+/// Mounted with the original checkpoint ledger and the matching capture driver.
 pub struct CenterCheckpointPort<H: HostPort, T: TemplateProvider> {
     application: Arc<CenterApplication<SharedBusinessAuthority, H, T>>,
     policy: CheckpointSavePolicy,
@@ -46,6 +45,14 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         request: Request,
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
+        if matches!(&request.action, Action::Delete { .. }) {
+            return self
+                .application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .logically_delete_checkpoint(&owner, &request, self.application.now()?);
+        }
         if !matches!(request.action, Action::Checkpoint { .. }) {
             return Err(PortError::Conflict);
         }
