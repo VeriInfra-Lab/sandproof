@@ -89,7 +89,9 @@ def capture(source, evidence, tools, fixed, *, joint=False, refactored=False):
                    'sandproof_protocol::lifecycle::request::LifecycleOperation',
                    SERVICE + '::controller::internal_inbox::model::InternalLocalBinding']
         if refactored:
-            include += [MODULE + '::DataRevocation', DECIDE]
+            include += [MODULE + '::DataRevocation', DECIDE, COORD + '::*::revoke_all_data',
+                        COORD + '::*::revoke_branch_data', COORD + '::branching::*::revoke',
+                        COORD + '::branching::BranchPins']
         opaque = [SERVICE, 'sandbox_controller_core', 'sandproof_protocol', 'tokio', 'rusqlite', 'serde_json']
         manifest = 'controller-service/Cargo.toml'
     ir = evidence / 'actual.llbc'
@@ -107,7 +109,7 @@ def capture(source, evidence, tools, fixed, *, joint=False, refactored=False):
     view = load(source/AREA/'serde-binding/binding.py').Original(raw)
     if not joint:
         dispatch = parent_dispatch(view, refactored=refactored)
-        sources = parent_sources(view, lambda path: (source/path).read_bytes())
+        sources = parent_sources(view, lambda path: (source/path).read_bytes(), refactored=refactored)
         report = {'ir': sha(ir), **sources, **dispatch,
                   'journal_entry': check_entry(view), 'journal_hook': check_journal_hook(view, source)}
         if refactored:

@@ -4,7 +4,7 @@ from copy import deepcopy
 from guard_binding import RESULT, check_guard
 from inline_binding import ERROR, OPERATION, inspect_inline
 from sender_binding import ALL, GET, ONE, VALUES, VEC_ITER, inspect_senders
-from wiring import PARENT, SERVICE, declaration, name, nodes, require
+from wiring import ALL_HELPER, BRANCH_HELPER, BRANCH_REVOKE, PARENT, SERVICE, declaration, name, nodes, require
 
 
 def expect_rejection(label, diagnostic, check, *inputs):
@@ -56,7 +56,8 @@ def check_rejections(view, broadcast):
     for label, target, operand, diagnostic in cases:
         fixture, all_arm = deepcopy((view, broadcast))
         targeted = declaration(fixture.functions.values(), ONE)['body']['Structured']['body']
-        part = all_arm if label == 'broadcast-vector' else targeted
+        part = (declaration(fixture.functions.values(), ALL_HELPER)['body']['Structured']['body']
+                if label == 'broadcast-vector' else targeted)
         call, = [c['call'] for c in nodes(part, 'Call')
                  if name(fixture.functions[c['call']['func']['Regular']['kind']['Fun']]) == target]
         if operand is None:
@@ -66,7 +67,21 @@ def check_rejections(view, broadcast):
         else:
             # Keep the call, its type metadata and control flow. Disconnect only the operand's origin.
             call['args'][operand]['Move']['kind'] = call['dest']['kind']
-        expect_rejection(label, diagnostic, inspect_senders, fixture, all_arm)
+        expect_rejection(label, diagnostic, lambda: inspect_senders(fixture, all_arm, branch_pins=True))
+        rejected.append(label)
+    for label, owner, callee, index in [
+        ('branch-forwarded-sandbox', ONE, BRANCH_HELPER, 1),
+        ('branch-lookup-key', BRANCH_HELPER, GET, 1),
+        ('branch-target-pin', BRANCH_HELPER, BRANCH_REVOKE, 0),
+        ('branch-broadcast-pin', ALL_HELPER, BRANCH_REVOKE, 0),
+    ]:
+        fixture, all_arm = deepcopy((view, broadcast))
+        body = declaration(fixture.functions.values(), owner)['body']['Structured']['body']
+        call, = [c['call'] for c in nodes(body, 'Call')
+                 if name(fixture.functions[c['call']['func']['Regular']['kind']['Fun']]) == callee]
+        call['args'][index]['Move']['kind'] = call['dest']['kind']
+        expect_rejection(label, 'sender call operand has a different origin',
+                         lambda: inspect_senders(fixture, all_arm, branch_pins=True))
         rejected.append(label)
     return rejected
 

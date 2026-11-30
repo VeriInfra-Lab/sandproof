@@ -15,18 +15,21 @@ from guard_binding import check_guard
 from inline_binding import inspect_inline
 from sender_binding import inspect_senders
 from sender_binding_regressions import check_guard_rejections, check_inline_rejections, check_rejections
-from wiring import ONE, PARENT, declaration, inspect_parent, require
+from wiring import BRANCH_REVOKE, ONE, PARENT, declaration, inspect_parent, require
 
 BASE = 'd642a5f45253a716dbb8411a9942b8b9581dd5fb'
 CALLER = Path('controller-service/src/application/coordinator/lifecycle_intent.rs')
 AREA = Path('verification/experiments/stage1-protocol')
 
 
-def parent_sources(view, read_source):
+def parent_sources(view, read_source, *, refactored):
     """Read the complete Rust source attached to each of the two checked declarations."""
     hashes = {}
-    for key, method, path in [('caller', PARENT, CALLER),
-                              ('coordinator', ONE, Path('controller-service/src/application/coordinator.rs'))]:
+    definitions = [('caller', PARENT, CALLER),
+                              ('coordinator', ONE, Path('controller-service/src/application/coordinator.rs'))]
+    if refactored:
+        definitions.append(('branch_pins', BRANCH_REVOKE, CALLER.parent/'branching.rs'))
+    for key, method, path in definitions:
         span = declaration(view.functions.values(), method)['item_meta']['span']['Untagged']['data']
         file = view.data['files'][span['file_id']]
         source = read_source(path)
@@ -41,7 +44,7 @@ def parent_dispatch(view, *, refactored):
     broadcast = inspect_parent(view.raw, refactored=refactored, guard=guard)
     if not refactored:
         broadcast = inspect_inline(view, guard)
-    senders = inspect_senders(view, broadcast)
+    senders = inspect_senders(view, broadcast, branch_pins=refactored)
     result = {'guard_local': guard, 'senders': senders}
     if refactored:
         senders['rejected_metadata'] = check_rejections(view, broadcast)
@@ -70,7 +73,7 @@ def check_parent_evidence(root, folder, result, evidence):
                 'changed coordinator parent capture: '+side)
         view = original(json.loads(data))
         sources = parent_sources(view, lambda path: subprocess.check_output(
-            ['git', 'show', f'{commit}:{path}'], cwd=root))
+            ['git', 'show', f'{commit}:{path}'], cwd=root), refactored=refactored)
         require(all(row.get(key) == digest for key, digest in sources.items()),
                 'coordinator parent source differs: '+side)
         expected = parent_dispatch(view, refactored=refactored)

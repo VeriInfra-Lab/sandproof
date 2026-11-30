@@ -1,4 +1,5 @@
 """Admit the operand and loop edges up to the actual Tokio send call in fixed Charon LLBC."""
+from wiring import ALL_HELPER, BRANCH_HELPER, BRANCH_REVOKE
 from wiring import ALL, COORD, ONE, VALUES, assignments_before, declaration, name, origin, require
 
 GET = 'alloc::collections::btree::map::{impl}::get'
@@ -120,7 +121,7 @@ def check_vec_loop(view, block, loop, iterator, inherited):
             view.resolve(args[1]['Const'], view.constants)[0] == {'Bool': True}, 'wrong sender type or value')
 
 
-def inspect_senders(view, broadcast):
+def inspect_senders(view, broadcast, *, branch_pins=False):
     method = declaration(view.functions.values(), ONE)
     require(method['item_meta']['opacity'] == 'Transparent' and method['item_meta']['is_local'],
             'expected the original transparent Inner::revoke_data method')
@@ -135,7 +136,12 @@ def inspect_senders(view, broadcast):
 
     block = body['body']
     check_definitions(block, {0, 1, 2})
-    lookup, branch, iterator, loop, _ = steps(block, view, GET, 'Switch', VEC_ITER, 'Loop', 'Return')
+    signature = [GET, 'Switch', VEC_ITER, 'Loop', 'Return']
+    if branch_pins:
+        forwarded, lookup, branch, iterator, loop, _ = steps(block, view, BRANCH_HELPER, *signature)
+        check_args(block, forwarded, {}, (1,), (2,))
+    else:
+        lookup, branch, iterator, loop, _ = steps(block, view, *signature)
     check_args(block, lookup, {}, (1, (None, 4)), (2, (None, 0)))
     missing, found = option_edges(view, branch, lookup)
     steps(missing, view, 'Return')
@@ -144,6 +150,11 @@ def inspect_senders(view, broadcast):
     check_vec_loop(view, block, loop, iterator, {})
 
     require(broadcast is not None, 'missing coordinator broadcast arm')
+    if branch_pins:
+        steps(broadcast, view, DEREF, ALL_HELPER)
+        inspect_branch_helpers(view)
+        return {'method_def_id': method['def_id'], 'table_type': TABLE, 'targeted_loop': True,
+                'broadcast_loops': True, 'branch_pins': True}
     # The caller checker already binds the original .values() receiver to the locked Inner's table.
     check_definitions(broadcast, {0})
     _, values, outer_iter, outer_loop = steps(broadcast, view, DEREF, VALUES, MAP_ITER, 'Loop')
@@ -160,3 +171,69 @@ def inspect_senders(view, broadcast):
     check_vec_loop(view, present, loop, iterator, before_item)
     return {'method_def_id': method['def_id'], 'table_type': TABLE, 'targeted_loop': True,
             'broadcast_loops': True}
+
+
+def method_block(view, symbol, arity):
+    fn = declaration(view.functions.values(), symbol)
+    require(fn['item_meta']['opacity'] == 'Transparent' and fn['item_meta']['is_local']
+            and fn['body']['Structured']['locals']['arg_count'] == arity, 'unexpected helper definition')
+    block = fn['body']['Structured']['body']
+    check_definitions(block, set(range(arity + 1)))
+    return block
+
+
+def yielded_item(view, branch, advance):
+    missing, found = option_edges(view, branch, advance)
+    steps(missing, view, 'Break')
+    steps(found, view)
+    return output(advance), SOME_FIELD
+
+
+def branch_loop(view, block, iterator, loop, before):
+    body = loop['kind']['Loop']
+    advance, branch, revoke, _ = steps(body, view, MAP_NEXT, 'Switch', BRANCH_REVOKE, 'Continue')
+    inherited = before | assignments_before(block, loop)
+    check_args(body, advance, inherited, (output(iterator),))
+    check_args(body, revoke, inherited, yielded_item(view, branch, advance))
+
+
+def inspect_branch_helpers(view):
+    fields = declaration(view.type_decls.values(), COORD + '::Inner')['kind']['Struct']
+    require(fields[6]['name'] == 'branch_data_pins', 'wrong branch table')
+    revoke = method_block(view, BRANCH_REVOKE, 1)
+    send, _ = steps(revoke, view, ALL, 'Return')
+    receiver, flag = send['kind']['Call']['call']['args']
+    pin_fields = declaration(view.type_decls.values(), COORD + '::branching::BranchPins')['kind']['Struct']
+    require(pin_fields[1]['name'] == 'revoked' and view.type_name(pin_fields[1]['ty']) == SENDER
+            and origin(receiver['Move'], assignments_before(revoke, send)) == (1, (None, 1))
+            and view.resolve(flag['Const'], view.constants)[0] == {'Bool': True},
+            'branch pin sends the wrong signal')
+
+    target = method_block(view, BRANCH_HELPER, 2)
+    lookup, switch, values, iterator, loop, _ = steps(target, view, GET, 'Switch', VALUES, MAP_ITER, 'Loop', 'Return')
+    check_args(target, lookup, {}, (1, (None, 6)), (2, (None, 0)))
+    missing, found = option_edges(view, switch, lookup)
+    steps(missing, view, 'Return')
+    steps(found, view)
+    check_args(target, values, {}, (output(lookup), SOME_FIELD))
+    check_args(target, iterator, {}, (output(values),))
+    branch_loop(view, target, iterator, loop, {})
+
+    broadcast = method_block(view, ALL_HELPER, 1)
+    signals, signal_iter, signal_loop, pins, pin_iter, pin_loop, _ = steps(
+        broadcast, view, VALUES, MAP_ITER, 'Loop', VALUES, MAP_ITER, 'Loop', 'Return')
+    for field, values, iterator, loop in [(4, signals, signal_iter, signal_loop), (6, pins, pin_iter, pin_loop)]:
+        check_args(broadcast, values, {}, (1, (None, field)))
+        check_args(broadcast, iterator, {}, (output(values),))
+        outer = loop['kind']['Loop']
+        inherited = assignments_before(broadcast, loop)
+        if field == 4:
+            advance, switch, items, nested, _ = steps(outer, view, MAP_NEXT, 'Switch', VEC_ITER, 'Loop', 'Continue')
+            check_args(outer, items, inherited, yielded_item(view, switch, advance))
+            check_vec_loop(view, outer, nested, items, inherited)
+        else:
+            advance, switch, vals, items, nested, _ = steps(outer, view, MAP_NEXT, 'Switch', VALUES, MAP_ITER, 'Loop', 'Continue')
+            check_args(outer, vals, inherited, yielded_item(view, switch, advance))
+            check_args(outer, items, inherited, (output(vals),))
+            branch_loop(view, outer, items, nested, inherited)
+        check_args(outer, advance, inherited, (output(iterator),))

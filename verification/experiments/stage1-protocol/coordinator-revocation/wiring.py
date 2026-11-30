@@ -9,6 +9,9 @@ PARENT = MODULE + '::{impl}::record_lifecycle_intent'
 JOURNAL = SERVICE + '::controller::lifecycle_inbox::{impl}::record_lifecycle_intent'
 DECIDE = MODULE + '::data_revocation'
 ONE = COORD + '::{impl}::revoke_data'
+ALL_HELPER = COORD + '::{impl}::revoke_all_data'
+BRANCH_HELPER = COORD + '::{impl}::revoke_branch_data'
+BRANCH_REVOKE = COORD + '::branching::{impl}::revoke'
 ALL = 'tokio::sync::watch::{impl}::send_replace'
 LOCK = 'std::sync::poison::mutex::{impl}::lock'
 VALUES = 'alloc::collections::btree::map::{impl}::values'
@@ -86,9 +89,9 @@ def inspect_parent(raw, *, refactored, guard):
         return [call['call'] for call in nodes(part, 'Call')]
 
     effects = {LOCK, JOURNAL, ONE, VALUES, ALL}
-    if refactored:
-        effects.add(DECIDE)
-    require(Counter(callee(c) for c in calls(block) if callee(c) in effects) == Counter(effects),
+    expected = {LOCK, JOURNAL, ONE, ALL_HELPER, DECIDE} if refactored else effects
+    effects = effects | {ALL_HELPER, DECIDE}
+    require(Counter(callee(c) for c in calls(block) if callee(c) in effects) == Counter(expected),
             'missing or duplicated parent call')
     top = [(s, s['kind']['Call']['call']) for s in block['statements']
            if isinstance(s['kind'], dict) and 'Call' in s['kind']]
@@ -128,14 +131,14 @@ def inspect_parent(raw, *, refactored, guard):
                and 'Assign' in k and k['Assign'][0]['kind'] == {'Local': 0}]
     require(len(returns) == 1 and returns[0]['Move']['kind'] == {'Local': result}
             and block['statements'][-1]['kind'] == 'Return', 'parent does not return its original journal result')
-    send, = [c for c in calls(block) if callee(c) == ALL]
-    literal = send['args'][1]['Const']
-    bools = {ident: value[0]['Bool'] for pair in nodes(block, 'Value')
-             if isinstance(pair, list) and len(pair) == 2 for ident, value in [pair]
-             if isinstance(value, list) and len(value) == 2 and isinstance(value[0], dict) and 'Bool' in value[0]}
-    idx = literal['Value'][0] if 'Value' in literal else literal['Deduplicated']
-    require(bools[idx] is True, 'signal value differs')
     if not refactored:
+        send, = [c for c in calls(block) if callee(c) == ALL]
+        literal = send['args'][1]['Const']
+        bools = {ident: value[0]['Bool'] for pair in nodes(block, 'Value')
+                 if isinstance(pair, list) and len(pair) == 2 for ident, value in [pair]
+                 if isinstance(value, list) and len(value) == 2 and isinstance(value[0], dict) and 'Bool' in value[0]}
+        idx = literal['Value'][0] if 'Value' in literal else literal['Deduplicated']
+        require(bools[idx] is True, 'signal value differs')
         return
 
     decision_statement, decision = next((s, c) for s, c in top if callee(c) == DECIDE)
@@ -161,18 +164,18 @@ def inspect_parent(raw, *, refactored, guard):
             {'None', 'Sandbox', 'All'}, 'incomplete dispatch')
     require(not calls(branches['None']), 'no-revocation arm calls a function')
     require([callee(c) for c in calls(branches['Sandbox']) if callee(c) in effects] == [ONE]
-            and [callee(c) for c in calls(branches['All']) if callee(c) in effects] == [VALUES, ALL],
+            and [callee(c) for c in calls(branches['All']) if callee(c) in effects] == [ALL_HELPER],
             'targeted and broadcast effects differ')
     targeted = branches['Sandbox']
     stmt, = [s for s in targeted['statements'] if isinstance(s['kind'], dict) and 'Call' in s['kind']
              and callee(s['kind']['Call']['call']) == ONE]
     guard_argument(targeted, stmt, 'deref_mut', [])
     broadcast = branches['All']
-    values, = [s for s in broadcast['statements'] if isinstance(s['kind'], dict) and 'Call' in s['kind']
-               and callee(s['kind']['Call']['call']) == VALUES]
-    guard_argument(broadcast, values, 'deref', [(None, 4)])
+    helper, = [s for s in broadcast['statements'] if isinstance(s['kind'], dict) and 'Call' in s['kind']
+               and callee(s['kind']['Call']['call']) == ALL_HELPER]
+    guard_argument(broadcast, helper, 'deref', [])
     argument = stmt['kind']['Call']['call']['args'][1]['Move']
     require(origin(argument, assignments_before(targeted, stmt)) == (decision_local, (1, 0)),
             'targeted revocation lost the selected sandbox')
-    require(len(list(nodes(branches['All'], 'Loop'))) == 2, 'broadcast loops differ')
+    require(not list(nodes(broadcast, 'Loop')), 'unexpected loop in broadcast dispatch')
     return broadcast
