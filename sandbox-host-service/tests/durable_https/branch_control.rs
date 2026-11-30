@@ -1000,9 +1000,7 @@ mod checkpoint_save {
         }
     }
 
-    #[tokio::test]
-    async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
-        let fixture = Fixture::new().await;
+    fn material_root(fixture: &Fixture) -> std::path::PathBuf {
         let root = fixture
             .dir
             .path()
@@ -1020,6 +1018,13 @@ mod checkpoint_save {
                 },
             )
             .unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
+        let fixture = Fixture::new().await;
+        let root = material_root(&fixture);
         let dispatch = dispatch(&fixture);
         let calls = Arc::new(AtomicUsize::new(0));
         let digest = ContentDigest::from_sha256(local::template().digest);
