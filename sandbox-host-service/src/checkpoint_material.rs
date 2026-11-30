@@ -83,6 +83,51 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
+    /// Open the original adopted B under its SQLite reader, and keep that
+    /// reader charged throughout private transfer into the protected carrier.
+    ///
+    /// # Errors
+    /// Mismatched source, unsupported physical dependencies and transfer
+    /// uncertainty preserve the original responsibility.
+    pub async fn with_historical_fork_reader<T: Send + 'static>(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        claim: sandproof_protocol::checkpoint::host::ForkReadIntent,
+        transfer: impl FnOnce(&mut CheckpointReadMaterial) -> Result<T, JournalError> + Send + 'static,
+    ) -> Result<T, ApplicationError> {
+        let work = historical_fork_reader_work(&claim).map_err(|_| ApplicationError::Invalid)?;
+        self.with_checkpoint_reader(context, root, work, move |graph| {
+            let [material] = graph else {
+                return Err(JournalError::UnsupportedInput);
+            };
+            let plan = material.plan();
+            let source = &plan.source;
+            use sandproof_controller_service::CheckpointMaterialTarget;
+            use sandproof_protocol::checkpoint::TargetId;
+            let target = match (&source.target, &claim.captured.target) {
+                (CheckpointMaterialTarget::Root, TargetId::Original { session }) => {
+                    session == &claim.captured.session
+                }
+                (CheckpointMaterialTarget::Branch { sandbox }, TargetId::Branch { branch }) => {
+                    sandbox == branch
+                }
+                _ => false,
+            };
+            if !target
+                || source.session != claim.captured.session
+                || source.incarnation != claim.captured.incarnation
+                || source.generation != claim.captured.generation
+                || plan.template_revision != claim.template_revision
+                || plan.scope != claim.scope
+            {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+            transfer(material)
+        })
+        .await
+    }
+
     /// Settle only the exact reader whose protected receiver finished.
     ///
     /// # Errors
@@ -173,6 +218,26 @@ pub fn verify_guest_export(
     )
 }
 
+/// The same work is used when finishing the original host reader. A caller
+/// may finish it only after installing independent copies or confirming cleanup.
+///
+/// # Errors
+/// Refuses an invalid checkpoint ID.
+pub fn historical_fork_reader_work(
+    claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+) -> Result<CheckpointMaterialWork, JournalError> {
+    use sandproof_controller_service::CheckpointMaterialBinding;
+    Ok(CheckpointMaterialWork {
+        operation: claim.reader.clone(),
+        node: claim.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: claim.checkpoint.as_str().try_into()?,
+            manifest: claim.manifest,
+            adoption: claim.adoption,
+        },
+    })
+}
+
 /// Frame a self-contained import of this preserved host manifest.
 ///
 /// # Errors
@@ -200,6 +265,25 @@ pub fn import_guest_request(
         "operation": "checkpoint_material_import", "version": 1,
         "plan": prepare, "original_operation": plan.operation, "original_source": plan.source,
     }))?)
+}
+
+/// Transfer the original files over the caller's pinned private VM stream.
+/// The protected connector must half-close and read the exact reply before
+/// releasing the worker gate. This function acquires no activation authority.
+///
+/// # Errors
+/// An invalid request, incomplete stream or mismatched reply leaves the
+/// original reader and candidate obligations with the caller.
+pub fn send_historical_fork_material<S: std::io::Write>(
+    material: &mut CheckpointReadMaterial,
+    prepare: &Value,
+    connect: impl FnOnce(&[u8]) -> Result<S, JournalError>,
+    finish: impl FnOnce(S) -> Result<Vec<u8>, JournalError>,
+) -> Result<(), JournalError> {
+    let request = import_guest_request(material, prepare)?;
+    let mut stream = connect(&request)?;
+    material.write_import_payload(&mut stream)?;
+    verify_guest_import(&finish(stream)?, prepare)
 }
 
 /// Confirm only the exact original guest import operation.

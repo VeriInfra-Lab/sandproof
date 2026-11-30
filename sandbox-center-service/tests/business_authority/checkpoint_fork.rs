@@ -1,6 +1,6 @@
 use super::*;
 use sandproof_center_service::historical_fork::guest::{
-    GuestForkAction, GuestForkResult, guest_fork_request, guest_fork_result,
+    GuestForkAction, GuestForkContext, GuestForkResult, guest_fork_request, guest_fork_result,
 };
 
 use sandproof_center_service::business::{HistoricalForkObservation, HistoricalForkProvision};
@@ -9,7 +9,7 @@ use sandproof_protocol::{
     checkpoint::{Completion, ForkSource},
     lifecycle::PublicDestroyRequest,
 };
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 
 fn adopt(
     authority: &SharedBusinessAuthority,
@@ -78,8 +78,11 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
         guest_fork_request(
             &plan,
             ordinal,
-            &"runtime".try_into().unwrap(),
-            ContentDigest::from_sha256([5; 32]),
+            &GuestForkContext {
+                runtime: &"runtime".try_into().unwrap(),
+                generation: NonZeroU64::MIN,
+                max_material_bytes: 100.try_into().unwrap(),
+            },
             action,
         )
         .unwrap()

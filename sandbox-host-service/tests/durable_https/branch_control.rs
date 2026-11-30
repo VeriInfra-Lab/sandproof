@@ -723,27 +723,31 @@ fn checkpoint_export_fixture(
 fn checkpoint_import_fixture(
     materials: &mut [sandproof_controller_service::CheckpointReadMaterial],
 ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
-    use sandproof_host_service::checkpoint_material::{import_guest_request, verify_guest_import};
+    use sandproof_host_service::checkpoint_material::send_historical_fork_material;
     use std::fmt::Write as _;
     let mut digest = String::new();
     for byte in materials[0].plan().manifest_sha256()?.as_bytes() {
         write!(digest, "{byte:02x}").unwrap();
     }
     let prepare = json!({"kind": "prepare", "checkpoint_id": "checkpoint", "scope": "workspace", "material_sha256": digest});
-    let command: Value = serde_json::from_slice(&import_guest_request(&materials[0], &prepare)?)?;
-    assert_eq!(
-        command["original_operation"],
-        json!(materials[0].plan().operation)
-    );
-    assert_eq!(
-        command["original_source"],
-        json!(materials[0].plan().source)
-    );
+    let original_operation = json!(materials[0].plan().operation);
+    let original_source = json!(materials[0].plan().source);
     let mut bytes = Vec::new();
-    materials[0].write_import_payload(&mut bytes)?;
-    verify_guest_import(
-        &serde_json::to_vec(&json!({"status": "imported", "plan": prepare}))?,
+    send_historical_fork_material(
+        &mut materials[0],
         &prepare,
+        |request| {
+            let command: Value = serde_json::from_slice(request)?;
+            assert_eq!(command["original_operation"], original_operation);
+            assert_eq!(command["original_source"], original_source);
+            Ok(Vec::<u8>::new())
+        },
+        |received| {
+            bytes = received;
+            Ok(serde_json::to_vec(
+                &json!({"status": "imported", "plan": prepare}),
+            )?)
+        },
     )?;
     let (header, rest) = bytes.split_at(4);
     let manifest_len = u32::from_be_bytes(header.try_into().unwrap()) as usize;
@@ -759,8 +763,8 @@ fn checkpoint_import_fixture(
 #[tokio::test]
 async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     use sandproof_controller_service::{
-        CheckpointMaterialBinding, CheckpointMaterialWork, HostCheckpointMaterialLimits,
-        HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+        HostCheckpointMaterialLimits, HostCheckpointMaterialReservation,
+        HostCheckpointMaterialStatus,
     };
     use std::os::unix::fs::DirBuilderExt;
     let fixture = Fixture::new().await;
@@ -824,7 +828,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     assert_eq!(
         fixture
             .lifecycle
-            .reconcile_checkpoint_materials(fixture.context.clone(), material.clone(), plan)
+            .reconcile_checkpoint_materials(fixture.context.clone(), material.clone(), plan.clone())
             .await
             .unwrap(),
         Some(HostCheckpointMaterialStatus::Adopted(Box::new(
@@ -832,25 +836,50 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         ))),
     );
     operation.sequence = 16_u64.try_into().unwrap();
-    let read = CheckpointMaterialWork {
-        operation,
+    use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+    use sandproof_protocol::checkpoint::{TargetExecution, TargetId, host::ForkReadIntent};
+    let read = ForkReadIntent {
+        reader: operation,
         node: parent.node.clone(),
-        material: CheckpointMaterialBinding {
-            checkpoint: receipt.checkpoint.clone(),
-            manifest: receipt.manifest_sha256,
-            adoption: receipt.digest().unwrap(),
+        checkpoint: receipt.checkpoint.as_str().try_into().unwrap(),
+        manifest: receipt.manifest_sha256,
+        adoption: receipt.digest().unwrap(),
+        captured: TargetExecution {
+            session: receipt.source.session.clone(),
+            target: TargetId::Original {
+                session: receipt.source.session.clone(),
+            },
+            incarnation: receipt.source.incarnation,
+            generation: receipt.source.generation,
         },
+        template_revision: plan.template_revision,
+        scope: plan.scope,
     };
+    let mut bad = read.clone();
+    bad.captured.incarnation = bad.captured.incarnation.checked_next().unwrap();
+    assert!(
+        fixture
+            .lifecycle
+            .with_historical_fork_reader(
+                fixture.context.clone(),
+                material.clone(),
+                bad,
+                |_| panic!("wrong source cannot transfer")
+            )
+            .await
+            .is_err()
+    );
     let bytes = fixture
         .lifecycle
-        .with_checkpoint_reader(
+        .with_historical_fork_reader(
             fixture.context.clone(),
             material.clone(),
             read.clone(),
-            checkpoint_import_fixture,
+            |material| checkpoint_import_fixture(std::slice::from_mut(material)),
         )
         .await
         .unwrap();
+    let read = historical_fork_reader_work(&read).unwrap();
     assert_eq!(bytes, b"xx");
     fixture
         .lifecycle

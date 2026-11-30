@@ -1,7 +1,8 @@
 //! Per-target requests for the original incarnation-pinned guest control channel.
 use crate::checkpoint::CheckpointPlan;
-use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
+use sandproof_protocol::ResourceId;
 use serde_json::{Value, json};
+use std::num::NonZeroU64;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -20,15 +21,21 @@ pub enum GuestForkResult {
     Discarded,
 }
 
-/// A worker derives this only after the protected material reader has
-/// imported the verified files and obtained the guest's own material digest.
-/// Runtime id is the verified boot-scoped listener id from the native driver.
+/// The boot-scoped listener identity and the authorized import limit, both
+/// verified by the native carrier driver.
+pub struct GuestForkContext<'a> {
+    pub runtime: &'a ResourceId,
+    pub generation: NonZeroU64,
+    pub max_material_bytes: NonZeroU64,
+}
+
+/// Build the same destination plan for import, prepare, observe and discard.
+/// The guest verifies the exact manifest from the original SQLite reader.
 #[must_use]
 pub fn guest_fork_request(
     plan: &CheckpointPlan,
     ordinal: usize,
-    runtime: &ResourceId,
-    imported_guest_digest: ContentDigest,
+    context: &GuestForkContext<'_>,
     action: GuestForkAction,
 ) -> Option<Value> {
     let history = plan.historical.as_ref()?;
@@ -37,8 +44,10 @@ pub fn guest_fork_request(
     let branch = target.sandbox.as_str();
     let session = placement.execution.session.as_protocol_id().as_str();
     let checkpoint = history.batch.source().checkpoint.as_str();
-    let runtime = runtime.as_str();
-    if [runtime, branch, session, checkpoint]
+    let runtime = context.runtime.as_str();
+    let scope = history.scope.as_str();
+    let manifest = plan.input_manifest?;
+    if [runtime, branch, session, checkpoint, scope]
         .into_iter()
         .any(|id| {
             id.len() > 64
@@ -47,7 +56,8 @@ pub fn guest_fork_request(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
-        || *imported_guest_digest.as_bytes() == [0; 32]
+        || *manifest.as_bytes() == [0; 32]
+        || context.max_material_bytes.get() > i64::MAX as u64
     {
         return None;
     }
@@ -57,7 +67,7 @@ pub fn guest_fork_request(
         GuestForkAction::Discard => "checkpoint_discard",
     };
     let mut digest = String::with_capacity(64);
-    for byte in imported_guest_digest.as_bytes() {
+    for byte in manifest.as_bytes() {
         digest.push(char::from(HEX[usize::from(byte >> 4)]));
         digest.push(char::from(HEX[usize::from(byte & 15)]));
     }
@@ -69,7 +79,9 @@ pub fn guest_fork_request(
             "operation_id": branch,
             "candidate_id": branch,
             "runtime_id": runtime,
-            "generation": placement.execution.incarnation.get(),
+            "generation": context.generation.get(),
+            "scope": scope,
+            "max_material_bytes": context.max_material_bytes.get(),
             "checkpoint_id": checkpoint,
             "material_sha256": digest,
             "target": {
