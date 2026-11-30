@@ -7,7 +7,7 @@
 -f9ae8527b36f0cae58590a70660fb8817186368a282e03f145714b582c838981  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_capture.py
 -0b5c7f6e2bfceed19f56ac2b55799db6ea6189c105a02e0befbd7572c97d529d  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_view.py
 -4542f56e11ea948f4f75f72acc33b191cb3f7d93f68107e714e4c1a7eb13d2ba  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/check_guard.py
-+461bb4bf435d2d36bae71cae35811b6a38c98baba73a211eecdb0cd5d323a318  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_capture.py
++bfd8d98e05c6fa1500e39ab8baa06e5cbfe39b800ef6cedaf5301c53da21ff3d  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_capture.py
 +c2c896bdd40e9c5794d2246bad62ac059f44dbaa4b16d3a74b813fe4d355d1fd  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_view.py
 +90f79e504d4c21f88c9e8623c5df60ab06a3331a86274dabb7da9e417695c295  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/check_guard.py
  3aa62b8e467c7a42e736e0eca8ab44384bf646f57b46d5baee2cb335add101d8  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/enum-instances.lean.txt
@@ -16,7 +16,7 @@
  2e0b2d9c6bae4628af8728d6f44cf32a4195c0f6b375ebcd30573f0cdbc8c3a5  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/native.py
  c999d16e5688746b79b803332cb99c9a9b156d7058e45598c25bee7421a8bc3a  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/site-observer.rs.in
 -d3a5f7ce014db4294c4d6a59cc3a6111e308812cde93a97e41f1ff5f660d57e9  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/test_guard.py
-+b9b50f7b4ead121e35eee4c50e650a84f0f11142e2ab1ce231d8e5934359c6ec  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/test_guard.py
++46688cb1540258e4c41bd62ac30a58ed80b2b63dd5cdc6309b0977a3a25952c9  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/test_guard.py
  6163d8f51f300e5c591850fc3f7413cad8e4c8b7b567e897922a65f29a1168ee  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/RecoveredReceiptVm.lean.in
  7cfcdde26b1badae8180f019f27ff555c79355d30ba54c27099b67d7b171b297  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/RecoveredVmComparison.lean.in
 -8fd794dc9ba532b17dac011c8144afab32744abee32000ee67b45cbcd6c0b739  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/check_control.py

@@ -14,15 +14,21 @@ sys.path.insert(0, str(HERE.parent/'continued-work-question'))
 from capture_work import selection
 
 
+def environment(output, tools):
+    env = dict(os.environ, SANDPROOF_PROOF_TOOL_ROOT=str(tools.parent),
+               SANDPROOF_CAPTURE_OUTPUT=str(output/'caller'), CARGO_BUILD_JOBS='2',
+               CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true', CARGO_TARGET_DIR=str(output/'target'))
+    # V4's optional staged receipt has its own admission and frontend options.
+    for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'SANDPROOF_PAUSE_RECEIPT_CORRECT_CAPTURE'):
+        env.pop(name, None)
+    return env
+
+
 def capture(output, tools):
     selection.fixed_tools(tools)
     output.mkdir(mode=0o700)
     run = output/'caller'
-    env = dict(os.environ, SANDPROOF_PROOF_TOOL_ROOT=str(tools.parent), SANDPROOF_CAPTURE_OUTPUT=str(run),
-               CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true',
-               CARGO_TARGET_DIR=str(output/'target'))
-    env.pop('RUSTFLAGS', None)
-    env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+    env = environment(output, tools)
     if tools.name != 'aeneas':
         raise ValueError('the original capture script requires <proof tools>/aeneas')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()

@@ -1,9 +1,11 @@
 """Exercise the source and rejection boundaries of the recovered receipt probe."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import current_caller
 import native
@@ -11,6 +13,15 @@ from guard_input import CALLER, END, ORIGINAL, ROOT, WRONG, observe_site, wrong_
 
 
 class GuardInputs(unittest.TestCase):
+    def test_current_capture_runs_its_own_driver_even_in_a_v4_session(self):
+        import caller_capture
+        key = 'SANDPROOF_PAUSE_RECEIPT_CORRECT_CAPTURE'
+        with patch.dict(os.environ, {key: '/pause-receipt/provider'}):
+            env = caller_capture.environment(Path('/run/v3'), Path('/tools/aeneas'))
+            self.assertNotIn(key, env)
+            self.assertEqual(env['SANDPROOF_CAPTURE_OUTPUT'], '/run/v3/caller')
+            self.assertEqual(os.environ[key], '/pause-receipt/provider')
+
     def test_all_generated_bytes_belong_to_one_capture(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
