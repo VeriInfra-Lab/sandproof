@@ -14,7 +14,7 @@ from _center_host_services import identities
 from _complete_runtime import complete_runtime
 from _gate_a_save_config import value_or_error as need
 from _hot_fanout_config import descriptor_digest
-from gate_a_guest_bundle import WORKLOAD
+from _gate_a_guest_assets import WORKLOAD, verify_assets
 from lifecycle_unload_runtime import original_json
 from tools.capture_acceptance import bind_settings, instantiate_copy_limits, require_capacity
 from tools.check_kvm_host import trusted_path
@@ -43,12 +43,11 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve):
     binding = donor['binding']
     shape = binding['resources']
     kernel, disk = (binding[key] for key in ('kernel', 'rootfs'))
-    bundle_sha = donor['gate_a_guest_manifest_sha256']
     need(donor.get('workspace_profile_installed') is True and binding['owner'] == 1
          and 'fault_case' not in donor and shape['memory_mib'] == 2048
          and disk['size_bytes'] == shape['disk_bytes'] == 10 * 1024**3
          and donor['native_hot_fanout']['template']['descriptor_digest'] == list(descriptor_digest(binding))
-         and len(bytes.fromhex(bundle_sha)) == len(bytes.fromhex(donor['tool_sha256'])) == 32,
+         and len(bytes.fromhex(donor['tool_sha256'])) == 32,
          'exact new isolated donor bundle and complete approved descriptor required')
     need(not {'database', 'node_state_dir', 'chroot_base', 'templates'} & set(native)
          and native['memory_mib'] == 2048
@@ -96,7 +95,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve):
     need(project['hard_bytes'] >= project_floor, 'project does not cover the original overlap plus the Save store')
     fixture = dict(native=native, catalog=catalog, registry=registry,
                    activation_ceiling_bytes=seed['activation_ceiling_bytes'], **request)
-    save = dict(scope='training-workspace', workload=WORKLOAD, guest_bundle_sha256=bundle_sha,
+    save = dict(scope='training-workspace', workload=WORKLOAD,
                 tool_sha256=donor['tool_sha256'], root=str(run/'checkpoint-materials'),
                 storage_bytes=SAVE_BYTES, max_checkpoints=1, max_bytes=STORE_BYTES, stream_timeout_ms=90000,
                 limits=dict(max_operations=4, max_storage_bytes_per_owner=STORE_BYTES,
@@ -112,7 +111,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for field in ('seed', 'hot-receipt', 'storage-parent', 'center', 'host', 'redis-material', 'output'):
+    for field in ('seed', 'hot-receipt', 'tools-manifest', 'storage-parent', 'center', 'host', 'redis-material', 'output'):
         parser.add_argument('--'+field, type=Path, required=True)
     for field in ('candidate', 'tree', 'seed-sha256', 'hot-receipt-sha256'):
         parser.add_argument('--'+field, required=True)
@@ -126,8 +125,9 @@ def main():
          and not subprocess.check_output([*git, 'status', '--porcelain']),
          'root-owned staging for the clean exact reviewed candidate required')
     output = private_path(a.output, directory=True)
-    results = render(read_original(a.seed, a.seed_sha256, 1024**2),
-                     read_original(a.hot_receipt, a.hot_receipt_sha256),
+    receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
+    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']))
+    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt,
                      deployment_directory(a.storage_parent),
                      dict(center=trusted_path(a.center), host=trusted_path(a.host)),
                      check_material(a.redis_material, protected=True),

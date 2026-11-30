@@ -205,20 +205,22 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
   --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" --fixture-sha256 "$FIXTURE_SHA256" \
   --ci-state-root /var/lib/sandproof-ci/supervisor --native-lock "$ORIGINAL_NATIVE_LOCK" \
   --hot-receipt "$HOT_RECEIPT" --hot-receipt-sha256 "$HOT_SHA256" \
+  --tools-manifest "$SEALED_GUEST_TOOLS_MANIFEST" \
   --save-profile "$SAVE_PROFILE" --save-profile-sha256 "$SAVE_PROFILE_SHA256"
 ```
 
 主控独立核准的 Save profile 记录 `scope`（受保护工作区），`workload`（原 B 工作负载名称的
 32 位十六进制后缀），`root`（材料根），`tool_sha256`（最终工具清单摘要）、
-`guest_bundle_sha256`（已实际封入的静态单元和健康探针清单摘要）、`storage_bytes`（单次上限），
+`storage_bytes`（单次上限），
 `max_checkpoints`、`max_bytes`、`stream_timeout_ms`（宿主上限）及中心 `limits`。
 中心 limits 含 `max_operations`、`max_storage_bytes_per_owner`、`max_executions_per_owner`、
 `default_retention_ms`、`max_retention_ms` 和 `result_retention_ms`。
 
-[静态输入入口](../tests/system/gate_a_guest_bundle.py) 生成专用镜像的实际工作负载、独立健康
-探针、systemd 单元及仅含作用域的静态 profile。运行 ID 和本地运行代由已授权首次 770 绑定产生。
-逻辑目标来自原 Create 登记。原中心与宿主 staging 各计算完整描述符摘要，仅该隔离部署设
-`checkpoint_bootstrap=true`。首次绑定观察和双探测匹配同一原 socket inode、VMM PID 与本地代。
+[静态输入核对](../tests/system/_gate_a_guest_assets.py)读取专用镜像的实际 worker、独立健康
+探针、systemd 单元、静态 profile 和原 donor 归档清单，逐字节绑定原工作负载源。运行 ID 和
+本地代由已授权首次 770 绑定产生，逻辑目标来自原 Create 登记。原中心与宿主 staging 各计算
+完整描述符摘要，仅该隔离部署设 `checkpoint_bootstrap=true`。首次绑定、原 Create 登记和
+双探测的只读观察均匹配同一原 socket inode、VMM PID 与本地代。
 
 [输入渲染器](../tests/system/gate_a_inputs.py) 使用 #1030 原独立 seed、新 donor、实际管理程序和
 Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包含原生命周期重叠下界及额外 Save
@@ -309,6 +311,45 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
 复核源盘合成文件、独立 B nonce、PID/启动时钟及原清单和保存键。对目的 VM 先 import、再查询
 原 imported 状态，然后 prepare 和 SDK 验证 B 的 12→13。只有新候选进入清理。此入口
 不重新 capture，不比较 C 的第 20 步，也不签收中心或宿主账本。
+
+## 两沙箱生命周期干扰对照
+
+使用同一获授权模板及两个不同请求编号创建独立沙箱；模板仅属于一个用户时，不用第二个
+未授权用户绕过可见性规则。保持控制 CPU/内存、Redis 持久化、所有超时和健康窗口不变。
+[原生命周期客户端](../tests/system/lifecycle_unload_scenario.py)允许调用者显式选择初次
+请求编号；同用户的后续操作仍须分配不同完整请求键，不重发副作用未知的操作。
+
+[同伴请求采样](../tests/system/lifecycle_peer_probe.py)在 A 上最多每秒开始一轮、最多一个
+未完成请求，分别记录状态查询、短命令写入独立标记和原 SDK 文件回读。关闭 SDK 自动重试，
+保留每次失败，回读不匹配必须失败；日志只保留错误类型/状态码，不复制异常正文。样本上限
+512 轮。B 分别保持运行、暂停/恢复、写入固定文件后暂停/恢复，记录各阶段时间和 A 的请求
+分布。它是干扰对照，不是开放到达率压力或 p99 保证。任何协议、资源、产物或清理未知均不
+视为通过；性能诊断允许采集同一服务组及辅助进程的 CPU 栈，最终对照须注明诊断开销。
+
+## 单机物理余量验收
+
+固定同一源码、模板和资源形状，分别报告最低启动卷与允许暂停/恢复的卷容量，不能把两者
+混为一项“最低部署容量”。规划给出固定增长、最大操作余量和 inode 上界；Rust 必须按相同
+要求激活。普通检查覆盖精确边界、算术溢出、外来池/缓存和 Python/Rust 相同口径。
+实机复用既有生命周期入口，核对小卷创建及首条命令、暂停/恢复/再暂停、低空间时原实例
+继续运行和精确清理。磁盘未来写满的逻辑额度保持，不以本轮采样占用替代上界。
+原登记/并发检查继续验证两个请求不能重复消费最后额度、未知操作不提前释放及重开保留责任。
+
+## 单 VM 训练热分支验收
+
+使用确切的启用模板、宿主与中心配置、Firecracker、内核及 SDK 版本，分别记录以下证据：
+
+- 经公开入口从同一 VM 派生 N 个分支，校验热起点的内存标记与独立进程。以屏障确认 N 条 SDK 命令同时在途。
+  通过同一路径的双向读写验证文件与命令都路由到同一分支。安装测试包并核对原父机和其余分支的根文件系统。
+- 覆盖 N 为 1、0、上限及越界、两批争抢同一额度、同键同参数和同键不同参数、部分启动失败及清理。
+  关闭一个分支后检查其他分支可用、旧凭据在端口复用后失效、旧流无后继执行资格。
+- 核对关闭或重启管理进程、父 VM 终止或复用、父机卸载与分支创建竞争、跨租户和在途命令与文件收尾。
+  从原中心和宿主责任定位批次，确认旧 VM、来宾进程、端口、文件和额度的最终回收。
+- 对照 N 台独立 VM 执行相同任务。分别报告热起点准备时间、开始请求至最后一条分支完成 SDK 文件和命令的时间、
+  包含起点准备的总时间、实际内存和磁盘峰值。记清缓存条件、总资源预算、轨迹写入量和热起点复用次数。
+
+实际隔离范围及 API 见[模块合同](module-contracts.md#单-vm-训练热分支1026开发候选)。
+
 
 ## 第一阶段生命周期验收
 

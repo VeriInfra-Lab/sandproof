@@ -19,7 +19,7 @@ import training_checkpoint_gate_a as gate
 def profile(root):
     return dict(scope='training-workspace', workload='b' * 32, storage_bytes=2048,
                 limits=dict.fromkeys(LIMIT_FIELDS, 4096), root=str(root),
-                tool_sha256='02' * 32, guest_bundle_sha256='06' * 32,
+                tool_sha256='02' * 32,
                 max_checkpoints=1, max_bytes=2048, stream_timeout_ms=1000)
 
 
@@ -47,6 +47,8 @@ class GateATests(unittest.TestCase):
         self.assertEqual(host['checkpoint_save']['template'], [4] * 32)
         self.assertEqual(host['checkpoint_save']['tool'], [2] * 32)
         self.assertNotIn('runtime', host['checkpoint_save'])
+        self.assertIs(pin['checkpoint_bootstrap'], True)
+        self.assertEqual(pin['checkpoint_scope'], approved['scope'])
 
     def test_publication_requires_exact_adopted_sql_original_and_sealed_files(self):
         with TemporaryDirectory() as temp, sqlite3.connect(':memory:') as conn:
