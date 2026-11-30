@@ -3,7 +3,8 @@
 use super::*;
 use sandproof_center_core::SessionPhase;
 use sandproof_controller_service::application::branching::{
-    BranchFreezeReceipt, BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt,
+    BranchFreezeReceipt, BranchResumeCleanupReceipt, BranchResumeMemberReceipt, BranchResumePermit,
+    BranchResumeReceipt,
 };
 use sandproof_protocol::lifecycle::{
     CurrentResumeReadiness, PublicResumeRequest, PublicUnloadRequest, ResumeObservation,
@@ -21,6 +22,7 @@ fn digest(value: u8) -> ContentDigest {
 fn pending_resume(
     authority: &mut SharedBusinessAuthority,
     mut create_request: PublicCreateRequest,
+    revoke_before_permit: bool,
 ) -> (BranchControlRequest, BranchResumeReceipt) {
     create_request.parameters.timeout_ms = 1000;
     let (create, _, original) = start_branches(authority, &create_request);
@@ -145,9 +147,16 @@ fn pending_resume(
             .accept_lifecycle_resume_observation(&observation)
             .is_err()
     );
+    if revoke_before_permit {
+        authority
+            .revoke_branch(owner, &original.targets[0].sandbox)
+            .unwrap();
+    }
     let permit = authority.branch_resume_permit(node, &resume, 29).unwrap();
-    assert_eq!(permit.selection.retained, snapshot.members());
-    assert!(permit.selection.discard.is_empty());
+    assert_eq!(
+        permit.selection.retained.len(),
+        snapshot.members().len() - usize::from(revoke_before_permit)
+    );
     let receipt = answer(permit, observation);
     (original, receipt)
 }
@@ -171,25 +180,22 @@ fn answer(permit: BranchResumePermit, observation: ResumeObservation) -> BranchR
 fn frozen_revoke_wins_requires_new_cleanup_and_publishes_only_survivor() {
     let engine = engine::Engine::new();
     let (mut authority, create) = support::authority(&engine);
-    let (original, stale) = pending_resume(&mut authority, create);
+    let (original, receipt) = pending_resume(&mut authority, create, true);
     let owner = &original.operation.owner;
     let node = &original.parent.node;
     let closed = &original.targets[0].sandbox;
-    authority.revoke_branch(owner, closed).unwrap();
     assert_eq!(
         authority.confirm_branch_release(&original.operation, &original.batch, closed),
         Err(PortError::Conflict)
     );
-    assert_eq!(
-        authority.confirm_branch_resume(node, &stale, || Ok(30)),
-        Err(PortError::Conflict)
+    assert_eq!(receipt.permit.selection.retained.len(), 1);
+    assert_eq!(receipt.permit.selection.discard[0].target.sandbox, *closed);
+    assert!(
+        authority
+            .branch_resume_cleanup_work(node, &receipt.permit.resume)
+            .unwrap()
+            .is_empty()
     );
-    let permit = authority
-        .branch_resume_permit(node, &stale.permit.resume, 30)
-        .unwrap();
-    assert_eq!(permit.selection.retained.len(), 1);
-    assert_eq!(permit.selection.discard[0].target.sandbox, *closed);
-    let receipt = answer(permit, stale.observation);
     let mut incomplete = receipt.clone();
     incomplete.discard_receipts.clear();
     assert_eq!(
@@ -270,7 +276,7 @@ fn frozen_resume_write_loss_replays_without_reviving_subsequent_close() {
     let engine = engine::Engine::new();
     let proxy = reply_loss::ReplyLoss::new(engine.address);
     let (mut authority, create) = support::authority_at(&engine, proxy.address);
-    let (original, receipt) = pending_resume(&mut authority, create);
+    let (original, receipt) = pending_resume(&mut authority, create, false);
     let node = &original.parent.node;
     let owner = &original.operation.owner;
     proxy.lose_after(1);
@@ -280,6 +286,12 @@ fn frozen_resume_write_loss_replays_without_reviving_subsequent_close() {
     );
     assert!(authority.public_snapshot().is_err());
     authority.recover().unwrap();
+    assert!(
+        authority
+            .branch_resume_publication(node, &receipt.permit.resume)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(authority.public_snapshot().unwrap().branch_routes.len(), 2);
     let closed = &original.targets[0].sandbox;
     authority.revoke_branch(owner, closed).unwrap();
@@ -300,7 +312,7 @@ fn frozen_resume_write_loss_replays_without_reviving_subsequent_close() {
 fn frozen_resume_expiry_at_publication_cannot_resurrect_members() {
     let engine = engine::Engine::new();
     let (mut authority, create) = support::authority(&engine);
-    let (original, receipt) = pending_resume(&mut authority, create);
+    let (original, receipt) = pending_resume(&mut authority, create, false);
     let node = &original.parent.node;
     let CurrentResumeReadiness::Observed { facts } = &receipt.observation.readiness else {
         panic!("expected original host readiness");
@@ -315,11 +327,10 @@ fn frozen_resume_expiry_at_publication_cannot_resurrect_members() {
         authority.confirm_branch_resume(node, &receipt, || Ok(facts.end_at_ms)),
         Err(PortError::Conflict)
     );
-    let expired = authority
-        .branch_resume_permit(node, &receipt.permit.resume, facts.end_at_ms)
-        .unwrap();
-    assert!(expired.selection.retained.is_empty());
-    assert_eq!(expired.selection.discard.len(), 2);
+    assert_eq!(
+        authority.branch_resume_permit(node, &receipt.permit.resume, facts.end_at_ms),
+        Err(PortError::Conflict)
+    );
     let view = authority.public_snapshot().unwrap();
     assert!(view.branch_routes.is_empty());
     let parent = view
@@ -327,4 +338,188 @@ fn frozen_resume_expiry_at_publication_cannot_resurrect_members() {
         .lifecycle_session(&original.operation.owner, &original.batch.parent)
         .unwrap();
     assert_eq!(parent.phase(), SessionPhase::Resuming);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one uninterrupted Redis restart and accounting history"
+)]
+fn appended_close_survives_redis_reopen_and_lost_confirmation() {
+    let mut engine = engine::Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(engine.address);
+    let (mut authority, create, limit) = support::authority_at_with_limit(&engine, proxy.address);
+    let (original, install) = pending_resume(&mut authority, create, false);
+    let node = &original.parent.node;
+    let owner = &original.operation.owner;
+    let resume = &install.permit.resume;
+    let closed = &original.targets[0].sandbox;
+
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.revoke_branch(owner, closed),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(
+        authority.branch_resume_cleanup_work(node, resume),
+        Err(PortError::OutcomeUnknown)
+    );
+    drop(authority);
+    engine.stop();
+    engine.start();
+    let mut authority = support::reopen_at(&engine, proxy.address, limit);
+    assert_eq!(
+        authority.branch_resume_permit(node, resume, 30),
+        Ok(install.permit.clone())
+    );
+    let work = authority.branch_resume_cleanup_work(node, resume).unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(&work[0].member.selector.operation, &original.operation);
+    assert_eq!(&work[0].member.selector.branch, closed);
+    authority.revoke_branch(owner, closed).unwrap();
+    assert_eq!(
+        authority.branch_resume_cleanup_work(node, resume).unwrap(),
+        work
+    );
+
+    authority
+        .confirm_branch_resume(node, &install, || Ok(31))
+        .unwrap();
+    let routes = authority.public_snapshot().unwrap().branch_routes;
+    assert_eq!(routes.len(), 1);
+    assert_ne!(&routes[0].branch, closed);
+    let new_batch = &routes[0].batch;
+    assert_eq!(
+        authority.confirm_branch_release(&original.operation, new_batch, closed),
+        Err(PortError::Conflict)
+    );
+    let replacement = PublicBranchBatchRequest {
+        window: original.operation.window,
+        sequence: 5.try_into().unwrap(),
+        expected_version: resume.accepted_version,
+        checkpoint: "training".try_into().unwrap(),
+        count: 1.try_into().unwrap(),
+    };
+    assert_eq!(
+        authority.reserve_branch_batch(
+            owner,
+            new_batch.parent.clone(),
+            replacement.clone(),
+            "replacement".try_into().unwrap(),
+            32
+        ),
+        Err(PortError::QuotaExceeded)
+    );
+
+    let cleanup = BranchResumeCleanupReceipt {
+        cleanup: work[0].clone(),
+        removed: digest(66),
+    };
+    let mut wrong = cleanup.clone();
+    wrong.cleanup.initial_decision = digest(99);
+    assert_eq!(
+        authority.confirm_branch_resume_cleanup(node, &wrong),
+        Err(PortError::Conflict)
+    );
+    let mut wrong = cleanup.clone();
+    let LifecycleOperation::Resume {
+        target_incarnation, ..
+    } = &mut wrong.cleanup.resume.request.operation
+    else {
+        panic!("expected Resume");
+    };
+    *target_incarnation = (target_incarnation.get() + 1).try_into().unwrap();
+    assert_eq!(
+        authority.confirm_branch_resume_cleanup(node, &wrong),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.branch_resume_cleanup_work(node, resume).unwrap(),
+        work
+    );
+
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.confirm_branch_resume_cleanup(node, &cleanup),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(authority.public_snapshot().is_err());
+    authority.recover().unwrap();
+    assert!(
+        authority
+            .branch_resume_cleanup_work(node, resume)
+            .unwrap()
+            .is_empty()
+    );
+    authority
+        .confirm_branch_resume_cleanup(node, &cleanup)
+        .unwrap();
+    let mut inconsistent = cleanup;
+    inconsistent.removed = digest(67);
+    assert_eq!(
+        authority.confirm_branch_resume_cleanup(node, &inconsistent),
+        Err(PortError::Conflict)
+    );
+    authority
+        .reserve_branch_batch(
+            owner,
+            new_batch.parent.clone(),
+            replacement,
+            "replacement".try_into().unwrap(),
+            32,
+        )
+        .unwrap();
+    let next = authority
+        .pending_branch_work(32)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            matches!(
+                row.action,
+                sandproof_controller_service::application::branching::BranchControlAction::Start {}
+            )
+        })
+        .unwrap();
+    assert_eq!(next.targets[0].port, original.targets[0].port);
+}
+
+#[test]
+fn appended_close_can_finish_before_publication_without_reinstalling_member() {
+    let engine = engine::Engine::new();
+    let (mut authority, create) = support::authority(&engine);
+    let (original, mut install) = pending_resume(&mut authority, create, false);
+    let node = &original.parent.node;
+    let closed = &original.targets[0].sandbox;
+    authority
+        .revoke_branch(&original.operation.owner, closed)
+        .unwrap();
+    let cleanup = authority
+        .branch_resume_cleanup_work(node, &install.permit.resume)
+        .unwrap()
+        .pop()
+        .unwrap();
+    authority
+        .confirm_branch_resume_cleanup(
+            node,
+            &BranchResumeCleanupReceipt {
+                cleanup,
+                removed: digest(65),
+            },
+        )
+        .unwrap();
+    let mut incomplete = install.clone();
+    incomplete.retained_receipts.clear();
+    assert_eq!(
+        authority.confirm_branch_resume(node, &incomplete, || Ok(31)),
+        Err(PortError::Conflict)
+    );
+    install
+        .retained_receipts
+        .retain(|proof| &proof.member.selector.branch != closed);
+    authority
+        .confirm_branch_resume(node, &install, || Ok(31))
+        .unwrap();
+    let routes = authority.public_snapshot().unwrap().branch_routes;
+    assert_eq!(routes.len(), 1);
+    assert_ne!(&routes[0].branch, closed);
 }

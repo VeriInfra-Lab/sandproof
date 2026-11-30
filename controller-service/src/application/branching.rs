@@ -2,8 +2,9 @@
 #[path = "branch_snapshot.rs"]
 mod branch_snapshot;
 pub use branch_snapshot::{
-    BranchFreezeReceipt, BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt,
-    BranchResumeSelection, BranchSnapshot, BranchSnapshotMember,
+    BranchFreezeReceipt, BranchResumeCleanup, BranchResumeCleanupReceipt,
+    BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt, BranchResumeSelection,
+    BranchSnapshot, BranchSnapshotMember,
 };
 
 use sandproof_protocol::{

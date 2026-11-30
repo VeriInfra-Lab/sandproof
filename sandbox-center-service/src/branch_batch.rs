@@ -2,7 +2,7 @@
 //! before dispatch or publication. Guest observations require trusted transport
 //! and a current parent check at the caller.
 mod frozen;
-pub(crate) use frozen::FrozenBranches;
+pub(crate) use frozen::{FrozenBranches, ResumeInstall};
 use sandproof_controller_service::application::branching::{
     BranchAccessSelector, BranchBatchIdentity, BranchControlAction, BranchRelayPort,
     BranchResumeSelection, BranchSnapshot, BranchSnapshotMember, BranchStartFailure, BranchTarget,
@@ -220,6 +220,13 @@ impl BranchBatchRecord {
     }
 
     pub(crate) fn next_action(&self) -> Option<BranchControlAction> {
+        self.next_action_except(|_| false)
+    }
+
+    pub(crate) fn next_action_except(
+        &self,
+        excluded: impl Fn(&SandboxId) -> bool,
+    ) -> Option<BranchControlAction> {
         if self.parent_exit.is_some() {
             return None;
         }
@@ -227,12 +234,11 @@ impl BranchBatchRecord {
             State::Pending {} => Some(BranchControlAction::Start {}),
             State::CleaningUp { .. } => Some(BranchControlAction::Release { branch: None }),
             State::Ready { branches } => {
-                if let Some(index) = branches
-                    .iter()
-                    .position(|phase| *phase == BranchPhase::Revoking)
-                {
+                if let Some((target, _)) = self.plan.iter().zip(branches).find(|(target, phase)| {
+                    **phase == BranchPhase::Revoking && !excluded(&target.sandbox)
+                }) {
                     return Some(BranchControlAction::Release {
-                        branch: Some(self.plan.get(index)?.sandbox.clone()),
+                        branch: Some(target.sandbox.clone()),
                     });
                 }
                 branches
@@ -378,7 +384,7 @@ impl BranchBatchLedger {
         branch_records.saturating_add(
             self.frozen
                 .len()
-                .saturating_mul(max_members * 1024 + 8 * 1024),
+                .saturating_mul(max_members * 2048 + 10 * 1024),
         )
     }
 
