@@ -208,12 +208,9 @@ impl ControllerJournal {
         }
         validate::full_binding(&sources.records[i], full)?;
         match (freeze, &sources.records[i].pending_branch_freeze) {
-            (None, None) => (),
+            (None, None) => {}
             (Some(receipt), Some(saved))
-                if receipt.confirms(saved) && *saved == freeze_request(&tx, work, full)? =>
-            {
-                ()
-            }
+                if receipt.confirms(saved) && *saved == freeze_request(&tx, work, full)? => {}
             _ => {
                 return Err(JournalError::Conflict);
             }

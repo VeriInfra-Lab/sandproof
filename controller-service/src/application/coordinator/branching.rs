@@ -23,6 +23,13 @@ pub(super) struct BranchPins {
 }
 
 impl BranchPins {
+    pub(super) fn belongs_to(
+        &self,
+        incarnation: sandproof_protocol::lifecycle::IncarnationId,
+    ) -> bool {
+        self.selector.batch.incarnation == incarnation
+    }
+
     pub(super) fn revoke(&self) {
         self.revoked.send_replace(true);
     }

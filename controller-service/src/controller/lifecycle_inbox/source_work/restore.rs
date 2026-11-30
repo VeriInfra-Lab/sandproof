@@ -93,16 +93,13 @@ pub(super) fn validate_record(
         &claim.branch_install,
         &claim.branch_installed,
     ) {
-        (None, None, None) => (),
+        (None, None, None) => {}
         (Some(freeze), Some(plan), evidence)
             if plan.matches_freeze(record.work.request(), freeze, &claim.intent)?
                 && match evidence {
                     Some(evidence) => claim.activation.is_some() && evidence.matches(plan)?,
                     None => true,
-                } =>
-        {
-            ()
-        }
+                } => {}
         _ => return Err(JournalError::CorruptStore),
     }
     let LifecycleOperation::Resume {

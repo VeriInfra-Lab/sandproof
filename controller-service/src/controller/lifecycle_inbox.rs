@@ -138,8 +138,8 @@ fn save_frozen_branch_roster(
         .local
         .filter(|_| state.current && !state.terminal)
         .ok_or(JournalError::Conflict)?;
-    let row = tx
-        .world()
+    let world = tx.world();
+    let row = world
         .sandbox_record(local.sandbox)
         .filter(|row| {
             !row.terminal

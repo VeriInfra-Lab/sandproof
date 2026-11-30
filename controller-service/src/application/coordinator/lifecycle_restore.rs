@@ -77,13 +77,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let sandbox = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let now_ms = self.clock.now_ms()?;
-            if permit.is_some() {
+            if let Some(permit) = permit {
                 let state = inner
                     .journal
                     .lifecycle_work_state(intent, &context)
                     .map_err(map_journal)?;
                 let sandbox = state.local.ok_or(ApplicationError::OutcomeUnknown)?.sandbox;
-                if inner.branch_data_pins.contains_key(&sandbox.0) {
+                if inner.branch_data_pins.get(&sandbox.0).is_some_and(|pins| {
+                    pins.values()
+                        .any(|pin| !pin.belongs_to(permit.selection.target_incarnation))
+                }) {
                     return Err(ApplicationError::Busy);
                 }
             }
@@ -134,6 +137,28 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Ok(None);
         };
         facts.observed_at_ms = observed_at_ms;
+        drop(inner);
+        let resume = &permit.resume;
+        let binding = &resume.request.binding;
+        let parent = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+            protocol_version: binding.protocol_version,
+            center: resume.center.clone(),
+            node: binding.node.clone(),
+            session: binding.session.clone(),
+            operation: binding.key.clone(),
+            accepted_version: resume.accepted_version,
+            incarnation: permit.selection.target_incarnation,
+        };
+        for member in &permit.selection.retained {
+            let mut selector = member.selector.clone();
+            selector.batch.incarnation = parent.incarnation;
+            let identity = crate::application::branching::BranchAccessIdentity {
+                parent: parent.clone(),
+                selector,
+            };
+            self.observe_host_branch_data_ready(&identity, context, &member.target)
+                .map_err(|_| crate::JournalError::UnresolvedAction)?;
+        }
         let receipts = |members: &[crate::application::branching::BranchSnapshotMember],
                         outcomes: Vec<_>| {
             members
