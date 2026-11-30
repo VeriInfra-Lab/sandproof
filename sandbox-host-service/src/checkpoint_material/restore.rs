@@ -20,7 +20,9 @@ use std::{fmt::Write as _, num::NonZeroU64, path::PathBuf};
 
 mod effects;
 mod system;
-pub use effects::{RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess};
+pub use effects::{
+    RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess, RestoreQualifiedRoute,
+};
 pub use system::RegisteredRestorePlan;
 
 const VERSION: u32 = 1;
@@ -45,6 +47,11 @@ pub struct RestoreGuestPlan {
 }
 
 impl RestoreGuestPlan {
+    #[must_use]
+    pub const fn recovery_plan(&self) -> &RecoveryPlan {
+        &self.recovery
+    }
+
     /// Bind the confirmed center read permit to the protected original guest
     /// allocation. The caller must supply guest identities from its durable
     /// host reservation so retries use exactly the same private plan.

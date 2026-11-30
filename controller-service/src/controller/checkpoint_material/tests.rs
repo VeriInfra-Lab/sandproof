@@ -1092,3 +1092,92 @@ fn known_material_library_upgrades_in_place_and_fails_closed_on_missing_installe
     ));
     assert_readable(&fixture, &journal, &adoption);
 }
+
+#[test]
+fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
+    use super::RestoreFenceStatus;
+
+    let (fixture, mut journal) = Fixture::new(1);
+    let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    let binding = PreparationBinding {
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    let closed = |journal: &ControllerJournal, generation| {
+        journal
+            .checkpoint_restore_ingress_closed(carrier.sandbox(), generation)
+            .unwrap()
+    };
+    journal
+        .verify_checkpoint_restore_material(&fixture.material, &original.reader)
+        .unwrap();
+    assert_eq!(
+        journal
+            .bind_checkpoint_restore_fence(&fixture.material, &binding, None)
+            .unwrap(),
+        RestoreFenceStatus::Absent
+    );
+    assert!(!closed(&journal, carrier.generation()));
+    assert!(
+        journal
+            .require_checkpoint_preparation_reader(&original.reader)
+            .is_err()
+    );
+
+    assert_eq!(
+        journal
+            .bind_checkpoint_restore_fence(
+                &fixture.material,
+                &binding,
+                Some(digest(b"physical hold"))
+            )
+            .unwrap(),
+        RestoreFenceStatus::Closed
+    );
+    assert!(closed(&journal, carrier.generation()));
+    assert!(!closed(&journal, carrier.generation() + 1));
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    assert!(closed(&journal, carrier.generation()));
+    assert_eq!(
+        journal
+            .bind_checkpoint_restore_fence(&fixture.material, &binding, None)
+            .unwrap(),
+        RestoreFenceStatus::Closed
+    );
+    assert!(
+        journal
+            .require_checkpoint_preparation_reader(&original.reader)
+            .is_ok()
+    );
+    let mut other = original.clone();
+    other.original_prepare = digest(b"other exact request");
+    let changed = PreparationBinding {
+        original: &other,
+        ..binding
+    };
+    assert!(matches!(
+        journal.bind_checkpoint_restore_fence(&fixture.material, &changed, None),
+        Err(JournalError::Conflict)
+    ));
+    assert!(journal.reopen_checkpoint_restore_source(&changed).is_err());
+    assert!(closed(&journal, carrier.generation()));
+    journal
+        .claim_checkpoint_preparation(&fixture.material, &binding)
+        .unwrap();
+    journal.reopen_checkpoint_restore_source(&binding).unwrap();
+    assert_eq!(
+        journal
+            .bind_checkpoint_restore_fence(
+                &fixture.material,
+                &binding,
+                Some(digest(b"physical hold"))
+            )
+            .unwrap(),
+        RestoreFenceStatus::SourceOpen
+    );
+    assert!(!closed(&journal, carrier.generation()));
+}

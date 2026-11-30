@@ -49,6 +49,8 @@ pub mod diagnostics;
 mod listing;
 mod models;
 pub use clock::{Clock, SystemClock};
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::CheckpointRestoreIngress;
 #[cfg(feature = "durable")]
 pub use coordinator::recovery::can_install_host_slot_binding;
 #[cfg(feature = "durable")]

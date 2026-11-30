@@ -980,6 +980,21 @@ impl DataRelay for NodeHost {
             })
     }
 
+    fn restore_original_data_drained(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .restore_original_data_drained(context)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::DataGate,
+                    FaultContext::slot(context),
+                )
+            })
+    }
+
     fn data_gate_drained(&self, context: &HostSlotContext) -> Result<bool, ApplicationError> {
         self.worker.data_gate_drained(context).map_err(|error| {
             busy(

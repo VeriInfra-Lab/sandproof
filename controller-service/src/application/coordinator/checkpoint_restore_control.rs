@@ -1,14 +1,31 @@
 //! Protected control exchange for restore effects outside material preparation.
 
-use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
+use super::{ApplicationError, ControllerApplication, ControllerHost, Inner, core, map_journal};
 use crate::{
     JournalError,
     application::HostBranchParent,
     capture::SourceProcessIdentity,
-    controller::{CheckpointPreparation, CheckpointPreparationStatus, PreparationBinding},
+    controller::{
+        CheckpointPreparation, CheckpointPreparationStatus, PreparationBinding, RestoreFenceStatus,
+    },
 };
-use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
+use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
 use std::path::Path;
+
+type Admission<B> = Box<dyn FnOnce(&B) -> Result<Option<ContentDigest>, JournalError> + Send>;
+
+/// Policy for access to the exact original carrier's private control channel.
+pub enum CheckpointRestoreIngress<B> {
+    /// Source or admission observation before affecting ingress.
+    Read,
+    /// Confirm a physical coexistence reservation before first closing C.
+    Close(Admission<B>),
+    /// Require the original durable fence, drain and never create a fence.
+    Drained,
+    /// Reopen only C after the trusted caller confirms KeepSource and the
+    /// callback proves the original application listener is restored.
+    ReopenSource,
+}
 
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Run one bounded private restore control exchange under the original
@@ -21,6 +38,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         root: &Path,
         original: &CheckpointPreparation,
+        ingress: CheckpointRestoreIngress<B>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
         apply: impl FnOnce(&B, CheckpointPreparationStatus) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
@@ -37,7 +55,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Conflict);
         }
 
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         let carrier = inner
             .journal
             .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
@@ -63,8 +81,78 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
         let driver = connect(&inner.host, &carrier, &process)?;
+        let reopen_source = matches!(ingress, CheckpointRestoreIngress::ReopenSource);
+        if !matches!(ingress, CheckpointRestoreIngress::Read) {
+            let mut fence = inner
+                .journal
+                .bind_checkpoint_restore_fence(root, &binding, None)
+                .map_err(map_journal)?;
+            if fence == RestoreFenceStatus::Absent
+                && let CheckpointRestoreIngress::Close(admitted) = ingress
+            {
+                inner
+                    .journal
+                    .verify_checkpoint_restore_material(root, work)
+                    .map_err(map_journal)?;
+                let Some(reservation) = admitted(&driver).map_err(map_journal)? else {
+                    return Err(ApplicationError::OutcomeUnknown);
+                };
+                connect(&inner.host, &carrier, &process)?;
+                let result =
+                    inner
+                        .journal
+                        .bind_checkpoint_restore_fence(root, &binding, Some(reservation));
+                if result.is_ok() || matches!(result, Err(JournalError::CommitUncertain(_))) {
+                    revoke_original_routes(&inner, carrier.sandbox());
+                }
+                fence = result.map_err(map_journal)?;
+            }
+            let source_already_open = fence == RestoreFenceStatus::SourceOpen && reopen_source;
+            if source_already_open {
+                let observed = apply(&driver, prior).map_err(map_journal)?;
+                connect(&inner.host, &carrier, &process)?;
+                return Ok(observed);
+            }
+            if fence != RestoreFenceStatus::Closed {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            revoke_original_routes(&inner, carrier.sandbox());
+            if inner
+                .original_data_drains
+                .get(&carrier.sandbox().0)
+                .is_some_and(|drain| !drain.routes_dropped())
+            {
+                return Err(ApplicationError::Busy);
+            }
+            let slot = inner
+                .journal
+                .host_slot_context(carrier.sandbox())
+                .map_err(map_journal)?
+                .ok_or(ApplicationError::OutcomeUnknown)?;
+            if slot.binding.vm != carrier.vm() || slot.binding.generation != carrier.generation() {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            if !inner.host.restore_original_data_drained(&slot)? {
+                return Err(ApplicationError::Busy);
+            }
+        }
         let observed = apply(&driver, prior).map_err(map_journal)?;
         connect(&inner.host, &carrier, &process)?;
+        if reopen_source {
+            inner
+                .journal
+                .reopen_checkpoint_restore_source(&binding)
+                .map_err(map_journal)?;
+        }
         Ok(observed)
+    }
+}
+
+// Restore owns only the source listener; lifecycle stop also revokes branches.
+fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::SandboxId) {
+    if let Some(signals) = inner.data_revocations.get(&sandbox.0) {
+        for signal in signals {
+            signal.send_replace(true);
+        }
     }
 }

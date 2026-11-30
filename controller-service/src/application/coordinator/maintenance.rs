@@ -122,6 +122,7 @@ pub(super) fn maintain_locked<H: ControllerHost>(
             Ok(()) => {
                 inner.data_revocations.remove(&sandbox.0);
                 inner.data_drains.remove(&sandbox.0);
+                inner.original_data_drains.remove(&sandbox.0);
                 report.retired_sandboxes += 1;
                 report.pending_sandboxes = report
                     .pending_sandboxes
