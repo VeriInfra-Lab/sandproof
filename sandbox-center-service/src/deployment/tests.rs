@@ -139,6 +139,22 @@ impl Fixture {
         write_private(&path, &serde_json::to_vec(config).unwrap());
         CenterAssemblyInputs::load(&path, self.owner)
     }
+    fn with_checkpoint_save(&self) -> Value {
+        let mut config = self.config.clone();
+        let descriptor = &mut config["templates"]["templates"][0];
+        descriptor["owner"] = json!(1);
+        let descriptor: sandproof_controller_service::templates::TemplateBinding =
+            serde_json::from_value(descriptor.clone()).unwrap();
+        config["checkpoint_save"] = json!({
+            "revision": "base-r1", "scope": "workspace", "storage_bytes": 100,
+            "limits": {"max_operations": 8, "max_storage_bytes_per_owner": 100,
+                "max_executions_per_owner": 1, "default_retention_ms": 3000,
+                "max_retention_ms": 4000, "result_retention_ms": 2000},
+            "isolated_validation": {"deployment": "assembly-fixture", "tenant": 1,
+                "descriptor_digest": descriptor.canonical_digest().unwrap()},
+        });
+        config
+    }
     fn with_private_builds(&self) -> Value {
         let mut config = self.config.clone();
         let mut builder = config["templates"]["templates"][0].clone();
@@ -432,20 +448,14 @@ fn unknown_host_fields_missing_budgets_and_invalid_defaults_fail_before_serving(
 #[test]
 fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
     let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    assert!(fixture.load(&config).unwrap().checkpoint_save.is_none());
-    let descriptor = &mut config["templates"]["templates"][0];
-    descriptor["owner"] = json!(1);
-    let descriptor: sandproof_controller_service::templates::TemplateBinding =
-        serde_json::from_value(descriptor.clone()).unwrap();
-    config["checkpoint_save"] = json!({
-        "revision": "base-r1", "scope": "workspace", "storage_bytes": 100,
-        "limits": {"max_operations": 8, "max_storage_bytes_per_owner": 100,
-            "max_executions_per_owner": 1, "default_retention_ms": 3000,
-            "max_retention_ms": 4000, "result_retention_ms": 2000},
-        "isolated_validation": {"deployment": "assembly-fixture", "tenant": 1,
-            "descriptor_digest": descriptor.canonical_digest().unwrap()},
-    });
+    assert!(
+        fixture
+            .load(&fixture.config)
+            .unwrap()
+            .checkpoint_save
+            .is_none()
+    );
+    let config = fixture.with_checkpoint_save();
     assert!(fixture.load(&config).unwrap().checkpoint_save.is_some());
     for (path, replacement) in [
         ("/bind", json!("0.0.0.0:3000")),
@@ -464,6 +474,53 @@ fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
         *changed.pointer_mut(path).unwrap() = replacement;
         assert!(matches!(
             fixture.load(&changed),
+            Err(AssemblyError::InvalidConfiguration)
+        ));
+    }
+}
+
+#[test]
+fn checkpoint_owner_retention_preserves_legacy_provisioning_and_applies_overrides() {
+    let fixture = Fixture::new();
+    let mut config = fixture.with_checkpoint_save();
+    let legacy = fixture.load(&config).unwrap().provisioning;
+    config["checkpoint_save"]["owner_retention"] = json!([]);
+    let empty = fixture.load(&config).unwrap().provisioning;
+    assert_eq!(
+        serde_json::to_vec(&legacy).unwrap(),
+        serde_json::to_vec(&empty).unwrap()
+    );
+    assert!(legacy.metadata.registration_matches(&empty.metadata));
+
+    let override_policy =
+        json!([{"owner":"1", "default_retention_ms":300, "max_retention_ms":500}]);
+    config["checkpoint_save"]["owner_retention"] = override_policy.clone();
+    let configured = fixture.load(&config).unwrap().provisioning;
+    assert!(!legacy.metadata.registration_matches(&configured.metadata));
+    let saved = serde_json::to_value(configured.metadata).unwrap();
+    assert_eq!(saved["checkpoints"]["owner_retention"], override_policy);
+    assert_eq!(
+        saved["checkpoints"]["limits"],
+        config["checkpoint_save"]["limits"]
+    );
+}
+
+#[test]
+fn checkpoint_owner_retention_rejects_invalid_protected_configuration() {
+    let fixture = Fixture::new();
+    let policy = json!({"owner":"1", "default_retention_ms":300, "max_retention_ms":500});
+    for policies in [
+        Value::Null,
+        json!([{"owner":"2", "default_retention_ms":300, "max_retention_ms":500}]),
+        json!([{"owner":"1", "default_retention_ms":0, "max_retention_ms":500}]),
+        json!([{"owner":"1", "default_retention_ms":501, "max_retention_ms":500}]),
+        json!([{"owner":"1", "default_retention_ms":300, "max_retention_ms":4001}]),
+        json!([policy.clone(), policy]),
+    ] {
+        let mut config = fixture.with_checkpoint_save();
+        config["checkpoint_save"]["owner_retention"] = policies;
+        assert!(matches!(
+            fixture.load(&config),
             Err(AssemblyError::InvalidConfiguration)
         ));
     }

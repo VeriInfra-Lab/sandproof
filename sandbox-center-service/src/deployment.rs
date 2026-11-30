@@ -116,6 +116,8 @@ struct BranchingFile {
 #[serde(deny_unknown_fields)]
 struct CheckpointSaveFile {
     limits: crate::checkpoint::CheckpointLimits,
+    #[serde(default)]
+    owner_retention: Vec<crate::checkpoint::CheckpointOwnerRetention>,
     revision: sandproof_protocol::ResourceId,
     scope: sandproof_protocol::ResourceId,
     storage_bytes: std::num::NonZeroU64,
@@ -541,7 +543,7 @@ fn checkpoint_registration(
         return Err(AssemblyError::InvalidConfiguration);
     }
     let metadata = metadata
-        .with_checkpoints(saved.limits, vec![saved.revision])
+        .with_checkpoint_owner_retention(saved.limits, vec![saved.revision], saved.owner_retention)
         .map_err(|_| AssemblyError::InvalidConfiguration)?;
     Ok((
         metadata,
