@@ -220,6 +220,10 @@ class BranchListeners:
         return (self._present(candidate, port, binding)
                 and _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=token) == 200)
 
+    @staticmethod
+    def exited(binding):
+        return any(not _process(binding[key]).current() for key in ("envd", "relay"))
+
     def clean(self, plan):
         # CRIU cleanup kills the entire original cgroup, including relay and
         # envd. Prove its separately mounted root is now gone before removing it.
@@ -360,7 +364,18 @@ class HistoricalForkGuest:
                     or (token is not None and row.get("token") not in (None, token))):
                 raise ValueError("original branch registration changed")
             if row["phase"] == "ready":
-                return self._observe_ready(plan, row, reply)
+                observed = self._observe_ready(plan, row, reply)
+                if observed["status"] == "routed":
+                    return observed
+                try:
+                    if not self.listeners.exited(row["binding"]):
+                        return observed
+                except OSError:
+                    return observed
+                # The recorded listener cannot be restarted under this receipt.
+                row["phase"] = "failed"
+                self._store(path, row)
+                return dict(reply, status="failed")
             if row["phase"] == "launching":
                 # The original activation may already have started. Fence
                 # further starts and let the host drive exact full cleanup.
