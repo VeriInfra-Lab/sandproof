@@ -525,6 +525,14 @@ fn actual_enospc_releases_exact_child_after_reopen() {
     let layer = vec![0x63; 2 * 1024 * 1024];
     b.files[1].bytes = NonZeroU64::new(layer.len() as u64).unwrap();
     b.files[1].sha256 = digest(&layer);
+    let intent = save_intent_for_plan(&b, 3 * 1024 * 1024);
+    b.accepted_request = serde_json::to_vec(&intent).unwrap();
+    let (original_manifest, _) = b.encoding().unwrap();
+    assert!(
+        journal
+            .admit_checkpoint_capture(&fixture.material, &intent)
+            .unwrap()
+    );
     journal
         .reserve_checkpoint_materials(&fixture.material, &b)
         .unwrap();
@@ -538,6 +546,18 @@ fn actual_enospc_releases_exact_child_after_reopen() {
     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
     drop(journal);
     let mut journal = fixture.reopen();
+    let cleanup = journal
+        .checkpoint_capture_cleanup(&fixture.material, &intent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleanup.manifest, digest(&original_manifest));
+    assert!(cleanup.guest.is_none());
+    assert_eq!(
+        journal
+            .checkpoint_capture_failed_manifest(&fixture.material, &cleanup)
+            .unwrap(),
+        Some(original_manifest)
+    );
     assert!(matches!(
         journal.checkpoint_material_status(&fixture.material, &b),
         Err(JournalError::OperationFailed)
@@ -740,6 +760,132 @@ fn source_space_error_keeps_original_reservation() {
             .unwrap(),
         Some(HostCheckpointMaterialStatus::Reserved),
     );
+}
+
+fn save_intent_for_plan(
+    source: &HostCheckpointMaterialPlan,
+    budget: u64,
+) -> sandproof_protocol::checkpoint::host::SaveIntent {
+    use sandproof_protocol::checkpoint::{
+        Action, Request, TargetExecution, TargetId, TargetPrecondition, host::SaveIntent,
+    };
+    let operation = &source.operation;
+    SaveIntent {
+        checkpoint: source.checkpoint.as_str().try_into().unwrap(),
+        request: Request {
+            protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+            window: operation.window,
+            sequence: operation.sequence,
+            action: Action::Checkpoint {
+                expected: TargetPrecondition {
+                    execution: TargetExecution {
+                        target: TargetId::Original {
+                            session: source.source.session.clone(),
+                        },
+                        session: source.source.session.clone(),
+                        incarnation: source.source.incarnation,
+                        generation: source.source.generation,
+                    },
+                    version: 1,
+                },
+                retention_ms: None,
+            },
+        },
+        operation: operation.clone(),
+        node: source.source.node.clone(),
+        template_revision: source.template_revision.clone(),
+        scope: source.scope.clone(),
+        storage_bytes: budget.try_into().unwrap(),
+        lifecycle_version: 1,
+        checkpoint_expires_at_ms: 50,
+        physical_parents: Vec::new(),
+    }
+}
+
+#[test]
+fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
+    use sandproof_protocol::checkpoint::host::SaveGuestCleanup;
+    let (fixture, mut journal) = Fixture::new(1);
+    let intent = save_intent_for_plan(&plan("failed-save", 1), 128);
+    journal
+        .admit_checkpoint_capture(&fixture.material, &intent)
+        .unwrap();
+    assert_eq!(
+        journal
+            .checkpoint_capture_cleanup(&fixture.material, &intent)
+            .unwrap(),
+        None
+    );
+    // The real XFS cases exercise the inode-bound producer of this exact row.
+    let encoded = b"original canonical failed manifest".as_slice();
+    let manifest = digest(encoded);
+    journal
+        .journal
+        .connection
+        .execute(
+            "INSERT INTO host_checkpoint_material_failed VALUES(?1,?2,?3)",
+            params![
+                serde_json::to_vec(&intent.operation).unwrap(),
+                intent.checkpoint.as_str(),
+                manifest.as_bytes()
+            ],
+        )
+        .unwrap();
+    journal
+        .journal
+        .connection
+        .execute(
+            "INSERT INTO host_checkpoint_capture_failed_manifest VALUES(?1,?2)",
+            params![serde_json::to_vec(&intent.operation).unwrap(), encoded],
+        )
+        .unwrap();
+    drop(journal);
+    let mut journal = fixture.reopen();
+    let pending = journal
+        .checkpoint_capture_cleanup(&fixture.material, &intent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.manifest, manifest);
+    assert!(pending.guest.is_none());
+    let mut changed = intent.clone();
+    changed.scope = "changed".try_into().unwrap();
+    assert!(matches!(
+        journal.checkpoint_capture_cleanup(&fixture.material, &changed),
+        Err(JournalError::Conflict)
+    ));
+    let evidence = SaveGuestCleanup {
+        staging_retired: digest(b"original guest release"),
+        source_continues: digest(b"original source continues"),
+    };
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.confirm_checkpoint_capture_release(&fixture.material, &pending, evidence.clone()),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    let confirmed = journal
+        .checkpoint_capture_cleanup(&fixture.material, &intent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.guest.as_ref(), Some(&evidence));
+    assert_eq!(
+        journal
+            .confirm_checkpoint_capture_release(&fixture.material, &pending, evidence.clone())
+            .unwrap(),
+        confirmed
+    );
+    assert!(matches!(
+        journal.confirm_checkpoint_capture_release(
+            &fixture.material,
+            &pending,
+            SaveGuestCleanup {
+                source_continues: digest(b"other guest source"),
+                ..evidence
+            }
+        ),
+        Err(JournalError::Conflict)
+    ));
 }
 
 #[test]

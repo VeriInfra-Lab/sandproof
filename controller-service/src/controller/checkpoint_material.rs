@@ -546,6 +546,8 @@ impl ControllerJournal {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
         tx.execute_batch(capture::CAPTURE_SQL)?;
+        tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(capture::FAILED_MANIFEST_SQL)?;
         tx.execute_batch(FAILED_SQL)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
@@ -575,6 +577,8 @@ impl ControllerJournal {
                 return Err(JournalError::Conflict);
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
+            tx.execute_batch(capture::RELEASE_SQL)?;
+            tx.execute_batch(capture::FAILED_MANIFEST_SQL)?;
             tx.execute_batch(FAILED_SQL)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
@@ -582,6 +586,8 @@ impl ControllerJournal {
             return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
+        tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(capture::FAILED_MANIFEST_SQL)?;
         tx.execute_batch(FAILED_SQL)?;
         tx.execute_batch(history::SQL)?;
         tx.execute_batch(&format!(
@@ -740,6 +746,12 @@ impl ControllerJournal {
                         plan.checkpoint.as_str(),
                         saved.digest.as_bytes()
                     ],
+                )?;
+                let (manifest, _) = original.plan.encoding()?;
+                tx.execute(
+                    "INSERT INTO host_checkpoint_capture_failed_manifest
+                     SELECT operation,?2 FROM host_checkpoint_capture WHERE operation=?1",
+                    params![plan.key()?, manifest],
                 )?;
                 tx.execute(
                     "DELETE FROM host_checkpoint_material_parent WHERE child=?1",

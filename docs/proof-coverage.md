@@ -440,6 +440,9 @@ Restore 还要在原 carrier gate 内核对 C 围栏和排空。上述实际文�
 边界未抽取，既有局部模型和旧候选的 KVM 结果不能作为这次修改的证明。
 终态历史缩减依赖原中心确认关闭的公开请求窗口及其准确释放键。宿主按原窗口拒绝再接管，
 保留未确认阶段和仍关闭的原 C 围栏。中心窗口发布、清理调度及该事务的形式对应仍待验收。
+公开 Save 的空间失败经认证宿主返回原失败清单，使 Redis 进入原键 CleaningUp。
+只有同一捕获的清理回执持久后才允许 Redis 结算。来宾回收、宿主提交未知读回以及
+Redis 结算之间的实现对应不在原局部证明范围内。
 
 #1184 的 [HistoricalFork](../SandboxModel/BranchCheckpoint/HistoricalFork.lean)
 保持以原候选回执为前提的局部义务。注册宿主叠加候选以实际 Redis、SQLite 和原

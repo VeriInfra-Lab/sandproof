@@ -4,8 +4,11 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sandproof_protocol::{
-    checkpoint::{Action, host::SaveIntent},
-    lifecycle::{IncarnationId, OperationBinding},
+    checkpoint::{
+        Action,
+        host::{SaveCleanup, SaveGuestCleanup, SaveIntent},
+    },
+    lifecycle::{ContentDigest, IncarnationId, OperationBinding},
 };
 use std::path::Path;
 
@@ -13,6 +16,18 @@ pub(super) const CAPTURE_SQL: &str = "CREATE TABLE IF NOT EXISTS host_checkpoint
     operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
     intent BLOB NOT NULL CHECK(length(intent)<=4096),
     budget INTEGER NOT NULL CHECK(budget>0)
+)";
+
+pub(super) const RELEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS host_checkpoint_capture_release (
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_capture(operation),
+    staging BLOB NOT NULL CHECK(length(staging)=32),
+    source BLOB NOT NULL CHECK(length(source)=32)
+)";
+
+pub(super) const FAILED_MANIFEST_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS host_checkpoint_capture_failed_manifest (
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_capture(operation),
+    manifest BLOB NOT NULL CHECK(length(manifest) BETWEEN 1 AND 32768)
 )";
 
 fn key(intent: &SaveIntent) -> Result<Vec<u8>, JournalError> {
@@ -228,5 +243,145 @@ impl ControllerJournal {
             Some(_) => Err(JournalError::Conflict),
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn checkpoint_capture_cleanup(
+        &self,
+        root: &Path,
+        intent: &SaveIntent,
+    ) -> Result<Option<SaveCleanup>, JournalError> {
+        self.world()?;
+        let conn = &self.journal.connection;
+        bound_root(conn, root)?;
+        let operation = key(intent)?;
+        let Some(original) = recorded(conn, &operation)? else {
+            return Ok(None);
+        };
+        if original != serde_json::to_vec(intent)? {
+            return Err(JournalError::Conflict);
+        }
+        let failed: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT checkpoint,digest FROM host_checkpoint_material_failed WHERE operation=?1",
+                [&operation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((checkpoint, manifest)) = failed else {
+            return Ok(None);
+        };
+        if checkpoint != intent.checkpoint.as_str()
+            || load(conn, "operation=?1", [&operation])?.is_some()
+        {
+            return Err(JournalError::CorruptStore);
+        }
+        let release: Option<(Vec<u8>, Vec<u8>)> = conn
+            .query_row(
+                "SELECT staging,source FROM host_checkpoint_capture_release WHERE operation=?1",
+                [&operation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let decode = |bytes: Vec<u8>| {
+            let hash: [u8; 32] = bytes.try_into().map_err(|_| JournalError::CorruptStore)?;
+            if hash == [0; 32] {
+                return Err(JournalError::CorruptStore);
+            }
+            Ok(ContentDigest::from_sha256(hash))
+        };
+        let manifest = decode(manifest)?;
+        let host_cleanup = super::digest(&serde_json::to_vec(&(
+            "checkpoint-host-space-cleanup-v1",
+            intent,
+            manifest,
+        ))?);
+        let guest = if let Some((staging, source)) = release {
+            Some(SaveGuestCleanup {
+                staging_retired: decode(staging)?,
+                source_continues: decode(source)?,
+            })
+        } else {
+            None
+        };
+        Ok(Some(SaveCleanup {
+            intent: intent.clone(),
+            manifest,
+            host_cleanup,
+            guest,
+        }))
+    }
+
+    pub(crate) fn checkpoint_capture_failed_manifest(
+        &self,
+        root: &Path,
+        cleanup: &SaveCleanup,
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        if self
+            .checkpoint_capture_cleanup(root, &cleanup.intent)?
+            .as_ref()
+            != Some(cleanup)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let bytes: Option<Vec<u8>> = self
+            .journal
+            .connection
+            .query_row(
+                "SELECT manifest FROM host_checkpoint_capture_failed_manifest WHERE operation=?1",
+                [key(&cleanup.intent)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if bytes
+            .as_ref()
+            .is_some_and(|bytes| super::digest(bytes) != cleanup.manifest)
+        {
+            return Err(JournalError::CorruptStore);
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn confirm_checkpoint_capture_release(
+        &mut self,
+        root: &Path,
+        cleanup: &SaveCleanup,
+        release: SaveGuestCleanup,
+    ) -> Result<SaveCleanup, JournalError> {
+        if cleanup.guest.is_some()
+            || *release.staging_retired.as_bytes() == [0; 32]
+            || *release.source_continues.as_bytes() == [0; 32]
+        {
+            return Err(JournalError::Conflict);
+        }
+        let mut current = self
+            .checkpoint_capture_cleanup(root, &cleanup.intent)?
+            .ok_or(JournalError::Conflict)?;
+        if current.manifest != cleanup.manifest || current.host_cleanup != cleanup.host_cleanup {
+            return Err(JournalError::Conflict);
+        }
+        if let Some(previous) = &current.guest {
+            if previous != &release {
+                return Err(JournalError::Conflict);
+            }
+            return Ok(current);
+        }
+        if self
+            .checkpoint_capture_failed_manifest(root, cleanup)?
+            .is_none()
+        {
+            return Err(JournalError::Conflict);
+        }
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        tx.execute(
+            "INSERT INTO host_checkpoint_capture_release VALUES(?1,?2,?3)",
+            params![
+                key(&cleanup.intent)?,
+                release.staging_retired.as_bytes(),
+                release.source_continues.as_bytes()
+            ],
+        )?;
+        tx.commit()?;
+        current.guest = Some(release);
+        Ok(current)
     }
 }
