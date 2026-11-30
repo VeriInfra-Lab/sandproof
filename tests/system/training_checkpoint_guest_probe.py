@@ -162,7 +162,7 @@ def exercise(client, output, report):
     report['continuity'] = retired['continuity']
     report['phase'] = 'import'
     client.import_b(plan, manifest, receipt['process'], paths)
-    need(call('material_observe', plan) == dict(version=1, plan=plan, status='imported'),
+    need(call('material_observe', plan) == dict(plan=plan, status='imported'),
          'original import cannot be observed')
     report['phase'] = 'restore'
     try:
