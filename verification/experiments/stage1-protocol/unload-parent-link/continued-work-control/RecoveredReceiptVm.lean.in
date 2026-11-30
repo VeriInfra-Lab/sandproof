@@ -1,0 +1,84 @@
+import RecoveredReceiptGuard
+import SourceEndReceiptValues
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm
+open SourceEndReceiptModel
+set_option maxHeartbeats 1000000
+
+abbrev Capture := SourceEndReceiptValues.Capture
+abbrev Vm := SandproofSourceRetentionProviders.sandbox_controller_core.ids.VmId
+
+/-- Change only the decoded row's current VM at the input to the actual getter. -/
+def withVm (r : Record) (vm : Option Vm) : Record :=
+  { r with work := { r.work with anchor := { r.work.anchor with
+      native := { r.work.anchor.native with current_vm := vm } } } }
+
+theorem representable_withVm (r : Record) (vm : Option Vm) :
+    Representable (withVm r vm) ↔ Representable r := Iff.rfl
+
+/-- With no seal, the accessor can neither detect a VM change nor justify a VM match.
+    This preserves all returned errors from Full/End encoding and digest as well. -/
+theorem no_seal_same_getter (io : Ports) (r : Record) (vm : Option Vm)
+    (c : Capture) (digest : SourceRequestEndMatchModel.Digest) (represented : Representable r)
+    (present : r.capture = some c) (ended : c.«end» = some (.NeverReleased digest none)) :
+    ReceiptGuard.Original io (withVm r vm) = ReceiptGuard.Original io r := by
+  unfold ReceiptGuard.Original
+  rw [SourceEndAccessorProof.getter_actual_contract io (withVm r vm) represented,
+      SourceEndAccessorProof.getter_actual_contract io r represented]
+  simp only [SourceEndReceiptModel.outcome, SourceEndValidationModel.outcome,
+    SourceEndValidationModel.matched, SourcePriorEndMatchModel.outcome, typedEnd, withVm, present, ended]
+
+/-- The original typed seal checks the same VM before a complete receipt is available. -/
+theorem no_vm_fails_seal (r : Record) (action : SourceSealEndModel.Action)
+    (absent : r.work.anchor.native.current_vm = none) :
+    SourceSealEndModel.outcome r action = .ok (.Err .CorruptStore) := by
+  cases cmd : action.command.logical.command <;>
+    simp [SourceSealEndModel.outcome, cmd, SourceSealEndModel.checks, absent]
+
+theorem sealed_getter_no_vm (io : Ports) (r : Record) (c : Capture) (e : End)
+    (represented : Representable r) (present : r.capture = some c) (ended : c.«end» = some e)
+    (sealedEnd : (∃ d a, e = .NeverReleased d (some a)) ∨ (∃ o, e = .WorkerEnded o))
+    (absent : r.work.anchor.native.current_vm = none)
+    (valid : SourceEndValidationModel.outcome io.validation r = .ok (.Ok ())) :
+    ReceiptGuard.Original io r = .ok (.Err .CorruptStore) := by
+  unfold ReceiptGuard.Original
+  rw [SourceEndAccessorProof.original_receipt_same]
+  apply SourceEndReceiptProof.actual_typed_error_before_final_bindings io r represented c e
+    .CorruptStore present ended valid
+  rcases sealedEnd with ⟨d, a, rfl⟩ | ⟨o, rfl⟩ <;>
+    simp [typedEnd, no_vm_fails_seal r _ absent, SourceRetireSpec.tryJournal]
+
+theorem never_without_vm :
+    ReceiptGuard.Original SourceEndReceiptValues.io (withVm (SourceEndReceiptValues.neverSaved none) none) =
+      .ok (.Ok (some ⟨SourceEndReceiptValues.digest, SourceEndReceiptValues.digest, .NeverReleased none⟩)) := by
+  rw [no_seal_same_getter _ _ none (SourceEndReceiptValues.neverCapture none) SourceEndReceiptValues.digest
+    (SourceEndReceiptValues.represented_never none) rfl rfl]
+  exact (SourceEndAccessorProof.original_receipt_same _ _).trans SourceEndReceiptValues.normal_never_without_seal
+
+private theorem worker_validation_same (io : Ports) (r : Record) (vm : Option Vm)
+    (c : Capture) (o : SourceRequestEndMatchModel.Observation)
+    (present : r.capture = some c) (ended : c.«end» = some (.WorkerEnded o)) :
+    SourceEndValidationModel.outcome io.validation (withVm r vm) =
+      SourceEndValidationModel.outcome io.validation r := by
+  simp only [SourceEndValidationModel.outcome, SourceEndValidationModel.matched,
+    SourcePriorEndMatchModel.outcome, withVm, present, ended]
+
+theorem no_request_without_vm :
+    ReceiptGuard.Original SourceEndReceiptValues.io (withVm SourceEndReceiptValues.noRequestSaved none) =
+      .ok (.Err .CorruptStore) := by
+  apply sealed_getter_no_vm SourceEndReceiptValues.io (withVm SourceEndReceiptValues.noRequestSaved none)
+    SourceEndReceiptValues.noRequestCapture SourceEndReceiptValues.noRequestEnd
+    ((representable_withVm _ _).mpr SourceEndReceiptValues.represented_no_request) rfl rfl
+    (Or.inr ⟨SourceEndReceiptValues.noRequestObservation, rfl⟩) rfl
+  exact (worker_validation_same _ _ _ SourceEndReceiptValues.noRequestCapture
+    SourceEndReceiptValues.noRequestObservation rfl rfl).trans SourceEndReceiptValues.validation_no_request
+
+end SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.representable_withVm
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.no_seal_same_getter
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.no_vm_fails_seal
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.sealed_getter_no_vm
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.never_without_vm
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.no_request_without_vm

@@ -1,0 +1,126 @@
+#[test]
+fn proof_prepare_unsealed_journal() {
+    use sandbox_controller_core::workflow::{self, WorkflowStep};
+    let path = std::path::PathBuf::from(std::env::var_os("SANDPROOF_RECORD_PLAN_DB").unwrap())
+        .join("journal");
+    let (mut journal, _) = ready(&path);
+    let source = observed_for_full(&mut journal);
+    journal
+        .admit_lifecycle_full_capture::<Evidence>(
+            &source.work,
+            &v3::context(),
+            &full_request(&source),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    let sandbox = source.work.anchor.local.sandbox;
+    let mut freeze_completed = false;
+    for _ in 0..32 {
+        match workflow::next_step(&journal.world().unwrap(), sandbox) {
+            WorkflowStep::Apply(input) => {
+                journal.apply(*input, &mut NeverCrash).unwrap();
+            }
+            WorkflowStep::Claim => {
+                let action = journal
+                    .claim_next(Some(sandbox), &mut NeverCrash)
+                    .unwrap()
+                    .unwrap();
+                assert!(!matches!(
+                    action.command.command(),
+                    core::Command::SealSnapshot { .. }
+                ));
+                let freeze = matches!(action.command.command(), core::Command::FreezeVm { .. });
+                journal
+                    .complete(
+                        &sandproof_protocol::WorkReceipt {
+                            identity: action.identity.clone(),
+                            outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(
+                                FullEvidence {
+                                    resource: action.identity.resource.clone(),
+                                    command: action.command.command().clone(),
+                                },
+                            ),
+                        },
+                        &mut NeverCrash,
+                    )
+                    .unwrap();
+                if freeze {
+                    freeze_completed = true;
+                    break;
+                }
+            }
+            other => panic!("expected original Freeze: {other:?}"),
+        }
+    }
+    assert!(freeze_completed);
+    let work = journal
+        .prepare_lifecycle_original_continue(
+            &source.work,
+            &v3::context(),
+            None,
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    assert_eq!(
+        work.end_receipt().end,
+        core::capture::CaptureWorkEnd::NeverReleased { seal: None }
+    );
+}
+
+#[test]
+fn proof_read_unsealed_work_vm() {
+    let path = std::path::PathBuf::from(std::env::var_os("SANDPROOF_RECORD_PLAN_DB").unwrap())
+        .join("journal");
+    let journal = v3::open(&path);
+    let world = journal.world().unwrap();
+    let records = journal.lifecycle_source_work(&v3::config().node).unwrap();
+    let [record] = records.as_slice() else {
+        panic!("expected one retained source row")
+    };
+    let key = core::OperationKey {
+        sandbox: record.source_sandbox(),
+        operation: record.capture_operation().unwrap(),
+    };
+    let saved = world
+        .operation_plan(key)
+        .unwrap()
+        .capture
+        .unwrap()
+        .original_continuation()
+        .unwrap();
+    assert_eq!(
+        saved.end_receipt.end,
+        core::capture::CaptureWorkEnd::NeverReleased { seal: None }
+    );
+    assert_eq!(record.work.anchor.native.current_vm, Some(saved.vm));
+    let mut missing_vm = record.clone();
+    missing_vm.work.anchor.native.current_vm = None;
+    let mut other_vm = record.clone();
+    let different = core::VmId::new(saved.vm.value() ^ 1);
+    assert_ne!(different, saved.vm);
+    other_vm.work.anchor.native.current_vm = Some(different);
+    let classify = |row: &SourceWorkRecord| {
+        full::validate_record(row, &world).unwrap();
+        assert_eq!(
+            row.capture_work_end_receipt().unwrap(),
+            Some(saved.end_receipt)
+        );
+        full::proof_take_work_constructions();
+        let state = match full::proof_recovered_work(row, &world) {
+            Ok(Some(question)) => {
+                assert_eq!(question.identity().vm, saved.vm);
+                "question"
+            }
+            Err(JournalError::CorruptStore) => "CorruptStore",
+            other => panic!("unexpected recovered work result: {other:?}"),
+        };
+        (state, full::proof_take_work_constructions())
+    };
+    assert_eq!(
+        (classify(record), classify(&missing_vm), classify(&other_vm)),
+        (("question", 1), ("CorruptStore", 0), ("CorruptStore", 0)),
+        "equal end receipt must still check the retained current VM before construction"
+    );
+}

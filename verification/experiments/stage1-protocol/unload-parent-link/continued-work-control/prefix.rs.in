@@ -1,0 +1,41 @@
+    let classify = |result: Result<Option<crate::capture::OriginalContinueWorkRequest>, JournalError>| {
+        match result {
+            Ok(None) => "none",
+            Ok(Some(_)) => "question",
+            Err(JournalError::CorruptStore) => "CorruptStore",
+            Err(_) => "other error",
+        }
+    };
+    let checked = |record: &SourceWorkRecord| {
+        full::proof_take_work_constructions();
+        let state = classify(full::proof_recovered_work(record, &world));
+        (state, full::proof_take_work_constructions())
+    };
+    let mut absent_key = row.clone();
+    absent_key.capture = None;
+    assert!(matches!(saved.end_receipt.end, core::capture::CaptureWorkEnd::NoRequest { .. }));
+    assert_eq!(row.capture_work_end_receipt().unwrap(), Some(saved.end_receipt));
+    let mut no_vm_with_seal = row.clone();
+    no_vm_with_seal.work.anchor.native.current_vm = None;
+    assert!(matches!(no_vm_with_seal.capture_work_end_receipt(), Err(JournalError::CorruptStore)));
+    assert_eq!(checked(&no_vm_with_seal), ("CorruptStore", 0));
+    let mut absent_plan = row.clone();
+    let missing = core::OperationKey {
+        sandbox: recovered.key.sandbox,
+        operation: core::OperationId(u64::MAX),
+    };
+    assert!(world.operation_plan(missing).is_none());
+    absent_plan.capture.as_mut().unwrap().operation = missing.operation;
+    let mut absent_saved = row.clone();
+    let origin_key = core::OperationKey { sandbox: local.sandbox, operation: local.operation };
+    let origin_plan = world.operation_plan(origin_key).unwrap();
+    assert!(origin_plan.capture.and_then(|hand| hand.original_continuation()).is_none());
+    absent_saved.capture.as_mut().unwrap().operation = local.operation;
+    // Leave two independent conditions false at once: there is no saved continuation and the row is invalid.
+    absent_saved.capture.as_mut().unwrap().reserved_material_bytes = 0;
+    assert!(matches!(full::validate_record(&absent_saved, &world), Err(JournalError::CorruptStore)));
+    assert_eq!(
+        (checked(&absent_key), checked(&absent_plan), checked(&absent_saved), checked(row)),
+        (("none", 0), ("CorruptStore", 0), ("none", 0), ("question", 1)),
+        "the missing saved continuation precedes the corrupted retained row"
+    );
