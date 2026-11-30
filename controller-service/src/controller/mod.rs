@@ -56,6 +56,8 @@ pub use checkpoint::{
     CheckpointInfo, CheckpointProgress, HostReleaseWitness, MaintenanceConfig, RetirementCandidate,
 };
 #[cfg(unix)]
+pub use checkpoint_material::RestoreSdkAssignment;
+#[cfg(unix)]
 pub use checkpoint_material::{
     CheckpointHistoryRetirement, CheckpointMaterialBinding, CheckpointMaterialFile,
     CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialSource,

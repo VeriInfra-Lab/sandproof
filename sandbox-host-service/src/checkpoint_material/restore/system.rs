@@ -4,7 +4,7 @@ use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, JournalError,
     application::{
         CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationIo,
-        CheckpointPreparationStatus, CheckpointRestoreIngress, HostBranchParent,
+        CheckpointPreparationStatus, CheckpointRestoreIngress, HostBranchParent, RestoreSdkAssignment,
     },
     capture::SourceProcessIdentity,
 };
@@ -197,7 +197,13 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>
         + Send
         + 'static,
-        apply: impl FnOnce(&B, CheckpointPreparationStatus) -> Result<T, JournalError> + Send + 'static,
+        apply: impl FnOnce(
+            &B,
+            CheckpointPreparationStatus,
+            Option<&RestoreSdkAssignment>,
+        ) -> Result<T, JournalError>
+        + Send
+        + 'static,
     ) -> Result<T, ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {

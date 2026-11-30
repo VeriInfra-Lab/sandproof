@@ -1,19 +1,22 @@
 //! Protected control exchange for restore effects outside material preparation.
 
-use super::{ApplicationError, ControllerApplication, ControllerHost, Inner, core, map_journal};
+use super::{
+    ApplicationError, ControllerApplication, ControllerHost, Inner, core, data_credentials,
+    map_journal, token,
+};
 use crate::{
     JournalError,
-    application::HostBranchParent,
+    application::{HostBranchParent, branching::BranchRelayPort},
     capture::SourceProcessIdentity,
     controller::{
         CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
-        PreparationBinding, RestoreFenceStatus,
+        PreparationBinding, RestoreFenceStatus, RestoreSdkAssignment,
     },
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
 use std::path::Path;
 
-type Admission<B> = Box<dyn FnOnce(&B) -> Result<Option<ContentDigest>, JournalError> + Send>;
+type Admission<B> = Box<dyn FnOnce(&B, &str) -> Result<Option<ContentDigest>, JournalError> + Send>;
 
 /// Policy for access to the exact original carrier's private control channel.
 pub enum CheckpointRestoreIngress<B> {
@@ -23,6 +26,11 @@ pub enum CheckpointRestoreIngress<B> {
     Close(Admission<B>),
     /// Require the original durable fence, drain and never create a fence.
     Drained,
+    /// Keep-source phases may never proceed after a replacement assignment.
+    KeepSource,
+    /// Read the original assignment. Only the confirmed original activation
+    /// receives a protected planned port and can create an assignment.
+    SelectedSdk(Option<BranchRelayPort>),
     /// Reopen only C after the trusted caller confirms KeepSource and the
     /// callback proves the original application listener is restored.
     ReopenSource,
@@ -41,7 +49,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         original: &CheckpointPreparation,
         ingress: CheckpointRestoreIngress<B>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
-        apply: impl FnOnce(&B, CheckpointPreparationStatus) -> Result<T, JournalError>,
+        apply: impl FnOnce(
+            &B,
+            CheckpointPreparationStatus,
+            Option<&RestoreSdkAssignment>,
+        ) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
         let work = &original.reader;
         let destination = work
@@ -83,7 +95,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
         let driver = connect(&inner.host, &carrier, &process)?;
+        let selected_sdk = match &ingress {
+            CheckpointRestoreIngress::SelectedSdk(port) => Some(*port),
+            _ => None,
+        };
         let reopen_source = matches!(ingress, CheckpointRestoreIngress::ReopenSource);
+        let keep_source = reopen_source || matches!(ingress, CheckpointRestoreIngress::KeepSource);
         if !matches!(ingress, CheckpointRestoreIngress::Read) {
             let mut fence = inner
                 .journal
@@ -96,7 +113,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .journal
                     .verify_checkpoint_restore_material(root, work)
                     .map_err(map_journal)?;
-                let Some(reservation) = admitted(&driver).map_err(map_journal)? else {
+                let credential = data_credentials::verify_target(
+                    &inner,
+                    carrier.sandbox(),
+                    carrier.generation(),
+                )?;
+                let Some(reservation) = admitted(&driver, &credential).map_err(map_journal)? else {
                     return Err(ApplicationError::OutcomeUnknown);
                 };
                 connect(&inner.host, &carrier, &process)?;
@@ -111,7 +133,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
             let source_already_open = fence == RestoreFenceStatus::SourceOpen && reopen_source;
             if source_already_open {
-                let observed = apply(&driver, prior).map_err(map_journal)?;
+                let observed = apply(&driver, prior, None).map_err(map_journal)?;
                 connect(&inner.host, &carrier, &process)?;
                 return Ok(observed);
             }
@@ -120,7 +142,38 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
             require_original_restore_drain(&inner, &carrier)?;
         }
-        let observed = apply(&driver, prior).map_err(map_journal)?;
+        if keep_source
+            && inner
+                .journal
+                .checkpoint_restore_sdk(root, &binding, None)
+                .map_err(map_journal)?
+                .is_some()
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let assignment = if let Some(port) = selected_sdk {
+            if !matches!(&prior, CheckpointPreparationStatus::Prepared(digests) if digests.len() == 1)
+            {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            let assignment = inner
+                .journal
+                .checkpoint_restore_sdk(root, &binding, None)
+                .map_err(map_journal)?;
+            match (port, assignment) {
+                (Some(port), Some(assignment)) if port != assignment.port() => {
+                    return Err(ApplicationError::Conflict);
+                }
+                (Some(port), None) => inner
+                    .journal
+                    .checkpoint_restore_sdk(root, &binding, Some((port, token()?)))
+                    .map_err(map_journal)?,
+                (_, assignment) => assignment,
+            }
+        } else {
+            None
+        };
+        let observed = apply(&driver, prior, assignment.as_ref()).map_err(map_journal)?;
         connect(&inner.host, &carrier, &process)?;
         if reopen_source {
             inner

@@ -157,6 +157,9 @@ impl ControllerJournal {
     ) -> Result<(), JournalError> {
         let (operation, exact) = binding.key_and_bytes()?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        if super::restore_sdk::has_assignment(&tx, &operation)? {
+            return Err(JournalError::Conflict);
+        }
         if tx.execute(
             "UPDATE host_checkpoint_restore_fence SET source_open=1 WHERE operation=?1 AND binding=?2 AND source_open=0",
             params![operation, exact],

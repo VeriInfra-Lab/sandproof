@@ -299,6 +299,33 @@ fn check_freeze_exchange(
     assert_eq!(evidence.effect, RestoreGuestEffect::SourceFrozen);
 }
 
+struct CredentialGuest {
+    reply: Value,
+}
+impl RestoreGuestTransport for CredentialGuest {
+    fn import(
+        &mut self,
+        _request: &[u8],
+        _material: &mut CheckpointReadMaterial,
+    ) -> Result<Vec<u8>, JournalError> {
+        panic!("source bind cannot transfer materials")
+    }
+
+    fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, JournalError> {
+        let request: Value = serde_json::from_slice(request)?;
+        assert_eq!(
+            request["operation"],
+            "checkpoint_restore_bind_source_credential"
+        );
+        assert!(request["access_token"] == "opaque-host-only-test-secret");
+        let mut reply = self.reply.clone();
+        reply["version"] = request["version"].clone();
+        reply["runtime"] = request["runtime"].clone();
+        reply["target"] = request["target"].clone();
+        Ok(serde_json::to_vec(&reply)?)
+    }
+}
+
 #[tokio::test]
 async fn restore_reader_observes_original_import_then_sends_prepare_once() {
     let temp = tempfile::tempdir().unwrap();
@@ -367,6 +394,36 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
         import_reply_lost,
         prepared,
     };
+    let credential = "opaque-host-only-test-secret";
+    assert!(
+        bound()
+            .bind_source_credential(
+                credential,
+                &mut CredentialGuest {
+                    reply: json!({"status": "bound"}),
+                }
+            )
+            .unwrap()
+    );
+    assert!(
+        !bound()
+            .bind_source_credential(
+                credential,
+                &mut CredentialGuest {
+                    reply: json!({"status": "unknown"}),
+                }
+            )
+            .unwrap()
+    );
+    assert!(matches!(
+        bound().bind_source_credential(
+            credential,
+            &mut CredentialGuest {
+                reply: json!({"status": "bound", "access_token": credential}),
+            }
+        ),
+        Err(JournalError::InvalidHostEvidence)
+    ));
     check_freeze_exchange(&frozen_action, &bound(), fake(false, false));
     let adapter = original.clone();
     let position = progress.clone();
