@@ -64,6 +64,21 @@ fn pending_resume(
     let CurrentCreateReadiness::Observed { facts } = create.readiness else {
         panic!("expected original Create observation");
     };
+    let ordinary_continue = UnloadObservation {
+        request: accepted.clone(),
+        outcome: UnloadOutcome::OriginalContinued {
+            facts: CurrentReadyFacts {
+                observed_at_ms: 25,
+                ..facts.clone()
+            },
+        },
+    };
+    assert!(
+        authority
+            .accept_lifecycle_unload_observation(&ordinary_continue, 25)
+            .is_err()
+    );
+    assert!(authority.public_snapshot().unwrap().branch_routes.is_empty());
     let capture = BranchFreezeReceipt {
         frozen_members: snapshot.digest().unwrap(),
         drained: digest(3),

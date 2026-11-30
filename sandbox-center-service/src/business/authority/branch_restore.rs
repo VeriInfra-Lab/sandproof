@@ -172,9 +172,10 @@ impl SharedBusinessAuthority {
             .branch_batches
             .as_ref()
             .and_then(|batches| batches.frozen_unload(unload));
-        if observation.outcome.unloaded().is_some()
-            && frozen.is_some_and(|row| row.capture_receipt.is_none())
+        if frozen.is_some_and(|row| row.capture_receipt.is_none())
+            && (observation.outcome.unloaded().is_some() || observation.outcome.continued().is_some())
         {
+            // A base-VM observation cannot prove that all old branch pins thawed.
             return Err(DecisionError::Conflict.into());
         }
         let center = current
@@ -183,16 +184,7 @@ impl SharedBusinessAuthority {
         if center == current.center {
             return Ok(());
         }
-        let continued = frozen.is_some() && observation.outcome.continued().is_some();
-        let mut next = current.with_center(center);
-        if continued {
-            next.metadata
-                .branch_batches
-                .as_mut()
-                .ok_or(DecisionError::Invalid)?
-                .continue_original(unload);
-        }
-        authority.decide(|_| Ok((next, ())))
+        authority.decide(|_| Ok((current.with_center(center), ())))
     }
 
     pub(super) fn commit_resume_observation(

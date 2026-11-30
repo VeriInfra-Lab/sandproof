@@ -150,11 +150,6 @@ impl BranchBatchLedger {
         Ok(())
     }
 
-    pub(crate) fn continue_original(&mut self, unload: &AcceptedLifecycleIntent) {
-        self.frozen
-            .retain(|row| row.snapshot.unload() != unload || row.capture_receipt.is_some());
-    }
-
     pub(crate) fn publish_resumed(
         &mut self,
         resume: &AcceptedLifecycleIntent,
