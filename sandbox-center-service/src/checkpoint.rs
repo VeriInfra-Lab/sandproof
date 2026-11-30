@@ -713,14 +713,14 @@ impl Record {
 
     fn reclaimable(&self, center: &CenterState, now_ms: u64) -> bool {
         let carrier_still_owned = self.plan.historical.as_ref().is_some_and(|history| {
-                    history.managed_create.is_some()
-                        && center
-                            .lifecycle_session(
-                                &self.plan.operation.owner,
-                                &history.batch.placement().execution.session,
-                            )
-                            .is_some_and(|record| !record.released())
-                });
+            history.managed_create.is_some()
+                && center
+                    .lifecycle_session(
+                        &self.plan.operation.owner,
+                        &history.batch.placement().execution.session,
+                    )
+                    .is_some_and(|record| !record.released())
+        });
         let finished_without_material = self.cleaned()
             && !carrier_still_owned
             && (self.recovery_selection() != Some(RecoverySelection::TargetEnded)

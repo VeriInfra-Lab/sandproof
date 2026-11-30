@@ -50,7 +50,7 @@ fn running_with_limits(
     max_operations: u16,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
     let (mut authority, limit) =
-        checkpoint_authority(fixture, proxy, max_operations, &["8"], Vec::new());
+        checkpoint_authority(fixture, proxy, max_operations, fanout, &["8"], Vec::new());
     let owner = "8".try_into().unwrap();
     let expected = running_target(&mut authority, &owner);
     (authority, limit, owner, expected)
@@ -60,6 +60,7 @@ fn checkpoint_authority(
     fixture: &Engine,
     proxy: &reply_loss::ReplyLoss,
     max_operations: u16,
+    fanout: u16,
     owners: &[&str],
     owner_retention: Vec<CheckpointOwnerRetention>,
 ) -> (SharedBusinessAuthority, usize) {
@@ -177,6 +178,7 @@ fn registered_owners_have_independent_checkpoint_retention() {
         &fixture,
         &proxy,
         8,
+        2,
         &["8", "9"],
         vec![CheckpointOwnerRetention {
             owner: owner.clone(),
