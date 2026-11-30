@@ -3,6 +3,8 @@ use super::{
     FailureCode, HostObservation, LinuxWorker, MetadataExt, NodeResult, ObservedResult, Path,
     VmState, WorkAction, WorkOutcome, WorkReceipt, core, fs, require_absent,
 };
+use crate::fault::{ActivationResult, activation_error};
+use sandproof_controller_service::application::fault::ActivationCheck;
 
 impl LinuxWorker {
     /// Reconstruct a receipt only from current host state. This path never
@@ -19,8 +21,13 @@ impl LinuxWorker {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> NodeResult<WorkReceipt<HostObservation>> {
-        self.validate_action(action)?;
         let command = action.command.command();
+        if matches!(command, core::Command::ActivateVm { .. }) {
+            self.validate_action(action)
+                .during(ActivationCheck::ActionIdentity)?;
+        } else {
+            self.validate_action(action)?;
+        }
         let result = match command {
             core::Command::InstallFence {
                 sandbox,
@@ -111,20 +118,29 @@ impl LinuxWorker {
                 vm,
                 ..
             } => {
-                let binding = self.binding_for_workspace(*sandbox, *generation)?;
+                let binding = self
+                    .binding_for_workspace(*sandbox, *generation)
+                    .during(ActivationCheck::SlotBinding)?;
                 if binding.vm != *vm {
-                    return Err("activation VM binding mismatch".into());
+                    return Err(activation_error(
+                        ActivationCheck::SlotBinding,
+                        "activation VM binding mismatch".into(),
+                    ));
                 }
-                let observed = self.running(*sandbox, *vm)?;
-                let secret = self.secret(*sandbox, *generation)?;
-                if self.guest_file_status(&self.vm_name(*vm), &secret.token)? != "200" {
-                    return Err("guest authentication not observed".into());
-                }
+                let observed = self
+                    .running(*sandbox, *vm)
+                    .during(ActivationCheck::RunningVm)?;
+                let secret = self
+                    .secret(*sandbox, *generation)
+                    .during(ActivationCheck::GuestCredential)?;
+                self.require_guest_file_access(&self.vm_name(*vm), &secret.token)?;
                 self.observe_initial_guest_binding(&binding, &secret, &observed)?;
                 ObservedResult::Activated {
                     pid: observed.pid,
                     start_ticks: observed.start_time_ticks,
-                    boot_id: self.source_boot_id(*sandbox, *vm, &observed)?,
+                    boot_id: self
+                        .source_boot_id(*sandbox, *vm, &observed)
+                        .during(ActivationCheck::SourceIdentity)?,
                 }
             }
             core::Command::StopVm {

@@ -7,7 +7,9 @@ use super::{
 };
 #[path = "initial_listener.rs"]
 mod initial_listener;
+use crate::fault::{ActivationResult, activation_error, guest_status_error};
 use initial_listener::InitialBinding;
+use sandproof_controller_service::application::fault::ActivationCheck;
 
 /// One execution's receipt and payload-free diagnostic. No shared error slot is
 /// overwritten when independent sandboxes execute concurrently.
@@ -25,12 +27,15 @@ struct HotCheckpointReply {
     max_branches: u8,
 }
 
-fn hot_checkpoint_matches(reply: &[u8], pin: &HotFanoutTemplate) -> bool {
-    serde_json::from_slice::<HotCheckpointReply>(reply).is_ok_and(|checkpoint| {
-        checkpoint.status == "checkpoint_ready"
-            && checkpoint.checkpoint_id == pin.checkpoint_id
-            && checkpoint.max_branches == pin.max_branches
-    })
+fn require_hot_checkpoint(reply: &[u8], pin: &HotFanoutTemplate) -> NodeResult<()> {
+    let checkpoint: HotCheckpointReply = serde_json::from_slice(reply)?;
+    if checkpoint.status != "checkpoint_ready"
+        || checkpoint.checkpoint_id != pin.checkpoint_id
+        || checkpoint.max_branches != pin.max_branches
+    {
+        return Err(RuntimeError::IdentityMismatch("approved hot fan-out checkpoint").into());
+    }
+    Ok(())
 }
 
 impl LinuxWorker {
@@ -87,8 +92,13 @@ impl LinuxWorker {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> NodeResult<HostObservation> {
-        self.validate_action(action)?;
         let command = action.command.command();
+        if matches!(command, core::Command::ActivateVm { .. }) {
+            self.validate_action(action)
+                .during(ActivationCheck::ActionIdentity)?;
+        } else {
+            self.validate_action(action)?;
+        }
         let result = match command {
             core::Command::InstallFence {
                 sandbox,
@@ -240,7 +250,9 @@ impl LinuxWorker {
                 ObservedResult::Activated {
                     pid: after.pid,
                     start_ticks: after.start_time_ticks,
-                    boot_id: self.source_boot_id(*sandbox, *vm, &after)?,
+                    boot_id: self
+                        .source_boot_id(*sandbox, *vm, &after)
+                        .during(ActivationCheck::SourceIdentity)?,
                 }
             }
             core::Command::StopVm {
@@ -287,41 +299,63 @@ impl LinuxWorker {
         generation: core::Generation,
         vm: core::VmId,
     ) -> NodeResult<Observation> {
-        self.require_fence(sandbox, epoch, false)?;
-        let binding = self.binding_for_workspace(sandbox, generation)?;
+        self.require_fence(sandbox, epoch, false)
+            .during(ActivationCheck::Fence)?;
+        let binding = self
+            .binding_for_workspace(sandbox, generation)
+            .during(ActivationCheck::SlotBinding)?;
         if binding.vm != vm {
-            return Err("activation VM binding mismatch".into());
+            return Err(activation_error(
+                ActivationCheck::SlotBinding,
+                "activation VM binding mismatch".into(),
+            ));
         }
-        let before = self.running(sandbox, vm)?;
+        let before = self
+            .running(sandbox, vm)
+            .during(ActivationCheck::RunningVm)?;
         self.initialize_guest(&binding)?;
-        self.start_template_once(sandbox, vm, &before)?;
-        let after = self.running(sandbox, vm)?;
+        self.start_template_once(sandbox, vm, &before)
+            .during(ActivationCheck::TemplateStartup)?;
+        let after = self
+            .running(sandbox, vm)
+            .during(ActivationCheck::RunningVm)?;
         if !decisions::process_identity_matches(&before, &after) {
-            return Err("VM changed while initializing guest service".into());
+            return Err(activation_error(
+                ActivationCheck::SourceIdentity,
+                "VM changed while initializing guest service".into(),
+            ));
         }
         Ok(after)
     }
 
     fn initialize_guest(&self, binding: &SlotBinding) -> NodeResult<()> {
         let name = self.vm_name(binding.vm);
-        let secret = self.secret_for_vm(binding.sandbox, binding.vm)?;
+        let secret = self
+            .secret_for_vm(binding.sandbox, binding.vm)
+            .during(ActivationCheck::GuestCredential)?;
         self.initialize_guest_authorization(&name, &secret)?;
-        if let Some(pin) = self.require_hot_fanout_pin(&secret)? {
-            let runtime = self.runtime(binding.sandbox, binding.vm)?;
-            let identity = runtime.source_process_identity(&name)?;
-            let reply = runtime.exchange_hot_fanout_control(
-                &name,
-                &identity,
-                br#"{"operation":"probe"}"#,
-                Duration::from_secs(2),
-            )?;
-            if !hot_checkpoint_matches(&reply, pin) {
-                return Err(
-                    "hot fan-out checkpoint is not ready with its approved identity".into(),
-                );
-            }
+        if let Some(pin) = self
+            .require_hot_fanout_pin(&secret)
+            .during(ActivationCheck::TemplatePin)?
+        {
+            let runtime = self
+                .runtime(binding.sandbox, binding.vm)
+                .during(ActivationCheck::SourceIdentity)?;
+            let identity = runtime
+                .source_process_identity(&name)
+                .during(ActivationCheck::SourceIdentity)?;
+            let reply = runtime
+                .exchange_hot_fanout_control(
+                    &name,
+                    &identity,
+                    br#"{"operation":"probe"}"#,
+                    Duration::from_secs(2),
+                )
+                .during(ActivationCheck::DonorProbe)?;
+            require_hot_checkpoint(&reply, pin).during(ActivationCheck::DonorProbe)?;
             if pin.checkpoint_bootstrap {
-                let initial = Self::initial_binding(&name, binding.generation, pin)?;
+                let initial = Self::initial_binding(&name, binding.generation, pin)
+                    .during(ActivationCheck::InitialRuntime)?;
                 let exchange = |request: &[u8]| {
                     runtime
                         .exchange_hot_fanout_control(
@@ -333,8 +367,11 @@ impl LinuxWorker {
                         )
                         .map_err(Into::into)
                 };
-                initial.confirm(true, exchange)?;
-                Self::confirm_workspace(&initial, &secret, pin, true, exchange)?;
+                initial
+                    .confirm(true, exchange)
+                    .during(ActivationCheck::InitialRuntime)?;
+                Self::confirm_workspace(&initial, &secret, pin, true, exchange)
+                    .during(ActivationCheck::WorkspaceRegistration)?;
             }
         }
         Ok(())
@@ -352,10 +389,7 @@ impl LinuxWorker {
             return Ok(());
         };
         let reply = runtime.observe_checkpoint_control(name, identity)?;
-        if !hot_checkpoint_matches(&reply, pin) {
-            return Err("hot fan-out checkpoint is not ready with its approved identity".into());
-        }
-        Ok(())
+        require_hot_checkpoint(&reply, pin)
     }
 
     pub(super) fn observe_initial_guest_binding(
@@ -364,23 +398,38 @@ impl LinuxWorker {
         secret: &super::GuestSecret,
         before: &Observation,
     ) -> NodeResult<()> {
-        if let Some(pin) = self.require_hot_fanout_pin(secret)?
+        if let Some(pin) = self
+            .require_hot_fanout_pin(secret)
+            .during(ActivationCheck::TemplatePin)?
             && pin.checkpoint_bootstrap
         {
             let name = self.vm_name(binding.vm);
-            let runtime = self.runtime(binding.sandbox, binding.vm)?;
-            let identity = runtime.source_process_identity(&name)?;
-            let initial = Self::initial_binding(&name, binding.generation, pin)?;
+            let runtime = self
+                .runtime(binding.sandbox, binding.vm)
+                .during(ActivationCheck::SourceIdentity)?;
+            let identity = runtime
+                .source_process_identity(&name)
+                .during(ActivationCheck::SourceIdentity)?;
+            let initial = Self::initial_binding(&name, binding.generation, pin)
+                .during(ActivationCheck::InitialRuntime)?;
             let exchange = |request: &[u8]| {
                 runtime
                     .exchange_hot_fanout_control(&name, &identity, request, Duration::from_secs(2))
                     .map_err(Into::into)
             };
-            initial.confirm(false, exchange)?;
-            Self::confirm_workspace(&initial, secret, pin, false, exchange)?;
-            let after = self.running(binding.sandbox, binding.vm)?;
+            initial
+                .confirm(false, exchange)
+                .during(ActivationCheck::InitialRuntime)?;
+            Self::confirm_workspace(&initial, secret, pin, false, exchange)
+                .during(ActivationCheck::WorkspaceRegistration)?;
+            let after = self
+                .running(binding.sandbox, binding.vm)
+                .during(ActivationCheck::RunningVm)?;
             if !decisions::process_identity_matches(before, &after) {
-                return Err("VM changed while observing initial guest runtime".into());
+                return Err(activation_error(
+                    ActivationCheck::SourceIdentity,
+                    "VM changed while observing initial guest runtime".into(),
+                ));
             }
         }
         Ok(())
@@ -427,11 +476,17 @@ impl LinuxWorker {
     ) -> NodeResult<()> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if self.guest_status(name, "GET", "/health", None)? == "204" {
+            let status = self
+                .guest_status(name, "GET", "/health", None)
+                .during(ActivationCheck::EnvdHealth)?;
+            if status == "204" {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err("envd health deadline exceeded".into());
+                return Err(activation_error(
+                    ActivationCheck::EnvdHealth,
+                    guest_status_error(&status),
+                ));
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -440,9 +495,15 @@ impl LinuxWorker {
             .as_ref()
             .and_then(|value| value.startup.as_ref());
         let init = crate::startup::init_payload(&secret.token, &secret.env_vars, startup);
-        let body = serde_json::to_vec(&init)?;
-        if self.guest_status(name, "POST", "/init", Some(&body))? != "204" {
-            return Err("envd rejected authenticated initialization".into());
+        let body = serde_json::to_vec(&init).during(ActivationCheck::EnvdInit)?;
+        let status = self
+            .guest_status(name, "POST", "/init", Some(&body))
+            .during(ActivationCheck::EnvdInit)?;
+        if status != "204" {
+            return Err(activation_error(
+                ActivationCheck::EnvdInit,
+                guest_status_error(&status),
+            ));
         }
         // A debug-only crash window after envd accepted the request but
         // before the host can record authenticated readiness.
@@ -454,10 +515,7 @@ impl LinuxWorker {
         {
             std::process::exit(88);
         }
-        if self.guest_file_status(name, &secret.token)? != "200" {
-            return Err("envd authenticated file access not ready".into());
-        }
-        Ok(())
+        self.require_guest_file_access(name, &secret.token)
     }
 
     /// Intent is durable before dispatch. Recovery reuses confirmed dispatch,
@@ -588,17 +646,20 @@ mod hot_checkpoint_tests {
             checkpoint_bootstrap: false,
             checkpoint_scope: None,
         };
-        assert!(hot_checkpoint_matches(
-            br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8}"#,
-            &pin,
-        ));
+        assert!(
+            require_hot_checkpoint(
+                br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8}"#,
+                &pin,
+            )
+            .is_ok()
+        );
         for reply in [
             br#"{"status":"unavailable","checkpoint_id":"warm-1","max_branches":8}"#.as_slice(),
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-0","max_branches":8}"#,
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":7}"#,
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8,"extra":1}"#,
         ] {
-            assert!(!hot_checkpoint_matches(reply, &pin));
+            assert!(require_hot_checkpoint(reply, &pin).is_err());
         }
     }
 }
