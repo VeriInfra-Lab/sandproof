@@ -918,6 +918,14 @@ impl CheckpointLedger {
             .collect()
     }
 
+    pub(crate) fn pending_restore_preparations(&self) -> Vec<(OperationKey, NodeIdentity)> {
+        self.records
+            .iter()
+            .filter(|row| row.recovery_selection() == Some(RecoverySelection::Undecided))
+            .map(|row| (row.plan.operation.clone(), row.plan.host.clone()))
+            .collect()
+    }
+
     pub(crate) fn find_checkpoint_reader(&self, owner: &TenantId, id: &CheckpointId) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner

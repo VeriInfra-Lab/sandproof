@@ -397,3 +397,6 @@ async fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() 
         sandproof_center_service::checkpoint::WorkPosition::Queued
     );
 }
+
+#[path = "checkpoint_restore/background.rs"]
+mod background;

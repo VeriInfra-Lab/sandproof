@@ -1,4 +1,4 @@
-//! Single-step save dispatch through the existing durable center authority.
+//! Background checkpoint dispatch through the existing durable center authority.
 
 use crate::{
     CenterApplication, HostPort, TemplateProvider,
@@ -141,7 +141,7 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
 }
 
 impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::RegisteredHosts, T> {
-    /// Drive one save or historical fork from the bounded Redis ledger.
+    /// Advance one Save, historical Fork or Restore preparation in Redis ledger order.
     ///
     /// # Errors
     /// Unknown work is left in the original ledger for observation.
@@ -166,16 +166,23 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::Regi
                 .clone();
             let saves = authority.unfinished_checkpoint_saves()?;
             let forks = authority.unfinished_historical_forks()?;
-            let count = saves.len() + forks.len();
+            let restores = authority.pending_restore_preparations()?;
+            let count = saves.len() + forks.len() + restores.len();
             if count == 0 {
                 return Ok(());
             }
             let index = selected % count;
             if let Some(save) = saves.get(index) {
-                application.drive_checkpoint_save(save, &application.hosts)
-            } else {
-                application.drive_historical_fork(&forks[index - saves.len()], &application.hosts)
+                return application.drive_checkpoint_save(save, &application.hosts);
             }
+            let index = index - saves.len();
+            if let Some(fork) = forks.get(index) {
+                return application.drive_historical_fork(fork, &application.hosts);
+            }
+            let (key, node) = &restores[index - forks.len()];
+            application
+                .drive_checkpoint_restore_preparation(node, key, &application.hosts)
+                .map(|_| ())
         })
         .await
         .map_err(|_| PortError::OutcomeUnknown)?
