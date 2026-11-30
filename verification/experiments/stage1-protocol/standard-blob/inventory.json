@@ -28,9 +28,9 @@
     "controller-service/src/controller/checkpoint/config.rs": "81a0314c40c07552b58097387044f659288ef6b2bc5ecd0fc835e5ca954c1976",
     "controller-service/src/controller/lifecycle_inbox/codec.rs": "42210863535fe581265fedb8a7edd7333ee02dd9b41115c7354acf126530cca2",
     "controller-service/src/controller/lifecycle_inbox/model.rs": "f67d17d3eb862d7466c486081fe509c47b06639bc524c6575b7884f026a3e3cb",
-    "controller-service/src/lib.rs": "bc15a0989bca7001b2927e6c912601832bf01601cf83e3cfac34351e4fbd6f73",
+    "controller-service/src/lib.rs": "445508fdf7e6a85b1ea28be436aeadd583699afb15062193e6ca9fb5eb31bca9",
     "sandbox-protocol/Cargo.toml": "665794eca333c7bb4f5a04bb17858b0e76f32014c0f7e7c6a072d8c0dd84b7b7",
-    "sandbox-protocol/src/lib.rs": "6269824421aeceed7825f023ddf7b31e97f77e052b7c85d3c243ee48d4a41e5f",
+    "sandbox-protocol/src/lib.rs": "cef562a9d8f219cd8e2032de10e9d9911de1202a7e793273d316378e0a4e82a5",
     "verification/experiments/stage1-protocol/inbox-record/lib.rs": "5979b781630c4ae9a4ecf120d135352309868d97aa117a928d870ef7457136c3",
     "verification/foundations-environment.json": "0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c",
     "controller-service/src/controller/lifecycle_inbox/sha256.rs": "1f35c7329d944bef62fd395f073f1776a76a466fef673811314d281e6cfd758e"
