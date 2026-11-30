@@ -1,6 +1,7 @@
-import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -25,21 +26,24 @@ class WorkspaceStartupTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/proc/self/net/tcp").is_file(), "requires Linux TCP observations")
     def test_sdk_drain_rejects_a_real_live_connection_with_the_original_listener(self):
-        pid = Process.read(os.getpid())
-        with tempfile.TemporaryDirectory() as temp, socket.socket() as listener, socket.socket() as client:
+        program = ("import sys,socket; s=socket.socket(); s.bind(('127.0.0.1',0)); "
+                   "s.listen(); print(s.getsockname()[1],flush=True); sys.stdin.read(1)")
+        with (tempfile.TemporaryDirectory() as temp, socket.socket() as client,
+              subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE) as listener):
             root = Path(temp)
-            (root / "cgroup.procs").write_text(f"{pid.pid}\n")
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
-            port = listener.getsockname()[1]
-            entry = Registration(Source(pid, pid, root, root, (), root), pid, root, port, root, ())
-            with (patch("tools.hot_fanout.workspace_registry._sdk_cgroups_readonly", return_value=True),
-                  patch("tools.hot_fanout.workspace_registry._workspace_matches", return_value=True)):
-                self.assertTrue(WorkspaceRegistry._sdk_quiescent(entry))
-                client.connect(("127.0.0.1", port))
-                conn, _ = listener.accept()
-                with conn:
+            try:
+                port = int(listener.stdout.readline())
+                pid = Process.read(listener.pid)
+                (root / "cgroup.procs").write_text(f"{pid.pid}\n")
+                entry = Registration(Source(pid, pid, root, root, (), root), pid, root, port, root, ())
+                with (patch("tools.hot_fanout.workspace_registry._sdk_cgroups_readonly", return_value=True),
+                      patch("tools.hot_fanout.workspace_registry._workspace_matches", return_value=True)):
+                    self.assertTrue(WorkspaceRegistry._sdk_quiescent(entry))
+                    client.connect(("127.0.0.1", port))
                     self.assertFalse(WorkspaceRegistry._sdk_quiescent(entry))
+            finally:
+                listener.stdin.close()
 
     def test_failed_capture_holds_the_original_fence(self):
         registry = WorkspaceRegistry.__new__(WorkspaceRegistry)
