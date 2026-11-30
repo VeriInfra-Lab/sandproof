@@ -297,7 +297,7 @@ impl BranchBatchRecord {
             && self.identity.checkpoint == self.request.checkpoint
             && self
                 .original_incarnation
-                .is_none_or(|original| original < self.identity.incarnation)
+                .is_none_or(|original| original.get() < self.identity.incarnation.get())
             && self
                 .parent_exit
                 .is_none_or(|source| *source.as_bytes() != [0; 32])
