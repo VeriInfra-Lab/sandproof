@@ -1,10 +1,11 @@
 //! Credential-free branch identities for the original whole-VM lifecycle.
 use super::{BranchAccessSelector, BranchRelayPort, BranchTarget, MAX_HOT_FANOUT_BRANCHES};
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, IncarnationId, LifecycleOperation};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BranchSnapshotMember {
     pub selector: BranchAccessSelector,
     pub target: BranchTarget,

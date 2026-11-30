@@ -22,6 +22,30 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         node: &NodeIdentity,
     ) -> Result<bool, ApplicationError> {
+        self.advance_lifecycle_unload(intent, node, None)
+    }
+
+    /// Drive the exact original Unload with the roster accepted by the center.
+    /// # Errors
+    /// Unknown guest freeze, changed roster or old pins retain the same Unload.
+    pub fn advance_recorded_frozen_lifecycle_unload(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        node: &NodeIdentity,
+        roster: &crate::application::branching::BranchSnapshot,
+    ) -> Result<bool, ApplicationError> {
+        if roster.unload() != intent {
+            return Err(ApplicationError::OutcomeUnknown);
+        }
+        self.advance_lifecycle_unload(intent, node, Some(roster))
+    }
+
+    fn advance_lifecycle_unload(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        node: &NodeIdentity,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+    ) -> Result<bool, ApplicationError> {
         let context = {
             let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             inner
@@ -78,23 +102,43 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 Ok(full) => full,
                 Err(error) => return self.close_failed_unadmitted_unload(intent, &context, error),
             };
+            let freeze = if let Some(roster) = roster {
+                Some(self.observe_or_dispatch_branch_freeze(
+                    &record,
+                    &context,
+                    &full,
+                    roster,
+                    host.as_ref(),
+                )?)
+            } else {
+                None
+            };
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let physical = Self::lifecycle_capture_admission(&inner)?;
             let now = self.clock.now_ms()?;
             let admitted = inner
                 .journal
-                .admit_lifecycle_full_capture_with_space::<H::Evidence>(
+                .admit_lifecycle_frozen_full_capture::<H::Evidence>(
                     &record.work,
                     &context,
-                    (&full, physical),
+                    (&full, physical, freeze.as_ref()),
                     now,
                     &mut NeverCrash,
                 )
                 .map_err(map_journal);
             drop(inner);
             if let Err(error) = admitted {
+                if freeze.is_some() {
+                    return Err(error);
+                }
                 return self.close_failed_unadmitted_unload(intent, &context, error);
             }
+        } else if let Some(roster) = roster
+            && record
+                .branch_freeze()
+                .is_none_or(|freeze| freeze.request().members != roster.members())
+        {
+            return Err(ApplicationError::OutcomeUnknown);
         }
         let sandbox = self
             .lifecycle_work_state(intent, &context)
@@ -103,6 +147,46 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .ok_or(ApplicationError::OutcomeUnknown)?
             .sandbox;
         self.advance_current_workflow(sandbox)
+    }
+
+    fn observe_or_dispatch_branch_freeze(
+        &self,
+        record: &SourceWorkRecord,
+        context: &AuthenticatedCenterContext,
+        full: &crate::capture::FullCaptureWorkRequest,
+        roster: &crate::application::branching::BranchSnapshot,
+        host: &H,
+    ) -> Result<crate::capture::BranchFreezeReceipt, ApplicationError> {
+        let sandbox = record.source_sandbox();
+        let (slot, request, dispatch) = {
+            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            inner.revoke_data(sandbox);
+            if !super::execution::local_routes_dropped(&inner, sandbox)
+                || inner
+                    .branch_data_pins
+                    .get(&sandbox.0)
+                    .is_some_and(|branches| branches.values().any(|pins| !pins.drained()))
+            {
+                return Err(ApplicationError::Busy);
+            }
+            let slot = inner
+                .journal
+                .host_slot_context(sandbox)
+                .map_err(map_journal)?
+                .ok_or(ApplicationError::OutcomeUnknown)?;
+            let (request, dispatch) = inner
+                .journal
+                .prepare_lifecycle_branch_freeze::<H::Evidence>(
+                    &record.work,
+                    context,
+                    (full, roster),
+                    self.clock.now_ms()?,
+                    &mut NeverCrash,
+                )
+                .map_err(map_journal)?;
+            (slot, request, dispatch)
+        };
+        host.exchange_lifecycle_branch_freeze(&slot, &request, record.work.requirement(), !dispatch)
     }
 
     pub(super) fn execute_capture_action(
@@ -123,6 +207,27 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let full = record
             .full_capture()
             .ok_or(ApplicationError::OutcomeUnknown)?;
+        if matches!(action.command.command(), core::Command::FreezeVm { .. })
+            && let Some(saved) = record.branch_freeze()
+        {
+            let slot = self
+                .inner
+                .lock()
+                .map_err(|_| ApplicationError::Busy)?
+                .journal
+                .host_slot_context(record.source_sandbox())
+                .map_err(map_journal)?
+                .ok_or(ApplicationError::OutcomeUnknown)?;
+            let observed = host.exchange_lifecycle_branch_freeze(
+                &slot,
+                saved.request(),
+                record.work.requirement(),
+                true,
+            )?;
+            if &observed != saved {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+        }
         if matches!(action.command.command(), core::Command::SealSnapshot { .. }) {
             let worker =
                 host.prepare_lifecycle_capture_worker(action, full, record.work.requirement())?;
@@ -318,6 +423,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
         if !host.data_gate_drained(&context)? {
             return Err(ApplicationError::Busy);
+        }
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if inner.branch_data_pins.contains_key(&sandbox.0) {
+            if inner
+                .journal
+                .host_slot_context(sandbox)
+                .map_err(map_journal)?
+                != Some(context)
+                || !inner.branch_data_pins[&sandbox.0]
+                    .values()
+                    .all(super::branching::BranchPins::drained)
+            {
+                return Err(ApplicationError::Busy);
+            }
+            // Leave old permits revoked permanently. A restored generation has
+            // to install fresh pins after checking its own durable identities.
+            inner.branch_data_pins.remove(&sandbox.0);
         }
         Ok(())
     }

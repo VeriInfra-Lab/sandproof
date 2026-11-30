@@ -134,10 +134,11 @@ fn receipt(
 
 pub(super) fn continuation_allowed(record: &SourceWorkRecord) -> bool {
     record.capture.as_ref().is_some_and(|capture| {
-        matches!(
-            capture.end,
-            Some(CaptureEndRecord::NeverReleased { .. } | CaptureEndRecord::WorkerEnded { .. })
-        )
+        capture.branch_freeze.is_none()
+            && matches!(
+                capture.end,
+                Some(CaptureEndRecord::NeverReleased { .. } | CaptureEndRecord::WorkerEnded { .. })
+            )
     })
 }
 

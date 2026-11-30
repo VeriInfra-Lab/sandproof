@@ -805,6 +805,98 @@ fn full_request(record: &SourceWorkRecord) -> crate::capture::FullCaptureWorkReq
     }
 }
 #[test]
+fn branch_freeze_dispatch_reopens_as_observe_only_and_requires_exact_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, _) = ready(&path);
+    let record = observed_for_full(&mut journal);
+    let full = full_request(&record);
+    let context = v3::context();
+    let roster = journal
+        .observe_lifecycle_branch_snapshot(&unload(), &context, 10)
+        .unwrap();
+    let (sent, dispatch) = journal
+        .prepare_lifecycle_branch_freeze::<Evidence>(
+            &record.work,
+            &context,
+            (&full, &roster),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    assert!(dispatch);
+    drop(journal);
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let (reopened, dispatch) = journal
+        .prepare_lifecycle_branch_freeze::<Evidence>(
+            &record.work,
+            &context,
+            (&full, &roster),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    assert_eq!(sent, reopened);
+    assert!(!dispatch);
+    assert!(matches!(
+        journal.close_lifecycle_unload_before_admission(&unload(), &context, 10, &mut NeverCrash,),
+        Err(JournalError::UnresolvedAction)
+    ));
+    assert!(
+        journal
+            .admit_lifecycle_full_capture::<Evidence>(
+                &record.work,
+                &context,
+                &full,
+                10,
+                &mut NeverCrash,
+            )
+            .is_err()
+    );
+    let mut bad = sent.clone();
+    bad.source_generation += 1;
+    let receipt = |freeze: &crate::capture::BranchFreezeRequest| {
+        serde_json::from_value::<crate::capture::BranchFreezeReceipt>(serde_json::json!({
+            "version": 1, "status": "frozen", "freeze": freeze,
+        }))
+        .unwrap()
+    };
+    assert!(
+        journal
+            .admit_lifecycle_frozen_full_capture::<Evidence>(
+                &record.work,
+                &context,
+                (&full, None, Some(&receipt(&bad))),
+                10,
+                &mut NeverCrash,
+            )
+            .is_err()
+    );
+    let receipt = receipt(&sent);
+    let admitted = journal
+        .admit_lifecycle_frozen_full_capture::<Evidence>(
+            &record.work,
+            &context,
+            (&full, None, Some(&receipt)),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    assert_eq!(admitted.branch_freeze(), Some(&receipt));
+    drop(journal);
+    let journal = v3::open(&path);
+    assert_eq!(
+        journal
+            .lifecycle_capture_record(record.source_sandbox())
+            .unwrap()
+            .unwrap()
+            .branch_freeze(),
+        Some(&receipt),
+    );
+}
+
+#[test]
 fn full_budget_refusal_precedes_pause_and_does_not_leave_half_reservation() {
     let dir = tempfile::tempdir().unwrap();
     let (mut journal, _) = ready(&dir.path().join("db"));

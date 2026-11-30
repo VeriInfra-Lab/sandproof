@@ -16,6 +16,19 @@ pub trait WorkEvidence {
 
 /// Execute only controller-claimed work; transport loss remains unknown.
 pub trait WorkExecution: WorkEvidence {
+    /// Use the exact protected source and original slot gate for a saved freeze.
+    /// # Errors
+    /// Unknown or unsupported physical work remains owned by the original Unload.
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        _slot: &HostSlotContext,
+        _request: &crate::capture::BranchFreezeRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _observe_only: bool,
+    ) -> Result<crate::capture::BranchFreezeReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
     /// Continue only the same original VM under the exact saved end fact and
     /// confirmed original dispatch. The provider must match the whole action
     /// and work digest, recheck the same PID/boot, policies and authorization,

@@ -330,6 +330,32 @@ impl WorkEvidence for NodeHost {
     type Evidence = HostObservation;
 }
 impl WorkExecution for NodeHost {
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        slot: &HostSlotContext,
+        request: &sandproof_controller_service::capture::BranchFreezeRequest,
+        source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        observe_only: bool,
+    ) -> Result<sandproof_controller_service::capture::BranchFreezeReceipt, ApplicationError> {
+        self.worker
+            .lifecycle_branch_freeze(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                slot,
+                request,
+                source,
+                observe_only,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::slot(slot),
+                )
+            })
+    }
+
     fn retire_lifecycle_material(
         &self,
         request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,

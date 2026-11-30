@@ -82,6 +82,11 @@ impl RestoreWorkRequest {
             self.operation,
             self.generation,
         ))?;
+        let bytes = if let Some(freeze) = self.committed.branch_freeze() {
+            serde_json::to_vec(&(bytes, freeze))?
+        } else {
+            bytes
+        };
         Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
     }
 }

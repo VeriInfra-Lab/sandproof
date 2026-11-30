@@ -5,6 +5,7 @@
 //! before a host effect; deserializing these values grants no authority.
 
 use serde::{Deserialize, Serialize};
+mod branch_freeze;
 mod continuation;
 mod launch;
 mod restore;
@@ -12,6 +13,7 @@ mod retirement;
 mod source;
 mod terminated;
 mod work;
+pub use branch_freeze::{BranchFreezeReceipt, BranchFreezeRequest};
 pub use continuation::{
     OriginalContinueExitObservation, OriginalContinuePermit, OriginalContinueWorkRequest,
 };
@@ -89,6 +91,7 @@ pub struct CommittedCaptureExpectation {
     work: FullCaptureWorkRequest,
     manifest_digest: sandproof_protocol::lifecycle::ContentDigest,
     seal_action: sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+    branch_freeze: Option<BranchFreezeReceipt>,
 }
 impl CommittedCaptureExpectation {
     #[cfg(feature = "durable")]
@@ -96,11 +99,13 @@ impl CommittedCaptureExpectation {
         work: FullCaptureWorkRequest,
         manifest_digest: sandproof_protocol::lifecycle::ContentDigest,
         seal_action: sandproof_protocol::WorkAction<sandbox_controller_core::EffectId>,
+        branch_freeze: Option<BranchFreezeReceipt>,
     ) -> Self {
         Self {
             work,
             manifest_digest,
             seal_action,
+            branch_freeze,
         }
     }
     #[must_use]
@@ -116,6 +121,10 @@ impl CommittedCaptureExpectation {
     #[must_use]
     pub const fn manifest_digest(&self) -> &sandproof_protocol::lifecycle::ContentDigest {
         &self.manifest_digest
+    }
+    #[must_use]
+    pub const fn branch_freeze(&self) -> Option<&BranchFreezeReceipt> {
+        self.branch_freeze.as_ref()
     }
 }
 

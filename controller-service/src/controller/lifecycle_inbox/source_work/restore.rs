@@ -52,6 +52,7 @@ fn work(record: &SourceWorkRecord) -> Result<RestoreWorkRequest, JournalError> {
         capture.full.clone(),
         capture.completed.ok_or(JournalError::CorruptStore)?,
         capture.action.clone().ok_or(JournalError::CorruptStore)?,
+        capture.branch_freeze.clone(),
     );
     Ok(RestoreWorkRequest::from_claim(
         claim.intent.clone(),
@@ -549,6 +550,11 @@ impl ControllerJournal {
         validate_record(record, &world)?;
         if work(record)? != *request {
             return Err(JournalError::Conflict);
+        }
+        if record.branch_freeze().is_some() {
+            // Active branch recovery requires the exact original route decision
+            // and target-generation installation before any activation.
+            return Err(JournalError::UnresolvedAction);
         }
         let claim = record.restore.as_ref().ok_or(JournalError::CorruptStore)?;
         let row = world
