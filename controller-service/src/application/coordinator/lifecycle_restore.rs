@@ -54,7 +54,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
         compute: crate::templates::ComputeLimits,
     ) -> Result<bool, ApplicationError> {
-        self.advance_lifecycle_resume(&permit.resume, node, compute, Some(permit))
+        let (context, original) = self.stage_lifecycle_branch_cleanup(permit, node)?;
+        let advanced =
+            self.advance_lifecycle_resume(&permit.resume, node, compute, Some(&original))?;
+        let cleanup = self.drive_lifecycle_branch_cleanup(permit, &context)?;
+        Ok(advanced || cleanup)
     }
 
     fn advance_lifecycle_resume(
@@ -77,12 +81,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let sandbox = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let now_ms = self.clock.now_ms()?;
+            let mut revoke = true;
             if let Some(permit) = permit {
                 let state = inner
                     .journal
                     .lifecycle_work_state(intent, &context)
                     .map_err(map_journal)?;
                 let sandbox = state.local.ok_or(ApplicationError::OutcomeUnknown)?.sandbox;
+                revoke = state.local_operation.is_none();
                 if inner.branch_data_pins.get(&sandbox.0).is_some_and(|pins| {
                     pins.values()
                         .any(|pin| !pin.belongs_to(permit.selection.target_incarnation))
@@ -102,7 +108,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 )
                 .map_err(map_journal)?;
             let local = state.local.ok_or(ApplicationError::OutcomeUnknown)?;
-            inner.revoke_data(local.sandbox);
+            if revoke {
+                inner.revoke_data(local.sandbox);
+            }
             local.sandbox
         };
         self.advance_current_workflow(sandbox)

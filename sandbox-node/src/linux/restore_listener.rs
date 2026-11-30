@@ -2,8 +2,8 @@
 //! permit. A readonly check must see the exact original binding and new probe.
 use super::{NodeResult, WorkAction, core};
 use sandproof_controller_service::{
-    application::branching::BranchSnapshotMember,
-    capture::{BranchInstallEvidence, BranchInstallPlan, RestoreWorkRequest},
+    application::branching::{BranchResumeMemberReceipt, BranchSnapshotMember},
+    capture::{BranchCleanupItem, BranchInstallEvidence, BranchInstallPlan, RestoreWorkRequest},
 };
 use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,25 @@ struct MemberReply {
     proof: MemberProof,
 }
 
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconfirmIdentity {
+    binding: ListenerBinding,
+    roster_sha256: String,
+    original_decision_sha256: String,
+    member: BranchSnapshotMember,
+    installed_outcome_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconfirmReply {
+    version: u16,
+    status: String,
+    cleanup: ReconfirmIdentity,
+    proof: MemberProof,
+}
+
 fn hex(digest: &ContentDigest) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::with_capacity(64);
@@ -97,10 +116,62 @@ fn hex(digest: &ContentDigest) -> String {
 }
 
 impl ListenerBinding {
+    pub(super) fn reconfirm_branch(
+        &self,
+        plan: &BranchInstallPlan,
+        item: &BranchCleanupItem,
+        observe_only: bool,
+        exchange: impl FnOnce(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<BranchResumeMemberReceipt> {
+        if !plan.permit().selection.retained.contains(&item.member)
+            || item.installed_outcome.as_bytes() == &[0; 32]
+        {
+            return Err("branch cleanup is outside the original installation".into());
+        }
+        let cleanup = ReconfirmIdentity {
+            binding: self.clone(),
+            roster_sha256: hex(&plan.permit().frozen_members),
+            original_decision_sha256: hex(&plan.decision_digest()?),
+            member: item.member.clone(),
+            installed_outcome_sha256: hex(&item.installed_outcome),
+        };
+        let operation = if observe_only {
+            "checkpoint_observe_reconfirmed_whole_vm_branch"
+        } else {
+            "checkpoint_reconfirm_restored_whole_vm_branch"
+        };
+        let request = serde_json::to_vec(&serde_json::json!({
+            "operation": operation, "version": 1, "cleanup": &cleanup,
+        }))?;
+        let reply: ReconfirmReply = serde_json::from_slice(&exchange(&request)?)?;
+        if reply.version != 1
+            || reply.status != "cleaned"
+            || reply.cleanup != cleanup
+            || !matches!(
+                reply.proof,
+                MemberProof::Discard {
+                    processes_gone: true,
+                    mounts_released: true,
+                    listener_closed: true,
+                    authorization_revoked: true,
+                }
+            )
+        {
+            return Err("target branch cleanup is not fully confirmed".into());
+        }
+        Ok(BranchResumeMemberReceipt {
+            member: item.member.clone(),
+            durable_outcome: ContentDigest::from_sha256(
+                Sha256::digest(serde_json::to_vec(&reply)?).into(),
+            ),
+        })
+    }
+
     pub(super) fn branch_install(
         &self,
         plan: &BranchInstallPlan,
         observe_only: bool,
+        revoked: &[BranchSnapshotMember],
         mut exchange: impl FnMut(&[u8]) -> NodeResult<Vec<u8>>,
     ) -> NodeResult<BranchInstallEvidence> {
         let decision = plan.decision_digest()?;
@@ -110,6 +181,9 @@ impl ListenerBinding {
             discard: Vec::new(),
         };
         for target in plan.targets() {
+            if observe_only && revoked.contains(target.member) {
+                continue;
+            }
             let restore = MemberIdentity {
                 binding: self.clone(),
                 roster_sha256: hex(&plan.permit().frozen_members),
@@ -257,8 +331,7 @@ impl ListenerBinding {
 mod tests {
     use super::*;
 
-    #[test]
-    fn restored_branches_require_exact_member_proof_and_never_send_tokens_on_observe() {
+    fn branch_install_fixture() -> (ListenerBinding, BranchInstallPlan) {
         let binding: ListenerBinding = serde_json::from_value(serde_json::json!({
             "operation_id": "op-test-1", "work_sha256": "work", "manifest_sha256": "manifest",
             "previous": {"runtime_id": "vm-old", "generation": 1},
@@ -298,6 +371,12 @@ mod tests {
             },
             "tokens":[&token]
         })).unwrap();
+        (binding, plan)
+    }
+
+    #[test]
+    fn restored_branches_require_exact_member_proof_and_never_send_tokens_on_observe() {
+        let (binding, plan) = branch_install_fixture();
         let exchange = |read_only: bool, valid: bool| {
             move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
                 let received: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -327,16 +406,66 @@ mod tests {
             }
         };
         let written = binding
-            .branch_install(&plan, false, exchange(false, true))
+            .branch_install(&plan, false, &[], exchange(false, true))
             .unwrap();
         let observed = binding
-            .branch_install(&plan, true, exchange(true, true))
+            .branch_install(&plan, true, &[], exchange(true, true))
             .unwrap();
         assert_eq!(written, observed);
         assert!(observed.matches(&plan).unwrap());
         assert!(
             binding
-                .branch_install(&plan, true, exchange(true, false))
+                .branch_install(&plan, true, &[], exchange(true, false))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reconfirm_branch_requires_exact_target_and_complete_absence_without_credentials() {
+        let (binding, plan) = branch_install_fixture();
+        let item = BranchCleanupItem {
+            member: plan.permit().selection.retained[0].clone(),
+            installed_outcome: ContentDigest::from_sha256([12; 32]),
+        };
+        let exchange = |operation: &'static str, closed: bool, wrong_target: bool| {
+            move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
+                let request: serde_json::Value = serde_json::from_slice(bytes)?;
+                assert_eq!(request["operation"], operation);
+                assert!(request.get("token").is_none());
+                let mut cleanup = request["cleanup"].clone();
+                assert_eq!(cleanup["installed_outcome_sha256"], "0c".repeat(32));
+                assert!(cleanup.get("credential_sha256").is_none());
+                if wrong_target {
+                    cleanup["binding"]["runtime"]["generation"] = 1.into();
+                }
+                Ok(serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "status": "cleaned", "cleanup": cleanup,
+                    "proof": {
+                        "kind":"discard", "processes_gone":true, "mounts_released":true,
+                        "listener_closed":closed, "authorization_revoked":true
+                    }
+                }))?)
+            }
+        };
+        let observed = "checkpoint_observe_reconfirmed_whole_vm_branch";
+        let dispatched = "checkpoint_reconfirm_restored_whole_vm_branch";
+        let first = binding
+            .reconfirm_branch(&plan, &item, false, exchange(dispatched, true, false))
+            .unwrap();
+        assert_eq!(
+            first,
+            binding
+                .reconfirm_branch(&plan, &item, true, exchange(observed, true, false))
+                .unwrap()
+        );
+        assert!(
+            binding
+                .reconfirm_branch(&plan, &item, true, exchange(observed, false, false))
+                .is_err()
+        );
+        assert!(
+            binding
+                .reconfirm_branch(&plan, &item, true, exchange(observed, true, true))
                 .is_err()
         );
     }

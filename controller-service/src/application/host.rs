@@ -16,6 +16,16 @@ pub trait WorkEvidence {
 
 /// Execute only controller-claimed work; transport loss remains unknown.
 pub trait WorkExecution: WorkEvidence {
+    /// Reconfirm exact revoked members on the already activated target.
+    /// # Errors
+    /// Unverifiable transport, process, gate or guest cleanup retains the work.
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        _work: &crate::capture::BranchCleanupWork,
+    ) -> Result<Vec<super::branching::BranchResumeMemberReceipt>, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
     /// Use the exact protected source and original slot gate for a saved freeze.
     /// # Errors
     /// Unknown or unsupported physical work remains owned by the original Unload.

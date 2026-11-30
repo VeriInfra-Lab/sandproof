@@ -524,6 +524,52 @@ pub(super) fn install_restored_branches(
     Ok(())
 }
 
+pub(super) fn close_restored_members(
+    tx: &WorldTransaction<'_>,
+    members: &[BranchSnapshotMember],
+    node: &NodeIdentity,
+    (sandbox, owner, generation, vm): (
+        core::SandboxId,
+        core::TenantId,
+        core::Generation,
+        core::VmId,
+    ),
+    incarnation: IncarnationId,
+    confirm: bool,
+) -> Result<(), JournalError> {
+    if members.is_empty() {
+        return Ok(());
+    }
+    let limits = read_limits(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    for member in members {
+        let mut row =
+            read_record(tx, &member.selector.operation, limits)?.ok_or(JournalError::Conflict)?;
+        let mut expected = member.selector.batch.clone();
+        expected.incarnation = incarnation;
+        let parent = HostBranchParent {
+            node: node.clone(),
+            sandbox,
+            owner,
+            vm,
+            generation,
+        };
+        if row.parent != parent
+            || row.key.batch != expected
+            || row.targets[row.branch_index(&member.selector.branch)?] != member.target
+        {
+            return Err(JournalError::Conflict);
+        }
+        let scope = Some(&member.selector.branch);
+        row.close(if confirm {
+            HostBranchClose::ConfirmGone(scope)
+        } else {
+            HostBranchClose::Begin(scope)
+        })?;
+        save(tx, &row, limits, false)?;
+    }
+    Ok(())
+}
+
 fn check_room(
     connection: &Connection,
     parent: &HostBranchParent,

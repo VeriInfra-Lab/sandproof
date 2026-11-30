@@ -15,6 +15,7 @@ use sandproof_protocol::{
     lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation},
 };
 use serde::{Deserialize, Serialize};
+mod branch_cleanup;
 mod continued_exit;
 mod exit;
 
@@ -35,6 +36,8 @@ pub(super) struct RestoreClaim {
     branch_installed: Option<BranchInstallEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch_receipt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_cleanup: Option<Box<branch_cleanup::Reconfirmation>>,
 }
 
 /// The material transaction closes the original use before any unlink.
@@ -74,7 +77,8 @@ fn work(record: &SourceWorkRecord) -> Result<RestoreWorkRequest, JournalError> {
         claim.local.operation,
         claim.generation,
         claim.branch_install.clone(),
-    ))
+    )
+    .with_branch_revocations(claim.branch_revocations()))
 }
 
 pub(super) fn validate_record(
@@ -88,6 +92,7 @@ pub(super) fn validate_record(
         return Err(JournalError::CorruptStore);
     }
     let capture = record.capture.as_ref().ok_or(JournalError::CorruptStore)?;
+    branch_cleanup::validate(claim)?;
     match (
         &capture.branch_freeze,
         &claim.branch_install,
@@ -232,6 +237,7 @@ pub(in crate::controller) fn save_branch_install<E: crate::HostEvidence>(
                 (sandbox, claim.local.owner, generation, vm),
             )?;
             claim.branch_installed = Some(observed.clone());
+            branch_cleanup::fence_revocations(tx, claim)?;
             codec::save(tx, &sources, sources.max_sessions)
         }
         _ => Err(JournalError::InvalidHostEvidence),
@@ -492,15 +498,7 @@ impl ControllerJournal {
         };
         validate_record(record, &world)?;
         let claim = record.restore.as_mut().ok_or(JournalError::CorruptStore)?;
-        if claim
-            .branch_install
-            .as_deref()
-            .map(BranchInstallPlan::permit)
-            != Some(permit)
-        {
-            return Err(JournalError::Conflict);
-        }
-        let Some(installed) = claim.branch_installed.clone() else {
+        let Some(installed) = claim.branch_result(permit)? else {
             return Ok(None);
         };
         if let Some(saved) = claim.branch_receipt_at_ms {
@@ -670,6 +668,7 @@ impl ControllerJournal {
             branch_install: install,
             branch_installed: None,
             branch_receipt_at_ms: None,
+            branch_cleanup: None,
         });
         // The original core profile gate reads this exact saved claim inside
         // this transaction before accepting Resume. Neither write is visible

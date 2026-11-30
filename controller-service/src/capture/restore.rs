@@ -4,6 +4,7 @@ use super::{
     BranchInstallPlan, CommittedCaptureExpectation, SourceObservationRequirement,
     SourceProcessIdentity,
 };
+use crate::application::branching::BranchSnapshotMember;
 use sandbox_controller_core::{EffectId, Generation, OperationId};
 use sandproof_protocol::{
     WorkAction,
@@ -31,6 +32,7 @@ pub struct RestoreWorkRequest {
     operation: OperationId,
     generation: Generation,
     branch_install: Option<Box<BranchInstallPlan>>,
+    branch_revoked: Vec<BranchSnapshotMember>,
 }
 
 impl RestoreWorkRequest {
@@ -50,6 +52,7 @@ impl RestoreWorkRequest {
             operation,
             generation,
             branch_install,
+            branch_revoked: Vec::new(),
         }
     }
 
@@ -76,6 +79,15 @@ impl RestoreWorkRequest {
     #[must_use]
     pub fn branch_install(&self) -> Option<&BranchInstallPlan> {
         self.branch_install.as_deref()
+    }
+    #[cfg(feature = "durable")]
+    pub(crate) fn with_branch_revocations(mut self, members: Vec<BranchSnapshotMember>) -> Self {
+        self.branch_revoked = members;
+        self
+    }
+    #[must_use]
+    pub fn branch_revocations(&self) -> &[BranchSnapshotMember] {
+        &self.branch_revoked
     }
 
     /// Bind every original source and target field without manufacturing a

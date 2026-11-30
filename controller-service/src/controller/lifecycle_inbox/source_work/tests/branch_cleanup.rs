@@ -1,0 +1,301 @@
+use super::*;
+use crate::application::branching::{
+    BranchAccessIdentity, BranchBatchIdentity, BranchResumeMemberReceipt, BranchResumePermit,
+    BranchResumeSelection, BranchTarget,
+};
+use crate::application::{HostBranchBatchKey, HostBranchClose, HostBranchLimits};
+use crate::capture::{BranchFreezeReceipt, BranchInstallEvidence};
+use sandproof_protocol::{
+    ResourceEvidence, WorkOutcome, WorkReceipt, lifecycle::LifecycleAccessIdentity,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct InstalledEvidence {
+    #[serde(flatten)]
+    original: FullEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branches: Option<BranchInstallEvidence>,
+}
+
+impl ResourceEvidence for InstalledEvidence {
+    fn resource(&self) -> &sandproof_protocol::ResourceRef {
+        self.original.resource()
+    }
+}
+
+impl HostEvidence for InstalledEvidence {
+    fn validates(&self, command: &core::Command) -> bool {
+        self.original.validates(command)
+    }
+    fn installed_branches(&self, command: &core::Command) -> Option<&BranchInstallEvidence> {
+        self.validates(command)
+            .then_some(self.branches.as_ref())
+            .flatten()
+    }
+    fn source_process_identity(
+        &self,
+        command: &core::Command,
+        resource: &sandproof_protocol::ResourceRef,
+    ) -> Option<SourceProcessIdentity> {
+        self.original.source_process_identity(command, resource)
+    }
+}
+
+fn access(intent: &AcceptedLifecycleIntent, incarnation: IncarnationId) -> LifecycleAccessIdentity {
+    let binding = &intent.request.binding;
+    LifecycleAccessIdentity {
+        protocol_version: binding.protocol_version,
+        center: intent.center.clone(),
+        node: binding.node.clone(),
+        session: binding.session.clone(),
+        operation: binding.key.clone(),
+        accepted_version: intent.accepted_version,
+        incarnation,
+    }
+}
+
+fn active_fixture(path: &Path) -> (ControllerJournal, BranchResumePermit, HostBranchBatchKey) {
+    let (mut journal, _) = running_source(path);
+    let context = v3::context();
+    let parent = access(&v3::request(), IncarnationId::try_from(101).unwrap());
+    let mut operation = parent.operation.clone();
+    operation.sequence = 20.try_into().unwrap();
+    let key = HostBranchBatchKey {
+        operation,
+        batch: BranchBatchIdentity {
+            parent: parent.session.clone(),
+            incarnation: parent.incarnation,
+            checkpoint: "checkpoint".try_into().unwrap(),
+            batch: "batch".try_into().unwrap(),
+        },
+    };
+    let targets = [("a", 31_000), ("b", 31_001)].map(|(sandbox, port)| BranchTarget {
+        sandbox: sandbox.try_into().unwrap(),
+        port: port.try_into().unwrap(),
+    });
+    journal
+        .configure_host_branching(HostBranchLimits {
+            max_batches: 2,
+            max_branches_per_vm: 2,
+        })
+        .unwrap();
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &targets, 10)
+        .unwrap();
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &targets, 10)
+        .unwrap();
+    let old = journal
+        .current_branch_parent(&parent, &context, 10)
+        .unwrap();
+    let roster = crate::controller::branching::observe_branch_snapshot(
+        &journal.journal.connection,
+        &unload(),
+        old.sandbox(),
+        old.vm(),
+        old.generation(),
+    )
+    .unwrap();
+    journal
+        .record_lifecycle_with_roster(&unload(), &context, Some(&roster), &mut NeverCrash)
+        .unwrap();
+    let source = observed_for_full(&mut journal);
+    let full = full_request(&source);
+    let (freeze, _) = journal
+        .prepare_lifecycle_branch_freeze::<Evidence>(
+            &source.work,
+            &context,
+            (&full, &roster),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    let freeze: BranchFreezeReceipt = serde_json::from_value(serde_json::json!({
+        "version":1, "status":"frozen", "freeze":freeze,
+    }))
+    .unwrap();
+    let accepted = journal
+        .admit_lifecycle_frozen_full_capture::<Evidence>(
+            &source.work,
+            &context,
+            (&full, None, Some(&freeze)),
+            10,
+            &mut NeverCrash,
+        )
+        .unwrap();
+    finish_full_component(&mut journal, &accepted);
+    let slot = journal.host_slot_context(old.sandbox()).unwrap().unwrap();
+    journal
+        .release_host_slot(slot, |_| Ok(()), &mut NeverCrash)
+        .unwrap();
+    let resume = record_real_resume(&mut journal);
+    let permit = BranchResumePermit {
+        resume,
+        frozen_members: roster.digest().unwrap(),
+        selection: BranchResumeSelection {
+            target_incarnation: 102.try_into().unwrap(),
+            retained: roster.members().to_vec(),
+            discard: vec![],
+        },
+    };
+    journal
+        .admit_lifecycle_resume_with_branches(
+            &permit.resume,
+            &context,
+            10,
+            (v3::limits(), v3::fixture::compute()),
+            Some(&permit),
+            &mut NeverCrash,
+        )
+        .unwrap();
+    journal
+        .register_data_credential(old.sandbox(), 2, [99; 32], &mut NeverCrash)
+        .unwrap();
+    (journal, permit, key)
+}
+
+#[test]
+fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, original, mut key) = active_fixture(&path);
+    let context = v3::context();
+    let sandbox = journal
+        .lifecycle_work_state(&original.resume, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let action = claim_restore_action(&mut journal, sandbox, |command| {
+        matches!(command, core::Command::ActivateVm { .. })
+    });
+    let install = journal
+        .lifecycle_restore_work(&original.resume, &context)
+        .unwrap();
+    let original_installed = BranchInstallEvidence {
+        decision: install.branch_install().unwrap().decision_digest().unwrap(),
+        retained: vec![
+            ContentDigest::from_sha256([7; 32]),
+            ContentDigest::from_sha256([8; 32]),
+        ],
+        discard: vec![],
+    };
+    let mut revised = original.clone();
+    let revoked = revised.selection.retained.remove(0);
+    revised.selection.discard.push(revoked.clone());
+    journal.stage_branch_cleanup(&revised, &context).unwrap();
+    assert!(
+        journal
+            .branch_cleanup_work(&revised, &context)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        journal
+            .lifecycle_branch_install_result(&original, &context, 10)
+            .is_err()
+    );
+    drop(journal);
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let evidence =
+        |action: &sandproof_protocol::WorkAction<core::EffectId>, branches| InstalledEvidence {
+            original: FullEvidence {
+                resource: action.identity.resource.clone(),
+                command: action.command.command().clone(),
+            },
+            branches,
+        };
+    journal
+        .complete(
+            &WorkReceipt {
+                identity: action.identity.clone(),
+                outcome: WorkOutcome::ObservedSuccess(evidence(
+                    &action,
+                    Some(original_installed.clone()),
+                )),
+            },
+            &mut NeverCrash,
+        )
+        .unwrap();
+    finish_restored_component_with(&mut journal, sandbox, |action| evidence(action, None));
+    let work = journal
+        .branch_cleanup_work(&revised, &context)
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.action(), &action);
+    assert_eq!(
+        work.restore().binding_digest().unwrap(),
+        install.binding_digest().unwrap()
+    );
+    assert_eq!(work.items().len(), 1);
+    assert_eq!(work.items()[0].member, revoked);
+    assert_eq!(
+        work.items()[0].installed_outcome,
+        original_installed.retained[0]
+    );
+    let parent = access(&original.resume, revised.selection.target_incarnation);
+    key.batch.incarnation = parent.incarnation;
+    let route = |journal: &ControllerJournal,
+                 member: &crate::application::branching::BranchSnapshotMember| {
+        let mut selector = member.selector.clone();
+        selector.batch.incarnation = parent.incarnation;
+        journal.host_branch_data_route(
+            &BranchAccessIdentity {
+                parent: parent.clone(),
+                selector,
+            },
+            &context,
+            sandproof_protocol::DataKind::Exec,
+            10,
+        )
+    };
+    assert!(route(&journal, &revoked).is_err());
+    let before = route(&journal, &revised.selection.retained[0]).unwrap();
+    // An independently completed normal close cannot invalidate or re-open
+    // the cleanup obligation. The guest still owes exact absence evidence.
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &key,
+            10,
+            HostBranchClose::ConfirmGone(Some(&revoked.target.sandbox)),
+        )
+        .unwrap();
+    assert!(
+        journal
+            .lifecycle_branch_install_result(&revised, &context, 10)
+            .unwrap()
+            .is_none()
+    );
+    let reply = vec![BranchResumeMemberReceipt {
+        member: revoked.clone(),
+        durable_outcome: ContentDigest::from_sha256([9; 32]),
+    }];
+    journal
+        .finish_branch_cleanup(&revised, &context, &work, reply.clone())
+        .unwrap();
+    journal
+        .finish_branch_cleanup(&revised, &context, &work, reply)
+        .unwrap();
+    assert!(
+        journal
+            .branch_cleanup_work(&revised, &context)
+            .unwrap()
+            .is_none()
+    );
+    let (updated, _) = journal
+        .lifecycle_branch_install_result(&revised, &context, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.retained, original_installed.retained[1..]);
+    assert_eq!(updated.discard, vec![ContentDigest::from_sha256([9; 32])]);
+    let after = route(&journal, &revised.selection.retained[0]).unwrap();
+    assert_eq!(
+        (before.parent(), before.token()),
+        (after.parent(), after.token())
+    );
+    assert!(journal.stage_branch_cleanup(&original, &context).is_err());
+    assert!(route(&journal, &revoked).is_err());
+}

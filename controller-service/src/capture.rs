@@ -5,6 +5,7 @@
 //! before a host effect; deserializing these values grants no authority.
 
 use serde::{Deserialize, Serialize};
+mod branch_cleanup;
 mod branch_freeze;
 mod branch_install;
 mod continuation;
@@ -14,6 +15,7 @@ mod retirement;
 mod source;
 mod terminated;
 mod work;
+pub use branch_cleanup::{BranchCleanupItem, BranchCleanupWork};
 pub use branch_freeze::{BranchFreezeReceipt, BranchFreezeRequest};
 pub use branch_install::{BranchInstallEvidence, BranchInstallPlan, BranchInstallTarget};
 pub use continuation::{

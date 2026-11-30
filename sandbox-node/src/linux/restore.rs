@@ -269,12 +269,99 @@ fn bind_restored_listener(
     };
     listener.bind(exchange)?;
     if let Some(plan) = context.work.branch_install() {
-        listener.branch_install(plan, false, exchange)?;
+        listener.branch_install(plan, false, &[], exchange)?;
     }
     Ok(())
 }
 
 impl LinuxWorker {
+    pub(crate) fn reconfirm_restore_branch_cleanup(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        profile: &ProtectedCaptureProfile,
+        cleanup: &sandproof_controller_service::capture::BranchCleanupWork,
+    ) -> NodeResult<
+        Vec<sandproof_controller_service::application::branching::BranchResumeMemberReceipt>,
+    > {
+        let action = cleanup.action();
+        let work = cleanup.restore();
+        self.validate_action(action)?;
+        let (sandbox, epoch, generation, vm) = scope(action, work, &self.config.namespace, None)?;
+        self.require_fence(sandbox, epoch, false)?;
+        super::capture::require_source_binding(&work.committed().work().pause, work.source())?;
+        profile.require_original_source(work.source())?;
+        provider.observe_original(
+            &work.source().node,
+            &work.source().host_bootstrap,
+            self.host_bootstrap_inputs(),
+        )?;
+        let position = self.physical_slot_for_vm(vm)?;
+        let slot = self.runtime_host_slot(position, vm)?;
+        // A target branch is already fenced in SQL. A shared control gate
+        // keeps sibling streams running while protecting the target process.
+        let _gate = slot.helper_gate.try_acquire_shared(Some(&slot))?;
+        let secret = self.secret(sandbox, generation)?;
+        self.require_hot_fanout_pin(&secret)?
+            .ok_or("missing protected restore branch listener")?;
+        let runtime = self.runtime(sandbox, vm)?;
+        let name = self.vm_name(vm);
+        let digest = work.binding_digest()?;
+        let manifest = *work.committed().manifest_digest().as_bytes();
+        let observe = || runtime.observe_loaded_snapshot(&name, manifest, *digest.as_bytes());
+        let original = observe()?;
+        if original.state != LoadedSnapshotState::Running {
+            return Err("branch cleanup requires the original running target".into());
+        }
+        let plan = work
+            .branch_install()
+            .ok_or("branch cleanup has no original installation")?;
+        let listener = ListenerBinding::for_restore(work, action, &digest)?;
+        let exchange = |request: &[u8]| {
+            runtime
+                .exchange_hot_fanout_control(
+                    &name,
+                    &original.process,
+                    request,
+                    std::time::Duration::from_secs(8),
+                )
+                .map_err(Into::into)
+        };
+        listener.observe(exchange)?;
+        let mut receipts = Vec::with_capacity(cleanup.items().len());
+        for item in cleanup.items() {
+            if !slot
+                .helper_gate
+                .branch_route_drained(&slot, item.member.target.port)?
+            {
+                return Err("revoked branch relay has not drained".into());
+            }
+            let observed = match listener.reconfirm_branch(plan, item, true, exchange) {
+                Ok(receipt) => receipt,
+                Err(_) => {
+                    let effected = listener.reconfirm_branch(plan, item, false, exchange)?;
+                    let observed = listener.reconfirm_branch(plan, item, true, exchange)?;
+                    if observed != effected {
+                        return Err("branch cleanup evidence changed on readback".into());
+                    }
+                    observed
+                }
+            };
+            receipts.push(observed);
+        }
+        listener.observe(exchange)?;
+        if observe()? != original || self.secret(sandbox, generation)? != secret {
+            return Err("branch cleanup target changed during exchange".into());
+        }
+        self.require_fence(sandbox, epoch, false)?;
+        self.validate_action(action)?;
+        provider.observe_original(
+            &work.source().node,
+            &work.source().host_bootstrap,
+            self.host_bootstrap_inputs(),
+        )?;
+        Ok(receipts)
+    }
+
     pub(crate) fn observe_restore_exit(
         &self,
         provider: &ProtectedHostEpochSource,
@@ -599,12 +686,17 @@ impl LinuxWorker {
             confirm()?;
         }
         let installed = if let (Some(listener), Some(plan)) = (&listener, branch_install) {
-            let evidence = listener.branch_install(plan, true, |request| {
-                context
-                    .runtime
-                    .query_checkpoint_control(&context.name, &after.process, request)
-                    .map_err(Into::into)
-            })?;
+            let evidence = listener.branch_install(
+                plan,
+                true,
+                context.work.branch_revocations(),
+                |request| {
+                    context
+                        .runtime
+                        .query_checkpoint_control(&context.name, &after.process, request)
+                        .map_err(Into::into)
+                },
+            )?;
             if confirm()? != after {
                 return Err("restore candidate changed during branch proof".into());
             }

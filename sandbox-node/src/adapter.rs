@@ -330,6 +330,32 @@ impl WorkEvidence for NodeHost {
     type Evidence = HostObservation;
 }
 impl WorkExecution for NodeHost {
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        work: &sandproof_controller_service::capture::BranchCleanupWork,
+    ) -> Result<
+        Vec<sandproof_controller_service::application::branching::BranchResumeMemberReceipt>,
+        ApplicationError,
+    > {
+        self.worker
+            .reconfirm_restore_branch_cleanup(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                self.capture_profile
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                work,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::action(work.action()),
+                )
+            })
+    }
+
     fn exchange_lifecycle_branch_freeze(
         &self,
         slot: &HostSlotContext,
