@@ -638,3 +638,223 @@ fn assert_reused_parent_pid_refused(fixture: &Fixture, key: &HostBranchBatchKey)
         Err(ApplicationError::OutcomeUnknown),
     );
 }
+
+#[cfg(unix)]
+fn checkpoint_stream_plan(
+    parent: &sandproof_protocol::lifecycle::LifecycleAccessIdentity,
+    operation: sandproof_protocol::lifecycle::OperationKey,
+) -> sandproof_controller_service::HostCheckpointMaterialPlan {
+    use sandproof_controller_service::{
+        CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialSource,
+        CheckpointMaterialTarget, HostCheckpointMaterialPlan,
+    };
+    use sandproof_protocol::lifecycle::ContentDigest;
+    use std::num::NonZeroU64;
+    let digest = ContentDigest::from_sha256([
+        45, 113, 22, 66, 183, 38, 176, 68, 1, 98, 124, 169, 251, 172, 50, 245, 200, 83, 15, 177,
+        144, 60, 196, 219, 2, 37, 135, 23, 146, 26, 72, 129,
+    ]);
+    HostCheckpointMaterialPlan {
+        operation,
+        accepted_request: b"authenticated capture fixture".to_vec(),
+        checkpoint: "checkpoint".try_into().unwrap(),
+        source: CheckpointMaterialSource {
+            node: parent.node.clone(),
+            session: parent.session.clone(),
+            target: CheckpointMaterialTarget::Root,
+            incarnation: parent.incarnation,
+            generation: NonZeroU64::MIN,
+            capture: 1_u64.try_into().unwrap(),
+            writer: "original-worker".try_into().unwrap(),
+        },
+        template_revision: "template".try_into().unwrap(),
+        template: digest,
+        scope: "workspace".try_into().unwrap(),
+        tool: digest,
+        logical_parent: None,
+        physical_parents: vec![],
+        files: [
+            ("image", CheckpointMaterialKind::ProcessImage),
+            ("layer", CheckpointMaterialKind::FileLayer),
+        ]
+        .into_iter()
+        .map(|(name, kind)| CheckpointMaterialFile {
+            name: name.try_into().unwrap(),
+            kind,
+            bytes: NonZeroU64::MIN,
+            sha256: digest,
+        })
+        .collect(),
+    }
+}
+
+#[cfg(unix)]
+fn checkpoint_export_fixture(
+    plan: sandproof_controller_service::HostCheckpointMaterialPlan,
+) -> impl FnMut(
+    usize,
+    &sandproof_controller_service::CheckpointMaterialFile,
+) -> Result<std::io::Cursor<[u8; 1]>, sandproof_controller_service::JournalError> {
+    use sandproof_host_service::checkpoint_material::{export_guest_request, verify_guest_export};
+    let session = plan.source.session.as_protocol_id();
+    let capture = json!({
+        "kind": "capture", "checkpoint_id": plan.checkpoint,
+        "operation_id": plan.source.writer, "scope": plan.scope,
+        "runtime_id": "exact-vm", "generation": 3, "max_material_bytes": 2,
+        "target": {"session_id": session, "kind": "session", "target_id": session,
+            "generation": plan.source.generation},
+    });
+    move |ordinal, file| {
+        let request: Value =
+            serde_json::from_slice(&export_guest_request(&plan, &capture, ordinal)?)?;
+        assert_eq!(request["operation"], "checkpoint_material_read");
+        assert_eq!(request["ordinal"], ordinal);
+        let wrong = json!({"status":"stream","plan":capture,"ordinal":ordinal+1,"file":file});
+        assert!(
+            verify_guest_export(&serde_json::to_vec(&wrong)?, &capture, ordinal, file).is_err()
+        );
+        let correct = json!({"status":"stream","plan":capture,"ordinal":ordinal,"file":file});
+        verify_guest_export(&serde_json::to_vec(&correct)?, &capture, ordinal, file)?;
+        Ok(std::io::Cursor::new(*b"x"))
+    }
+}
+
+#[cfg(unix)]
+fn checkpoint_import_fixture(
+    materials: &mut [sandproof_controller_service::CheckpointReadMaterial],
+) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+    use sandproof_host_service::checkpoint_material::{import_guest_request, verify_guest_import};
+    use std::fmt::Write as _;
+    let mut digest = String::new();
+    for byte in materials[0].plan().manifest_sha256()?.as_bytes() {
+        write!(digest, "{byte:02x}").unwrap();
+    }
+    let prepare = json!({"kind": "prepare", "checkpoint_id": "checkpoint", "scope": "workspace", "material_sha256": digest});
+    let command: Value = serde_json::from_slice(&import_guest_request(&materials[0], &prepare)?)?;
+    assert_eq!(
+        command["original_operation"],
+        json!(materials[0].plan().operation)
+    );
+    assert_eq!(
+        command["original_source"],
+        json!(materials[0].plan().source)
+    );
+    let mut bytes = Vec::new();
+    materials[0].write_import_payload(&mut bytes)?;
+    verify_guest_import(
+        &serde_json::to_vec(&json!({"status": "imported", "plan": prepare}))?,
+        &prepare,
+    )?;
+    let (header, rest) = bytes.split_at(4);
+    let manifest_len = u32::from_be_bytes(header.try_into().unwrap()) as usize;
+    let (manifest, files) = rest.split_at(manifest_len);
+    assert_eq!(
+        serde_json::from_slice::<Value>(manifest)?,
+        json!(materials[0].plan())
+    );
+    Ok(files.to_vec())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
+    use sandproof_controller_service::{
+        CheckpointMaterialBinding, CheckpointMaterialWork, HostCheckpointMaterialLimits,
+        HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    };
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = Fixture::new().await;
+    let material = fixture.dir.path().canonicalize().unwrap().join("material");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&material)
+        .unwrap();
+    fixture
+        .app
+        .configure_checkpoint_materials(
+            &material,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 2,
+                max_bytes: 1024,
+            },
+        )
+        .unwrap();
+    let parent = &fixture.request.parent;
+    let mut operation = fixture.request.operation;
+    operation.sequence = 15_u64.try_into().unwrap();
+    let plan = checkpoint_stream_plan(parent, operation.clone());
+    let mut stale = plan.clone();
+    stale.source.incarnation = parent.incarnation.checked_next().unwrap();
+    assert!(matches!(
+        fixture
+            .lifecycle
+            .reserve_checkpoint_materials(
+                fixture.context.clone(),
+                parent.clone(),
+                material.clone(),
+                stale
+            )
+            .await,
+        Err(ApplicationError::Conflict),
+    ));
+    assert_eq!(
+        fixture
+            .lifecycle
+            .reserve_checkpoint_materials(
+                fixture.context.clone(),
+                parent.clone(),
+                material.clone(),
+                plan.clone()
+            )
+            .await
+            .unwrap(),
+        HostCheckpointMaterialReservation::Accepted,
+    );
+    let receipt = fixture
+        .lifecycle
+        .receive_checkpoint_materials(
+            fixture.context.clone(),
+            parent.clone(),
+            material.clone(),
+            plan.clone(),
+            checkpoint_export_fixture(plan.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .lifecycle
+            .reconcile_checkpoint_materials(fixture.context.clone(), material.clone(), plan)
+            .await
+            .unwrap(),
+        Some(HostCheckpointMaterialStatus::Adopted(Box::new(
+            receipt.clone()
+        ))),
+    );
+    operation.sequence = 16_u64.try_into().unwrap();
+    let read = CheckpointMaterialWork {
+        operation,
+        node: parent.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: receipt.checkpoint.clone(),
+            manifest: receipt.manifest_sha256,
+            adoption: receipt.digest().unwrap(),
+        },
+    };
+    let bytes = fixture
+        .lifecycle
+        .with_checkpoint_reader(
+            fixture.context.clone(),
+            material.clone(),
+            read.clone(),
+            checkpoint_import_fixture,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"xx");
+    fixture
+        .lifecycle
+        .finish_checkpoint_reader(fixture.context, material, read)
+        .await
+        .unwrap();
+}
