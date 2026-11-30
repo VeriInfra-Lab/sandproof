@@ -329,6 +329,7 @@ def exercise(runtime, deadline, report):
     store = Stores(dict(create=accepted, database=host['native']['database'], node=node,
                         redis=runtime.services.center_config['redis']), deadline)
     [redis_observation['record']] = store.matching(key)
+    redis_observation['authority'] = store.last_read
     bundle = dict(kind='gate-a-public-saved-b-v1', candidate=report['identity']['candidate']['candidate'],
         source=dict(execution=expected['execution'], sdk=b,
                     sdk_after_save=workload_witness(workload.observe(client.sdk()), 12), physical=physical),
