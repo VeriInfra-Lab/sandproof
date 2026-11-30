@@ -23,6 +23,14 @@ fn running(
     fixture: &Engine,
     proxy: &reply_loss::ReplyLoss,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
+    running_with_execution_limit(fixture, proxy, 2)
+}
+
+fn running_with_execution_limit(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    limit: u16,
+) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
     let mut state = envelope();
     state.metadata = state
         .metadata
@@ -30,7 +38,7 @@ fn running(
             CheckpointLimits {
                 max_operations: 8,
                 max_storage_bytes_per_owner: 100,
-                max_executions_per_owner: 2,
+                max_executions_per_owner: limit,
                 default_retention_ms: 3000,
                 max_retention_ms: 4000,
                 result_retention_ms: 2000,

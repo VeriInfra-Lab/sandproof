@@ -26,7 +26,7 @@ fn queued_restore(
     sandproof_protocol::internal::NodeIdentity,
     OperationKey,
 ) {
-    let (authority, _, owner, expected) = running(fixture, proxy);
+    let (authority, _, owner, expected) = running_with_execution_limit(fixture, proxy, 1);
     let (request, proposal, checkpoint) = save(&expected, 1, "save-b");
     let saved = authority
         .accept_checkpoint_operation(&owner, &request, proposal, NOW)
