@@ -422,6 +422,9 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
 #[test]
 fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
     use sandproof_controller_service::application::ConnectCommand;
+    use sandproof_controller_service::application::branching::{
+        BranchControlAction, BranchControlReply, BranchControlStatus,
+    };
 
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
@@ -487,10 +490,65 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
     authority
         .observe_historical_fork(&plan.host, &plan, &activated(&plan), NOW)
         .unwrap();
-    let sdk = connect(targets[0].sandbox.as_str()).unwrap();
-    assert_eq!(sdk.sandbox_id, targets[0].sandbox.as_str());
-    let route = app.resolve_data_route(&sdk.envd_access_token).unwrap();
-    assert_eq!(route.identity.session, carrier_session);
-    assert_eq!(route.branch.unwrap().branch, targets[0].sandbox);
+    let (placement, registered) = authority
+        .checkpoint_fork_routes(&plan.host, &accepted.operation, NOW)
+        .unwrap();
+    assert_eq!(placement.targets, *targets);
+    assert_eq!(registered.len(), targets.len());
+    let sessions: Vec<_> = targets
+        .iter()
+        .map(|target| connect(target.sandbox.as_str()).unwrap())
+        .collect();
+    assert_ne!(sessions[0].envd_access_token, sessions[1].envd_access_token);
+    for ((session, target), registration) in sessions.iter().zip(targets).zip(registered) {
+        assert_eq!(session.sandbox_id, target.sandbox.as_str());
+        assert!(!session.domain.is_empty());
+        assert_eq!(registration.candidate.port, Some(target.port));
+        let route = app.resolve_data_route(&session.envd_access_token).unwrap();
+        assert_eq!(route.identity.session, carrier_session);
+        assert_eq!(route.identity.node, plan.host);
+        assert_eq!(route.branch.unwrap().branch, target.sandbox);
+    }
     assert_eq!(connect(carrier.as_str()), Err(PortError::NotFound));
+    assert_eq!(connect(targets[0].sandbox.as_str()).unwrap(), sessions[0]);
+    app.kill(owner.as_str(), targets[0].sandbox.as_str())
+        .unwrap();
+    assert_eq!(
+        connect(targets[0].sandbox.as_str()),
+        Err(PortError::NotFound)
+    );
+    assert!(matches!(
+        app.resolve_data_route(&sessions[0].envd_access_token),
+        Err(PortError::NotFound)
+    ));
+    assert!(
+        app.resolve_data_route(&sessions[1].envd_access_token)
+            .is_ok()
+    );
+
+    let release = authority
+        .pending_branch_work(NOW)
+        .unwrap()
+        .into_iter()
+        .find(|work| {
+            matches!(&work.action, BranchControlAction::Release { branch: Some(branch) }
+            if branch == &targets[0].sandbox)
+        })
+        .unwrap();
+    assert_eq!(release.targets, *targets);
+    let reply = BranchControlReply {
+        original: release.clone(),
+        status: BranchControlStatus::Released {},
+    };
+    authority
+        .observe_branch_work(&release, &reply, NOW)
+        .unwrap();
+    assert!(matches!(
+        app.resolve_data_route(&sessions[0].envd_access_token),
+        Err(PortError::NotFound)
+    ));
+    assert!(
+        app.resolve_data_route(&sessions[1].envd_access_token)
+            .is_ok()
+    );
 }

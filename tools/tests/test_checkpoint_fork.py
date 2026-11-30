@@ -77,6 +77,29 @@ class HistoricalForkTests(unittest.TestCase):
             })["status"], "discarded")
         self.assertEqual(self.effects.discards, ["branch-history-0", "branch-history-1"])
 
+    def test_prepare_refusal_replays_from_original_journal_and_discards(self):
+        first, second = self.original(0), self.original(1)
+        plan = Plan.parse(second["original"]["plan"])
+        path = self.owner.state / (plan.operation_id + ".json")
+        self.owner._write(path, {"plan": plan.wire(), "phase": "imported"})
+        self.effects.ready = False
+        command = {"operation": "checkpoint_prepare", "version": 1, "plan": plan.wire()}
+        refused = self.fork.dispatch(command)
+        self.assertEqual(refused["status"], "unavailable")
+        self.owner.close()
+        self.owner = CheckpointGuest(self.owner.state, "vm-c", 9, self.effects, max_plans=8)
+        self.addCleanup(self.owner.close)
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.effects.ready = True
+        self.assertEqual(self.fork.dispatch({**command, "operation": "checkpoint_observe"}), refused)
+        self.assertEqual(self.fork.dispatch(command), refused)
+        self.assertEqual(self.effects.executions, [])
+        for original in (first["original"], second["original"]):
+            reply = self.fork.dispatch({"operation": "checkpoint_discard", "version": 1,
+                                        "plan": original["plan"]})
+            self.assertEqual(reply["status"], "discarded")
+
+
 
 class HistoricalRelayTests(unittest.TestCase):
     def test_sdk_relay_preserves_both_streams_and_write_half_close(self):

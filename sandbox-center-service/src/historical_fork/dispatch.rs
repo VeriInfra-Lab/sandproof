@@ -233,7 +233,7 @@ impl HistoricalForkHost for RegisteredHosts {
                 )
             }
             (
-                BranchControlAction::Start {},
+                BranchControlAction::Start {} | BranchControlAction::Observe {},
                 HistoricalPrepareResult::Unavailable { ordinal, receipt },
             ) => HistoricalForkObservation::Failed {
                 ordinal,
