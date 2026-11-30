@@ -146,6 +146,12 @@ pub enum HostCheckpointMaterialStatus {
     Adopted(HostCheckpointAdoption),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostCheckpointMaterialReservation {
+    Accepted,
+    Existing(HostCheckpointMaterialStatus),
+}
+
 fn digest(bytes: &[u8]) -> ContentDigest {
     ContentDigest::from_sha256(Sha256::digest(bytes).into())
 }
@@ -349,11 +355,22 @@ fn registered(
     if found != schemas.len() {
         return Err(JournalError::CorruptStore);
     }
-    connection.query_row(
+    let (root, max_checkpoints, max_bytes): (Vec<u8>, u32, i64) = connection.query_row(
         "SELECT root,max_checkpoints,max_bytes FROM host_checkpoint_material_config WHERE id=1 AND format=1",
         [],
-        |r| Ok(Some((r.get(0)?, HostCheckpointMaterialLimits { max_checkpoints: r.get(1)?, max_bytes: r.get(2)? }))),
-    ).map_err(Into::into)
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let max_bytes = u64::try_from(max_bytes).map_err(|_| JournalError::CorruptStore)?;
+    if max_checkpoints == 0 || max_bytes == 0 {
+        return Err(JournalError::CorruptStore);
+    }
+    Ok(Some((
+        root,
+        HostCheckpointMaterialLimits {
+            max_checkpoints,
+            max_bytes,
+        },
+    )))
 }
 
 fn bound_root(
@@ -429,6 +446,8 @@ impl ControllerJournal {
     }
 
     /// Reserve exact operation and dependency identities before receiving bytes.
+    /// An existing reservation follows the original work. It does not admit
+    /// another worker, including when the initial commit result was unknown.
     ///
     /// # Errors
     /// Refuses changed replay, unknown dependencies, and exhausted budgets.
@@ -436,21 +455,22 @@ impl ControllerJournal {
         &mut self,
         root: &Path,
         plan: &HostCheckpointMaterialPlan,
-    ) -> Result<HostCheckpointMaterialStatus, JournalError> {
+    ) -> Result<HostCheckpointMaterialReservation, JournalError> {
         let (bytes, reserved) = plan.encoding()?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let limits = bound_root(&tx, root)?;
         if let Some(saved) = load_exact(&tx, plan)? {
-            return Ok(saved.status());
+            return Ok(HostCheckpointMaterialReservation::Existing(saved.status()));
         }
         if load(&tx, "checkpoint=?1", [plan.checkpoint.as_str()])?.is_some() {
             return Err(JournalError::Conflict);
         }
-        let (count, used): (u32, u64) = tx.query_row(
+        let (count, used): (u32, i64) = tx.query_row(
             "SELECT count(*),coalesce(sum(reserved_bytes),0) FROM host_checkpoint_material",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let used = u64::try_from(used).map_err(|_| JournalError::CorruptStore)?;
         if count >= limits.max_checkpoints
             || limits.max_bytes.saturating_sub(used) < reserved.unsigned_abs()
         {
@@ -473,7 +493,7 @@ impl ControllerJournal {
             )?;
         }
         tx.commit()?;
-        Ok(HostCheckpointMaterialStatus::Reserved)
+        Ok(HostCheckpointMaterialReservation::Accepted)
     }
 
     /// Read the original SQL decision. An unknown write can only be reconciled

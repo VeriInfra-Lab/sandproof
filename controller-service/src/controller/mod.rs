@@ -57,7 +57,8 @@ pub use checkpoint::{
 pub use checkpoint_material::{
     CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialParent,
     CheckpointMaterialSource, CheckpointMaterialTarget, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialStatus,
+    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus,
 };
 
 #[cfg(test)]

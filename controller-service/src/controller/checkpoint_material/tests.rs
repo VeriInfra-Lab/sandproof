@@ -103,7 +103,7 @@ impl Fixture {
             journal
                 .reserve_checkpoint_materials(&self.material, plan)
                 .unwrap(),
-            HostCheckpointMaterialStatus::Reserved,
+            HostCheckpointMaterialReservation::Accepted,
         );
         self.stage(journal, plan);
         journal
@@ -183,7 +183,9 @@ fn reopens_original_receipt_and_files_without_source() {
         journal
             .reserve_checkpoint_materials(&fixture.material, &original)
             .unwrap(),
-        HostCheckpointMaterialStatus::Adopted(receipt.clone()),
+        HostCheckpointMaterialReservation::Existing(HostCheckpointMaterialStatus::Adopted(
+            receipt.clone()
+        )),
     );
     assert_eq!(
         journal
@@ -233,9 +235,17 @@ fn publication_without_sql_commit_does_not_yield_receipt() {
 fn lost_commit_result_reconciles_same_operation() {
     let (fixture, mut journal) = Fixture::new(1);
     let original = plan("a", 1);
-    journal
-        .reserve_checkpoint_materials(&fixture.material, &original)
-        .unwrap();
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &original),
+        Err(JournalError::CommitUncertain(_)),
+    ));
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&fixture.material, &original)
+            .unwrap(),
+        HostCheckpointMaterialReservation::Existing(HostCheckpointMaterialStatus::Reserved),
+    );
     fixture.stage(&mut journal, &original);
     transaction::fail_next_commit(true);
     assert!(matches!(
