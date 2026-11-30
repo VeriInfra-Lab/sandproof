@@ -1,0 +1,368 @@
+//! The public lifecycle and background actor share the real Redis envelope.
+use super::*;
+use sandproof_center_service::{
+    CenterApplication, CenterConfig, HostPort, NodeObservationPolicy,
+    business::{
+        BusinessTemplates, CandidatePort, PreparationError, ProtectedCandidate,
+        ValidationEvidencePort,
+    },
+};
+use sandproof_controller_service::application::{
+    ApplicationError, Clock,
+    branching::{BranchResumeCleanup, BranchSnapshot},
+};
+use sandproof_internal::{
+    frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply},
+    template::{ValidationEvidence, ValidationRequest},
+};
+use sandproof_protocol::{
+    TenantId,
+    checkpoint::host::IsolatedSaveValidation,
+    lifecycle::{AcceptedLifecycleIntent, PublicSessionPhase},
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
+
+struct ClockAt(AtomicI64);
+impl Clock for ClockAt {
+    fn now_ms(&self) -> Result<i64, ApplicationError> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
+
+struct NoTemplateWork;
+impl CandidatePort for NoTemplateWork {
+    fn verified(&self, _: &TenantId, _: &str) -> Result<ProtectedCandidate, PortError> {
+        panic!("lifecycle actor must not provision")
+    }
+
+    fn prepare(&self, _: &ProtectedCandidate, _: Duration) -> Result<(), PreparationError> {
+        panic!("lifecycle actor must not prepare")
+    }
+}
+impl ValidationEvidencePort for NoTemplateWork {
+    fn evidence(
+        &self,
+        _: &ValidationRequest,
+        _: Duration,
+    ) -> Result<ValidationEvidence, PortError> {
+        panic!("lifecycle actor must not validate a new candidate")
+    }
+}
+
+#[derive(Default)]
+struct DurableEffects {
+    capture: Option<(BranchSnapshot, BranchFreezeReceipt)>,
+    resume: Option<BranchResumeReceipt>,
+    cleanup: Option<BranchResumeCleanupReceipt>,
+}
+
+#[derive(Clone)]
+struct Host {
+    create: CreateObservation,
+    journal: Arc<Mutex<DurableEffects>>,
+}
+impl Host {
+    fn facts(&self) -> CurrentReadyFacts {
+        let CurrentCreateReadiness::Observed { facts } = &self.create.readiness else {
+            panic!("controlled source must have an original Create");
+        };
+        facts.clone()
+    }
+
+    fn freeze(
+        &self,
+        roster: &BranchSnapshot,
+        trace: &mut DurableEffects,
+    ) -> Result<FrozenLifecycleReply, PortError> {
+        if let Some((original, receipt)) = &trace.capture {
+            assert_eq!(original, roster);
+            return Ok(FrozenLifecycleReply::Unload(Some(receipt.clone())));
+        }
+        let LifecycleOperation::Unload {
+            source_incarnation,
+            capture,
+        } = roster.unload().request.operation
+        else {
+            panic!("the accepted Unload must be carried with the roster");
+        };
+        assert_eq!(roster.members().len(), 2);
+        let facts = self.facts();
+        let receipt = BranchFreezeReceipt {
+            frozen_members: roster.digest().unwrap(),
+            drained: digest(17),
+            observation: UnloadObservation {
+                request: roster.unload().clone(),
+                outcome: UnloadOutcome::Unloaded {
+                    facts: UnloadedFacts {
+                        source_incarnation,
+                        capture,
+                        manifest_digest: digest(18),
+                        material_bytes: 8,
+                        started_at_ms: facts.started_at_ms,
+                        end_at_ms: facts.end_at_ms,
+                        max_end_at_ms: facts.max_end_at_ms,
+                        startup_deadline_ms: facts.startup_deadline_ms,
+                    },
+                },
+            },
+        };
+        trace.capture = Some((roster.clone(), receipt));
+        Err(PortError::OutcomeUnknown)
+    }
+
+    fn resume(
+        &self,
+        permit: &BranchResumePermit,
+        trace: &mut DurableEffects,
+    ) -> Result<FrozenLifecycleReply, PortError> {
+        if let Some(original) = &trace.resume {
+            assert_eq!(&original.permit, permit);
+            let mut receipt = original.clone();
+            if let Some(closed) = &trace.cleanup {
+                receipt
+                    .retained_receipts
+                    .retain(|proof| proof.member != closed.cleanup.member);
+            }
+            return Ok(FrozenLifecycleReply::Resume(Some(receipt)));
+        }
+        let (_, captured) = trace.capture.as_ref().unwrap();
+        assert_eq!(permit.frozen_members, captured.frozen_members);
+        assert_eq!(permit.selection.retained.len(), 2);
+        assert!(permit.selection.discard.is_empty());
+        trace.resume = Some(answer(
+            permit.clone(),
+            ResumeObservation {
+                request: permit.resume.clone(),
+                current_request: permit.resume.clone(),
+                readiness: CurrentResumeReadiness::Observed {
+                    facts: CurrentReadyFacts {
+                        observed_at_ms: 28,
+                        ..self.facts()
+                    },
+                },
+            },
+        ));
+        Err(PortError::OutcomeUnknown)
+    }
+}
+
+impl HostPort for Host {
+    fn observe_lifecycle_create(
+        &self,
+        request: &AcceptedLifecycleIntent,
+        _: Duration,
+    ) -> Result<CreateObservation, PortError> {
+        assert_eq!(request, &self.create.request);
+        Ok(self.create.clone())
+    }
+
+    fn observe_lifecycle_resume(
+        &self,
+        request: &AcceptedLifecycleIntent,
+        _: Duration,
+    ) -> Result<ResumeObservation, PortError> {
+        let trace = self.journal.lock().unwrap();
+        let original = trace.resume.as_ref().unwrap();
+        assert_eq!(request, &original.permit.resume);
+        Ok(original.observation.clone())
+    }
+
+    fn frozen_lifecycle(
+        &self,
+        call: &FrozenLifecycleCall,
+        _: Duration,
+    ) -> Result<FrozenLifecycleReply, PortError> {
+        let mut trace = self.journal.lock().unwrap();
+        match call {
+            FrozenLifecycleCall::Unload(roster) => self.freeze(roster, &mut trace),
+            FrozenLifecycleCall::Resume(permit) => self.resume(permit, &mut trace),
+        }
+    }
+
+    fn branch_resume_cleanup(
+        &self,
+        work: &BranchResumeCleanup,
+        _: Duration,
+    ) -> Result<Option<BranchResumeCleanupReceipt>, PortError> {
+        let mut trace = self.journal.lock().unwrap();
+        if let Some(receipt) = &trace.cleanup {
+            assert_eq!(work, &receipt.cleanup);
+            return Ok(Some(receipt.clone()));
+        }
+        let original = trace.resume.as_ref().unwrap();
+        assert_eq!(work.resume, original.permit.resume);
+        assert_eq!(work.initial_decision, original.permit.digest().unwrap());
+        assert!(original.permit.selection.retained.contains(&work.member));
+        trace.cleanup = Some(BranchResumeCleanupReceipt {
+            cleanup: work.clone(),
+            removed: digest(19),
+        });
+        Err(PortError::OutcomeUnknown)
+    }
+
+    fn record_lifecycle(
+        &self,
+        _: &AcceptedLifecycleIntent,
+        _: Duration,
+    ) -> Result<sandproof_protocol::lifecycle::RecordedLifecycleIntent, PortError> {
+        panic!("frozen work must never go through ordinary recording")
+    }
+}
+
+fn application(
+    authority: &SharedBusinessAuthority,
+    host: Host,
+    clock: Arc<ClockAt>,
+    scope: Option<IsolatedSaveValidation>,
+) -> CenterApplication<
+    SharedBusinessAuthority,
+    Host,
+    BusinessTemplates<NoTemplateWork, NoTemplateWork>,
+> {
+    CenterApplication::new(
+        authority.clone(),
+        host,
+        BusinessTemplates::new(authority.clone(), NoTemplateWork, NoTemplateWork).unwrap(),
+        CenterConfig {
+            domain: "sandbox.test".into(),
+            max_timeout_secs: 5,
+            max_lifetime_secs: 5,
+            startup_timeout_secs: 1,
+            reply_timeout: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(1),
+            public_ipv4_enabled: false,
+        },
+        &[4; 32],
+    )
+    .unwrap()
+    .with_lifecycle_observation_policy(NodeObservationPolicy {
+        health_window_ms: 1000,
+        max_clock_skew_ms: 0,
+    })
+    .unwrap()
+    .with_clock(clock)
+    .with_whole_machine_branch_lifecycle(scope)
+}
+
+#[test]
+fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart() {
+    let mut engine = engine::Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(engine.address);
+    let (mut authority, mut request, limit) =
+        support::authority_at_with_limit(&engine, proxy.address);
+    request.parameters.timeout_ms = 1000;
+    let (create, _, branches) = start_branches(&mut authority, &request);
+    let session = &branches.batch.parent;
+    let scope = IsolatedSaveValidation {
+        deployment: branches.parent.node.deployment_id.clone(),
+        tenant: 8.try_into().unwrap(),
+        descriptor_digest: ContentDigest::from_sha256(request.parameters.template_digest),
+    };
+    let unload = PublicUnloadRequest {
+        window: request.window,
+        sequence: 3.try_into().unwrap(),
+        expected_version: create.request.accepted_version,
+    };
+    let clock = Arc::new(ClockAt(AtomicI64::new(25)));
+    let host = Host {
+        create,
+        journal: Arc::new(Mutex::new(DurableEffects::default())),
+    };
+    let disabled = application(&authority, host.clone(), clock.clone(), None);
+    assert_eq!(
+        disabled.unload_lifecycle("8", session, &unload),
+        Err(PortError::Conflict)
+    );
+    drop(disabled);
+    let app = application(&authority, host.clone(), clock.clone(), Some(scope));
+    let accepted = app.unload_lifecycle("8", session, &unload).unwrap();
+    assert_eq!(
+        app.unload_lifecycle("8", session, &unload).unwrap(),
+        accepted
+    );
+    assert_eq!(app.reconcile_once().unwrap(), 0);
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .branch_routes
+            .is_empty()
+    );
+    assert_eq!(
+        app.query_lifecycle("8", session).unwrap().phase,
+        PublicSessionPhase::Unloaded
+    );
+
+    clock.0.store(28, Ordering::SeqCst);
+    let resume = PublicResumeRequest {
+        window: request.window,
+        sequence: 4.try_into().unwrap(),
+        expected_version: accepted.accepted_version,
+    };
+    let accepted = app.resume_lifecycle("8", session, &resume).unwrap();
+    assert_eq!(app.reconcile_once().unwrap(), 0);
+    let closed = &branches.targets[0].sandbox;
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.revoke_branch(&branches.operation.owner, closed),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(app.query_lifecycle("8", session).is_err());
+    drop(app);
+    drop(authority);
+
+    engine.stop();
+    engine.start();
+    let authority = support::reopen_at(&engine, proxy.address, limit);
+    let app = application(
+        &authority,
+        Host {
+            create: host.create.clone(),
+            journal: host.journal.clone(),
+        },
+        clock,
+        None,
+    );
+    assert_eq!(
+        app.resume_lifecycle("8", session, &resume).unwrap(),
+        accepted
+    );
+    assert_eq!(
+        app.query_lifecycle("8", session).unwrap().phase,
+        PublicSessionPhase::Resuming
+    );
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .branch_routes
+            .is_empty()
+    );
+    assert_eq!(app.reconcile_once().unwrap(), 0);
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .branch_routes
+            .is_empty()
+    );
+    assert_eq!(app.reconcile_once().unwrap(), 1);
+    let state = authority.public_snapshot().unwrap();
+    assert_eq!(state.branch_routes.len(), 1);
+    assert_ne!(&state.branch_routes[0].branch, closed);
+    assert_eq!(state.branch_routes[0].branch, branches.targets[1].sandbox);
+    assert_ne!(
+        state.branch_routes[0].batch.incarnation,
+        branches.batch.incarnation
+    );
+    assert_eq!(
+        app.query_lifecycle("8", session).unwrap().phase,
+        PublicSessionPhase::Running
+    );
+}

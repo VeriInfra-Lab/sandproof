@@ -1,4 +1,3 @@
-use sandproof_controller_service::application::branching::{BranchResumeCleanup, BranchResumeCleanupReceipt};
 //! Explicit component-fixture capabilities, never production assembly.
 use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
 use crate::status::{HostStatus, StatusReceiver, StatusRequest};
@@ -10,7 +9,8 @@ use crate::{
 use axum::body::Body;
 use hyper::{Request, Response};
 use sandproof_controller_service::application::branching::{
-    BranchAccessIdentity, BranchControlReply, BranchControlRequest,
+    BranchAccessIdentity, BranchControlReply, BranchControlRequest, BranchResumeCleanup,
+    BranchResumeCleanupReceipt,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 
