@@ -125,7 +125,8 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --case "
 
 成功的 Restore 核对同一逻辑目标、新执行代、原 C 宿主退役回执、旧 SDK 凭据拒绝以及
 新执行从 B/12 到 13。Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读互不影响，
-原 C 继续到 21。逐路公开 Close 后检查该路拒绝、兄弟仍可访问及原 Redis 执行额度归零。
+原 C 继续到 21。逐路用固定 SDK 的 `kill` 关闭原分支，检查路由 404、旧数据凭据 401、
+兄弟仍可访问及原 Redis 执行额度归零。
 读回复后以原键复查；原样重放保持原结果，同键修改须返回 409。
 
 `fork-client-cancel` 发原请求一次后主动关闭 HTTP 连接，随后只查原键。该片验证客户取消

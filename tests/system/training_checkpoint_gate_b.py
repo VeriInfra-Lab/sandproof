@@ -56,6 +56,30 @@ def lease(ident):
                 'original live exclusive HostLease required')
 
 
+def seal_profile(runtime, client, deadline, destination, *, candidate, redis_cli, redis_cli_sha256):
+    """Project the owning supervisor's actual staged roles into a private input."""
+    live = client.wait_running()
+    incarnation = runtime.original_create(client, live, deadline)
+    observed = runtime.record_running(client.session, deadline)
+    host = runtime.services.host_configs[0]
+    material = host['checkpoint_save']
+    redis = runtime.services.center_config['redis']
+    profile = dict(candidate=candidate, lease=runtime.lease.identity, api_url=runtime.services.sdk_url,
+        owner_key=client.owner_key, create=client.create_acceptance, source=observed['source'],
+        expected=dict(version=live['current_version'], execution=dict(
+            target=dict(kind='original', session=client.session), session=client.session,
+            incarnation=incarnation, generation=1)),
+        node=host['inbox']['node'], database=runtime.services.native_pools[0]['database'],
+        material_root=material['root'], workload=runtime.scope_profile['workload'],
+        material_policy=dict(scope=material['scope'], template=material['template'], tool=material['tool'],
+                             storage_bytes=runtime.scope_profile['storage_bytes']),
+        redis=dict(address=redis['address'], password=redis['password'], max_block_bytes=redis['max_block_bytes'],
+                   cli=str(redis_cli), cli_sha256=redis_cli_sha256))
+    private_path(destination.parent, directory=True)
+    write_once(destination, profile)
+    return bytes(checked_file(destination, 65536)['sha256']).hex()
+
+
 class Stores:
     """Read the protected Redis business block and host SQLite transactions."""
     def __init__(self, profile, deadline):
@@ -319,15 +343,21 @@ def observe_hidden_batch(client, fault, checkpoint, count, key):
     return during
 
 
-def close_branches(routes, client, branches, output):
+def close_branches(client, workload, branches, output):
+    import httpx
+
     for ordinal, branch in enumerate(branches):
         ident = branch['execution']['target']['branch']
-        request, view = submit(routes, client, dict(kind='close', expected=branch), output, f'close-{ordinal}')
-        require(view['outcome'] == dict(state='ready', completion=dict(kind='closed', branch=ident)),
-                'exact branch close not confirmed')
+        sdk = client.sdk_branch(ident)
+        require(sdk.kill() is True, 'exact branch SDK revocation was not accepted')
         require_sdk_closed(client, ident)
+        with httpx.Client(base_url=client.base_url, trust_env=False, timeout=min(10, client.remaining())) as http:
+            response = http.get('/files', params={'path': str(workload.root / 'marker')},
+                                headers={'X-Access-Token': sdk._envd_access_token})
+        require(response.status_code == 401, 'revoked branch credential retained data access')
         for remaining_branch in branches[ordinal + 1:]:
             client.sdk_branch(remaining_branch['execution']['target']['branch'])
+        write_once(output / f'close-{ordinal}.json', dict(branch=ident, sdk_hidden=404, old_token=401))
 
 
 def exercise(profile, case, deadline, output, report, fault_dir):
@@ -418,7 +448,7 @@ def exercise(profile, case, deadline, output, report, fault_dir):
                 and content(workload.observe(source, 1), 21, 'twenty') == content(c, 20, 'twenty'),
                 'historical fork changed the live source')
         replay(routes, client, request, view)
-        close_branches(routes, client, branches, output)
+        close_branches(client, workload, branches, output)
         report['branch_settlement'] = stores.finish_branches(key)
     else:
         require(view['outcome']['state'] == 'ready' and view['outcome']['completion']['kind'] == 'restored',
