@@ -70,6 +70,7 @@ pub struct CheckpointPlan {
     pub lifecycle_version: Option<u64>,
     pub template_revision: ResourceId,
     pub input_manifest: Option<ContentDigest>,
+    pub input_adoption: Option<ContentDigest>,
     pub checkpoint_expires_at_ms: Option<u64>,
 }
 
@@ -78,11 +79,27 @@ pub struct CheckpointPlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostDisposition {
-    Adopted { manifest: ContentDigest },
+    Adopted {
+        manifest: ContentDigest,
+        adoption: ContentDigest,
+        reserved_bytes: u64,
+    },
     Prepared {},
     Activated {},
     CleaningUp {},
-    Cleaned { reason: Failure },
+    Cleaned {
+        reason: Failure,
+    },
+}
+
+/// The center's persisted restore choice. An absent row or storage error
+/// supplies no permission to activate either execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoverySelection {
+    Undecided,
+    KeepSource,
+    UseReplacement,
+    TargetEnded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +206,7 @@ impl CheckpointPlan {
             || self.request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION
             || self.lifecycle_version.is_some() != target(&self.request.action).is_some()
             || self.input_manifest.is_some() != source(&self.request.action).is_some()
+            || self.input_adoption.is_some() != self.input_manifest.is_some()
         {
             return false;
         }
@@ -228,7 +246,10 @@ impl CheckpointPlan {
 
     fn accepts(&self, disposition: &HostDisposition) -> bool {
         match disposition {
-            HostDisposition::Adopted { .. } => matches!(self.allocation, Allocation::Save { .. }),
+            HostDisposition::Adopted { reserved_bytes, .. } => {
+                matches!(&self.allocation, Allocation::Save { storage_bytes, .. }
+                    if (1..=*storage_bytes).contains(reserved_bytes))
+            }
             HostDisposition::Prepared {} | HostDisposition::Activated {} => {
                 !matches!(self.allocation, Allocation::Save { .. })
             }
@@ -252,9 +273,12 @@ impl Record {
         &self.plan
     }
 
-    fn saved(&self) -> Option<(Checkpoint, ContentDigest)> {
+    fn saved(&self) -> Option<(Checkpoint, ContentDigest, ContentDigest)> {
         let Progress::Finished {
-            disposition: HostDisposition::Adopted { manifest },
+            disposition:
+                HostDisposition::Adopted {
+                    manifest, adoption, ..
+                },
             ..
         } = self.progress
         else {
@@ -276,6 +300,7 @@ impl Record {
                 checkpoint_expires_at_ms: self.plan.checkpoint_expires_at_ms?,
             },
             manifest,
+            adoption,
         ))
     }
 
@@ -345,6 +370,33 @@ impl Record {
             self.progress,
             Progress::Claimed {} | Progress::Decided {} | Progress::CleaningUp {}
         )
+    }
+
+    pub(crate) fn recovery_selection(&self) -> Option<RecoverySelection> {
+        if !matches!(self.plan.allocation, Allocation::Restore { .. }) {
+            return None;
+        }
+        Some(match self.progress {
+            Progress::Queued {} | Progress::Claimed {} => RecoverySelection::Undecided,
+            Progress::Decided {}
+            | Progress::Finished {
+                disposition: HostDisposition::Activated {},
+                ..
+            } => RecoverySelection::UseReplacement,
+            Progress::Finished {
+                disposition:
+                    HostDisposition::Cleaned {
+                        reason: Failure::TargetEnded,
+                    },
+                ..
+            } => RecoverySelection::TargetEnded,
+            Progress::CleaningUp {}
+            | Progress::Finished {
+                disposition: HostDisposition::Cleaned { .. },
+                ..
+            } => RecoverySelection::KeepSource,
+            Progress::Finished { .. } => return None,
+        })
     }
 
     pub(crate) fn decided(&self) -> bool {
@@ -505,15 +557,15 @@ impl CheckpointLedger {
         owner: &TenantId,
         id: &CheckpointId,
         now_ms: u64,
-    ) -> Option<(Checkpoint, ContentDigest, &NodeIdentity)> {
+    ) -> Option<(Checkpoint, ContentDigest, ContentDigest, &NodeIdentity)> {
         self.records
             .iter()
             .filter(|row| row.plan.operation.owner == *owner && row.deletion.is_none())
             .filter_map(|row| {
                 row.saved()
-                    .map(|(saved, digest)| (saved, digest, &row.plan.host))
+                    .map(|(saved, manifest, adoption)| (saved, manifest, adoption, &row.plan.host))
             })
-            .find(|(checkpoint, _, _)| {
+            .find(|(checkpoint, _, _, _)| {
                 checkpoint.checkpoint == *id && now_ms < checkpoint.checkpoint_expires_at_ms
             })
     }
@@ -530,7 +582,7 @@ impl CheckpointLedger {
             .iter()
             .filter(|row| row.plan.operation.owner == *owner && row.deletion.is_none())
             .filter_map(Record::saved)
-            .map(|(saved, _)| saved)
+            .map(|(saved, _, _)| saved)
             .filter(|saved| {
                 now_ms < saved.checkpoint_expires_at_ms
                     && after.is_none_or(|id| saved.checkpoint.as_str() > id.as_str())
@@ -590,7 +642,10 @@ impl CheckpointLedger {
         self.records
             .iter()
             .filter_map(|row| match &row.plan.request.action {
-                Action::Restore { expected, .. } if !row.cleaned() => {
+                Action::Restore { expected, .. }
+                    if !row.cleaned()
+                        || row.recovery_selection() == Some(RecoverySelection::TargetEnded) =>
+                {
                     Some((row.plan.operation.owner.clone(), expected.execution.clone()))
                 }
                 _ => None,
@@ -645,6 +700,12 @@ impl CheckpointLedger {
     ) -> Result<(), DecisionError> {
         self.records.retain(|row| {
             !row.cleaned()
+                || (row.recovery_selection() == Some(RecoverySelection::TargetEnded)
+                    && target(&row.plan.request.action).is_some_and(|target| {
+                        center
+                            .lifecycle_session(&row.plan.operation.owner, &target.execution.session)
+                            .is_some()
+                    }))
                 || row.view(now_ms).is_some()
                 || !center
                     .public_request_window(&row.plan.operation.owner)
@@ -697,7 +758,7 @@ impl CheckpointLedger {
                             && deleted.request.protocol_version == sandproof_protocol::checkpoint::PROTOCOL_VERSION
                             && deleted.result_expires_at_ms > 0
                             && !center.has_lifecycle_key(&deleted.operation)
-                            && row.saved().is_some_and(|(saved, _)| {
+                            && row.saved().is_some_and(|(saved, _, _)| {
                                 matches!(&deleted.request.action, Action::Delete { checkpoint } if saved.checkpoint == *checkpoint)
                             })
                             && self.records[..index].iter().all(|old| {

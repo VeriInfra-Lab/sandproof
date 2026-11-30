@@ -1,6 +1,6 @@
 use super::*;
 use sandproof_center_service::checkpoint::{
-    Allocation, CheckpointLimits, CheckpointReceipt, HostDisposition,
+    Allocation, CheckpointLimits, CheckpointReceipt, HostDisposition, RecoverySelection,
 };
 use sandproof_protocol::{
     TenantId,
@@ -113,6 +113,10 @@ fn operation(owner: &TenantId, request: &Request) -> OperationKey {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original operation and its duplicate, stale and quota cases"
+)]
 fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
@@ -158,8 +162,19 @@ fn original_key_replays_before_quota_and_only_exact_adoption_publishes() {
         plan,
         disposition: HostDisposition::Adopted {
             manifest: ContentDigest::from_sha256([7; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
         },
     };
+    let mut exceeded = receipt.clone();
+    let HostDisposition::Adopted { reserved_bytes, .. } = &mut exceeded.disposition else {
+        unreachable!()
+    };
+    *reserved_bytes = 101;
+    assert_eq!(
+        authority.observe_checkpoint_operation(&receipt.plan.host, &exceeded, NOW),
+        Err(PortError::Conflict)
+    );
     let mut stale = receipt.clone();
     let Action::Checkpoint { expected, .. } = &mut stale.plan.request.action else {
         unreachable!()
@@ -337,6 +352,8 @@ fn claimed_plan_survives_redis_and_authority_restart_without_redispatch() {
     );
     receipt.disposition = HostDisposition::Adopted {
         manifest: ContentDigest::from_sha256([3; 32]),
+        adoption: ContentDigest::from_sha256([11; 32]),
+        reserved_bytes: 100,
     };
     assert_eq!(
         authority.observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW),
@@ -367,6 +384,8 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
                 plan,
                 disposition: HostDisposition::Adopted {
                     manifest: ContentDigest::from_sha256([5; 32]),
+                    adoption: ContentDigest::from_sha256([11; 32]),
+                    reserved_bytes: 100,
                 },
             },
             NOW,
@@ -440,6 +459,10 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
         Err(PortError::NotFound)
     );
 
+    assert_eq!(
+        authority.checkpoint_restore_selection(&receipt.plan),
+        Ok(RecoverySelection::Undecided)
+    );
     receipt.disposition = HostDisposition::Prepared {};
     proxy.lose_after(1);
     assert_eq!(
@@ -456,7 +479,15 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
     );
     assert!(authority.public_snapshot().is_err());
 
+    assert_eq!(
+        authority.checkpoint_restore_selection(&receipt.plan),
+        Err(PortError::OutcomeUnknown)
+    );
     authority.recover().unwrap();
+    assert_eq!(
+        authority.checkpoint_restore_selection(&receipt.plan),
+        Ok(RecoverySelection::UseReplacement)
+    );
     assert_eq!(
         authority.checkpoint_activation_decision(&operation),
         Ok(receipt.plan.clone())
@@ -490,6 +521,84 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
     };
     assert_eq!(
         authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+}
+
+#[test]
+fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
+    use sandproof_protocol::lifecycle::{PublicCreateRequest, PublicDestroyRequest};
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, allocation, _) = save(&expected, 1, "save-b");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, allocation.clone(), NOW)
+        .unwrap();
+    let create = authority
+        .accept_public_create(
+            &owner,
+            &PublicCreateRequest {
+                window: request.window,
+                sequence: 10.try_into().unwrap(),
+                parameters: cached_base_parameters(&authority),
+            },
+            validation_policy(),
+            || Ok(0),
+        )
+        .unwrap();
+    let destroy = authority
+        .accept_public_destroy(
+            &owner,
+            create.request.binding.session,
+            &PublicDestroyRequest {
+                window: request.window,
+                sequence: 11.try_into().unwrap(),
+                expected_version: create.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, 25)
+        .unwrap();
+    authority
+        .confirm_terminal(&ConfirmedLifecycleResult {
+            result: terminal.clone(),
+        })
+        .unwrap();
+    authority.begin_close(&terminal, 200).unwrap();
+    authority
+        .apply_close_ack(
+            &ClosedLifecycleWindow {
+                retired_through: terminal.request.retention.window,
+                terminal,
+            },
+            200,
+        )
+        .unwrap();
+    assert_eq!(
+        authority
+            .snapshot()
+            .unwrap()
+            .center
+            .public_request_window(&owner)
+            .unwrap()
+            .unwrap()
+            .get(),
+        3
+    );
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &request, allocation.clone(), 200),
+        Ok(accepted)
+    );
+    let fresh = Request {
+        sequence: 12.try_into().unwrap(),
+        ..request
+    };
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &fresh, allocation, 200),
         Err(PortError::Conflict)
     );
 }
