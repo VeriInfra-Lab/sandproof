@@ -11,7 +11,7 @@
     "Option/Result/ControlFlow/tuple": "plain payloads or transaction/callback disposal under the stated A4/B2/B4 frame; original pure backend erasure remains explicit"
   },
   "core": {
-    "llbc_digest": "b79344ff41664b7004f61984b0abfe68fc1f179c7e0e5bb5bc35a0a40ec79666",
+    "llbc_digest": "696cfe639a75173c921cfe01a7ba3be810bac7b5f499d7728c4f34af1334d9ff",
     "charon_options": {
       "ullbc": false,
       "precise_drops": false,
@@ -1845,7 +1845,7 @@
           "opacity": "Transparent",
           "body": "Structured",
           "src": "AdtConstructor",
-          "declaration_sha256": "29cbff32648831cf805b92be3cc6e593024c85a0658e9b19b7bbc22b99aebcff"
+          "declaration_sha256": "0bf903fa44bee4d76d969b1bd9a831a96a9e4c694543333d3f7d9fdca204df6e"
         },
         {
           "def_id": 25,
@@ -2271,7 +2271,7 @@
               "reuses_default": false
             }
           },
-          "declaration_sha256": "18c9a0b9e79cd79878eff6f774fef30941ecb45208d2fb3a40f4f47c0d3aecbf"
+          "declaration_sha256": "c320ed970d292d6a331977dc16ca4de692234f4631457b80cb0f0e2d10738387"
         },
         {
           "def_id": 32,
@@ -3227,7 +3227,7 @@
     }
   },
   "wrapper": {
-    "llbc_digest": "53be22ff71ea7f0ce1057201210552141d51c260dbd0f41a65b0b882e1017efb",
+    "llbc_digest": "414a49f037d2d014584aac543da1395cf23f85aa73f7ff80fdabc035214b8f9b",
     "charon_options": {
       "ullbc": false,
       "precise_drops": false,
@@ -5193,7 +5193,7 @@
           "opacity": "Transparent",
           "body": "Structured",
           "src": "AdtConstructor",
-          "declaration_sha256": "e7c79909ea4331f4d3ed644c3ce7027b707192c582f73a76861023288c0f624a"
+          "declaration_sha256": "b06e4b802c1184c9bca94afd5e04cd755370a6dce29e2b6d2876bcd5fd8d4864"
         },
         {
           "def_id": 28,
@@ -5783,7 +5783,7 @@
               "reuses_default": false
             }
           },
-          "declaration_sha256": "42405b479e2fdb81ba17c212b6b042911fa7d9ad62e59a70f07407bc32013431"
+          "declaration_sha256": "aedb3502245e9f1c9fe76b861f7bd01278439b23d5f7fd537b2ce6497a07f560"
         },
         {
           "def_id": 36,
@@ -8208,8 +8208,8 @@
         "is_local": true,
         "source": {
           "file": "controller-service/src/lib.rs",
-          "begin_line": 108,
-          "end_line": 108
+          "begin_line": 117,
+          "end_line": 117
         },
         "is_opaque": false,
         "can_fail": true,
@@ -8225,8 +8225,8 @@
         "is_local": true,
         "source": {
           "file": "controller-service/src/lib.rs",
-          "begin_line": 108,
-          "end_line": 108
+          "begin_line": 117,
+          "end_line": 117
         },
         "is_opaque": false,
         "can_fail": true,
@@ -8482,8 +8482,8 @@
         "is_local": true,
         "source": {
           "file": "controller-service/src/lib.rs",
-          "begin_line": 78,
-          "end_line": 85
+          "begin_line": 87,
+          "end_line": 94
         }
       },
       {
@@ -8494,8 +8494,8 @@
         "is_local": true,
         "source": {
           "file": "controller-service/src/lib.rs",
-          "begin_line": 103,
-          "end_line": 131
+          "begin_line": 112,
+          "end_line": 140
         }
       }
     ],
@@ -8523,8 +8523,8 @@
         "is_local": true,
         "source": {
           "file": "controller-service/src/lib.rs",
-          "begin_line": 108,
-          "end_line": 108
+          "begin_line": 117,
+          "end_line": 117
         },
         "impl_trait_def_id": 5,
         "impl_trait_rust_name": "core::ops::function::FnOnce",
