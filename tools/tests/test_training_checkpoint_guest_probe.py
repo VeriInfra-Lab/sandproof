@@ -112,3 +112,47 @@ class LeaseBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'non-root fixture user'):
                 probe.lease_observation(probe.SUPERVISOR, 'a' * 64)
             run.assert_not_called()
+
+
+class CriuDiagnosticTests(unittest.TestCase):
+    def test_same_check_is_reported_once_and_nonzero_prevents_delta_probe(self):
+        original = Mock()
+        linux = Mock(CRIU='/fixture/criu', ENV={'LANG': 'C'}, _run_tool=original)
+        after = Mock()
+
+        def backend(scratch):
+            linux._run_tool(['/fixture/criu', 'check', '--no-default-config'], timeout=5)
+            after(scratch)
+
+        linux.probe_workspace_tools = backend
+        run = Mock(return_value=dict(exit_code=19, timed_out=False, diagnostic='tty missing',
+                                     truncated=False))
+        record = Mock()
+        with patch.object(fixture, 'bounded_check', run), \
+                patch.object(fixture, 'check_environment', return_value={'tty': False}):
+            with self.assertRaisesRegex(probe.Rejected, 'criu-check-failed'):
+                fixture.probe_with_diagnostic(linux, Path('/unused'), record)
+            after.assert_not_called()
+            self.assertIs(linux._run_tool, original)
+            record.assert_called_once_with(dict(exit_code=19, timed_out=False, diagnostic='tty missing',
+                                                truncated=False, environment={'tty': False}))
+            run.assert_called_once_with(['/fixture/criu', 'check', '--no-default-config'],
+                                        env={'LANG': 'C'}, timeout=5)
+            run.return_value['exit_code'] = 0
+            fixture.probe_with_diagnostic(linux, Path('/unused'), record)
+            after.assert_called_once_with(Path('/unused'))
+
+    def test_captures_real_subprocess_exit_and_caps_diagnostic(self):
+        result = fixture.bounded_check(
+            [sys.executable, '-c', "import sys; print('detail:' + 'x'*8192, file=sys.stderr); sys.exit(23)"],
+            env={}, timeout=5)
+        self.assertEqual(result['exit_code'], 23)
+        self.assertFalse(result['timed_out'])
+        self.assertTrue(result['truncated'])
+        self.assertTrue(result['diagnostic'].startswith('detail:'))
+        self.assertEqual(len(result['diagnostic']), fixture.CHECK_OUTPUT_LIMIT)
+
+    def test_single_console_check_record_preserves_failure_when_vsock_is_lost(self):
+        marker = b'SP_CHECKPOINT_B_CRIU_CHECK {"exit_code":1,"diagnostic":"tty"}\r\n'
+        self.assertEqual(probe.serial_check(marker), {'exit_code': 1, 'diagnostic': 'tty'})
+        self.assertIsNone(probe.serial_check(marker * 2))

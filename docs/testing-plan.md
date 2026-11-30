@@ -142,8 +142,11 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
 通过真实 770 导出原 CRIU/DeltaFS ext4 材料到宿主，逐件验证长度、EOF 和 SHA-256 并同步；
 在同一 VMM 内确认原 SDK 工作负载、工作区和来宾侧原始材料已经销毁后，只从宿主留存的完整材料
 导入一份全新的私有候选。原版 SDK 核对 B 的 12→13、打开文件偏移、磁盘标记和原进程内 nonce，
-与原 C 的 20 对照。结果区分明确的无 vsock、模块 ABI 拒绝、CRIU 能力或恢复拒绝、
-DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定。首次 B 可在当前受保护工作区策略
+与原 C 的 20 对照。结果区分明确的无 vsock、模块 ABI 拒绝、CRIU check 失败或实际 restore 拒绝、
+DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定。一次来宾启动按固定 init 准备 devpts、共享内存和 loopback。原能力路径中的同一次
+`criu check --no-default-config` 记录真实退出码、超时、有限合并输出和启动环境。记录同时写入私有串口及
+`result.json` 的 `criu_check` 字段。另行报告 `criu_restore`，只有实际发出 prepare 后才进入恢复阶段。
+成功的 check 继续原 DeltaFS 和捕获路径。首次 B 可在当前受保护工作区策略
 拒绝连续捕获时独立通过。该来宾试次不签收正式中心、宿主账本或跨 VMM 恢复。
 
 ## 第一阶段生命周期验收

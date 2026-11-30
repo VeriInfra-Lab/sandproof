@@ -18,11 +18,17 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 trap 'sync; reboot -f' EXIT
 mount -t proc proc /proc
 mount -t sysfs sys /sys
-test -c /dev/null || mount -t devtmpfs devtmpfs /dev
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mountpoint -q /dev/pts || mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts
+test -e /dev/ptmx || ln -s pts/ptmx /dev/ptmx
+mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mount -t tmpfs tmpfs /run
-mount -t tmpfs tmpfs /tmp
+mount -t tmpfs -o mode=1777 tmpfs /tmp
 mount -o remount,rw /
+mount --make-rprivate /
+ip link set lo up
 mkdir -p /work /opt/checkpoint-b-fixture
 tar -xf /sandproof-b-fixture.tar -C /opt/checkpoint-b-fixture
 cd /opt/checkpoint-b-fixture

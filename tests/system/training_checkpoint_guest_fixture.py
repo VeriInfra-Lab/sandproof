@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import selectors
 import shutil
 import signal
 import socket
@@ -96,6 +97,95 @@ def module_intake(use_modules):
         raise
 
 
+CHECK_OUTPUT_LIMIT = 2048
+
+
+def check_environment():
+    mounts = {}
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        mount, sep, filesystem = line.partition(' - ')
+        if sep and (path := mount.split()[4]) in ('/dev', '/dev/pts', '/dev/shm'):
+            mounts[path] = filesystem.split()[0]
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines()
+                  if ':' in line)
+    loopback = Path('/sys/class/net/lo/flags')
+    flags = int(loopback.read_text(), 16) if loopback.exists() else None
+    return {
+        'mounts': {name: mounts.get(name) for name in ('/dev', '/dev/pts', '/dev/shm')},
+        'ptmx': {'dev': Path('/dev/ptmx').exists(), 'devpts': Path('/dev/pts/ptmx').exists()},
+        'loopback': {'flags': flags, 'up': bool(flags & 1) if flags is not None else None},
+        'credentials': {name: status[name].strip() for name in ('CapEff', 'CapPrm', 'CapBnd', 'NoNewPrivs')},
+        'uid': os.geteuid(),
+    }
+
+
+def bounded_check(argv, *, env, timeout):
+    """Drain the actual check output, retaining a bounded printable prefix."""
+    payload = bytearray()
+    dropped = False
+    timed_out = False
+    end = time.monotonic() + timeout
+    with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, start_new_session=True) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = end - time.monotonic()
+                    if remaining <= 0 or not ready.select(remaining):
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    data = os.read(child.stdout.fileno(), 4096)
+                    if not data:
+                        break
+                    keep = CHECK_OUTPUT_LIMIT - len(payload)
+                    payload.extend(data[:keep])
+                    dropped |= len(data) > keep
+            child.wait(timeout=max(0, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=5)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    output = ''.join(chr(byte) if 32 <= byte <= 126 or byte in (9, 10) else '?' for byte in payload)
+    return {'exit_code': child.returncode, 'timed_out': timed_out,
+            'diagnostic': output, 'truncated': dropped}
+
+
+def probe_with_diagnostic(linux, scratch, record):
+    # This fixture intercepts the exact check already performed by the original
+    # capability probe. Other commands and its DeltaFS checks are unmodified.
+    check = [linux.CRIU, 'check', '--no-default-config']
+    original = linux._run_tool
+    seen = False
+
+    def run(argv, *, fds=(), timeout=30):
+        nonlocal seen
+        if argv != check or fds:
+            return original(argv, fds=fds, timeout=timeout)
+        need(not seen, 'original capability check attempted twice')
+        seen = True
+        evidence = check_environment()
+        result = bounded_check(argv, env=linux.ENV, timeout=timeout)
+        record(dict(result, environment=evidence))
+        if result['timed_out']:
+            raise TimeoutError('original CRIU check timed out')
+        if result['exit_code'] != 0:
+            raise Rejected('criu-check-failed')
+
+    linux._run_tool = run
+    try:
+        linux.probe_workspace_tools(scratch)
+        need(seen, 'original capability probe did not run CRIU check')
+    finally:
+        linux._run_tool = original
+
+
 def volume_sizes(_plan, roots):
     return [64 * 1024**2] * len(roots)
 
@@ -125,6 +215,7 @@ class Fixture:
             material_mounts=MaterialMounts(root / 'mounts'), candidate_scope=self.scopes.start,
             candidate_lookup=self.scopes.lookup, candidate_retire=self.scopes.retire)
         self.restore_failed = False
+        self.criu_check = None
         original = linux._criu
 
         def observed_criu(init, action, *args, **kwargs):
@@ -173,14 +264,12 @@ class Fixture:
     def start(self):
         linux = self.linux
         need(self.source is None, 'fixture already started')
+        def record_check(value):
+            self.criu_check = value
+            print('SP_CHECKPOINT_B_CRIU_CHECK ' + json.dumps(value, separators=(',', ':')), flush=True)
+
         try:
-            linux._run_tool([linux.CRIU, 'check', '--no-default-config'], timeout=8)
-        except OSError as error:
-            if str(error) == 'checkpoint tool exited unsuccessfully':
-                raise Rejected('criu-restore-unavailable') from None
-            raise
-        try:
-            linux.probe_workspace_tools(self.root / 'capability')
+            probe_with_diagnostic(linux, self.root / 'capability', record_check)
         except OSError as error:
             if error.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
                 raise Rejected('deltafs-capture-unavailable') from None
@@ -300,6 +389,8 @@ def serve(root, use_modules):
                     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
                         print('SP_CHECKPOINT_B_ERROR ' + type(error).__name__, flush=True)
                         reply = dict(status='unknown')
+                    if fixture.criu_check is not None:
+                        reply['criu_check'] = fixture.criu_check
                     try:
                         service._write_frame(conn, reply)
                     except OSError:

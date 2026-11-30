@@ -20,7 +20,7 @@ BUDGET = 192 * 1024**2
 TARGET = {'session_id': 'b-probe', 'kind': 'session', 'target_id': 'b-probe', 'generation': 1}
 CAPTURE = dict(RUNTIME, kind='capture', operation_id='capture-b', checkpoint_id='b-probe',
                target=TARGET, scope='training-workspace', max_material_bytes=BUDGET)
-REJECTIONS = {'no-vsock', 'module-abi-mismatch', 'criu-restore-unavailable', 'deltafs-capture-unavailable',
+REJECTIONS = {'no-vsock', 'module-abi-mismatch', 'criu-check-failed', 'criu-restore-unavailable', 'deltafs-capture-unavailable',
               'deltafs-continuous-capture-unavailable'}
 SUPERVISOR = Path('/var/lib/sandproof-ci/supervisor')
 LEASE_OBSERVER = '/opt/sandproof-checkpoint-observer/observe'
@@ -125,7 +125,10 @@ def exercise(client, output, report):
     from tools.hot_fanout.checkpoint_material import _size
 
     def fixture(action, **values):
-        return guest_reply(client.call(771, dict(action=action, **values), timeout=90))
+        value = client.call(771, dict(action=action, **values), timeout=90)
+        if 'criu_check' in value:
+            report['criu_check'] = value['criu_check']
+        return guest_reply(value)
 
     def call(op, plan):
         return client.call(770, dict(version=1, operation=f'checkpoint_{op}', plan=plan), timeout=90)
@@ -169,15 +172,23 @@ def exercise(client, output, report):
     need(call('material_observe', plan) == dict(plan=plan, status='imported'),
          'original import cannot be observed')
     report['phase'] = 'restore'
+    report['criu_restore'] = 'prepare-requested'
     try:
         prepared = call('prepare', plan)
         if prepared.get('status') != 'prepared':
-            fixture('restore-status', plan=plan)
+            try:
+                fixture('restore-status', plan=plan)
+            except Rejected as error:
+                if error.reason == 'criu-restore-unavailable':
+                    report['criu_restore'] = 'tool-failed'
+                raise
             raise ValueError('original restore outcome unknown')
         need(prepared['plan'] == plan and prepared['receipt']['material_sha256'] == plan['material_sha256'],
              'prepared candidate provenance mismatch')
+        report['criu_restore'] = 'prepared'
         witness = fixture('observe-restored', plan=plan, process=prepared['receipt']['process'])
         check_content(source['before'], retired['after'], witness['before'], witness['after'])
+        report['criu_restore'] = 'workload-verified'
         report['content'] = dict(b=source['before'], c=retired['after'],
                                  restored=witness['before'], next=witness['after'])
     finally:
@@ -195,6 +206,18 @@ def startup_event(data):
             if reason in REJECTIONS:
                 raise Rejected(reason)
     return False
+
+
+def serial_check(data):
+    prefix = b'SP_CHECKPOINT_B_CRIU_CHECK '
+    rows = [line[len(prefix):] for line in data.splitlines() if line.startswith(prefix)]
+    if len(rows) != 1 or len(rows[0]) > 8192:
+        return None
+    try:
+        value = json.loads(rows[0])
+    except (ValueError, UnicodeError):
+        return None
+    return value if type(value) is dict else None
 
 
 def wait_ready(serial, timeout):
@@ -262,7 +285,7 @@ def main(argv=None):
     private_path(args.output.parent, directory=True)
     args.output.mkdir(mode=0o700)
     report = dict(scope='physical-single-guest-cold-material', image_sha256=args.image_sha256,
-                  status='inconclusive', phase='startup')
+                  status='inconclusive', phase='startup', criu_restore='not-started')
     try:
         before = lease_observation(args.ci_state_root, args.lease)
         try:
@@ -282,6 +305,14 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report.update(status='inconclusive')
         report['error'] = type(error).__name__
+    if 'criu_check' not in report:
+        try:
+            with serial.open('rb') as log:
+                check = serial_check(log.read(1024 * 1024))
+            if check is not None:
+                report['criu_check'] = check
+        except OSError:
+            pass
     with (args.output / 'result.json').open('x') as stream:
         json.dump(report, stream, indent=2)
         stream.write('\n')
