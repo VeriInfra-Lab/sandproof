@@ -667,7 +667,7 @@ fn checkpoint_stream_plan(
             capture: 1_u64.try_into().unwrap(),
             writer: "original-worker".try_into().unwrap(),
         },
-        template_revision: "template".try_into().unwrap(),
+        template_revision: local::template().revision,
         template: digest,
         scope: "workspace".try_into().unwrap(),
         tool: digest,
