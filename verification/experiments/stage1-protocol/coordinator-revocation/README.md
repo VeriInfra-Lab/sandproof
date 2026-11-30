@@ -312,3 +312,7 @@ SANDPROOF_ACCEPTANCE_ROLE=formal PYTHONDONTWRITEBYTECODE=1 \
 登记子任务在分配的四核内继承并核对原协调锁描述符。检查点读取五份指定 LLBC、公开 journal 和具体解码器各自的五份生成产物、真实内核命令的退出状态与日志、物理文件和原服务回执。收敛与 Create 有限计划继续按各自的原任务清单验收。主控合入时需重新校验受影响的公共冻结和完整原生输入。
 
 ning 在同一候选运行普通完整检查，核对现有 `historical_unload_keeps_resumed_route_current_unload_revokes_it` 与新增 `uncertain_commit_selects_broadcast_only_for_access_ending_operations` 两个原生断言组。前者通过原应用和受控端口观察实际通知，后者覆盖不确定提交和普通拒绝的决策边界。完整公共入口和实际网关分别验收。
+
+### 首次 Unload 的分支检查
+
+首次写入返回 Recorded 后，事务先用保存所得的 owner、请求 binding 和来源 incarnation 检查活动分支。原检查返回 Conflict 时，公开 journal 原样返回 Conflict，协调器选择 None。成功通过检查后才在返回的 owner 上提交。已存在的全文重放在分支检查之前返回。对应的逐文件声明为 `PublicReplay.fresh_unload_gate_conflict`。公共广播分类中的 `finishRecording` 包含检查和提交两步；`broadcast_iff_commit` 在本次写入通过检查的条件下将 CommitUncertain 定位到原 commit。形式模型以原分支检查的返回为输入，SQLite 上活动分支如何返回 Conflict 由 #1030 的分支验收覆盖。

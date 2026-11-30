@@ -199,7 +199,7 @@ theorem public_fresh_iff (value : model.LifecycleWorkState) (returned : controll
     journalDecision journal intent context = .ok ((.Ok value, returned, ()), action) ↔
     returned = {journal with journal := ⟨after.base⟩} ∧ ∃ (row : Session) (owner : StandardRecord Unit),
       FreshRow intent context inbox afterLoad value owner row ∧
-      SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) ∧
+      PublicUnload.finishRecording owner intent = .ok (.Ok ()) ∧
       ∃ binding, row.local = some binding ∧ action = .Sandbox binding.sandbox := by
   have choose (row : Session) (owner : StandardRecord Unit) (source : FreshRow intent context inbox afterLoad value owner row)
       (binding) (mapped : row.local = some binding) :

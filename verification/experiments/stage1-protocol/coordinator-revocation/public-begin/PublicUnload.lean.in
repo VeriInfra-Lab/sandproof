@@ -178,6 +178,59 @@ theorem save_encoding_refusals (inbox : model.Inbox) (before : StandardRecord Un
       simp [checked, core.result.Result.Insts.CoreOpsTry.branch, reply, SandboxModel.StandardRecordCodec.mapJson,
         lift, cost, UScalar.lt_equiv, exactCost, over]
 
+/-- The post-save gate observes the actual recorded owner and intent. Only its successful
+return supplies an owner to the original commit. -/
+def finishRecording (owner : StandardRecord Unit) (intent : Intent) : Result (core.result.Result Unit JournalError) := do
+  let (answer, checked) ← (CallerBranches.actualEffects codec).check_before_commit owner intent
+  match answer with
+  | .Err error => .ok (.Err error)
+  | .Ok () => (CallerBranches.actualEffects codec).commit checked
+
+theorem record_with_gate (before : StandardRecord Unit) (intent : Intent) (context : Context) :
+    record_transaction_using retirement terminal renewal unload graphic (CallerBranches.actualEffects codec)
+      hook before intent context () = (do
+        let (reply, owner) ← record_using retirement terminal renewal unload graphic reads before intent context
+        match reply with
+        | .Err err => .ok (.Err err, ())
+        | .Ok (.Replay state) => .ok (.Ok state, ())
+        | .Ok (.Recorded state) =>
+          let finished ← finishRecording owner intent
+          .ok ((match finished with | .Ok () => .Ok state | .Err err => .Err err), ())) := by
+  unfold record_transaction_using
+  change (record_using retirement terminal renewal unload graphic reads before intent context >>= _) = _
+  congr 1
+  funext ⟨reply, owner⟩
+  cases reply with
+  | Err err => simp [core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  | Ok outcome =>
+    cases outcome with
+    | Replay state => simp [core.result.Result.Insts.CoreOpsTry.branch]
+    | Recorded state =>
+      simp [finishRecording, core.result.Result.Insts.CoreOpsTry.branch, bind_assoc]
+      congr 1
+      funext ⟨answer, checked⟩
+      cases answer with
+      | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+      | Ok u =>
+        cases u
+        simp [hook_return]
+        congr 1
+        funext reply
+        cases reply with
+        | Ok u => cases u; simp [hook_return]
+        | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+def GatePassed (owner : StandardRecord Unit) (intent : Intent) : Prop :=
+  (CallerBranches.actualEffects codec).check_before_commit owner intent = .ok (.Ok (), owner)
+
+theorem finish_after_gate (owner : StandardRecord Unit) (intent : Intent) (allowed : GatePassed owner intent) :
+    finishRecording owner intent = SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent := by
+  unfold finishRecording
+  rw [show (CallerBranches.actualEffects codec).check_before_commit owner intent = _ from allowed]
+  simp only [bind_tc_ok, uncurry_apply_pair]
+  exact CallerBranches.actual_standard_record_uses_original_commit codec owner
+
 variable [FileHandle] (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
     (begun : SandproofUnloadWorldBegin.controller.transaction.WorldTransaction)
     (after : UnloadWorldBegin.Conn) (ns : Str)
@@ -190,6 +243,7 @@ calls succeed at the real points. A commit error reaches the public journal with
 theorem commit_reply (afterSave : StandardRecord Unit) (value : model.LifecycleWorkState)
     (recorded : record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
       .ok (.Ok (.Recorded value), afterSave))
+    (allowed : GatePassed afterSave intent)
     (reply : core.result.Result Unit JournalError)
     (committed : SandproofParentCommitRust.controller.transaction.WorldTransaction.commit afterSave.tx.parent =
       .ok reply) :
@@ -204,11 +258,11 @@ theorem commit_reply (afterSave : StandardRecord Unit) (value : model.LifecycleW
   | Ok result =>
     cases result
     exact CallerBranches.actual_recorded_success retirement terminal renewal unload graphic _ hook
-      (holder begun ns) afterSave intent context () () () value recorded
+      (holder begun ns) afterSave afterSave intent context () () () value recorded allowed
       (hook_return () .BeforeCommit) boundCommit (hook_return () .AfterCommit)
   | Err error =>
     exact CallerBranches.actual_recorded_commit_error retirement terminal renewal unload graphic _ hook
-      (holder begun ns) afterSave intent context () () value error recorded
+      (holder begun ns) afterSave afterSave intent context () () value error recorded allowed
       (hook_return () .BeforeCommit) boundCommit
 
 /-- A fresh Unload that passes the existing-session guards supplies the new current bit
@@ -230,7 +284,7 @@ theorem fresh_unload (inbox : model.Inbox) (afterLoad : StandardRecord Unit) (s 
         run = .ok ((.Err error, returned, ()), match toRequest error with
           | .CommitUncertain _ => .All | _ => .None)) ∧
       (∀ afterSave, originalSave next afterLoad = .ok (.Ok (), afterSave) →
-        ∀ reply, SandproofParentCommitRust.controller.transaction.WorldTransaction.commit afterSave.tx.parent =
+        GatePassed afterSave intent → ∀ reply, SandproofParentCommitRust.controller.transaction.WorldTransaction.commit afterSave.tx.parent =
           .ok reply → match reply with
           | .Ok () => run = .ok ((.Ok value, returned, ()), match session.local with
             | some binding => .Sandbox binding.sandbox | none => .None)
@@ -255,9 +309,9 @@ theorem fresh_unload (inbox : model.Inbox) (afterLoad : StandardRecord Unit) (s 
     have refused := journal_error journal intent context error _
       (started_reply hook journal intent context () begun after ns started borrowed _ () parent)
     cases h : toRequest error <;> simpa only [h, ends, if_true] using refused
-  · intro afterSave saved reply committed
+  · intro afterSave saved allowed reply committed
     have body := recording afterSave s e _ loaded admitted absent ⟨source,capture,operation⟩ appended read (.Ok ()) saved
-    have returned := commit_reply journal intent context begun after ns started borrowed afterSave _ body reply committed
+    have returned := commit_reply journal intent context begun after ns started borrowed afterSave _ body allowed reply committed
     cases reply with
     | Ok result =>
       cases result
@@ -284,7 +338,7 @@ theorem fresh_sqlite_outcome (inbox : model.Inbox) (afterLoad : StandardRecord U
     let returned := {journal with journal := ⟨after.base⟩}
     ∃ (next : model.Inbox) (e : Usize), inbox.record intent = .ok (.Ok (s,e), next) ∧
       next.state s e = .ok value ∧
-      ∀ afterSave, originalSave next afterLoad = .ok (.Ok (), afterSave) →
+      ∀ afterSave, originalSave next afterLoad = .ok (.Ok (), afterSave) → GatePassed afterSave intent →
         let owner := afterSave.tx.parent
         ∀ (raw : Raw) (world : SandproofParentCommitRust.World) (observed : Option SandproofParentCommitRust.World),
           owner.transaction = some raw →
@@ -308,20 +362,20 @@ theorem fresh_sqlite_outcome (inbox : model.Inbox) (afterLoad : StandardRecord U
   obtain ⟨next, e, recorded, read, _, finish⟩ := fresh_unload journal intent context begun after ns
     started borrowed inbox afterLoad s loaded config valid op selected accept
   refine ⟨next, e, recorded, read, ?_⟩
-  intro afterSave saved owner raw world observed live present
+  intro afterSave saved allowed owner raw world observed live present
   constructor
   · intro error refused
-    exact finish afterSave saved (.Err error) (commit_validation_error owner raw world error live present refused)
+    exact finish afterSave saved allowed (.Err error) (commit_validation_error owner raw world error live present refused)
   intro checks available physical
   constructor
   · intro free committed
     obtain ⟨reply, seen⟩ := SandproofParentCommitRust.ParentResults.actual_commit_success_and_original_observation
       afterSave.tx.parent raw world observed live present checks available free committed physical
-    exact ⟨finish afterSave saved (.Ok ()) reply, seen⟩
+    exact ⟨finish afterSave saved allowed (.Ok ()) reply, seen⟩
   · intro error failed
     obtain ⟨reply, seen⟩ := SandproofParentCommitRust.ParentResults.actual_commit_unknown_and_original_observation
       afterSave.tx.parent raw world error observed live present checks available failed physical
-    exact ⟨finish afterSave saved (.Err (.CommitUncertain error)) reply, seen⟩
+    exact ⟨finish afterSave saved allowed (.Err (.CommitUncertain error)) reply, seen⟩
 
 open SandproofStage1RequestRust.sandproof_controller_service.application.coordinator.lifecycle_intent in
 /-- The public decision consumes the ordinary result of the commit on the recorded holder.
@@ -330,7 +384,7 @@ theorem recorded_commit_dispatch (afterSave : StandardRecord Unit) (value : mode
     (recorded : record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
       .ok (.Ok (.Recorded value), afterSave)) :
     journalDecision journal intent context = (do
-      let committed ← SandproofParentCommitRust.controller.transaction.WorldTransaction.commit afterSave.tx.parent
+      let committed ← finishRecording afterSave intent
       let reply : core.result.Result model.LifecycleWorkState JournalError := match committed with
         | .Ok () => .Ok value | .Err error => .Err error
       let action ← data_revocation intent.request.operation (toRequestRustResult reply)
@@ -349,14 +403,8 @@ theorem recorded_commit_dispatch (afterSave : StandardRecord Unit) (value : mode
       Result.ok (reply, {journal with journal := ⟨after.base⟩}, c))
     let action ← data_revocation intent.request.operation (toRequestRustResult returned.1)
     .ok (returned, action)) = _
-  unfold record_transaction_using
-  rw [show (CallerBranches.actualEffects codec).RecordEffectsInst = reads from rfl, recorded]
-  simp [core.result.Result.Insts.CoreOpsTry.branch, hook_return]
-  congr 1
-  funext reply
-  cases reply with
-  | Ok u => cases u; simp
-  | Err error => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  rw [record_with_gate, recorded]
+  simp [bind_assoc]
 
 /-- In the first accepted Unload, the original save supplies the transaction sent to
 SQLite. A normal SQL error returns its payload and a broadcast decision. Failure and
@@ -374,7 +422,7 @@ theorem fresh_sqlite_dispatch (inbox : model.Inbox) (afterLoad : StandardRecord 
     let run := journalDecision journal intent context
     ∃ (next : model.Inbox) (e : Usize), inbox.record intent = .ok (.Ok (s,e), next) ∧
       next.state s e = .ok value ∧
-      ∀ afterSave, originalSave next afterLoad = .ok (.Ok (), afterSave) →
+      ∀ afterSave, originalSave next afterLoad = .ok (.Ok (), afterSave) → GatePassed afterSave intent →
         let owner := afterSave.tx.parent
         ∀ (raw : Raw) (world : SandproofParentCommitRust.World), owner.transaction = some raw →
           SandboxModel.InboxTransaction.CurrentWorldRead.CandidateAt
@@ -390,13 +438,13 @@ theorem fresh_sqlite_dispatch (inbox : model.Inbox) (afterLoad : StandardRecord 
   dsimp only
   obtain ⟨next, e, appended, read⟩ := append_current inbox intent s selected accept
   refine ⟨next, e, appended, read, ?_⟩
-  intro afterSave saved raw world live present checks available
+  intro afterSave saved allowed raw world live present checks available
   let owner := afterSave.tx.parent
   have admitted := (InboxAdmission.accepts_iff inbox intent context).mpr ⟨config, valid⟩
   have absent := (InboxLookup.find_none_iff inbox intent).mpr selected.1
   have recorded := record_after_save begun ns intent context inbox next afterLoad afterSave s e _
     loaded admitted absent op appended read (.Ok ()) saved
-  rw [recorded_commit_dispatch journal intent context begun after ns started borrowed afterSave _ recorded,
+  rw [recorded_commit_dispatch journal intent context begun after ns started borrowed afterSave _ recorded, finish_after_gate afterSave intent allowed,
     SandproofParentCommitRust.ParentResults.actual_commit_reaches_same_finisher owner raw world live present checks]
   obtain ⟨source, capture, operation⟩ := op
   have ends : CoordinatorRevocation.endsAccess intent.request.operation = true := by

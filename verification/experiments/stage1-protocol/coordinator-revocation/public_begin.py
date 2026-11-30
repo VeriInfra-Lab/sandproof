@@ -57,7 +57,7 @@ AUDITS.update('SandproofActualRecordRust.PublicLoadErrors.'+n for n in (
     'standard_effects', 'original_load_error', 'journal_load_refusal'))
 
 AUDITS.update('SandproofActualRecordRust.UnloadCommitOrigin.'+n for n in (
-    'save_errors', 'record_errors', 'broadcast_iff_commit', 'before_begin_witness'))
+    'save_errors', 'record_errors', 'broadcast_iff_finish', 'broadcast_iff_commit', 'before_begin_witness'))
 
 AUDITS.update('SandboxModel.Stage1Protocol.UnloadWorldBegin.'+n for n in (
     'constructor_errors', 'early_uncertainty_iff'))

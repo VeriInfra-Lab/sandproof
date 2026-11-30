@@ -156,7 +156,7 @@ variable [FileHandle] [env : PublicCalls] [SandproofStandardRecordCodec.DecodeCa
     (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
 
 /-- The complete returned journal identifies the connection from the failing BEGIN
-or the successful BEGIN whose recording transaction attempted the final commit. -/
+or the successful BEGIN whose recorded transaction finished through the gate and commit path. -/
 inductive Origin : JournalReply → Prop where
   | before (error : SandproofSqliteSession.SqlError) (after : UnloadWorldBegin.Conn)
       (observed : UnloadWorldBegin.EarlyUncertainty (initial journal) journal.committed_world error after) :
@@ -167,7 +167,7 @@ inductive Origin : JournalReply → Prop where
       (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
       (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
       (recording : originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner))
-      (committed : SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent =
+      (committed : PublicUnload.finishRecording owner intent =
         .ok (.Err (.CommitUncertain error))) :
       Origin (.Err (.CommitUncertain error), {journal with journal := ⟨after.base⟩}, ())
 
@@ -200,7 +200,7 @@ theorem broadcast_iff (unloading : ∃ source capture, intent.request.operation 
       simp only [uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at continuation
       obtain ⟨ns, borrowed, _⟩ := InboxLoad.bind_success_value _ _ _ continuation
       obtain ⟨value, owner, err, recording, committed, rfl⟩ :=
-        (broadcast_iff_commit journal intent context begun after ns started borrowed ⟨_, _, operation⟩ reply).mp broadcast
+        (broadcast_iff_finish journal intent context begun after ns started borrowed ⟨_, _, operation⟩ reply).mp broadcast
       exact .recorded begun after ns value owner err started borrowed recording committed
   · intro origin
     cases origin with
@@ -210,7 +210,7 @@ theorem broadcast_iff (unloading : ∃ source capture, intent.request.operation 
       simpa [fromRequest, toRequest, operation, CoordinatorRevocation.endsAccess] using
         journal_error journal intent context _ _ refused
     | recorded begun after ns value owner err started borrowed recording committed =>
-      exact (broadcast_iff_commit journal intent context begun after ns started borrowed ⟨_, _, operation⟩ _).mpr
+      exact (broadcast_iff_finish journal intent context begun after ns started borrowed ⟨_, _, operation⟩ _).mpr
         ⟨value, owner, err, recording, committed, rfl⟩
 
 /-- A preparation uncertainty returns before any SQL BEGIN observation, even

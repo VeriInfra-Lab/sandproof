@@ -135,8 +135,7 @@ theorem fresh_write_dispatch [FileHandle] (journal : controller.ControllerJourna
         | .Ok count =>
           if count.val = 1 then
             run = (do
-              let committed ← SandproofParentCommitRust.controller.transaction.WorldTransaction.commit
-                (afterWrite afterLoad raw view).tx.parent
+              let committed ← PublicUnload.finishRecording (afterWrite afterLoad raw view) intent
               let result : core.result.Result model.LifecycleWorkState JournalError := match committed with
                 | .Ok () => .Ok value | .Err error => .Err error
               let action ← data_revocation intent.request.operation (toRequestRustResult result)

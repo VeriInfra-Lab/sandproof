@@ -345,14 +345,14 @@ private theorem selected_ne_all (op : SandproofStage1RequestRust.sandproof_proto
 
 include started borrowed in
 /-- After a successful BEGIN, a broadcast for Unload occurs exactly when the
-original recording returned Recorded and the commit on that very holder
+original recording returned Recorded and the gate followed by commit
 returned CommitUncertain. The public reply retains that error's payload. -/
-theorem broadcast_iff_commit (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
+theorem broadcast_iff_finish (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
     (reply : JournalReply) :
     journalDecision journal intent context = .ok (reply, .All) ↔
       ∃ (value : model.LifecycleWorkState) (owner : StandardRecord Unit) (error : SandproofSqliteSession.SqlError),
         originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner) ∧
-        SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent =
+        PublicUnload.finishRecording owner intent =
           .ok (.Err (.CommitUncertain error)) ∧
         reply = (.Err (.CommitUncertain error), {journal with journal := ⟨after.base⟩}, ()) := by
   obtain ⟨source, capture, operation⟩ := unloading
@@ -409,6 +409,23 @@ theorem broadcast_iff_commit (unloading : ∃ source capture, intent.request.ope
     rw [recorded_commit_dispatch journal intent context begun after ns started borrowed owner value recorded, committed]
     simp [toRequestRustResult, toRequest, CoordinatorRevocation.failure, operation, CoordinatorRevocation.endsAccess]
 
+include started borrowed in
+/-- When the post-save gate has admitted this recording, the uncertainty is
+specifically from the commit of that same owner. -/
+theorem broadcast_iff_commit (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
+    (gates : ∀ value owner, originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner) →
+      PublicUnload.GatePassed owner intent) (reply : JournalReply) :
+    journalDecision journal intent context = .ok (reply, .All) ↔
+      ∃ value owner error,
+        originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner) ∧
+        SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent =
+          .ok (.Err (.CommitUncertain error)) ∧
+        reply = (.Err (.CommitUncertain error), {journal with journal := ⟨after.base⟩}, ()) := by
+  rw [broadcast_iff_finish journal intent context begun after ns started borrowed unloading]
+  constructor <;> rintro ⟨value, owner, error, recorded, finished, returned⟩ <;>
+    exact ⟨value, owner, error, recorded, by
+      simpa only [PublicUnload.finish_after_gate owner intent (gates value owner recorded)] using finished, returned⟩
+
 /-- A typed World-read provider can itself supply an uncertainty before opening
 a transaction. Keep the successful-BEGIN premise until V5 excludes this outcome. -/
 theorem before_begin_witness (payload : SandproofSqliteSession.SqlError)
@@ -431,3 +448,5 @@ end SandproofActualRecordRust.UnloadCommitOrigin
 #audit_controller_proof SandproofActualRecordRust.UnloadCommitOrigin.record_errors
 #audit_controller_proof SandproofActualRecordRust.UnloadCommitOrigin.broadcast_iff_commit
 #audit_controller_proof SandproofActualRecordRust.UnloadCommitOrigin.before_begin_witness
+
+#audit_controller_proof SandproofActualRecordRust.UnloadCommitOrigin.broadcast_iff_finish

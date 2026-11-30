@@ -21,15 +21,15 @@ def RecordedOrReplayed (begun : Begun) (ns : Str) (value : model.LifecycleWorkSt
   ∃ owner : StandardRecord Unit,
     originalRecording intent context begun ns = .ok (.Ok (.Replay value), owner) ∨
     (originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner) ∧
-     SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()))
+     PublicUnload.finishRecording owner intent = .ok (.Ok ()))
 
 omit [FileHandle] in
 theorem transaction_success_iff (begun : Begun) (ns : Str) (value : model.LifecycleWorkState) :
     record_transaction_using retirement terminal renewal unload graphic (CallerBranches.actualEffects codec)
       hook (holder begun ns) intent context () = .ok (.Ok value, ()) ↔
       RecordedOrReplayed intent context begun ns value := by
-  unfold record_transaction_using RecordedOrReplayed
-  rw [show (CallerBranches.actualEffects codec).RecordEffectsInst = reads from rfl]
+  unfold RecordedOrReplayed
+  rw [PublicUnload.record_with_gate]
   change (originalRecording intent context begun ns >>= _) = _ ↔ _
   constructor
   · intro completed
@@ -59,7 +59,7 @@ theorem transaction_success_iff (begun : Begun) (ns : Str) (value : model.Lifecy
     · simp [replay, core.result.Result.Insts.CoreOpsTry.branch]
     · rw [recorded]
       simp only [bind_tc_ok, uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch, hook_return]
-      change (SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent >>= _) = _
+      change (PublicUnload.finishRecording owner intent >>= _) = _
       simp [committed]
 
 /-- The successful public reply fixes the BEGIN connection, the borrowed
@@ -269,7 +269,7 @@ def UnloadTarget (reply : JournalReply) (sandbox : U64) : Prop :=
     CurrentTarget value sandbox ∧
     (UnloadPath intent context begun ns (.Replay value) owner ∨
       (UnloadPath intent context begun ns (.Recorded value) owner ∧
-       SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ())))
+       PublicUnload.finishRecording owner intent = .ok (.Ok ())))
 
 theorem unload_sandbox_iff (reply : JournalReply) (sandbox : U64)
     (unloading : ∃ source capture, intent.request.operation = .Unload source capture) :
