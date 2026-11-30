@@ -463,7 +463,7 @@ impl CenterAssemblyInputs {
         check_protected_directory(&file.redis.writer_root, owner)
             .map_err(|_| AssemblyError::ProtectedInput)?;
         check_registry_directories(&file.template_registry, owner)?;
-        let (mut metadata, branching_enabled) = registry_metadata(
+        let (metadata, branching_enabled) = registry_metadata(
             file.templates,
             file.template_registrations,
             file.template_registry,
@@ -472,23 +472,7 @@ impl CenterAssemblyInputs {
             file.branching,
             &file.nodes,
         )?;
-        let checkpoint_save = match file.checkpoint_save {
-            Some(saved) => {
-                if !sandproof_protocol::checkpoint::host::product_save_approved(&saved.revision)
-                    || saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
-                {
-                    return Err(invalid());
-                }
-                metadata = metadata
-                    .with_checkpoints(saved.limits, vec![saved.revision])
-                    .map_err(|_| invalid())?;
-                Some(crate::CheckpointSavePolicy {
-                    scope: saved.scope,
-                    storage_bytes: saved.storage_bytes,
-                })
-            }
-            None => None,
-        };
+        let (metadata, checkpoint_save) = checkpoint_registration(metadata, file.checkpoint_save)?;
         let provisioning = BusinessEnvelope {
             center: registration,
             metadata,
@@ -521,6 +505,30 @@ impl CenterAssemblyInputs {
             private_build_boundary,
         })
     }
+}
+
+fn checkpoint_registration(
+    metadata: RegistryMetadata,
+    checkpoint: Option<CheckpointSaveFile>,
+) -> Result<(RegistryMetadata, Option<crate::CheckpointSavePolicy>), AssemblyError> {
+    let Some(saved) = checkpoint else {
+        return Ok((metadata, None));
+    };
+    if !sandproof_protocol::checkpoint::host::product_save_approved(&saved.revision)
+        || saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
+    {
+        return Err(AssemblyError::InvalidConfiguration);
+    }
+    let metadata = metadata
+        .with_checkpoints(saved.limits, vec![saved.revision])
+        .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    Ok((
+        metadata,
+        Some(crate::CheckpointSavePolicy {
+            scope: saved.scope,
+            storage_bytes: saved.storage_bytes,
+        }),
+    ))
 }
 
 fn registry_metadata(

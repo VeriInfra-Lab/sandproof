@@ -60,7 +60,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 record
                     .operations()
                     .iter()
-                    .map(|record| record.intent())
+                    .map(sandproof_center_core::LifecycleOperationRecord::intent)
                     .find(|parent| parent.accepted_version == intent.lifecycle_version)
             })
             .ok_or(PortError::NotFound)?;

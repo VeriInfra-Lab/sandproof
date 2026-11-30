@@ -62,27 +62,7 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Err(status) => return response(status, Bytes::new()),
     };
     if matches!(call, Call::SaveCheckpoint) {
-        use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SaveCall};
-        let Ok(call) = serde_json::from_slice::<SaveCall>(&body.to_bytes()) else {
-            return response(StatusCode::BAD_REQUEST, Bytes::new());
-        };
-        if !call.dispatch.valid() || call.dispatch.parent.validate(&context).is_err() {
-            return response(StatusCode::CONFLICT, Bytes::new());
-        }
-        let intent = call.dispatch.intent.clone();
-        return match handler.checkpoint_save(call, context).await {
-            Ok(reply)
-                if reply.as_ref().is_none_or(|r| {
-                    r.intent == intent && r.reserved_bytes <= intent.storage_bytes
-                }) =>
-            {
-                json_response(&reply, SAVE_BODY_BYTES)
-            }
-            Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
-            Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
-                response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
-            }
-        };
+        return checkpoint_command(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::BranchControl) {
         return branch_command(&body.to_bytes(), context, handler).await;
@@ -304,6 +284,34 @@ async fn terminal_command<H: LifecycleReceiver>(
     }
     match handler.close_window(request.clone(), context).await {
         Ok(ack) if ack.matches(&request) => json_response(&ack, TERMINAL_RESULT_BODY_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_command<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SaveCall};
+    let Ok(call) = serde_json::from_slice::<SaveCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.dispatch.valid() || call.dispatch.parent.validate(&context).is_err() {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    let intent = call.dispatch.intent.clone();
+    match handler.checkpoint_save(call, context).await {
+        Ok(reply)
+            if reply
+                .as_ref()
+                .is_none_or(|r| r.intent == intent && r.reserved_bytes <= intent.storage_bytes) =>
+        {
+            json_response(&reply, SAVE_BODY_BYTES)
+        }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())

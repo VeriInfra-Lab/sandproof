@@ -934,30 +934,11 @@ mod checkpoint_save {
         }
     }
 
-    #[tokio::test]
-    async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
-        let fixture = Fixture::new().await;
-        let root = fixture
-            .dir
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("checkpoints");
-        DirBuilder::new().mode(0o700).create(&root).unwrap();
-        fixture
-            .app
-            .configure_checkpoint_materials(
-                &root,
-                HostCheckpointMaterialLimits {
-                    max_checkpoints: 2,
-                    max_bytes: 256,
-                },
-            )
-            .unwrap();
+    fn dispatch(fixture: &Fixture) -> SaveDispatch {
         let parent = fixture.request.parent.clone();
         let mut operation = fixture.request.operation.clone();
         operation.sequence = 8.try_into().unwrap();
-        let dispatch = SaveDispatch {
+        SaveDispatch {
             intent: SaveIntent {
                 node: parent.node.clone(),
                 checkpoint: "cp-host-streams".try_into().unwrap(),
@@ -988,7 +969,30 @@ mod checkpoint_save {
                 operation,
             },
             parent,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn host_capture_adopts_each_real_stream_and_observes_without_recapture() {
+        let fixture = Fixture::new().await;
+        let root = fixture
+            .dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("checkpoints");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fixture
+            .app
+            .configure_checkpoint_materials(
+                &root,
+                HostCheckpointMaterialLimits {
+                    max_checkpoints: 2,
+                    max_bytes: 256,
+                },
+            )
+            .unwrap();
+        let dispatch = dispatch(&fixture);
         let calls = Arc::new(AtomicUsize::new(0));
         let prepare = |invoke: Arc<AtomicUsize>| {
             move |_: &local::TestHost,
