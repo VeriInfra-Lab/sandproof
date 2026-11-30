@@ -19,7 +19,26 @@ ning 从该提交重新编译协议库和抽取包，对 request、manifest、ca
 `negative/result.json` 的 SHA-256 为 `b25028b1dc12b53bcca69ef83d698b65d115fed74ddb7d66c898c98f1f5b6d4c`。
 same-incarnation、key-only-replay、skip-capture-binding、session-only-envelope 四项使用原断言，
 正确版和恢复版均退出 0，错误版均退出 101。该试次覆盖原 Rust 错误分支。
-原 Lean 结论仍受其登记条件约束。当前候选的正式输入准入、内核与服务检查、生产 JSON 对应及系统验收分别登记。
+统筹验收提交为 `c4eab160fa8549d71b8c1b34d3a016bc332a48b5`，业务源码仍为上述候选。
+更新当前 V3 输入集合后，`formal.py --case correct` 通过三份正确视图的 Lean 内核、
+服务及审计；carriers、request、manifest 各检查 6、22、19 份文件。原结果在
+`/data2/sandproof/runs/pr1191-formal-correct.pZ2xN29h/formal/result.json`，
+SHA-256 为 `b7e3a6a642195bbcbb99d32ed4e75eb44735d96ffc062f96529017987385917a`。
+四个配对的原形式错误版在 `/data2/sandproof/runs/pr1191-formal-negatives.Pb5as840`
+按用例名保存原结果，每路 4 核、两路并行。各入口从原生错误版本和归档重建对应视图，
+通过各自的内核、原服务和依赖审计。此次范围限 V3 协议组件的上述五个 case。
+同一业务源码的生产 JSON 检查在 `/data2/sandproof/runs/pr1191-json-sources.pQDzPvPB`
+重新生成 accepted 入口和 schema-result 的四份物理 Lean 输入，全部与历史视图逐字节一致。
+`984f3f0a` 的正式读回从原目录核对 15 份登记文件和 10 份物理文件，结果保存在
+`/data2/sandproof/validation/pr1191-json-readback.kqL0VGL2/readback/result.json`，
+SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`。
+
+`fd5c103e` 将新增协议模块纳入 StandardRecord 编译输入，对 `releasing` 和
+`current_operation` 两个只读方法执行原捕获、内核和服务检查。
+`/data2/sandproof/runs/pr1191-standard-read.z3FQ6zze/standard-read/result.json`
+记录实际运行，SHA-256 为 `433ef39519f19e61120a82c835c86063c93d96549813a543e2fbff7cc5df8dbf`。
+此候选的 full、protocol-convergence 和 create-delivery 均可列出登记计划。
+其他组件的正式验收、分支持久化与产品系统验收分别记录。
 
 ## 历史 Unload 重放与当前连接的授权撤销
 
