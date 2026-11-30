@@ -516,7 +516,34 @@ fn unverified_original_continuation_keeps_the_unload_pending_and_allows_destroy(
     );
     // Destroy receives its normal positive native Stop/Cleanup observations.
     // The original management listener remains unobservable across the turn.
-    app.advance_current_workflow(sandbox).unwrap();
+    state.lock().unwrap().terminal_drain_gate = Some((7, 11));
+    assert!(app.advance_current_workflow(sandbox).unwrap());
+    assert!(
+        !app.lifecycle_destroy_cleaned(&destroy, &v3::context())
+            .unwrap()
+    );
+    // Runtime release alone still leaves the captured-material obligation.
+    // Read the original retirement work and return its fully bound evidence.
+    drop(app);
+    let journal = v3::open(&path);
+    let question = journal
+        .lifecycle_material_retirement_questions(sandbox)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let plan = b"controlled original continuation material retirement".to_vec();
+    let reply = crate::capture::MaterialRetirementObservation {
+        work_binding: question.request.binding_digest().unwrap(),
+        plan_binding: super::super::digest(&plan),
+    };
+    drop(journal);
+    {
+        let mut state = state.lock().unwrap();
+        state.material_plan = Some(plan);
+        state.material_observation = Some(reply);
+    }
+    let app = reopened(&path, state.clone(), 30);
+    assert_eq!(app.maintain().unwrap().retired_sandboxes, 1);
     assert!(
         app.lifecycle_destroy_cleaned(&destroy, &v3::context())
             .unwrap()

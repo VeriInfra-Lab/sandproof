@@ -182,10 +182,24 @@ impl LinuxWorker {
         // own tracked shared routes. No new Full or initialization is sent.
         let _guard = slot.helper_gate.try_acquire(Some(&slot))?;
         self.check_continue_context(context)?;
-        context.runtime.continue_original_vm(
-            context.work.source().resource.id.as_str(),
-            &context.expected,
-        )?;
+        let identity = context.work.identity();
+        let name = context.work.source().resource.id.as_str();
+        let secret = self.secret(identity.key.sandbox, identity.generation)?;
+        if self.require_hot_fanout_pin(&secret)?.is_some()
+            && !matches!(
+                context.work.end_receipt().end,
+                core::capture::CaptureWorkEnd::Returned { .. }
+            )
+        {
+            // On the fixed Firecracker version, PATCHing a paused vsock VM
+            // without a SnapshotCreate can strand its RX path. An already
+            // Running original can still be observed through the usual
+            // same-candidate management and envd checks.
+            return context.require_running();
+        }
+        context
+            .runtime
+            .continue_original_vm(name, &context.expected)?;
         Ok(())
     }
 
