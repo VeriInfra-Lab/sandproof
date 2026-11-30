@@ -12,6 +12,15 @@ from .control import identifier, private_directory, sync_directory
 
 VERSION = 1
 SHA256 = re.compile(r"[0-9a-f]{64}")
+PUBLIC_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+def _public_id(value):
+    # Public ids are compared as data. Private operation and candidate ids
+    # keep their separate constraints because they become path components.
+    if type(value) is not str or not PUBLIC_ID.fullmatch(value):
+        raise ValueError("invalid public checkpoint identity")
+    return value
 
 
 @dataclass(frozen=True)
@@ -25,8 +34,8 @@ class Target:
     def parse(cls, value):
         if type(value) is not dict or value.keys() != {"session_id", "kind", "target_id", "generation"}:
             raise ValueError("invalid checkpoint target")
-        session = identifier(value["session_id"])
-        target = identifier(value["target_id"])
+        session = _public_id(value["session_id"])
+        target = _public_id(value["target_id"])
         kind = value["kind"]
         if kind not in ("session", "branch") or (kind == "session" and session != target):
             raise ValueError("invalid checkpoint target kind")
@@ -71,8 +80,8 @@ class Plan:
         if type(budget) is not int or not 0 < budget < 1 << 63:
             raise ValueError("invalid checkpoint material budget")
         return cls(kind, identifier(value["operation_id"]), identifier(value["runtime_id"]),
-                   _generation(value["generation"]), identifier(value["checkpoint_id"]),
-                   Target.parse(value["target"]), identifier(value["scope"]), budget, candidate, digest)
+                   _generation(value["generation"]), _public_id(value["checkpoint_id"]),
+                   Target.parse(value["target"]), _public_id(value["scope"]), budget, candidate, digest)
 
     def wire(self):
         return {name: value for name, value in asdict(self).items() if value is not None}

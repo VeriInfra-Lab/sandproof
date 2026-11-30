@@ -117,6 +117,16 @@ class CheckpointGuestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.owner(generation=10)
 
+    def test_public_identifiers_are_data_and_private_ids_still_fence_paths(self):
+        value = copy.deepcopy(SAMPLES[1]["request"]["plan"])
+        value["checkpoint_id"] = "a" * 127 + "."
+        value["scope"] = "workspace.v2"
+        value["target"].update(session_id="session.v1", target_id="session.v1")
+        self.assertEqual(Plan.parse(value).wire(), value)
+        value["operation_id"] = "unsafe.name"
+        with self.assertRaises(ValueError):
+            Plan.parse(value)
+
     def test_absence_and_unavailable_are_distinct_from_success(self):
         with self.owner() as owner:
             self.assertEqual(owner.dispatch(SAMPLES[3]["request"])["status"], "unknown")

@@ -12,7 +12,7 @@ from .linux import OVERLAY_PATH, _mount, _spawn_member, _write_control
 
 UNSHARE = "/usr/bin/unshare"
 ENV = {"LANG": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
-KEEPER = 'mount --bind "$1" /work; exec /bin/sleep infinity'
+KEEPER = '/usr/sbin/ip link set lo up; mount --bind "$1" /work; exec /bin/sleep infinity'
 
 
 class CandidateScopes:
@@ -71,6 +71,7 @@ class CandidateScopes:
         if not scope.exists():
             return None
         own_ns = Path("/proc/self/ns/pid").stat().st_ino
+        keepers = []
         for pid in _pids(scope):
             try:
                 process = Process.read(pid)
@@ -82,8 +83,10 @@ class CandidateScopes:
             except (FileNotFoundError, ProcessLookupError, StopIteration):
                 continue
             if values[-1] == "1" and process.current():
-                return Candidate(process, scope, slot / "root")
-        return None
+                keepers.append(process)
+        if len(keepers) != 1:
+            return None
+        return Candidate(keepers[0], scope, slot / "root")
 
     def retire(self, plan):
         slot, scope = self._paths(plan)

@@ -9,9 +9,11 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+from unittest.mock import patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout.checkpoint_material import CheckpointMaterials, write_ext4_volume
+from tools.hot_fanout import checkpoint_linux as linux
+from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
 from tools.hot_fanout.service import _read_frame, _reply, _write_frame
 from tools.tests.test_checkpoint_guest import SAMPLES
 
@@ -165,6 +167,50 @@ class MaterialTests(unittest.TestCase):
                 staged.write_bytes(b"missing")
                 response, _ = exchange(observe)
                 self.assertEqual(response["status"], "unknown")
+
+
+    def test_live_mount_requires_exact_readonly_root_backing_and_size(self):
+        self.stage()
+        imported = self.materials.imported(self.prepare)
+        volume = imported.process
+        mounted = self.root / "process"
+        mounted.mkdir()
+        dev = mounted.stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        nodes = self.root / "devices"
+        loop = nodes / device / "loop"
+        loop.mkdir(parents=True)
+        backing = loop / "backing_file"
+        backing.write_text(str(volume) + "\n")
+        row = f"81 22 {device} / {mounted} ro,nodev,nosuid,noexec - ext4 /dev/loop0 ro"
+        fact = _mount_occupancy(mounted, volume, imported.sizes[0], row, nodes)
+        self.assertEqual((fact.mount_id, fact.backing_inode, fact.bytes),
+                         (81, volume.stat().st_ino, len(BLOBS[0])))
+        for changed in ("", row + "\n" + row, row.replace("ro,nodev", "rw,nodev"),
+                        row.replace(" - ext4 ", " - tmpfs ")):
+            with self.subTest(changed=changed), self.assertRaises(OSError):
+                _mount_occupancy(mounted, volume, imported.sizes[0], changed, nodes)
+        backing.write_text(str(imported.layers[0]) + "\n")
+        with self.assertRaises(OSError):
+            _mount_occupancy(mounted, volume, imported.sizes[0], row, nodes)
+
+    def test_prepared_receipt_binds_keeper_and_cgroup_identity(self):
+        keeper = linux.Process(11, 100, 17)
+        worker = linux.Process(12, 200, 17)
+        cgroup = self.root / "candidate"
+        cgroup.mkdir()
+        (cgroup / "cgroup.procs").write_text("11\n12\n")
+        candidate = linux.Candidate(keeper, cgroup, self.root)
+        with (patch.object(linux.Process, "read", return_value=worker),
+              patch.object(linux.Process, "current", return_value=True),
+              patch.object(linux, "_workspace_matches", return_value=True),
+              patch.object(linux, "_state", return_value="T")):
+            receipt = linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ())
+            self.assertEqual(receipt["keeper"]["pid"], keeper.pid)
+            self.assertEqual(receipt["process"]["start_ticks"], worker.start_ticks)
+            self.assertEqual(receipt["scope"]["inode"], cgroup.stat().st_ino)
+            with patch.object(linux, "_pids", side_effect=({11, 12}, {11, 13})):
+                self.assertIsNone(linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ()))
 
 
 class Ext4MaterialTests(unittest.TestCase):
