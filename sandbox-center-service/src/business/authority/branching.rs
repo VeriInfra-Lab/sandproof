@@ -443,6 +443,9 @@ impl SharedBusinessAuthority {
                     .and_then(|ledger| ledger.find_mut(operation))
                     .ok_or(DecisionError::NotFound)?;
                 change(current, record).map_err(to_authority)?;
+                if let Some(checkpoints) = &mut next.metadata.checkpoints {
+                    checkpoints.reconcile_historical_executions(record);
+                }
                 Ok((next, ()))
             })
             .map_err(authority_error)

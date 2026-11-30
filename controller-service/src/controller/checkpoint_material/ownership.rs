@@ -110,6 +110,7 @@ impl CheckpointReadMaterial {
         destination.write_all(&size.to_be_bytes())?;
         destination.write_all(&manifest)?;
         for (source, file) in self.files.iter_mut().zip(&self.plan.files) {
+            std::io::Seek::rewind(source)?;
             if std::io::copy(source, &mut destination)? != file.bytes.get() {
                 return Err(JournalError::InvalidHostEvidence);
             }

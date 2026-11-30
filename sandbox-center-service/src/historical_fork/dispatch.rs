@@ -1,8 +1,8 @@
 //! Advance the exact Redis plan through an authenticated host adapter.
 use crate::{
-    CenterApplication, HostPort, TemplateProvider,
+    CenterApplication, HostPort, RegisteredHosts, TemplateProvider,
     business::{HistoricalForkObservation, SharedBusinessAuthority},
-    checkpoint::CheckpointPlan,
+    checkpoint::{Allocation, CandidateEvidence, CheckpointPlan},
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
@@ -19,9 +19,9 @@ pub struct HistoricalHostReceipt {
 
 pub enum HistoricalHostWork<'a> {
     Prepare(&'a ForkReadIntent),
-    Observe,
+    Observe(&'a ForkReadIntent),
     Activate,
-    Discard,
+    Discard(&'a ForkReadIntent),
 }
 
 /// The implementation selects the registered endpoint and verifies its
@@ -59,11 +59,11 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             Err(PortError::Conflict) => (authority.checkpoint_reconciliation(operation)?, false),
             Err(error) => return Err(error),
         };
-        let claim;
+        let claim = || read_intent(&plan, authority.historical_fork_destination(&plan, now)?);
+        let material;
         let work = if initial {
-            let destination = authority.historical_fork_destination(&plan, now)?;
-            claim = read_intent(&plan, destination)?;
-            HistoricalHostWork::Prepare(&claim)
+            material = claim()?;
+            HistoricalHostWork::Prepare(&material)
         } else {
             match authority
                 .query_checkpoint_operation(
@@ -74,12 +74,18 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 )?
                 .outcome
             {
-                Outcome::CleaningUp {} => HistoricalHostWork::Discard,
+                Outcome::CleaningUp {} => {
+                    material = claim()?;
+                    HistoricalHostWork::Discard(&material)
+                }
                 Outcome::Reconciling {} => {
                     match authority.checkpoint_activation_decision(operation) {
                         Ok(planned) if planned == plan => HistoricalHostWork::Activate,
                         Ok(_) => return Err(PortError::Conflict),
-                        Err(PortError::NotFound) => HistoricalHostWork::Observe,
+                        Err(PortError::NotFound) => {
+                            material = claim()?;
+                            HistoricalHostWork::Observe(&material)
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -124,4 +130,85 @@ fn read_intent(
         manifest: plan.input_manifest.ok_or(PortError::Invalid)?,
         adoption: plan.input_adoption.ok_or(PortError::Invalid)?,
     })
+}
+
+impl HistoricalForkHost for RegisteredHosts {
+    fn drive_fork(
+        &self,
+        original: &CheckpointPlan,
+        work: HistoricalHostWork<'_>,
+    ) -> Result<Option<HistoricalHostReceipt>, PortError> {
+        use sandproof_controller_service::application::branching::{
+            BranchControlAction, BranchControlRequest, BranchStartFailure,
+            historical::{HistoricalPrepareCall, HistoricalPrepareResult},
+        };
+
+        let Allocation::Fork { placement } = &original.allocation else {
+            return Err(PortError::Invalid);
+        };
+        let (material, action) = match work {
+            HistoricalHostWork::Prepare(material) => (material, BranchControlAction::Start {}),
+            HistoricalHostWork::Observe(material) => (material, BranchControlAction::Observe {}),
+            HistoricalHostWork::Discard(material) => {
+                (material, BranchControlAction::Release { branch: None })
+            }
+            HistoricalHostWork::Activate => return Ok(None),
+        };
+        let client = self.client(&original.host)?;
+        let call = HistoricalPrepareCall {
+            branches: BranchControlRequest {
+                parent: material.destination.clone(),
+                operation: original.operation.clone(),
+                batch: placement.batch.clone(),
+                targets: placement.targets.clone(),
+                action: action.clone(),
+            },
+            material: material.clone(),
+        };
+        let result = self
+            .runtime
+            .block_on(client.historical_prepare(&call))
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .result;
+        let observation = match (action, result) {
+            (_, HistoricalPrepareResult::Pending {}) => return Ok(None),
+            (
+                BranchControlAction::Start {} | BranchControlAction::Observe {},
+                HistoricalPrepareResult::Prepared { receipts },
+            ) => HistoricalForkObservation::Prepared(
+                placement
+                    .branches
+                    .iter()
+                    .zip(&placement.targets)
+                    .zip(receipts)
+                    .map(|((execution, endpoint), prepared)| CandidateEvidence {
+                        execution: execution.clone(),
+                        port: Some(endpoint.port),
+                        prepared,
+                    })
+                    .collect(),
+            ),
+            (
+                BranchControlAction::Start {},
+                HistoricalPrepareResult::Unavailable { ordinal, receipt },
+            ) => HistoricalForkObservation::Failed {
+                ordinal,
+                reason: BranchStartFailure::GuestSetupFailed,
+                evidence: receipt,
+            },
+            (
+                BranchControlAction::Release { branch: None },
+                HistoricalPrepareResult::Discarded { receipts },
+            ) => HistoricalForkObservation::Cleaned(
+                super::guest::GuestForkCleanup::registered_discard(original, &receipts)
+                    .ok_or(PortError::Conflict)?,
+            ),
+            _ => return Err(PortError::Conflict),
+        };
+        Ok(Some(HistoricalHostReceipt {
+            authenticated_node: original.host.clone(),
+            original: original.clone(),
+            observation,
+        }))
+    }
 }

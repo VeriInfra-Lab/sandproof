@@ -141,7 +141,7 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
 }
 
 impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::RegisteredHosts, T> {
-    /// Drive one save selected from the existing bounded Redis ledger.
+    /// Drive one save or historical fork from the bounded Redis ledger.
     ///
     /// # Errors
     /// Unknown work is left in the original ledger for observation.
@@ -165,11 +165,17 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::Regi
                 .map_err(|_| PortError::OutcomeUnknown)?
                 .clone();
             let saves = authority.unfinished_checkpoint_saves()?;
-            if !saves.is_empty() {
-                application
-                    .drive_checkpoint_save(&saves[selected % saves.len()], &application.hosts)?;
+            let forks = authority.unfinished_historical_forks()?;
+            let count = saves.len() + forks.len();
+            if count == 0 {
+                return Ok(());
             }
-            Ok(())
+            let index = selected % count;
+            if let Some(save) = saves.get(index) {
+                application.drive_checkpoint_save(save, &application.hosts)
+            } else {
+                application.drive_historical_fork(&forks[index - saves.len()], &application.hosts)
+            }
         })
         .await
         .map_err(|_| PortError::OutcomeUnknown)?

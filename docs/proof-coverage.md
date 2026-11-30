@@ -416,6 +416,13 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
 当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
 
+#1184 的 [HistoricalFork](../SandboxModel/BranchCheckpoint/HistoricalFork.lean)
+保持以原候选回执为前提的局部义务。注册宿主叠加候选以实际 Redis、SQLite 和原
+VMM gate 接口组合派发，准备、逐路丢弃及读者结算经过受控提供方回归。
+当前对应缺口包括新 mTLS 调用、实际文件流和来宾候选回执到形式假设的连接，
+以及候选 envd 激活、原 SDK 数据授权和实际 VMM 退出的组合证明。
+旧预备起点和历史派生的原证据分别绑定实际候选，详见 [#1201](https://github.com/VeriInfra-Lab/sandproof/pull/1201)。
+
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`
 身份按明确影响核对复用，不称七场都在 b81 重跑。续期组合另有真实 Redis 正反回归。

@@ -176,6 +176,8 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_release: Option<RestoreSourceRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_executions: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<MaterialRetirementStatus>,
 }
 
@@ -841,6 +843,14 @@ impl CheckpointLedger {
             .collect()
     }
 
+    pub(crate) fn unfinished_historical_keys(&self) -> Vec<OperationKey> {
+        self.records
+            .iter()
+            .filter(|row| !row.settled() && row.plan.historical.is_some())
+            .map(|row| row.plan.operation.clone())
+            .collect()
+    }
+
     pub(crate) fn unfinished_save_keys(&self) -> Vec<OperationKey> {
         self.records
             .iter()
@@ -893,6 +903,26 @@ impl CheckpointLedger {
                     && history.batch.placement().targets == targets
             })
         })
+    }
+
+    pub(crate) fn reconcile_historical_executions(
+        &mut self,
+        batch: &crate::branch_batch::BranchBatchRecord,
+    ) {
+        if !self.shares_historical_batch(batch) {
+            return;
+        }
+        if let Some(row) = self.find_mut(batch.recorded_plan().0)
+            && matches!(
+                &row.progress,
+                Progress::Finished {
+                    disposition: HostDisposition::Activated { .. },
+                    ..
+                }
+            )
+        {
+            row.historical_executions = u16::try_from(batch.reserved()).ok();
+        }
     }
 
     pub(crate) fn queued_historical_plans(&self) -> impl Iterator<Item = &CheckpointPlan> {
@@ -976,7 +1006,7 @@ impl CheckpointLedger {
                 let additional_executions = if row.source_release.is_some() {
                     0
                 } else {
-                    additional_executions
+                    row.historical_executions.unwrap_or(additional_executions)
                 };
                 Some((
                     bytes.checked_add(additional_bytes)?,
@@ -1054,6 +1084,7 @@ impl CheckpointLedger {
             deletion: None,
             reader_release: None,
             source_release: None,
+            historical_executions: None,
             retirement: None,
         });
         Ok(())
@@ -1074,6 +1105,13 @@ impl CheckpointLedger {
                     && row.reader_release.as_ref().is_none_or(|release| row.valid_reader_release(release))
                     && row.source_release.as_ref().is_none_or(|release| row.valid_source_release(release))
                     && row.valid_retirement()
+                    && row.historical_executions.is_none_or(|count| {
+                        plan.historical.is_some()
+                            && count <= plan.charges().1
+                            && matches!(&row.progress, Progress::Finished {
+                                disposition: HostDisposition::Activated { .. }, ..
+                            })
+                    })
                     && (!row.reader_held() || self.records[..index].iter().any(|parent| {
                         parent.plan.host == plan.host && parent.plan.operation.owner == plan.operation.owner
                             && parent.retirement.is_none()

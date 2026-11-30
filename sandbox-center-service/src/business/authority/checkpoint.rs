@@ -190,6 +190,13 @@ impl SharedBusinessAuthority {
         ))
     }
 
+    pub(crate) fn unfinished_historical_forks(&self) -> Result<Vec<OperationKey>, PortError> {
+        Ok(self.snapshot()?.metadata.checkpoints.as_ref().map_or_else(
+            Vec::new,
+            crate::checkpoint::CheckpointLedger::unfinished_historical_keys,
+        ))
+    }
+
     pub(crate) fn unfinished_checkpoint_saves(&self) -> Result<Vec<OperationKey>, PortError> {
         Ok(self.snapshot()?.metadata.checkpoints.as_ref().map_or_else(
             Vec::new,

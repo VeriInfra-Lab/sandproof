@@ -122,6 +122,38 @@ impl<H: ControllerHost> ControllerApplication<H> {
         })
     }
 
+    /// Check the original Create template associated with a private fork carrier.
+    ///
+    /// # Errors
+    /// Foreign, changed or unregistered carriers cannot run checkpoint work.
+    pub fn require_checkpoint_fork_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<(), ApplicationError> {
+        self.with_checkpoint_journal(context, &claim.node, |journal| {
+            journal
+                .require_checkpoint_reader_destination(
+                    &claim.destination,
+                    context,
+                    self.clock.now_ms()?,
+                )
+                .map_err(map_journal)?;
+            if !journal
+                .checkpoint_validation_template_matches(
+                    &claim.destination,
+                    &claim.template_revision,
+                    &descriptor,
+                )
+                .map_err(map_journal)?
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            Ok(())
+        })
+    }
+
     /// Stream the exact saved graph under the original restore/fork operation.
     ///
     /// # Errors

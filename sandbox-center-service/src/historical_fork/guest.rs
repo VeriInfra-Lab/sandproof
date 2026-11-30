@@ -134,6 +134,31 @@ pub struct GuestForkCleanup {
 }
 
 impl GuestForkCleanup {
+    pub(crate) fn registered_discard(
+        original: &CheckpointPlan,
+        receipts: &[ContentDigest],
+    ) -> Option<Self> {
+        let expected = original
+            .historical
+            .as_ref()?
+            .batch
+            .placement()
+            .targets
+            .len();
+        if expected == 0
+            || expected != receipts.len()
+            || receipts.iter().any(|r| *r.as_bytes() == [0; 32])
+        {
+            return None;
+        }
+        let encoded = serde_json::to_vec(receipts).ok()?;
+        let digest = ring::digest::digest(&ring::digest::SHA256, &encoded);
+        Some(Self {
+            original: Box::new(original.clone()),
+            digest: ContentDigest::from_sha256(digest.as_ref().try_into().ok()?),
+        })
+    }
+
     pub(crate) fn matches(&self, plan: &CheckpointPlan) -> bool {
         self.original.as_ref() == plan
     }
@@ -163,7 +188,11 @@ pub fn discard_guest_fork<E>(
         if let Ok(reply) = exchange(&request)
             && guest_fork_result(&request, &reply) == GuestForkResult::Discarded
         {
-            acknowledged.push(reply);
+            let canonical = serde_json::to_vec(&reply).ok()?;
+            acknowledged.push(
+                sandproof_controller_service::application::branching::historical::
+                    historical_guest_reply_digest(&canonical),
+            );
         } else {
             complete = false;
         }
@@ -171,10 +200,5 @@ pub fn discard_guest_fork<E>(
     if !complete {
         return None;
     }
-    let encoded = serde_json::to_vec(&acknowledged).ok()?;
-    let digest = ring::digest::digest(&ring::digest::SHA256, &encoded);
-    Some(GuestForkCleanup {
-        original: Box::new(original.clone()),
-        digest: ContentDigest::from_sha256(digest.as_ref().try_into().ok()?),
-    })
+    GuestForkCleanup::registered_discard(original, &acknowledged)
 }

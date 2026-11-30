@@ -1,4 +1,6 @@
 //! Wire types for same-VM training fan-out.
+pub mod historical;
+
 use sandproof_protocol::{
     ResourceId, SandboxId,
     internal::NodeIdentity,

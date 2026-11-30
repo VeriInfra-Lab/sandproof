@@ -7,6 +7,7 @@ use crate::lifecycle::{CREATE_OBSERVATION_BODY_BYTES, CenterPeerRegistration, RE
 use http_body_util::Collected;
 use sandproof_controller_service::application::branching::{
     BRANCH_CONTROL_BODY_BYTES, BranchControlRequest,
+    historical::{HISTORICAL_PREPARE_BYTES, HistoricalPrepareCall},
 };
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, RecordedLifecycleIntent};
 
@@ -23,6 +24,7 @@ pub(super) enum Call {
     RenewalConfirm,
     BranchControl,
     SaveCheckpoint,
+    HistoricalPrepare,
 }
 
 pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
@@ -46,6 +48,8 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     let limit = if matches!(call, Call::SaveCheckpoint) {
         sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES
+    } else if matches!(call, Call::HistoricalPrepare) {
+        HISTORICAL_PREPARE_BYTES
     } else if matches!(call, Call::BranchControl) {
         BRANCH_CONTROL_BODY_BYTES
     } else if matches!(call, Call::Validation) {
@@ -63,6 +67,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     };
     if matches!(call, Call::SaveCheckpoint) {
         return checkpoint_command(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::HistoricalPrepare) {
+        return historical_prepare(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::BranchControl) {
         return branch_command(&body.to_bytes(), context, handler).await;
@@ -151,6 +158,26 @@ async fn read_command(
         .collect()
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn historical_prepare<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    let Ok(command) = serde_json::from_slice::<HistoricalPrepareCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !command.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.historical_prepare(command.clone(), context).await {
+        Ok(reply) if reply.matches(&command) => json_response(&reply, HISTORICAL_PREPARE_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
 }
 
 async fn branch_command<H: LifecycleReceiver>(

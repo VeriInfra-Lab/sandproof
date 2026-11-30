@@ -273,31 +273,7 @@ impl SharedBusinessAuthority {
         let operation = &plan.operation;
         let identity = history.batch.batch_identity();
         let targets = &history.batch.placement().targets;
-        let disposition = match observation {
-            HistoricalForkObservation::Prepared(candidates) => HostDisposition::Prepared {
-                candidates: candidates.clone(),
-            },
-            HistoricalForkObservation::Activated {
-                candidates,
-                activation,
-            } => HostDisposition::Activated {
-                candidates: candidates.clone(),
-                activation: *activation,
-            },
-            HistoricalForkObservation::Failed {
-                ordinal, evidence, ..
-            } if *ordinal < targets.len() => HostDisposition::CleaningUp {
-                evidence: *evidence,
-            },
-            HistoricalForkObservation::Failed { .. } => return Err(PortError::Invalid),
-            HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => {
-                HostDisposition::Cleaned {
-                    reason: Failure::ForkFailed,
-                    evidence: evidence.digest(),
-                }
-            }
-            HistoricalForkObservation::Cleaned(_) => return Err(PortError::Conflict),
-        };
+        let disposition = historical_disposition(plan, observation, targets.len())?;
         let receipt = CheckpointReceipt {
             plan: plan.clone(),
             disposition,
@@ -495,5 +471,37 @@ fn unstarted_carrier_ended(
             return None;
         }
         Some((plan, carrier.operations().last()?.terminal()?))
+    })
+}
+
+fn historical_disposition(
+    plan: &CheckpointPlan,
+    observation: &HistoricalForkObservation,
+    count: usize,
+) -> Result<HostDisposition, PortError> {
+    Ok(match observation {
+        HistoricalForkObservation::Prepared(candidates) => HostDisposition::Prepared {
+            candidates: candidates.clone(),
+        },
+        HistoricalForkObservation::Activated {
+            candidates,
+            activation,
+        } => HostDisposition::Activated {
+            candidates: candidates.clone(),
+            activation: *activation,
+        },
+        HistoricalForkObservation::Failed {
+            ordinal, evidence, ..
+        } if *ordinal < count => HostDisposition::CleaningUp {
+            evidence: *evidence,
+        },
+        HistoricalForkObservation::Failed { .. } => return Err(PortError::Invalid),
+        HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => {
+            HostDisposition::Cleaned {
+                reason: Failure::ForkFailed,
+                evidence: evidence.digest(),
+            }
+        }
+        HistoricalForkObservation::Cleaned(_) => return Err(PortError::Conflict),
     })
 }

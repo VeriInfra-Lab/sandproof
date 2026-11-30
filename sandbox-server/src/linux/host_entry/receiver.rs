@@ -6,6 +6,7 @@ use axum::{
 };
 use sandproof_controller_service::application::branching::{
     BranchAccessIdentity, BranchControlReply, BranchControlRequest,
+    historical::{HistoricalPrepareCall, HistoricalPrepareReply},
 };
 use sandproof_controller_service::templates::ComputeLimits;
 use sandproof_host_service::HostFacade;
@@ -56,6 +57,54 @@ impl LifecycleReceiver for RegisteredHost {
                     )
                 },
                 NativeBranchControl::exchange,
+            )
+            .await
+    }
+
+    async fn historical_prepare(
+        &self,
+        call: HistoricalPrepareCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<HistoricalPrepareReply, ReceiveError> {
+        let claim = &call.material;
+        let config = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                config.revision == claim.template_revision
+                    && config.scope == claim.scope
+                    && config.isolated_validation.tenant.get().to_string()
+                        == claim.reader.owner.as_str()
+            })
+            .cloned()
+            .ok_or(ReceiveError::Unavailable)?;
+        let count = call.branches.targets.len();
+        self.facade
+            .lifecycle()
+            .prepare_historical_fork(
+                context,
+                call,
+                config.root,
+                sandproof_host_service::HistoricalPrepareBinding {
+                    runtime: config.runtime,
+                    descriptor: config.isolated_validation.descriptor_digest,
+                    max_material_bytes: config.max_bytes,
+                },
+                move |host, parent| {
+                    let native = host.prepare_branch_control(
+                        parent.sandbox(),
+                        parent.vm(),
+                        parent.generation(),
+                        &config.native_pin,
+                        count,
+                    )?;
+                    Ok(native.map(|driver| {
+                        NativeSaveGuest(
+                            driver,
+                            std::time::Duration::from_millis(config.stream_timeout_ms.get()),
+                        )
+                    }))
+                },
             )
             .await
     }
@@ -305,5 +354,36 @@ impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
             .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)?;
         let header = stream.reply()?;
         Ok((header, stream))
+    }
+}
+
+impl sandproof_host_service::HistoricalPrepareGuest for NativeSaveGuest {
+    fn exchange(
+        &self,
+        request: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+        use sandproof_host_service::CheckpointGuestPort;
+        self.capture(request)
+            .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)
+    }
+
+    fn import(
+        &self,
+        material: &mut sandproof_controller_service::CheckpointReadMaterial,
+        prepare: &serde_json::Value,
+    ) -> Result<(), sandproof_controller_service::JournalError> {
+        sandproof_host_service::checkpoint_material::send_historical_fork_material(
+            material,
+            prepare,
+            |request| {
+                self.0
+                    .open_checkpoint_material(request, self.1)
+                    .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)
+            },
+            |mut stream| {
+                stream.finish_upload()?;
+                Ok(stream.reply()?)
+            },
+        )
     }
 }

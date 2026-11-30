@@ -205,8 +205,12 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
             .checkpoint_has_pending_readers(&owner, &checkpoint)
             .unwrap()
     );
-    for target in targets {
+    for (index, target) in targets.iter().enumerate() {
         authority.revoke_branch(&owner, &target.sandbox).unwrap();
+        assert_eq!(route(index), Err(PortError::NotFound));
+        if index == 0 {
+            assert_eq!(route(1), Ok(targets[1].clone()));
+        }
         assert!(
             authority
                 .checkpoint_has_pending_readers(&owner, &checkpoint)
@@ -237,6 +241,17 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
             .checkpoint_has_pending_readers(&owner, &checkpoint)
             .unwrap()
     );
+    authority
+        .accept_historical_fork(
+            &owner,
+            &competing,
+            &HistoricalForkProvision {
+                batch: "competing".try_into().unwrap(),
+                ..provision()
+            },
+            NOW,
+        )
+        .unwrap();
 }
 
 #[test]

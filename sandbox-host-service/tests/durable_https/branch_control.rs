@@ -790,7 +790,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         )
         .unwrap();
     let parent = &fixture.request.parent;
-    let mut operation = fixture.request.operation;
+    let mut operation = fixture.request.operation.clone();
     operation.sequence = 15_u64.try_into().unwrap();
     let plan = checkpoint_stream_plan(parent, operation.clone());
     let mut stale = plan.clone();
@@ -884,13 +884,149 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         )
         .await
         .unwrap();
-    let read = historical_fork_reader_work(&read).unwrap();
+    let reader = historical_fork_reader_work(&read).unwrap();
     assert_eq!(bytes, b"xx");
     fixture
         .lifecycle
-        .finish_checkpoint_reader(fixture.context, material, read)
+        .finish_checkpoint_reader(fixture.context.clone(), material.clone(), reader)
         .await
         .unwrap();
+    exercise_historical_preparation(fixture, material, read).await;
+}
+
+#[cfg(unix)]
+async fn exercise_historical_preparation(
+    mut fixture: Fixture,
+    material: std::path::PathBuf,
+    mut read: sandproof_protocol::checkpoint::host::ForkReadIntent,
+) {
+    use sandproof_controller_service::application::branching::historical::{
+        HistoricalPrepareCall, HistoricalPrepareResult,
+    };
+    use sandproof_host_service::HistoricalPrepareBinding;
+
+    let sandproof_protocol::lifecycle::LifecycleOperation::Create { create, .. } =
+        local::request().request.operation
+    else {
+        unreachable!()
+    };
+    read.reader = fixture.request.operation.clone();
+    fixture.request.targets[0].sandbox = "branch-first".try_into().unwrap();
+    fixture.request.targets[1].sandbox = "branch-second".try_into().unwrap();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let drive = |action, lose_discard| {
+        let mut branches = fixture.request.clone();
+        branches.action = action;
+        let trace = Arc::clone(&trace);
+        fixture.lifecycle.prepare_historical_fork(
+            fixture.context.clone(),
+            HistoricalPrepareCall {
+                branches,
+                material: read.clone(),
+            },
+            material.clone(),
+            HistoricalPrepareBinding {
+                runtime: "boot".try_into().unwrap(),
+                descriptor: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                    create.template_digest,
+                ),
+                max_material_bytes: 1024_u64.try_into().unwrap(),
+            },
+            move |_, _| {
+                Ok(Some(PartialHistoricalGuest {
+                    trace,
+                    lose_discard,
+                }))
+            },
+        )
+    };
+    let prepared = drive(BranchControlAction::Start {}, false).await.unwrap();
+    assert!(matches!(
+        prepared.result,
+        HistoricalPrepareResult::Unavailable { ordinal: 1, .. }
+    ));
+    assert!(!fixture.route_open(0));
+    assert!(!fixture.route_open(1));
+
+    let cleanup = BranchControlAction::Release { branch: None };
+    assert_eq!(
+        drive(cleanup.clone(), true).await.unwrap().result,
+        HistoricalPrepareResult::Pending {},
+    );
+    assert!(matches!(
+        drive(cleanup, false).await.unwrap().result,
+        HistoricalPrepareResult::Discarded { receipts } if receipts.len() == 2
+    ));
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            "import/branch-first",
+            "checkpoint_prepare/branch-first",
+            "import/branch-second",
+            "checkpoint_prepare/branch-second",
+            "checkpoint_discard/branch-first",
+            "checkpoint_discard/branch-second",
+            "checkpoint_discard/branch-first",
+            "checkpoint_discard/branch-second",
+        ]
+    );
+}
+
+#[cfg(unix)]
+struct PartialHistoricalGuest {
+    trace: Arc<Mutex<Vec<String>>>,
+    lose_discard: bool,
+}
+
+#[cfg(unix)]
+impl sandproof_host_service::HistoricalPrepareGuest for PartialHistoricalGuest {
+    fn exchange(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+        let command: Value = serde_json::from_slice(bytes)?;
+        let plan = &command["plan"];
+        let branch = plan["candidate_id"].as_str().unwrap();
+        let operation = command["operation"].as_str().unwrap();
+        self.trace
+            .lock()
+            .unwrap()
+            .push(format!("{operation}/{branch}"));
+        let reply = match (operation, branch) {
+            ("checkpoint_prepare", "branch-first") => json!({
+                "version": 1, "plan": plan, "status": "prepared",
+                "receipt": {
+                    "material_sha256": plan["material_sha256"], "workspace": "/work",
+                    "process": {"pid": 2, "start_ticks": 1, "pid_namespace": 1},
+                    "keeper": {"pid": 3, "start_ticks": 1, "pid_namespace": 1},
+                    "scope": {"device": 1, "inode": 2}, "material_occupancy": [],
+                },
+            }),
+            ("checkpoint_prepare", "branch-second") => json!({
+                "version": 1, "plan": plan, "status": "unavailable",
+            }),
+            ("checkpoint_discard", "branch-first") if self.lose_discard => {
+                return Err(sandproof_controller_service::JournalError::UnresolvedAction);
+            }
+            ("checkpoint_discard", _) => json!({"version": 1, "plan": plan, "status": "discarded"}),
+            _ => panic!("unexpected historical work"),
+        };
+        Ok(serde_json::to_vec(&reply)?)
+    }
+
+    fn import(
+        &self,
+        material: &mut sandproof_controller_service::CheckpointReadMaterial,
+        plan: &Value,
+    ) -> Result<(), sandproof_controller_service::JournalError> {
+        let branch = plan["candidate_id"].as_str().unwrap();
+        self.trace.lock().unwrap().push(format!("import/{branch}"));
+        assert_eq!(
+            checkpoint_import_fixture(std::slice::from_mut(material))?,
+            b"xx"
+        );
+        Ok(())
+    }
 }
 
 mod checkpoint_save {

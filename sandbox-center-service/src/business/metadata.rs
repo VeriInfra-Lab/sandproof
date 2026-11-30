@@ -437,6 +437,11 @@ impl BusinessMetadata for RegistryMetadata {
         let mut next = self.clone();
         if let Some(batches) = &mut next.branch_batches {
             batches.retire_cleaned_parents(center);
+            if let Some(checkpoints) = &mut next.checkpoints {
+                for batch in batches.batches() {
+                    checkpoints.reconcile_historical_executions(batch);
+                }
+            }
         }
         next.private_builds = self
             .private_builds

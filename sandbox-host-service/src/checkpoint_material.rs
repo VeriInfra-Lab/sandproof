@@ -102,30 +102,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     ) -> Result<T, ApplicationError> {
         let work = historical_fork_reader_work(&claim).map_err(|_| ApplicationError::Invalid)?;
         self.with_checkpoint_reader(context, root, work, move |graph| {
-            let [material] = graph else {
-                return Err(JournalError::UnsupportedInput);
-            };
-            let plan = material.plan();
-            let source = &plan.source;
-            let target = match (&source.target, &claim.captured.target) {
-                (CheckpointMaterialTarget::Root, TargetId::Original { session }) => {
-                    session == &claim.captured.session
-                }
-                (CheckpointMaterialTarget::Branch { sandbox }, TargetId::Branch { branch }) => {
-                    sandbox == branch
-                }
-                _ => false,
-            };
-            if !target
-                || source.session != claim.captured.session
-                || source.incarnation != claim.captured.incarnation
-                || source.generation != claim.captured.generation
-                || plan.template_revision != claim.template_revision
-                || plan.scope != claim.scope
-            {
-                return Err(JournalError::InvalidHostEvidence);
-            }
-            transfer(material)
+            transfer(checked_fork_material(graph, &claim)?)
         })
         .await
     }
@@ -217,6 +194,36 @@ pub fn verify_guest_export(
             "status": "stream", "plan": capture, "ordinal": ordinal, "file": file,
         }),
     )
+}
+
+pub(crate) fn checked_fork_material<'a>(
+    graph: &'a mut [CheckpointReadMaterial],
+    claim: &ForkReadIntent,
+) -> Result<&'a mut CheckpointReadMaterial, JournalError> {
+    let [material] = graph else {
+        return Err(JournalError::UnsupportedInput);
+    };
+    let plan = material.plan();
+    let source = &plan.source;
+    let target = match (&source.target, &claim.captured.target) {
+        (CheckpointMaterialTarget::Root, TargetId::Original { session }) => {
+            session == &claim.captured.session
+        }
+        (CheckpointMaterialTarget::Branch { sandbox }, TargetId::Branch { branch }) => {
+            sandbox == branch
+        }
+        _ => false,
+    };
+    if !target
+        || source.session != claim.captured.session
+        || source.incarnation != claim.captured.incarnation
+        || source.generation != claim.captured.generation
+        || plan.template_revision != claim.template_revision
+        || plan.scope != claim.scope
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(material)
 }
 
 /// The same work is used when finishing the original host reader. A caller
