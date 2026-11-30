@@ -240,6 +240,29 @@ pub(super) fn workcheckpoint_boot(
 }
 
 impl LinuxWorker {
+    /// Revalidate the accepted generation against the current protected
+    /// `workcheckpoint` approval before deriving snapshot compatibility.
+    pub(super) fn require_checkpoint_snapshot_pin(&self, secret: &GuestSecret) -> NodeResult<bool> {
+        let template = secret.template.as_ref();
+        let accepted = workcheckpoint_legacy_mmio(secret.hot_fanout.as_ref(), template)?;
+        let protected = template.is_some_and(|binding| binding.template_id == "workcheckpoint")
+            && self
+                .config
+                .hot_fanout_template
+                .as_ref()
+                .is_some_and(|pin| pin.checkpoint_bootstrap);
+        if !accepted && !protected {
+            return Ok(false);
+        }
+        let pin = self
+            .require_hot_fanout_pin(secret)?
+            .ok_or("workcheckpoint snapshot lacks its original protected template")?;
+        if !workcheckpoint_legacy_mmio(Some(pin), template)? {
+            return Err("workcheckpoint snapshot boot approval changed".into());
+        }
+        Ok(true)
+    }
+
     /// Create the root-only credential for one already bound native generation.
     /// The caller must use a CSPRNG and not log or pass the token in argv.
     /// # Errors

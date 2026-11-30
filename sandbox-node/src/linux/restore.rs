@@ -237,6 +237,7 @@ struct RestoreContext<'a> {
     generation: core::Generation,
     vm: core::VmId,
     manifest: [u8; 32],
+    protected_boot_plan: Option<[u8; 32]>,
     work_digest: sandproof_protocol::lifecycle::ContentDigest,
     action: &'a WorkAction<core::EffectId>,
     work: &'a RestoreWorkRequest,
@@ -275,6 +276,63 @@ fn bind_restored_listener(
 }
 
 impl LinuxWorker {
+    fn restore_runtime(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        work: &RestoreWorkRequest,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+    ) -> NodeResult<(sandbox_runtime::Runtime, Option<[u8; 32]>)> {
+        let runtime_config = self.runtime_config(sandbox, vm)?;
+        let check_boot_pin = runtime_config.workcheckpoint_legacy_mmio
+            || self
+                .config
+                .hot_fanout_template
+                .as_ref()
+                .is_some_and(|pin| pin.checkpoint_bootstrap);
+        let runtime = sandbox_runtime::Runtime::for_existing(runtime_config)?;
+        let protected_boot_plan = if check_boot_pin {
+            let launch = self.secret(sandbox, generation)?;
+            self.require_checkpoint_snapshot_pin(&launch)?
+                .then(|| self.require_restore_compatibility(provider, work, &runtime, &launch))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok((runtime, protected_boot_plan))
+    }
+
+    fn require_restore_compatibility(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        work: &RestoreWorkRequest,
+        runtime: &sandbox_runtime::Runtime,
+        launch: &super::GuestSecret,
+    ) -> NodeResult<[u8; 32]> {
+        let template = launch
+            .template
+            .as_ref()
+            .ok_or("restore lacks original sealed template")?;
+        self.validate_template(template)?;
+        let source = work.source();
+        let boot = runtime.boot_plan_digest()?;
+        let expected = super::full_capture::expected_compatibility(
+            template,
+            boot,
+            provider.original_tool_digest(
+                &source.node,
+                &source.host_bootstrap,
+                self.host_bootstrap_inputs(),
+            )?,
+            source.host_bootstrap.policy,
+        )?;
+        if work.committed().work().compatibility != expected {
+            return Err("restore full profile differs from protected current runtime".into());
+        }
+        Ok(boot)
+    }
+
     pub(crate) fn reconfirm_restore_branch_cleanup(
         &self,
         provider: &ProtectedHostEpochSource,
@@ -303,6 +361,9 @@ impl LinuxWorker {
         self.require_hot_fanout_pin(&secret)?
             .ok_or("missing protected restore branch listener")?;
         let runtime = self.runtime(sandbox, vm)?;
+        if self.require_checkpoint_snapshot_pin(&secret)? {
+            self.require_restore_compatibility(provider, work, &runtime, &secret)?;
+        }
         let name = self.vm_name(vm);
         let digest = work.binding_digest()?;
         let manifest = *work.committed().manifest_digest().as_bytes();
@@ -439,13 +500,16 @@ impl LinuxWorker {
         if !readonly_restore_prepare(action.command.command(), observe_only) {
             self.require_fence(sandbox, epoch, false)?;
         }
+        let (runtime, protected_boot_plan) =
+            self.restore_runtime(provider, work, sandbox, generation, vm)?;
         let context = RestoreContext {
-            runtime: self.runtime(sandbox, vm)?,
+            runtime,
             name: self.vm_name(vm),
             sandbox,
             generation,
             vm,
             manifest: *work.committed().manifest_digest().as_bytes(),
+            protected_boot_plan,
             work_digest: work.binding_digest()?,
             action,
             work,
@@ -504,23 +568,13 @@ impl LinuxWorker {
             if launch.hot_fanout.is_some() && context.work.branch_install().is_none() {
                 return Err("whole-VM restore is not enabled for hot fan-out parents".into());
             }
-            let template = launch
-                .template
-                .ok_or("restore lacks original sealed template")?;
-            self.validate_template(&template)?;
-            let source = context.work.source();
-            let expected = super::full_capture::expected_compatibility(
-                &template,
-                context.runtime.boot_plan_digest()?,
-                context.provider.original_tool_digest(
-                    &source.node,
-                    &source.host_bootstrap,
-                    self.host_bootstrap_inputs(),
-                )?,
-                source.host_bootstrap.policy,
-            )?;
-            if context.work.committed().work().compatibility != expected {
-                return Err("restore full profile differs from protected current runtime".into());
+            if context.protected_boot_plan.is_none() {
+                self.require_restore_compatibility(
+                    context.provider,
+                    context.work,
+                    &context.runtime,
+                    &launch,
+                )?;
             }
             let stored = super::full_capture::observe_committed_capture(
                 context.profile,
@@ -545,6 +599,7 @@ impl LinuxWorker {
                 sandbox_runtime::SnapshotRestoreOptions {
                     timeout: context.profile.api_timeout,
                     track_dirty_pages: self.config.enable_memory_diff,
+                    protected_boot_plan: context.protected_boot_plan,
                 },
             )?
         };

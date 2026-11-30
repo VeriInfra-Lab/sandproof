@@ -186,8 +186,10 @@ impl LinuxWorker {
             .as_ref()
             .ok_or("Full requires original sealed managed-template provenance")?;
         let runtime_config = self.runtime_config(context.binding.sandbox, context.binding.vm)?;
-        if runtime_config.workcheckpoint_legacy_mmio {
-            return Err("workcheckpoint is not eligible for whole-VM snapshots".into());
+        if self.require_checkpoint_snapshot_pin(&secret)?
+            != runtime_config.workcheckpoint_legacy_mmio
+        {
+            return Err("Full protected boot plan differs from the accepted source".into());
         }
         let runtime = Runtime::for_existing(runtime_config.clone())?;
         let tool = provider.original_tool_digest(
@@ -245,6 +247,8 @@ impl LinuxWorker {
         )?;
         if self.original_source_context(&pause.source_resource)? != expected.context
             || current.template.as_ref() != Some(&expected.template)
+            || self.require_checkpoint_snapshot_pin(&current)?
+                != expected.runtime_config.workcheckpoint_legacy_mmio
         {
             return Err(
                 "Full source context or original template changed during preparation".into(),
