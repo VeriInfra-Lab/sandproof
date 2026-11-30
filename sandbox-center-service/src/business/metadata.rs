@@ -1,6 +1,7 @@
 //! Pure bounded template metadata and lifecycle cross-reference checks.
 use super::private_builds::{PrivateBuildConfig, PrivateBuilds};
 use super::publication::GlobalPublication;
+use crate::checkpoint::{CheckpointLedger, CheckpointLimits};
 use crate::{BranchBatchLimits, PublicTemplate, branch_batch::BranchBatchLedger};
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, LanePhase};
@@ -63,6 +64,8 @@ pub struct RegistryMetadata {
     pub(super) private_builds: Option<PrivateBuilds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) branch_batches: Option<BranchBatchLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) checkpoints: Option<CheckpointLedger>,
 }
 impl RegistryMetadata {
     /// Attaching a deployment preserves dynamic records, windows and cache
@@ -87,6 +90,7 @@ impl RegistryMetadata {
             self.branch_batches
                 .as_ref()
                 .map(|ledger| (ledger.limits(), ledger.templates())),
+            self.checkpoints.as_ref().map(CheckpointLedger::config),
         ))
     }
     /// Internal validation remains hidden even after its active pin settles.
@@ -131,6 +135,7 @@ impl RegistryMetadata {
             budget,
             private_builds: private_builds.map(PrivateBuilds::new).transpose()?,
             branch_batches: None,
+            checkpoints: None,
         };
         if !value.structurally_valid() {
             return Err(PortError::Invalid);
@@ -142,6 +147,51 @@ impl RegistryMetadata {
             .as_ref()
             .and_then(|ledger| ledger.find(key))
             .is_some()
+    }
+
+    pub(super) fn checkpoint_blocks_session(
+        &self,
+        owner: &sandproof_protocol::TenantId,
+        session: &sandproof_protocol::lifecycle::SessionId,
+    ) -> bool {
+        self.checkpoints
+            .as_ref()
+            .is_some_and(|ledger| ledger.blocks_session(owner, session))
+    }
+
+    pub(super) fn has_training_key(
+        &self,
+        key: &sandproof_protocol::lifecycle::OperationKey,
+    ) -> bool {
+        self.has_branch_key(key)
+            || self
+                .checkpoints
+                .as_ref()
+                .is_some_and(|ledger| ledger.has_key(key))
+    }
+
+    /// Explicitly provision persistence for trusted training templates.
+    ///
+    /// # Errors
+    /// Unregistered templates, invalid capacity and repeated provisioning are refused.
+    pub fn with_checkpoints(
+        mut self,
+        limits: CheckpointLimits,
+        templates: Vec<ResourceId>,
+    ) -> Result<Self, PortError> {
+        if self.checkpoints.is_some() {
+            return Err(PortError::Conflict);
+        }
+        if !templates.iter().all(|revision| {
+            self.registrations
+                .iter()
+                .any(|entry| &entry.revision == revision)
+        }) {
+            return Err(PortError::Invalid);
+        }
+        self.checkpoints =
+            Some(CheckpointLedger::new(limits, templates).map_err(|_| PortError::Invalid)?);
+        Ok(self)
     }
 
     /// Explicitly provision bounded training metadata with the original center state.
@@ -387,6 +437,17 @@ impl BusinessMetadata for RegistryMetadata {
         if !self.structurally_valid() || !self.private_valid_for(center) {
             return false;
         }
+        if self.checkpoints.as_ref().is_some_and(|ledger| {
+            !ledger.valid_for(center)
+                || self.branch_batches.as_ref().is_some_and(|batches| {
+                    batches
+                        .batches()
+                        .iter()
+                        .any(|batch| ledger.has_key(batch.recorded_plan().0))
+                })
+        }) {
+            return false;
+        }
         if center.nodes().iter().any(|node| {
             node.templates.iter().any(|available| {
                 self.artifact_binding(&available.revision, &available.digest)
@@ -442,6 +503,11 @@ impl BusinessMetadata for RegistryMetadata {
                 self.branch_batches
                     .as_ref()
                     .map_or(0, BranchBatchLedger::required_bytes),
+            )
+            .saturating_add(
+                self.checkpoints
+                    .as_ref()
+                    .map_or(0, CheckpointLedger::required_bytes),
             )
             .saturating_add(8192)
             .saturating_add(
