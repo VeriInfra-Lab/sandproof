@@ -14,10 +14,10 @@ binding, guard, history = parent.binding, parent.guard, parent.history
 native = binding.load('getter_row_native', HERE.parent / 'continued-work-receipt/native.py')
 WRONG = guard.WRONG
 ROOTS = {'original': 'GetterParentCase', WRONG: 'GetterParentWrong'}
-PARENT = ('WorkParentCase', 293, '327fb74fa232d031c6cabead39bc094e0d6bee627f39c491fa5eed64a83a4469')
+PARENT = ('WorkParentCase', 293, '0658a10884f89896e3196afc2049d93f4bb8ffbe3ae7536558496671bf4d30fa')
 GETTERS = {
-    'original': ('RecoveredReceiptCase', 273, 'd8bceeb6ba864f78c8a6eed1dc2aca9b0d5d18548296100bde7adb8178c63cee'),
-    WRONG: ('RecoveredReceiptWrong', 280, '72fe9b261d907d684aad3ed36edb563b3049a6e0f36dc0f99462de4e70330dd7'),
+    'original': ('RecoveredReceiptCase', 273, 'b91eeae1feeb6dfc4e402bfdf134ce969ef14a53a40312bc1197b565b7de1c20'),
+    WRONG: ('RecoveredReceiptWrong', 280, '8822c2b4541c52b91ec73139dcae9816ca7b6d32eeae23490fd34fc27edcf998'),
 }
 
 

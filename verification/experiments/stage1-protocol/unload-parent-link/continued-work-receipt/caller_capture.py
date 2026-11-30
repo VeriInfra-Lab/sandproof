@@ -1,5 +1,6 @@
-"""Use the repository's original twenty-root capture and attest both binary outputs."""
+"""Use the repository's original twenty-root capture and bind its LLBC and all Aeneas outputs."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import subprocess
 import tarfile
 
 from guard_input import HERE, ROOT
-import caller_view
+import current_caller
 sys.path.insert(0, str(HERE.parent/'continued-work-question'))
 from capture_work import selection
 
@@ -37,20 +38,8 @@ def capture(output, tools):
                           ['bash','verification/experiments/capture-handoff/regenerate.sh','caller'])
         ir = run/'capture_handoff.llbc'
         result['ir'] = selection.digest(ir)
-        data = json.loads(ir.read_bytes())
-        if data['has_errors']:
-            raise ValueError('Charon reported an incomplete caller')
-        for filename in ('controller-core/src/capture/continuation.rs','controller-core/src/model.rs','controller-core/src/ids.rs'):
-            f, = [item for item in data['translated']['files'] if item and item['name'].get('Local') == filename]
-            archived = (source/filename).read_bytes()
-            if archived != (ROOT/filename).read_bytes() or (f['contents'] is not None and f['contents'].encode() != archived):
-                raise ValueError('different embedded core input: ' + filename)
-        for name in ('CaptureCaller/Types.lean','CaptureCaller/Funs.lean','translation.json'):
-            if (run/'lean'/name).read_bytes() != (ROOT/caller_view.RAW/name).read_bytes():
-                raise ValueError('current caller and frozen generator differ: ' + name)
-        if selection.digest(archive) != result['archive']:
-            raise ValueError('the capture source archive changed')
-        result['generated'] = selection.generated_files(run/'lean')
+        captured, _ = current_caller.verify(output, result)
+        result['generated'] = {name: hashlib.sha256(data).hexdigest() for name, data in captured.items()}
         result['complete'] = True
     finally:
         (output/'result.json').write_text(json.dumps(result,indent=2)+'\n')

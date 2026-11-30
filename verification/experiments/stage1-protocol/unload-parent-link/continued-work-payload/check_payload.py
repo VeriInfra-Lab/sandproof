@@ -5,12 +5,11 @@ import json
 import os
 from pathlib import Path
 import sys
-import tarfile
 
 from payload_sources import ROOT_MODULE, SWAPPED_INPUTS, GET_SANDBOX, HERE, ROOT, binding, compose, guard, history, mapping
 from payload_input import SWAP
 sys.path.insert(0, str(HERE.parents[1]))
-from unload_audit_driver import digest, load
+from unload_audit_driver import load
 
 
 def check_parent(folder, variant):
@@ -38,42 +37,16 @@ def check_parent(folder, variant):
 
 
 def check_comparison(folder):
-    record = json.loads((folder / 'result.json').read_bytes())
-    if record.get('complete') is not True or len(record['commands']) != 1:
-        raise ValueError('expected the original completed CaptureCaller capture')
-    call, = record['commands']
-    log = folder / 'capture-caller.log'
-    if (call['argv'] != ['bash', 'verification/experiments/capture-handoff/regenerate.sh', 'caller']
-            or call['cwd'] != str(folder / 'source') or call['exit_code'] != 0 or Path(call['log']) != log
-            or call['log_sha256'] != digest(log) or record['archive'] != digest(folder / 'source.tar')):
-        raise ValueError('different original capture command or archive')
-    base = folder / 'caller'
-    ir = base / 'capture_handoff.llbc'
-    if digest(ir) != record['ir']:
-        raise ValueError('different CaptureCaller IR')
-    for name in ('CaptureCaller/Types.lean', 'CaptureCaller/Funs.lean', 'translation.json'):
-        raw = base / 'lean' / name
-        if digest(raw) != record['generated'][name] or raw.read_bytes() != (ROOT / guard.caller_view.RAW / name).read_bytes():
-            raise ValueError('different captured World input: ' + name)
-    entries = json.loads((base / 'lean/translation.json').read_bytes())['functions']
-    entry = mapping(entries, 'sandbox_controller_core::model::{sandbox_controller_core::model::World}::sandbox_record',
-                    'CaptureCallerRust.sandbox_controller_core.' + GET_SANDBOX, 'CaptureCaller/Funs.lean',
+    import current_caller
+    captured, view = current_caller.read(folder)
+    functions = json.loads(captured[current_caller.MAPPING])['functions']
+    entry = mapping(functions, 'sandbox_controller_core::model::{sandbox_controller_core::model::World}::sandbox_record',
+                    'CaptureCallerRust.sandbox_controller_core.' + GET_SANDBOX, current_caller.MODULE,
                     'controller-core/src/model.rs')
-    view = json.loads(ir.read_bytes())
-    fn, = [f for f in view['translated']['fun_decls'] if f and f['def_id'] == entry['def_id']]
-    if view['has_errors'] or fn['item_meta']['opacity'] != 'Transparent' or 'Structured' not in fn['body']:
+    method, = [f for f in view['fun_decls'] if f and f['def_id'] == entry['def_id']]
+    if method['item_meta']['opacity'] != 'Transparent' or 'Structured' not in method['body']:
         raise ValueError('missing original transparent World lookup')
-    with tarfile.open(folder / 'source.tar') as archive:
-        for name in ('controller-core/src/model.rs', 'controller-core/src/store.rs',
-                     'verification/experiments/capture-handoff/regenerate.sh'):
-            data = (ROOT / name).read_bytes()
-            if archive.extractfile(name).read() != data or (folder / 'source' / name).read_bytes() != data:
-                raise ValueError('different current and captured source: ' + name)
-            if name.endswith('.rs'):
-                file, = [f for f in view['translated']['files'] if f and f['name'].get('Local') == name]
-                if file['contents'] is not None and file['contents'].encode() != data:
-                    raise ValueError('different embedded Rust: ' + name)
-    return entry['rust_name']
+    return captured, entry['rust_name']
 
 
 def main():
@@ -89,12 +62,12 @@ def main():
     try:
         parent = check_parent(args.question_original.resolve(strict=True), 'original')
         wrong = check_parent(args.question_wrong.resolve(strict=True), SWAP)
-        record['sandbox'] = check_comparison(args.comparison.resolve(strict=True))
+        captured, record['sandbox'] = check_comparison(args.comparison.resolve(strict=True))
         native = load(HERE / 'native.py')
         host = args.native.resolve(strict=True)
         native.read_logs(json.loads((host / 'result.json').read_bytes()), host)
         files, record['projection'] = compose(parent, wrong, args.projections_capture.resolve(strict=True),
-                                               args.projections_project.resolve(strict=True), out)
+                                               args.projections_project.resolve(strict=True), out, captured)
         packages = args.packages.resolve(strict=True)
         os.environ['SANDPROOF_FORMAL_PACKAGES'] = str(packages)
         project = out / 'project'

@@ -15,7 +15,7 @@ import capture_work
 import replay_pair
 
 ROOTS = {'original': 'WorkParentCase', 'local-key': 'WorkParentLocalKeyCase'}
-PROVIDER = 'd248ad4262a229fe87c9dc3265c83d26ee18b5aa703cc1f175056aec3b96220c'
+PROVIDER = '82470b653761dc778aa7fd308389bc4a806a9287adc36ff9101a6820fccdd758'
 WORK = 'controller.lifecycle_inbox.source_work.full.continuation.work'
 KEY = 'controller.lifecycle_inbox.source_work.full.key'
 CONSTRUCTOR = 'capture.continuation.OriginalContinueWorkRequest.from_ended_source'

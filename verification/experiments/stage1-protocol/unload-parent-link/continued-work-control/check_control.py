@@ -12,7 +12,7 @@ from unload_audit_driver import digest
 
 ROOT = 'RecoveredVmComparison'
 PARENT = 'RecoveredReceiptCase'
-PARENT_HASH = 'd8bceeb6ba864f78c8a6eed1dc2aca9b0d5d18548296100bde7adb8178c63cee'
+PARENT_HASH = 'b91eeae1feeb6dfc4e402bfdf134ce969ef14a53a40312bc1197b565b7de1c20'
 binding = guard.check_plan.binding
 
 
@@ -30,22 +30,13 @@ def admitted(provider, accessor, output):
     project = normal / 'project'
     hashes, files = compose(project)
     checked = json.loads((normal / 'physical/checked.json').read_bytes())
-    capture = json.loads((provider / 'comparison/result.json').read_bytes())
-    if (capture.get('complete') is not True or checked.get('variant') != 'original'
-            or checked['actual']['files'] != hashes or len(capture['commands']) != 1):
+    captured, _ = guard.current_caller.read(provider / 'comparison')
+    parent = json.loads((provider / 'result.json').read_bytes())
+    if (parent.get('complete') is not True or checked.get('variant') != 'original'
+            or parent['cases'].get('original') != dict(checked['actual'], complete=True)
+            or checked['actual']['files'] != hashes
+            or files[guard.current_caller.MODULE] != captured[guard.current_caller.MODULE]):
         raise ValueError('incomplete or disconnected normal #1166 provider')
-    call, = capture['commands']
-    log = provider / 'comparison/capture-caller.log'
-    if (call['argv'] != ['bash', 'verification/experiments/capture-handoff/regenerate.sh', 'caller']
-            or call['cwd'] != str(provider / 'comparison/source') or call['exit_code'] != 0
-            or Path(call['log']) != log or digest(log) != call['log_sha256']):
-        raise ValueError('different #1166 comparator command or log')
-    for name in ('CaptureCaller/Types.lean', 'CaptureCaller/Funs.lean', 'translation.json'):
-        raw = provider / 'comparison/caller/lean' / name
-        if raw.read_bytes() != (guard.ROOT / guard.caller_view.RAW / name).read_bytes():
-            raise ValueError('different comparator from the parent capture: ' + name)
-    if digest(provider / 'comparison/caller/capture_handoff.llbc') != capture['ir']:
-        raise ValueError('different comparator IR from the parent capture')
     # Reuse the normal #1018 admission independently of the parent's separate wrong-getter run.
     if guard.admitted(files, accessor, None, 'original', None, output) != digest(guard.ROOT / guard.END):
         raise ValueError('different Rust end getter from the witnessed original')
