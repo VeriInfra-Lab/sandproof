@@ -292,6 +292,7 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
         wrong_descriptor.unload_lifecycle("8", session, &unload),
         Err(PortError::Conflict)
     );
+    drop(wrong_descriptor);
     drop(disabled);
     let app = application(&authority, host.clone(), clock.clone(), Some(scope));
     let accepted = app.unload_lifecycle("8", session, &unload).unwrap();
