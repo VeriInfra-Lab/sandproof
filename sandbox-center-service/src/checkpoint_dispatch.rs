@@ -10,7 +10,7 @@ use sandproof_api::PortError;
 use sandproof_protocol::{
     checkpoint::{
         Action,
-        host::{SaveAdoption, SaveDispatch, SaveIntent},
+        host::{SaveAdoption, SaveDispatch, SaveIntent, SaveOutcome},
     },
     internal::NodeIdentity,
     lifecycle::{LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION},
@@ -27,6 +27,21 @@ pub trait CheckpointSaveHost {
     /// Observes only the original operation. Absence and error are both
     /// insufficient to clear responsibility or authorize another send.
     fn observe_save(&self, request: &SaveDispatch) -> Result<Option<SaveAdoption>, PortError>;
+
+    /// # Errors
+    /// An unknown outcome preserves the original claim and storage responsibility.
+    fn save_outcome(
+        &self,
+        request: &SaveDispatch,
+        initial: bool,
+    ) -> Result<Option<SaveOutcome>, PortError> {
+        let result = if initial {
+            self.send_save(request)?
+        } else {
+            self.observe_save(request)?
+        };
+        Ok(result.map(SaveOutcome::Adopted))
+    }
 }
 
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
@@ -82,20 +97,25 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             return Err(PortError::Conflict);
         }
         let intent = &dispatch.intent;
-        let receipt = if initial {
-            host.send_save(&dispatch)?
-        } else {
-            host.observe_save(&dispatch)?
-        };
-        let Some(receipt) = receipt else {
+        let Some(outcome) = host.save_outcome(&dispatch, initial)? else {
             return Ok(());
         };
-        if receipt.intent != *intent
-            || receipt.reserved_bytes > intent.storage_bytes
-            || receipt.physical_parents != plan.physical_parents
-        {
+        if !outcome.matches(intent) {
             return Err(PortError::Conflict);
         }
+        let receipt = match outcome {
+            SaveOutcome::Adopted(receipt) if receipt.physical_parents == plan.physical_parents => {
+                receipt
+            }
+            SaveOutcome::Adopted(_) => return Err(PortError::Conflict),
+            SaveOutcome::Cleanup(receipt) => {
+                return authority.observe_checkpoint_save_cleanup(
+                    &intent.node,
+                    &receipt,
+                    self.now()?,
+                );
+            }
+        };
         authority.observe_checkpoint_operation(
             &intent.node,
             &CheckpointReceipt {
@@ -112,7 +132,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
     }
 }
 
-fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
+pub(crate) fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
     let Allocation::Save {
         checkpoint,
         scope,

@@ -27,10 +27,8 @@ impl RegisteredHost {
         call: sandproof_internal::checkpoint_restore::RestorePreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
-        use sandproof_host_service::checkpoint_material::restore::{
-            RestoreGuestEffect, RestoreGuestIdentity,
-        };
-        use sandproof_internal::{ReceiveError, checkpoint_restore::RestorePreparationAction};
+        use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
+        use sandproof_internal::ReceiveError;
         use sandproof_node::branch_recovery::RecoveryPlan;
         use sandproof_protocol::checkpoint::Action;
         use std::num::NonZeroU64;
@@ -106,6 +104,21 @@ impl RegisteredHost {
             },
         )
         .map_err(|_| ReceiveError::Conflict)?;
+        Box::pin(self.drive_restore_preparation(context, root, original, &progress, call.action))
+            .await
+    }
+
+    async fn drive_restore_preparation(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        original: RegisteredRestorePlan,
+        progress: &RecoveryProgress,
+        requested: sandproof_internal::checkpoint_restore::RestorePreparationAction,
+    ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
+        use sandproof_host_service::checkpoint_material::restore::RestoreGuestEffect;
+        use sandproof_internal::{ReceiveError, checkpoint_restore::RestorePreparationAction};
+
         let prior = self
             .checkpoint_preparation(
                 context.clone(),
@@ -116,12 +129,12 @@ impl RegisteredHost {
             )
             .await
             .map_err(restore_receive_error)?;
-        if call.action == RestorePreparationAction::Read
+        if requested == RestorePreparationAction::Read
             || matches!(prior, CheckpointPreparationStatus::Prepared(_))
         {
             return original.receipt(prior).map_err(|_| ReceiveError::Conflict);
         }
-        let action = match (call.action, prior) {
+        let action = match (requested, prior) {
             (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => {
                 CheckpointPreparationAction::Prepare
             }
@@ -150,7 +163,7 @@ impl RegisteredHost {
         // Observations never establish the first fence or send Freeze. The
         // drained ingress guard independently checks the exact durable host
         // reservation, gate, and relay census on both paths.
-        let freeze = confirmed_position(close, RecoveryAction::CloseRoutes)?;
+        let freeze = confirmed_position(&close, RecoveryAction::CloseRoutes)?;
         let frozen = self
             .checkpoint_restore_effect(
                 context.clone(),
@@ -165,7 +178,7 @@ impl RegisteredHost {
         if !frozen.is_some_and(|evidence| evidence.effect == RestoreGuestEffect::SourceFrozen) {
             return Err(ReceiveError::Unavailable);
         }
-        let prepare = confirmed_position(freeze, RecoveryAction::DrainAndFreezeSource)?;
+        let prepare = confirmed_position(&freeze, RecoveryAction::DrainAndFreezeSource)?;
         self.checkpoint_restore_prepare(context, root, original, prepare, action)
             .await
             .map_err(restore_receive_error)
@@ -184,7 +197,7 @@ fn restore_receive_error(error: ApplicationError) -> sandproof_internal::Receive
 }
 
 fn confirmed_position(
-    progress: RecoveryProgress,
+    progress: &RecoveryProgress,
     action: RecoveryAction,
 ) -> Result<RecoveryProgress, sandproof_internal::ReceiveError> {
     use sandproof_node::branch_recovery::{ActionOutcome, RecoveryReceipt};

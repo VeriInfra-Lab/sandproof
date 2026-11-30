@@ -250,7 +250,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 }
 
-use sandproof_protocol::checkpoint::host::SaveDispatch;
+use sandproof_protocol::checkpoint::host::{SaveCleanup, SaveDispatch, SaveGuestCleanup};
 
 /// Retains the native VMM gate through capture and all independent readers.
 pub struct CheckpointCaptureGate<B> {
@@ -321,6 +321,103 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
             journal
                 .checkpoint_capture_plan(root, &dispatch.intent)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Read the exact durable host release, even after the original carrier
+    /// is unavailable. This fact alone does not settle the guest capture.
+    ///
+    /// # Errors
+    /// Refuses foreign authority, changed input and an inconsistent store.
+    pub fn checkpoint_capture_cleanup(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+    ) -> Result<Option<SaveCleanup>, ApplicationError> {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .checkpoint_capture_cleanup(root, &dispatch.intent)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Reacquire the original execution and gate for an already fenced capture.
+    ///
+    /// # Errors
+    /// A changed or no longer available carrier cannot retire the capture.
+    pub fn prepare_checkpoint_capture_cleanup<B>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
+        prepare: impl FnOnce(&H, &crate::application::HostBranchParent) -> Result<B, ApplicationError>,
+    ) -> Result<(CheckpointCaptureGate<B>, Vec<u8>), ApplicationError> {
+        if !dispatch.valid() {
+            return Err(ApplicationError::Conflict);
+        }
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let native = inner
+            .journal
+            .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
+            .map_err(map_journal)?;
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
+        let Some(cleanup) = inner
+            .journal
+            .checkpoint_capture_cleanup(root, &dispatch.intent)
+            .map_err(map_journal)?
+        else {
+            return Err(ApplicationError::Conflict);
+        };
+        if cleanup.guest.is_some() {
+            return Err(ApplicationError::Conflict);
+        }
+        let manifest = inner
+            .journal
+            .checkpoint_capture_failed_manifest(root, &cleanup)
+            .map_err(map_journal)?
+            .ok_or(ApplicationError::OutcomeUnknown)?;
+        let gate = inner
+            .host
+            .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let driver = prepare(&inner.host, &native)?;
+        Ok((
+            CheckpointCaptureGate {
+                driver,
+                _gate: gate,
+            },
+            manifest,
+        ))
+    }
+
+    /// Persist a verified original guest release while the caller retains the
+    /// original native gate.
+    ///
+    /// # Errors
+    /// Refuses any changed binding, manifest or release evidence.
+    pub fn confirm_checkpoint_capture_release(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        cleanup: &SaveCleanup,
+        evidence: SaveGuestCleanup,
+    ) -> Result<SaveCleanup, ApplicationError> {
+        if !dispatch.valid()
+            || dispatch.parent.validate(context).is_err()
+            || cleanup.intent != dispatch.intent
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .confirm_checkpoint_capture_release(root, cleanup, evidence)
                 .map_err(map_journal)
         })
     }

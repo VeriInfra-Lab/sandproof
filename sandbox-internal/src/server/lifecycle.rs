@@ -420,12 +420,8 @@ async fn checkpoint_command<H: LifecycleReceiver>(
         return response(StatusCode::CONFLICT, Bytes::new());
     }
     let intent = call.dispatch.intent.clone();
-    match handler.checkpoint_save(call, context).await {
-        Ok(reply)
-            if reply
-                .as_ref()
-                .is_none_or(|r| r.intent == intent && r.reserved_bytes <= intent.storage_bytes) =>
-        {
+    match handler.checkpoint_save_outcome(call, context).await {
+        Ok(reply) if reply.as_ref().is_none_or(|r| r.matches(&intent)) => {
             json_response(&reply, SAVE_BODY_BYTES)
         }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),

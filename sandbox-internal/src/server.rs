@@ -91,6 +91,20 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
+    fn checkpoint_save_outcome(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<sandproof_protocol::checkpoint::host::SaveOutcome>, ReceiveError>,
+    > + Send {
+        async move {
+            self.checkpoint_save(call, context)
+                .await
+                .map(|reply| reply.map(sandproof_protocol::checkpoint::host::SaveOutcome::Adopted))
+        }
+    }
+
     /// The original prepare declaration and read-only reconciliation are private.
     fn checkpoint_preparation(
         &self,

@@ -175,7 +175,7 @@ impl LifecycleReceiver for RegisteredHost {
         Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
         ReceiveError,
     > {
-        self.receive_checkpoint_restore(call, context).await
+        Box::pin(self.receive_checkpoint_restore(call, context)).await
     }
 
     async fn checkpoint_retirement(
@@ -207,11 +207,11 @@ impl LifecycleReceiver for RegisteredHost {
             })
     }
 
-    async fn checkpoint_save(
+    async fn checkpoint_save_outcome(
         &self,
         call: sandproof_protocol::checkpoint::host::SaveCall,
         context: AuthenticatedCenterContext,
-    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError> {
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveOutcome>, ReceiveError> {
         let intent = &call.dispatch.intent;
         let config = self
             .checkpoint_save
@@ -227,7 +227,7 @@ impl LifecycleReceiver for RegisteredHost {
             .ok_or(ReceiveError::Unavailable)?;
         self.facade
             .lifecycle()
-            .drive_checkpoint_capture(
+            .drive_checkpoint_save_outcome(
                 context,
                 call.dispatch,
                 config.root.clone(),
@@ -467,6 +467,28 @@ impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
             .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)?;
         let header = stream.reply()?;
         Ok((header, stream))
+    }
+
+    fn capture_failure_cleanup(
+        &self,
+        request: &[u8],
+        manifest: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::application::ApplicationError> {
+        use sandproof_controller_service::application::ApplicationError;
+        use std::io::Write as _;
+
+        let len = u32::try_from(manifest.len())
+            .ok()
+            .filter(|len| (1..=32_768).contains(len))
+            .ok_or(ApplicationError::Invalid)?;
+        let mut stream = self.0.open_checkpoint_material(request, self.1)?;
+        stream
+            .write_all(&len.to_be_bytes())
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        stream
+            .write_all(manifest)
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        stream.reply().map_err(|_| ApplicationError::OutcomeUnknown)
     }
 }
 

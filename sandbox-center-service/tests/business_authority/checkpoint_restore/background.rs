@@ -1,6 +1,7 @@
 //! Registered TCP/mTLS and real Redis. The receiver controls the physical
 //! host evidence so this can run without an independent KVM lease.
 use super::*;
+use crate::tls;
 use sandproof_api::admission::RequestAdmission;
 use sandproof_center_service::{CenterApplication, CenterConfig, RegisteredHost, RegisteredHosts};
 use sandproof_controller_service::application::Clock;
@@ -24,9 +25,6 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::oneshot};
-
-#[path = "../../../../sandbox-internal/tests/support/tls.rs"]
-mod tls;
 
 struct FixedClock;
 impl Clock for FixedClock {

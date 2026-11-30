@@ -823,6 +823,45 @@ impl SharedBusinessAuthority {
             .map_err(authority_error)
     }
 
+    /// Preserve the host cleanup stage before accepting independently confirmed guest closure.
+    ///
+    /// # Errors
+    /// Unknown commits and foreign or conflicting receipts confer no final decision.
+    pub fn observe_checkpoint_save_cleanup(
+        &self,
+        host: &NodeIdentity,
+        receipt: &sandproof_protocol::checkpoint::host::SaveCleanup,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .ok_or(PortError::NotFound)?;
+        let key = &receipt.intent.operation;
+        let record = ledger.find(key).ok_or(PortError::NotFound)?;
+        let Some(replacement) = record
+            .with_save_cleanup(host, receipt, now_ms, ledger.limits().result_retention_ms)
+            .map_err(|error| authority_error(error.into()))?
+        else {
+            return Ok(());
+        };
+        authority
+            .decide(|confirmed| {
+                let mut next = confirmed.clone();
+                *next
+                    .metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(key))
+                    .ok_or(DecisionError::NotFound)? = replacement;
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
+    }
+
     /// # Errors
     /// A fenced authority cannot grant an Unload or target admission decision.
     pub fn checkpoint_blocks_session(
