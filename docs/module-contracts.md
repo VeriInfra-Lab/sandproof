@@ -66,8 +66,19 @@ vsock，派生分支数由当前账本给出。创建原始受管目标时派生
 | `target.fork(N)` | `POST /sandproof/lifecycle/sessions/{parent}/branch-batches` | `fork` 的 `source.kind=target` 绑定该父会话内目标的版本和运行代。成功返回计划顺序中的新分支。 |
 | `B.fork(N)` | `POST /sandproof/lifecycle/checkpoints/{checkpoint}/branch-batches` | `fork` 的 `source.kind=checkpoint` 绑定 B。复用有界批次准入、身份及资源责任。 |
 | `branch.close()` / `B.delete()` | `POST /sandproof/lifecycle/checkpoint-operations` | `close` 指定分支的目标版本与运行代，`delete` 指定 B。成功分别确认访问撤销、终止新读者资格。 |
+| 查询目标 | `GET /sandproof/lifecycle/checkpoint-targets/{kind}/{id}` | 返回当前目标版本、模板修订与已启用能力、vsock 配置、活动派生分支数和实例截止。 |
 | 查询原操作 | `GET /sandproof/lifecycle/operations/{window}/{sequence}` | 读取原键下已确认的进度或终态。 |
-| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表页有独立服务端上限和绑定原 owner 的不透明游标。 |
+| 查询存档／分页 | `GET /sandproof/lifecycle/checkpoints/{checkpoint}` 或 `GET /sandproof/lifecycle/checkpoints` | 只读原 owner 已发布且未删除、未到期的存档。列表返回 `items` 和 `next_cursor`。 |
+
+目标查询的 `kind` 为 `original` 或 `branch`，`id` 分别用会话 ID 或原 SDK 分支 ID。
+活动派生分支数按其父会话计算。启用保存时 `checkpoint_scope` 给出模板登记的范围；
+`null` 表示保存未启用。旧会话和中间版本如果尚无该受保护登记，保留原生命周期和热起点处理。
+
+列表以检查点 ID 稳定升序返回，`limit` 默认 32，允许 1–64。继续时传 `cursor`，每页重新鉴权，
+过滤已删、到期和其他 owner 的存档。游标绑定部署和 owner，`next_cursor=null` 表示这次读取无下一页。
+无效的页参数返回 `400`，外部 owner 的游标按未知处理。并发新增或删除会改变后续页，页引用不延长存档保留期。
+`instance_expires_at_ms`、`result_expires_at_ms` 和 `checkpoint_expires_at_ms` 都是 Unix 毫秒，
+操作结果未分配留存截止时返回 `null`。
 
 新增写入携带 `protocol_version`、`window`、`sequence` 及带 `kind` 的 `action`。
 路径对象须与动作一致。原预备起点的 branch-batches 写入与读取继续使用原格式，公开 SDK 的

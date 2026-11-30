@@ -47,7 +47,8 @@
 
 [公开夹具](../sandbox-protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
 分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
-已接受待核对、未知提交、异参、跨 owner 和额度拒绝。运行
+已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
+目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
 `cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
 [HTTP 组件用例](../sandbox-api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
 分别验证原键未知、202、pending、ready，未发布对象及跨 owner 不可读。
