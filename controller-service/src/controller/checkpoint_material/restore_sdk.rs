@@ -1,7 +1,11 @@
 //! Private SDK allocation in the original host journal.
 
 use super::{ControllerJournal, PreparationBinding, RestoreFenceStatus, WorldTransaction};
-use crate::{JournalError, application::branching::BranchRelayPort};
+use crate::{
+    JournalError,
+    application::{HostBranchParent, branching::BranchRelayPort},
+    controller::branching::host_branch_port_held,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
@@ -72,6 +76,21 @@ pub(super) fn has_assignment(
     )?)
 }
 
+pub(in crate::controller) fn restore_sdk_port_held(
+    connection: &Connection,
+    carrier: &HostBranchParent,
+    port: BranchRelayPort,
+) -> Result<bool, JournalError> {
+    if !schema(connection)? {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk WHERE sandbox=?1 AND generation=?2 AND port=?3)",
+        params![carrier.sandbox().0.to_be_bytes(), carrier.generation().to_be_bytes(), port.get()],
+        |row| row.get(0),
+    )?)
+}
+
 impl ControllerJournal {
     pub(crate) fn checkpoint_restore_sdk(
         &mut self,
@@ -101,7 +120,7 @@ impl ControllerJournal {
             {
                 return Err(JournalError::Conflict);
             }
-            if !valid(&credential) {
+            if !valid(&credential) || host_branch_port_held(&tx, original.carrier, port)? {
                 return Err(JournalError::CorruptStore);
             }
             return Ok(Some(RestoreSdkAssignment { port, credential }));
@@ -114,11 +133,12 @@ impl ControllerJournal {
         }
         let sandbox = original.carrier.sandbox().0.to_be_bytes();
         let generation = original.carrier.generation().to_be_bytes();
-        let already_held: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk WHERE sandbox=?1 AND generation=?2 AND port=?3)",
-            params![sandbox, generation, port.get()], |row| row.get(0),
-        )?;
-        if already_held {
+        if restore_sdk_port_held(&tx, original.carrier, port)?
+            || host_branch_port_held(&tx, original.carrier, port)?
+            || original
+                .branch
+                .is_some_and(|branch| branch.port == port.get())
+        {
             return Err(JournalError::MaintenanceCapacity);
         }
         tx.execute(

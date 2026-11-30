@@ -16,6 +16,7 @@ pub(crate) use preparation::{PreparationBinding, RestoreBranchScope};
 pub(crate) use restore_fence::RestoreFenceStatus;
 pub(super) use restore_fence::branch_ingress_closed;
 pub use restore_sdk::RestoreSdkAssignment;
+pub(super) use restore_sdk::restore_sdk_port_held;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -553,6 +554,7 @@ impl ControllerJournal {
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
+        restore_sdk::configure(&tx)?;
         tx.commit()
     }
 
@@ -582,6 +584,7 @@ impl ControllerJournal {
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
             restore_fence::configure(&tx)?;
+            restore_sdk::configure(&tx)?;
             return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;

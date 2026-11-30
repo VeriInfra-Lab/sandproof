@@ -98,6 +98,90 @@ fn provision() -> HistoricalForkProvision {
 }
 
 #[test]
+fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after_ack_loss() {
+    use sandproof_protocol::checkpoint::restore::RestorePoll;
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+    let request = adopt(&authority, &owner, &expected);
+    let fork = authority
+        .accept_historical_fork(&owner, &request, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&fork.operation, NOW)
+        .unwrap();
+    authority
+        .observe_historical_fork(
+            &plan.host,
+            &plan,
+            &HistoricalForkObservation::Prepared(candidates(&plan)),
+            NOW,
+        )
+        .unwrap();
+    authority
+        .observe_historical_fork(&plan.host, &plan, &activated(&plan), NOW)
+        .unwrap();
+    let Allocation::Fork { placement } = &plan.allocation else {
+        unreachable!()
+    };
+    let source = TargetPrecondition {
+        execution: placement.branches[0].clone(),
+        version: placement.version,
+    };
+    let request = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Restore {
+            expected: source.clone(),
+            checkpoint: "history-b".try_into().unwrap(),
+        },
+        ..request
+    };
+    let accepted = authority
+        .accept_checkpoint_restore(&owner, &request, NOW)
+        .unwrap();
+    let sibling_request = Request {
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: placement.branches[1].clone(),
+                ..source
+            },
+            checkpoint: "history-b".try_into().unwrap(),
+        },
+        ..request.clone()
+    };
+    assert_eq!(
+        authority.accept_checkpoint_restore(&owner, &sibling_request, NOW),
+        Err(PortError::Conflict)
+    );
+    let route = |authority: &SharedBusinessAuthority, index: usize| {
+        authority.authorized_branch_target(
+            &fork.operation,
+            &placement.batch,
+            &placement.targets[index].sandbox,
+            NOW,
+        )
+    };
+    assert_eq!(route(&authority, 0), Err(PortError::Busy));
+    assert_eq!(route(&authority, 1), Ok(placement.targets[1].clone()));
+    proxy.lose_after(3);
+    assert_eq!(
+        authority.checkpoint_restore_dispatch(&plan.host, &accepted.operation),
+        Err(PortError::OutcomeUnknown)
+    );
+    authority.recover().unwrap();
+    let (dispatch, poll) = authority
+        .checkpoint_restore_dispatch(&plan.host, &accepted.operation)
+        .unwrap();
+    assert_eq!(poll, RestorePoll::Observe);
+    assert_eq!(dispatch.request, request);
+    assert_eq!(dispatch.candidate.target, placement.branches[0].target);
+    assert_eq!(dispatch.carrier.session, placement.batch.parent);
+    assert_eq!(route(&authority, 0), Err(PortError::Busy));
+    assert_eq!(route(&authority, 1), Ok(placement.targets[1].clone()));
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "observe each phase of the same batch"

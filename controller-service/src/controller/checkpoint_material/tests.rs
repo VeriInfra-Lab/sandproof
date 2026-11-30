@@ -1561,6 +1561,17 @@ fn branch_restore_fence_recovers_lost_commit_without_fencing_sibling() {
             .unwrap(),
         RestoreFenceStatus::Closed
     );
+    assert!(matches!(
+        journal.checkpoint_restore_sdk(
+            &fixture.material,
+            &binding,
+            Some((
+                crate::application::branching::BranchRelayPort::new(scope.port).unwrap(),
+                "7".repeat(64)
+            )),
+        ),
+        Err(JournalError::MaintenanceCapacity)
+    ));
     transaction::fail_next_commit(true);
     assert!(matches!(
         journal.reopen_checkpoint_restore_source(&binding),

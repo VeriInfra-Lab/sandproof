@@ -24,7 +24,7 @@ const ACTIVE_SQL: &str = "CREATE UNIQUE INDEX host_checkpoint_restore_fence_acti
 
 const BRANCH_TABLE: &str = "host_checkpoint_restore_branch_fence";
 const BRANCH_SQL: &str = "CREATE TABLE host_checkpoint_restore_branch_fence (
-    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_restore_fence(operation),
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_restore_fence(operation) ON DELETE CASCADE,
     batch BLOB NOT NULL CHECK(length(batch)<=4096),
     branch TEXT NOT NULL CHECK(length(branch) BETWEEN 1 AND 128)
 )";

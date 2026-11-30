@@ -1,6 +1,8 @@
 //! Native training batch ownership. The guest sees only the original host plan.
 use super::{
-    ControllerJournal, checkpoint_material::branch_ingress_closed, transaction::WorldTransaction,
+    ControllerJournal,
+    checkpoint_material::{branch_ingress_closed, restore_sdk_port_held},
+    transaction::WorldTransaction,
 };
 use crate::application::branching::{
     BranchAccessIdentity, BranchAccessSelector, BranchBatchIdentity, BranchRelayPort, BranchTarget,
@@ -429,6 +431,58 @@ fn save(
     Ok(())
 }
 
+fn branch_records_for_parent(
+    connection: &Connection,
+    parent: &HostBranchParent,
+) -> Result<Vec<BatchRecord>, JournalError> {
+    let Some(limits) = read_limits(connection)? else {
+        return Ok(Vec::new());
+    };
+    let parent_digest = digest(parent)?;
+    let mut query = connection.prepare(
+        "SELECT operation,parent,execution,record,sha256 FROM controller_host_branch_batches WHERE parent=?1 LIMIT ?2",
+    )?;
+    let rows = query.query_map(
+        params![parent_digest.as_slice(), u32::from(limits.max_batches) + 1],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    rows.enumerate()
+        .map(|(index, row)| {
+            let record = load(row?, limits)?;
+            if index >= usize::from(limits.max_batches) || &record.parent != parent {
+                return Err(JournalError::CorruptStore);
+            }
+            Ok(record)
+        })
+        .collect()
+}
+
+pub(super) fn host_branch_port_held(
+    connection: &Connection,
+    parent: &HostBranchParent,
+    port: BranchRelayPort,
+) -> Result<bool, JournalError> {
+    Ok(branch_records_for_parent(connection, parent)?
+        .iter()
+        .any(|record| {
+            record
+                .targets
+                .iter()
+                .zip(&record.credentials)
+                .any(|(target, credential)| {
+                    target.port == port.nonzero() && credential.phase != BranchPhase::Released
+                })
+        }))
+}
+
 fn check_room(
     connection: &Connection,
     parent: &HostBranchParent,
@@ -808,6 +862,12 @@ impl ControllerJournal {
             return Ok(original.phase);
         }
         check_room(&tx, &parent, key, targets, limits)?;
+        for target in targets {
+            let port = BranchRelayPort::new(target.port.get()).ok_or(JournalError::Conflict)?;
+            if restore_sdk_port_held(&tx, &parent, port)? {
+                return Err(JournalError::MaintenanceCapacity);
+            }
+        }
         let credentials = (0..targets.len())
             .map(|_| {
                 Ok(BranchCredential {
@@ -996,30 +1056,8 @@ impl ControllerJournal {
         parent: &HostBranchParent,
         branch: &SandboxId,
     ) -> Result<(BranchAccessSelector, HostBranchRoute), JournalError> {
-        let connection = &self.journal.connection;
-        let limits = read_limits(connection)?.ok_or(JournalError::UnsupportedStore)?;
-        let parent_digest = digest(parent)?;
-        let mut query = connection.prepare(
-            "SELECT operation,parent,execution,record,sha256 FROM controller_host_branch_batches WHERE parent=?1 LIMIT ?2",
-        )?;
-        let rows = query.query_map(
-            params![parent_digest.as_slice(), u32::from(limits.max_batches) + 1],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
         let mut selector = None;
-        for (index, row) in rows.enumerate() {
-            let record = load(row?, limits)?;
-            if index >= usize::from(limits.max_batches) || &record.parent != parent {
-                return Err(JournalError::CorruptStore);
-            }
+        for record in branch_records_for_parent(&self.journal.connection, parent)? {
             if record.phase != HostBranchBatchPhase::Ready {
                 continue;
             }
