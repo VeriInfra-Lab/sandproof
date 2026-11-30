@@ -1,7 +1,7 @@
 //! Bind historical material and existing lifecycle and branch reservations in one CAS.
 use super::{
     Envelope, SharedBusinessAuthority,
-    branching::{branch_plan, live_incarnation, map_error},
+    branching::{branch_plan, live_branch_incarnation, map_error},
     checkpoint::{build_plan, key},
     to_authority,
 };
@@ -119,7 +119,7 @@ impl SharedBusinessAuthority {
                     {
                         return Err(DecisionError::Conflict.into());
                     }
-                    let incarnation = live_incarnation(current, owner, &saved.captured.session, now_ms, None)
+                    let incarnation = live_branch_incarnation(current, owner, &saved.captured.session, now_ms, None)
                         .map_err(to_authority)?;
                     let placed = ForkExecution {
                         session: saved.captured.session.clone(),
@@ -273,9 +273,14 @@ impl SharedBusinessAuthority {
                     HistoricalForkObservation::Prepared(_)
                         | HistoricalForkObservation::Activated(_)
                 ) {
-                    let actual =
-                        live_incarnation(current, &operation.owner, &identity.parent, now_ms, None)
-                            .map_err(to_authority)?;
+                    let actual = live_branch_incarnation(
+                        current,
+                        &operation.owner,
+                        &identity.parent,
+                        now_ms,
+                        None,
+                    )
+                    .map_err(to_authority)?;
                     if actual != identity.incarnation {
                         return Err(DecisionError::Conflict.into());
                     }
@@ -316,6 +321,48 @@ impl SharedBusinessAuthority {
             })
             .map_err(authority_error)
     }
+    /// Settle one never-dispatched fork whose exact carrier was reclaimed by
+    /// the original lifecycle. The ready or cleanup host path owns all claimed work.
+    ///
+    /// # Errors
+    /// Unknown authority cannot release any material or branch reservation.
+    pub(crate) fn settle_unstarted_historical_fork(&self, now_ms: u64) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let snapshot = authority.snapshot_envelope().map_err(authority_error)?;
+        if unstarted_carrier_ended(&snapshot).is_none() {
+            return Ok(());
+        }
+        authority
+            .decide(|current| {
+                let Some(plan) = unstarted_carrier_ended(current) else {
+                    return Ok((current.clone(), ()));
+                };
+                let ledger = current
+                    .metadata
+                    .checkpoints
+                    .as_ref()
+                    .ok_or(DecisionError::NotFound)?;
+                let expires = now_ms
+                    .checked_add(ledger.config().0.result_retention_ms)
+                    .ok_or(DecisionError::Invalid)?;
+                let receipt = CheckpointReceipt {
+                    plan: plan.clone(),
+                    disposition: HostDisposition::Cleaned {
+                        reason: Failure::TargetEnded,
+                    },
+                };
+                let mut next = current.clone();
+                next.metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(&plan.operation))
+                    .ok_or(DecisionError::NotFound)?
+                    .observe(&receipt, expires);
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
+    }
+
     /// Queue at most one original Destroy per control round. Only a carrier
     /// allocated by this fork may be reclaimed, after its holds are gone.
     ///
@@ -370,5 +417,23 @@ fn reclaim_candidate(
         };
         can_reclaim_parent(&history.batch, history.batch.operation(), execution, holds)
             .then_some((owner, &execution.session, carrier.current_version()?))
+    })
+}
+
+fn unstarted_carrier_ended(current: &Envelope) -> Option<&CheckpointPlan> {
+    let checkpoints = current.metadata.checkpoints.as_ref()?;
+    let batches = current.metadata.branch_batches.as_ref()?;
+    checkpoints.queued_historical_plans().find(|plan| {
+        let Some(history) = &plan.historical else {
+            return false;
+        };
+        let session = &history.batch.placement().execution.session;
+        current
+            .center
+            .lifecycle_session(&plan.operation.owner, session)
+            .is_some_and(sandproof_center_core::Sandbox::released)
+            && batches
+                .find(&plan.operation)
+                .is_some_and(|batch| batch.reserved() == 0)
     })
 }

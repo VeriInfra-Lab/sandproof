@@ -553,7 +553,7 @@ fn require_parent(
     now_ms: u64,
     expected_version: Option<u64>,
 ) -> Result<(), PortError> {
-    if live_incarnation(current, owner, &identity.parent, now_ms, expected_version)?
+    if live_branch_incarnation(current, owner, &identity.parent, now_ms, expected_version)?
         == identity.incarnation
     {
         Ok(())
@@ -576,6 +576,39 @@ pub(super) fn live_incarnation(
     {
         return Err(PortError::NotFound);
     }
+    live_carrier_incarnation(current, owner, session, now_ms, expected_version)
+}
+
+pub(super) fn live_branch_incarnation(
+    current: &Envelope,
+    owner: &TenantId,
+    session: &SessionId,
+    now_ms: u64,
+    expected_version: Option<u64>,
+) -> Result<IncarnationId, PortError> {
+    if current
+        .metadata
+        .checkpoints
+        .as_ref()
+        .is_some_and(|checkpoints| {
+            checkpoints.managed_parents().any(|history| {
+                let carrier = &history.batch.placement().execution;
+                &carrier.session == session && &carrier.environment.owner == owner
+            })
+        })
+    {
+        return live_carrier_incarnation(current, owner, session, now_ms, expected_version);
+    }
+    live_incarnation(current, owner, session, now_ms, expected_version)
+}
+
+fn live_carrier_incarnation(
+    current: &Envelope,
+    owner: &TenantId,
+    session: &SessionId,
+    now_ms: u64,
+    expected_version: Option<u64>,
+) -> Result<IncarnationId, PortError> {
     let parent = current
         .center
         .lifecycle_session(owner, session)

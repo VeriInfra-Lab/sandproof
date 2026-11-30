@@ -699,6 +699,13 @@ impl CheckpointLedger {
         })
     }
 
+    pub(crate) fn queued_historical_plans(&self) -> impl Iterator<Item = &CheckpointPlan> {
+        self.records.iter().filter_map(|row| {
+            (matches!(row.progress, Progress::Queued {}) && row.plan.historical.is_some())
+                .then_some(&row.plan)
+        })
+    }
+
     pub(crate) fn managed_parents(&self) -> impl Iterator<Item = &HistoricalAllocation> {
         self.records
             .iter()

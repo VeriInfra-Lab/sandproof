@@ -279,3 +279,84 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
     );
     assert!(authority.query_checkpoint(&owner, &checkpoint, NOW).is_ok());
 }
+
+#[test]
+fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
+    use sandproof_controller_service::application::ConnectCommand;
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 2);
+    let request = adopt(&authority, &owner, &expected);
+    let destroy = authority
+        .accept_public_destroy(
+            &owner,
+            expected.execution.session,
+            &PublicDestroyRequest {
+                window: request.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: expected.version,
+            },
+        )
+        .unwrap();
+    authority
+        .accept_lifecycle_terminal_observation(&cleaned_observation(&destroy), NOW)
+        .unwrap();
+    let accepted = authority
+        .accept_historical_fork(
+            &owner,
+            &request,
+            &HistoricalForkProvision {
+                cold_create: Some(cached_base_parameters(&authority)),
+                ..provision()
+            },
+            NOW,
+        )
+        .unwrap();
+    let snapshot = authority.snapshot().unwrap();
+    let carrier = &snapshot.metadata.private_sandboxes()[0];
+    let carrier_session =
+        sandproof_protocol::lifecycle::SessionId::from_protocol_id(carrier.clone());
+    let original = snapshot
+        .center
+        .lifecycle_session(&owner, &carrier_session)
+        .unwrap()
+        .operations()[0]
+        .intent();
+    authority
+        .accept_lifecycle_create_observation(&observed_ready(original))
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&accepted.operation, NOW)
+        .unwrap();
+    let targets = &plan.historical.as_ref().unwrap().batch.placement().targets;
+    let (_, app, _) = templates::application(&authority, false);
+    let connect = |id: &str| app.connect(owner.as_str(), id, ConnectCommand { timeout: None });
+    assert_eq!(connect(carrier.as_str()), Err(PortError::NotFound));
+    assert_eq!(
+        connect(targets[0].sandbox.as_str()),
+        Err(PortError::NotFound)
+    );
+    authority
+        .observe_historical_fork(
+            &plan.host,
+            &plan,
+            &HistoricalForkObservation::Prepared(targets.clone()),
+            NOW,
+        )
+        .unwrap();
+    authority
+        .observe_historical_fork(
+            &plan.host,
+            &plan,
+            &HistoricalForkObservation::Activated(targets.clone()),
+            NOW,
+        )
+        .unwrap();
+    let sdk = connect(targets[0].sandbox.as_str()).unwrap();
+    assert_eq!(sdk.sandbox_id, targets[0].sandbox.as_str());
+    let route = app.resolve_data_route(&sdk.envd_access_token).unwrap();
+    assert_eq!(route.identity.session, carrier_session);
+    assert_eq!(route.branch.unwrap().branch, targets[0].sandbox);
+    assert_eq!(connect(carrier.as_str()), Err(PortError::NotFound));
+}

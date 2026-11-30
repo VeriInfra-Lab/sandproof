@@ -35,8 +35,10 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, RegisteredH
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?;
+            let now = app.now()?;
+            authority.settle_unstarted_historical_fork(now)?;
             authority.reclaim_idle_historical_parent()?;
-            authority.pending_branch_work(app.now()?)
+            authority.pending_branch_work(now)
         })
         .await
         .map_err(|_| PortError::OutcomeUnknown)??;

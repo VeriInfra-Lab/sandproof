@@ -1,7 +1,11 @@
 //! Protected adapter for the existing whole-envelope transaction. No transport
 //! or filesystem call takes place while holding the decision lock.
 
-use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation, to_authority};
+use super::{
+    Envelope, SharedBusinessAuthority,
+    branching::{live_branch_incarnation, live_incarnation},
+    to_authority,
+};
 use crate::{
     application::authority_error,
     checkpoint::{
@@ -269,7 +273,7 @@ impl SharedBusinessAuthority {
                 match (&record.plan().historical, now_ms) {
                     (Some(history), Some(now_ms)) => {
                         let carrier = &history.batch.placement().execution;
-                        let current_incarnation = live_incarnation(
+                        let current_incarnation = live_branch_incarnation(
                             current,
                             &operation.owner,
                             &carrier.session,
@@ -284,7 +288,8 @@ impl SharedBusinessAuthority {
                     (None, None) => {}
                     _ => return Err(DecisionError::Invalid.into()),
                 }
-                Ok((next, record.claim()?))
+                let plan = record.claim()?;
+                Ok((next, plan))
             })
             .map_err(authority_error)
     }
@@ -586,7 +591,11 @@ fn live_target(
             }
         }
     }
-    let incarnation = live_incarnation(current, owner, session, now_ms, None)?;
+    let incarnation = if matches!(execution.target, TargetId::Branch { .. }) {
+        live_branch_incarnation(current, owner, session, now_ms, None)?
+    } else {
+        live_incarnation(current, owner, session, now_ms, None)?
+    };
     if incarnation != execution.incarnation
         || ledger.execution_generation(owner, execution) != execution.generation.get()
     {
