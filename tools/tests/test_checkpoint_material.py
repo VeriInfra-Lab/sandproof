@@ -274,7 +274,10 @@ class MaterialTests(unittest.TestCase):
                     state = backend.paths / plan.operation_id / "source-observation"
                     observation = json.loads(state.read_bytes())
                     self.assertEqual(observation["after_seal"]["state"], "T")
+                    self.assertTrue(observation["after_seal"]["state_namespace_verified"])
                     self.assertEqual(observation["after_resume"]["pidfd_exit_ready"], not live)
+                    if not live:
+                        self.assertEqual(observation["failure"]["phase"], "prove-source-continuity")
                     slot = material.root / plan.operation_id
                     self.assertEqual((slot / "layer-00.ext4").read_bytes(), b"twelve")
                 finally:

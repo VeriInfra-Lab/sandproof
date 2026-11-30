@@ -53,13 +53,20 @@ class Process:
 
     @classmethod
     def _read_directory(cls, pid, directory):
-        with os.fdopen(os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=directory)) as stream:
-            _, _, fields = stream.read().rpartition(") ")
-        values = fields.split()
-        if len(values) <= 19 or values[0] in ("Z", "X"):
+        values = cls._stat_fields(directory)
+        if values[0] in ("Z", "X"):
             raise ProcessLookupError("checkpoint process is gone")
         namespace = os.stat("ns/pid", dir_fd=directory).st_ino
         return cls(pid, int(values[19]), namespace)
+
+    @staticmethod
+    def _stat_fields(directory):
+        with os.fdopen(os.open("stat", os.O_RDONLY | os.O_CLOEXEC, dir_fd=directory)) as stream:
+            _, _, fields = stream.read().rpartition(") ")
+        values = fields.split()
+        if len(values) <= 19:
+            raise ProcessLookupError("checkpoint process is gone")
+        return values
 
     def current(self):
         try:
@@ -153,16 +160,29 @@ def source_matches(source):
 
 def _worker_observation(source, poll):
     worker = source.worker
+    state = None
+    namespace_verified = False
     try:
-        current = worker.current()
-        state = _state(worker.pid) if current else None
-        in_scope = _pids(source.scope) == {worker.pid}
-        if current and not worker.current():
-            current, state = False, None
+        with _process_directory(worker.pid) as directory:
+            values = Process._stat_fields(directory)
+            if int(values[19]) == worker.start_ticks:
+                state = values[0]
+                try:
+                    namespace_verified = os.stat("ns/pid", dir_fd=directory).st_ino == worker.pid_namespace
+                except FileNotFoundError:
+                    pass
+        current = namespace_verified and state not in ("Z", "X")
+    except (FileNotFoundError, ProcessLookupError):
+        current = False
     except OSError:
-        current, state, in_scope = None, None, None
+        current = None
+    try:
+        in_scope = _pids(source.scope) == {worker.pid}
+    except OSError:
+        in_scope = None
     return {"process": asdict(worker), "current": current, "state": state,
-            "exclusive_cgroup": in_scope, "pidfd_exit_ready": bool(poll.poll(0))}
+            "state_namespace_verified": namespace_verified, "exclusive_cgroup": in_scope,
+            "pidfd_exit_ready": bool(poll.poll(0))}
 
 
 def _require_workspace_tree(source):
@@ -339,6 +359,7 @@ class LinuxCheckpoint:
             poll = select.poll()
             poll.register(fd, select.POLLIN)
             observations = {}
+            phase = "stop"
             try:
                 if not worker.current():
                     raise ProcessLookupError("checkpoint workload changed")
@@ -354,15 +375,18 @@ class LinuxCheckpoint:
                     _check_workload_files(process)
                     values = next(row.split()[1:] for row in (process / "status").read_text().splitlines()
                                   if row.startswith("NSpid:"))
+                    phase = "criu-dump"
                     _criu(source.init, "dump", slot / "images", slot / "logs",
                           "-t", int(values[-1]), "--leave-stopped")
                     observations["after_dump"] = _worker_observation(source, poll)
                     _sync_filesystem(slot / "images")
                     if self.capture_mode == "delta":
+                        phase = "delta-switch"
                         _delta_checkpoint(source.merged, source.lowers, slot / "upper", slot / "work")
                         _sync_filesystem(source.upper)
                         roots = (slot / "images", source.upper, *source.lowers)
                     else:
+                        phase = "seal-stable-workspace"
                         _require_workspace_tree(source)
                         roots = (slot / "images", source.merged)
                         records = self.materials.capture(plan, roots)
@@ -372,6 +396,7 @@ class LinuxCheckpoint:
                         signal.pidfd_send_signal(fd, signal.SIGCONT)
 
                 if self.capture_mode == "delta":
+                    phase = "seal-delta-material"
                     records = self.materials.capture(plan, roots)
                     observations["after_seal"] = _worker_observation(source, poll)
 
@@ -379,13 +404,19 @@ class LinuxCheckpoint:
                     current = _worker_observation(source, poll)
                     return current["pidfd_exit_ready"] or current["state"] in ("R", "S")
 
+                phase = "resume-source"
                 _wait(ran_or_exited)
                 if not source_matches(source) or poll.poll(0):
                     raise OSError("original checkpoint source did not continue")
+                phase = "prove-source-continuity"
                 if self.prove_continuity is not None and self.prove_continuity(plan, source) is not True:
                     raise OSError("original checkpoint source continuation unconfirmed")
                 if not source_matches(source) or poll.poll(0):
                     raise OSError("original checkpoint source changed during continuation")
+            except (OSError, ValueError, RuntimeError) as error:
+                observations["failure"] = {"phase": phase, "error": type(error).__name__,
+                                           "errno": getattr(error, "errno", None)}
+                raise
             finally:
                 try:
                     observations["after_resume"] = _worker_observation(source, poll)
