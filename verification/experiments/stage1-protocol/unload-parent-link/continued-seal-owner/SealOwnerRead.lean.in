@@ -1,0 +1,36 @@
+import SealOwnerLookup
+import SealOwnerFirst
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+
+theorem seal_read (box : RecoveredQuestion.OriginSandbox) :
+    model.World.logical_effect (world box) sealId.logical = .ok (some sealRecord) := by
+  classical
+  change model.World.logical_effect _ (SourceSealLookup.key pauseKey.sandbox 1#u64 101#u64 5#u64 6#u64 7#u64 ⟨8#u64⟩) = _
+  rw [SourceSealLookup.contents]
+  simp [world, SourceOrigin.Values.singleton, Foundations.tableLookup,
+    show sealId.logical = SourceSealLookup.key pauseKey.sandbox 1#u64 101#u64 5#u64 6#u64 7#u64 ⟨8#u64⟩ from rfl]
+
+theorem seal_owner_attempt (box : RecoveredQuestion.OriginSandbox) :
+    ∃ record, model.World.logical_effect (world box) sealId.logical = .ok (some record) ∧
+      record.origin = .Operation pauseKey ∧ record.current_attempt = sealId.attempt :=
+  ⟨sealRecord, seal_read box, rfl, rfl⟩
+
+theorem wrong_manifest_absent (box : RecoveredQuestion.OriginSandbox) (digest : U64) (other : digest ≠ 8#u64) :
+    model.World.logical_effect (world box)
+      (SourceSealLookup.key pauseKey.sandbox 1#u64 101#u64 5#u64 6#u64 7#u64 ⟨digest⟩) = .ok none := by
+  classical
+  rw [SourceSealLookup.contents]
+  have missing : SourceSealLookup.key pauseKey.sandbox 1#u64 101#u64 5#u64 6#u64 7#u64 ⟨digest⟩ ≠ sealId.logical := by
+    intro same
+    change (⟨.SealSnapshot _ _ _ _ _ _ ⟨digest⟩⟩ : model.LogicalEffectId) =
+      ⟨.SealSnapshot _ _ _ _ _ _ ⟨8#u64⟩⟩ at same
+    cases same
+    exact other rfl
+  simp [world, SourceOrigin.Values.singleton, Foundations.tableLookup, missing]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.seal_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.seal_owner_attempt
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.wrong_manifest_absent

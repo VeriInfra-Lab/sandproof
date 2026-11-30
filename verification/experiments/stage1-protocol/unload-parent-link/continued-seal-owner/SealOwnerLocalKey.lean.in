@@ -1,0 +1,69 @@
+import SealOwnerQuestion
+import GetterConstructionLocalView
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+local notation "bad" => @LocalKeyActual.controller.lifecycle_inbox.source_work.full.continuation.work ⟨B⟩
+
+private theorem found : (ports base).receipt (selected base) = .ok (.Ok (some GetterParent.Case.saved.end_receipt)) := by
+  change GetterTransport.mapRead (ReceiptGuard.Original _ ((GetterRow.row base) ((GetterRow.row base).symm source))) = _
+  have got : ReceiptGuard.Original SourceEndReceiptValues.io source = .ok (.Ok (some ReceiptGuard.Case.expected)) :=
+    (SourceEndAccessorProof.getter_actual_contract _ _ represented).trans same_observed
+  rw [Equiv.apply_symm_apply, got]
+  simp [GetterTransport.mapRead, ReceiptGuard.Case.expected, ReceiptGuard.Case.saved,
+    GetterTransport.restore, GetterTransport.toOriginSeal]
+
+theorem returned_local (box : RecoveredQuestion.OriginSandbox) :
+    bad (ports base) (selected base) (world box) =
+      .ok (.Ok (some (question base { pauseKey with operation := source.work.anchor.local.operation } box))) := by
+  letI : Base := rowReps B
+  have kr : keyOf B (selected base) = .ok (some pauseKey) :=
+    (RecordKey.projection (RecoveredQuestion.questionReps B) _).trans (by rfl)
+  have pr : planAt (world box) pauseKey = .ok (some pausePlan) := plan_read box
+  have br := box_read box
+  have fr : fullOf B (selected base) = .ok (some capture.full) :=
+    (RetainedFull.reads_selected_full (RecoveredQuestion.questionReps B) _).trans (by rfl)
+  unfold keyOf at kr
+  unfold planAt at pr
+  unfold sandboxAt at br
+  unfold fullOf at fr
+  have valid : (ports base).validate (selected base) (world box) = .ok (.Ok ()) := rfl
+  have eqRead : (ports base).compareReceipt.eq ReceiptGuard.Case.saved ReceiptGuard.Case.saved = .ok true :=
+    GetterConstruction.Example.equal
+  have machine : (selected base).work.anchor.native.current_vm = some 5#u64 := rfl
+  have vm := SourceSavedQuestionProof.option_vm_eq (some 5#u64) (some 5#u64)
+  have handRead : pausePlan.capture = some GetterParent.Case.hand := rfl
+  have req : (ports base).requirement (selected base).work = .ok (selected base).work.requirement :=
+    GetterConstruction.reads_requirement base _
+  have copy : (ports base).cloneRequirement (selected base).work.requirement = .ok (selected base).work.requirement :=
+    GetterConstruction.copies_requirement base _
+  have net : (ports base).cloneNetwork box.policy = .ok box.policy := GetterConstruction.copies_policy _
+  simp only [LocalKeyActual.controller.lifecycle_inbox.source_work.full.continuation.work,
+    kr, pr, core.option.Option.ok_or, bind_tc_ok, core.result.Result.Insts.CoreOpsTry.branch,
+    handRead, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, (ports base).onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    valid, found, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, eqRead,
+    machine, vm, decide_true, br, fr, SourceSavedQuestionProof.clone_full, req, copy, net]
+  simp only [ports, GetterParent.calls, GetterConstruction.calls, question, GetterConstruction.answer,
+    SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source, bind_tc_ok]
+  rfl
+
+theorem wrong_owner (box : RecoveredQuestion.OriginSandbox) : ¬ Contract base bad box := by
+  rintro ⟨q, record, action, chosen, got, queried, owner, _⟩
+  rw [selected_action] at chosen
+  cases Option.some.inj chosen
+  change model.World.logical_effect (world box) sealId.logical = .ok (some record) at queried
+  rw [returned_local] at got
+  cases Option.some.inj (core.result.Result.Ok.inj (Result.ok_injective got))
+  rw [seal_read] at queried
+  cases Option.some.inj (Result.ok_injective queried)
+  have keyEq := model.EffectOrigin.Operation.inj owner
+  have op := congrArg model.OperationKey.operation keyEq
+  exact (by decide : (2#u64 : U64) ≠ 3#u64) op
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.returned_local
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.wrong_owner
