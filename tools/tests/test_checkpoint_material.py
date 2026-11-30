@@ -131,8 +131,9 @@ class MaterialTests(unittest.TestCase):
                     with client:
                         client.settimeout(5)
                         _write_frame(client, message)
-                        client.sendall(payload)
-                        client.shutdown(socket.SHUT_WR)
+                        if payload:
+                            client.sendall(payload)
+                            client.shutdown(socket.SHUT_WR)
                         response = _read_frame(client)
                         body = client.makefile("rb")
                         with body:
@@ -156,8 +157,7 @@ class MaterialTests(unittest.TestCase):
                 self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
                 self.assertEqual(data, b"")
                 response, _ = exchange(observe)
-                self.assertEqual(response, {"status": "imported", "version": 1,
-                                            "plan": self.prepare.wire()})
+                self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
                 response, _ = exchange(write, payload)
                 self.assertEqual(response["status"], "imported")
                 staged = self.materials.imported(self.prepare).process

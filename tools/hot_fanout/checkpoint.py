@@ -220,7 +220,7 @@ class CheckpointGuest:
                     status = "imported"
             except (OSError, ValueError, RuntimeError):
                 pass
-        return {"version": VERSION, "plan": plan.wire(), "status": status}
+        return {"status": status, "plan": plan.wire()}
 
     def _check_runtime(self, runtime):
         if self.runtime != runtime:
