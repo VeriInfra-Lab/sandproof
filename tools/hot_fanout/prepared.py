@@ -30,11 +30,18 @@ def _workspace_capability(scratch, probe):
             ready.set()
             LOGGER.info("workspace tools probe ready")
 
+    worker = Thread(target=run, name="workspace-tools", daemon=True)
+
     def start():
         LOGGER.info("protected 770 listener ready")
-        Thread(target=run, name="workspace-tools", daemon=True).start()
+        worker.start()
 
-    return start, ready.is_set
+    def available():
+        # Workspace work can enter a CLONE_INTO_CGROUP path. Keep that
+        # path closed until the background probe has fully exited.
+        return ready.is_set() and not worker.is_alive()
+
+    return start, available
 
 
 @contextmanager
