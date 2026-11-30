@@ -313,6 +313,9 @@ class LinuxCheckpoint:
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         self.materials.import_adopted(plan, host_manifest, original_operation, original_source, readers)
 
+    def observe_import(self, plan):
+        return self.materials.imported(plan).prepare == plan
+
     def _prepare(self, plan):
         imported = self.materials.imported(plan)
         material = self.material_mounts.mount(plan, imported)

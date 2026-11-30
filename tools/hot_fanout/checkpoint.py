@@ -158,6 +158,8 @@ class CheckpointGuest:
             raise ValueError("invalid checkpoint operation")
         plan = Plan.parse(request["plan"])
         self._check_runtime((plan.runtime_id, plan.generation))
+        if operation == "checkpoint_material_observe":
+            return self._observe_import(plan)
         if operation == "checkpoint_discard":
             if plan.kind != "prepare":
                 raise ValueError("discard requires a candidate plan")
@@ -205,6 +207,20 @@ class CheckpointGuest:
         self.backend.import_materials(plan, host_manifest, original_operation, original_source, readers)
         if row["phase"] == "importing":
             self._write(path, {"plan": plan.wire(), "phase": "imported"})
+
+    def _observe_import(self, plan):
+        if plan.kind != "prepare":
+            raise ValueError("material observation requires the original prepare")
+        path = self.state / (plan.operation_id + ".json")
+        row = self._row(path, plan)
+        status = "unknown"
+        if row is not None and row["phase"] in {"imported", "started"}:
+            try:
+                if self.backend.observe_import(plan):
+                    status = "imported"
+            except (OSError, ValueError, RuntimeError):
+                pass
+        return {"version": VERSION, "plan": plan.wire(), "status": status}
 
     def _check_runtime(self, runtime):
         if self.runtime != runtime:

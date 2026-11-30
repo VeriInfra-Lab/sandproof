@@ -106,6 +106,9 @@ class MaterialTests(unittest.TestCase):
             def import_materials(self, *args):
                 self.store.import_adopted(*args)
 
+            def observe_import(self, plan):
+                return self.store.imported(plan).prepare == plan
+
         backend = Backend()
         backend.store = self.materials
         with CheckpointGuest(self.root / "journal", "vm-c", 9, backend, max_plans=8) as owner:
@@ -114,6 +117,8 @@ class MaterialTests(unittest.TestCase):
                     "plan": self.capture.wire(), "ordinal": 1}
             write = {"operation": "checkpoint_material_import", "version": 1,
                      "plan": self.prepare.wire(), "original_operation": OP, "original_source": SOURCE}
+            observe = {"operation": "checkpoint_material_observe", "version": 1,
+                       "plan": self.prepare.wire()}
             with ThreadPoolExecutor(max_workers=1) as executor:
                 def exchange(message, payload=b""):
                     client, server = socket.socketpair()
@@ -145,10 +150,21 @@ class MaterialTests(unittest.TestCase):
                     self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
                     journal = owner.state / (self.prepare.operation_id + ".json")
                     self.assertEqual(json.loads(journal.read_bytes())["phase"], "importing")
-                for _ in range(2):
-                    response, data = exchange(write, payload)
-                    self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
-                    self.assertEqual(data, b"")
+                response, _ = exchange(observe)
+                self.assertEqual(response["status"], "unknown")
+                response, data = exchange(write, payload)
+                self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
+                self.assertEqual(data, b"")
+                response, _ = exchange(observe)
+                self.assertEqual(response, {"status": "imported", "version": 1,
+                                            "plan": self.prepare.wire()})
+                response, _ = exchange(write, payload)
+                self.assertEqual(response["status"], "imported")
+                staged = self.materials.imported(self.prepare).process
+                staged.chmod(0o600)
+                staged.write_bytes(b"missing")
+                response, _ = exchange(observe)
+                self.assertEqual(response["status"], "unknown")
 
 
 class Ext4MaterialTests(unittest.TestCase):
