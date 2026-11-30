@@ -1,0 +1,41 @@
+import SandboxModel.Lifecycle.Protocol.SourceOrigin.Spec
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+open sandbox_controller_core
+abbrev Binding := controller.internal_inbox.model.InternalLocalBinding
+
+def failed : model.OperationStatus → Bool
+  | .Failed _ => true
+  | _ => false
+
+/-- Native fields needed before the first operation-plan lookup can occur. -/
+def Eligible (b : Binding) (v : Native) (op : model.Operation) (vm : ids.VmId) : Prop :=
+  v.current_operation = some op ∧ v.owner = b.owner ∧ v.phase = .Running ∧ v.terminal = false ∧
+  v.uncertain_actions.val = [] ∧ op.kind = .Pause ∧ failed op.status = true ∧
+  op.epoch = v.epoch ∧ v.current_vm = some vm
+
+def candidate (b : Binding) (v : Native) (op : model.Operation) (vm : ids.VmId) : Identity :=
+  ⟨⟨b.sandbox, op.id⟩, v.epoch, v.generation, vm⟩
+
+/-- Both plan keys are observed in the same World. The current Pause key supplies the
+ledger row and capture, while the local origin key supplies its generation and VM. -/
+def Recorded (w : World) (b : Binding) (op : model.Operation) (i : Identity) : Prop :=
+  ∃ plan, model.World.operation_plan w i.key = .ok (some plan) ∧
+  ∃ origin, model.World.operation_plan w ⟨b.sandbox, b.operation⟩ = .ok (some origin) ∧
+  ∃ hand, plan.capture = some hand ∧
+  ∃ saved, hand.original_continuation = some saved ∧
+    plan.epoch = i.epoch ∧ plan.generation = i.generation ∧ saved.vm = i.vm ∧
+    origin.generation = i.generation ∧ origin.vm = some i.vm ∧
+  ∃ row, model.World.operation_record w i.key = .ok (some row) ∧ row.operation = op ∧
+    effect.effect_succeeded_check w (.ActivateVm i.key.sandbox i.epoch i.generation i.vm) = .ok true
+
+def Recoverable (w : World) (b : Binding) (v : Native) : Prop :=
+  ∃ op vm, Eligible b v op vm ∧ Recorded w b op (candidate b v op vm)
+
+def SuccessContract : Prop :=
+  ∀ (w : World) (b : Binding) (v : Native) (i : Identity), history w b v = .ok (some i) ↔
+    ∃ op vm, Eligible b v op vm ∧ candidate b v op vm = i ∧ Recorded w b op (candidate b v op vm)
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical

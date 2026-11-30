@@ -1,0 +1,45 @@
+import HistoricalPlans
+import HistoricalParent
+import HistoricalCase
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+open sandbox_controller_core
+
+theorem correct : SuccessContract := success_iff
+
+theorem recovered : history Case.world Case.binding Case.snapshot = .ok (some Case.identity) :=
+  (correct ..).mpr ⟨Case.operation, 5#u64, Case.eligible, Case.candidate_exact, Case.recorded⟩
+
+/-- Vary the stored operation (including its failure reason) and the activation
+status independently while preserving the two different plan keys. -/
+theorem recovered_with_rows (row : Ledger) (status : model.EffectStatus) :
+    history (Case.worldWith row status) Case.binding Case.snapshot = .ok (some Case.identity) ↔
+      row.operation = Case.operation ∧ ∃ digest, status = .Acknowledged (.Succeeded digest) := by
+  have atRow : model.World.operation_record (Case.worldWith row status) Case.identity.key = .ok (some row) := by
+    rw [WitnessSupport.row_contents]
+    rfl
+  have atEffect : effect.effect_succeeded_check (Case.worldWith row status) (activation Case.identity) = .ok true ↔
+      ∃ digest, status = .Acknowledged (.Succeeded digest) := by
+    rw [activation_iff]
+    simp only [Case.logical_empty, Result.ok.injEq, exists_eq_left', attempt, Case.selected_effect, Option.some.injEq]
+  rw [eligible_success_iff _ _ _ _ _ _ Case.eligible, Case.candidate_exact]
+  simp only [true_and]
+  constructor
+  · rintro ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, entry, read, op, activated⟩
+    rw [atRow] at read
+    cases Option.some.inj (Result.ok_injective read)
+    exact ⟨op, atEffect.mp activated⟩
+  · rintro ⟨op, activated⟩
+    refine ⟨Case.plan, ?_, Case.origin, ?_, Case.hand, rfl, Case.saved, rfl, rfl, rfl, rfl, rfl,
+      rfl, row, atRow, op, atEffect.mpr activated⟩
+    · rw [WitnessSupport.plan_contents]
+      rfl
+    · rw [WitnessSupport.plan_contents]
+      rfl
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.correct
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.recovered
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.recovered_with_rows

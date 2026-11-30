@@ -1,0 +1,28 @@
+import HistoricalCase
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+open sandbox_controller_core
+
+/-- The extra operation-ID comparison refuses the original continuation before reading either plan. -/
+theorem distinct_refused (w : World) : history w Case.binding Case.snapshot = .ok none := by
+  simp [history, controller.lifecycle_inbox.source_work.full.continuation.historical_identity,
+    Case.snapshot, Case.binding, Case.operation, Values.anchor, Values.empty,
+    core.option.Option.Insts.CoreOpsTry_traitTry.branch, core.cmp.PartialEq.ne.trait_default,
+    core.cmp.PartialEq.ne.default, ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq,
+    model.Phase.Insts.CoreCmpPartialEqPhase.eq, model.Phase.read_discriminant,
+    SandproofSourceOriginRust.alloc.vec.Vec.is_empty, SandproofFoundationsRust.alloc.vec.Vec.is_empty,
+    model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq, model.OperationKind.read_discriminant,
+    ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq]
+
+theorem wrong : ¬ SuccessContract := by
+  intro contract
+  have found := (contract Case.world Case.binding Case.snapshot Case.identity).mpr
+    ⟨Case.operation, 5#u64, Case.eligible, Case.candidate_exact, Case.recorded⟩
+  rw [distinct_refused] at found
+  cases Result.ok_injective found
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.distinct_refused
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.wrong
