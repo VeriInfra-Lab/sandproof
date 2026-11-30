@@ -154,15 +154,12 @@ fn copy_one(
     FileIdentity::read(&copy.metadata()?)
 }
 
-pub(super) fn stage(
+pub(super) fn stage<R: Read>(
     root: &Path,
     digest: ContentDigest,
     plan: &[CheckpointMaterialFile],
-    inputs: &mut [&mut dyn Read],
+    mut connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
 ) -> Result<Seal, JournalError> {
-    if inputs.len() != plan.len() {
-        return Err(JournalError::InvalidHostEvidence);
-    }
     let path = directory(root, digest, "stage-");
     if exists(&directory(root, digest, "adopted-"))? || exists(&path)? {
         return Err(JournalError::Conflict);
@@ -173,14 +170,15 @@ pub(super) fn stage(
     let result = (|| {
         let mut files = Vec::with_capacity(plan.len());
         let mut buffer = vec![0; 64 * 1024];
-        for (index, (expected, source)) in plan.iter().zip(inputs).enumerate() {
+        for (index, expected) in plan.iter().enumerate() {
+            let mut source = connect(index, expected)?;
             let copy = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(path.join(index.to_string()))?;
             created.push(Inode::from_metadata(&copy.metadata()?));
-            files.push(copy_one(*source, &copy, expected, &mut buffer)?);
+            files.push(copy_one(&mut source, &copy, expected, &mut buffer)?);
         }
         File::open(&path)?.sync_all()?;
         File::open(root)?.sync_all()?;
@@ -278,6 +276,76 @@ pub(super) fn publish(root: &Path, digest: ContentDigest, seal: &Seal) -> Result
         open_exact(&staged, seal)?;
         fs::rename(&staged, &published)?;
         open_published(root, digest, seal)?;
+    }
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+// Keep the original directory inode as a durable witness until SQL confirms
+// the byte retirement. A missing original directory alone never proves it.
+pub(super) fn begin_retirement(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<PathBuf, JournalError> {
+    let tomb = directory(root, digest, "retiring-");
+    let published = directory(root, digest, "adopted-");
+    if exists(&tomb)? {
+        if exists(&published)? || exists(&directory(root, digest, "stage-"))? {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+    } else {
+        open_published(root, digest, seal)?;
+        fs::rename(&published, &tomb)?;
+    }
+    if Inode::read_private_directory(&tomb)? != seal.directory {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    File::open(root)?.sync_all()?;
+    Ok(tomb)
+}
+
+pub(super) fn remove_published(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<(), JournalError> {
+    let tomb = begin_retirement(root, digest, seal)?;
+    let mut left = Vec::new();
+    for (index, expected) in seal.files.iter().enumerate() {
+        let path = tomb.join(index.to_string());
+        if exists(&path)? {
+            if &FileIdentity::read(&path.symlink_metadata()?)? != expected {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+            left.push(path);
+        }
+    }
+    if entry_count(&tomb, left.len())? != left.len() {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    for path in left {
+        fs::remove_file(path)?;
+    }
+    File::open(tomb)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn finish_retirement(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<(), JournalError> {
+    if exists(&directory(root, digest, "adopted-"))? || exists(&directory(root, digest, "stage-"))?
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    let tomb = directory(root, digest, "retiring-");
+    if exists(&tomb)? {
+        if Inode::read_private_directory(&tomb)? != seal.directory || entry_count(&tomb, 0)? != 0 {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        fs::remove_dir(tomb)?;
     }
     File::open(root)?.sync_all()?;
     Ok(())
