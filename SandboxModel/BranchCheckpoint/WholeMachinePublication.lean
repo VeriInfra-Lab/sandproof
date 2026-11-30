@@ -56,4 +56,15 @@ theorem exact_current_receipt_publishes (current : List MemberPhase) :
     publish true true current (select true current) = some (select true current) := by
   simp [publish]
 
+/-- Once a close is appended, the old installation remains an observation;
+  the member never receives a route. Its charge waits for exact cleanup. -/
+def appendedClose (exactCleanup : Bool) : Bool × Bool :=
+  (false, !exactCleanup)
+
+theorem appended_close_keeps_charge_after_install :
+    appendedClose false = (false, true) := by rfl
+
+theorem exact_appended_cleanup_releases_only_charge :
+    appendedClose true = (false, false) := by rfl
+
 end SandboxModel.BranchCheckpoint.WholeMachinePublication

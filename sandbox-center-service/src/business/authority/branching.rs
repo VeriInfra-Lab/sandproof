@@ -170,7 +170,7 @@ impl SharedBusinessAuthority {
         targets: &[BranchTarget],
         now_ms: u64,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |current, record| {
+        self.change_branch_batch(operation, None, |current, record| {
             require_parent(current, &operation.owner, identity, now_ms, None)?;
             record.publish(identity, targets).map_err(port_error)
         })
@@ -184,7 +184,7 @@ impl SharedBusinessAuthority {
         identity: &BranchBatchIdentity,
         reason: BranchStartFailure,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, None, |_, record| {
             record.require_identity(identity).map_err(port_error)?;
             record.begin_cleanup(reason);
             Ok(())
@@ -198,7 +198,7 @@ impl SharedBusinessAuthority {
         operation: &OperationKey,
         identity: &BranchBatchIdentity,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, None, |_, record| {
             record.confirm_cleanup(identity).map_err(port_error)
         })
     }
@@ -211,7 +211,7 @@ impl SharedBusinessAuthority {
         identity: &BranchBatchIdentity,
         sandbox: &SandboxId,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, Some(sandbox), |_, record| {
             record.require_identity(identity).map_err(port_error)?;
             record.begin_release(sandbox).map_err(port_error)
         })
@@ -225,7 +225,7 @@ impl SharedBusinessAuthority {
         identity: &BranchBatchIdentity,
         sandbox: &SandboxId,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, Some(sandbox), |_, record| {
             record
                 .confirm_release(identity, sandbox)
                 .map_err(port_error)
@@ -241,13 +241,16 @@ impl SharedBusinessAuthority {
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let record = next
+                let batches = next
                     .metadata
                     .branch_batches
                     .as_mut()
-                    .and_then(|ledger| ledger.find_branch_mut(owner, sandbox))
+                    .ok_or(DecisionError::NotFound)?;
+                let record = batches
+                    .find_branch_mut(owner, sandbox)
                     .ok_or(DecisionError::NotFound)?;
                 record.begin_release(sandbox).map_err(map_error)?;
+                batches.append_resume_close(owner, sandbox);
                 Ok((next, ()))
             })
             .map_err(authority_error)
@@ -266,8 +269,15 @@ impl SharedBusinessAuthority {
             .batches()
             .iter()
             .filter_map(|record| {
-                let action = record.next_action()?;
                 let (operation, batch, targets) = record.recorded_plan();
+                let action = record.next_action_except(|branch| {
+                    ledger.shields_resume_close(operation, Some(branch))
+                })?;
+                if matches!(action, BranchControlAction::Observe {})
+                    && ledger.shields_resume_close(operation, None)
+                {
+                    return None;
+                }
                 let parent = current
                     .center
                     .lifecycle_session(&operation.owner, &batch.parent)?;
@@ -310,7 +320,7 @@ impl SharedBusinessAuthority {
             (
                 action @ (BranchControlAction::Start {} | BranchControlAction::Observe {}),
                 BranchControlStatus::Failed { reason },
-            ) => self.change_branch_batch(&request.operation, |_, record| {
+            ) => self.change_branch_batch(&request.operation, None, |_, record| {
                 record
                     .require_identity(&request.batch)
                     .map_err(port_error)?;
@@ -470,6 +480,7 @@ impl SharedBusinessAuthority {
     fn change_branch_batch(
         &self,
         operation: &OperationKey,
+        branch: Option<&SandboxId>,
         change: impl FnOnce(
             &Envelope,
             &mut crate::branch_batch::BranchBatchRecord,
@@ -485,7 +496,9 @@ impl SharedBusinessAuthority {
                     .branch_batches
                     .as_mut()
                     .ok_or(DecisionError::NotFound)?;
-                if batches.shields_frozen_batch(operation) {
+                if batches.shields_frozen_batch(operation)
+                    || batches.shields_resume_close(operation, branch)
+                {
                     return Err(DecisionError::Conflict.into());
                 }
                 let record = batches.find_mut(operation).ok_or(DecisionError::NotFound)?;

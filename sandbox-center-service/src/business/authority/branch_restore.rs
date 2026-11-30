@@ -1,12 +1,13 @@
 //! Whole-machine branch decisions in the original business envelope.
 use super::{Envelope, SharedBusinessAuthority, branching::map_error};
-use crate::application::authority_error;
+use crate::{application::authority_error, branch_batch::ResumeInstall};
 use sandproof_api::PortError;
 use sandproof_center_core::{DecisionError, SessionPhase};
 use sandproof_center_store::authority::{AuthorityError, AuthorityState};
 use sandproof_controller_service::application::branching::{
-    BranchFreezeReceipt, BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt,
-    BranchResumeSelection, BranchSnapshot, BranchSnapshotMember,
+    BranchFreezeReceipt, BranchResumeCleanup, BranchResumeCleanupReceipt,
+    BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt, BranchResumeSelection,
+    BranchSnapshot, BranchSnapshotMember,
 };
 use sandproof_protocol::{
     internal::NodeIdentity,
@@ -70,7 +71,8 @@ impl SharedBusinessAuthority {
             .map_err(authority_error)
     }
 
-    /// Read work against the same immutable source and the current ledger.
+    /// Persist the first install permission before handing it to the host.
+    /// Later closes keep this permission byte-for-byte and append removal work.
     ///
     /// # Errors
     /// Unknown, stale, foreign and already published work cannot grant permission.
@@ -83,7 +85,110 @@ impl SharedBusinessAuthority {
         if node != &resume.request.binding.node {
             return Err(PortError::Conflict);
         }
-        permit(&self.snapshot()?, resume, now_ms).map_err(authority_error)
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let selection = permit(&current, resume, now_ms).map_err(authority_error)?;
+        if selection.expired {
+            return Err(PortError::Conflict);
+        }
+        if let Some(install) = selection.install {
+            return Ok(install.permit.clone());
+        }
+        let plan = selection.current;
+        let digest = plan.digest().map_err(|_| PortError::Invalid)?;
+        authority
+            .decide(|_| {
+                let mut next = current;
+                next.metadata
+                    .branch_batches
+                    .as_mut()
+                    .ok_or(DecisionError::NotFound)?
+                    .install_resume(ResumeInstall::new(plan.clone(), digest))
+                    .map_err(map_error)?;
+                Ok((next, plan))
+            })
+            .map_err(authority_error)
+    }
+
+    /// Read the durable publication outcome after losing the host or center reply.
+    ///
+    /// # Errors
+    /// Foreign, superseded or uncertain authority cannot confirm publication.
+    pub fn branch_resume_publication(
+        &self,
+        node: &NodeIdentity,
+        resume: &AcceptedLifecycleIntent,
+    ) -> Result<Option<ContentDigest>, PortError> {
+        if node != &resume.request.binding.node {
+            return Err(PortError::Conflict);
+        }
+        let current = self.snapshot()?;
+        require_resume_target(&current, resume).map_err(|error| authority_error(error.into()))?;
+        let frozen = current
+            .metadata
+            .branch_batches
+            .as_ref()
+            .and_then(|batches| batches.frozen_resume(resume))
+            .ok_or(PortError::NotFound)?;
+        Ok(frozen.publication_receipt)
+    }
+
+    /// Read only the still-pending appended removals on this original target.
+    ///
+    /// # Errors
+    /// Missing, superseded, foreign and uncertain authority cannot issue work.
+    pub fn branch_resume_cleanup_work(
+        &self,
+        node: &NodeIdentity,
+        resume: &AcceptedLifecycleIntent,
+    ) -> Result<Vec<BranchResumeCleanup>, PortError> {
+        if node != &resume.request.binding.node {
+            return Err(PortError::Conflict);
+        }
+        let current = self.snapshot()?;
+        require_resume_target(&current, resume).map_err(|error| authority_error(error.into()))?;
+        Ok(current
+            .metadata
+            .branch_batches
+            .as_ref()
+            .and_then(|batches| batches.frozen_resume(resume))
+            .and_then(|row| row.install.as_ref())
+            .filter(|install| &install.permit.resume == resume)
+            .ok_or(PortError::NotFound)?
+            .work())
+    }
+
+    /// Settle only the original appended close, once the new generation has
+    /// given positive evidence of actual removal.
+    ///
+    /// # Errors
+    /// Unknown, wrong generation, wrong member and contradictory evidence
+    /// leave responsibility with the original close.
+    pub fn confirm_branch_resume_cleanup(
+        &self,
+        node: &NodeIdentity,
+        receipt: &BranchResumeCleanupReceipt,
+    ) -> Result<(), PortError> {
+        let resume = &receipt.cleanup.resume;
+        if node != &resume.request.binding.node || !nonzero(&receipt.removed) {
+            return Err(PortError::Conflict);
+        }
+        let digest = receipt_digest(receipt)?;
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                require_resume_target(current, resume)?;
+                let mut next = current.clone();
+                next.metadata
+                    .branch_batches
+                    .as_mut()
+                    .ok_or(DecisionError::NotFound)?
+                    .settle_resume_close(&receipt.cleanup, digest)
+                    .map_err(map_error)?;
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
     }
 
     /// Publish the exact new runtime and branch routes together, or leave
@@ -106,10 +211,6 @@ impl SharedBusinessAuthority {
         if node != &resume.request.binding.node
             || observation.request != *resume
             || observation.current_request != *resume
-            || !complete_evidence(
-                &receipt.retained_receipts,
-                &receipt.permit.selection.retained,
-            )
             || !complete_evidence(&receipt.discard_receipts, &receipt.permit.selection.discard)
         {
             return Err(PortError::Conflict);
@@ -134,9 +235,12 @@ impl SharedBusinessAuthority {
                 }
                 let now_ms = now().map_err(super::to_authority)?;
                 let selected = permit(current, resume, now_ms)?;
-                if selected != receipt.permit
+                let install = selected.install.ok_or(DecisionError::Conflict)?;
+                if install.permit != receipt.permit
+                    || selected.expired
                     || now_ms < facts.observed_at_ms
                     || now_ms >= facts.end_at_ms
+                    || !valid_install_receipts(receipt, &selected.current.selection, install)
                 {
                     return Err(DecisionError::Conflict.into());
                 }
@@ -148,7 +252,12 @@ impl SharedBusinessAuthority {
                     .branch_batches
                     .as_mut()
                     .ok_or(DecisionError::Invalid)?
-                    .publish_resumed(resume, &selected.selection, digest)
+                    .publish_resumed(
+                        resume,
+                        &selected.current.selection,
+                        &install.permit.selection.discard,
+                        digest,
+                    )
                     .map_err(map_error)?;
                 Ok((next, ()))
             })
@@ -249,11 +358,17 @@ pub(super) fn guard_resume_publication(
     Ok(())
 }
 
-fn permit(
-    current: &Envelope,
+struct ResumeCandidates<'a> {
+    current: BranchResumePermit,
+    install: Option<&'a ResumeInstall>,
+    expired: bool,
+}
+
+fn permit<'a>(
+    current: &'a Envelope,
     resume: &AcceptedLifecycleIntent,
     now_ms: u64,
-) -> Result<BranchResumePermit, AuthorityError> {
+) -> Result<ResumeCandidates<'a>, AuthorityError> {
     let frozen = current
         .metadata
         .branch_batches
@@ -261,13 +376,21 @@ fn permit(
         .and_then(|batches| batches.frozen_resume(resume))
         .filter(|row| row.capture_receipt.is_some() && row.publication_receipt.is_none())
         .ok_or(DecisionError::NotFound)?;
-    Ok(BranchResumePermit {
-        resume: resume.clone(),
-        frozen_members: frozen
-            .snapshot
-            .digest()
-            .map_err(|_| DecisionError::Invalid)?,
-        selection: select_branches(current, &frozen.snapshot, resume, now_ms)?,
+    let (selection, expired) = select_branches_at(current, &frozen.snapshot, resume, now_ms)?;
+    Ok(ResumeCandidates {
+        current: BranchResumePermit {
+            resume: resume.clone(),
+            frozen_members: frozen
+                .snapshot
+                .digest()
+                .map_err(|_| DecisionError::Invalid)?,
+            selection,
+        },
+        install: frozen
+            .install
+            .as_ref()
+            .filter(|install| &install.permit.resume == resume),
+        expired,
     })
 }
 
@@ -277,6 +400,15 @@ pub(super) fn select_branches(
     resume: &AcceptedLifecycleIntent,
     now_ms: u64,
 ) -> Result<BranchResumeSelection, DecisionError> {
+    select_branches_at(current, snapshot, resume, now_ms).map(|(selection, _)| selection)
+}
+
+fn select_branches_at(
+    current: &Envelope,
+    snapshot: &BranchSnapshot,
+    resume: &AcceptedLifecycleIntent,
+    now_ms: u64,
+) -> Result<(BranchResumeSelection, bool), DecisionError> {
     let target = snapshot
         .resume_incarnation(resume)
         .ok_or(DecisionError::Conflict)?;
@@ -310,13 +442,66 @@ pub(super) fn select_branches(
     if now_ms < facts.started_at_ms || !current.center.node_is_reachable(&binding.node, now_ms) {
         return Err(DecisionError::Conflict);
     }
-    current
+    let expired = now_ms >= facts.end_at_ms;
+    let selection = current
         .metadata
         .branch_batches
         .as_ref()
         .ok_or(DecisionError::Conflict)?
-        .select_resumed_branches(snapshot, target, now_ms < facts.end_at_ms)
-        .map_err(map_error)
+        .select_resumed_branches(snapshot, target, !expired)
+        .map_err(map_error)?;
+    Ok((selection, expired))
+}
+
+fn require_resume_target(
+    current: &Envelope,
+    resume: &AcceptedLifecycleIntent,
+) -> Result<(), DecisionError> {
+    let binding = &resume.request.binding;
+    let parent = current
+        .center
+        .lifecycle_session(&binding.key.owner, &binding.session)
+        .ok_or(DecisionError::NotFound)?;
+    if parent.current_execution_origin() != Some(resume)
+        || !matches!(
+            parent.phase(),
+            SessionPhase::Resuming | SessionPhase::Running | SessionPhase::Renewing
+        )
+    {
+        return Err(DecisionError::Conflict);
+    }
+    Ok(())
+}
+
+fn valid_install_receipts(
+    receipt: &BranchResumeReceipt,
+    current: &BranchResumeSelection,
+    install: &ResumeInstall,
+) -> bool {
+    let original = &install.permit.selection;
+    // A revoked member may already have disappeared before the install readback.
+    // Only the center's durable appended close can account for an omitted member.
+    let mut retained = receipt.retained_receipts.iter().peekable();
+    for member in &original.retained {
+        let confirmed = retained
+            .peek()
+            .is_some_and(|proof| &proof.member == member && nonzero(&proof.durable_outcome));
+        if confirmed {
+            retained.next();
+        }
+        if current.retained.contains(member) {
+            if !confirmed {
+                return false;
+            }
+        } else if !install.has_close(member) {
+            return false;
+        }
+    }
+    retained.next().is_none()
+        && current
+            .retained
+            .iter()
+            .all(|member| original.retained.contains(member))
 }
 
 fn nonzero(digest: &ContentDigest) -> bool {

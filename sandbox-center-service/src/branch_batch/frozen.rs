@@ -1,5 +1,8 @@
 //! Durable freeze of the original batch members inside the existing ledger.
+mod cleanup;
+
 use super::{BatchError, BranchBatchLedger, BranchPhase, State};
+pub(crate) use cleanup::ResumeInstall;
 use sandproof_controller_service::application::branching::{BranchResumeSelection, BranchSnapshot};
 use sandproof_protocol::{
     TenantId,
@@ -13,6 +16,8 @@ pub(crate) struct FrozenBranches {
     pub(crate) snapshot: BranchSnapshot,
     pub(crate) capture_receipt: Option<ContentDigest>,
     pub(crate) publication_receipt: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) install: Option<ResumeInstall>,
 }
 
 impl FrozenBranches {
@@ -41,6 +46,9 @@ impl FrozenBranches {
             && self.capture_receipt.is_none_or(nonzero)
             && self.publication_receipt.is_none_or(nonzero)
             && (self.publication_receipt.is_none() || self.capture_receipt.is_some())
+            && self.install.as_ref().is_none_or(|install| {
+                self.capture_receipt.is_some() && install.valid(&self.snapshot)
+            })
     }
 }
 
@@ -59,13 +67,16 @@ impl BranchBatchLedger {
             .iter_mut()
             .find(|row| row.owns(&binding.key.owner, &binding.session))
         {
-            if row.publication_receipt.is_none() {
+            if row.publication_receipt.is_none()
+                || row.install.as_ref().is_some_and(ResumeInstall::pending)
+            {
                 return Err(BatchError::WrongPhase);
             }
             *row = FrozenBranches {
                 snapshot,
                 capture_receipt: None,
                 publication_receipt: None,
+                install: None,
             };
             return Ok(());
         }
@@ -76,6 +87,7 @@ impl BranchBatchLedger {
             snapshot,
             capture_receipt: None,
             publication_receipt: None,
+            install: None,
         });
         Ok(())
     }
@@ -99,6 +111,13 @@ impl BranchBatchLedger {
                 .unloaded()
                 .is_some_and(|observation| observation.outcome.unloaded().is_some());
             captured == row.capture_receipt.is_some()
+                && row.install.as_ref().is_none_or(|install| {
+                    parent
+                        .operations()
+                        .iter()
+                        .any(|op| op.intent() == &install.permit.resume)
+                        && self.valid_cleanup_members(install)
+                })
                 && if row.publication_receipt.is_some() {
                     parent.operations().iter().any(|op| {
                         row.snapshot.resume_incarnation(op.intent()).is_some()
@@ -154,10 +173,11 @@ impl BranchBatchLedger {
         &mut self,
         resume: &AcceptedLifecycleIntent,
         selection: &BranchResumeSelection,
+        discard_proven: &[sandproof_controller_service::application::branching::BranchSnapshotMember],
         receipt: ContentDigest,
     ) -> Result<(), BatchError> {
         // Verify and release old identities before changing any batch's incarnation.
-        for member in &selection.discard {
+        for member in discard_proven {
             let row = self
                 .find_mut(&member.selector.operation)
                 .ok_or(BatchError::Identity)?;

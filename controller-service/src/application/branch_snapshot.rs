@@ -137,6 +137,16 @@ pub struct BranchResumePermit {
     pub selection: BranchResumeSelection,
 }
 
+impl BranchResumePermit {
+    /// # Errors
+    /// Encoding failure cannot identify the original installation.
+    pub fn digest(&self) -> Result<ContentDigest, serde_json::Error> {
+        Ok(ContentDigest::from_sha256(
+            Sha256::digest(serde_json::to_vec(self)?).into(),
+        ))
+    }
+}
+
 /// The authenticated host's durable capture result, after original drain and exit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,4 +174,24 @@ pub struct BranchResumeReceipt {
 pub struct BranchResumeMemberReceipt {
     pub member: BranchSnapshotMember,
     pub durable_outcome: ContentDigest,
+}
+
+/// Append-only removal of one installed or in-flight member. The original
+/// Close key is the member's immutable batch operation and branch selector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchResumeCleanup {
+    pub resume: AcceptedLifecycleIntent,
+    pub frozen_members: ContentDigest,
+    pub initial_decision: ContentDigest,
+    pub member: BranchSnapshotMember,
+}
+
+/// Durable evidence from the original target runtime that this exact member
+/// has lost authorization, stopped, released mounts and closed its listener.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchResumeCleanupReceipt {
+    pub cleanup: BranchResumeCleanup,
+    pub removed: ContentDigest,
 }
