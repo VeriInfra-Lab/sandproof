@@ -1,5 +1,6 @@
 """Observe the existing checkpoint listener across a disposable VMM's capture boundary."""
 
+from contextlib import closing
 import http.client
 import json
 import os
@@ -36,7 +37,7 @@ def connected(path, process, timeout):
 
 
 def api(root, process, method, route, body=None, timeout=5):
-    with http.client.HTTPConnection("localhost", timeout=timeout) as connection:
+    with closing(http.client.HTTPConnection("localhost", timeout=timeout)) as connection:
         connection.sock = connected(root / "api.sock", process, timeout)
         payload = None if body is None else json.dumps(body)
         connection.request(method, route, payload, {"Content-Type": "application/json"})

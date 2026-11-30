@@ -122,11 +122,13 @@ def run(args):
                           firecracker=version, firecracker_sha256=args.firecracker_sha256)
             try:
                 snapshot_boundary.run(tmp, output, firecracker, boundary, report)
-                if report["fixture_vmm_exited"]:
-                    shutil.rmtree(tmp)
-                    report["fixture_materials_removed"] = True
             finally:
-                (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+                try:
+                    if report.get("fixture_vmm_exited") is True:
+                        shutil.rmtree(tmp)
+                        report["fixture_materials_removed"] = True
+                finally:
+                    (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
             return report
         serial = output / "serial.log"
         with serial.open("xb") as log:

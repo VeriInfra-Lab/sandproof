@@ -1,5 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
+import os
 from pathlib import Path
+import socket
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +15,40 @@ SPEC.loader.exec_module(BOUNDARY)
 
 
 class HotFanoutSnapshotBoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux SO_PEERCRED")
+    def test_real_unix_api_get_observes_running_and_closes_the_connection(self):
+        class FixtureProcess:
+            pid = os.getpid()
+
+            @staticmethod
+            def poll():
+                return None
+
+        def handle(listener):
+            with listener.accept()[0] as stream:
+                stream.settimeout(2)
+                with stream.makefile("rb") as request:
+                    first = request.readline(256)
+                    for line in request:
+                        if line == b"\r\n":
+                            break
+                    body = b'{"state":"Running","id":"original"}'
+                    stream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: "
+                                   + str(len(body)).encode() + b"\r\n\r\n" + body)
+                    return first, request.read(1)
+
+        with tempfile.TemporaryDirectory(prefix="sp1190-") as directory:
+            root = Path(directory)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.settimeout(2)
+                listener.bind(str(root / "api.sock"))
+                listener.listen(1)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    witness = pool.submit(handle, listener)
+                    self.assertEqual(BOUNDARY.api(root, FixtureProcess(), "GET", "/"),
+                                     (200, {"id": "original", "state": "Running"}))
+                    self.assertEqual(witness.result(timeout=3), (b"GET / HTTP/1.1\r\n", b""))
+
     def exercise(self, boundary, reply):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
