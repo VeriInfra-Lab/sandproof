@@ -766,6 +766,8 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         HostCheckpointMaterialLimits, HostCheckpointMaterialReservation,
         HostCheckpointMaterialStatus,
     };
+    use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+    use sandproof_protocol::checkpoint::{TargetExecution, TargetId, host::ForkReadIntent};
     use std::os::unix::fs::DirBuilderExt;
     let fixture = Fixture::new().await;
     let material = fixture.dir.path().canonicalize().unwrap().join("material");
@@ -836,8 +838,6 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         ))),
     );
     operation.sequence = 16_u64.try_into().unwrap();
-    use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
-    use sandproof_protocol::checkpoint::{TargetExecution, TargetId, host::ForkReadIntent};
     let read = ForkReadIntent {
         reader: operation,
         node: parent.node.clone(),
@@ -860,7 +860,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     assert!(
         fixture
             .lifecycle
-            .with_historical_fork_reader(
+            .with_historical_fork_reader::<()>(
                 fixture.context.clone(),
                 material.clone(),
                 bad,

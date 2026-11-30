@@ -1,10 +1,14 @@
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
-    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
-    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, CheckpointMaterialTarget, CheckpointMaterialWork,
+    CheckpointReadMaterial, HostCheckpointAdoption, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
-use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
+use sandproof_protocol::{
+    checkpoint::{TargetId, host::ForkReadIntent},
+    lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
+};
 use std::{io::Read, path::PathBuf};
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
@@ -93,7 +97,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         &self,
         context: AuthenticatedCenterContext,
         root: PathBuf,
-        claim: sandproof_protocol::checkpoint::host::ForkReadIntent,
+        claim: ForkReadIntent,
         transfer: impl FnOnce(&mut CheckpointReadMaterial) -> Result<T, JournalError> + Send + 'static,
     ) -> Result<T, ApplicationError> {
         let work = historical_fork_reader_work(&claim).map_err(|_| ApplicationError::Invalid)?;
@@ -103,8 +107,6 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             };
             let plan = material.plan();
             let source = &plan.source;
-            use sandproof_controller_service::CheckpointMaterialTarget;
-            use sandproof_protocol::checkpoint::TargetId;
             let target = match (&source.target, &claim.captured.target) {
                 (CheckpointMaterialTarget::Root, TargetId::Original { session }) => {
                     session == &claim.captured.session
@@ -224,9 +226,8 @@ pub fn verify_guest_export(
 /// # Errors
 /// Refuses an invalid checkpoint ID.
 pub fn historical_fork_reader_work(
-    claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+    claim: &ForkReadIntent,
 ) -> Result<CheckpointMaterialWork, JournalError> {
-    use sandproof_controller_service::CheckpointMaterialBinding;
     Ok(CheckpointMaterialWork {
         operation: claim.reader.clone(),
         node: claim.node.clone(),
