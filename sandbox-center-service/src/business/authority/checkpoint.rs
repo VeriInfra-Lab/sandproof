@@ -4,7 +4,10 @@
 use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation};
 use crate::{
     application::authority_error,
-    checkpoint::{Allocation, CheckpointPlan, CheckpointReceipt, HostDisposition, source, target},
+    checkpoint::{
+        Allocation, CheckpointPlan, CheckpointReceipt, HostDisposition, RecoverySelection, source,
+        target,
+    },
 };
 use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
@@ -111,7 +114,7 @@ impl SharedBusinessAuthority {
             .checkpoints
             .as_ref()
             .and_then(|ledger| ledger.checkpoint(owner, checkpoint, now_ms))
-            .map(|(saved, _, _)| saved)
+            .map(|(saved, _, _, _)| saved)
             .ok_or(PortError::NotFound)
     }
 
@@ -264,6 +267,27 @@ impl SharedBusinessAuthority {
             .ok_or(PortError::NotFound)
     }
 
+    /// # Errors
+    /// A missing or changed plan, or Redis that cannot reconfirm the prior CAS,
+    /// supplies no choice. Only KeepSource permits continuing the original C,
+    /// subject to the host's independent identity and readiness checks.
+    pub fn checkpoint_restore_selection(
+        &self,
+        original: &CheckpointPlan,
+    ) -> Result<RecoverySelection, PortError> {
+        let current = self.snapshot()?;
+        let row = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(&original.operation))
+            .ok_or(PortError::NotFound)?;
+        if row.plan() != original {
+            return Err(PortError::Conflict);
+        }
+        row.recovery_selection().ok_or(PortError::Invalid)
+    }
+
     /// Supply a committed host observation from the protected host adapter.
     ///
     /// # Errors
@@ -402,14 +426,14 @@ fn build_plan(
         .transpose()?;
     let (host, template_revision) = match (&target_live, &captured) {
         (Some((host, template, _)), source) => {
-            if source.as_ref().is_some_and(|(saved, _, source_host)| {
+            if source.as_ref().is_some_and(|(saved, _, _, source_host)| {
                 *source_host != host || saved.template_revision != *template
             }) {
                 return Err(PortError::Conflict);
             }
             (host.clone(), template.clone())
         }
-        (None, Some((saved, _, host))) if current.center.node_is_reachable(host, now_ms) => {
+        (None, Some((saved, _, _, host))) if current.center.node_is_reachable(host, now_ms) => {
             ((*host).clone(), saved.template_revision.clone())
         }
         (None, Some(_)) => return Err(PortError::Busy),
@@ -456,7 +480,8 @@ fn build_plan(
         allocation,
         lifecycle_version: target_live.map(|(_, _, version)| version),
         template_revision,
-        input_manifest: captured.map(|(_, digest, _)| digest),
+        input_manifest: captured.as_ref().map(|(_, manifest, _, _)| *manifest),
+        input_adoption: captured.map(|(_, _, adoption, _)| adoption),
         checkpoint_expires_at_ms,
     })
 }
