@@ -24,6 +24,9 @@ def _dispatch(owner, message, checkpoint=None):
         return checkpoint.dispatch(message)
     if owner is None:
         raise ValueError("fan-out is disabled for this guest")
+    if (operation in {"start", "observe", "release"} and checkpoint is not None
+            and getattr(checkpoint, "blocks_fanout", lambda: False)()):
+        raise ValueError("fan-out is held for a whole-VM freeze")
     if operation == "probe" and message.keys() == {"operation"}:
         return owner.probe()
     if operation == "start" and message.keys() == {"operation", "plan"}:
@@ -241,7 +244,8 @@ def serve(owner, endpoint):
 
 
 def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
-                          max_branches, max_batches, ports, workload=None, checkpoint=None):
+                          max_branches, max_batches, ports, workload=None, checkpoint=None,
+                          whole_vm=False):
     """Use at the trusted workload's single-threaded preparation boundary."""
     if endpoint is not None and checkpoint is not None:
         raise ValueError("workspace checkpoint requires the host-only vsock")
@@ -250,6 +254,9 @@ def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
         locks = (owner._lock,) if checkpoint is None else (owner._lock, checkpoint.lock)
         backend.attach_prepared_donor(workload, manager_fds=locks)
         try:
+            if whole_vm and checkpoint is not None:
+                from .whole_vm import WholeVmGuest
+                checkpoint = WholeVmGuest(checkpoint, owner)
             if endpoint is None:
                 serve_vsock(owner, checkpoint=checkpoint)
             else:

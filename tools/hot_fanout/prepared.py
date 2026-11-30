@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 from .control import identifier
-from .linux import LinuxGuest
+from .linux import ENVD_SHA256, LinuxGuest
 from .service import serve_from_checkpoint
 
 WORK = Path("/run/sandproof-hot-fanout")
@@ -17,7 +17,7 @@ MOUNTINFO_LIMIT = 1024 * 1024
 @contextmanager
 def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scope,
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
-                       prove_continuity):
+                       prove_continuity, registry=None):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -58,7 +58,8 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
     @contextmanager
     def exact_capture(plan):
         with capture_boundary(plan) as source:
-            if not isinstance(source, Source) or source != current_source():
+            registered = current_source() if registry is None else registry.source_for(plan.target)
+            if not isinstance(source, Source) or source != registered:
                 raise ValueError("capture is outside the registered workspace")
             yield source
 
@@ -71,7 +72,11 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope) as owner:
-        yield owner
+        if registry is None:
+            yield owner
+        else:
+            from .checkpoint_restore import RestoreGuest
+            yield RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry)
 
 
 def validate_frozen_mounts(lowers, mountinfo):
@@ -105,6 +110,8 @@ def serve_prepared_checkpoint(
     default_user="ubuntu",
     default_workdir="/home/ubuntu",
     workspace=None,
+    envd_sha256=ENVD_SHA256,
+    whole_vm=False,
 ):
     """Called from the administrator-installed template at its first safe point.
 
@@ -131,8 +138,9 @@ def serve_prepared_checkpoint(
     WORK.mkdir(mode=0o700)
     CGROUP.mkdir()
     backend = LinuxGuest(WORK / "branches", CGROUP, lowers, envd,
-                         default_user=default_user, default_workdir=default_workdir)
+                         default_user=default_user, default_workdir=default_workdir,
+                         envd_sha256=envd_sha256)
     with (nullcontext() if workspace is None else prepared_workspace(**workspace)) as checkpoint:
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches,
-                              ports=PORTS, workload=workload, checkpoint=checkpoint)
+                              ports=PORTS, workload=workload, checkpoint=checkpoint, whole_vm=whole_vm)

@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Assemble the protected 770 system service into a pinned workspace guest."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+if __package__:
+    from .build_base_guest import debugfs, digest, safe_path, verified_copy
+    from .build_hot_fanout_guest import LINK, PLATFORM, SERVICE, START, UNIT, WORKLOAD, artifact, put_file
+    from .build_workspace_checkpoint_guest import INSTALL, LANE8_LOCK, LOCK, _command, _payload
+    from .hot_fanout.control import identifier
+else:
+    from build_base_guest import debugfs, digest, safe_path, verified_copy
+    from build_hot_fanout_guest import LINK, PLATFORM, SERVICE, START, UNIT, WORKLOAD, artifact, put_file
+    from build_workspace_checkpoint_guest import INSTALL, LANE8_LOCK, LOCK, _command, _payload
+    from hot_fanout.control import identifier
+
+MODULES = {
+    "vsock.ko": "076032c9992e4ad362f3a0ce0718140e8853cd8f7fac1d97ad5cd64980fa033f",
+    "vmw_vsock_virtio_transport_common.ko": "d1da2f91d978cff45ab9431a2d26a8a67fa27fa52d4187e945a748b54d6c95a2",
+    "vmw_vsock_virtio_transport.ko": "5a8d99fb444bc1573f885e4cc2fccaab25403c5172e75fa7bbac02bab88ae6c4",
+}
+DROP_IN = "/etc/systemd/system/sandproof-envd.service.d"
+ENVD_GATE = """[Service]
+ExecStart=
+ExecStart=/usr/local/bin/envd -verbose -no-cgroups
+ProtectControlGroups=yes
+"""
+PRODUCT_CONFIG = "/etc/sandproof-checkpoint"
+
+
+def build(args):
+    if sys.platform != "linux":
+        raise ValueError("workspace image assembly requires Linux e2fsprogs")
+    for label in (args.template_id, args.revision, args.checkpoint):
+        identifier(label)
+    if (not 2 <= args.max_branches <= 64 or not 1 <= args.max_batches <= 1024
+            or not 1 <= args.vcpus <= 32 or not 128 <= args.memory_mib < args.host_memory_mib):
+        raise ValueError("invalid isolated product capacities")
+    pilot = json.loads(LOCK.read_bytes())
+    lock = json.loads(LANE8_LOCK.read_bytes())
+    seed_receipt = args.seed / "receipt.json"
+    if digest(seed_receipt) != args.seed_receipt_sha256:
+        raise ValueError("tool image receipt differs from the original build")
+    seed = json.loads(seed_receipt.read_bytes())
+    if (seed["revision"] != "lane8-criu411" or seed["envd_sha256"] != lock["envd"]["sha256"]
+            or seed["artifacts"]["kernel"]["sha256"] != pilot["deltafs"]["pilot_kernel_sha256"]):
+        raise ValueError("tool image kernel or stock envd differs from the protected profile")
+    output = safe_path(args.output)
+    if output.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+        raise ValueError("product image belongs outside the checkout")
+    output.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(prefix="product-", dir=output) as scratch:
+        root = safe_path(scratch)
+        disk, kernel, lower = (root / name for name in ("rootfs.ext4", "kernel", "lower.ext4"))
+        for name, destination in (("rootfs.ext4", disk), ("kernel", kernel)):
+            verified_copy(args.seed / name, destination, seed["artifacts"][name])
+        verified_copy(args.lower, lower, {"bytes": args.lower.stat().st_size,
+                                         "sha256": pilot["envd"]["base_image_sha256"]})
+        disk.chmod(0o600)
+        _command("/usr/sbin/e2fsck", "-fn", disk)
+        for directory in (PLATFORM, DROP_IN, PRODUCT_CONFIG):
+            if "Inode:" in debugfs(disk, f"stat {directory}"):
+                raise ValueError("product startup path already exists in tool image")
+            debugfs(disk, f"mkdir {directory}", writable=True)
+        exe, unit, start, gate = (root / name for name in ("checkpoint.pyz", "unit", "start", "gate"))
+        bootstrap = WORKLOAD.replace("workload=on_branch)",
+                                      "workload=on_branch, workspace=startup_workspace(),\n"
+                                      "                          envd_sha256=ENVD_PIN, whole_vm=True)")
+        prefix = ("from tools.hot_fanout.workspace_startup import startup_workspace\n"
+                  f"CHECKPOINT = {args.checkpoint!r}\nBRANCHES = {args.max_branches}\n"
+                  f"BATCHES = {args.max_batches}\nENVD_PIN = {lock['envd']['sha256']!r}\n")
+        _payload(exe, entrypoint=prefix + bootstrap)
+        module_load = "".join(f"/usr/sbin/insmod {INSTALL}/{name}\n" for name in MODULES)
+        start.write_text(START.replace("set -eu\n", "set -eu\n" + module_load))
+        unit.write_text(SERVICE.replace("After=local-fs.target", "After=local-fs.target sandproof-envd.service"))
+        gate.write_text(ENVD_GATE)
+        items = [(exe, PLATFORM + "/checkpoint.pyz", 0o400), (start, PLATFORM + "/start", 0o500),
+                 (unit, UNIT, 0o444), (gate, DROP_IN + "/checkpoint.conf", 0o444),
+                 (lower, PLATFORM + "/lower.ext4", 0o444)]
+        for name, expected in MODULES.items():
+            source = args.modules / name
+            copied = root / name
+            verified_copy(source, copied, {"bytes": source.stat().st_size, "sha256": expected})
+            items.append((copied, f"{INSTALL}/{name}", 0o400))
+        if args.profile is not None:
+            if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
+                raise ValueError("protected workspace profile requires a pinned bounded file")
+            profile = root / "workspace.json"
+            verified_copy(args.profile, profile, {"bytes": args.profile.stat().st_size,
+                                                  "sha256": args.profile_sha256})
+            items.append((profile, PRODUCT_CONFIG + "/workspace.json", 0o400))
+        readback = root / "readback"
+        tools = {}
+        for source, path, mode in items:
+            put_file(disk, source, path, mode, immutable=source == lower)
+            debugfs(disk, f"dump {path} {readback}")
+            tools[path] = {"bytes": readback.stat().st_size, "sha256": digest(readback)}
+            if tools[path] != {"bytes": source.stat().st_size, "sha256": digest(source)}:
+                raise ValueError("product startup asset changed on disk")
+            readback.unlink()
+        debugfs(disk, f"symlink {LINK} {UNIT}", writable=True)
+        if f'Fast link dest: "{UNIT}"' not in debugfs(disk, f"stat {LINK}"):
+            raise ValueError("product supervisor is not attached to boot")
+        for name, info in seed["installed"].items():
+            path = f"{INSTALL}/{name}"
+            debugfs(disk, f"dump {path} {readback}")
+            if {"bytes": readback.stat().st_size, "sha256": digest(readback)} != info:
+                raise ValueError("installed checkpoint tooling changed")
+            tools[path] = info
+            readback.unlink()
+        debugfs(disk, "dump /usr/local/bin/envd " + str(readback))
+        if digest(readback) != lock["envd"]["sha256"]:
+            raise ValueError("product changed the stock envd")
+        _command("/usr/sbin/e2fsck", "-fn", disk)
+        disk.chmod(0o400)
+        disk.rename(output / disk.name)
+        kernel.rename(output / kernel.name)
+    binding = {"template_id": args.template_id, "revision": args.revision, "owner": 1,
+               "kernel": artifact(output / "kernel"), "rootfs": artifact(output / "rootfs.ext4"),
+               "resources": {"cpu_count": args.vcpus, "memory_mib": args.memory_mib,
+                             "disk_bytes": (output / "rootfs.ext4").stat().st_size,
+                             "host_memory_bytes": args.host_memory_mib * 1024**2},
+               "envd_version": "0.9.0"}
+    pin = list(hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).digest())
+    manifest = output / "tools-manifest.json"
+    manifest.write_text(json.dumps({"schema": 1, "files": tools}, sort_keys=True, indent=2) + "\n")
+    receipt = output / "receipt.json"
+    payload = {"binding": binding, "native_hot_fanout": {
+        "template": {"descriptor_digest": pin, "checkpoint_id": args.checkpoint,
+                     "max_branches": args.max_branches},
+        "max_batches": args.max_batches, "max_branches_per_vm": args.max_branches},
+        "envd_sha256": lock["envd"]["sha256"], "tool_sha256": digest(manifest),
+        "workspace_profile_installed": args.profile is not None, "product_launch_approved": False}
+    receipt.write_text(json.dumps(payload, indent=2) + "\n")
+    manifest.chmod(0o400)
+    receipt.chmod(0o400)
+    return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("seed", "lower", "modules", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("seed-receipt-sha256", "template-id", "revision", "checkpoint"):
+        parser.add_argument("--" + name, required=True)
+    for name in ("max-branches", "max-batches", "vcpus", "memory-mib", "host-memory-mib"):
+        parser.add_argument("--" + name, type=int, required=True)
+    parser.add_argument("--profile", type=Path)
+    parser.add_argument("--profile-sha256")
+    print(build(parser.parse_args()))
+
+
+if __name__ == "__main__":
+    main()
