@@ -9,6 +9,7 @@
 
 mod artifact_client;
 pub mod cache;
+pub mod checkpoint_preparation;
 mod client;
 pub mod diagnostic;
 pub mod lifecycle;

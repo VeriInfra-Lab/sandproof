@@ -508,6 +508,19 @@ impl ControllerJournal {
         self.current_branch_parent(destination, context, now)
     }
 
+    /// Upgrade a previously registered material root in the original journal.
+    ///
+    /// # Errors
+    /// Refuses absent registration, wrong inode or unknown schema.
+    pub fn upgrade_checkpoint_preparations(&mut self, root: &Path) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        if preparation::install(&tx)? {
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     /// Register a provisioned private storage directory. Reopening uses the
     /// existing journal and requires the same root identity and limits.
     ///
@@ -526,16 +539,18 @@ impl ControllerJournal {
         let identity = files::root_identity(root)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if let Some(original) = registered(&tx)? {
-            return if original == (identity, limits) {
-                Ok(())
-            } else {
-                Err(JournalError::Conflict)
-            };
+            if original != (identity, limits) {
+                return Err(JournalError::Conflict);
+            }
+            if preparation::install(&tx)? {
+                tx.commit()?;
+            }
+            return Ok(());
         }
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
-        tx.execute_batch(preparation::SQL)?;
+        preparation::install(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

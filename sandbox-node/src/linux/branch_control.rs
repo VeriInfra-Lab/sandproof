@@ -40,6 +40,24 @@ impl NativeBranchControl {
             .map_err(|_| ApplicationError::OutcomeUnknown)
     }
 
+    /// Exchange a checkpoint control frame within the caller's original deadline.
+    ///
+    /// # Errors
+    /// Requires the original process and protected socket to remain available.
+    pub fn exchange_checkpoint(
+        &self,
+        bytes: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ApplicationError> {
+        let process = self
+            .process
+            .as_ref()
+            .ok_or(ApplicationError::OutcomeUnknown)?;
+        self.runtime
+            .exchange_hot_fanout_control(&self.vm, process, bytes, timeout)
+            .map_err(|_| ApplicationError::OutcomeUnknown)
+    }
+
     /// The caller retains the original helper gate throughout this exchange.
     /// # Errors
     /// A timeout, replacement or failed exchange gives no outcome evidence.
@@ -48,16 +66,9 @@ impl NativeBranchControl {
         request: BranchProviderRequest<'_>,
     ) -> Result<BranchProviderReply, ApplicationError> {
         match request {
-            BranchProviderRequest::Guest(bytes) => {
-                let process = self
-                    .process
-                    .as_ref()
-                    .ok_or(ApplicationError::OutcomeUnknown)?;
-                self.runtime
-                    .exchange_hot_fanout_control(&self.vm, process, bytes, Duration::from_secs(8))
-                    .map(BranchProviderReply::Guest)
-                    .map_err(|_| ApplicationError::OutcomeUnknown)
-            }
+            BranchProviderRequest::Guest(bytes) => self
+                .exchange_checkpoint(bytes, Duration::from_secs(8))
+                .map(BranchProviderReply::Guest),
             BranchProviderRequest::ConfirmParentExit(expected) => {
                 let expected = RuntimeProcessIdentity {
                     pid: expected.pid,

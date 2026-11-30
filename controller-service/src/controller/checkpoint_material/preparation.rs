@@ -7,10 +7,15 @@ use serde::Serialize;
 use std::{collections::HashSet, num::NonZeroU64, path::Path};
 
 const TABLE: &str = "host_checkpoint_preparation";
-pub(super) const SQL: &str = "CREATE TABLE host_checkpoint_preparation (
+const SQL: &str = "CREATE TABLE host_checkpoint_preparation (
     operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_material_reader(operation),
     binding BLOB NOT NULL CHECK(length(binding)<=16384),
     evidence BLOB NOT NULL CHECK(length(evidence) BETWEEN 32 AND 2048 AND length(evidence)%32=0)
+)";
+
+const REGISTRATION_TABLE: &str = "host_checkpoint_preparation_format";
+const REGISTRATION_SQL: &str = "CREATE TABLE host_checkpoint_preparation_format (
+    id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=1)
 )";
 
 /// A protected dispatcher projects the original accepted work, its complete
@@ -69,18 +74,60 @@ impl PreparationBinding<'_> {
     }
 }
 
-fn require_schema(connection: &Connection) -> Result<(), JournalError> {
+fn has_schema(connection: &Connection, name: &str, expected: &str) -> Result<bool, JournalError> {
     let registered: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE name=?1",
-            [TABLE],
+            [name],
             |row| row.get(0),
         )
         .optional()?;
     match registered.as_deref() {
-        Some(SQL) => Ok(()),
+        Some(sql) if sql == expected => Ok(true),
         Some(_) => Err(JournalError::CorruptStore),
-        None => Err(JournalError::UnsupportedStore),
+        None => Ok(false),
+    }
+}
+
+fn registration(connection: &Connection) -> Result<bool, JournalError> {
+    if !has_schema(connection, REGISTRATION_TABLE, REGISTRATION_SQL)? {
+        return Ok(false);
+    }
+    let version: Option<i64> = connection
+        .query_row(
+            "SELECT version FROM host_checkpoint_preparation_format WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if version != Some(1) || !has_schema(connection, TABLE, SQL)? {
+        return Err(JournalError::CorruptStore);
+    }
+    Ok(true)
+}
+
+// Called only with the exact original material schema and root pinned by the
+// same writer transaction. Older, unknown schemas are rejected before here.
+pub(super) fn install(tx: &WorldTransaction<'_>) -> Result<bool, JournalError> {
+    if registration(tx)? {
+        return Ok(false);
+    }
+    if !has_schema(tx, TABLE, SQL)? {
+        tx.execute_batch(SQL)?;
+    }
+    tx.execute_batch(REGISTRATION_SQL)?;
+    tx.execute(
+        "INSERT INTO host_checkpoint_preparation_format VALUES(1,1)",
+        [],
+    )?;
+    Ok(true)
+}
+
+fn require_schema(connection: &Connection) -> Result<(), JournalError> {
+    if registration(connection)? {
+        Ok(())
+    } else {
+        Err(JournalError::UnsupportedStore)
     }
 }
 

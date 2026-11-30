@@ -1028,3 +1028,66 @@ fn preparation_claim_failure_rolls_back_the_original_reader() {
         CheckpointPreparationStatus::Absent
     );
 }
+
+#[test]
+fn known_material_library_upgrades_in_place_and_fails_closed_on_missing_installed_table() {
+    let (fixture, mut journal) = Fixture::new(2);
+    let adoption = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    journal.journal.connection.execute_batch(
+        "DROP TABLE host_checkpoint_preparation_format; DROP TABLE host_checkpoint_preparation;",
+    ).unwrap();
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    let other = fixture.database.with_extension("other");
+    fs::DirBuilder::new().mode(0o700).create(&other).unwrap();
+    assert!(matches!(
+        journal.upgrade_checkpoint_preparations(&other),
+        Err(JournalError::InvalidHostEvidence)
+    ));
+    assert_readable(&fixture, &journal, &adoption);
+    let (plan, carrier, process) = preparation_fixture(&adoption, vec![digest(b"restore")]);
+    let binding = PreparationBinding {
+        original: &plan,
+        carrier: &carrier,
+        process: &process,
+    };
+    assert!(matches!(
+        journal.checkpoint_preparation(&fixture.material, &binding),
+        Err(JournalError::UnsupportedStore)
+    ));
+
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.upgrade_checkpoint_preparations(&fixture.material),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    journal
+        .upgrade_checkpoint_preparations(&fixture.material)
+        .unwrap();
+    journal
+        .claim_checkpoint_preparation(&fixture.material, &binding)
+        .unwrap();
+    journal
+        .upgrade_checkpoint_preparations(&fixture.material)
+        .unwrap();
+    assert_eq!(
+        journal
+            .checkpoint_preparation(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointPreparationStatus::Unknown(vec![None])
+    );
+    assert_readable(&fixture, &journal, &adoption);
+    journal
+        .journal
+        .connection
+        .execute_batch("DROP TABLE host_checkpoint_preparation")
+        .unwrap();
+    assert!(matches!(
+        journal.upgrade_checkpoint_preparations(&fixture.material),
+        Err(JournalError::CorruptStore)
+    ));
+    assert_readable(&fixture, &journal, &adoption);
+}

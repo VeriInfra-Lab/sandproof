@@ -24,6 +24,19 @@ pub enum CheckpointPreparationIo<'a> {
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
+    /// Upgrade the registered material schema for the protected host at startup.
+    ///
+    /// # Errors
+    /// Refuses a missing or changed material registration.
+    pub fn upgrade_checkpoint_preparations(&self, root: &Path) -> Result<(), ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .upgrade_checkpoint_preparations(root)
+            .map_err(map_journal)
+    }
+
     /// Resolve the original live carrier under the management lock and retain
     /// its native helper gate across prepare or read-only observation.
     ///
@@ -67,15 +80,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if carrier.generation() != original.runtime_generation.get() {
             return Err(ApplicationError::Conflict);
         }
-        let _gate = inner
-            .host
-            .acquire_data_gate(carrier.sandbox(), carrier.vm(), carrier.generation())?
-            .ok_or(ApplicationError::Busy)?;
         let process = inner
             .journal
             .source_for_capture::<H::Evidence>(carrier.sandbox())
             .map_err(map_journal)?;
-        let driver = connect(&inner.host, &carrier, &process)?;
         let binding = PreparationBinding {
             original,
             carrier: &carrier,
@@ -85,6 +93,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
+        if !matches!(
+            (&status, action),
+            (
+                CheckpointPreparationStatus::Absent,
+                CheckpointPreparationAction::Prepare
+            ) | (
+                CheckpointPreparationStatus::Unknown(_),
+                CheckpointPreparationAction::Observe
+            )
+        ) {
+            return Ok(status);
+        }
+        let _gate = inner
+            .host
+            .acquire_data_gate(carrier.sandbox(), carrier.vm(), carrier.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let driver = connect(&inner.host, &carrier, &process)?;
         let generation = carrier.generation();
         let observed = match (&status, action) {
             (CheckpointPreparationStatus::Absent, CheckpointPreparationAction::Prepare) => {

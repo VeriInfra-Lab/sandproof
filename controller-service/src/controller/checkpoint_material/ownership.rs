@@ -12,7 +12,12 @@ use sandproof_protocol::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{Read, Seek},
+    path::Path,
+};
 
 pub(super) const READER_SQL: &str = "CREATE TABLE host_checkpoint_material_reader (
     operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
@@ -127,8 +132,8 @@ impl CheckpointReadMaterial {
     }
 
     /// Send the exact host manifest and ordered component bytes for a
-    /// self-contained guest import. The connector handles half-close and checks
-    /// the original prepare acknowledgement.
+    /// self-contained guest import. The connector writes the version-specific
+    /// end framing and checks the original prepare acknowledgement.
     ///
     /// # Errors
     /// The current guest importer refuses external physical parents. Any
@@ -145,6 +150,7 @@ impl CheckpointReadMaterial {
         destination.write_all(&size.to_be_bytes())?;
         destination.write_all(&manifest)?;
         for (source, file) in self.files.iter_mut().zip(&self.plan.files) {
+            source.rewind()?;
             if std::io::copy(source, &mut destination)? != file.bytes.get() {
                 return Err(JournalError::InvalidHostEvidence);
             }
