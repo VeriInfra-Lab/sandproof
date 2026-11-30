@@ -40,6 +40,14 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         self.0.checkpoint_preparation(call, context).await
     }
 
+    async fn checkpoint_save(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError> {
+        self.0.checkpoint_save(call, context).await
+    }
+
     async fn observe_resume(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,

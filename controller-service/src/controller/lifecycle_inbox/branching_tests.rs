@@ -516,9 +516,9 @@ fn adopted_material_allows_unload_after_exact_pending_reader_is_settled() {
 
 #[test]
 fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
-    use crate::controller::checkpoint_material::{
-        CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetirement,
-        CheckpointMaterialWork,
+    use crate::{
+        CheckpointMaterialCutoff, CheckpointMaterialRetirement,
+        controller::checkpoint_material::{CheckpointMaterialBinding, CheckpointMaterialWork},
     };
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("db");
@@ -977,4 +977,69 @@ fn branch_inbox_row(journal: &ControllerJournal) -> (Vec<u8>, Vec<u8>, i64) {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
+}
+
+#[test]
+fn original_save_claim_and_unload_exclude_each_other_before_any_capture_bytes() {
+    use sandproof_protocol::checkpoint::{
+        Action, Request, TargetExecution, TargetId, TargetPrecondition, host::SaveIntent,
+    };
+    use std::num::NonZeroU64;
+    for capture_first in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("db");
+        let (mut journal, parent, context) = running(&db);
+        let root = material_root(directory.path(), &mut journal);
+        let unload = unload_parent(&parent);
+        let material = material_plan(&parent);
+        let intent = SaveIntent {
+            operation: material.operation.clone(),
+            request: Request {
+                protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+                window: material.operation.window,
+                sequence: material.operation.sequence,
+                action: Action::Checkpoint {
+                    expected: TargetPrecondition {
+                        execution: TargetExecution {
+                            target: TargetId::Original {
+                                session: parent.session.clone(),
+                            },
+                            session: parent.session.clone(),
+                            incarnation: parent.incarnation,
+                            generation: material.source.generation,
+                        },
+                        version: 1,
+                    },
+                    retention_ms: None,
+                },
+            },
+            node: parent.node.clone(),
+            checkpoint: material.checkpoint.as_str().try_into().unwrap(),
+            template_revision: material.template_revision,
+            scope: material.scope,
+            storage_bytes: NonZeroU64::new(1024).unwrap(),
+            lifecycle_version: parent.accepted_version,
+            checkpoint_expires_at_ms: 360_000,
+            physical_parents: vec![],
+        };
+        if capture_first {
+            assert!(journal.admit_checkpoint_capture(&root, &intent).unwrap());
+            drop(journal);
+            let mut journal = fixture::open(&db);
+            assert!(journal.checkpoint_capture_started(&root, &intent).unwrap());
+            assert!(matches!(
+                journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+                Err(JournalError::Conflict)
+            ));
+        } else {
+            journal
+                .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+                .unwrap();
+            assert!(matches!(
+                journal.admit_checkpoint_capture(&root, &intent),
+                Err(JournalError::Conflict)
+            ));
+            assert!(!journal.checkpoint_capture_started(&root, &intent).unwrap());
+        }
+    }
 }

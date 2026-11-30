@@ -60,6 +60,46 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 实际隔离范围及 API 见[模块合同](module-contracts.md#单-vm-训练热分支1026开发候选)。
 
 
+## 训练分支持久检查点验收（#1178、#1182）
+
+[公开夹具](../sandbox-protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
+分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
+已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
+目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
+`cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
+[HTTP 组件用例](../sandbox-api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
+分别验证原键未知、202、pending、ready，未发布对象及跨 owner 不可读。
+[HTTP／Redis／SQLite 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)
+使用原中心权威、原宿主材料接管和真实文件目录。依次注入 Redis 接受丢回复、宿主提交后丢回复及
+错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
+公开逻辑删除用同一 HTTP 入口和原 Redis 账本。用例核对新键版本 400、跨 owner 404、同参重放
+202 和异参 409。原操作查询返回 `Deleted` 及原留存截止，B 立即关闭新读取，存储占额在物理退役前保留。
+[宿主捕获接管回归](../sandbox-host-service/tests/durable_https/branch_control.rs)从原宿主 application
+验证初派丢回复、原捕获观察、两个独立本地 socket 流、 SQLite 重开和原接管重放。
+中心和宿主的装配回归分别核对隔离门 A 描述符与运行 pin，覆盖未配置、同名替换资产、
+外部署、外租户及非回环中心监听。在受保护中心和宿主配置的 `checkpoint_save` 下各设
+`isolated_validation`，包含同一个 `deployment`、数字 `tenant` 及 32 字节 `descriptor_digest`。
+摘要使用已登记的完整 `TemplateBinding::canonical_digest()`。中心模板绑定的 `owner` 使用该租户，
+部署只登记该租户的凭证和预算。宿主 `checkpoint_save.local_descriptor_digest` 与
+`native.hot_fanout.template.descriptor_digest` 使用同一份本地缓存路径及本地 owner 投影的摘要，
+并令启动检查点 ID 与 `checkpoint_save.native_pin` 相等。现有隔离
+[部署装配](../tests/system/_runtime_services.py)以 `hot_fanout` 接收已封存的最终启动镜像回执，
+以 `checkpoint_save` 接收 scope、材料根、工具清单摘要和两端预算。
+[模板配置投影](../tests/system/_hot_fanout_config.py)在原部署配置封存前填充两端配置。
+同一 VMM 先完成原启动探测；首次保存的 `checkpoint_probe` 使用原 VMM ID、本地运行代与
+`available`，中心 incarnation 与目标代按原计划分别核对。
+该配置只用于一次独立租约，产品凭证与批准另行登记。
+来宾字节和宿主传输由组件夹具提供；SDK 跨层文件边界及真实冷恢复按下面的产品路径取证。
+
+- 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK
+  核对内存步数、工作区字节和打开文件偏移属于同一步，并检查后台命令与并发文件写入边界。
+- 在材料发布、宿主接管和中心发布前后分别丢回复或退出。查询原操作并比对登记、派发和回执，
+  验证 B 仅在两层的持久条件齐备时可见，半成品不可读，A 可独立恢复。核对跨 owner、过期、
+  非法目标与未支持范围的拒绝，以及固定 SDK commands/files 的原请求。
+- 以同一初始 B/C 分别验证原地回滚与历史派生：核对逻辑目标、父 VM 运行代、目标代、撤销凭据、
+  新分支 ID、预留及退额；覆盖父 VM 离线后在同宿主恢复、删除与已有引用竞争、多分支部分失败收尾。
+  证据按确切候选记录，原型的本地账本结果与产品实机回执分开。
+
 ### 训练检查点宿主材料组件（#1180）
 
 以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。失败的候选保留原占额与物理依赖，已接管父本仍可读。
@@ -67,6 +107,23 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_keeps_previous_checkpoint_and_charge`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
 
 传输组件通过受保护宿主调用入口核对原父运行代，并以真实 Unix 字节流检查断线后读取仍持久存在。物理回收组件验证 A→B→C 的原先后继、已截止后新引用拒绝、已有读者保留、错位目录继续持额和重开后复用原回收结果。来宾文件层格式与真实 vsock 导入、导出由 #1179 联验。
+
+### 运行中检查点来宾验收（#1179）
+
+[私有协议组件回归](../tools/tests/test_checkpoint_guest.py)覆盖样例、旧 probe、运行代和版本拒绝、重开后按原计划读回丢失的效果以及迟到准备的丢弃围栏。组件入口使用受控效果，原版 SDK 与 CRIU/DeltaFS 的接线须在主控登记的 ning KVM 租约下另行检查。
+
+离线装配用 [build_workspace_checkpoint_guest.py](../tools/build_workspace_checkpoint_guest.py) 的 `--assets`、`--inventory-sha256`、`--output`。
+受信材料目录提供 `inputs.json`，按文件名登记 `bytes` 和 `sha256`，包含 `rootfs.ext4`、`kernel`、`criu-real`、动态加载器 `loader` 及 CRIU 依赖的实际 SONAME 文件。装配器用[原型输入锁](../references/checkpoint-guest.json)核对前三项，并用独立提供的清单摘要核对全量输入。使用受信 Linux x86_64 的 e2fsprogs 对私有镜像装配，读回并比对安装的字节、原 envd 和输出摘要；装配不会启用监听器。
+固定模板启动时在自己的私有工作盘运行 `probe_workspace_tools`，以实机 CRIU check 和独立测试 OverlayFS 的 DeltaFS ioctl 验证配置。该回执只用于证明能力探测，仍须核对模板与宿主设备及实际监听器。原型核验的是 QEMU/KVM 使用的内核；候选 Firecracker 启动、裁剪配置、动态依赖封存和第二次干净装配需要各自原始回执。
+
+[材料专项回归](../tools/tests/test_checkpoint_material.py)覆盖错作用域、操作变更、超额、截断、多余与错摘要字节、原导入重放，以及真实 ext4 镜像中的文件内容、硬链接、属主、xattr。真实白化设备、受保护属性、挂载和 CRIU 恢复仍使用下述 KVM 场景。
+
+原型的 Linux 6.8 内核未内置或配置 vsock。可把固定 Linux v6.8 构建出的完整三件 virtio-vsock 模块集装入禁用镜像作候选，装配器只核对来源清单和安装字节。启用前须核对固定 ELF 导出、模块 ABI 和加载结果，并由实际 Firecracker 经宿主 UDS 发送管理探针。模块装配或内核版本字符串相同仅用于进入后续探测。
+
+真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
+### 检查点跨库材料退额组件（#1185）
+
+以原 Redis 业务包络、原宿主 SQLite 和一次性材料目录检查同一保存键的截止、已有宿主读者、物理删除、丢回执、宿主重新打开和中心退还原上界。在正常链中宿主只回报原接管的实际字节，中心仍保留完整上界直至 Redis 确认。另拒绝异令牌和不同实际字节。入口为 `sandproof-center-service/test:business_authority checkpoint::original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound`；受控调用替代节点传输，真实产品 mTLS 与 KVM 另验。
 
 ## 第一阶段生命周期验收
 

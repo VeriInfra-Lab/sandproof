@@ -622,7 +622,7 @@ impl ControllerJournal {
         tx.commit()
     }
 
-    pub(super) fn current_branch_parent(
+    pub(crate) fn current_branch_parent(
         &self,
         identity: &LifecycleAccessIdentity,
         context: &AuthenticatedCenterContext,

@@ -85,6 +85,10 @@ pub(super) struct HotFanoutSettings {
 }
 
 impl HotFanoutSettings {
+    pub(super) const fn template(&self) -> &HotFanoutTemplate {
+        &self.template
+    }
+
     fn limits(&self) -> Result<HostBranchLimits, Box<dyn Error>> {
         let limits = HostBranchLimits {
             max_batches: self.max_batches,

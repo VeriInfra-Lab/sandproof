@@ -258,6 +258,17 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
             .configure_host_branching(limits)
             .map_err(|_| "failed to establish original host branching budget")?;
     }
+    if let Some(saved) = &config.checkpoint_save {
+        application
+            .configure_checkpoint_materials(
+                &saved.root,
+                sandproof_controller_service::HostCheckpointMaterialLimits {
+                    max_checkpoints: saved.max_checkpoints.get(),
+                    max_bytes: saved.max_bytes.get(),
+                },
+            )
+            .map_err(|_| "failed to establish original checkpoint material budget")?;
+    }
     if let Some(preparation) = &config.checkpoint_preparation {
         private_root_path(&preparation.root)?;
         application
@@ -286,6 +297,7 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         node: config.inbox.node.clone(),
         retention_slots: config.inbox.max_sessions,
         checkpoint_preparation: config.checkpoint_preparation,
+        checkpoint_save: config.checkpoint_save,
     };
     Ok(ActivatedHost {
         receiver,

@@ -184,3 +184,97 @@ impl<H: ControllerHost> ControllerApplication<H> {
         })
     }
 }
+
+use sandproof_protocol::checkpoint::host::SaveDispatch;
+
+/// Retains the native VMM gate through capture and all independent readers.
+pub struct CheckpointCaptureGate<B> {
+    pub driver: B,
+    _gate: std::fs::File,
+}
+
+impl<H: ControllerHost> ControllerApplication<H> {
+    /// Validate and reserve the original key and worst-case bytes before capture.
+    ///
+    /// # Errors
+    /// Refuses a foreign parent, unavailable gate or an unapproved driver.
+    pub fn prepare_checkpoint_capture<B>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        observe: bool,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
+        prepare: impl FnOnce(&H, &crate::application::HostBranchParent) -> Result<B, ApplicationError>,
+    ) -> Result<Option<CheckpointCaptureGate<B>>, ApplicationError> {
+        if !dispatch.valid() {
+            return Err(ApplicationError::Conflict);
+        }
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let native = inner
+            .journal
+            .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
+            .map_err(map_journal)?;
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
+        if observe
+            && !inner
+                .journal
+                .checkpoint_capture_started(root, &dispatch.intent)
+                .map_err(map_journal)?
+        {
+            return Ok(None);
+        }
+        let gate = inner
+            .host
+            .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let driver = prepare(&inner.host, &native)?;
+        let eligible = observe
+            || inner
+                .journal
+                .admit_checkpoint_capture(root, &dispatch.intent)
+                .map_err(map_journal)?;
+        Ok(eligible.then_some(CheckpointCaptureGate {
+            driver,
+            _gate: gate,
+        }))
+    }
+
+    /// Read a material plan reserved for this exact original capture.
+    ///
+    /// # Errors
+    /// Refuses foreign authority or a changed capture.
+    pub fn checkpoint_capture_plan(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+    ) -> Result<Option<HostCheckpointMaterialPlan>, ApplicationError> {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .checkpoint_capture_plan(root, &dispatch.intent)
+                .map_err(map_journal)
+        })
+    }
+}
+
+fn require_validation_template(
+    journal: &ControllerJournal,
+    dispatch: &SaveDispatch,
+    digest: sandproof_protocol::lifecycle::ContentDigest,
+) -> Result<(), ApplicationError> {
+    if !journal
+        .checkpoint_validation_template_matches(
+            &dispatch.parent,
+            &dispatch.intent.template_revision,
+            &digest,
+        )
+        .map_err(map_journal)?
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(())
+}

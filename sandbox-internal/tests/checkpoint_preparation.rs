@@ -13,6 +13,10 @@ use sandproof_internal::{
     template::{ValidationEvidence, ValidationReceiver, ValidationRequest},
 };
 use sandproof_protocol::{
+    checkpoint::{
+        Action, Request as CheckpointRequest, TargetExecution, TargetId, TargetPrecondition,
+        host::{SaveAdoption, SaveCall, SaveDispatch, SaveIntent},
+    },
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, AuthenticatedCenterContext, CenterIdentity, ContentDigest,
@@ -95,12 +99,55 @@ fn call() -> PreparationCall {
     }
 }
 
+fn save_call(preparation: &PreparationCall) -> SaveCall {
+    let parent = preparation.plan.carrier.clone();
+    let mut operation = preparation.plan.operation.clone();
+    operation.sequence = 2.try_into().unwrap();
+    SaveCall {
+        observe: false,
+        dispatch: SaveDispatch {
+            intent: SaveIntent {
+                request: CheckpointRequest {
+                    protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+                    window: operation.window,
+                    sequence: operation.sequence,
+                    action: Action::Checkpoint {
+                        expected: TargetPrecondition {
+                            execution: TargetExecution {
+                                target: TargetId::Original {
+                                    session: parent.session.clone(),
+                                },
+                                session: parent.session.clone(),
+                                incarnation: parent.incarnation,
+                                generation: NonZeroU64::new(1).unwrap(),
+                            },
+                            version: 1,
+                        },
+                        retention_ms: None,
+                    },
+                },
+                operation,
+                node: parent.node.clone(),
+                checkpoint: "checkpoint-a".try_into().unwrap(),
+                template_revision: "training".try_into().unwrap(),
+                scope: preparation.plan.scope.clone(),
+                storage_bytes: NonZeroU64::new(1024).unwrap(),
+                lifecycle_version: parent.accepted_version,
+                checkpoint_expires_at_ms: 360_000,
+                physical_parents: vec![],
+            },
+            parent,
+        },
+    }
+}
+
 #[derive(Default)]
 struct State {
     claimed: Option<PreparationPlan>,
     prepared: bool,
     applied: u8,
     observed: u8,
+    saved: u8,
 }
 
 struct Receiver(Arc<Mutex<State>>);
@@ -112,6 +159,27 @@ impl LifecycleReceiver for Receiver {
         _: AuthenticatedCenterContext,
     ) -> Result<ResumeObservation, ReceiveError> {
         Err(ReceiveError::Unavailable)
+    }
+
+    async fn checkpoint_save(
+        &self,
+        call: SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<SaveAdoption>, ReceiveError> {
+        assert_eq!(
+            context,
+            AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
+        );
+        self.0.lock().unwrap().saved += 1;
+        let intent = call.dispatch.intent;
+        let physical_parents = intent.physical_parents.clone();
+        Ok(Some(SaveAdoption {
+            intent,
+            manifest: digest(2),
+            adoption: digest(3),
+            reserved_bytes: NonZeroU64::new(1024).unwrap(),
+            physical_parents,
+        }))
     }
 
     async fn checkpoint_preparation(
@@ -212,11 +280,20 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
         )
     };
     let mut call = call();
+    let save = save_call(&call);
     let foreign = client(&certificates.other);
     assert!(foreign.checkpoint_preparation(&call).await.is_err());
+    assert!(foreign.checkpoint_save(&save).await.is_err());
     assert_eq!(state.lock().unwrap().applied, 0);
+    assert_eq!(state.lock().unwrap().saved, 0);
 
     let client = client(&certificates.center);
+    let saved = client.checkpoint_save(&save).await.unwrap().unwrap();
+    assert_eq!(saved.intent, save.dispatch.intent);
+    assert_eq!(
+        (saved.manifest, saved.adoption),
+        (call.plan.manifest, call.plan.adoption)
+    );
     assert!(client.checkpoint_preparation(&call).await.is_err());
     call.action = PreparationAction::Read;
     assert_eq!(
@@ -246,7 +323,7 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     );
     {
         let state = state.lock().unwrap();
-        assert_eq!((state.applied, state.observed), (1, 1));
+        assert_eq!((state.applied, state.observed, state.saved), (1, 1, 1));
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

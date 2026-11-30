@@ -67,6 +67,7 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         .with_lifecycle_observation_policy(inputs.node_observation)
         .map_err(|_| "center lifecycle observation policy rejected")?,
     );
+    let checkpoint_save = inputs.checkpoint_save.is_some();
     let boundaries = crate::boundaries::bind(
         Arc::clone(&application),
         inputs.bind,
@@ -74,7 +75,7 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         inputs.private_build_boundary,
         Arc::clone(&inputs.admission),
         inputs.transfers.clone(),
-        inputs.branching_enabled,
+        (inputs.branching_enabled, inputs.checkpoint_save),
     )
     .await?;
     let artifact_listener = prepared.service.listen().await?;
@@ -111,6 +112,7 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
             deadline: material_deadline,
             interval: inputs.expiry_scan_interval,
             branching: inputs.branching_enabled,
+            checkpoint_save,
         },
         observation,
         &shutdown,
@@ -126,6 +128,7 @@ struct BackgroundWork {
     deadline: Duration,
     interval: Duration,
     branching: bool,
+    checkpoint_save: bool,
 }
 
 fn spawn_backgrounds(
@@ -136,6 +139,14 @@ fn spawn_backgrounds(
 ) {
     if work.branching {
         tasks.spawn(coordinate_branches(
+            Arc::clone(&work.application),
+            Arc::clone(&work.admission),
+            work.interval,
+            shutdown.subscribe(),
+        ));
+    }
+    if work.checkpoint_save {
+        tasks.spawn(coordinate_checkpoints(
             Arc::clone(&work.application),
             Arc::clone(&work.admission),
             work.interval,
@@ -182,6 +193,26 @@ async fn coordinate_branches(
         // The ledger owns unknown work until the next confirmed round.
         let _ = application
             .branch_background_round(&admission, &mut cursor)
+            .await;
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => break,
+            () = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn coordinate_checkpoints(
+    application: Arc<Application>,
+    admission: Arc<RequestAdmission>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let mut cursor = 0;
+    while !*shutdown.borrow() {
+        let deadline = tokio::time::Instant::now() + interval;
+        let _ = application
+            .checkpoint_background_round(&admission, &mut cursor)
             .await;
         tokio::select! {
             () = wait_shutdown(&mut shutdown) => break,

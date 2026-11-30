@@ -5,6 +5,9 @@ use super::{
     VmState, WorkAction, WorkOutcome, WorkReceipt, WorkerTransportError, check_trusted_path, core,
     decisions, fence_can_advance, fs, node_staging, thread,
 };
+#[path = "initial_listener.rs"]
+mod initial_listener;
+use initial_listener::InitialBinding;
 
 /// One execution's receipt and payload-free diagnostic. No shared error slot is
 /// overwritten when independent sandboxes execute concurrently.
@@ -285,11 +288,12 @@ impl LinuxWorker {
         vm: core::VmId,
     ) -> NodeResult<Observation> {
         self.require_fence(sandbox, epoch, false)?;
-        if self.vm_for_workspace(sandbox, generation)? != vm {
+        let binding = self.binding_for_workspace(sandbox, generation)?;
+        if binding.vm != vm {
             return Err("activation VM binding mismatch".into());
         }
         let before = self.running(sandbox, vm)?;
-        self.initialize_guest(sandbox, vm)?;
+        self.initialize_guest(&binding)?;
         self.start_template_once(sandbox, vm, &before)?;
         let after = self.running(sandbox, vm)?;
         if !decisions::process_identity_matches(&before, &after) {
@@ -298,24 +302,44 @@ impl LinuxWorker {
         Ok(after)
     }
 
-    pub(super) fn initialize_guest(
-        &self,
-        sandbox: core::SandboxId,
-        vm: core::VmId,
-    ) -> NodeResult<()> {
-        let name = self.vm_name(vm);
-        let secret = self.secret_for_vm(sandbox, vm)?;
+    fn initialize_guest(&self, binding: &SlotBinding) -> NodeResult<()> {
+        let name = self.vm_name(binding.vm);
+        let secret = self.secret_for_vm(binding.sandbox, binding.vm)?;
         self.initialize_guest_authorization(&name, &secret)?;
-        if self.require_hot_fanout_pin(&secret)?.is_some() {
-            let runtime = self.runtime(sandbox, vm)?;
+        if let Some(pin) = self.require_hot_fanout_pin(&secret)? {
+            let runtime = self.runtime(binding.sandbox, binding.vm)?;
             let identity = runtime.source_process_identity(&name)?;
-            self.verify_guest_checkpoint_control(&runtime, &name, &identity, &secret)?;
+            let reply = runtime.exchange_hot_fanout_control(
+                &name,
+                &identity,
+                br#"{"operation":"probe"}"#,
+                Duration::from_secs(2),
+            )?;
+            if !hot_checkpoint_matches(&reply, pin) {
+                return Err(
+                    "hot fan-out checkpoint is not ready with its approved identity".into(),
+                );
+            }
+            if pin.checkpoint_bootstrap {
+                Self::initial_binding(&name, binding.generation, pin)?.confirm(
+                    true,
+                    |request| {
+                        runtime
+                            .exchange_hot_fanout_control(
+                                &name,
+                                &identity,
+                                request,
+                                Duration::from_secs(2),
+                            )
+                            .map_err(Into::into)
+                    },
+                )?;
+            }
         }
         Ok(())
     }
 
-    // The physical endpoint and the template pin are checked independently.
-    // A probe verifies the pre-existing listener and never starts a template.
+    // Continuation checks a pre-existing listener without binding a new identity.
     pub(super) fn verify_guest_checkpoint_control(
         &self,
         runtime: &sandbox_runtime::Runtime,
@@ -331,6 +355,43 @@ impl LinuxWorker {
             return Err("hot fan-out checkpoint is not ready with its approved identity".into());
         }
         Ok(())
+    }
+
+    pub(super) fn observe_initial_guest_binding(
+        &self,
+        binding: &SlotBinding,
+        secret: &super::GuestSecret,
+        before: &Observation,
+    ) -> NodeResult<()> {
+        if let Some(pin) = self.require_hot_fanout_pin(secret)?
+            && pin.checkpoint_bootstrap
+        {
+            let name = self.vm_name(binding.vm);
+            let runtime = self.runtime(binding.sandbox, binding.vm)?;
+            let identity = runtime.source_process_identity(&name)?;
+            Self::initial_binding(&name, binding.generation, pin)?.confirm(false, |request| {
+                runtime
+                    .exchange_hot_fanout_control(&name, &identity, request, Duration::from_secs(2))
+                    .map_err(Into::into)
+            })?;
+            let after = self.running(binding.sandbox, binding.vm)?;
+            if !decisions::process_identity_matches(before, &after) {
+                return Err("VM changed while observing initial guest runtime".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn initial_binding<'a>(
+        name: &'a str,
+        generation: core::Generation,
+        pin: &'a HotFanoutTemplate,
+    ) -> NodeResult<InitialBinding<'a>> {
+        Ok(InitialBinding {
+            runtime_id: name,
+            generation: generation.try_into()?,
+            checkpoint_id: &pin.checkpoint_id,
+        })
     }
 
     // Both callers obtain this exact immutable generation record from the
@@ -500,6 +561,7 @@ mod hot_checkpoint_tests {
             descriptor_digest: [1; 32],
             checkpoint_id: "warm-1".into(),
             max_branches: 8,
+            checkpoint_bootstrap: false,
         };
         assert!(hot_checkpoint_matches(
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8}"#,

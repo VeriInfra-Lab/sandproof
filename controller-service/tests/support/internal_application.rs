@@ -393,6 +393,16 @@ impl DataRelay for TestHost {
         gate.try_lock_shared().map_err(|_| ApplicationError::Busy)?;
         Ok(Some(gate))
     }
+    fn acquire_checkpoint_gate(
+        &self,
+        _: core::SandboxId,
+        _: core::VmId,
+        _: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        let gate = tempfile::tempfile().map_err(|_| ApplicationError::Busy)?;
+        gate.try_lock().map_err(|_| ApplicationError::Busy)?;
+        Ok(Some(gate))
+    }
     fn spawn_branch_data_relay(
         &self,
         _: core::SandboxId,

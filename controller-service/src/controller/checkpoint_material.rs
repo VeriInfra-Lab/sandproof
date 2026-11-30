@@ -1,11 +1,9 @@
 //! Private training checkpoint materials in the original host journal.
+mod capture;
 mod files;
 mod ownership;
 mod preparation;
-pub use ownership::{
-    CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
-};
+pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
 pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
@@ -470,6 +468,7 @@ pub(super) fn check_parent_unload(
             return Err(JournalError::Conflict);
         }
     }
+    capture::check_parent_unload_captures(tx, binding, incarnation, limits)?;
     ownership::check_parent_unload_readers(tx, binding, incarnation, limits)
 }
 
@@ -542,11 +541,11 @@ impl ControllerJournal {
             if original != (identity, limits) {
                 return Err(JournalError::Conflict);
             }
-            if preparation::install(&tx)? {
-                tx.commit()?;
-            }
-            return Ok(());
+            tx.execute_batch(capture::CAPTURE_SQL)?;
+            preparation::install(&tx)?;
+            return tx.commit();
         }
+        tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
@@ -592,8 +591,15 @@ impl ControllerJournal {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let used = u64::try_from(used).map_err(|_| JournalError::CorruptStore)?;
-        if count >= limits.max_checkpoints
-            || limits.max_bytes.saturating_sub(used) < reserved.unsigned_abs()
+        let operation = plan.key()?;
+        capture::check_capture_binding(&tx, &operation, plan, reserved)?;
+        let (pending, charged) = capture::pending_capture_usage(&tx, &operation)?;
+        if count.saturating_add(pending) >= limits.max_checkpoints
+            || limits
+                .max_bytes
+                .saturating_sub(used)
+                .saturating_sub(charged)
+                < reserved.unsigned_abs()
         {
             return Err(JournalError::MaintenanceCapacity);
         }

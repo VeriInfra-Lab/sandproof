@@ -6,7 +6,10 @@
 mod application;
 mod branch_batch;
 mod branching_dispatch;
+pub mod checkpoint;
+mod checkpoint_dispatch;
 pub use branch_batch::BranchBatchLimits;
+pub use checkpoint_dispatch::CheckpointSaveHost;
 pub mod business;
 mod contracts;
 mod create_binding;
@@ -41,7 +44,7 @@ pub use create_binding::LifecyclePolicy;
 pub use private_gate::CenterBuildPort;
 pub use projection::DataRoute;
 pub use public_snapshot::PublicSnapshot;
-pub use sdk::CenterPort;
+pub use sdk::{CenterCheckpointPort, CenterPort, CheckpointSavePolicy};
 pub use transport::{RegisteredHost, RegisteredHosts};
 
 #[cfg(all(test, unix))]

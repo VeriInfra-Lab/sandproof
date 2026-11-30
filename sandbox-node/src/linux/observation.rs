@@ -111,14 +111,16 @@ impl LinuxWorker {
                 vm,
                 ..
             } => {
-                if self.vm_for_workspace(*sandbox, *generation)? != *vm {
+                let binding = self.binding_for_workspace(*sandbox, *generation)?;
+                if binding.vm != *vm {
                     return Err("activation VM binding mismatch".into());
                 }
                 let observed = self.running(*sandbox, *vm)?;
-                let token = self.secret(*sandbox, *generation)?.token;
-                if self.guest_file_status(&self.vm_name(*vm), &token)? != "200" {
+                let secret = self.secret(*sandbox, *generation)?;
+                if self.guest_file_status(&self.vm_name(*vm), &secret.token)? != "200" {
                     return Err("guest authentication not observed".into());
                 }
+                self.observe_initial_guest_binding(&binding, &secret, &observed)?;
                 ObservedResult::Activated {
                     pid: observed.pid,
                     start_ticks: observed.start_time_ticks,

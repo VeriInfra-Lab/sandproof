@@ -222,3 +222,37 @@ impl HostPort for RegisteredHosts {
         })
     }
 }
+
+impl crate::CheckpointSaveHost for RegisteredHosts {
+    fn send_save(
+        &self,
+        request: &sandproof_protocol::checkpoint::host::SaveDispatch,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, PortError> {
+        self.call_checkpoint_save(request, false)
+    }
+
+    fn observe_save(
+        &self,
+        request: &sandproof_protocol::checkpoint::host::SaveDispatch,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, PortError> {
+        self.call_checkpoint_save(request, true)
+    }
+}
+
+impl RegisteredHosts {
+    fn call_checkpoint_save(
+        &self,
+        request: &sandproof_protocol::checkpoint::host::SaveDispatch,
+        observe: bool,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, PortError> {
+        let client = self.client(&request.intent.node)?;
+        self.runtime
+            .block_on(
+                client.checkpoint_save(&sandproof_protocol::checkpoint::host::SaveCall {
+                    dispatch: request.clone(),
+                    observe,
+                }),
+            )
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+}

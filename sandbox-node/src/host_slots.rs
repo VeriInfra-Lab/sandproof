@@ -1343,6 +1343,25 @@ impl LinuxWorker {
         vm: core::VmId,
         generation: core::Generation,
     ) -> NodeResult<File> {
+        self.acquire_original_gate(sandbox, vm, generation, false)
+    }
+
+    pub(crate) fn acquire_checkpoint_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> NodeResult<File> {
+        self.acquire_original_gate(sandbox, vm, generation, true)
+    }
+
+    fn acquire_original_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        exclusive: bool,
+    ) -> NodeResult<File> {
         let rows = self.read_host_positions()?;
         let row = rows
             .iter()
@@ -1353,7 +1372,11 @@ impl LinuxWorker {
         }
         row.require_occupied(row.context.binding)?;
         let context = self.runtime_host_slot(row.context.position, vm)?;
-        let guard = context.helper_gate.try_acquire_shared(Some(&context))?;
+        let guard = if exclusive {
+            context.helper_gate.try_acquire(Some(&context))?
+        } else {
+            context.helper_gate.try_acquire_shared(Some(&context))?
+        };
         Ok(guard.into_file())
     }
 

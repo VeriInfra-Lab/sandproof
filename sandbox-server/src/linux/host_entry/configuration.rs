@@ -21,6 +21,7 @@ pub(super) struct HostConfig {
     pub(super) template_cache: PhysicalTemplateCache,
     pub(super) artifact_source: ArtifactSource,
     pub(super) checkpoint_preparation: Option<CheckpointPreparationFile>,
+    pub(super) checkpoint_save: Option<CheckpointSaveFile>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -28,6 +29,22 @@ pub(super) struct HostConfig {
 pub(super) struct CheckpointPreparationFile {
     pub(super) root: PathBuf,
     pub(super) stream_timeout_ms: std::num::NonZeroU64,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointSaveFile {
+    pub root: PathBuf,
+    pub revision: sandproof_protocol::ResourceId,
+    pub scope: sandproof_protocol::ResourceId,
+    pub template: sandproof_protocol::lifecycle::ContentDigest,
+    pub tool: sandproof_protocol::lifecycle::ContentDigest,
+    pub native_pin: sandproof_protocol::ResourceId,
+    pub local_descriptor_digest: sandproof_protocol::lifecycle::ContentDigest,
+    pub max_checkpoints: std::num::NonZeroU32,
+    pub max_bytes: std::num::NonZeroU64,
+    pub stream_timeout_ms: std::num::NonZeroU64,
+    pub isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +157,26 @@ impl HostConfig {
             })
         {
             return Err("invalid protected checkpoint preparation configuration".into());
+        }
+        if self.checkpoint_save.as_ref().is_some_and(|saved| {
+            saved.isolated_validation.deployment != self.inbox.node.deployment_id
+                || self.native.hot_fanout.as_ref().is_none_or(|configured| {
+                    let pin = configured.template();
+                    pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
+                        || pin.checkpoint_id != saved.native_pin.as_str()
+                })
+                || !saved.root.is_absolute()
+                || saved.stream_timeout_ms.get() > 86_400_000
+        }) {
+            return Err("invalid isolated checkpoint validation registration".into());
+        }
+        if let (Some(save), Some(preparation)) =
+            (&self.checkpoint_save, &self.checkpoint_preparation)
+            && save.root != preparation.root
+        {
+            return Err(
+                "checkpoint save and preparation must use the original material root".into(),
+            );
         }
         let contract = DeploymentContract::validate(&self.native)?;
         self.template_cache.validate()?;
