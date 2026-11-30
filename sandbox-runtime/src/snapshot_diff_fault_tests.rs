@@ -38,6 +38,7 @@ impl Fixture {
         let group = rustix::process::getegid().as_raw();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
                 guest_instance_id: "diff-fault-fixture".into(),
                 console_policy: None,
                 host_slot: None,

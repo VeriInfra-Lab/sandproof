@@ -682,6 +682,7 @@ mod tests {
 
     fn config(base: &Path) -> RuntimeConfig {
         RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
             guest_instance_id: "guest-instance".into(),
             console_policy: None,
             host_slot: Some(RuntimeHostSlot {

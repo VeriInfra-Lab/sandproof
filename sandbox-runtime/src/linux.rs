@@ -7,7 +7,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -185,11 +185,19 @@ pub enum ConsolePolicy {
     Discard,
 }
 
+/// Kernel admitted for the protected workcheckpoint legacy MMIO boot mode.
+pub const WORKCHECKPOINT_LEGACY_KERNEL_SHA256: &str =
+    "0ba5e9ee744bcb2bac3391e967cf36cfeb10fd3add067055321cb136cd5004c0";
+pub const WORKCHECKPOINT_LEGACY_KERNEL_BYTES: u64 = 45_348_080;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Stable logical guest identity, preserved across physical VM incarnations.
     pub guest_instance_id: String,
+    /// Protected launch choice derived from the admitted workcheckpoint template.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workcheckpoint_legacy_mmio: bool,
     /// Explicit discard is required by the full bounded deployment policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_policy: Option<ConsolePolicy>,
@@ -426,6 +434,11 @@ impl Runtime {
         id: &str,
         verify_template: impl FnOnce(&File) -> Result<(), RuntimeError>,
     ) -> Result<Observation, RuntimeError> {
+        if self.config.workcheckpoint_legacy_mmio {
+            return Err(RuntimeError::InvalidConfiguration(
+                "workcheckpoint requires the protected hot fan-out launch",
+            ));
+        }
         self.launch_profiled(
             id,
             verify_template,
@@ -678,12 +691,16 @@ impl Runtime {
 
     fn stage_cold_images(&self, id: &str, disk: &File) -> Result<(), RuntimeError> {
         let directory = self.launch_jail_root(id, 0)?;
-        copy_private_kernel(
+        let mut kernel = copy_private_kernel(
             &self.config.kernel,
             &self.root_path(id).join("vmlinux"),
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
+        if self.config.workcheckpoint_legacy_mmio {
+            verify_workcheckpoint_legacy_kernel(&mut kernel)?;
+            crate::snapshot_store::matches_entry(&directory, OsStr::new("vmlinux"), &kernel)?;
+        }
         clone_private_disk(
             disk,
             &directory,
@@ -1714,7 +1731,7 @@ fn copy_private_kernel(
     destination: &Path,
     user_id: u32,
     group_id: u32,
-) -> Result<(), RuntimeError> {
+) -> Result<File, RuntimeError> {
     let mut input = File::from(
         rustix::fs::open(
             source,
@@ -1733,6 +1750,7 @@ fn copy_private_kernel(
     // The cached template remains untouched. A fresh inode avoids following or
     // overwriting a same-name file/link left by interrupted preparation.
     let mut output = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -1765,6 +1783,38 @@ fn copy_private_kernel(
     File::open(destination.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
     // A failed stage remains under the original claim/cleanup responsibility;
     // it is not overwritten on retry or reported as a booted VM.
+    Ok(output)
+}
+
+fn verify_workcheckpoint_legacy_kernel(file: &mut File) -> Result<(), RuntimeError> {
+    use sha2::{Digest, Sha256};
+
+    let before = file.metadata()?;
+    if before.len() != WORKCHECKPOINT_LEGACY_KERNEL_BYTES {
+        return Err(RuntimeError::IdentityMismatch(
+            "workcheckpoint kernel length",
+        ));
+    }
+    file.rewind()?;
+    let mut reader = file.take(WORKCHECKPOINT_LEGACY_KERNEL_BYTES + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    if reader.limit() != 1
+        || format!("{:x}", hash.finalize()) != WORKCHECKPOINT_LEGACY_KERNEL_SHA256
+        || FileStamp::from_metadata(&before)
+            != FileStamp::from_metadata(&reader.get_ref().metadata()?)
+    {
+        return Err(RuntimeError::IdentityMismatch(
+            "workcheckpoint kernel bytes",
+        ));
+    }
     Ok(())
 }
 
@@ -2044,6 +2094,7 @@ mod tests {
             .unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2097,6 +2148,7 @@ mod tests {
             .unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2174,6 +2226,7 @@ mod tests {
             .unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2286,6 +2339,25 @@ mod tests {
             .unwrap();
         assert!(released.wait().unwrap().success());
         assert_eq!(fs::read(&marker).unwrap(), b"started");
+    }
+
+    #[test]
+    fn workcheckpoint_kernel_verification_rejects_wrong_copy_even_at_the_right_length() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"wrong kernel").unwrap();
+        assert!(matches!(
+            verify_workcheckpoint_legacy_kernel(&mut file),
+            Err(RuntimeError::IdentityMismatch(
+                "workcheckpoint kernel length"
+            ))
+        ));
+        file.set_len(WORKCHECKPOINT_LEGACY_KERNEL_BYTES).unwrap();
+        assert!(matches!(
+            verify_workcheckpoint_legacy_kernel(&mut file),
+            Err(RuntimeError::IdentityMismatch(
+                "workcheckpoint kernel bytes"
+            ))
+        ));
     }
 
     #[test]
