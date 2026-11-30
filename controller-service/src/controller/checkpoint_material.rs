@@ -2,8 +2,11 @@
 mod capture;
 mod files;
 mod ownership;
+mod preparation;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
+pub(crate) use preparation::PreparationBinding;
+pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -499,8 +502,20 @@ impl ControllerJournal {
         destination: &LifecycleAccessIdentity,
         context: &AuthenticatedCenterContext,
         now: i64,
-    ) -> Result<(), JournalError> {
-        self.current_branch_parent(destination, context, now)?;
+    ) -> Result<crate::application::HostBranchParent, JournalError> {
+        self.current_branch_parent(destination, context, now)
+    }
+
+    /// Upgrade a previously registered material root in the original journal.
+    ///
+    /// # Errors
+    /// Refuses absent registration, wrong inode or unknown schema.
+    pub fn upgrade_checkpoint_preparations(&mut self, root: &Path) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        if preparation::install(&tx)? {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -522,17 +537,18 @@ impl ControllerJournal {
         let identity = files::root_identity(root)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if let Some(original) = registered(&tx)? {
-            return if original == (identity, limits) {
-                tx.execute_batch(capture::CAPTURE_SQL)?;
-                tx.commit()
-            } else {
-                Err(JournalError::Conflict)
-            };
+            if original != (identity, limits) {
+                return Err(JournalError::Conflict);
+            }
+            preparation::install(&tx)?;
+            tx.execute_batch(capture::CAPTURE_SQL)?;
+            return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(&format!(
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
+        preparation::install(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

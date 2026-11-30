@@ -15,7 +15,12 @@ use sandproof_protocol::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{Read, Seek},
+    path::Path,
+};
 
 pub(super) const READER_SQL: &str = "CREATE TABLE host_checkpoint_material_reader (
     operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
@@ -93,8 +98,8 @@ impl CheckpointReadMaterial {
     }
 
     /// Send the exact host manifest and ordered component bytes for a
-    /// self-contained guest import. The connector handles half-close and checks
-    /// the original prepare acknowledgement.
+    /// self-contained guest import. The connector writes the version-specific
+    /// end framing and checks the original prepare acknowledgement.
     ///
     /// # Errors
     /// The current guest importer refuses external physical parents. Any
@@ -111,7 +116,7 @@ impl CheckpointReadMaterial {
         destination.write_all(&size.to_be_bytes())?;
         destination.write_all(&manifest)?;
         for (source, file) in self.files.iter_mut().zip(&self.plan.files) {
-            std::io::Seek::rewind(source)?;
+            source.rewind()?;
             if std::io::copy(source, &mut destination)? != file.bytes.get() {
                 return Err(JournalError::InvalidHostEvidence);
             }
@@ -131,7 +136,7 @@ pub(super) fn cutoff(
     )?)
 }
 
-fn reader(
+pub(super) fn reader(
     connection: &Connection,
     work: &CheckpointMaterialWork,
 ) -> Result<Option<bool>, JournalError> {
@@ -258,6 +263,46 @@ fn read_graph(
     Ok(materials)
 }
 
+// The preparation claim uses the same transaction and original reader fence.
+pub(super) fn pin_reader(
+    tx: &WorldTransaction<'_>,
+    root: &Path,
+    work: &CheckpointMaterialWork,
+) -> Result<(HostCheckpointMaterialLimits, Saved, bool), JournalError> {
+    let limits = bound_root(tx, root)?;
+    work.validate_destination()?;
+    let saved = work.material.load(tx, &work.operation, &work.node)?;
+    let inserted = match reader(tx, work)? {
+        Some(false) => false,
+        Some(true) => return Err(JournalError::Conflict),
+        None => {
+            super::super::lifecycle_inbox::require_checkpoint_work_compatible(
+                tx,
+                &work.node,
+                &work.operation.owner,
+                work.destination
+                    .as_ref()
+                    .map(|target| (&target.session, target.incarnation)),
+            )?;
+            if cutoff(tx, &work.material.checkpoint)? {
+                return Err(JournalError::Conflict);
+            }
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM host_checkpoint_material_reader",
+                [],
+                |r| r.get(0),
+            )?;
+            if count >= i64::from(limits.max_checkpoints) * 16 {
+                return Err(JournalError::MaintenanceCapacity);
+            }
+            tx.execute("INSERT INTO host_checkpoint_material_reader(operation,checkpoint,binding) VALUES(?1,?2,?3)",
+                params![serde_json::to_vec(&work.operation)?, work.material.checkpoint.as_str(), serde_json::to_vec(work)?])?;
+            true
+        }
+    };
+    Ok((limits, saved, inserted))
+}
+
 impl ControllerJournal {
     /// Establish and retain a reader before giving the trusted restore driver
     /// any bytes. The operation may read through its existing cutoff. An
@@ -273,36 +318,11 @@ impl ControllerJournal {
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-        let limits = bound_root(&tx, root)?;
-        work.validate_destination()?;
-        let saved = work.material.load(&tx, &work.operation, &work.node)?;
-        match reader(&tx, work)? {
-            Some(false) => drop(tx),
-            Some(true) => return Err(JournalError::Conflict),
-            None => {
-                super::super::lifecycle_inbox::require_checkpoint_work_compatible(
-                    &tx,
-                    &work.node,
-                    &work.operation.owner,
-                    work.destination
-                        .as_ref()
-                        .map(|target| (&target.session, target.incarnation)),
-                )?;
-                if cutoff(&tx, &work.material.checkpoint)? {
-                    return Err(JournalError::Conflict);
-                }
-                let count: i64 = tx.query_row(
-                    "SELECT count(*) FROM host_checkpoint_material_reader",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if count >= i64::from(limits.max_checkpoints) * 16 {
-                    return Err(JournalError::MaintenanceCapacity);
-                }
-                tx.execute("INSERT INTO host_checkpoint_material_reader(operation,checkpoint,binding) VALUES(?1,?2,?3)",
-                    params![serde_json::to_vec(&work.operation)?, work.material.checkpoint.as_str(), serde_json::to_vec(work)?])?;
-                tx.commit()?;
-            }
+        let (limits, saved, inserted) = pin_reader(&tx, root, work)?;
+        if inserted {
+            tx.commit()?;
+        } else {
+            drop(tx);
         }
         let mut material = read_graph(
             &self.journal.connection,

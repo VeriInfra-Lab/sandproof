@@ -725,45 +725,78 @@ fn checkpoint_import_fixture(
 ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
     use sandproof_host_service::checkpoint_material::send_historical_fork_material;
     use std::fmt::Write as _;
+    let material = &mut materials[0];
+    let raw_digest = material.plan().manifest_sha256()?;
     let mut digest = String::new();
-    for byte in materials[0].plan().manifest_sha256()?.as_bytes() {
+    for byte in raw_digest.as_bytes() {
         write!(digest, "{byte:02x}").unwrap();
     }
     let prepare = json!({"kind": "prepare", "checkpoint_id": "checkpoint", "scope": "workspace", "material_sha256": digest});
-    let original_operation = json!(materials[0].plan().operation);
-    let original_source = json!(materials[0].plan().source);
-    let mut bytes = Vec::new();
-    send_historical_fork_material(
-        &mut materials[0],
-        &prepare,
-        |request| {
-            let command: Value = serde_json::from_slice(request)?;
-            assert_eq!(command["version"], 2);
-            assert_eq!(command["original_operation"], original_operation);
-            assert_eq!(command["original_source"], original_source);
-            Ok(Vec::<u8>::new())
-        },
-        |received| {
-            bytes = received;
-            Ok(serde_json::to_vec(
-                &json!({"status": "imported", "plan": prepare}),
-            )?)
-        },
-    )?;
-    let (header, rest) = bytes.split_at(4);
-    let manifest_len = u32::from_be_bytes(header.try_into().unwrap()) as usize;
-    let (manifest, files) = rest.split_at(manifest_len);
+    let command: Value = serde_json::from_slice(&import_guest_request(material, &prepare)?)?;
+    assert_eq!(command["version"], 2);
     assert_eq!(
-        serde_json::from_slice::<Value>(manifest)?,
-        json!(materials[0].plan())
+        command["original_operation"],
+        json!(material.plan().operation)
     );
-    let (files, footer) = files.split_at(files.len() - 40);
-    assert_eq!(&footer[..8], b"SPC-END\0");
-    assert_eq!(
-        &footer[8..],
-        materials[0].plan().manifest_sha256()?.as_bytes()
-    );
-    Ok(files.to_vec())
+    assert_eq!(command["original_source"], json!(material.plan().source));
+    let manifest = serde_json::to_vec(material.plan())?;
+    let ack = serde_json::to_vec(&json!({"status":"imported","plan":prepare}))?;
+    let transfer = |source: &mut sandproof_controller_service::CheckpointReadMaterial| {
+        framed_checkpoint_import(source, &manifest, raw_digest, &ack)
+    };
+    // The reader may be borrowed for more than one candidate in a fork.
+    let (bytes, reply) = transfer(material)?;
+    assert_eq!(transfer(material)?, (bytes.clone(), reply.clone()));
+    verify_guest_import(&reply, &prepare)?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+fn framed_checkpoint_import(
+    source: &mut sandproof_controller_service::CheckpointReadMaterial,
+    manifest: &[u8],
+    raw_digest: sandproof_protocol::lifecycle::ContentDigest,
+    ack: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), sandproof_controller_service::JournalError> {
+    use sandproof_host_service::checkpoint_material::write_guest_import;
+    use std::{
+        io::{ErrorKind, Read as _, Write as _},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    let (mut host, mut guest) = UnixStream::pair()?;
+    for stream in [&host, &guest] {
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    }
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            let mut prefix = [0; 4];
+            guest.read_exact(&mut prefix).unwrap();
+            assert_eq!(u32::from_be_bytes(prefix) as usize, manifest.len());
+            let mut received = vec![0; manifest.len()];
+            guest.read_exact(&mut received).unwrap();
+            assert_eq!(received, manifest);
+            let mut bytes = [0; 2];
+            guest.read_exact(&mut bytes).unwrap();
+            let mut end = [0; 40];
+            guest.read_exact(&mut end).unwrap();
+            assert_eq!(&end[..8], b"SPC-END\0");
+            assert_eq!(&end[8..], raw_digest.as_bytes());
+            guest.set_nonblocking(true).unwrap();
+            assert_eq!(
+                guest.read(&mut [0]).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            guest.set_nonblocking(false).unwrap();
+            guest.write_all(ack).unwrap();
+            bytes.to_vec()
+        });
+        write_guest_import(source, &mut host)?;
+        let mut reply = vec![0; ack.len()];
+        host.read_exact(&mut reply)?;
+        Ok((task.join().unwrap(), reply))
+    })
 }
 
 #[cfg(unix)]

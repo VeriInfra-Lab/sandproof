@@ -1,4 +1,6 @@
 //! Mandatory production ports share one original facade and trusted cache.
+mod checkpoint_preparation;
+
 use super::cache::TemplateCache;
 use axum::{
     body::Body,
@@ -33,6 +35,7 @@ pub(super) struct RegisteredHost {
     pub(super) node: NodeIdentity,
     pub(super) retention_slots: u16,
     pub(super) checkpoint_save: Option<super::configuration::CheckpointSaveFile>,
+    pub(super) checkpoint_preparation: Option<super::configuration::CheckpointPreparationFile>,
 }
 impl LifecycleReceiver for RegisteredHost {
     async fn branch_control(
@@ -178,6 +181,14 @@ impl LifecycleReceiver for RegisteredHost {
                 }
                 _ => ReceiveError::Unavailable,
             })
+    }
+
+    async fn checkpoint_preparation(
+        &self,
+        call: sandproof_internal::checkpoint_preparation::PreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::checkpoint_preparation::PreparationReply, ReceiveError> {
+        self.receive_checkpoint_preparation(call, context).await
     }
 
     async fn observe_resume(

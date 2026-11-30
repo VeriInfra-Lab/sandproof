@@ -2,6 +2,7 @@ use crate::cache::{
     CACHE_PATH, CACHE_REQUEST_BYTES, CACHE_RESPONSE_BYTES, CacheAvailability, CacheReceiver,
     CacheRequest,
 };
+use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
 use crate::status::{
     HostStatus, STATUS_PATH, STATUS_REQUEST_BYTES, STATUS_RESPONSE_BYTES, StatusReceiver,
     StatusRequest,
@@ -63,6 +64,12 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError>,
     > + Send {
+    /// The original prepare declaration and read-only reconciliation are private.
+    fn checkpoint_preparation(
+        &self,
+        _call: PreparationCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<PreparationReply, ReceiveError>> + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
@@ -346,6 +353,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == BRANCH_CONTROL_PATH
             || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
+            || request.uri().path() == crate::checkpoint_preparation::PATH
         {
             let call = if request.uri().path()
                 == sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH
@@ -375,6 +383,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 lifecycle::Call::HistoricalPrepare
             } else if request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH {
                 lifecycle::Call::SaveCheckpoint
+            } else if request.uri().path() == crate::checkpoint_preparation::PATH {
+                lifecycle::Call::CheckpointPreparation
             } else if request.uri().path() == BRANCH_CONTROL_PATH {
                 lifecycle::Call::BranchControl
             } else if request.uri().path() == VALIDATION_PATH {

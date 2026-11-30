@@ -3,6 +3,7 @@ use super::{
     BodyExt, Bytes, CertificatePin, Full, Incoming, LifecycleReceiver, Limited, Method,
     ReceiveError, Request, Response, StatusCode, ValidationReceiver, json_response, response,
 };
+use crate::checkpoint_preparation::{BODY_BYTES as PREPARATION_BODY_BYTES, PreparationCall};
 use crate::lifecycle::{CREATE_OBSERVATION_BODY_BYTES, CenterPeerRegistration, REQUEST_BODY_BYTES};
 use http_body_util::Collected;
 use sandproof_controller_service::application::branching::{
@@ -25,6 +26,7 @@ pub(super) enum Call {
     BranchControl,
     SaveCheckpoint,
     HistoricalPrepare,
+    CheckpointPreparation,
 }
 
 pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
@@ -52,6 +54,8 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         HISTORICAL_PREPARE_BYTES
     } else if matches!(call, Call::BranchControl) {
         BRANCH_CONTROL_BODY_BYTES
+    } else if matches!(call, Call::CheckpointPreparation) {
+        PREPARATION_BODY_BYTES
     } else if matches!(call, Call::Validation) {
         crate::template::VALIDATION_REQUEST_BODY_BYTES
     } else if matches!(call, Call::RenewalConfirm) {
@@ -73,6 +77,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     if matches!(call, Call::BranchControl) {
         return branch_command(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::CheckpointPreparation) {
+        return checkpoint_preparation(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::Validation) {
         return super::validation_evidence(&body.to_bytes(), context, handler).await;
@@ -173,6 +180,26 @@ async fn historical_prepare<H: LifecycleReceiver>(
     }
     match handler.historical_prepare(command.clone(), context).await {
         Ok(reply) if reply.matches(&command) => json_response(&reply, HISTORICAL_PREPARE_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_preparation<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    let Ok(call) = serde_json::from_slice::<PreparationCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.checkpoint_preparation(call.clone(), context).await {
+        Ok(reply) if reply.matches(&call) => json_response(&reply, PREPARATION_BODY_BYTES),
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())

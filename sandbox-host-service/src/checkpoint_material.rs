@@ -275,6 +275,22 @@ pub fn import_guest_request(
     }))?)
 }
 
+/// Write a complete framed v2 import while the socket stays bidirectional.
+///
+/// # Errors
+/// Partial bytes or a failed flush leave the original import unresolved.
+pub fn write_guest_import(
+    source: &mut CheckpointReadMaterial,
+    mut stream: impl std::io::Write,
+) -> Result<(), JournalError> {
+    let manifest = source.plan().manifest_sha256()?;
+    source.write_import_payload(&mut stream)?;
+    stream.write_all(b"SPC-END\0")?;
+    stream.write_all(manifest.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
 /// Transfer the original files over the caller's pinned private VM stream.
 /// Keep the Firecracker stream open until the exact reply is read under the
 /// worker gate. An end frame binds the complete transfer to its manifest.
@@ -290,10 +306,7 @@ pub fn send_historical_fork_material<S: std::io::Write>(
 ) -> Result<(), JournalError> {
     let request = import_guest_request(material, prepare)?;
     let mut stream = connect(&request)?;
-    material.write_import_payload(&mut stream)?;
-    stream.write_all(b"SPC-END\0")?;
-    stream.write_all(material.plan().manifest_sha256()?.as_bytes())?;
-    stream.flush()?;
+    write_guest_import(material, &mut stream)?;
     verify_guest_import(&finish(stream)?, prepare)
 }
 
@@ -311,3 +324,5 @@ fn verify_guest_reply(response: &[u8], expected: &Value) -> Result<(), JournalEr
     }
     Ok(())
 }
+
+mod preparation;
