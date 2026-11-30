@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 import socket
 import subprocess
@@ -9,8 +10,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from tools import build_workspace_product_guest as product
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout.checkpoint_linux import Process, Source
+from tools.hot_fanout.checkpoint_linux import Process, Source, probe_workspace_tools
 from tools.hot_fanout.prepared import _workspace_capability
 from tools.hot_fanout.service import _read_frame, _write_frame, serve_from_checkpoint
 from tools.hot_fanout.whole_vm import WholeVmGuest
@@ -20,6 +22,57 @@ from tools.tests.test_checkpoint_guest import SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_stable_kernel_receipt_requires_exact_isolated_profile_and_boot_shape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            receipt = root / "kernel-receipt.json"
+            args = SimpleNamespace(kernel_candidate_receipt=receipt, kernel_candidate_receipt_sha256=None,
+                                   modules=root / "modules", isolated_gate_a=False, isolated_bc=True,
+                                   isolated_restore_resources=True, memory_mib=2048)
+            record = {"bytes": 10, "sha256": "a" * 64}
+            value = {"schema": 1, "profile": product.MEMCG_PROFILE, "release": product.MEMCG_RELEASE,
+                     "boot_args": product.MEMCG_BOOT_ARGS, "source": product.LINUX_SOURCE,
+                     "original_config": product.ORIGINAL_CONFIG, "effective_config": "b" * 64,
+                     "artifacts": {name: record for name in ("kernel", *product.MODULES)}}
+
+            def seal():
+                raw = json.dumps(value).encode()
+                receipt.write_bytes(raw)
+                args.kernel_candidate_receipt_sha256 = hashlib.sha256(raw).hexdigest()
+
+            seal()
+            self.assertEqual(product._kernel_candidate(args)[1], value["artifacts"])
+            args.isolated_bc = False
+            with self.assertRaises(ValueError):
+                product._kernel_candidate(args)
+            args.isolated_bc = True
+            value["boot_args"] = value["boot_args"].replace(" acpi=off", "")
+            seal()
+            with self.assertRaises(ValueError):
+                product._kernel_candidate(args)
+
+    @unittest.skipUnless(hasattr(socket, "AF_VSOCK"), "requires the Linux vsock interface")
+    def test_original_probe_keeps_deltafs_and_only_isolated_stable_skips_the_switch(self):
+        from tools.hot_fanout import checkpoint_linux as linux
+
+        def mount(_libc, _source, path, _kind, *, options):
+            base = path.parent / "base" / "marker"
+            if base.exists():
+                (path / "marker").write_bytes(base.read_bytes())
+
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(linux.socket, "socket"),
+              patch.object(linux, "_run_tool") as criu,
+              patch.object(linux, "_mount", side_effect=mount),
+              patch.object(linux, "_checked"),
+              patch.object(linux.ctypes, "CDLL"),
+              patch.object(linux, "_delta_checkpoint", side_effect=OSError("no DeltaFS")) as delta):
+            probe_workspace_tools(Path(temp), require_deltafs=False)
+            criu.assert_called_once()
+            delta.assert_not_called()
+            with self.assertRaisesRegex(OSError, "no DeltaFS"):
+                probe_workspace_tools(Path(temp))
+            delta.assert_called_once()
     @unittest.skipUnless(hasattr(socket, "AF_VSOCK"), "requires the Linux vsock interface")
     def test_listener_and_initial_binding_respond_while_tools_probe_is_blocked(self):
         probing, release, finished = Event(), Event(), Event()

@@ -12,11 +12,13 @@ if __package__:
     from .build_base_guest import debugfs, digest, safe_path, verified_copy
     from .build_hot_fanout_guest import LINK, PLATFORM, SERVICE, START, UNIT, WORKLOAD, artifact, put_file
     from .build_workspace_checkpoint_guest import INSTALL, LANE8_LOCK, LOCK, _command, _payload
+    from .hot_fanout.checkpoint import SHA256
     from .hot_fanout.control import identifier
 else:
     from build_base_guest import debugfs, digest, safe_path, verified_copy
     from build_hot_fanout_guest import LINK, PLATFORM, SERVICE, START, UNIT, WORKLOAD, artifact, put_file
     from build_workspace_checkpoint_guest import INSTALL, LANE8_LOCK, LOCK, _command, _payload
+    from hot_fanout.checkpoint import SHA256
     from hot_fanout.control import identifier
 
 MODULES = {
@@ -24,6 +26,14 @@ MODULES = {
     "vmw_vsock_virtio_transport_common.ko": "d1da2f91d978cff45ab9431a2d26a8a67fa27fa52d4187e945a748b54d6c95a2",
     "vmw_vsock_virtio_transport.ko": "5a8d99fb444bc1573f885e4cc2fccaab25403c5172e75fa7bbac02bab88ae6c4",
 }
+MEMCG_PROFILE = "linux-v6.8-stable-memcg"
+MEMCG_RELEASE = "6.8.0-sandproof-memcg"
+MEMCG_BOOT_ARGS = "console=ttyS0 reboot=k panic=1 pci=off acpi=off"
+LINUX_SOURCE = {
+    "commit": "e8f897f4afef0031fe618a8e94127a0934896aba",
+    "sha256": "c969dea4e8bb6be991bbf7c010ba0e0a5643a3a8d8fb0a2aaa053406f1e965f3",
+}
+ORIGINAL_CONFIG = "a030e626590ce76e4c06c8a31a468c0c5f62b257cc07479031b8c5f03b04c916"
 DROP_IN = "/etc/systemd/system/sandproof-envd.service.d"
 ENVD_GATE = """[Service]
 ExecStart=
@@ -53,7 +63,7 @@ StandardError=null
 """
 
 
-def _isolated_gate_a(disk, scratch, *, historical=False):
+def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False):
     account = [row.split(":") for row in debugfs(disk, "cat /etc/passwd").splitlines()
                if row.startswith("ubuntu:")]
     if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
@@ -87,12 +97,47 @@ def _isolated_gate_a(disk, scratch, *, historical=False):
     if historical:
         config = json.loads(GATE_A_PROFILE.read_bytes())
         config.update(max_plans=64, max_bytes=1024**3)
+        if restore_resources:
+            config["restore_resources"] = {"pool_memory_bytes": 512 * 1024**2,
+                                           "candidate_memory_bytes": 256 * 1024**2,
+                                           "disk_bytes": 256 * 1024**2}
         profile = scratch / "isolated-bc.json"
         profile.write_text(json.dumps(config, indent=2) + "\n")
     return [(profile, PRODUCT_CONFIG + "/workspace.json", 0o400),
             (worker, f"{INSTALL}/gate-a-worker.py", 0o444),
             (modules / "gate_a_health.py", f"{INSTALL}/gate-a-health", 0o500),
             (unit, WORKER_UNIT, 0o444)]
+
+
+def _kernel_candidate(args):
+    path = args.kernel_candidate_receipt
+    if path is None and args.kernel_candidate_receipt_sha256 is None and not args.isolated_restore_resources:
+        return None
+    if (path is None or not args.kernel_candidate_receipt_sha256 or not (args.isolated_gate_a or args.isolated_bc)
+            or (args.isolated_restore_resources and (not args.isolated_bc or args.memory_mib < 2048))
+            or path.parent.resolve() != args.modules.resolve().parent):
+        raise ValueError("a bounded isolated kernel trial requires its paired kernel and module receipts")
+    with path.open("rb") as stream:
+        raw = stream.read(16385)
+    if len(raw) > 16384 or hashlib.sha256(raw).hexdigest() != args.kernel_candidate_receipt_sha256:
+        raise ValueError("kernel candidate receipt digest mismatch")
+    receipt = json.loads(raw)
+    if (type(receipt) is not dict or receipt.keys() != {
+            "schema", "profile", "release", "boot_args", "source", "original_config", "effective_config",
+            "artifacts"}
+            or type(receipt["schema"]) is not int or receipt["schema"] != 1
+            or receipt["profile"] != MEMCG_PROFILE or receipt["release"] != MEMCG_RELEASE
+            or receipt["boot_args"] != MEMCG_BOOT_ARGS
+            or receipt["source"] != LINUX_SOURCE or receipt["original_config"] != ORIGINAL_CONFIG
+            or type(receipt["effective_config"]) is not str or not SHA256.fullmatch(receipt["effective_config"])
+            or type(receipt["artifacts"]) is not dict or receipt["artifacts"].keys() != {"kernel", *MODULES}):
+        raise ValueError("invalid stable MEMCG kernel trial receipt")
+    for artifact in receipt["artifacts"].values():
+        if (type(artifact) is not dict or artifact.keys() != {"bytes", "sha256"}
+                or type(artifact["bytes"]) is not int or not 0 < artifact["bytes"] <= 256 * 1024**2
+                or type(artifact["sha256"]) is not str or not SHA256.fullmatch(artifact["sha256"])):
+            raise ValueError("invalid stable MEMCG kernel artifact")
+    return raw, receipt["artifacts"]
 
 
 def build(args):
@@ -112,6 +157,7 @@ def build(args):
     if (seed["revision"] != "lane8-criu411" or seed["envd_sha256"] != lock["envd"]["sha256"]
             or seed["artifacts"]["kernel"]["sha256"] != pilot["deltafs"]["pilot_kernel_sha256"]):
         raise ValueError("tool image kernel or stock envd differs from the protected profile")
+    kernel_candidate = _kernel_candidate(args)
     output = safe_path(args.output)
     if output.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError("product image belongs outside the checkout")
@@ -119,8 +165,11 @@ def build(args):
     with tempfile.TemporaryDirectory(prefix="product-", dir=output) as scratch:
         root = safe_path(scratch)
         disk, kernel, lower = (root / name for name in ("rootfs.ext4", "kernel", "lower.ext4"))
-        for name, destination in (("rootfs.ext4", disk), ("kernel", kernel)):
-            verified_copy(args.seed / name, destination, seed["artifacts"][name])
+        verified_copy(args.seed / "rootfs.ext4", disk, seed["artifacts"]["rootfs.ext4"])
+        if kernel_candidate is None:
+            verified_copy(args.seed / "kernel", kernel, seed["artifacts"]["kernel"])
+        else:
+            verified_copy(args.kernel_candidate_receipt.parent / "kernel", kernel, kernel_candidate[1]["kernel"])
         verified_copy(args.lower, lower, {"bytes": args.lower.stat().st_size,
                                          "sha256": pilot["envd"]["base_image_sha256"]})
         disk.chmod(0o600)
@@ -134,6 +183,8 @@ def build(args):
         exe, unit, start, gate = (root / name for name in ("checkpoint.pyz", "unit", "start", "gate"))
         extras = (", historical_fork=True, historical_envd='/usr/local/bin/envd'"
                   if args.isolated_bc else "")
+        if kernel_candidate is not None:
+            extras += ", require_deltafs=False"
         bootstrap = WORKLOAD.replace("workload=on_branch)",
                                       "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
                                       f"                          envd_sha256=ENVD_PIN, whole_vm=True{extras})")
@@ -156,13 +207,20 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s
         items = [(exe, PLATFORM + "/checkpoint.pyz", 0o400), (start, PLATFORM + "/start", 0o500),
                  (unit, UNIT, 0o444), (gate, DROP_IN + "/checkpoint.conf", 0o444),
                  (lower, PLATFORM + "/lower.ext4", 0o444)]
+        if kernel_candidate is not None:
+            approved = root / "kernel-build.json"
+            approved.write_bytes(kernel_candidate[0])
+            items.append((approved, PRODUCT_CONFIG + "/kernel-build.json", 0o400))
         for name, expected in MODULES.items():
             source = args.modules / name
             copied = root / name
-            verified_copy(source, copied, {"bytes": source.stat().st_size, "sha256": expected})
+            record = ({"bytes": source.stat().st_size, "sha256": expected}
+                      if kernel_candidate is None else kernel_candidate[1][name])
+            verified_copy(source, copied, record)
             items.append((copied, f"{INSTALL}/{name}", 0o400))
         if args.isolated_gate_a or args.isolated_bc:
-            items.extend(_isolated_gate_a(disk, root, historical=args.isolated_bc))
+            items.extend(_isolated_gate_a(disk, root, historical=args.isolated_bc,
+                                          restore_resources=args.isolated_restore_resources))
         elif args.profile is not None:
             if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
                 raise ValueError("protected workspace profile requires a pinned bounded file")
@@ -233,6 +291,9 @@ def main():
     profile.add_argument("--isolated-gate-a", action="store_true")
     profile.add_argument("--isolated-bc", action="store_true")
     parser.add_argument("--profile-sha256")
+    parser.add_argument("--kernel-candidate-receipt", type=Path)
+    parser.add_argument("--kernel-candidate-receipt-sha256")
+    parser.add_argument("--isolated-restore-resources", action="store_true")
     print(build(parser.parse_args()))
 
 

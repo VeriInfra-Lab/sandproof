@@ -605,7 +605,7 @@ class LinuxCheckpoint:
         return True
 
 
-def probe_workspace_tools(scratch):
+def probe_workspace_tools(scratch, *, require_deltafs=True):
     """Run once at protected startup on the actual checkpoint backing filesystem."""
     if os.uname().machine != "x86_64" or not hasattr(os, "pidfd_open"):
         raise ValueError("unsupported checkpoint guest tools")
@@ -624,14 +624,20 @@ def probe_workspace_tools(scratch):
         path.mkdir(mode=0o700)
     options = (f"lowerdir={base},upperdir={upper},workdir={work},"
                "index=off,metacopy=off,redirect_dir=off")
+    if not require_deltafs:
+        (base / "marker").write_bytes(b"before")
     _mount(libc, "overlay", root, "overlay", options=options)
     try:
         marker = root / "marker"
-        marker.write_bytes(b"before")
-        _delta_checkpoint(root, (base,), next_upper, next_work)
+        if require_deltafs:
+            marker.write_bytes(b"before")
+            _delta_checkpoint(root, (base,), next_upper, next_work)
+        elif marker.read_bytes() != b"before":
+            raise ValueError("stable overlay cannot read the original lower")
         marker.write_bytes(b"after")
-        if (upper / "marker").read_bytes() != b"before" or marker.read_bytes() != b"after":
-            raise ValueError("DeltaFS did not preserve the previous file layer")
+        original = upper if require_deltafs else base
+        if (original / "marker").read_bytes() != b"before" or marker.read_bytes() != b"after":
+            raise ValueError("overlay did not preserve the previous file layer")
     finally:
         _checked(libc.umount2(os.fsencode(root), 0), "unmount DeltaFS probe")
         # Only these scratch directories belong to this probe.

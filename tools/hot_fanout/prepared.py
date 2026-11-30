@@ -1,6 +1,7 @@
 """Entry point for a protected template's cooperative preparation process."""
 
 from contextlib import contextmanager, nullcontext
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -84,7 +85,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
                        prove_continuity, registry=None, initial_checkpoint_id=None,
                        max_capture_history=None, capture_scratch=None, restore_resources=None,
-                       native=None, historical_envd=None):
+                       native=None, historical_envd=None, require_deltafs=True):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -107,7 +108,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
         raise ValueError("workspace checkpoint paths must belong to protected guest startup")
     private_directory(root)
     start_probe, tools_available, probe_worker = _workspace_capability(
-        root / "capability", probe_workspace_tools)
+        root / "capability", partial(probe_workspace_tools, require_deltafs=require_deltafs))
 
     def wait_for_tools():
         # Only historical import waits. The boot identity listener and its old
@@ -190,6 +191,7 @@ def serve_prepared_checkpoint(
     whole_vm=False,
     historical_fork=False,
     historical_envd=None,
+    require_deltafs=True,
 ):
     """Called from the administrator-installed template at its first safe point.
 
@@ -219,7 +221,8 @@ def serve_prepared_checkpoint(
                          default_user=default_user, default_workdir=default_workdir,
                          envd_sha256=envd_sha256)
     context = (nullcontext((None, None, None)) if workspace is None else
-               prepared_workspace(**workspace, native=backend, historical_envd=historical_envd))
+               prepared_workspace(**workspace, native=backend, historical_envd=historical_envd,
+                                  require_deltafs=require_deltafs))
     with context as (checkpoint, start_probe, wait_for_tools):
         if historical_fork and checkpoint is not None:
             from .checkpoint_fork import BranchListeners, HistoricalForkGuest
