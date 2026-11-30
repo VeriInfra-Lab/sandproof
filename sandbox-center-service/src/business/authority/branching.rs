@@ -266,6 +266,17 @@ impl SharedBusinessAuthority {
             .filter_map(|record| {
                 let action = record.next_action()?;
                 let (operation, batch, targets) = record.recorded_plan();
+                // Preparing, activating and failure cleanup use the protected
+                // checkpoint driver. Published branches share the existing release path.
+                if !matches!(&action, BranchControlAction::Release { branch: Some(_) })
+                    && current
+                        .metadata
+                        .checkpoints
+                        .as_ref()
+                        .is_some_and(|ledger| ledger.shares_historical_batch(record))
+                {
+                    return None;
+                }
                 let parent = current
                     .center
                     .lifecycle_session(&operation.owner, &batch.parent)?;
@@ -434,7 +445,10 @@ impl SharedBusinessAuthority {
     }
 }
 
-fn branch_plan(batch: &ResourceId, ports: Vec<u16>) -> Result<Vec<BranchTarget>, DecisionError> {
+pub(super) fn branch_plan(
+    batch: &ResourceId,
+    ports: Vec<u16>,
+) -> Result<Vec<BranchTarget>, DecisionError> {
     ports
         .into_iter()
         .enumerate()
@@ -572,7 +586,7 @@ pub(super) fn live_incarnation(
     }
 }
 
-fn map_error(error: BatchError) -> DecisionError {
+pub(super) fn map_error(error: BatchError) -> DecisionError {
     match error {
         BatchError::Capacity => DecisionError::Capacity,
         BatchError::InvalidTargets => DecisionError::Invalid,

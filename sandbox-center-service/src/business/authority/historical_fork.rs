@@ -1,0 +1,368 @@
+//! Bind historical material and existing lifecycle and branch reservations in one CAS.
+use super::{
+    Envelope, SharedBusinessAuthority,
+    branching::{branch_plan, live_incarnation, map_error},
+    checkpoint::{build_plan, key},
+    to_authority,
+};
+use crate::{
+    application::authority_error,
+    checkpoint::{
+        Allocation, CheckpointPlan, CheckpointReceipt, HistoricalAllocation, HostDisposition,
+    },
+    historical_fork::{
+        AdmissionDecision, ForkAdmission, ForkEnvironment, ForkExecution, ForkPlacement,
+        ForkRequest, OriginalParent, ParentHolds, PublishedSource, can_reclaim_parent, plan_fork,
+    },
+};
+use sandproof_api::PortError;
+use sandproof_center_core::{DecisionError, LifecycleSubmission, SessionPhase};
+use sandproof_controller_service::application::branching::{
+    BranchStartFailure, BranchTarget, PublicBranchBatchRequest,
+};
+use sandproof_protocol::{
+    ResourceId, TenantId,
+    checkpoint::{Acceptance, Action, Failure, ForkSource, Request, TargetExecution, TargetId},
+    internal::NodeIdentity,
+    lifecycle::{CreateParameters, LifecycleOperation},
+};
+
+/// Only a protected provisioner supplies the VM shape, template and trust
+/// domain. The public checkpoint request has no fields for these inputs.
+pub struct HistoricalForkProvision {
+    pub batch: ResourceId,
+    pub trust_domain: ResourceId,
+    pub cold_create: Option<CreateParameters>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoricalForkObservation {
+    Prepared(Vec<BranchTarget>),
+    Activated(Vec<BranchTarget>),
+    Failed {
+        ordinal: usize,
+        reason: BranchStartFailure,
+    },
+    Cleaned,
+}
+
+impl SharedBusinessAuthority {
+    /// Accept a historical fork and persist B's read hold, N original relay
+    /// reservations and (if offline) the original lifecycle Create atomically.
+    ///
+    /// # Errors
+    /// Unknown Redis, a foreign/ineligible carrier, unavailable material or
+    /// exhausted budget cannot authorize any new allocation.
+    #[allow(clippy::too_many_lines, reason = "one authority transaction for source, carrier and batch")]
+    pub fn accept_historical_fork(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        provision: &HistoricalForkProvision,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let Action::Fork {
+            source: ForkSource::Checkpoint { checkpoint },
+            count,
+        } = &request.action
+        else {
+            return Err(PortError::Invalid);
+        };
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority.decide(|current| {
+            let operation = key(current, owner, request.window, request.sequence);
+            let ledger = current.metadata.checkpoints.as_ref().ok_or(DecisionError::NotFound)?;
+            if let Some(original) = ledger.find(&operation) {
+                if original.plan().request != *request || original.plan().historical.is_none() {
+                    return Err(DecisionError::Conflict.into());
+                }
+                if original.view(now_ms).is_none() {
+                    return Err(DecisionError::NotFound.into());
+                }
+                return Ok((current.clone(), Acceptance { operation }));
+            }
+            if current.center.has_lifecycle_key(&operation) || current.metadata.has_training_key(&operation) {
+                return Err(DecisionError::Conflict.into());
+            }
+            if current.center.public_request_window(owner)? != Some(request.window) {
+                return Err(DecisionError::Stale.into());
+            }
+            let (saved, manifest, adoption, node) =
+                ledger.checkpoint(owner, checkpoint, now_ms).ok_or(DecisionError::NotFound)?;
+            if !current.center.node_is_reachable(node, now_ms) {
+                return Err(DecisionError::Unavailable.into());
+            }
+            if *adoption.as_bytes() == [0; 32] {
+                return Err(DecisionError::Conflict.into());
+            }
+            let mut next = current.clone();
+            let environment = ForkEnvironment {
+                owner: owner.clone(),
+                node: node.clone(),
+                template_revision: saved.template_revision.clone(),
+                trust_domain: provision.trust_domain.clone(),
+            };
+            let original = current.center.lifecycle_session(owner, &saved.captured.session);
+            let (parent, placed, managed_create, version) = match original.map(sandproof_center_core::Sandbox::phase) {
+                Some(SessionPhase::Running | SessionPhase::Renewing) => {
+                    let original = original.ok_or(DecisionError::NotFound)?;
+                    let origin = original.current_execution_origin().ok_or(DecisionError::Conflict)?;
+                    let initial = original.operations().first().ok_or(DecisionError::Conflict)?.intent();
+                    if &origin.request.binding.node != node
+                        || !matches!(&initial.request.operation, LifecycleOperation::Create { create, .. }
+                            if create.template_revision == saved.template_revision)
+                    {
+                        return Err(DecisionError::Conflict.into());
+                    }
+                    let incarnation = live_incarnation(current, owner, &saved.captured.session, now_ms, None)
+                        .map_err(to_authority)?;
+                    let placed = ForkExecution {
+                        session: saved.captured.session.clone(),
+                        incarnation,
+                        environment: environment.clone(),
+                    };
+                    (OriginalParent::Running(placed.clone()), placed, None, original.current_version().ok_or(DecisionError::Conflict)?)
+                }
+                phase @ (Some(SessionPhase::Unloaded | SessionPhase::Cleaned) | None) => {
+                    // Session IDs are allocated monotonically and never reused.
+                    // A published B proves a retired capture session once existed.
+                    let parameters = provision.cold_create.as_ref().ok_or(DecisionError::Unavailable)?;
+                    if parameters.template_revision != saved.template_revision {
+                        return Err(DecisionError::Conflict.into());
+                    }
+                    current.metadata.artifact_binding(&parameters.template_revision, &parameters.template_digest)
+                        .map_err(to_authority)?;
+                    let create_key = current.center.next_sdk_operation_key(owner)?;
+                    let submission = LifecycleSubmission::Create { key: create_key.clone(), parameters: parameters.clone() };
+                    let (center, accepted) = current.center.accept_lifecycle_on_node(owner, &submission, node, now_ms)?;
+                    let LifecycleOperation::Create { target_incarnation, .. } = accepted.request.operation else {
+                        return Err(DecisionError::Conflict.into());
+                    };
+                    next = next.with_center(center);
+                    let placed = ForkExecution {
+                        session: accepted.request.binding.session,
+                        incarnation: target_incarnation,
+                        environment: environment.clone(),
+                    };
+                    let parent = if phase == Some(SessionPhase::Unloaded) {
+                        OriginalParent::Paused
+                    } else {
+                        OriginalParent::Destroyed
+                    };
+                    (parent, placed, Some(create_key), accepted.accepted_version)
+                }
+                _ => return Err(DecisionError::Conflict.into()),
+            };
+            let branches = next.metadata.branch_batches.as_ref().ok_or(DecisionError::Unavailable)?;
+            if !branches.templates().contains(&saved.template_revision) {
+                return Err(DecisionError::Conflict.into());
+            }
+            let ports = branches.available_ports(&placed.session, usize::from(count.get())).map_err(map_error)?;
+            let targets = branch_plan(&provision.batch, ports)?;
+            let checkpoint = checkpoint.as_str().try_into().map_err(|_| DecisionError::Invalid)?;
+            let fork_request = ForkRequest { checkpoint, count: *count };
+            let AdmissionDecision::Reserve(batch) = plan_fork(&operation, &fork_request, None, || Ok(ForkAdmission {
+                source: PublishedSource {
+                    checkpoint: fork_request.checkpoint.clone(),
+                    material_digest: manifest,
+                    original_session: saved.captured.session.clone(),
+                    environment,
+                },
+                original_parent: parent,
+                placement: ForkPlacement {
+                    execution: placed.clone(),
+                    batch: provision.batch.clone(),
+                    targets: targets.clone(),
+                },
+                available_branches: targets.len(),
+                available_managed_vms: usize::from(managed_create.is_some()),
+            })).map_err(|_| DecisionError::Conflict)? else {
+                return Err(DecisionError::Conflict.into());
+            };
+            let allocation = Allocation::Fork {
+                branches: targets.iter().map(|target| TargetExecution {
+                    target: TargetId::Branch { branch: target.sandbox.clone() },
+                    session: placed.session.clone(),
+                    incarnation: placed.incarnation,
+                    generation: std::num::NonZeroU64::MIN,
+                }).collect(),
+            };
+            let mut plan = build_plan(current, operation.clone(), request, allocation, now_ms)
+                .map_err(to_authority)?;
+            let identity = batch.batch_identity();
+            plan.historical = Some(HistoricalAllocation { batch: *batch, managed_create });
+            next.metadata.branch_batches.as_mut().ok_or(DecisionError::Unavailable)?
+                .start(operation.clone(), identity, PublicBranchBatchRequest {
+                    window: operation.window,
+                    sequence: operation.sequence,
+                    expected_version: version,
+                    checkpoint: fork_request.checkpoint,
+                    count: *count,
+                }, targets).map_err(map_error)?;
+            next.metadata.checkpoints.as_mut().ok_or(DecisionError::Unavailable)?
+                .reserve(&next.center, plan, now_ms)?;
+            Ok((next, Acceptance { operation }))
+        }).map_err(authority_error)
+    }
+
+    /// Commit an exact protected host result and the original SDK batch
+    /// publication or cleanup in one CAS. A transport loss is no observation.
+    ///
+    /// # Errors
+    /// Stale identity, a partial target set or a late activation cannot publish.
+    pub fn observe_historical_fork(
+        &self,
+        host: &NodeIdentity,
+        plan: &CheckpointPlan,
+        observation: &HistoricalForkObservation,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let history = plan.historical.as_ref().ok_or(PortError::Invalid)?;
+        if host != &plan.host {
+            return Err(PortError::Conflict);
+        }
+        let operation = &plan.operation;
+        let identity = history.batch.batch_identity();
+        let targets = &history.batch.placement().targets;
+        let disposition = match observation {
+            HistoricalForkObservation::Prepared(observed)
+            | HistoricalForkObservation::Activated(observed) => {
+                if observed != targets {
+                    return Err(PortError::Conflict);
+                }
+                if matches!(observation, HistoricalForkObservation::Prepared(_)) {
+                    HostDisposition::Prepared {}
+                } else {
+                    HostDisposition::Activated {}
+                }
+            }
+            HistoricalForkObservation::Failed { ordinal, .. } if *ordinal < targets.len() => {
+                HostDisposition::CleaningUp {}
+            }
+            HistoricalForkObservation::Failed { .. } => return Err(PortError::Invalid),
+            HistoricalForkObservation::Cleaned => HostDisposition::Cleaned {
+                reason: Failure::ForkFailed,
+            },
+        };
+        let receipt = CheckpointReceipt {
+            plan: plan.clone(),
+            disposition,
+        };
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                let ledger = current
+                    .metadata
+                    .checkpoints
+                    .as_ref()
+                    .ok_or(DecisionError::NotFound)?;
+                let record = ledger.find(operation).ok_or(DecisionError::NotFound)?;
+                if record.is_duplicate(&receipt)? {
+                    return Ok((current.clone(), ()));
+                }
+                if matches!(
+                    observation,
+                    HistoricalForkObservation::Prepared(_)
+                        | HistoricalForkObservation::Activated(_)
+                ) {
+                    let actual =
+                        live_incarnation(current, &operation.owner, &identity.parent, now_ms, None)
+                            .map_err(to_authority)?;
+                    if actual != identity.incarnation {
+                        return Err(DecisionError::Conflict.into());
+                    }
+                }
+                let mut next = current.clone();
+                let batch = next
+                    .metadata
+                    .branch_batches
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(operation))
+                    .ok_or(DecisionError::NotFound)?;
+                let (_, binding, planned_targets) = batch.recorded_plan();
+                if binding != &identity || planned_targets != targets {
+                    return Err(DecisionError::Conflict.into());
+                }
+                match observation {
+                    HistoricalForkObservation::Prepared(_) => {}
+                    HistoricalForkObservation::Activated(_) => {
+                        batch.publish(&identity, targets).map_err(map_error)?
+                    }
+                    HistoricalForkObservation::Failed { reason, .. } => {
+                        batch.begin_cleanup(*reason)
+                    }
+                    HistoricalForkObservation::Cleaned => {
+                        batch.confirm_cleanup(&identity).map_err(map_error)?
+                    }
+                }
+                let expires = now_ms
+                    .checked_add(ledger.config().0.result_retention_ms)
+                    .ok_or(DecisionError::Invalid)?;
+                next.metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(operation))
+                    .ok_or(DecisionError::NotFound)?
+                    .observe(&receipt, expires);
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
+    }
+    /// Queue at most one original Destroy per control round. Only a carrier
+    /// allocated by this fork may be reclaimed, after its holds are gone.
+    ///
+    /// # Errors
+    /// Unknown storage or mismatched original ownership cannot queue Destroy.
+    pub fn reclaim_idle_historical_parent(&self) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let snapshot = authority.snapshot_envelope().map_err(authority_error)?;
+        if reclaim_candidate(&snapshot).is_none() {
+            return Ok(());
+        }
+        authority
+            .decide(|current| {
+                let Some((owner, session, version)) = reclaim_candidate(current) else {
+                    return Ok((current.clone(), ()));
+                };
+                let submission = LifecycleSubmission::Destroy {
+                    key: current.center.next_sdk_operation_key(owner)?,
+                    session: session.clone(),
+                    expected_version: version,
+                };
+                let (center, _) = current.center.accept_lifecycle(owner, &submission, 0)?;
+                Ok((current.with_center(center), ()))
+            })
+            .map_err(authority_error)
+    }
+}
+
+fn reclaim_candidate(
+    current: &Envelope,
+) -> Option<(&TenantId, &sandproof_protocol::lifecycle::SessionId, u64)> {
+    let checkpoints = current.metadata.checkpoints.as_ref()?;
+    let batches = current.metadata.branch_batches.as_ref()?;
+    checkpoints.managed_parents().find_map(|history| {
+        let execution = &history.batch.placement().execution;
+        let owner = &execution.environment.owner;
+        let carrier = current.center.lifecycle_session(owner, &execution.session)?;
+        let original = carrier.operations().first()?.intent();
+        let current_origin = carrier.current_execution_origin()?;
+        if carrier.terminating()
+            || history.managed_create.as_ref() != Some(&original.request.binding.key)
+            || current_origin != original
+            || !matches!(&original.request.operation, LifecycleOperation::Create { target_incarnation, .. }
+                if *target_incarnation == execution.incarnation)
+        {
+            return None;
+        }
+        let holds = ParentHolds {
+            reserved_branches: usize::from(batches.blocks_parent_unload(&execution.session)),
+            unresolved_operations: usize::from(checkpoints.blocks_session(owner, &execution.session)),
+            required_references: 0,
+        };
+        can_reclaim_parent(&history.batch, history.batch.operation(), execution, holds)
+            .then_some((owner, &execution.session, carrier.current_version()?))
+    })
+}

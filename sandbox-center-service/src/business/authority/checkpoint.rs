@@ -68,6 +68,15 @@ impl SharedBusinessAuthority {
         {
             return Err(authority_error(DecisionError::Stale.into()));
         }
+        if matches!(
+            &request.action,
+            Action::Fork {
+                source: sandproof_protocol::checkpoint::ForkSource::Checkpoint { .. },
+                ..
+            }
+        ) {
+            return Err(PortError::Invalid);
+        }
         let plan = build_plan(&current, operation.clone(), request, allocation, now_ms)?;
         authority
             .decide(|confirmed| {
@@ -216,19 +225,55 @@ impl SharedBusinessAuthority {
         &self,
         operation: &OperationKey,
     ) -> Result<CheckpointPlan, PortError> {
+        self.claim_checkpoint_dispatch_using(operation, None)
+    }
+
+    /// # Errors
+    /// Historical preparation requires a confirmed current carrier on the
+    /// original material host. Its Create can still be pending.
+    pub fn claim_historical_fork_dispatch(
+        &self,
+        operation: &OperationKey,
+        now_ms: u64,
+    ) -> Result<CheckpointPlan, PortError> {
+        self.claim_checkpoint_dispatch_using(operation, Some(now_ms))
+    }
+
+    fn claim_checkpoint_dispatch_using(
+        &self,
+        operation: &OperationKey,
+        now_ms: Option<u64>,
+    ) -> Result<CheckpointPlan, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let plan = next
+                let record = next
                     .metadata
                     .checkpoints
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(operation))
-                    .ok_or(DecisionError::NotFound)?
-                    .claim()?;
-                Ok((next, plan))
+                    .ok_or(DecisionError::NotFound)?;
+                match (&record.plan().historical, now_ms) {
+                    (Some(history), Some(now_ms)) => {
+                        let carrier = &history.batch.placement().execution;
+                        let current_incarnation = live_incarnation(
+                            current,
+                            &operation.owner,
+                            &carrier.session,
+                            now_ms,
+                            None,
+                        )
+                        .map_err(to_authority)?;
+                        if current_incarnation != carrier.incarnation {
+                            return Err(DecisionError::Conflict.into());
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return Err(DecisionError::Invalid.into()),
+                }
+                Ok((next, record.claim()?))
             })
             .map_err(authority_error)
     }
@@ -312,6 +357,9 @@ impl SharedBusinessAuthority {
         let record = ledger
             .find(&receipt.plan.operation)
             .ok_or(PortError::NotFound)?;
+        if record.plan().historical.is_some() {
+            return Err(PortError::Conflict);
+        }
         if record
             .is_duplicate(receipt)
             .map_err(|error| authority_error(error.into()))?
@@ -376,16 +424,21 @@ impl SharedBusinessAuthority {
         owner: &TenantId,
         checkpoint: &CheckpointId,
     ) -> Result<bool, PortError> {
-        Ok(self
-            .snapshot()?
-            .metadata
-            .checkpoints
-            .as_ref()
-            .is_some_and(|ledger| ledger.find_checkpoint_reader(owner, checkpoint)))
+        let current = self.snapshot()?;
+        Ok(current.metadata.checkpoints.as_ref().is_some_and(|ledger| {
+            ledger.find_checkpoint_reader(owner, checkpoint, |operation| {
+                current
+                    .metadata
+                    .branch_batches
+                    .as_ref()
+                    .and_then(|batches| batches.find(operation))
+                    .is_some_and(|batch| batch.reserved() != 0)
+            })
+        }))
     }
 }
 
-fn key(
+pub(super) fn key(
     current: &Envelope,
     owner: &TenantId,
     window: RequestWindowId,
@@ -399,7 +452,7 @@ fn key(
     }
 }
 
-fn build_plan(
+pub(super) fn build_plan(
     current: &Envelope,
     operation: OperationKey,
     request: &Request,
@@ -483,6 +536,7 @@ fn build_plan(
         input_manifest: captured.as_ref().map(|(_, manifest, _, _)| *manifest),
         input_adoption: captured.map(|(_, _, adoption, _)| adoption),
         checkpoint_expires_at_ms,
+        historical: None,
     })
 }
 

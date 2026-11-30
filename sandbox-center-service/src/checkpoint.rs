@@ -2,6 +2,7 @@
 //! Values passed to host adapters are data. Only the authority can publish a
 //! result, and only an authenticated original host can supply durable evidence.
 
+use crate::historical_fork::HistoricalForkPlan;
 use sandproof_center_core::{CenterState, DecisionError};
 use sandproof_protocol::{
     ResourceId, TenantId,
@@ -72,6 +73,16 @@ pub struct CheckpointPlan {
     pub input_manifest: Option<ContentDigest>,
     pub input_adoption: Option<ContentDigest>,
     pub checkpoint_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical: Option<HistoricalAllocation>,
+}
+
+/// The batch and its original carrier ownership reserved in the same envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalAllocation {
+    pub batch: HistoricalForkPlan,
+    pub managed_create: Option<OperationKey>,
 }
 
 /// A trusted receiver must report committed `SQLite` facts. Unknown transport
@@ -200,6 +211,36 @@ pub(crate) fn source(action: &Action) -> Option<&CheckpointId> {
 
 impl CheckpointPlan {
     pub(super) fn valid(&self) -> bool {
+        if let Some(history) = &self.historical {
+            let plan = &history.batch;
+            let placement = plan.placement();
+            let source = plan.source();
+            if plan.operation() != &self.operation
+                || placement.execution.environment.node != self.host
+                || source.environment.template_revision != self.template_revision
+                || self.input_manifest != Some(source.material_digest)
+                || self
+                    .input_adoption
+                    .is_none_or(|digest| *digest.as_bytes() == [0; 32])
+                || plan.managed_parent() != history.managed_create.is_some()
+                || history.managed_create.as_ref().is_some_and(|create| {
+                    create == &self.operation
+                        || create.owner != self.operation.owner
+                        || create.deployment != self.operation.deployment
+                })
+                || !matches!(&self.request.action, Action::Fork {
+                    source: ForkSource::Checkpoint { checkpoint }, ..
+                } if checkpoint.as_str() == source.checkpoint.as_str())
+                || !matches!(&self.allocation, Allocation::Fork { branches } if
+                    branches.len() == placement.targets.len()
+                        && branches.iter().zip(&placement.targets).all(|(branch, target)|
+                            branch.session == placement.execution.session
+                                && branch.incarnation == placement.execution.incarnation
+                                && matches!(&branch.target, TargetId::Branch { branch } if branch == &target.sandbox)))
+            {
+                return false;
+            }
+        }
         if self.operation.deployment != self.host.deployment_id
             || self.operation.window != self.request.window
             || self.operation.sequence != self.request.sequence
@@ -437,6 +478,7 @@ impl Record {
                 _ => Err(DecisionError::Conflict),
             },
             Progress::Decided {} => match receipt.disposition {
+                HostDisposition::CleaningUp {} if self.plan.historical.is_some() => Ok(false),
                 HostDisposition::Prepared {} => Ok(true),
                 HostDisposition::Activated {} => Ok(false),
                 _ => Err(DecisionError::Conflict),
@@ -601,11 +643,18 @@ impl CheckpointLedger {
             .collect()
     }
 
-    pub(crate) fn find_checkpoint_reader(&self, owner: &TenantId, id: &CheckpointId) -> bool {
+    pub(crate) fn find_checkpoint_reader(
+        &self,
+        owner: &TenantId,
+        id: &CheckpointId,
+        holds_published_branches: impl Fn(&OperationKey) -> bool,
+    ) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner
-                && !row.settled()
                 && source(&row.plan.request.action) == Some(id)
+                && (!row.settled()
+                    || (row.plan.historical.is_some()
+                        && holds_published_branches(&row.plan.operation)))
         })
     }
 
@@ -629,12 +678,40 @@ impl CheckpointLedger {
             .unwrap_or(1)
     }
 
+    pub(crate) fn shares_historical_batch(
+        &self,
+        batch: &crate::branch_batch::BranchBatchRecord,
+    ) -> bool {
+        let (operation, identity, targets) = batch.recorded_plan();
+        self.find(operation).is_some_and(|record| {
+            record.plan.historical.as_ref().is_some_and(|history| {
+                history.batch.batch_identity() == *identity
+                    && history.batch.placement().targets == targets
+            })
+        })
+    }
+
+    pub(crate) fn managed_parents(&self) -> impl Iterator<Item = &HistoricalAllocation> {
+        self.records
+            .iter()
+            .filter_map(|row| row.plan.historical.as_ref())
+            .filter(|history| history.managed_create.is_some())
+    }
+
     pub(crate) fn blocks_session(&self, owner: &TenantId, session: &SessionId) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner
                 && !row.settled()
                 && target(&row.plan.request.action)
                     .is_some_and(|exec| exec.execution.session == *session)
+        }) || self.records.iter().any(|row| {
+            row.plan.operation.owner == *owner
+                && !row.settled()
+                && row
+                    .plan
+                    .historical
+                    .as_ref()
+                    .is_some_and(|history| history.batch.placement().execution.session == *session)
         })
     }
 
@@ -700,6 +777,15 @@ impl CheckpointLedger {
     ) -> Result<(), DecisionError> {
         self.records.retain(|row| {
             !row.cleaned()
+                || row.plan.historical.as_ref().is_some_and(|history| {
+                    history.managed_create.is_some()
+                        && center
+                            .lifecycle_session(
+                                &row.plan.operation.owner,
+                                &history.batch.placement().execution.session,
+                            )
+                            .is_some_and(|record| !record.released())
+                })
                 || (row.recovery_selection() == Some(RecoverySelection::TargetEnded)
                     && target(&row.plan.request.action).is_some_and(|target| {
                         center

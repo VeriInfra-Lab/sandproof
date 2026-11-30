@@ -24,6 +24,8 @@ use sandproof_protocol::{ResourceId, SandboxId, TenantId, internal::NodeIdentity
 use std::sync::{Arc, Mutex};
 mod branching;
 mod checkpoint;
+mod historical_fork;
+pub use historical_fork::{HistoricalForkObservation, HistoricalForkProvision};
 mod lifecycle;
 
 type Envelope = BusinessEnvelope<RegistryMetadata>;
