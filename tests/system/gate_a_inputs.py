@@ -3,6 +3,7 @@ import argparse
 import copy
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -33,7 +34,35 @@ def read_original(path, digest, upper=65536):
     return original_json(private_path(path), upper, expected_sha256=digest)
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False):
+def operator_seed(seed, *, namespace, uid, project_id, hard_bytes, hard_inodes, cgroup_parent=None):
+    """Use the approved original seed and apply this trial's exact project and native identity."""
+    seed = copy.deepcopy(seed)
+    [row] = seed['capture_profile']['hosts']
+    project = row['material_project']
+    need(1000 <= uid < 2**32 - 2 and 0 < project_id < 2**32
+         and 0 < hard_bytes < 2**63 and hard_bytes % 1024 == 0
+         and project['hard_inodes'] <= hard_inodes < 2**63,
+         'valid fresh UID, XFS project and hard limits required')
+    project.update(project_id=project_id, hard_bytes=hard_bytes, hard_inodes=hard_inodes)
+    seed['native'].update(namespace=namespace, uid_base=uid)
+    if cgroup_parent is not None:
+        seed['native']['host_resources']['cgroup_parent'] = cgroup_parent
+    return seed
+
+
+def retained_artifact_length(artifact):
+    """Observe only the sealed source for preflight; runtime still requires its root projection."""
+    path = Path(artifact['path'])
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        need(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
+             and not info.st_mode & 0o222 and os.path.samestat(info, path.lstat()),
+             'original retained donor path must be sealed during preflight')
+        return info.st_size
+
+
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, planning_backing=None):
     need(not gate_b or cold_fork, 'Gate B requires the same-deployment cold Fork slice')
     slots = 2 if gate_b else 1
     data = directory / 'data'
@@ -57,8 +86,9 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
          and all(type(value) is int and value > 0 for value in request.values()),
          'fresh original settings seed and explicit request deadlines required')
     for artifact in (kernel, disk):
-        need(trusted_path(Path(artifact['path'])).stat().st_size == artifact['size_bytes'],
-             'original donor artifact length changed')
+        observed = (trusted_path(Path(artifact['path'])).stat().st_size if planning_backing is None
+                    else retained_artifact_length(artifact))
+        need(observed == artifact['size_bytes'], 'original donor artifact length changed')
     asset_bytes = kernel['size_bytes'] + disk['size_bytes']
     need(asset_bytes <= registry['max_artifact_bytes_global'],
          'single new donor exceeds the approved original physical registry ceiling')
@@ -94,7 +124,8 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                   redis=common/'redis', logs=run/'control-logs', host_controls=[run/'control'])
     peaks = service_declarations(layout, ids, binary_paths, asset_bytes, redis, None, captures)
     profile = profile_declaration([native], [catalog], layout, registry=registry, service_peaks=peaks,
-                                  activation_ceiling_bytes=seed['activation_ceiling_bytes'], physical_inodes=8192)
+                                  activation_ceiling_bytes=seed['activation_ceiling_bytes'],
+                                  physical_inodes=None if gate_b else 8192, derive_physical_inodes=gate_b)
     project = original_project(profile, captures, data)
     need(project['hard_bytes'] >= project_floor, 'project does not cover the original overlap plus the Save store')
     fixture = dict(native=native, catalog=catalog, registry=registry,
@@ -105,12 +136,24 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                 limits=dict(max_operations=4, max_storage_bytes_per_owner=STORE_BYTES,
                             max_executions_per_owner=3 if gate_b else 1, default_retention_ms=600000,
                             max_retention_ms=1200000, result_retention_ms=600000))
-    observed = plan(profile, directory, image_bytes=None, host_reserve_bytes=host_reserve)
-    summary = dict(project=project, capture_overlap_floor_bytes=overlap,
+    observed = plan(profile, directory if planning_backing is None else planning_backing,
+                    image_bytes=None, host_reserve_bytes=host_reserve)
+    summary = dict(project=project, physical_inodes=profile['filesystem_overhead_inodes'],
+                   capture_overlap_floor_bytes=overlap,
                    project_size_floor_bytes=project_floor, activation=activation_budget(profile),
                    storage=observed, run_root=str(run))
     return dict(fixture=fixture, physical_profile=profile, capture_settings=captures,
                 save_profile=save, build_summary=summary)
+
+
+def capacity_contract(summary):
+    """Path-independent preflight facts that must match the projected deployment."""
+    return dict(project=summary['project'], physical_inodes=summary['physical_inodes'],
+                required_inodes=summary['activation']['required_inodes'],
+                required_bytes=summary['activation']['required_bytes'],
+                capture_overlap_floor_bytes=summary['capture_overlap_floor_bytes'],
+                project_size_floor_bytes=summary['project_size_floor_bytes'],
+                image_bytes=summary['storage']['image_bytes'])
 
 
 def main():
