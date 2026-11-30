@@ -263,7 +263,7 @@ impl RestoreGuestTransport for &sandproof_node::NativeBranchControl {
         material: &mut CheckpointReadMaterial,
     ) -> Result<Vec<u8>, JournalError> {
         let mut stream = self
-            .open_checkpoint_material(request, std::time::Duration::from_secs(60))
+            .open_checkpoint_material(request, std::time::Duration::from_mins(1))
             .map_err(|_| JournalError::UnresolvedAction)?;
         super::write_guest_import(material, &mut stream)?;
         Ok(stream.reply()?)

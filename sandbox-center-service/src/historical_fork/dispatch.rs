@@ -93,14 +93,14 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let Some(reply) = host.drive_fork(&plan, work)? else {
             return Ok(());
         };
-        settle_reply(&authority, &plan, reply, self.now()?)
+        settle_reply(&authority, &plan, &reply, self.now()?)
     }
 }
 
 fn settle_reply(
     authority: &SharedBusinessAuthority,
     plan: &CheckpointPlan,
-    reply: HistoricalHostReceipt,
+    reply: &HistoricalHostReceipt,
     now: u64,
 ) -> Result<(), PortError> {
     if reply.original != *plan {
@@ -141,6 +141,10 @@ fn read_intent(
 }
 
 impl HistoricalForkHost for RegisteredHosts {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "bind each registered action to its exact reply and ordered center evidence"
+    )]
     fn drive_fork(
         &self,
         original: &CheckpointPlan,
