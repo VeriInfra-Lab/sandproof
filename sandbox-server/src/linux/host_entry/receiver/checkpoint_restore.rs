@@ -127,12 +127,24 @@ impl RegisteredHost {
             .await
             .map_err(restore_receive_error)?
             .ok_or(ReceiveError::Unavailable)?;
-        // Expected guest operation only. The Drained guard below checks the
-        // actual original SQLite reservation/fence and native relay census.
-        let freeze = confirmed_position(
-            confirmed_position(progress, RecoveryAction::VerifyAndReserve)?,
-            RecoveryAction::CloseRoutes,
-        )?;
+        let close = confirmed_position(progress, RecoveryAction::VerifyAndReserve)?;
+        let initial = action == CheckpointPreparationAction::Prepare;
+        if initial {
+            self.checkpoint_restore_close_ingress(
+                context.clone(),
+                root.clone(),
+                original.clone(),
+                close.clone(),
+                source,
+                false,
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        }
+        // Observations never establish the first fence or send Freeze. The
+        // drained ingress guard independently checks the exact durable host
+        // reservation, gate, and relay census on both paths.
+        let freeze = confirmed_position(close, RecoveryAction::CloseRoutes)?;
         let frozen = self
             .checkpoint_restore_effect(
                 context.clone(),
@@ -140,7 +152,7 @@ impl RegisteredHost {
                 original.clone(),
                 freeze.clone(),
                 source,
-                true,
+                !initial,
             )
             .await
             .map_err(restore_receive_error)?;
@@ -229,7 +241,6 @@ impl RegisteredHost {
 
     /// Reserve coexistence and close only the original ingress. A busy drain
     /// can be observed later under the same key before issuing the first freeze.
-    #[expect(dead_code, reason = "called by the dedicated restore phase driver")]
     pub(crate) async fn checkpoint_restore_close_ingress(
         &self,
         context: AuthenticatedCenterContext,
