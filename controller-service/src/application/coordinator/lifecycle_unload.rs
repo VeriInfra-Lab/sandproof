@@ -46,21 +46,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
         roster: Option<&crate::application::branching::BranchSnapshot>,
     ) -> Result<bool, ApplicationError> {
-        let (context, saved_roster) = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            let context = inner
-                .journal
-                .recorded_lifecycle_context(intent, node)
-                .map_err(map_journal)?;
-            let saved_roster = inner
-                .journal
-                .recorded_branch_roster(intent, &context)
-                .map_err(map_journal)?;
-            (context, saved_roster)
-        };
-        if roster.is_some() && roster != saved_roster.as_ref() {
-            return Err(ApplicationError::OutcomeUnknown);
-        }
+        let (context, saved_roster) = self.unload_drive_context(intent, node, roster)?;
         let roster = saved_roster.as_ref();
         let Some(_session) = self.acquire_lifecycle_session(intent, &context)? else {
             return Ok(false);
@@ -156,6 +142,36 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .ok_or(ApplicationError::OutcomeUnknown)?
             .sandbox;
         self.advance_current_workflow(sandbox)
+    }
+
+    fn unload_drive_context(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        node: &NodeIdentity,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+    ) -> Result<
+        (
+            AuthenticatedCenterContext,
+            Option<crate::application::branching::BranchSnapshot>,
+        ),
+        ApplicationError,
+    > {
+        let (context, saved_roster) = {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let context = inner
+                .journal
+                .recorded_lifecycle_context(intent, node)
+                .map_err(map_journal)?;
+            let saved_roster = inner
+                .journal
+                .recorded_branch_roster(intent, &context)
+                .map_err(map_journal)?;
+            (context, saved_roster)
+        };
+        if roster.is_some() && roster != saved_roster.as_ref() {
+            return Err(ApplicationError::OutcomeUnknown);
+        }
+        Ok((context, saved_roster))
     }
 
     fn observe_or_dispatch_branch_freeze(

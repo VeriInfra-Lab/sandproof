@@ -256,6 +256,24 @@ impl RestoreContext<'_> {
     }
 }
 
+fn bind_restored_listener(
+    context: &RestoreContext<'_>,
+    process: &sandbox_runtime::RuntimeProcessIdentity,
+    listener: &ListenerBinding,
+) -> NodeResult<()> {
+    let exchange = |request: &[u8]| {
+        context
+            .runtime
+            .bind_checkpoint_control(&context.name, process, request)
+            .map_err(Into::into)
+    };
+    listener.bind(exchange)?;
+    if let Some(plan) = context.work.branch_install() {
+        listener.branch_install(plan, false, exchange)?;
+    }
+    Ok(())
+}
+
 impl LinuxWorker {
     pub(crate) fn observe_restore_exit(
         &self,
@@ -569,24 +587,7 @@ impl LinuxWorker {
                 || {
                     self.initialize_guest_authorization(&context.name, &secret)?;
                     if let Some(listener) = &listener {
-                        listener.bind(|request| {
-                            context
-                                .runtime
-                                .bind_checkpoint_control(&context.name, &before.process, request)
-                                .map_err(Into::into)
-                        })?;
-                        if let Some(plan) = branch_install {
-                            listener.branch_install(plan, false, |request| {
-                                context
-                                    .runtime
-                                    .bind_checkpoint_control(
-                                        &context.name,
-                                        &before.process,
-                                        request,
-                                    )
-                                    .map_err(Into::into)
-                            })?;
-                        }
+                        bind_restored_listener(context, &before.process, listener)?;
                     }
                     Ok(())
                 },

@@ -432,6 +432,35 @@ fn install_original_resume(
     Ok(())
 }
 
+fn confirmed_branch_install(
+    source: &SourceWorkRecord,
+    intent: &AcceptedLifecycleIntent,
+    permit: Option<&BranchResumePermit>,
+) -> Result<Option<Box<BranchInstallPlan>>, JournalError> {
+    Ok(match (source.branch_freeze(), permit) {
+        (None, None) => None,
+        (Some(freeze), Some(permit)) => {
+            if permit.selection.retained.len() > freeze.request().members.len()
+                || permit.selection.discard.len() > freeze.request().members.len()
+            {
+                return Err(JournalError::Conflict);
+            }
+            let tokens = permit
+                .selection
+                .retained
+                .iter()
+                .map(|_| crate::controller::branching::mint_token())
+                .collect::<Result<Vec<_>, _>>()?;
+            let plan = BranchInstallPlan::new(permit.clone(), tokens);
+            if !plan.matches_freeze(source.work.request(), freeze, intent)? {
+                return Err(JournalError::Conflict);
+            }
+            Some(Box::new(plan))
+        }
+        _ => return Err(JournalError::UnresolvedAction),
+    })
+}
+
 impl ControllerJournal {
     pub(crate) fn lifecycle_branch_install_result(
         &mut self,
@@ -622,29 +651,7 @@ impl ControllerJournal {
             manifest_digest,
             now_ms,
         )?;
-        let source = &sources.records[index];
-        let install = match (source.branch_freeze(), permit) {
-            (None, None) => None,
-            (Some(freeze), Some(permit)) => {
-                if permit.selection.retained.len() > freeze.request().members.len()
-                    || permit.selection.discard.len() > freeze.request().members.len()
-                {
-                    return Err(JournalError::Conflict);
-                }
-                let tokens = permit
-                    .selection
-                    .retained
-                    .iter()
-                    .map(|_| crate::controller::branching::mint_token())
-                    .collect::<Result<Vec<_>, _>>()?;
-                let plan = BranchInstallPlan::new(permit.clone(), tokens);
-                if !plan.matches_freeze(source.work.request(), freeze, intent)? {
-                    return Err(JournalError::Conflict);
-                }
-                Some(Box::new(plan))
-            }
-            _ => return Err(JournalError::UnresolvedAction),
-        };
+        let install = confirmed_branch_install(&sources.records[index], intent, permit)?;
         check_runtime_capacity(&tx, &self.namespace, &world, local, limits, compute)?;
         // Existing claims replay above even after the allocator is exhausted.
         // A new identity is read and checked under this same write transaction.

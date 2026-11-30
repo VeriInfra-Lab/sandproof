@@ -118,7 +118,7 @@ impl BranchFreezeReceipt {
 }
 
 mod digest_hex {
-    use super::*;
+    use super::{ContentDigest, Deserialize};
     use serde::{Deserializer, Serializer, de::Error};
     use std::fmt::Write as _;
 
