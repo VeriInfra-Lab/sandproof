@@ -181,11 +181,13 @@ def _write_frame(connection, value):
     connection.sendall(len(payload).to_bytes(4, "big") + payload)
 
 
-def serve_vsock(owner, *, checkpoint=None):
+def serve_vsock(owner, *, checkpoint=None, after_listen=None):
     """Serve host-originated requests only on Firecracker's VM-private channel."""
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener:
         listener.bind((socket.VMADDR_CID_ANY, CONTROL_PORT))
         listener.listen(16)
+        if after_listen is not None:
+            after_listen()
         while True:
             connection, peer = listener.accept()
             with connection:
@@ -249,9 +251,9 @@ def serve(owner, endpoint):
 
 def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
                           max_branches, max_batches, ports, workload=None, checkpoint=None,
-                          whole_vm=False):
+                          whole_vm=False, after_listen=None):
     """Use at the trusted workload's single-threaded preparation boundary."""
-    if endpoint is not None and checkpoint is not None:
+    if endpoint is not None and (checkpoint is not None or after_listen is not None):
         raise ValueError("workspace checkpoint requires the host-only vsock")
     with GuestFanout(state, checkpoint_id, backend, max_branches=max_branches,
                      max_batches=max_batches, ports=ports) as owner:
@@ -262,7 +264,9 @@ def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
                 from .whole_vm import WholeVmGuest
                 checkpoint = WholeVmGuest(checkpoint, owner)
             if endpoint is None:
-                serve_vsock(owner, checkpoint=checkpoint)
+                # The donor fork must precede the listener and any background
+                # work. Its ready reply is independent of workspace tooling.
+                serve_vsock(owner, checkpoint=checkpoint, after_listen=after_listen)
             else:
                 serve(owner, endpoint)
         finally:

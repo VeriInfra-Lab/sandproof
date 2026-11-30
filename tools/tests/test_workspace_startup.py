@@ -4,12 +4,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout.checkpoint_linux import Process, Source
+from tools.hot_fanout.prepared import _workspace_capability
+from tools.hot_fanout.service import _read_frame, _write_frame, serve_from_checkpoint
 from tools.hot_fanout.whole_vm import WholeVmGuest
 from tools.hot_fanout import gate_a_health, gate_a_worker
 from tools.hot_fanout.workspace_registry import OBSERVE, REGISTER, Registration, WorkspaceRegistry
@@ -17,6 +20,66 @@ from tools.tests.test_checkpoint_guest import SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(socket, "AF_VSOCK"), "requires the Linux vsock interface")
+    def test_listener_and_initial_binding_respond_while_tools_probe_is_blocked(self):
+        probing, release, finished = Event(), Event(), Event()
+
+        def blocked_probe(_):
+            probing.set()
+            try:
+                if not release.wait(5):
+                    raise TimeoutError()
+            finally:
+                finished.set()
+
+        start, available = _workspace_capability(Path("/capability"), blocked_probe)
+        donor, listener = Mock(), MagicMock()
+        listener.__enter__.return_value = listener
+        donor.checkpoint_available.return_value = True
+        binding = {"runtime_id": "vm-c", "generation": 9, "checkpoint_id": "warm0"}
+        observe = {"operation": "checkpoint_observe_initial_runtime", "version": 1, "binding": binding}
+        bind = dict(observe, operation="checkpoint_bind_initial_runtime")
+        requests = [{"operation": "probe"}, observe, bind, observe]
+        with tempfile.TemporaryDirectory() as temp:
+            pairs = [socket.socketpair() for _ in requests]
+            for (client, server), request in zip(pairs, requests, strict=True):
+                self.addCleanup(client.close)
+                self.addCleanup(server.close)
+                client.settimeout(1)
+                _write_frame(client, request)
+            listener.accept.side_effect = [*((server, (socket.VMADDR_CID_HOST, 1))
+                                             for _, server in pairs), OSError("stop listener")]
+
+            def after_listen():
+                donor.attach_prepared_donor.assert_called_once()
+                listener.bind.assert_called_once_with((socket.VMADDR_CID_ANY, 770))
+                listener.listen.assert_called_once_with(16)
+                start()
+                self.assertTrue(probing.wait(2))
+
+            def checkpoint_available():
+                self.assertTrue(probing.is_set())
+                self.assertFalse(available())
+                return True
+
+            donor.checkpoint_available.side_effect = checkpoint_available
+            journal = Path(temp)
+            try:
+                with (CheckpointGuest(journal / "workspace", None, None, None, max_plans=4,
+                                      initial_checkpoint_id="warm0") as workspace,
+                      patch("tools.hot_fanout.service.socket.socket", return_value=listener),
+                      self.assertRaisesRegex(OSError, "stop listener")):
+                    serve_from_checkpoint(donor, state=journal / "donor", checkpoint_id="warm0",
+                                          max_branches=4, max_batches=4, ports=range(31000, 31100),
+                                          checkpoint=workspace, after_listen=after_listen)
+                self.assertEqual([_read_frame(client)["status"] for client, _ in pairs],
+                                 ["checkpoint_ready", "unbound", "bound", "bound"])
+                self.assertFalse(available())
+            finally:
+                release.set()
+                if probing.is_set():
+                    self.assertTrue(finished.wait(2))
+
     def test_bootstrap_observation_is_read_only_and_initial_binding_is_exact(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp) / "journal"

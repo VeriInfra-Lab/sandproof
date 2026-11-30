@@ -137,12 +137,20 @@ def build(args):
         bootstrap = WORKLOAD.replace("workload=on_branch)",
                                       "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
                                       f"                          envd_sha256=ENVD_PIN, whole_vm=True{extras})")
-        prefix = ("from tools.hot_fanout.workspace_startup import startup_workspace\n"
+        prefix = ("import logging\n"
+                  "from tools.hot_fanout.workspace_startup import startup_workspace\n"
+                  "logging.basicConfig(level=logging.INFO)\n"
                   f"CHECKPOINT = {args.checkpoint!r}\nBRANCHES = {args.max_branches}\n"
                   f"BATCHES = {args.max_batches}\nENVD_PIN = {lock['envd']['sha256']!r}\n")
         _payload(exe, entrypoint=prefix + bootstrap)
-        module_load = "".join(f"/usr/sbin/insmod {INSTALL}/{name}\n" for name in MODULES)
-        start.write_text(START.replace("set -eu\n", "set -eu\n" + module_load))
+        module_load = "".join(f"stage={name}\n/usr/sbin/insmod {INSTALL}/{name}\n" for name in MODULES)
+        diagnostic = """stage=initialization
+trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s (exit %s)\\n" "$stage" "$status" >&2; fi' EXIT
+"""
+        start.write_text(START.replace("set -eu\n", "set -eu\n" + diagnostic + module_load)
+                         .replace("mkdir -m", "stage=lower-directory\nmkdir -m")
+                         .replace("mount -t", "stage=lower-mount\nmount -t")
+                         .replace("exec /usr", "stage=protected-manager\nexec /usr"))
         unit.write_text(SERVICE.replace("After=local-fs.target", "After=local-fs.target sandproof-envd.service"))
         gate.write_text(ENVD_GATE)
         items = [(exe, PLATFORM + "/checkpoint.pyz", 0o400), (start, PLATFORM + "/start", 0o500),

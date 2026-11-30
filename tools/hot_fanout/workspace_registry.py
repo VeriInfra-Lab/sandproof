@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -21,6 +22,7 @@ LIMIT = 32 * 1024
 SOURCE_ENVD_SHA256 = "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab"
 REGISTER = "checkpoint_register_workspace"
 OBSERVE = "checkpoint_observe_workspace"
+LOGGER = logging.getLogger(__name__)
 
 
 def _protected(path, *, cgroup=False):
@@ -101,6 +103,7 @@ class WorkspaceRegistry:
         self.profile = profile
         self.slots = {}
         self.entries = {}
+        self.reported_startup_failures = set()
         for slot in profile["slots"]:
             if (type(slot) is not dict or slot.keys() != {"slot", "kind", "work_cgroup", "sdk_cgroup",
                                                         "workspace", "port", "health", "worker_unit"}):
@@ -174,6 +177,12 @@ class WorkspaceRegistry:
             raise ValueError("workspace worker or SDK endpoint cannot be verified")
         return {"worker": vars(worker), "sdk": vars(sdk), "scope": identities}
 
+    def _report_startup_failure(self, stage, error):
+        if stage not in self.reported_startup_failures:
+            self.reported_startup_failures.add(stage)
+            LOGGER.warning("protected workspace registration failed at %s (%s, errno=%s)",
+                           stage, type(error).__name__, getattr(error, "errno", None))
+
     def dispatch(self, owner, request):
         if (owner.lock is None or request.keys() != {"operation", "version", "registration"}
                 or type(request["version"]) is not int or request["version"] != VERSION):
@@ -211,15 +220,18 @@ class WorkspaceRegistry:
             self._save(key, original)
             try:
                 subprocess.run(["/usr/bin/systemctl", "--no-ask-password", "start", slot["worker_unit"]],
-                               check=True, timeout=7, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError):
+                               check=True, timeout=7, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError) as error:
+                self._report_startup_failure("worker-start", error)
                 return dict(reply, status="unknown")
         if original["members"] is None:
             if observing:
                 return dict(reply, status="unknown")
             try:
                 original["members"] = self._discover(slot)
-            except (OSError, ValueError):
+            except (OSError, ValueError) as error:
+                self._report_startup_failure("writer-and-listener-observation", error)
                 return dict(reply, status="unknown")
             self._save(key, original)
         if target not in self.entries and not observing:
