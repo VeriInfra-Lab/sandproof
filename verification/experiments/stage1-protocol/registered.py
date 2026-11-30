@@ -393,8 +393,8 @@ NATIVE_DRIVERS = (
 CRATE_CASES = ('schema-leaves', 'envelope-schema', 'envelope-bytes', 'json-wire')
 NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
     'stage1-protocol-'+name for name in CRATE_CASES)
-AUDIT_TEMPLATE_COUNT = 676
-AUDIT_DECLARATION_COUNT = 2952
+AUDIT_TEMPLATE_COUNT = 698
+AUDIT_DECLARATION_COUNT = 3075
 
 
 def native_labels(profile='full'):
@@ -1026,10 +1026,16 @@ def formal_plan(output, *, root=ROOT, profile='full'):
         native=(UNLOAD.PARENT_LABEL,), cases=UNLOAD.PARENT_CASES)
     CONVERGENCE.append_jobs(jobs, output, root, profile=profile)
     _append_create_jobs(jobs, output, root, profile)
-    return CONVERGENCE.append_extra_jobs(jobs, output, root, profile=profile)
+    CONVERGENCE.append_extra_jobs(jobs, output, root, profile=profile)
+    add('coordinator-revocation', HERE/'coordinator-revocation/check.py',
+        ['--tools', root/'.tools', '--packages', root/'.lake/packages'],
+        native=('stage1-inbox-lookup', 'stage1-inbox-state', 'stage1-create-transaction-link'), cases=('correct',))
+    return jobs
 
 
 def _actuals(result):
+    if result.get('kind') == 'coordinator-revocation':
+        return [result['physical'], result['codec_read']['actual']]
     if result.get('kind') == 'source-live-four-view-proof-component':
         return [row['actual'] for row in result['views'].values()]
     if result.get('kind') == 'fixed-original-proof-readback':
@@ -1096,9 +1102,106 @@ def _check_fixed_protocol_record(original, job):
         raise ValueError('missing original caller same-property refutation: '+variant)
 
 
+def _decoder_receipt(root=ROOT):
+    path = root/HERE/'coordinator-revocation/codec_receipt.py'
+    spec = importlib.util.spec_from_file_location('stage1_codec_receipt', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _coordinator_entry(result):
+    inbox = 'sandproof_controller_service::controller::lifecycle_inbox'
+    recording = inbox+'::recording'
+    parent = result.get('candidate_parent', {})
+    view = result.get('public_journal', {})
+    entry = parent.get('journal_entry', {})
+    symbols = {'public': inbox+'::{impl}::record_lifecycle_intent',
+               'record': recording+'::record_transaction_using', 'provider': recording+'::proof_record_actual_parent',
+               'codec': recording+'::StandardRecordCodec',
+               'encodings': [inbox+'::'+name for name in ('native_retirement::StandardRetirementEncoding',
+                            'model::StandardTerminalEncoding', 'renewal_confirmation::StandardRenewalEncoding',
+                            'unload_resolution::StandardUnloadEncoding')] + ['sandproof_controller_service::capture::StandardGraphicBytes']}
+    paths = {'recording_sha256': 'controller-service/src/controller/lifecycle_inbox/recording.rs',
+             'journal_sha256': 'controller-service/src/controller/lifecycle_inbox.rs',
+             'root_sha256': 'verification/experiments/create-transaction-link/current/caller-root.rs.in'}
+    generated = 'SandproofActualRecordRust.controller.lifecycle_inbox.'
+    wrapper = recording+'::proof_public_journal'
+    translated = {symbols['public']: generated+'ControllerJournal.record_lifecycle_intent',
+                  **{name: generated+'recording.'+name.rsplit('::', 1)[1]
+                     for name in (symbols['record'], symbols['provider'], wrapper)}}
+    original = result.get('original_parent', {}).get('journal_entry', {})
+    if (entry != symbols | {key: _sha(ROOT/path) for key, path in paths.items()}
+            or any(original.get(key) != value for key, value in symbols.items())
+            or view.get('journal_entry') != entry or view.get('kernel_checked') is not False
+            or view.get('translated') != translated
+            or parent.get('rejected_entry_metadata') != ['begin-input', 'residual-exit', 'record-fields',
+                                                        'encoding-argument', 'provider-argument']):
+        raise ValueError('missing or detached public journal entry evidence')
+
+
+def _coordinator_generated(folder, view, evidence):
+    generated = folder/'public-journal/generated'
+    expected = {'translation.json', *('SandproofActualRecord/'+name+'.lean' for name in
+                ('Funs', 'Types', 'FunsExternal_Template', 'TypesExternal_Template'))}
+    files = view.get('generated', {})
+    if set(files) != expected or any(not re.fullmatch('[a-f0-9]{64}', files[n])
+                                     or evidence.get(str(generated/n)) != files[n] for n in expected):
+        raise ValueError('missing or changed public journal translation')
+    mapping = _read(generated/'translation.json')
+    names = {row['lean_name'] for row in mapping['functions'] if row['is_opaque'] is False
+             and row['lean_file'] == 'SandproofActualRecord/Funs.lean'}
+    selected = list(view['translated'].values())
+    if len(set(selected)) != 4 or not set(selected) <= names or view.get('external') != {
+            k: sorted(row['lean_name'] for row in mapping[k] if row['lean_file'].endswith('External_Template.lean'))
+            for k in ('functions', 'types')}:
+        raise ValueError('public journal translated symbols or external bindings differ')
+
+
 def _check_actual(result, job):
     if result.get('complete') is not True:
         raise ValueError('original formal driver incomplete: ' + job['name'])
+    if job['name'] == 'coordinator-revocation':
+        if (result.get('kind') != job['name']
+                or result.get('candidate') != subprocess.check_output(
+                    ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()):
+            raise ValueError('coordinator result belongs to another candidate')
+        hook = result.get('joint', {}).get('journal_hook')
+        if (not isinstance(hook, dict) or hook.get('trait') != 'sandproof_controller_service::CrashInjector'
+                or hook.get('receiver') != 'sandproof_controller_service::NeverCrash' or hook.get('method') != 'hit'
+                or hook.get('source') != 'controller-service/src/lib.rs'
+                or hook.get('source_sha256') != _sha(ROOT/hook['source'])
+                or result.get('candidate_parent', {}).get('journal_hook') != hook
+                or any(result.get('original_parent', {}).get('journal_hook', {}).get(key) != hook.get(key)
+                       for key in ('trait', 'receiver', 'method', 'source'))
+                or result['candidate_parent'].get('rejected_hook_metadata') != ['hook-argument', 'hook-dictionary']
+                or result['joint'].get('rejected_hook_metadata') != ['hook-translation']
+                or 'SandboxModel.Stage1Protocol.CoordinatorRevocation.never_crash_hit'
+                   not in result.get('physical', {}).get('audits', [])):
+            raise ValueError('incomplete coordinator journal hook evidence')
+        replay_audits = {'SandboxModel.Stage1Protocol.' + name for name in (
+            'InboxLookup.find_contract', 'InboxPosition.inbox_found_reads',
+            'CoordinatorRevocation.replay_decision', 'CoordinatorRevocation.historical_replay',
+            'CoordinatorRevocation.lookup_conflict', 'CoordinatorRevocation.mapped_unload_replays')}
+        if not replay_audits <= set(result['physical']['audits']):
+            raise ValueError('missing joint coordinator replay audits')
+        _coordinator_entry(result)
+        _decoder_receipt().check_page(ROOT, result.get('codec_read', {}))
+    if job['name'] == 'v3-transaction-source':
+        transaction = result.get('cases', {}).get('transaction', {})
+        for stem, names in (
+            ('JournalReplayState', ('retained_state', 'refused_before_commit', 'same_key_capture_replies')),
+            ('JournalLoadExit', ('load_exit', 'standard_record_reply', 'first_header_error',
+                                 'header_layout', 'unexpected_internal_table')),
+            ('JournalHeaderReads', ('returned_borrowed_holder', 'bool_read', 'version_read',
+                                    'first_prepare_refusal', 'read_layout')),
+        ):
+            page = f'verification/aeneas/actual-record/SandproofActualRecord/{stem}.lean'
+            template = ROOT/HERE/'coordinator-revocation'/(stem+'.lean.in')
+            required = {f'SandproofActualRecordRust.{stem}.{name}' for name in names}
+            if (transaction.get('files', {}).get(page) != _sha(template)
+                    or not required <= set(transaction.get('audits', []))):
+                raise ValueError('missing transaction page or audits: '+stem)
     if job['name'] == UNLOAD.PARENT_LABEL:
         if any(not re.fullmatch(r'[0-9a-f]{64}', result.get(key, ''))
                for key in ('source_sha256', 'native_result_sha256')):
@@ -1341,7 +1444,7 @@ def compute_retained_coverage(root, record):
             actual = result['cases']['correct']
             folder = result_path.parent/'correct'
         elif job['cases'] == ['correct']:
-            actual = result['actual']
+            actual = result['physical'] if job['name'] == 'coordinator-revocation' else result['actual']
             folder = result_path.parent
         else:
             continue
@@ -1383,7 +1486,7 @@ def profile_is_convergence_job(job):
 
 
 def requires_formal_cpu_slot(job):
-    return (job['name'] in ('source-live', 'v3-transaction-source', *CPU_PINNED_UNLOAD_JOBS)
+    return (job['name'] in ('source-live', 'v3-transaction-source', 'coordinator-revocation', *CPU_PINNED_UNLOAD_JOBS)
             or any(key in job for key in ('create_package', 'convergence_package', 'convergence_extra')))
 
 
@@ -1684,7 +1787,15 @@ def _checkpoint_evidence(helper, job, result, result_path, log):
                 if path.is_symlink() or not path.is_file():
                     raise ValueError('linked original proof input')
                 evidence[str(path.resolve())] = _sha(path)
-    if not any(Path(name).suffix == '.llbc' and 'artifacts' in Path(name).relative_to(folder).parts
+    if job['name'] == 'coordinator-revocation':
+        UNLOAD.journal_component(ROOT, 'parent_checkpoint').check_parent_evidence(ROOT, folder, result, evidence)
+        for key, directory in [('public_journal', 'public-journal'), ('joint', 'joint')]:
+            wanted = result[key]['ir']
+            if not re.fullmatch('[a-f0-9]{64}', wanted) or evidence.get(str(folder/directory/'actual.llbc')) != wanted:
+                raise ValueError('missing or changed coordinator capture: ' + directory)
+        _coordinator_generated(folder, result['public_journal'], evidence)
+        _decoder_receipt().check_evidence(ROOT, folder/'codec-read', result['codec_read'], evidence)
+    elif not any(Path(name).suffix == '.llbc' and 'artifacts' in Path(name).relative_to(folder).parts
                for name in evidence):
         raise ValueError('missing original raw LLBC evidence')
     if job['name'] == UNLOAD.LABEL:
@@ -1692,6 +1803,8 @@ def _checkpoint_evidence(helper, job, result, result_path, log):
     if job['name'] == UNLOAD.PARENT_LABEL:
         UNLOAD.check_parent_audits(ROOT, result, folder)
         UNLOAD.check_parent_captures(folder, result, evidence)
+        UNLOAD.journal_component(ROOT, 'public_begin').check_evidence(ROOT, folder/'begin',
+            result['public_record_begin'], result['cases']['begin'], evidence)
     commands = list(_kernel_commands(result))
     views = list(_actual_views(result))
     if job['actual_files'] and not views:
@@ -1849,7 +1962,7 @@ def _launch_job(root, job, directory, paths, runtime_seed=None, cpu_affinity=Non
     if retained or job['name'] in CPU_PINNED_UNLOAD_JOBS:
         fd, _ = inherited_lock()
         pass_fds = (fd,)
-    elif (job['name'] in ('source-live', 'v3-transaction-source') or 'create_package' in job
+    elif (job['name'] in ('source-live', 'v3-transaction-source', 'coordinator-revocation') or 'create_package' in job
             or job.get('convergence_package') in CONVERGENCE.LOCKED_FORMAL):
         fd, lock = inherited_lock()
         pass_fds = (fd,)
@@ -2053,6 +2166,8 @@ def _run_admitted_formal(output, retained_result, root, options, profile, cache,
     labels = ('functional', *(('stage1-protocol',) if profile == 'full' else ()), *native_labels(profile))
     receipts = {name: shared.native_case(name, root, None, scope=scope) for name in labels}
     paths = {name: _evidence(receipt) for name, receipt in receipts.items()}
+    if profile == 'full':
+        check_coordinator_functional(_original_file(receipts['functional'], 'check-function.log'))
     for name in native_labels(profile):
         _original_file(receipts[name], 'result.json')
     if 'stage1-sqlite-commit' in receipts:
@@ -2173,6 +2288,21 @@ def _run_admitted_formal(output, retained_result, root, options, profile, cache,
     finally:
         shared.write_json(output/'registered-result.json', record)
     return record
+
+
+def check_coordinator_functional(log):
+    required = {
+        'test controller::lifecycle_inbox::source_work::tests::material_retirement::application::'
+        'historical_unload_keeps_resumed_route_current_unload_revokes_it ... ok',
+        'test application::coordinator::lifecycle_intent::tests::'
+        'uncertain_commit_selects_broadcast_only_for_access_ending_operations ... ok',
+        'test controller::checkpoint::tests::capacity_protocol::'
+        'automatic_publication_unknown_commit_recovers_both_durable_roots ... ok',
+    }
+    with log.open() as stream:
+        seen = required.intersection(line.strip() for line in stream)
+    if seen != required:
+        raise ValueError('missing coordinator test in the admitted Linux functional log: ' + repr(sorted(required-seen)))
 
 
 def main():

@@ -5,6 +5,7 @@ use tempfile::TempDir;
 mod complete;
 mod support;
 mod unload;
+mod unload_revocation;
 mod validation_certificates;
 use support::*;
 

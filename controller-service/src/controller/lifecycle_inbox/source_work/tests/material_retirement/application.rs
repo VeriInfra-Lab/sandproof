@@ -1,16 +1,16 @@
 //! The original application and controlled physical port, without VM or files.
 use super::*;
-use crate::application::{ApplicationError, DataKind};
-use sandproof_protocol::lifecycle::LifecycleAccessIdentity;
+use crate::application::{ApplicationError, ControllerApplication, DataKind};
+use crate::controller::tests_support::unload_watch::open_route;
 use std::{sync::mpsc, time::Duration};
 
-#[test]
-fn historical_unload_keeps_resumed_route_current_unload_revokes_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let (mut journal, source) = unloaded_resume_source(&path);
-    let resume = resume_next(&mut journal, &source);
-    let sandbox = source.work.anchor.local.sandbox;
+mod historical_watch;
+
+fn resumed_application(
+    path: &Path,
+    journal: ControllerJournal,
+    sandbox: core::SandboxId,
+) -> ControllerApplication<TestHost> {
     let token = next_token();
     let mut state = State {
         epoch: TestEpoch::Matching,
@@ -22,26 +22,19 @@ fn historical_unload_keeps_resumed_route_current_unload_revokes_it() {
         .insert((sandbox.0, 2), (token, options));
     drop(journal);
 
-    let app = v3::application(&path, Arc::new(Mutex::new(state)), false);
+    v3::application(path, Arc::new(Mutex::new(state)), false)
+}
+
+#[test]
+fn historical_unload_keeps_resumed_route_current_unload_revokes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, source) = unloaded_resume_source(&path);
+    let resume = resume_next(&mut journal, &source);
+    let sandbox = source.work.anchor.local.sandbox;
+    let app = resumed_application(&path, journal, sandbox);
     let context = v3::context();
-    let LifecycleOperation::Resume {
-        target_incarnation, ..
-    } = resume.request.operation
-    else {
-        panic!("expected the completed Resume");
-    };
-    let access = LifecycleAccessIdentity {
-        protocol_version: resume.request.binding.protocol_version,
-        center: resume.center.clone(),
-        node: resume.request.binding.node.clone(),
-        session: resume.request.binding.session.clone(),
-        operation: resume.request.binding.key.clone(),
-        accepted_version: resume.accepted_version,
-        incarnation: target_incarnation,
-    };
-    let (permit, _) = app
-        .lifecycle_data_authorization(&access, &context, DataKind::FileRead)
-        .unwrap();
+    let permit = open_route(&app, &resume);
     assert_eq!(permit.target.generation, 2);
     assert!(!*permit.revocation.borrow());
 

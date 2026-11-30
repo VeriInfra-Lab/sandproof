@@ -63,12 +63,12 @@ class CommandDisconnectProbe:
                 self.failures.append(type(error).__name__)
                 raise
 
-    def _subscription(self, running, sdk):
+    def _connect(self, running, sdk, *, stream_timeout=None):
         baseline = _live_routes(self.native, running)
         # SDK 2.51.0 returns after the original Start event. Its event generator
         # is suspended here; no cross-thread close of an executing generator.
         handle = sdk.commands.connect(self.guest['pid'],
-            timeout=min(30, remaining(self.deadline)))
+            timeout=min(30, remaining(self.deadline)) if stream_timeout is None else stream_timeout)
         owned = dict(handle=handle, attempted=False)
         self.handles.append(owned)  # Even an invalid reply owns a subscription.
         if type(handle.pid) is not int or handle.pid != self.guest['pid']:
@@ -82,8 +82,11 @@ class CommandDisconnectProbe:
                 raise ValueError('ambiguous newly admitted command relay')
             if routes:
                 marker, route = next(iter(routes.values()))
-                break
+                return owned, marker, route, deadline
             time.sleep(min(.005, remaining(deadline)))
+
+    def _subscription(self, running, sdk):
+        owned, marker, route, deadline = self._connect(running, sdk)
         source = copy.deepcopy(route['process'])
         descriptor = open_original_candidate_pidfd(source)
         self.pidfds.append(descriptor)

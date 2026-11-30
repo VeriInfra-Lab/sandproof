@@ -2,6 +2,7 @@
 #[allow(dead_code, reason = "shared original application test fixture")]
 #[path = "../../tests/support/lifecycle_application.rs"]
 pub(crate) mod lifecycle_application;
+pub(crate) mod unload_watch;
 use super::*;
 pub(super) use lifecycle_application::fixture::complete_fixture as fixture;
 use serde::{Deserialize, Serialize};
