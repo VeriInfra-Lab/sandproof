@@ -1,0 +1,142 @@
+"""Render the single existing #1030 assembly with a dedicated Gate A storage plan."""
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from _center_host_services import identities
+from _complete_runtime import complete_runtime
+from _gate_a_save_config import value_or_error as need
+from _hot_fanout_config import descriptor_digest
+from _gate_a_guest_assets import WORKLOAD, verify_assets
+from lifecycle_unload_runtime import original_json
+from tools.capture_acceptance import bind_settings, instantiate_copy_limits, require_capacity
+from tools.check_kvm_host import trusted_path
+from tools.ci_redis import check_material
+from tools.runtime_acceptance_budget import profile_declaration, service_declarations
+from tools.single_host_storage import deployment_directory, original_project, plan
+from tools.system_acceptance import private_path, write_once
+from tools.template_physical_storage import activation_budget
+
+MIB = 1024**2
+SAVE_BYTES = 128 * MIB
+STORE_BYTES = 256 * MIB
+
+
+def read_original(path, digest, upper=65536):
+    return original_json(private_path(path), upper, expected_sha256=digest)
+
+
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve):
+    data = directory / 'data'
+    run = data / 'r'
+    native = copy.deepcopy(seed['native'])
+    catalog = copy.deepcopy(seed['catalog'])
+    registry = copy.deepcopy(seed['registry'])
+    request = seed['request']
+    binding = donor['binding']
+    shape = binding['resources']
+    kernel, disk = (binding[key] for key in ('kernel', 'rootfs'))
+    need(donor.get('workspace_profile_installed') is True and binding['owner'] == 1
+         and 'fault_case' not in donor and shape['memory_mib'] == 2048
+         and disk['size_bytes'] == shape['disk_bytes'] == 10 * 1024**3
+         and donor['native_hot_fanout']['template']['descriptor_digest'] == list(descriptor_digest(binding))
+         and len(bytes.fromhex(donor['tool_sha256'])) == 32,
+         'exact new isolated donor bundle and complete approved descriptor required')
+    need(not {'database', 'node_state_dir', 'chroot_base', 'templates'} & set(native)
+         and native['memory_mib'] == 2048
+         and set(request) == {'startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms'}
+         and all(type(value) is int and value > 0 for value in request.values()),
+         'fresh original settings seed and explicit request deadlines required')
+    for artifact in (kernel, disk):
+        need(trusted_path(Path(artifact['path'])).stat().st_size == artifact['size_bytes'],
+             'original donor artifact length changed')
+    asset_bytes = kernel['size_bytes'] + disk['size_bytes']
+    need(asset_bytes <= registry['max_artifact_bytes_global'],
+         'single new donor exceeds the approved original physical registry ceiling')
+    registry.update(max_templates_global=1, max_templates_per_tenant=1,
+                    max_artifact_bytes_global=asset_bytes, max_artifact_bytes_per_tenant=asset_bytes)
+    catalog['templates'] = [binding]
+    catalog['compute_limits'].update(
+        max_vcpus_per_tenant=shape['cpu_count'], max_vcpus_global=shape['cpu_count'],
+        max_memory_bytes_per_tenant=shape['host_memory_bytes'], max_memory_bytes_global=shape['host_memory_bytes'])
+    original_cleanup = native['cleanup_reserve_bytes']
+    native.update(database=str(run/'db/controller.db'), node_state_dir=str(run/'state'),
+                  chroot_base=str(run/'p/v'), templates=catalog,
+                  kernel=kernel['path'], rootfs=disk['path'], max_active_global=1, max_active_per_tenant=1,
+                  vcpu_count=shape['cpu_count'], max_disk_bytes_global=disk['size_bytes'] + original_cleanup,
+                  max_disk_bytes_per_tenant=disk['size_bytes'])
+    native['host_resources']['memory_max_bytes'] = shape['host_memory_bytes']
+    for field in ('firecracker', 'jailer'):
+        trusted_path(Path(native[field]))
+    native = complete_runtime(native, slots=1, inbox_sessions=1)
+    native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
+    captures = [instantiate_copy_limits(capture, native, catalog)
+                for capture in bind_settings(seed['capture_profile'], [run])]
+    overlap = require_capacity(captures[0], native, 1)
+    project_floor = ((overlap + STORE_BYTES + 1023) // 1024) * 1024
+
+    ids = identities(*role_ids, uid_base=native['uid_base'])
+    common = data / 'sp292-00000000000000000000000000000000'
+    center = common / 'center'
+    layout = dict(hosts=[run], center_identity=ids['center'], center_control=center/'control',
+                  assets=center/'assets', writer=center/'writer', registry=center/'registry',
+                  redis=common/'redis', logs=run/'control-logs', host_controls=[run/'control'])
+    peaks = service_declarations(layout, ids, binary_paths, asset_bytes, redis, None, captures)
+    profile = profile_declaration([native], [catalog], layout, registry=registry, service_peaks=peaks,
+                                  activation_ceiling_bytes=seed['activation_ceiling_bytes'], physical_inodes=8192)
+    project = original_project(profile, captures, data)
+    need(project['hard_bytes'] >= project_floor, 'project does not cover the original overlap plus the Save store')
+    fixture = dict(native=native, catalog=catalog, registry=registry,
+                   activation_ceiling_bytes=seed['activation_ceiling_bytes'], **request)
+    save = dict(scope='training-workspace', workload=WORKLOAD,
+                tool_sha256=donor['tool_sha256'], root=str(run/'checkpoint-materials'),
+                storage_bytes=SAVE_BYTES, max_checkpoints=1, max_bytes=STORE_BYTES, stream_timeout_ms=90000,
+                limits=dict(max_operations=4, max_storage_bytes_per_owner=STORE_BYTES,
+                            max_executions_per_owner=1, default_retention_ms=600000,
+                            max_retention_ms=1200000, result_retention_ms=600000))
+    observed = plan(profile, directory, image_bytes=None, host_reserve_bytes=host_reserve)
+    summary = dict(project=project, capture_overlap_floor_bytes=overlap,
+                   project_size_floor_bytes=project_floor, activation=activation_budget(profile),
+                   storage=observed, run_root=str(run))
+    return dict(fixture=fixture, physical_profile=profile, capture_settings=captures,
+                save_profile=save, build_summary=summary)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for field in ('seed', 'hot-receipt', 'tools-manifest', 'storage-parent', 'center', 'host', 'redis-material', 'output'):
+        parser.add_argument('--'+field, type=Path, required=True)
+    for field in ('candidate', 'tree', 'seed-sha256', 'hot-receipt-sha256'):
+        parser.add_argument('--'+field, required=True)
+    for field in ('center-uid', 'center-gid', 'redis-uid', 'redis-gid', 'host-reserve-bytes'):
+        parser.add_argument('--'+field, type=int, required=True)
+    a = parser.parse_args()
+    git = ['git', '-C', str(ROOT)]
+    need(os.geteuid() == 0 and a.host_reserve_bytes > 0
+         and subprocess.check_output([*git, 'rev-parse', 'HEAD', 'HEAD^{tree}'], text=True).splitlines()
+            == [a.candidate, a.tree]
+         and not subprocess.check_output([*git, 'status', '--porcelain']),
+         'root-owned staging for the clean exact reviewed candidate required')
+    output = private_path(a.output, directory=True)
+    receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
+    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']))
+    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt,
+                     deployment_directory(a.storage_parent),
+                     dict(center=trusted_path(a.center), host=trusted_path(a.host)),
+                     check_material(a.redis_material, protected=True),
+                     (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes)
+    for name, value in results.items():
+        write_once(output / (name.replace('_', '-') + '.json'), value)
+    print(json.dumps(results['build_summary'], indent=2, sort_keys=True))
+    return 0 if results['build_summary']['storage']['fits'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

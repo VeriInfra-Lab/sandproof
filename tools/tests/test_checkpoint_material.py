@@ -1,0 +1,309 @@
+from contextlib import nullcontext
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+import unittest
+from unittest.mock import patch
+
+from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
+from tools.hot_fanout import checkpoint_linux as linux
+from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
+from tools.hot_fanout.service import _read_frame, _reply, _write_frame, import_trailer
+from tools.tests.test_checkpoint_guest import SAMPLES
+
+OP = {"deployment": "demo", "owner": "owner", "window": 1, "sequence": 2}
+SOURCE = {"incarnation": 3, "session": "training", "target": {"kind": "root"},
+          "generation": 3, "capture": 5, "writer": "capture-worker"}
+BLOBS = (b"CRIU image", b"frozen upper", b"initial lower")
+
+
+class MaterialTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.capture = Plan.parse(SAMPLES[1]["request"]["plan"])
+        self.materials = CheckpointMaterials(
+            self.root / "store", max_bytes=1024,
+            volume_sizes=lambda plan, roots: [len(blob) for blob in roots],
+            encode=lambda root, output, length: output.write_bytes(root),
+        )
+        self.records = self.materials.capture(self.capture, BLOBS)
+        self.manifest = self.host_plan()
+        self.prepare = self.prepare_for(self.manifest)
+
+    def host_plan(self, **change):
+        data = dict(operation=OP, source=SOURCE, checkpoint=self.capture.checkpoint_id,
+                    scope=self.capture.scope, physical_parents=[], files=self.records)
+        data.update(change)
+        return json.dumps(data, separators=(",", ":")).encode()
+
+    @staticmethod
+    def prepare_for(manifest, **change):
+        value = dict(SAMPLES[2]["request"]["plan"], material_sha256=hashlib.sha256(manifest).hexdigest())
+        return Plan.parse(dict(value, **change))
+
+    def stage(self, blobs=BLOBS):
+        self.materials.import_adopted(self.prepare, self.manifest, OP, SOURCE,
+                                      [io.BytesIO(blob) for blob in blobs])
+
+    def test_export_and_import_bind_real_ordered_bytes(self):
+        with self.materials.export(self.capture) as export:
+            self.assertEqual(export.files, self.records)
+            self.assertEqual([row["kind"] for row in export.files],
+                             ["process_image", "file_layer", "file_layer"])
+            self.materials.import_adopted(self.prepare, self.manifest, OP, SOURCE, export.readers)
+        imported = self.materials.imported(self.prepare)
+        self.assertEqual([path.read_bytes() for path in (imported.process, *imported.layers)], list(BLOBS))
+        self.stage()
+        self.materials.retire_import(self.prepare)
+        self.materials.retire_import(self.prepare)
+        self.assertFalse(imported.process.exists())
+
+    def test_wrong_manifest_scope_operation_and_reservation(self):
+        for manifest, operation, source, change in (
+            (self.manifest, {**OP, "sequence": True}, SOURCE, {}),
+            (self.manifest, OP, {**SOURCE, "generation": 4}, {}),
+            (self.host_plan(scope="elsewhere"), OP, SOURCE, {}),
+            (self.host_plan(files=list(reversed(self.records))), OP, SOURCE, {}),
+            (self.manifest, OP, SOURCE, {"max_material_bytes": 12}),
+        ):
+            with self.subTest(change=change, manifest=manifest), self.assertRaises(ValueError):
+                self.materials.import_adopted(self.prepare_for(manifest, **change), manifest,
+                                              operation, source, [io.BytesIO(blob) for blob in BLOBS])
+        self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+
+    def test_bad_stream_can_retry_and_corruption_blocks_use(self):
+        for bad in (b"", BLOBS[0] + b"z", b"x" * len(BLOBS[0])):
+            with self.assertRaises(ValueError):
+                self.stage((bad, *BLOBS[1:]))
+            self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+        self.stage()
+        image = self.materials.imported(self.prepare).process
+        image.chmod(0o600)
+        image.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.materials.imported(self.prepare)
+
+    def test_transport_has_exact_file_boundaries_and_original_plans(self):
+        class Backend:
+            def available(self):
+                return True
+
+            def execute(self, plan):
+                pass
+
+            def observe(self, plan):
+                return {"files": self.store._load(plan)[1]}
+
+            def export_materials(self, plan):
+                return self.store.export(plan)
+
+            def import_materials(self, *args):
+                self.store.import_adopted(*args)
+
+            def observe_import(self, plan):
+                return self.store.imported(plan).prepare == plan
+
+        backend = Backend()
+        backend.store = self.materials
+        with CheckpointGuest(self.root / "journal", "vm-c", 9, backend, max_plans=8) as owner:
+            owner.dispatch(SAMPLES[1]["request"])
+            read = {"operation": "checkpoint_material_read", "version": 1,
+                    "plan": self.capture.wire(), "ordinal": 1}
+            write = {"operation": "checkpoint_material_import", "version": 1,
+                     "plan": self.prepare.wire(), "original_operation": OP, "original_source": SOURCE}
+            observe = {"operation": "checkpoint_material_observe", "version": 1,
+                       "plan": self.prepare.wire()}
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                def exchange(message, payload=b"", *, close_write=True):
+                    client, server = socket.socketpair()
+
+                    def serve():
+                        with server:
+                            _reply(None, server, _read_frame, _write_frame, owner)
+
+                    result = executor.submit(serve)
+                    with client:
+                        client.settimeout(5)
+                        _write_frame(client, message)
+                        if payload:
+                            client.sendall(payload)
+                            if close_write:
+                                client.shutdown(socket.SHUT_WR)
+                        response = _read_frame(client)
+                        body = client.makefile("rb")
+                        with body:
+                            data = body.read()
+                    result.result(timeout=5)
+                    return response, data
+
+                response, data = exchange(read)
+                self.assertEqual(response["file"], self.records[1])
+                self.assertEqual(data, BLOBS[1])
+                payload = len(self.manifest).to_bytes(4, "big") + self.manifest + b"".join(BLOBS)
+                for broken in (payload + b"trailing", payload[:-1]):
+                    with self.assertRaises(OSError):
+                        exchange(write, broken)
+                    self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+                    journal = owner.state / (self.prepare.operation_id + ".json")
+                    self.assertEqual(json.loads(journal.read_bytes())["phase"], "importing")
+                response, _ = exchange(observe)
+                self.assertEqual(response["status"], "unknown")
+                framed = dict(write, version=2)
+                trailer = import_trailer(self.prepare.material_sha256)
+                with self.assertRaises(OSError):
+                    exchange(framed, payload + trailer[:-1] + bytes([trailer[-1] ^ 1]), close_write=False)
+                self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+                response, data = exchange(framed, payload + trailer, close_write=False)
+                self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
+                self.assertEqual(data, b"")
+                response, _ = exchange(observe)
+                self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
+                response, _ = exchange(framed, payload + trailer, close_write=False)
+                self.assertEqual(response["status"], "imported")
+                response, _ = exchange(write, payload)
+                self.assertEqual(response["status"], "imported")
+                staged = self.materials.imported(self.prepare).process
+                staged.chmod(0o600)
+                staged.write_bytes(b"missing")
+                response, _ = exchange(observe)
+                self.assertEqual(response["status"], "unknown")
+
+
+    def test_live_mount_requires_exact_readonly_root_backing_and_size(self):
+        self.stage()
+        imported = self.materials.imported(self.prepare)
+        volume = imported.process
+        mounted = self.root / "process"
+        mounted.mkdir()
+        dev = mounted.stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        nodes = self.root / "devices"
+        loop = nodes / device / "loop"
+        loop.mkdir(parents=True)
+        backing = loop / "backing_file"
+        backing.write_text(str(volume) + "\n")
+        row = f"81 22 {device} / {mounted} ro,nodev,nosuid,noexec - ext4 /dev/loop0 ro"
+        fact = _mount_occupancy(mounted, volume, imported.sizes[0], row, nodes)
+        self.assertEqual((fact.mount_id, fact.backing_inode, fact.bytes),
+                         (81, volume.stat().st_ino, len(BLOBS[0])))
+        for changed in ("", row + "\n" + row, row.replace("ro,nodev", "rw,nodev"),
+                        row.replace(" - ext4 ", " - tmpfs ")):
+            with self.subTest(changed=changed), self.assertRaises(OSError):
+                _mount_occupancy(mounted, volume, imported.sizes[0], changed, nodes)
+        backing.write_text(str(imported.layers[0]) + "\n")
+        with self.assertRaises(OSError):
+            _mount_occupancy(mounted, volume, imported.sizes[0], row, nodes)
+
+    def test_prepared_receipt_binds_keeper_and_cgroup_identity(self):
+        keeper = linux.Process(11, 100, 17)
+        worker = linux.Process(12, 200, 17)
+        cgroup = self.root / "candidate"
+        cgroup.mkdir()
+        (cgroup / "cgroup.procs").write_text("11\n12\n")
+        candidate = linux.Candidate(keeper, cgroup, self.root)
+        with (patch.object(linux.Process, "read", return_value=worker),
+              patch.object(linux.Process, "current", return_value=True),
+              patch.object(linux, "_workspace_matches", return_value=True),
+              patch.object(linux, "_state", return_value="T")):
+            receipt = linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ())
+            self.assertEqual(receipt["keeper"]["pid"], keeper.pid)
+            self.assertEqual(receipt["process"]["start_ticks"], worker.start_ticks)
+            self.assertEqual(receipt["scope"]["inode"], cgroup.stat().st_ino)
+            with patch.object(linux, "_pids", side_effect=({11, 12}, {11, 13})):
+                self.assertIsNone(linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ()))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                         "requires Linux PIDFD")
+    def test_capture_keeps_nested_workspace_and_fences_lost_original_process(self):
+        merged = self.root / "merged"
+        nested = merged / "first" / "second"
+        nested.mkdir(parents=True)
+        (nested / "marker").write_bytes(b"twelve")
+        cgroup = self.root / "original-scope"
+        cgroup.mkdir()
+        for live in (True, False):
+            with self.subTest(live=live), subprocess.Popen(
+                [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(20)"],
+                stdout=subprocess.PIPE,
+            ) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    process = linux.Process.read(child.pid)
+                    (cgroup / "cgroup.procs").write_text(f"{child.pid}\n")
+                    source = linux.Source(process, process, cgroup, merged, (), merged)
+                    plan = Plan.parse(dict(self.capture.wire(), operation_id=f"capture-{int(live)}"))
+                    material = CheckpointMaterials(self.root / f"store-{live}", max_bytes=1024,
+                        volume_sizes=lambda plan, roots: [1, 6],
+                        encode=lambda root, path, length: path.write_bytes(b"i" if length == 1 else
+                            (root / "first" / "second" / "marker").read_bytes()))
+
+                    def prove_continuity(_plan, observed_source):
+                        self.assertEqual(observed_source, source)
+                        if not live:
+                            child.kill()
+                            child.wait(timeout=4)
+                        return True
+
+                    backend = linux.LinuxCheckpoint(self.root / f"capture-{live}", capability=lambda: True,
+                        capture_boundary=lambda plan: nullcontext(source), materials=material,
+                        material_mounts=None, candidate_scope=None, candidate_lookup=None,
+                        candidate_retire=None, prove_continuity=prove_continuity)
+                    with (patch.object(linux, "_workspace_matches", return_value=True),
+                          patch.object(linux, "_check_workload_files"), patch.object(linux, "_criu"),
+                          patch.object(linux, "_delta_checkpoint") as delta):
+                        if live:
+                            backend.execute(plan)
+                            receipt = backend.observe(plan)
+                            self.assertTrue(receipt["source_observation"]["current"])
+                        else:
+                            with self.assertRaises(OSError):
+                                backend.execute(plan)
+                            self.assertIsNone(backend.observe(plan))
+                        delta.assert_not_called()
+                    state = backend.paths / plan.operation_id / "source-observation"
+                    observation = json.loads(state.read_bytes())
+                    self.assertEqual(observation["after_seal"]["state"], "T")
+                    self.assertTrue(observation["after_seal"]["state_namespace_verified"])
+                    self.assertEqual(observation["after_resume"]["pidfd_exit_ready"], not live)
+                    if not live:
+                        self.assertEqual(observation["failure"]["phase"], "prove-source-continuity")
+                    slot = material.root / plan.operation_id
+                    self.assertEqual((slot / "layer-00.ext4").read_bytes(), b"twelve")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+
+class Ext4MaterialTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("mke2fs") and shutil.which("debugfs"), "requires e2fsprogs")
+    def test_ext4_volume_preserves_content_hardlinks_xattrs_and_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "tree"
+            root.mkdir()
+            source = root / "source"
+            source.write_bytes(b"test-checkpoint")
+            (root / "alias").hardlink_to(source)
+            os.setxattr(source, "user.checkpoint", b"material")
+            image = Path(directory) / "volume"
+            write_ext4_volume(root, image, 4 * 1024 * 1024)
+
+            def inspect(command):
+                return subprocess.check_output(["/usr/sbin/debugfs", "-R", command, str(image)],
+                                               stderr=subprocess.DEVNULL)
+
+            self.assertEqual(inspect("cat /source"), b"test-checkpoint")
+            self.assertEqual(inspect("stat /source"), inspect("stat /alias"))
+            self.assertIn(b"Links: 2", inspect("stat /source"))
+            self.assertRegex(inspect("stat /source"), rb"User:\s+" + str(os.geteuid()).encode() + rb"\s")
+            self.assertIn(b"material", inspect("ea_get /source user.checkpoint"))

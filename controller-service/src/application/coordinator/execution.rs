@@ -199,17 +199,34 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .is_none_or(|logical| logical.origin != core::EffectOrigin::Operation(key))
                     || world.effect_status(effect) == Some(core::EffectStatus::Committed)
             });
-            (options, registered, unclaimed, record.generation)
+            let workspace = inner
+                .journal
+                .initial_workspace_target(key)
+                .map_err(map_journal)?;
+            (
+                options,
+                registered,
+                unclaimed,
+                record.generation,
+                key,
+                workspace,
+            )
         };
-        let (options, registered, unclaimed, generation) = initial;
+        let (options, registered, unclaimed, generation, key, workspace) = initial;
         if registered.is_none() && !unclaimed {
             return Err(ApplicationError::OutcomeUnknown);
         }
-        if !host.has_bound_launch_config(sandbox, generation, &options)? {
+        if !host.has_lifecycle_launch_config(sandbox, generation, &options, workspace.as_ref())? {
             if registered.is_some() || !unclaimed {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            host.put_bound_launch_config(sandbox, generation, &token()?, &options)?;
+            host.put_lifecycle_launch_config(
+                sandbox,
+                generation,
+                &token()?,
+                &options,
+                workspace.as_ref(),
+            )?;
         }
         let secret = host.token_for(sandbox, generation)?;
         let digest = data_credentials::digest(&secret)?;
@@ -223,9 +240,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::OutcomeUnknown);
         }
         let world = inner.journal.world().map_err(map_journal)?;
-        if world
-            .sandbox_record(sandbox)
-            .is_none_or(|record| record.generation != generation)
+        if world.sandbox_record(sandbox).is_none_or(|record| {
+            record.generation != generation
+                || record
+                    .current_operation
+                    .is_none_or(|operation| operation.id != key.operation)
+        }) || inner
+            .journal
+            .initial_workspace_target(key)
+            .map_err(map_journal)?
+            != workspace
         {
             return Err(ApplicationError::OutcomeUnknown);
         }

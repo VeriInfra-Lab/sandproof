@@ -1,4 +1,5 @@
 //! Explicit component-fixture capabilities, never production assembly.
+use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
 use crate::status::{HostStatus, StatusReceiver, StatusRequest};
 use crate::{CacheReceiver, DataReceiver, LifecycleReceiver, ReceiveError, ValidationReceiver};
 use crate::{
@@ -29,6 +30,22 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         context: AuthenticatedCenterContext,
     ) -> Result<BranchControlReply, ReceiveError> {
         self.0.branch_control(request, context).await
+    }
+
+    async fn checkpoint_preparation(
+        &self,
+        call: PreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<PreparationReply, ReceiveError> {
+        self.0.checkpoint_preparation(call, context).await
+    }
+
+    async fn checkpoint_save(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError> {
+        self.0.checkpoint_save(call, context).await
     }
 
     async fn observe_resume(

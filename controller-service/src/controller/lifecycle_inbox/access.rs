@@ -155,3 +155,68 @@ pub(super) fn destroy_cleaned(
         });
     Ok(no_extended_work && super::internal_inbox::native_cleaned(connection, world, local)?)
 }
+
+impl ControllerJournal {
+    /// Check the global descriptor from the original accepted Create. The
+    /// caller already checked access to this parent and holds its authority lock.
+    pub(crate) fn checkpoint_validation_template_matches(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        digest: &sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<bool, JournalError> {
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let session = inbox.sessions.iter().find(|session| {
+            session.id == identity.session && session.owner == identity.operation.owner
+        });
+        let matches = session.is_some_and(|session| {
+            session.entries.iter().any(|entry| {
+                matches!(&entry.intent.request.operation,
+                    LifecycleOperation::Create { create, .. }
+                    if create.template_revision == *revision
+                        && &create.template_digest == digest.as_bytes())
+            })
+        });
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(matches)
+    }
+
+    /// Resolve the current native Create back to its original accepted host inbox entry.
+    pub(crate) fn initial_workspace_target(
+        &self,
+        key: sandbox_controller_core::OperationKey,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>, JournalError>
+    {
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let Some(inbox) = codec::load(&tx)? else {
+            return Ok(None);
+        };
+        codec::validate(&tx, &world)?;
+        let session = inbox.sessions.iter().find(|session| {
+            session.local.is_some_and(|local| {
+                local.sandbox == key.sandbox && local.operation == key.operation
+            })
+        });
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let entry = session.entries.iter().find(|entry| {
+            entry.intent.accepted_version == session.current_version
+                && entry.local_operation == Some(key.operation)
+                && matches!(&entry.intent.request.operation, LifecycleOperation::Create { target_incarnation, .. }
+                    if session.incarnation == Some(*target_incarnation))
+        }).filter(|_| !session.terminal && session.refusal.is_none()).ok_or(JournalError::Conflict)?;
+        let target = sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
+            create: entry.intent.request.binding.key.clone(),
+            session: entry.intent.request.binding.session.clone(),
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(Some(target))
+    }
+}

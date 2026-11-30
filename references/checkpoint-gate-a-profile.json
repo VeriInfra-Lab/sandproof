@@ -1,0 +1,18 @@
+{
+  "scope": "training-workspace",
+  "max_plans": 16,
+  "max_bytes": 201326592,
+  "volume_bytes": 67108864,
+  "slots": [
+    {
+      "slot": "original",
+      "kind": "session",
+      "work_cgroup": "/sys/fs/cgroup/system.slice/sandproof-checkpoint-worker.service",
+      "sdk_cgroup": "/sys/fs/cgroup/system.slice/sandproof-envd.service",
+      "workspace": "/work",
+      "port": 49983,
+      "health": "/usr/lib/sandproof-checkpoint/gate-a-health",
+      "worker_unit": "sandproof-checkpoint-worker.service"
+    }
+  ]
+}

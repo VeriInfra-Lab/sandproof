@@ -114,6 +114,16 @@ struct BranchingFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckpointSaveFile {
+    limits: crate::checkpoint::CheckpointLimits,
+    revision: sandproof_protocol::ResourceId,
+    scope: sandproof_protocol::ResourceId,
+    storage_bytes: std::num::NonZeroU64,
+    isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeploymentFile {
     deployment_id: DeploymentId,
     center_id: CenterId,
@@ -146,6 +156,7 @@ struct DeploymentFile {
     template_registrations: Vec<TemplateRegistration>,
     artifact_service: artifacts::ArtifactFile,
     branching: Option<BranchingFile>,
+    checkpoint_save: Option<CheckpointSaveFile>,
 }
 
 /// Validated ingredients only. No `Debug`/`Serialize` exposes user/Redis keys.
@@ -154,6 +165,7 @@ struct DeploymentFile {
 pub struct CenterAssemblyInputs {
     pub application: CenterConfig,
     pub branching_enabled: bool,
+    pub checkpoint_save: Option<crate::CheckpointSavePolicy>,
     pub bind: SocketAddr,
     pub credentials: Vec<ApiCredential>,
     pub admission: Arc<RequestAdmission>,
@@ -425,6 +437,7 @@ impl CenterAssemblyInputs {
         }
         file.data_transfer.validate().map_err(|_| invalid())?;
         let admission = RequestAdmission::new(file.request_admission).map_err(|_| invalid())?;
+        validate_checkpoint_isolation(&file)?;
         let credentials = credentials(file.credentials, &file.tenants)?;
         let token_key = data_token_key(&file.data_token_key, owner)?;
         let registration = lifecycle_registration(
@@ -461,6 +474,7 @@ impl CenterAssemblyInputs {
             file.branching,
             &file.nodes,
         )?;
+        let (metadata, checkpoint_save) = checkpoint_registration(metadata, file.checkpoint_save)?;
         let provisioning = BusinessEnvelope {
             center: registration,
             metadata,
@@ -476,6 +490,7 @@ impl CenterAssemblyInputs {
         Ok(Self {
             application,
             branching_enabled,
+            checkpoint_save,
             bind: file.bind,
             credentials,
             admission,
@@ -492,6 +507,49 @@ impl CenterAssemblyInputs {
             private_build_boundary,
         })
     }
+}
+
+fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyError> {
+    if let Some(saved) = &file.checkpoint_save {
+        let grant = &saved.isolated_validation;
+        let tenant = grant.tenant.to_string();
+        if grant.deployment != file.deployment_id
+            || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
+            || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
+            || !file.bind.ip().is_loopback()
+        {
+            return Err(AssemblyError::InvalidConfiguration);
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_registration(
+    metadata: RegistryMetadata,
+    checkpoint: Option<CheckpointSaveFile>,
+) -> Result<(RegistryMetadata, Option<crate::CheckpointSavePolicy>), AssemblyError> {
+    let Some(saved) = checkpoint else {
+        return Ok((metadata, None));
+    };
+    let grant = &saved.isolated_validation;
+    let descriptor = metadata
+        .artifact_binding(&saved.revision, grant.descriptor_digest.as_bytes())
+        .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    if saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
+        || descriptor.owner != Some(grant.tenant.get())
+    {
+        return Err(AssemblyError::InvalidConfiguration);
+    }
+    let metadata = metadata
+        .with_checkpoints(saved.limits, vec![saved.revision])
+        .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    Ok((
+        metadata,
+        Some(crate::CheckpointSavePolicy {
+            scope: saved.scope,
+            storage_bytes: saved.storage_bytes,
+        }),
+    ))
 }
 
 fn registry_metadata(

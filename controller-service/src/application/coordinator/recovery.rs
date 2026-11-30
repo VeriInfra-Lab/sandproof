@@ -307,10 +307,11 @@ fn blocked_launch_configs<H: LaunchConfiguration>(
             blocked.insert(*sandbox);
             continue;
         }
+        let workspace = journal.initial_workspace_target(key).map_err(map_journal)?;
         if !ensure_launch_config(
             host,
             (*sandbox, record.generation),
-            &options,
+            (&options, workspace.as_ref()),
             registered.is_some(),
             unclaimed,
             context,
@@ -389,14 +390,18 @@ fn register_recovered_credential(
 fn ensure_launch_config<H: LaunchConfiguration>(
     host: &H,
     execution: (core::SandboxId, core::Generation),
-    options: &crate::CreateOptions,
+    configuration: (
+        &crate::CreateOptions,
+        Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ),
     registered: bool,
     unclaimed: bool,
     context: FaultContext,
     first_fault: &mut Option<FaultRecord>,
 ) -> Result<bool, ApplicationError> {
     let (sandbox, generation) = execution;
-    let fault = match host.has_bound_launch_config(sandbox, generation, options) {
+    let (options, workspace) = configuration;
+    let fault = match host.has_lifecycle_launch_config(sandbox, generation, options, workspace) {
         Ok(true) => return Ok(true),
         // A registered credential or a claimed action forbids token rotation,
         // even if the original descriptor is no longer readable.
@@ -405,7 +410,13 @@ fn ensure_launch_config<H: LaunchConfiguration>(
             FaultKind::CredentialUnavailable,
             context,
         ),
-        Ok(false) => match host.put_bound_launch_config(sandbox, generation, &token()?, options) {
+        Ok(false) => match host.put_lifecycle_launch_config(
+            sandbox,
+            generation,
+            &token()?,
+            options,
+            workspace,
+        ) {
             Ok(()) => return Ok(true),
             Err(error) => FaultRecord::application(FaultStage::PutCredential, &error, context),
         },

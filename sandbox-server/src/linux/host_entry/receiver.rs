@@ -1,4 +1,6 @@
 //! Mandatory production ports share one original facade and trusted cache.
+mod checkpoint_preparation;
+
 use super::cache::TemplateCache;
 use axum::{
     body::Body,
@@ -31,6 +33,8 @@ pub(super) struct RegisteredHost {
     pub(super) compute: ComputeLimits,
     pub(super) node: NodeIdentity,
     pub(super) retention_slots: u16,
+    pub(super) checkpoint_preparation: Option<super::configuration::CheckpointPreparationFile>,
+    pub(super) checkpoint_save: Option<super::configuration::CheckpointSaveFile>,
 }
 impl LifecycleReceiver for RegisteredHost {
     async fn branch_control(
@@ -57,6 +61,92 @@ impl LifecycleReceiver for RegisteredHost {
                 NativeBranchControl::exchange,
             )
             .await
+    }
+
+    async fn checkpoint_preparation(
+        &self,
+        call: sandproof_internal::checkpoint_preparation::PreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::checkpoint_preparation::PreparationReply, ReceiveError> {
+        self.receive_checkpoint_preparation(call, context).await
+    }
+
+    async fn checkpoint_save(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError> {
+        let intent = &call.dispatch.intent;
+        let config = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                config.revision == intent.template_revision
+                    && config.scope == intent.scope
+                    && config.isolated_validation.tenant.get().to_string()
+                        == intent.operation.owner.as_str()
+                    && intent.storage_bytes <= config.max_bytes
+            })
+            .cloned()
+            .ok_or(ReceiveError::Unavailable)?;
+        self.facade
+            .lifecycle()
+            .drive_checkpoint_capture(
+                context,
+                call.dispatch,
+                config.root.clone(),
+                call.observe,
+                config.isolated_validation.descriptor_digest,
+                move |host, parent| {
+                    use sandproof_controller_service::application::ApplicationError;
+
+                    let control = host
+                        .prepare_branch_control(
+                            parent.sandbox(),
+                            parent.vm(),
+                            parent.generation(),
+                            &config.native_pin,
+                            1,
+                        )?
+                        .ok_or(ApplicationError::Conflict)?;
+                    let runtime = control
+                        .runtime_id()
+                        .try_into()
+                        .map_err(|_| ApplicationError::Conflict)?;
+                    let generation = parent
+                        .generation()
+                        .try_into()
+                        .map_err(|_| ApplicationError::Conflict)?;
+                    let guest = NativeSaveGuest(
+                        control,
+                        std::time::Duration::from_millis(config.stream_timeout_ms.get()),
+                    );
+                    if !call.observe {
+                        guest.require_checkpoint_probe(&runtime, generation)?;
+                    }
+                    Ok((
+                        guest,
+                        sandproof_host_service::CheckpointGuestBinding {
+                            revision: config.revision,
+                            scope: config.scope,
+                            template: config.template,
+                            tool: config.tool,
+                            runtime,
+                            generation,
+                        },
+                    ))
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                sandproof_controller_service::application::ApplicationError::Conflict => {
+                    ReceiveError::Conflict
+                }
+                sandproof_controller_service::application::ApplicationError::QuotaExceeded => {
+                    ReceiveError::Capacity
+                }
+                _ => ReceiveError::Unavailable,
+            })
     }
 
     async fn observe_resume(
@@ -174,5 +264,64 @@ impl StatusReceiver for RegisteredHost {
             observed_at_ms,
             free,
         })
+    }
+}
+
+struct NativeSaveGuest(NativeBranchControl, std::time::Duration);
+
+impl NativeSaveGuest {
+    fn require_checkpoint_probe(
+        &self,
+        runtime_id: &sandproof_protocol::ResourceId,
+        generation: std::num::NonZeroU64,
+    ) -> Result<(), sandproof_controller_service::application::ApplicationError> {
+        use sandproof_controller_service::application::ApplicationError;
+        use sandproof_host_service::CheckpointGuestPort;
+        use serde_json::json;
+
+        let runtime = json!({"runtime_id": runtime_id, "generation": generation});
+        let request = serde_json::to_vec(&json!({
+            "operation": "checkpoint_probe", "version": 1, "runtime": runtime,
+        }))
+        .map_err(|_| ApplicationError::Invalid)?;
+        let reply = self.capture(&request)?;
+        if serde_json::from_slice::<serde_json::Value>(&reply).ok()
+            != Some(json!({"version": 1, "runtime": runtime, "status": "available"}))
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
+    type Stream = sandbox_runtime::HotFanoutMaterialStream;
+
+    fn capture(
+        &self,
+        request: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::application::ApplicationError> {
+        use sandproof_controller_service::application::{
+            ApplicationError,
+            branching::{BranchProviderReply, BranchProviderRequest},
+        };
+        let BranchProviderReply::Guest(reply) =
+            self.0.exchange(BranchProviderRequest::Guest(request))?
+        else {
+            return Err(ApplicationError::OutcomeUnknown);
+        };
+        Ok(reply)
+    }
+
+    fn open_material(
+        &self,
+        request: &[u8],
+    ) -> Result<(Vec<u8>, Self::Stream), sandproof_controller_service::JournalError> {
+        let mut stream = self
+            .0
+            .open_checkpoint_material(request, self.1)
+            .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)?;
+        let header = stream.reply()?;
+        Ok((header, stream))
     }
 }

@@ -1,0 +1,267 @@
+//! Original restore/fork preparation claims in the host `SQLite` authority.
+use super::{CheckpointMaterialWork, ControllerJournal, WorldTransaction, bound_root, ownership};
+use crate::{JournalError, application::HostBranchParent, capture::SourceProcessIdentity};
+use rusqlite::{Connection, OptionalExtension, params};
+use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
+use serde::Serialize;
+use std::{collections::HashSet, num::NonZeroU64, path::Path};
+
+const TABLE: &str = "host_checkpoint_preparation";
+const SQL: &str = "CREATE TABLE host_checkpoint_preparation (
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_material_reader(operation),
+    binding BLOB NOT NULL CHECK(length(binding)<=16384),
+    evidence BLOB NOT NULL CHECK(length(evidence) BETWEEN 32 AND 2048 AND length(evidence)%32=0)
+)";
+
+const REGISTRATION_TABLE: &str = "host_checkpoint_preparation_format";
+const REGISTRATION_SQL: &str = "CREATE TABLE host_checkpoint_preparation_format (
+    id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version=1)
+)";
+
+/// A protected dispatcher projects the original accepted work, its complete
+/// immutable allocation and the exact ordered private guest plans into this binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CheckpointPreparation {
+    pub reader: CheckpointMaterialWork,
+    /// Digest of the immutable accepted key, inputs and allocation before dispatch.
+    pub original_prepare: ContentDigest,
+    pub runtime_id: ResourceId,
+    pub runtime_generation: NonZeroU64,
+    /// One exact private guest plan digest per ordinal in the original allocation.
+    pub candidate_plans: Vec<ContentDigest>,
+}
+
+/// Empty slots retain unknown responsibility. Only a complete ordered set can
+/// supply aggregate Prepared evidence to the original center operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckpointPreparationStatus {
+    Absent,
+    Unknown(Vec<Option<ContentDigest>>),
+    Prepared(Vec<ContentDigest>),
+}
+
+pub(crate) struct PreparationBinding<'a> {
+    pub(crate) original: &'a CheckpointPreparation,
+    pub(crate) carrier: &'a HostBranchParent,
+    pub(crate) process: &'a SourceProcessIdentity,
+}
+
+fn present(digest: &ContentDigest) -> bool {
+    *digest.as_bytes() != [0; 32]
+}
+
+impl PreparationBinding<'_> {
+    fn key_and_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), JournalError> {
+        let work = self.original;
+        let plans = &work.candidate_plans;
+        if !present(&work.original_prepare)
+            || !(1..=usize::from(crate::application::branching::MAX_HOT_FANOUT_BRANCHES))
+                .contains(&plans.len())
+            || !plans.iter().all(present)
+            || plans
+                .iter()
+                .map(ContentDigest::as_bytes)
+                .collect::<HashSet<_>>()
+                .len()
+                != plans.len()
+        {
+            return Err(JournalError::Conflict);
+        }
+        Ok((
+            serde_json::to_vec(&work.reader.operation)?,
+            serde_json::to_vec(&(work, self.carrier, self.process))?,
+        ))
+    }
+}
+
+fn has_schema(connection: &Connection, name: &str, expected: &str) -> Result<bool, JournalError> {
+    let registered: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match registered.as_deref() {
+        Some(sql) if sql == expected => Ok(true),
+        Some(_) => Err(JournalError::CorruptStore),
+        None => Ok(false),
+    }
+}
+
+fn registration(connection: &Connection) -> Result<bool, JournalError> {
+    if !has_schema(connection, REGISTRATION_TABLE, REGISTRATION_SQL)? {
+        return Ok(false);
+    }
+    let version: Option<i64> = connection
+        .query_row(
+            "SELECT version FROM host_checkpoint_preparation_format WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if version != Some(1) || !has_schema(connection, TABLE, SQL)? {
+        return Err(JournalError::CorruptStore);
+    }
+    Ok(true)
+}
+
+// Called only with the exact original material schema and root pinned by the
+// same writer transaction. Older, unknown schemas are rejected before here.
+pub(super) fn install(tx: &WorldTransaction<'_>) -> Result<bool, JournalError> {
+    if registration(tx)? {
+        return Ok(false);
+    }
+    if !has_schema(tx, TABLE, SQL)? {
+        tx.execute_batch(SQL)?;
+    }
+    tx.execute_batch(REGISTRATION_SQL)?;
+    tx.execute(
+        "INSERT INTO host_checkpoint_preparation_format VALUES(1,1)",
+        [],
+    )?;
+    Ok(true)
+}
+
+fn require_schema(connection: &Connection) -> Result<(), JournalError> {
+    if registration(connection)? {
+        Ok(())
+    } else {
+        Err(JournalError::UnsupportedStore)
+    }
+}
+
+fn load(
+    connection: &Connection,
+    operation: &[u8],
+    binding: &[u8],
+    count: usize,
+) -> Result<Option<Vec<u8>>, JournalError> {
+    require_schema(connection)?;
+    let row: Option<(Vec<u8>, Vec<u8>)> = connection
+        .query_row(
+            "SELECT binding,evidence FROM host_checkpoint_preparation WHERE operation=?1",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((original, evidence)) if original == binding && evidence.len() == count * 32 => {
+            Ok(Some(evidence))
+        }
+        Some((original, _)) if original == binding => Err(JournalError::CorruptStore),
+        Some(_) => Err(JournalError::Conflict),
+        None => Ok(None),
+    }
+}
+
+fn decode(bytes: &[u8]) -> CheckpointPreparationStatus {
+    let evidence: Vec<_> = bytes
+        .chunks_exact(32)
+        .map(|slot| {
+            let bytes: [u8; 32] = slot.try_into().expect("fixed width");
+            (bytes != [0; 32]).then(|| ContentDigest::from_sha256(bytes))
+        })
+        .collect();
+    match evidence.iter().copied().collect::<Option<Vec<_>>>() {
+        Some(complete) => CheckpointPreparationStatus::Prepared(complete),
+        None => CheckpointPreparationStatus::Unknown(evidence),
+    }
+}
+
+impl ControllerJournal {
+    pub(crate) fn checkpoint_preparation(
+        &self,
+        root: &Path,
+        binding: &PreparationBinding<'_>,
+    ) -> Result<CheckpointPreparationStatus, JournalError> {
+        let connection = &self.journal.connection;
+        self.committed_world.ensure_ready(connection)?;
+        bound_root(connection, root)?;
+        let (operation, original) = binding.key_and_bytes()?;
+        Ok(load(
+            connection,
+            &operation,
+            &original,
+            binding.original.candidate_plans.len(),
+        )?
+        .as_deref()
+        .map_or(CheckpointPreparationStatus::Absent, decode))
+    }
+
+    pub(crate) fn claim_checkpoint_preparation(
+        &mut self,
+        root: &Path,
+        binding: &PreparationBinding<'_>,
+    ) -> Result<(), JournalError> {
+        let (operation, original) = binding.key_and_bytes()?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        require_schema(&tx)?;
+        // Atomic with the claim. An uncertain commit never grants dispatch.
+        let (_, _, inserted) = ownership::pin_reader(&tx, root, &binding.original.reader)?;
+        if !inserted {
+            return Err(JournalError::Conflict);
+        }
+        tx.execute(
+            "INSERT INTO host_checkpoint_preparation(operation,binding,evidence) VALUES(?1,?2,?3)",
+            params![
+                operation,
+                original,
+                vec![0_u8; binding.original.candidate_plans.len() * 32]
+            ],
+        )?;
+        tx.commit()
+    }
+
+    pub(crate) fn require_checkpoint_preparation_reader(
+        &self,
+        work: &CheckpointMaterialWork,
+    ) -> Result<(), JournalError> {
+        match ownership::reader(&self.journal.connection, work)? {
+            Some(false) => Ok(()),
+            _ => Err(JournalError::Conflict),
+        }
+    }
+
+    pub(crate) fn record_checkpoint_preparation(
+        &mut self,
+        binding: &PreparationBinding<'_>,
+        observed: Vec<Option<ContentDigest>>,
+    ) -> Result<CheckpointPreparationStatus, JournalError> {
+        let count = binding.original.candidate_plans.len();
+        if observed.len() != count || !observed.iter().flatten().all(present) {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        let (operation, original) = binding.key_and_bytes()?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let evidence = load(&tx, &operation, &original, count)?.ok_or(JournalError::Conflict)?;
+        if ownership::reader(&tx, &binding.original.reader)? != Some(false) {
+            return Err(JournalError::Conflict);
+        }
+        let updated = merge_evidence(&evidence, observed)?;
+        if evidence != updated {
+            tx.execute(
+                "UPDATE host_checkpoint_preparation SET evidence=?2 WHERE operation=?1",
+                params![operation, updated],
+            )?;
+            tx.commit()?;
+        }
+        Ok(decode(&updated))
+    }
+}
+
+fn merge_evidence(
+    evidence: &[u8],
+    observed: Vec<Option<ContentDigest>>,
+) -> Result<Vec<u8>, JournalError> {
+    let mut updated = evidence.to_vec();
+    for (slot, digest) in updated.chunks_exact_mut(32).zip(observed) {
+        if let Some(digest) = digest {
+            if *slot != [0; 32] && slot != digest.as_bytes() {
+                return Err(JournalError::InvalidHostEvidence);
+            }
+            slot.copy_from_slice(digest.as_bytes());
+        }
+    }
+    Ok(updated)
+}

@@ -65,6 +65,7 @@ mod source_process;
 mod terminated_capture;
 use decisions::fence_can_advance;
 pub use execution::ExecutionReport;
+pub(crate) use execution::emit_work_fault;
 pub use readonly::LinuxObservation;
 #[path = "host_lease.rs"]
 mod host_lease;
@@ -91,12 +92,18 @@ pub struct HotFanoutTemplate {
     pub descriptor_digest: [u8; 32],
     pub checkpoint_id: String,
     pub max_branches: u8,
+    /// Require the host-only initial checkpoint runtime binding at cold boot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_bootstrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_scope: Option<sandproof_protocol::ResourceId>,
 }
 
 impl HotFanoutTemplate {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.descriptor_digest != [0; 32]
+            && self.checkpoint_bootstrap == self.checkpoint_scope.is_some()
             && (1..=MAX_HOT_FANOUT_BRANCHES).contains(&u16::from(self.max_branches))
             && (1..=64).contains(&self.checkpoint_id.len())
             && self.checkpoint_id.as_bytes()[0].is_ascii_alphanumeric()
@@ -202,6 +209,8 @@ struct GuestSecret {
     template: Option<TemplateBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hot_fanout: Option<HotFanoutTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

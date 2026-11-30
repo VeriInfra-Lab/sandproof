@@ -22,6 +22,10 @@ mod bounded;
 mod branching;
 mod capture;
 mod checkpoint;
+#[cfg(unix)]
+mod checkpoint_handoff;
+#[cfg(unix)]
+mod checkpoint_material;
 mod identity;
 mod internal_inbox;
 mod lifecycle_inbox;
@@ -50,6 +54,16 @@ pub use branching::{
 };
 pub use checkpoint::{
     CheckpointInfo, CheckpointProgress, HostReleaseWitness, MaintenanceConfig, RetirementCandidate,
+};
+#[cfg(unix)]
+pub(crate) use checkpoint_material::PreparationBinding;
+#[cfg(unix)]
+pub use checkpoint_material::{
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
+    CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
+    CheckpointMaterialWork, CheckpointPreparation, CheckpointPreparationStatus,
+    CheckpointReadMaterial, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 
 #[cfg(test)]

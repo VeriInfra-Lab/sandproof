@@ -42,3 +42,43 @@ impl InternalClient {
             .map_err(|_| TransportError::Deadline)?
     }
 }
+
+impl InternalClient {
+    /// Invoke only the bound host over the registered mutually authenticated channel.
+    ///
+    /// # Errors
+    /// Invalid or unknown replies cannot publish a save.
+    pub async fn checkpoint_save(
+        &self,
+        call: &sandproof_protocol::checkpoint::host::SaveCall,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, TransportError> {
+        use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SAVE_PATH, SaveAdoption};
+        let intent = &call.dispatch.intent;
+        if !call.dispatch.valid() || intent.node != self.endpoint.node {
+            return Err(TransportError::Rejected);
+        }
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        let work = async {
+            let input =
+                encode_bounded(call, SAVE_BODY_BYTES).map_err(|_| TransportError::Rejected)?;
+            let output = self
+                .exchange_bytes(SAVE_PATH, input, SAVE_BODY_BYTES, SAVE_BODY_BYTES)
+                .await?;
+            let reply: Option<SaveAdoption> =
+                serde_json::from_slice(&output).map_err(|_| TransportError::InvalidResponse)?;
+            if reply
+                .as_ref()
+                .is_some_and(|r| r.intent != *intent || r.reserved_bytes > intent.storage_bytes)
+            {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(reply)
+        };
+        timeout(self.limits.request_timeout, work)
+            .await
+            .map_err(|_| TransportError::Deadline)?
+    }
+}

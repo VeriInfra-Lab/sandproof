@@ -3,6 +3,7 @@ use super::{
     BodyExt, Bytes, CertificatePin, Full, Incoming, LifecycleReceiver, Limited, Method,
     ReceiveError, Request, Response, StatusCode, ValidationReceiver, json_response, response,
 };
+use crate::checkpoint_preparation::{BODY_BYTES as PREPARATION_BODY_BYTES, PreparationCall};
 use crate::lifecycle::{CREATE_OBSERVATION_BODY_BYTES, CenterPeerRegistration, REQUEST_BODY_BYTES};
 use http_body_util::Collected;
 use sandproof_controller_service::application::branching::{
@@ -22,6 +23,8 @@ pub(super) enum Call {
     Validation,
     RenewalConfirm,
     BranchControl,
+    CheckpointPreparation,
+    SaveCheckpoint,
 }
 
 pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
@@ -43,8 +46,12 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     if request.method() != Method::POST {
         return response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
     }
-    let limit = if matches!(call, Call::BranchControl) {
+    let limit = if matches!(call, Call::SaveCheckpoint) {
+        sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES
+    } else if matches!(call, Call::BranchControl) {
         BRANCH_CONTROL_BODY_BYTES
+    } else if matches!(call, Call::CheckpointPreparation) {
+        PREPARATION_BODY_BYTES
     } else if matches!(call, Call::Validation) {
         crate::template::VALIDATION_REQUEST_BODY_BYTES
     } else if matches!(call, Call::RenewalConfirm) {
@@ -58,8 +65,14 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Ok(body) => body,
         Err(status) => return response(status, Bytes::new()),
     };
+    if matches!(call, Call::SaveCheckpoint) {
+        return checkpoint_command(&body.to_bytes(), context, handler).await;
+    }
     if matches!(call, Call::BranchControl) {
         return branch_command(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::CheckpointPreparation) {
+        return checkpoint_preparation(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::Validation) {
         return super::validation_evidence(&body.to_bytes(), context, handler).await;
@@ -145,6 +158,26 @@ async fn read_command(
         .collect()
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn checkpoint_preparation<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    let Ok(call) = serde_json::from_slice::<PreparationCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.checkpoint_preparation(call.clone(), context).await {
+        Ok(reply) if reply.matches(&call) => json_response(&reply, PREPARATION_BODY_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
 }
 
 async fn branch_command<H: LifecycleReceiver>(
@@ -278,6 +311,34 @@ async fn terminal_command<H: LifecycleReceiver>(
     }
     match handler.close_window(request.clone(), context).await {
         Ok(ack) if ack.matches(&request) => json_response(&ack, TERMINAL_RESULT_BODY_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_command<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SaveCall};
+    let Ok(call) = serde_json::from_slice::<SaveCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.dispatch.valid() || call.dispatch.parent.validate(&context).is_err() {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    let intent = call.dispatch.intent.clone();
+    match handler.checkpoint_save(call, context).await {
+        Ok(reply)
+            if reply
+                .as_ref()
+                .is_none_or(|r| r.intent == intent && r.reserved_bytes <= intent.storage_bytes) =>
+        {
+            json_response(&reply, SAVE_BODY_BYTES)
+        }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())

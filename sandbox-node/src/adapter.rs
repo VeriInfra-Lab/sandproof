@@ -68,6 +68,21 @@ impl NodeHost {
             .prepare_branch_control(sandbox, vm, generation, checkpoint, count)
     }
 
+    /// Connect only to the VMM selected independently from its original
+    /// committed Prepare/Activate receipts. The application retains the exact
+    /// native generation's helper gate throughout the exchange.
+    ///
+    /// # Errors
+    /// Refuses an absent, replaced or otherwise unverifiable source process.
+    pub fn checkpoint_candidate_control(
+        &self,
+        carrier: &sandproof_controller_service::application::HostBranchParent,
+        source: &sandproof_controller_service::capture::SourceProcessIdentity,
+    ) -> Result<crate::NativeBranchControl, ApplicationError> {
+        self.worker
+            .checkpoint_candidate_control(carrier.sandbox(), carrier.vm(), source)
+    }
+
     /// Pause only the source of an already committed and claimed `FreezeVm`.
     /// The service independently binds the full external operation to this
     /// native action and supplies the requirement from the original saved work.
@@ -615,12 +630,11 @@ impl WorkRecovery for NodeHost {
         match self.worker.observe_action(action) {
             Ok(receipt) => Some(receipt),
             Err(error) => {
-                project(
+                crate::linux::emit_work_fault(
                     FaultStage::Observe,
                     FaultContext::action(action),
                     error.as_ref(),
-                )
-                .emit();
+                );
                 None
             }
         }
@@ -853,6 +867,27 @@ fn relay_launch_error(
 }
 
 impl DataRelay for NodeHost {
+    fn acquire_checkpoint_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        self.worker
+            .acquire_checkpoint_gate(sandbox, vm, generation)
+            .map(Some)
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<sandbox_runtime::RuntimeError>(),
+                    Some(sandbox_runtime::RuntimeError::HelperGateBusy)
+                ) {
+                    ApplicationError::DataGateBusy
+                } else {
+                    ApplicationError::Busy
+                }
+            })
+    }
+
     fn acquire_data_gate(
         &self,
         sandbox: core::SandboxId,
@@ -1150,6 +1185,43 @@ impl LaunchConfiguration for NodeHost {
     ) -> Result<bool, ApplicationError> {
         self.worker
             .has_bound_launch_secret(sandbox, generation, options)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::CheckCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn put_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        token: &str,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<(), ApplicationError> {
+        self.worker
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::PutCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn has_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
             .map_err(|error| {
                 busy(
                     error.as_ref(),
