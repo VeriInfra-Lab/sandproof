@@ -31,6 +31,62 @@ ExecStart=/usr/local/bin/envd -verbose -no-cgroups
 ProtectControlGroups=yes
 """
 PRODUCT_CONFIG = "/etc/sandproof-checkpoint"
+PROJECT = Path(__file__).resolve().parents[1]
+GATE_A_PROFILE = PROJECT / "references/checkpoint-gate-a-profile.json"
+GATE_A_WORKER_SHA256 = "79fa61847f92f9099c1c5b710144ac068b77d64793f9d5a15ff8d01bb479238b"
+NESTED = "/work/checkpoint-probe-" + "b" * 32
+WORKER_UNIT = "/etc/systemd/system/sandproof-checkpoint-worker.service"
+WORKER_SERVICE = f"""[Unit]
+Description=Sandproof isolated gate A checkpoint workload
+After=sandproof-envd.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/work
+ExecStart=/usr/bin/python3 -I -B {INSTALL}/gate-a-worker.py {NESTED} 0
+Restart=no
+StandardInput=null
+StandardOutput=null
+StandardError=null
+"""
+
+
+def _isolated_gate_a(disk, scratch):
+    account = [row.split(":") for row in debugfs(disk, "cat /etc/passwd").splitlines()
+               if row.startswith("ubuntu:")]
+    if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
+        raise ValueError("original Ubuntu workspace account does not match")
+    for where in ("/work", NESTED):
+        if "Inode:" in debugfs(disk, f"stat {where}"):
+            raise ValueError("isolated workspace path already exists")
+        debugfs(disk, f"mkdir {where}", writable=True)
+    for key, value in (("uid", "1000"), ("gid", "1000"), ("mode", "0040700")):
+        debugfs(disk, f"set_inode_field {NESTED} {key} {value}", writable=True)
+    info = debugfs(disk, f"stat {NESTED}")
+    if "Mode:  0700" not in info or "User:  1000" not in info or "Group:  1000" not in info:
+        raise ValueError("isolated workspace directory ownership differs")
+    for name, data in (("marker", "twelve"), ("cursor", "abcdefghijklmnopqrstuvwxyz0123456789")):
+        local = scratch / name
+        local.write_text(data, encoding="ascii")
+        path = f"{NESTED}/{name}"
+        put_file(disk, local, path, 0o644)
+        for key in ("uid", "gid"):
+            debugfs(disk, f"set_inode_field {path} {key} 1000", writable=True)
+        info = debugfs(disk, f"stat {path}")
+        if "User:  1000" not in info or "Group:  1000" not in info:
+            raise ValueError("original workload file ownership differs")
+    unit = scratch / "gate-a-unit"
+    unit.write_text(WORKER_SERVICE)
+    modules = PROJECT / "tools/hot_fanout"
+    worker = modules / "gate_a_worker.py"
+    if digest(worker) != GATE_A_WORKER_SHA256:
+        raise ValueError("original nested workload has changed")
+    return [(GATE_A_PROFILE, PRODUCT_CONFIG + "/workspace.json", 0o400),
+            (worker, f"{INSTALL}/gate-a-worker.py", 0o444),
+            (modules / "gate_a_health.py", f"{INSTALL}/gate-a-health", 0o500),
+            (unit, WORKER_UNIT, 0o444)]
 
 
 def build(args):
@@ -71,7 +127,7 @@ def build(args):
             debugfs(disk, f"mkdir {directory}", writable=True)
         exe, unit, start, gate = (root / name for name in ("checkpoint.pyz", "unit", "start", "gate"))
         bootstrap = WORKLOAD.replace("workload=on_branch)",
-                                      "workload=on_branch, workspace=startup_workspace(),\n"
+                                      "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
                                       "                          envd_sha256=ENVD_PIN, whole_vm=True)")
         prefix = ("from tools.hot_fanout.workspace_startup import startup_workspace\n"
                   f"CHECKPOINT = {args.checkpoint!r}\nBRANCHES = {args.max_branches}\n"
@@ -89,7 +145,9 @@ def build(args):
             copied = root / name
             verified_copy(source, copied, {"bytes": source.stat().st_size, "sha256": expected})
             items.append((copied, f"{INSTALL}/{name}", 0o400))
-        if args.profile is not None:
+        if args.isolated_gate_a:
+            items.extend(_isolated_gate_a(disk, root))
+        elif args.profile is not None:
             if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
                 raise ValueError("protected workspace profile requires a pinned bounded file")
             profile = root / "workspace.json"
@@ -137,7 +195,8 @@ def build(args):
                      "max_branches": args.max_branches},
         "max_batches": args.max_batches, "max_branches_per_vm": args.max_branches},
         "envd_sha256": lock["envd"]["sha256"], "tool_sha256": digest(manifest),
-        "workspace_profile_installed": args.profile is not None, "product_launch_approved": False}
+        "workspace_profile_installed": args.profile is not None or args.isolated_gate_a,
+        "isolated_gate_a": args.isolated_gate_a, "product_launch_approved": False}
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
     manifest.chmod(0o400)
     receipt.chmod(0o400)
@@ -152,7 +211,9 @@ def main():
         parser.add_argument("--" + name, required=True)
     for name in ("max-branches", "max-batches", "vcpus", "memory-mib", "host-memory-mib"):
         parser.add_argument("--" + name, type=int, required=True)
-    parser.add_argument("--profile", type=Path)
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--profile", type=Path)
+    profile.add_argument("--isolated-gate-a", action="store_true")
     parser.add_argument("--profile-sha256")
     print(build(parser.parse_args()))
 

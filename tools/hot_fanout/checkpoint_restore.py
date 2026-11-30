@@ -11,6 +11,7 @@ import stat
 from .checkpoint import Plan, Target, VERSION
 from .checkpoint_linux import Process, _pids, _state, _wait, _workspace_matches, source_matches
 from .control import private_directory, sync_directory
+from .workspace_registry import OBSERVE, REGISTER
 
 _FREEZE = "checkpoint_freeze_source"
 _CONTINUE = "checkpoint_continue_source"
@@ -161,6 +162,12 @@ class RestoreGuest:
             if type(request) is not dict or type(request.get("operation")) is not str:
                 raise ValueError("invalid restore request")
             action = request["operation"]
+            if self.ingress is not None and action in {REGISTER, OBSERVE}:
+                return self.ingress.dispatch(self.owner, request)
+            if self.ingress is not None and action == "checkpoint_capture":
+                plan = Plan.parse(request.get("plan"))
+                self.owner._check_plan(plan)
+                self.ingress.source_for(plan.target)
             if action == "checkpoint_bind_runtime" and self.has_pending_effects():
                 raise ValueError("restore source has pending effects")
             if action in _OPERATIONS:

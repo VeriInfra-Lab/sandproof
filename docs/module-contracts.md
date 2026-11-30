@@ -60,7 +60,9 @@ vsock。启动、观察和释放的成功都绑定原计划，未收到可信响
 
 整机恢复时，宿主在已有原 Activate 许可后发送 `checkpoint_bind_runtime` v1。绑定请求核对前任运行代、严格递增且不同名的新运行代，以及同一原操作 ID、授权工作摘要和整机 manifest 摘要。来宾保守拒绝任何未确认已丢弃的工作，原子保存新运行代和完整绑定，才回显 `bound`。`checkpoint_observe_runtime_binding` 只读确认当前登记的同一绑定。旧计划失败、冲突拒绝、绑定写入不确定或缺少精确观察时仍保留原责任。独立的现行 `checkpoint_probe` 成功后宿主才可使用管理就绪结果。
 
-组合镜像以启用的 `sandproof-hot-fanout.service` 启动单一 HOST CID/770。启动从原宿主的 kernel cmdline 接收实际 VM 标识和本地代，使用 root-only 的模板工作区配置登记实际目标、独占写者/SDK cgroup、`/work` 挂载及受保护应用健康命令。登记从当前内核对象核对 PID、启动 ticks 和命名空间并保留原身份。捕获前核对 SDK 的原可执行文件、监听归属、只读 cgroup 视图、无活动连接及独占成员。原计划同步后冻结 SDK cgroup，重新读回同一状态，才进入捕获。来宾看不到全部写者、不能验证围栏或排空时，原操作保持未知。只有原应用连续性通过后释放该计划的围栏。原目标和分支均需受保护注册，旧热分支出现本身不登记其写者。
+组合镜像以启用的 `sandproof-hot-fanout.service` 启动单一 HOST CID/770。实际 VM 标识和本地代由可信宿主的 `checkpoint_bind_initial_runtime` 首次安装。同一旧 donor pin 的只读 `checkpoint_observe_initial_runtime` 对干净启动返回 `unbound`，对同一持久绑定返回 `bound`。首写同步后回执，同参重放，换代走原 Restore 许可。未首次绑定时拒绝 Save。
+
+受保护模板固定工作区 scope、slot、工作负载单元、独占写者/SDK cgroup、`/work` 挂载及健康命令。宿主用独立 `checkpoint_register_workspace` 传同运行身份、原已接受的 Create 键和已登记目标。来宾保存原登记意图后启动该模板单元，从内核对象核对 PID、启动 ticks、命名空间和实际工作区，并以实际独立健康观察确认。同参续核对，`checkpoint_observe_workspace` 只读，不启动或重新登记。首个 Save 不创建登记。捕获前核对 SDK 的原可执行文件、监听归属、只读 cgroup 视图、无活动连接及独占成员。原计划同步后冻结 SDK cgroup，重新读回同一状态，才进入捕获。看不到全部写者、不能验证围栏或排空时保留原操作。原应用连续性通过后才释放原计划的围栏。原目标和分支均需受保护注册，旧热分支出现本身不登记其写者。
 
 恢复进程效果沿同一 770 读取精确原目标登记，未确认源 SDK 围栏时不能冻结或激活。整机冻结成员的初版接收与观察只确认宿主原空名单，且实际旧热分支账本及作用域均空、无工作区未结效果。冻结后继续阻止旧写操作。有成员、重新安装或未核实的解冻保持拒绝，继续按原宿主负责的清理路径处理。
 

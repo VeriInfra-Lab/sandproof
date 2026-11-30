@@ -4,45 +4,30 @@ import logging
 import os
 from pathlib import Path
 
-from .checkpoint_linux import _wait
 from .control import private_directory
-from .workspace_registry import CONFIG, WorkspaceRegistry, boot_runtime
+from .workspace_registry import CONFIG, WorkspaceRegistry
 
 ROOT = Path("/var/lib/sandproof-checkpoint")
 CANDIDATES = Path("/sys/fs/cgroup/sandproof-checkpoint-candidates")
 LOGGER = logging.getLogger(__name__)
 
 
-def startup_workspace():
-    """Return only a positively registered workspace; legacy startup stays available."""
+def startup_workspace(checkpoint_id):
+    """Open static scopes with an empty runtime until HOST CID binds it."""
     try:
-        with Path("/proc/cmdline").open() as source:
-            cmdline = source.read(16385)
-        if len(cmdline) > 16384:
-            raise ValueError("kernel command line exceeds protected startup bound")
-        runtime = boot_runtime(cmdline)
-        if runtime is None or not CONFIG.exists():
+        if not CONFIG.exists():
             return None
         if os.geteuid() != 0:
             raise ValueError("workspace startup requires the protected boot service")
         private_directory(ROOT)
         CANDIDATES.mkdir(exist_ok=True)
-        registry = None
-
-        def registered():
-            nonlocal registry
-            try:
-                registry = WorkspaceRegistry.open(ROOT / "writers")
-                return True
-            except (OSError, ValueError):
-                return False
-
-        _wait(registered)
+        registry = WorkspaceRegistry.open(ROOT / "writers")
     except (OSError, ValueError) as error:
         LOGGER.warning("workspace registration unavailable (%s)", type(error).__name__)
         return None
     cfg = registry.profile
-    return dict(root=ROOT, candidate_cgroups=CANDIDATES, runtime_id=runtime[0], incarnation=runtime[1],
+    return dict(root=ROOT, candidate_cgroups=CANDIDATES, runtime_id=None, incarnation=None,
+                initial_checkpoint_id=checkpoint_id,
                 scope=cfg["scope"], max_plans=cfg["max_plans"], max_bytes=cfg["max_bytes"],
                 volume_sizes=registry.volume_sizes, current_source=registry.current_source,
                 capture_boundary=registry.capture_boundary, prove_continuity=registry.prove_continuity,

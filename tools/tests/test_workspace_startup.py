@@ -10,19 +10,77 @@ from unittest.mock import Mock, patch
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout.checkpoint_linux import Process, Source
 from tools.hot_fanout.whole_vm import WholeVmGuest
-from tools.hot_fanout.workspace_registry import Registration, WorkspaceRegistry, boot_runtime
+from tools.hot_fanout import gate_a_health, gate_a_worker
+from tools.hot_fanout.workspace_registry import OBSERVE, REGISTER, Registration, WorkspaceRegistry
 from tools.tests.test_checkpoint_guest import SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
-    def test_boot_runtime_requires_the_exact_protected_pair(self):
-        self.assertIsNone(boot_runtime("ro root=/dev/vda runtime_id=vm-c"))
-        valid = "sandproof.checkpoint_runtime=vm-c sandproof.checkpoint_generation=9"
-        self.assertEqual(boot_runtime("ro " + valid), ("vm-c", 9))
-        for bad in (valid + " sandproof.checkpoint_generation=10",
-                    valid.split()[0], valid.replace("=9", "=0")):
-            with self.subTest(cmdline=bad), self.assertRaises(ValueError):
-                boot_runtime(bad)
+    def test_bootstrap_observation_is_read_only_and_initial_binding_is_exact(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp) / "journal"
+            binding = {"runtime_id": "vm-c", "generation": 9, "checkpoint_id": "warm0"}
+            observe = {"operation": "checkpoint_observe_initial_runtime", "version": 1, "binding": binding}
+            bind = dict(observe, operation="checkpoint_bind_initial_runtime")
+            with CheckpointGuest(state, None, None, None, max_plans=4, initial_checkpoint_id="warm0") as owner:
+                self.assertEqual(owner.dispatch(observe)["status"], "unbound")
+                self.assertFalse((state / "runtime").exists())
+                with self.assertRaises(ValueError):
+                    owner.dispatch(SAMPLES[1]["request"])
+                with self.assertRaises(ValueError):
+                    owner.dispatch(dict(bind, binding=dict(binding, checkpoint_id="foreign")))
+                self.assertEqual(owner.dispatch(bind)["status"], "bound")
+            with CheckpointGuest(state, None, None, None, max_plans=4, initial_checkpoint_id="warm0") as owner:
+                self.assertEqual(owner.dispatch(observe), owner.dispatch(bind))
+                with self.assertRaises(ValueError):
+                    owner.dispatch(dict(bind, binding=dict(binding, generation=10)))
+
+    def test_workspace_registration_uses_original_create_and_starts_only_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            slot = {"slot": "original", "kind": "session", "work_cgroup": "/original-worker",
+                    "sdk_cgroup": "/original-sdk", "workspace": "/work", "port": 49983,
+                    "health": "/health", "worker_unit": "sandproof-checkpoint-worker.service"}
+            registry = WorkspaceRegistry(root / "registry", {"scope": "workspace", "max_plans": 4,
+                "max_bytes": 8192, "volume_bytes": 4096, "slots": [slot]})
+            value = {"runtime": {"runtime_id": "vm-c", "generation": 9}, "scope": "workspace",
+                     "slot": "original", "target": SAMPLES[1]["request"]["plan"]["target"],
+                     "create": {"deployment": "prod", "owner": "1", "window": 2, "sequence": 3}}
+            register = {"operation": REGISTER, "version": 1, "registration": value}
+            observe = dict(register, operation=OBSERVE)
+            facts = {"worker": {"pid": 41, "start_ticks": 1, "pid_namespace": 2},
+                     "sdk": {"pid": 42, "start_ticks": 1, "pid_namespace": 2},
+                     "scope": [[1, 11], [1, 12], [1, 13]]}
+            with (CheckpointGuest(root / "journal", "vm-c", 9, None, max_plans=4) as owner,
+                  patch.object(registry, "_discover", side_effect=[ValueError(), facts]),
+                  patch.object(registry, "_entry", side_effect=ValueError()),
+                  patch("tools.hot_fanout.workspace_registry.subprocess.run") as activate):
+                self.assertEqual(registry.dispatch(owner, observe)["status"], "unknown")
+                self.assertFalse((registry.state / "original.registration").exists())
+                self.assertEqual(registry.dispatch(owner, register)["status"], "unknown")
+                self.assertEqual(registry.dispatch(owner, observe)["status"], "unknown")
+                registry.dispatch(owner, register)
+                activate.assert_called_once()
+                self.assertEqual(registry._record("original")["members"], facts)
+                with self.assertRaises(ValueError):
+                    registry.dispatch(owner, dict(register, registration=dict(value, create=dict(value["create"], sequence=4))))
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux worker identity")
+    def test_gate_a_health_challenges_the_original_nested_workload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "nested"
+            root.mkdir()
+            (root / "cursor").write_bytes(b"abcdefghijklmnopqrstuvwxyz0123456789")
+            with subprocess.Popen([sys.executable, gate_a_worker.__file__, str(root), "0"],
+                                  stdin=subprocess.DEVNULL) as child:
+                try:
+                    with patch.object(gate_a_health, "NESTED", str(root)):
+                        p = Process.read(child.pid)
+                        self.assertTrue(gate_a_health.observe(p.pid, p.start_ticks, p.pid_namespace))
+                        self.assertFalse(gate_a_health.observe(p.pid, p.start_ticks, p.pid_namespace + 1))
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
 
     @unittest.skipUnless(Path("/proc/self/net/tcp").is_file(), "requires Linux TCP observations")
     def test_sdk_drain_rejects_a_real_live_connection_with_the_original_listener(self):

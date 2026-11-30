@@ -17,7 +17,7 @@ MOUNTINFO_LIMIT = 1024 * 1024
 @contextmanager
 def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scope,
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
-                       prove_continuity, registry=None):
+                       prove_continuity, registry=None, initial_checkpoint_id=None):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -71,7 +71,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
-                         max_plans=max_plans, scope=scope) as owner:
+                         max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id) as owner:
         if registry is None:
             yield owner
         else:

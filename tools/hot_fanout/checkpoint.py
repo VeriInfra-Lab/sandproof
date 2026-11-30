@@ -115,8 +115,13 @@ class CheckpointGuest:
     The host still owns the material handoff and any route decision.
     """
 
-    def __init__(self, state, runtime_id, generation, backend, *, max_plans, scope=None):
-        self.runtime = _runtime({"runtime_id": runtime_id, "generation": generation})
+    def __init__(self, state, runtime_id, generation, backend, *, max_plans, scope=None,
+                 initial_checkpoint_id=None):
+        self.initial_checkpoint_id = (None if initial_checkpoint_id is None
+                                      else identifier(initial_checkpoint_id))
+        self.initial_binding = None
+        self.runtime = (None if self.initial_checkpoint_id is not None and runtime_id is None and generation is None
+                        else _runtime({"runtime_id": runtime_id, "generation": generation}))
         if type(max_plans) is not int or not 1 <= max_plans <= 4096:
             raise ValueError("invalid checkpoint history budget")
         self.state = Path(state)
@@ -134,13 +139,21 @@ class CheckpointGuest:
                 saved = json.loads(identity.read_bytes())
                 if type(saved) is dict:
                     self.bindings = saved["bindings"]
+                    self.initial_binding = saved.get("initial")
                     saved = saved["runtime"]
-                if saved != list(self.runtime):
+                current = _runtime(dict(zip(("runtime_id", "generation"), saved, strict=True)))
+                if self.runtime is None:
+                    if (type(self.initial_binding) is not dict
+                            or self.initial_binding.get("checkpoint_id") != self.initial_checkpoint_id):
+                        raise ValueError("checkpoint journal lacks its original bootstrap binding")
+                    self.runtime = current
+                elif current != self.runtime:
                     raise ValueError("checkpoint journal belongs to another runtime")
             else:
-                if any(self.state.glob("*.json")):
+                if (self.state / "runtime.new").exists() or any(self.state.glob("*.json")):
                     raise ValueError("checkpoint journal has no runtime identity")
-                self._write(identity, self.runtime)
+                if self.runtime is not None:
+                    self._write(identity, self.runtime)
         except BaseException:
             self.close()
             raise
@@ -177,6 +190,8 @@ class CheckpointGuest:
         if type(request.get("version")) is not int or request["version"] != VERSION:
             raise ValueError("unsupported checkpoint protocol")
         operation = request["operation"]
+        if operation in {"checkpoint_observe_initial_runtime", "checkpoint_bind_initial_runtime"}:
+            return self._initial_runtime(operation, request)
         if operation in {"checkpoint_bind_runtime", "checkpoint_observe_runtime_binding"}:
             return self._runtime_binding(operation, request)
         if operation == "checkpoint_probe":
@@ -200,6 +215,36 @@ class CheckpointGuest:
             raise ValueError("operation does not match checkpoint plan")
         return self._apply(operation, plan)
 
+    def _initial_runtime(self, operation, request):
+        if request.keys() != {"operation", "version", "binding"}:
+            raise ValueError("invalid initial checkpoint request")
+        binding = request["binding"]
+        if (not self.initial_checkpoint_id or type(binding) is not dict
+                or binding.keys() != {"runtime_id", "generation", "checkpoint_id"}
+                or binding["checkpoint_id"] != self.initial_checkpoint_id):
+            raise ValueError("initial checkpoint donor does not match")
+        runtime = _runtime({"runtime_id": binding["runtime_id"], "generation": binding["generation"]})
+        if self.runtime is not None:
+            if self.bindings or self.initial_binding != binding or self.runtime != runtime:
+                raise ValueError("initial checkpoint binding no longer matches")
+        elif operation == "checkpoint_observe_initial_runtime":
+            return {"version": VERSION, "status": "unbound", "binding": binding}
+        else:
+            self._persist_runtime(runtime, [], binding)
+            self.runtime, self.initial_binding = runtime, binding
+        return {"version": VERSION, "status": "bound", "binding": binding}
+
+    def _persist_runtime(self, runtime, bindings, initial):
+        row = {"runtime": runtime, "bindings": bindings}
+        if initial is not None:
+            row["initial"] = initial
+        try:
+            self._write(self.state / "runtime", row)
+        except OSError:
+            # Rename may already have happened. Neither identity is safe to serve.
+            self.close()
+            raise
+
     def _runtime_binding(self, operation, request):
         if request.keys() != {"operation", "version", "binding"}:
             raise ValueError("invalid checkpoint runtime binding request")
@@ -218,13 +263,7 @@ class CheckpointGuest:
             ):
                 raise ValueError("checkpoint runtime has unsettled work or binding history is full")
             bindings = [*self.bindings, binding]
-            try:
-                self._write(self.state / "runtime", {"runtime": runtime, "bindings": bindings})
-            except OSError:
-                # A failure after rename may have installed the next identity.
-                # Stop accepting both identities until protected restart reads it.
-                self.close()
-                raise
+            self._persist_runtime(runtime, bindings, self.initial_binding)
             self.runtime, self.bindings = runtime, bindings
         return {"version": VERSION, "status": "bound", "binding": binding}
 

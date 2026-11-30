@@ -5,36 +5,22 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
 
-from .checkpoint import Target, _public_id, _runtime
+from .checkpoint import Target, VERSION, _generation, _public_id, _runtime
 from .checkpoint_linux import Process, Source, _pids, _wait, _workspace_matches, source_matches
-from .control import private_directory, sync_directory
+from .control import identifier, private_directory, sync_directory
 from .linux import _decode, _owns_tcp_listener, _write_control
 
 CONFIG = Path("/etc/sandproof-checkpoint/workspace.json")
 CGROUP = Path("/sys/fs/cgroup")
 LIMIT = 32 * 1024
-RUNTIME_KEYS = ("sandproof.checkpoint_runtime", "sandproof.checkpoint_generation")
 SOURCE_ENVD_SHA256 = "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab"
-
-
-def boot_runtime(cmdline):
-    fields = {}
-    for word in cmdline.split():
-        name, separator, value = word.partition("=")
-        if name in RUNTIME_KEYS:
-            if not separator or name in fields:
-                raise ValueError("duplicate or empty checkpoint boot identity")
-            fields[name] = value
-    if not fields:
-        return None
-    runtime, generation = (fields.get(key, "") for key in RUNTIME_KEYS)
-    if not generation.isascii() or not generation.isdecimal() or len(generation) > 20:
-        raise ValueError("invalid checkpoint boot generation")
-    return _runtime({"runtime_id": runtime, "generation": int(generation)})
+REGISTER = "checkpoint_register_workspace"
+OBSERVE = "checkpoint_observe_workspace"
 
 
 def _protected(path, *, cgroup=False):
@@ -104,8 +90,8 @@ class WorkspaceRegistry:
         self.state = Path(state)
         private_directory(self.state)
         if (type(profile) is not dict
-                or profile.keys() != {"scope", "max_plans", "max_bytes", "volume_bytes", "targets"}
-                or type(profile["targets"]) is not list or not 1 <= len(profile["targets"]) <= 64):
+                or profile.keys() != {"scope", "max_plans", "max_bytes", "volume_bytes", "slots"}
+                or type(profile["slots"]) is not list or not 1 <= len(profile["slots"]) <= 64):
             raise ValueError("invalid protected workspace profile")
         _public_id(profile["scope"])
         if (type(profile["max_plans"]) is not int or not 1 <= profile["max_plans"] <= 4096
@@ -113,59 +99,140 @@ class WorkspaceRegistry:
                 or not 0 < 2 * profile["volume_bytes"] <= profile["max_bytes"] < 1 << 63):
             raise ValueError("invalid protected workspace budget")
         self.profile = profile
+        self.slots = {}
         self.entries = {}
-        claimed = set()
-        for row in profile["targets"]:
-            if (type(row) is not dict or row.keys() != {"target", "work_cgroup", "sdk_cgroup",
-                                                      "workspace", "port", "health"}):
-                raise ValueError("invalid protected workspace registration")
-            target = Target.parse(row["target"])
-            work, gate = (_protected(row[key], cgroup=True) for key in ("work_cgroup", "sdk_cgroup"))
-            merged = _protected(row["workspace"])
-            work_key, gate_key, merged_key = map(_identity, (work, gate, merged))
-            if len({work_key, gate_key, merged_key}) != 3 or claimed & {work_key, gate_key, merged_key}:
-                raise ValueError("workspace or writers overlap another protected registration")
-            claimed.update((work_key, gate_key, merged_key))
-            health = _protected(row["health"])
-            if not health.is_file() or not os.access(health, os.X_OK):
-                raise ValueError("workspace has no protected continuity command")
-            if type(row["port"]) is not int or not 1 <= row["port"] <= 65535 or target in self.entries:
-                raise ValueError("duplicate or invalid workspace endpoint")
-            worker_ids, sdk_ids = _pids(work), _pids(gate)
-            if len(worker_ids) != 1 or len(sdk_ids) != 1:
-                raise ValueError("workspace worker or SDK scope is ambiguous")
-            worker, sdk = Process.read(next(iter(worker_ids))), Process.read(next(iter(sdk_ids)))
-            with Path(f"/proc/{sdk.pid}/exe").open("rb") as binary:
-                if (os.fstat(binary.fileno()).st_size > 64 * 1024**2
-                        or hashlib.file_digest(binary, "sha256").hexdigest() != SOURCE_ENVD_SHA256
-                        or not sdk.current()):
-                    raise ValueError("unexpected stock SDK executable")
-            source = Source(worker, worker, work, merged, (), merged)
-            if (not source_matches(source) or not _workspace_matches(sdk, merged)
-                    or not _sdk_cgroups_readonly(sdk)
-                    or not _owns_tcp_listener(gate, row["port"], observe=True)):
-                raise ValueError("workspace worker or SDK endpoint cannot be verified")
-            self.entries[target] = Registration(source, sdk, gate, row["port"], health,
-                                                (work_key, gate_key, merged_key))
-        original = {"profile": profile, "members": [
-            {"worker": vars(entry.source.worker), "sdk": vars(entry.sdk),
-             "scope": [list(identity) for identity in entry.identities]}
-            for entry in self.entries.values()
-        ]}
-        record = self.state / "registration"
-        if record.exists():
-            if _decode(record.read_bytes()) != original:
-                raise ValueError("original workspace registration changed")
-        else:
-            with record.open("x", encoding="utf-8") as stream:
-                json.dump(original, stream, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            sync_directory(self.state)
+        for slot in profile["slots"]:
+            if (type(slot) is not dict or slot.keys() != {"slot", "kind", "work_cgroup", "sdk_cgroup",
+                                                        "workspace", "port", "health", "worker_unit"}):
+                raise ValueError("invalid protected workspace slot")
+            key = identifier(slot["slot"])
+            if (key in self.slots or slot["kind"] not in ("session", "branch")
+                    or type(slot["port"]) is not int or not 1 <= slot["port"] <= 65535
+                    or type(slot["worker_unit"]) is not str
+                    or not re.fullmatch(r"sandproof-checkpoint-[a-z0-9-]+\.service", slot["worker_unit"])):
+                raise ValueError("duplicate or invalid workspace slot")
+            self.slots[key] = slot
+            original = self._record(key)
+            if original is not None:
+                if original["slot"] != slot:
+                    raise ValueError("original workspace template slot changed")
+                if original["members"] is not None:
+                    self._remember(slot, original)
 
     @classmethod
     def open(cls, state):
         return cls(state, _read_profile(CONFIG))
+
+    def _record(self, key):
+        try:
+            return _decode((self.state / (key + ".registration")).read_bytes())
+        except FileNotFoundError:
+            return None
+
+    def _save(self, key, row):
+        stage = self.state / (key + ".new")
+        stage.unlink(missing_ok=True)
+        with stage.open("x", encoding="utf-8") as stream:
+            json.dump(row, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        stage.replace(self.state / (key + ".registration"))
+        sync_directory(self.state)
+
+    def _remember(self, slot, row):
+        physical = row["members"]
+        target = Target.parse(row["registration"]["target"])
+        work, gate, merged, health = (Path(slot[key]) for key in
+                                     ("work_cgroup", "sdk_cgroup", "workspace", "health"))
+        worker, sdk = Process(**physical["worker"]), Process(**physical["sdk"])
+        source = Source(worker, worker, work, merged, (), merged)
+        self.entries[target] = Registration(source, sdk, gate, slot["port"], health,
+                                            tuple(tuple(value) for value in physical["scope"]))
+
+    def _discover(self, slot):
+        work, gate = (_protected(slot[key], cgroup=True) for key in ("work_cgroup", "sdk_cgroup"))
+        merged, health = (_protected(slot[key]) for key in ("workspace", "health"))
+        identities = tuple(map(_identity, (work, gate, merged)))
+        if len(set(identities)) != 3 or any(set(identities) & set(entry.identities)
+                                           for entry in self.entries.values()):
+            raise ValueError("workspace or writers overlap another protected registration")
+        if not health.is_file() or not os.access(health, os.X_OK):
+            raise ValueError("workspace has no protected continuity command")
+        worker_ids, sdk_ids = _pids(work), _pids(gate)
+        if len(worker_ids) != 1 or len(sdk_ids) != 1:
+            raise ValueError("workspace worker or SDK scope is ambiguous")
+        worker, sdk = Process.read(next(iter(worker_ids))), Process.read(next(iter(sdk_ids)))
+        with Path(f"/proc/{sdk.pid}/exe").open("rb") as binary:
+            if (os.fstat(binary.fileno()).st_size > 64 * 1024**2
+                    or hashlib.file_digest(binary, "sha256").hexdigest() != SOURCE_ENVD_SHA256
+                    or not sdk.current()):
+                raise ValueError("unexpected stock SDK executable")
+        source = Source(worker, worker, work, merged, (), merged)
+        if (not source_matches(source) or not _workspace_matches(sdk, merged)
+                or not _sdk_cgroups_readonly(sdk) or not _owns_tcp_listener(gate, slot["port"], observe=True)
+                or not self._application_health(health, source)):
+            raise ValueError("workspace worker or SDK endpoint cannot be verified")
+        return {"worker": vars(worker), "sdk": vars(sdk), "scope": identities}
+
+    def dispatch(self, owner, request):
+        if (owner.lock is None or request.keys() != {"operation", "version", "registration"}
+                or type(request["version"]) is not int or request["version"] != VERSION):
+            raise ValueError("invalid workspace registration request")
+        value = request["registration"]
+        if (type(value) is not dict or value.keys() != {"runtime", "target", "scope", "slot", "create"}
+                or value["scope"] != self.profile["scope"]):
+            raise ValueError("invalid protected workspace registration")
+        owner._check_runtime(_runtime(value["runtime"]))
+        key = identifier(value["slot"])
+        target = Target.parse(value["target"])
+        create = value["create"]
+        slot = self.slots.get(key)
+        if (slot is None or target.kind != slot["kind"] or type(create) is not dict
+                or create.keys() != {"deployment", "owner", "window", "sequence"}):
+            raise ValueError("workspace slot or accepted Create does not match")
+        _public_id(create["deployment"])
+        _public_id(create["owner"])
+        _generation(create["window"])
+        _generation(create["sequence"])
+        reply = {"version": VERSION, "registration": value}
+        original = self._record(key)
+        if original is not None and (original["registration"] != value or original["slot"] != slot):
+            raise ValueError("workspace slot is already registered")
+        observing = request["operation"] == OBSERVE
+        if original is None:
+            if observing:
+                return dict(reply, status="unknown")
+            for other in self.slots:
+                recorded = self._record(other)
+                if recorded is not None and (recorded["registration"]["target"] == value["target"]
+                                              or recorded["registration"]["create"] == create):
+                    raise ValueError("accepted Create or target is already registered")
+            original = {"registration": value, "slot": slot, "members": None}
+            self._save(key, original)
+            try:
+                subprocess.run(["/usr/bin/systemctl", "--no-ask-password", "start", slot["worker_unit"]],
+                               check=True, timeout=7, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return dict(reply, status="unknown")
+        if original["members"] is None:
+            if observing:
+                return dict(reply, status="unknown")
+            try:
+                original["members"] = self._discover(slot)
+            except (OSError, ValueError):
+                return dict(reply, status="unknown")
+            self._save(key, original)
+        if target not in self.entries and not observing:
+            sync_directory(self.state)
+            self._remember(slot, original)
+        try:
+            entry = self._entry(target)
+            ready = (source_matches(entry.source) and entry.sdk.current()
+                     and _workspace_matches(entry.sdk, entry.source.merged)
+                     and _owns_tcp_listener(entry.gate, entry.port, observe=True))
+        except (OSError, ValueError):
+            ready = False
+        return dict(reply, status="registered" if ready else "unknown")
 
     def _entry(self, target):
         entry = self.entries.get(target)
@@ -298,11 +365,18 @@ class WorkspaceRegistry:
         entry = self._entry(target)
         if source != entry.source or not self.fenced(plan, target) or not source_matches(source):
             return False
+        if not self._application_health(entry.health, source):
+            return False
+        return self.fenced(plan, target) and source_matches(source)
+
+    @staticmethod
+    def _application_health(health, source):
+        # The protected program queries this exact worker outside the SDK gateway.
         try:
-            subprocess.run([str(entry.health), str(source.worker.pid), str(source.worker.start_ticks),
+            subprocess.run([str(health), str(source.worker.pid), str(source.worker.start_ticks),
                             str(source.worker.pid_namespace)], check=True, timeout=5,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            cwd=source.merged, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
-        except subprocess.SubprocessError:
+        except (OSError, subprocess.SubprocessError):
             return False
-        return self.fenced(plan, target) and source_matches(source)
+        return True
