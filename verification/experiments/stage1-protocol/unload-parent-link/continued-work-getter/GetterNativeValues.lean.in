@@ -1,0 +1,296 @@
+import WorkParentGetterTransport
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow
+
+/-- Map in vector order with its original length bound. -/
+def vector (e : α ≃ β) : alloc.vec.Vec α ≃ alloc.vec.Vec β where
+  toFun v := .from (v.val.map e) (by simp [v.property])
+  invFun v := .from (v.val.map e.symm) (by simp [v.property])
+  left_inv v := by apply alloc.vec.Vec.ext; simp [List.map_map, Function.comp_def]
+  right_inv v := by apply alloc.vec.Vec.ext; simp [List.map_map, Function.comp_def]
+
+def protocol : SandproofSourceOriginRust.sandbox_controller_core.model.Protocol ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Protocol where
+  toFun
+    | .Tcp => .Tcp
+    | .Udp => .Udp
+  invFun
+    | .Tcp => .Tcp
+    | .Udp => .Udp
+  left_inv x := by cases x <;> simp
+  right_inv x := by cases x <;> simp
+
+def endpoint : SandproofSourceOriginRust.sandbox_controller_core.model.Endpoint ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Endpoint where
+  toFun x := {
+    address := x.address
+    prefix_length := x.prefix_length
+    protocol := protocol x.protocol
+    port := x.port
+  }
+  invFun x := {
+    address := x.address
+    prefix_length := x.prefix_length
+    protocol := protocol.symm x.protocol
+    port := x.port
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def cidr : SandproofSourceOriginRust.sandbox_controller_core.model.Ipv4Cidr ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Ipv4Cidr where
+  toFun x := {
+    network := x.network
+    prefix_length := x.prefix_length
+  }
+  invFun x := {
+    network := x.network
+    prefix_length := x.prefix_length
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def policy : SandproofSourceOriginRust.sandbox_controller_core.model.NetworkPolicy ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.NetworkPolicy where
+  toFun
+    | .DenyAll => .DenyAll
+    | .StaticAllowlist entries => .StaticAllowlist ((vector endpoint) entries)
+    | .Ipv4 enabled ingress egress => .Ipv4 enabled ((vector cidr) ingress) ((vector cidr) egress)
+  invFun
+    | .DenyAll => .DenyAll
+    | .StaticAllowlist entries => .StaticAllowlist ((vector endpoint).symm entries)
+    | .Ipv4 enabled ingress egress => .Ipv4 enabled ((vector cidr).symm ingress) ((vector cidr).symm egress)
+  left_inv x := by cases x <;> simp
+  right_inv x := by cases x <;> simp
+
+theorem policy_agrees (p : SandproofSourceOriginRust.sandbox_controller_core.model.NetworkPolicy) :
+    policy p = RecoveredQuestion.policy p := by
+  cases p <;> rfl
+
+def manifest : SandproofSourceOriginRust.sandbox_controller_core.model.SnapshotManifestRef ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.SnapshotManifestRef where
+  toFun x := {
+    digest := x.digest
+  }
+  invFun x := {
+    digest := x.digest
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def restoreSource : SandproofSourceOriginRust.sandbox_controller_core.model.RestoreSource ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.RestoreSource where
+  toFun x := {
+    snapshot := x.snapshot
+    manifest := manifest x.manifest
+  }
+  invFun x := {
+    snapshot := x.snapshot
+    manifest := manifest.symm x.manifest
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def filePolicy : SandproofSourceOriginRust.sandbox_controller_core.model.FilePolicyRef ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.FilePolicyRef where
+  toFun x := {
+    digest := x.digest
+  }
+  invFun x := {
+    digest := x.digest
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def command : SandproofSourceOriginRust.sandbox_controller_core.model.Command ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Command where
+  toFun
+    | .InstallFence sandbox epoch revoked => .InstallFence sandbox epoch revoked
+    | .PrepareVm sandbox epoch generation vm slot source => .PrepareVm sandbox epoch generation vm slot ((Equiv.optionCongr restoreSource) source)
+    | .ConfigureNetwork sandbox epoch generation vm slot network => .ConfigureNetwork sandbox epoch generation vm slot (policy network)
+    | .ActivateVm sandbox epoch generation vm => .ActivateVm sandbox epoch generation vm
+    | .FreezeVm sandbox epoch generation vm => .FreezeVm sandbox epoch generation vm
+    | .ApplyFilePolicy sandbox epoch generation workspace file => .ApplyFilePolicy sandbox epoch generation workspace (filePolicy file)
+    | .SealSnapshot sandbox epoch generation vm workspace snapshot snapshotManifest => .SealSnapshot sandbox epoch generation vm workspace snapshot (manifest snapshotManifest)
+    | .CommitSnapshot sandbox epoch generation snapshot snapshotManifest => .CommitSnapshot sandbox epoch generation snapshot (manifest snapshotManifest)
+    | .StopVm sandbox epoch generation vm => .StopVm sandbox epoch generation vm
+    | .AbortPrepare sandbox epoch generation vm slot => .AbortPrepare sandbox epoch generation vm slot
+    | .CleanupVm sandbox epoch vm => .CleanupVm sandbox epoch vm
+    | .CleanupSlot sandbox epoch slot => .CleanupSlot sandbox epoch slot
+  invFun
+    | .InstallFence sandbox epoch revoked => .InstallFence sandbox epoch revoked
+    | .PrepareVm sandbox epoch generation vm slot source => .PrepareVm sandbox epoch generation vm slot ((Equiv.optionCongr restoreSource).symm source)
+    | .ConfigureNetwork sandbox epoch generation vm slot network => .ConfigureNetwork sandbox epoch generation vm slot (policy.symm network)
+    | .ActivateVm sandbox epoch generation vm => .ActivateVm sandbox epoch generation vm
+    | .FreezeVm sandbox epoch generation vm => .FreezeVm sandbox epoch generation vm
+    | .ApplyFilePolicy sandbox epoch generation workspace file => .ApplyFilePolicy sandbox epoch generation workspace (filePolicy.symm file)
+    | .SealSnapshot sandbox epoch generation vm workspace snapshot snapshotManifest => .SealSnapshot sandbox epoch generation vm workspace snapshot (manifest.symm snapshotManifest)
+    | .CommitSnapshot sandbox epoch generation snapshot snapshotManifest => .CommitSnapshot sandbox epoch generation snapshot (manifest.symm snapshotManifest)
+    | .StopVm sandbox epoch generation vm => .StopVm sandbox epoch generation vm
+    | .AbortPrepare sandbox epoch generation vm slot => .AbortPrepare sandbox epoch generation vm slot
+    | .CleanupVm sandbox epoch vm => .CleanupVm sandbox epoch vm
+    | .CleanupSlot sandbox epoch slot => .CleanupSlot sandbox epoch slot
+  left_inv x := by cases x <;> simp only [Equiv.symm_apply_apply]
+  right_inv x := by cases x <;> simp
+
+def logicalEffect : SandproofSourceOriginRust.sandbox_controller_core.model.LogicalEffectId ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.LogicalEffectId where
+  toFun x := {
+    command := command x.command
+  }
+  invFun x := {
+    command := command.symm x.command
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def effect : SandproofSourceOriginRust.sandbox_controller_core.model.EffectId ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.EffectId where
+  toFun x := {
+    logical := logicalEffect x.logical
+    attempt := x.attempt
+  }
+  invFun x := {
+    logical := logicalEffect.symm x.logical
+    attempt := x.attempt
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def phase : SandproofSourceOriginRust.sandbox_controller_core.model.Phase ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Phase where
+  toFun
+    | .Starting => .Starting
+    | .Running => .Running
+    | .Pausing => .Pausing
+    | .Paused => .Paused
+    | .Revoking => .Revoking
+    | .Destroyed => .Destroyed
+  invFun
+    | .Starting => .Starting
+    | .Running => .Running
+    | .Pausing => .Pausing
+    | .Paused => .Paused
+    | .Revoking => .Revoking
+    | .Destroyed => .Destroyed
+  left_inv x := by cases x <;> simp
+  right_inv x := by cases x <;> simp
+
+def failure : SandproofSourceOriginRust.sandbox_controller_core.model.FailureKind ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.FailureKind where
+  toFun
+    | .Cancelled => .Cancelled
+    | .DeadlineExceeded => .DeadlineExceeded
+    | .ResourceFailure => .ResourceFailure
+    | .PolicyFailure => .PolicyFailure
+    | .StorageFailure => .StorageFailure
+    | .InternalFailure => .InternalFailure
+  invFun
+    | .Cancelled => .Cancelled
+    | .DeadlineExceeded => .DeadlineExceeded
+    | .ResourceFailure => .ResourceFailure
+    | .PolicyFailure => .PolicyFailure
+    | .StorageFailure => .StorageFailure
+    | .InternalFailure => .InternalFailure
+  left_inv x := by cases x <;> simp
+  right_inv x := by cases x <;> simp
+
+def operationKind : SandproofSourceOriginRust.sandbox_controller_core.model.OperationKind ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationKind where
+  toFun
+    | .Create => .Create
+    | .Pause => .Pause
+    | .Resume => .Resume
+    | .Kill => .Kill
+  invFun
+    | .Create => .Create
+    | .Pause => .Pause
+    | .Resume => .Resume
+    | .Kill => .Kill
+  left_inv x := by cases x <;> simp
+  right_inv x := by cases x <;> simp
+
+def operationStatus : SandproofSourceOriginRust.sandbox_controller_core.model.OperationStatus ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationStatus where
+  toFun
+    | .Pending => .Pending
+    | .OutcomeUnknown => .OutcomeUnknown
+    | .Compensating why => .Compensating (failure why)
+    | .Succeeded => .Succeeded
+    | .Failed why => .Failed (failure why)
+  invFun
+    | .Pending => .Pending
+    | .OutcomeUnknown => .OutcomeUnknown
+    | .Compensating why => .Compensating (failure.symm why)
+    | .Succeeded => .Succeeded
+    | .Failed why => .Failed (failure.symm why)
+  left_inv x := by cases x <;> simp
+  right_inv x := by cases x <;> simp
+
+def operation : SandproofSourceOriginRust.sandbox_controller_core.model.Operation ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Operation where
+  toFun x := {
+    id := x.id
+    epoch := x.epoch
+    kind := operationKind x.kind
+    status := operationStatus x.status
+  }
+  invFun x := {
+    id := x.id
+    epoch := x.epoch
+    kind := operationKind.symm x.kind
+    status := operationStatus.symm x.status
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def lifetime : SandproofSourceOriginRust.controller.admission.Lifetime ≃
+    SandproofSourceRetentionProviders.controller.admission.Lifetime where
+  toFun x := {
+    started_at_ms := x.started_at_ms
+    deadline_ms := x.deadline_ms
+    max_deadline_ms := x.max_deadline_ms
+    startup_deadline_ms := x.startup_deadline_ms
+    disk_bytes := x.disk_bytes
+  }
+  invFun x := {
+    started_at_ms := x.started_at_ms
+    deadline_ms := x.deadline_ms
+    max_deadline_ms := x.max_deadline_ms
+    startup_deadline_ms := x.startup_deadline_ms
+    disk_bytes := x.disk_bytes
+  }
+  left_inv x := by cases x; simp
+  right_inv x := by cases x; simp
+
+def native : SandproofSourceOriginRust.controller.lifecycle_inbox.readiness.NativeCreateSnapshot ≃
+    SandproofSourceRetentionProviders.controller.lifecycle_inbox.readiness.NativeCreateSnapshot where
+  toFun x := {
+    owner := x.owner
+    phase := phase x.phase
+    terminal := x.terminal
+    epoch := x.epoch
+    generation := x.generation
+    current_vm := x.current_vm
+    current_operation := (Equiv.optionCongr operation) x.current_operation
+    lifetime := (Equiv.optionCongr lifetime) x.lifetime
+    uncertain_actions := (vector effect) x.uncertain_actions
+  }
+  invFun x := {
+    owner := x.owner
+    phase := phase.symm x.phase
+    terminal := x.terminal
+    epoch := x.epoch
+    generation := x.generation
+    current_vm := x.current_vm
+    current_operation := (Equiv.optionCongr operation).symm x.current_operation
+    lifetime := (Equiv.optionCongr lifetime).symm x.lifetime
+    uncertain_actions := (vector effect).symm x.uncertain_actions
+  }
+  left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+  right_inv x := by cases x; simp
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow.policy_agrees

@@ -1,0 +1,122 @@
+import GetterRecordValues
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+local notation "asGetter" => GetterRow.row base
+
+/-- The Rust call borrows the parent argument. Only its generated representation changes. -/
+def calls (get : ReceiptGuard.Getter) (late : Later B) (io : SourceEndReceiptModel.Ports) : Later B :=
+  { late with
+    receipt := fun row => GetterTransport.mapRead (get io (asGetter row))
+    compareReceipt := LocalCase.compare }
+
+local notation "wired" => calls base ReceiptGuard.Original
+
+theorem reads (late : Later B) (io : SourceEndReceiptModel.Ports) (r : Row B)
+    (represented : SourceEndReceiptModel.Representable (asGetter r)) :
+    (wired late io).receipt r = GetterTransport.mapRead (SourceEndReceiptModel.outcome io (asGetter r)) :=
+  GetterTransport.read_outcome io (asGetter r) represented
+
+/-- The reader's first matching record, its getter and the historical lookup share their inputs. -/
+theorem first_errors (late : Later B) (io : SourceEndReceiptModel.Ports) (world : SourceOrigin.World)
+    (binding : SourceOrigin.Historical.Binding) (snap : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (rows : @RecordSelect.Sources (rowReps B)) (r : Row B)
+    (recovered : SourceOrigin.history world binding snap = .ok (some id))
+    (first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id rows r)
+    (represented : SourceEndReceiptModel.Representable (asGetter r)) :
+    let err := fun e => actual B (wired late io) r world = .ok (.Err e)
+    (∀ e, late.validate r world = .ok (.Err e) → err e) ∧
+    (late.validate r world = .ok (.Ok ()) →
+      (∀ e, SourceEndReceiptModel.outcome io (asGetter r) = .ok (.Err e) → err e) ∧
+      (SourceEndReceiptModel.outcome io (asGetter r) = .ok (.Ok none) → err .CorruptStore)) := by
+  constructor
+  · intro e h
+    exact first_record_validation_error B _ world binding snap id rows r e recovered first h
+  · intro h
+    obtain ⟨refused, absent⟩ := first_record_receipt_error B (wired late io) world binding snap id rows r recovered first h
+    constructor
+    · intro e got
+      apply refused e
+      rw [reads base late io r represented, got]
+      simp [GetterTransport.mapRead]
+    · intro got
+      apply absent
+      rw [reads base late io r represented, got]
+      simp [GetterTransport.mapRead]
+
+/-- Full receipt comparison precedes the VM check and sandbox lookup. -/
+theorem first_guards (late : Later B) (io : SourceEndReceiptModel.Ports) (world : SourceOrigin.World)
+    (binding : SourceOrigin.Historical.Binding) (snap : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (rows : @RecordSelect.Sources (rowReps B)) (r : Row B)
+    (recovered : SourceOrigin.history world binding snap = .ok (some id))
+    (first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id rows r)
+    (represented : SourceEndReceiptModel.Representable (asGetter r)) :
+    letI : Base := rowReps B
+    ∃ plan hand saved, planAt world id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ saved.vm = id.vm ∧
+      ∀ seen, late.validate r world = .ok (.Ok ()) →
+        SourceEndReceiptModel.outcome io (asGetter r) = .ok (.Ok (some seen)) →
+        let err := actual B (wired late io) r world = .ok (.Err .CorruptStore)
+        (RecoveredQuestion.receipt saved.end_receipt ≠ seen → err) ∧
+        (RecoveredQuestion.receipt saved.end_receipt = seen →
+          (r.work.anchor.native.current_vm ≠ some id.vm → err) ∧
+          (r.work.anchor.native.current_vm = some id.vm → sandboxAt world id.key.sandbox = .ok none → err)) := by
+  letI : Base := rowReps B
+  obtain ⟨key, plan, hand, saved, kr, pr, cap, cont, hk, _, _, vm⟩ :=
+    RecoveredRecord.retained_plan (RecoveredQuestion.questionReps B) world binding snap id rows r recovered first
+  subst key
+  refine ⟨plan, hand, saved, pr, cap, cont, vm, ?_⟩
+  intro seen valid got
+  have read : (wired late io).receipt r = .ok (.Ok (some (GetterTransport.restore seen))) := by
+    rw [reads base late io r represented, got]
+    simp [GetterTransport.mapRead]
+  obtain ⟨different, same⟩ := refusal_after_read B (wired late io) r world id.key plan hand saved _
+    kr pr cap cont valid read
+  constructor
+  · intro ne
+    apply different
+    rw [show (wired late io).compareReceipt = LocalCase.compare from rfl, GetterTransport.eq_on_getter]
+    simp [ne]
+  · intro eq
+    rw [← vm]
+    apply same
+    rw [show (wired late io).compareReceipt = LocalCase.compare from rfl, GetterTransport.eq_on_getter]
+    simp [eq]
+
+theorem first_construction (late : Later B) (io : SourceEndReceiptModel.Ports) (world : SourceOrigin.World)
+    (binding : SourceOrigin.Historical.Binding) (snap : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (rows : @RecordSelect.Sources (rowReps B)) (r : Row B)
+    (recovered : SourceOrigin.history world binding snap = .ok (some id))
+    (first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id rows r)
+    (represented : SourceEndReceiptModel.Representable (asGetter r)) :
+    letI : Base := rowReps B
+    ∃ plan hand saved capture, planAt world id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ r.capture = some capture ∧
+      ∀ seen box req copy net, late.validate r world = .ok (.Ok ()) →
+        SourceEndReceiptModel.outcome io (asGetter r) = .ok (.Ok (some seen)) →
+        RecoveredQuestion.receipt saved.end_receipt = seen →
+        r.work.anchor.native.current_vm = some saved.vm → sandboxAt world id.key.sandbox = .ok (some box) →
+        late.requirement r.work = .ok req → late.cloneRequirement req = .ok copy → late.cloneNetwork box.policy = .ok net →
+        actual B (wired late io) r world = (do
+          let answer ← late.construct id capture.full copy (GetterTransport.restore seen) net box.file_policy
+          .ok (.Ok (some answer))) := by
+  letI : Base := rowReps B
+  obtain ⟨plan, hand, saved, capture, pr, cap, cont, picked, make⟩ :=
+    first_constructs B (wired late io) world binding snap id rows r recovered first
+  refine ⟨plan, hand, saved, capture, pr, cap, cont, picked, ?_⟩
+  intro seen box req copy net valid got eq
+  apply make (GetterTransport.restore seen) box req copy net valid
+  · rw [reads base late io r represented, got]
+    simp [GetterTransport.mapRead]
+  · rw [show (wired late io).compareReceipt = LocalCase.compare from rfl, GetterTransport.eq_on_getter]
+    simp [eq]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.reads
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.first_errors
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.first_guards
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.first_construction

@@ -1,0 +1,57 @@
+import WorkParentReceiptRoutes
+import WorkParentObservation
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterTransport
+
+abbrev OriginSeal := SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.CaptureSealEnd
+
+def toOriginSeal (s : ReceiptGuard.ObservedSeal) : OriginSeal := ⟨s.attempt, s.workspace, s.snapshot, ⟨s.manifest.digest⟩⟩
+
+def restore (r : ReceiptGuard.Observed) : ReceiptGuard.Saved :=
+  ⟨r.work_binding, r.end_binding, match r.end with
+    | .NeverReleased s => .NeverReleased (s.map toOriginSeal)
+    | .NoRequest s => .NoRequest (toOriginSeal s)
+    | .Returned s => .Returned (toOriginSeal s)⟩
+
+theorem restore_saved (r : ReceiptGuard.Saved) : restore (RecoveredQuestion.receipt r) = r := by
+  rcases r with ⟨work, ending, tag⟩
+  cases tag with
+  | NeverReleased s => cases s <;> rfl
+  | NoRequest _ => rfl
+  | Returned _ => rfl
+
+theorem restore_getter (r : ReceiptGuard.Observed) : RecoveredQuestion.receipt (restore r) = r := by
+  rcases r with ⟨work, ending, tag⟩
+  cases tag with
+  | NeverReleased s => cases s <;> rfl
+  | NoRequest _ => rfl
+  | Returned _ => rfl
+
+theorem eq_on_getter (saved : ReceiptGuard.Saved) (seen : ReceiptGuard.Observed) :
+    LocalCase.compare.eq saved (restore seen) =
+      .ok (by classical exact decide (RecoveredQuestion.receipt saved = seen)) := by
+  classical
+  have injective : Function.Injective ReceiptGuard.castReceipt := fun _ _ h =>
+    (ReceiptGuard.round_trip _).symm.trans ((congrArg ReceiptGuard.restoreReceipt h).trans (ReceiptGuard.round_trip _))
+  simp [LocalCase.compare, restore_getter, EndComparison.receipt_eq, injective.eq_iff]
+
+def mapRead (r : Result SourceEndReceiptModel.Reply) : Reply (Option ReceiptGuard.Saved) := do
+  let read ← r
+  match read with
+  | .Err e => .ok (.Err e)
+  | .Ok v => .ok (.Ok (v.map restore))
+
+def read (io : SourceEndReceiptModel.Ports) (r : SourceEndReceiptModel.Record) :=
+  mapRead (ReceiptGuard.Original io r)
+
+/-- All outer and typed results of the actual getter on its own decoded input, including missing receipts. -/
+theorem read_outcome (io : SourceEndReceiptModel.Ports) (r : SourceEndReceiptModel.Record)
+    (represented : SourceEndReceiptModel.Representable r) : read io r = mapRead (SourceEndReceiptModel.outcome io r) := by
+  exact congrArg mapRead (SourceEndAccessorProof.getter_actual_contract io r represented)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterTransport
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterTransport.restore_saved
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterTransport.restore_getter
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterTransport.eq_on_getter
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterTransport.read_outcome
