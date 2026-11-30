@@ -41,6 +41,41 @@ def _port(value):
     return value
 
 
+def _pump(first, second):
+    other = {first: second, second: first}
+    pending = {first: b"", second: b""}
+    read_open = {first, second}
+    write_open = {first, second}
+    first.setblocking(False)
+    second.setblocking(False)
+    while read_open or any(pending.values()):
+        read, write, _ = select.select(
+            [source for source in read_open if not pending[other[source]]],
+            [target for target, buffer in pending.items() if buffer], [], 300,
+        )
+        if not read and not write:
+            return
+        for source in read:
+            try:
+                block = source.recv(64 * 1024)
+            except BlockingIOError:
+                continue
+            if block:
+                pending[other[source]] = block
+            else:
+                read_open.discard(source)
+        for target in write:
+            try:
+                sent = target.send(pending[target])
+            except BlockingIOError:
+                continue
+            pending[target] = pending[target][sent:]
+        for target in tuple(write_open):
+            if other[target] not in read_open and not pending[target]:
+                target.shutdown(socket.SHUT_WR)
+                write_open.remove(target)
+
+
 def _bridge(incoming, netns, port, slots):
     try:
         with incoming:
@@ -48,21 +83,7 @@ def _bridge(incoming, netns, port, slots):
             # done by the branch worker after entering the pinned namespace.
             os.setns(netns, 0)
             with socket.create_connection(("127.0.0.1", port), timeout=3) as inside:
-                readers = [incoming, inside]
-                incoming.settimeout(10)
-                inside.settimeout(10)
-                while readers:
-                    ready, _, _ = select.select(readers, [], [], 300)
-                    if not ready:
-                        break
-                    for source in ready:
-                        destination = inside if source is incoming else incoming
-                        block = source.recv(64 * 1024)
-                        if block:
-                            destination.sendall(block)
-                        else:
-                            readers.remove(source)
-                            destination.shutdown(socket.SHUT_WR)
+                _pump(incoming, inside)
     except OSError:
         pass
     finally:

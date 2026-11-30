@@ -1,13 +1,15 @@
 """Original branch route registration and whole-batch cleanup on port 770."""
 
 import copy
+import socket
+import threading
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest, _binary_digest
+from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest, _binary_digest, _pump
 from tools.hot_fanout.service import _dispatch
 from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
@@ -17,7 +19,7 @@ class HistoricalForkTests(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.effects = Effects()
-        self.owner = CheckpointGuest(Path(root.name) / "state", "vm-c", 9, self.effects)
+        self.owner = CheckpointGuest(Path(root.name) / "state", "vm-c", 9, self.effects, max_plans=8)
         self.addCleanup(self.owner.close)
         self.listeners = Mock()
         self.listeners.launch.return_value = {"envd": {"pid": 7, "start_ticks": 8, "pid_namespace": 9}}
@@ -74,3 +76,42 @@ class HistoricalForkTests(unittest.TestCase):
                 "plan": message["original"]["plan"],
             })["status"], "discarded")
         self.assertEqual(self.effects.discards, ["branch-history-0", "branch-history-1"])
+
+
+class HistoricalRelayTests(unittest.TestCase):
+    def test_sdk_relay_preserves_both_streams_and_write_half_close(self):
+        sender, left = socket.socketpair()
+        right, receiver = socket.socketpair()
+
+        def copy_bytes(endpoint, sent, received):
+            endpoint.sendall(sent)
+            endpoint.shutdown(socket.SHUT_WR)
+            read = bytearray()
+            while block := endpoint.recv(8192):
+                read.extend(block)
+            received.append(bytes(read))
+
+        with sender, left, right, receiver:
+            for endpoint in (sender, receiver):
+                endpoint.settimeout(2)
+            first, second = b"a" * 200000, b"b" * 200000
+            first_received, second_received, errors = [], [], []
+
+            def run(callback, *args):
+                try:
+                    callback(*args)
+                except BaseException as error:
+                    errors.append(error)
+
+            threads = [threading.Thread(target=run, args=args, daemon=True) for args in [
+                (_pump, left, right), (copy_bytes, sender, first, first_received),
+                (copy_bytes, receiver, second, second_received),
+            ]]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=3)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(first_received, [second])
+            self.assertEqual(second_received, [first])

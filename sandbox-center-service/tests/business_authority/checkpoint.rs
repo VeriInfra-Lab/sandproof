@@ -1353,7 +1353,6 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         .observe_checkpoint_operation(&host, &fork_receipt, NOW)
         .unwrap();
     let reader = CheckpointMaterialWork {
-        destination: None,
         operation: fork_key.clone(),
         node: host.clone(),
         destination: None,
