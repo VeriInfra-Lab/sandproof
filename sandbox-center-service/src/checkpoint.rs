@@ -33,6 +33,37 @@ const MAX_RECORD_BYTES: usize = 96 * 1024;
 const MAX_FANOUT: usize =
     sandproof_controller_service::application::branching::MAX_HOT_FANOUT_BRANCHES as usize;
 
+fn matches_save_operation(checkpoint: &CheckpointId, operation: &OperationKey) -> bool {
+    checkpoint.as_str()
+        == format!(
+            "cp-{}-{:016x}-{:016x}",
+            operation.owner.as_str(),
+            operation.window.get(),
+            operation.sequence.get()
+        )
+}
+
+fn reserved_save_id(checkpoint: &CheckpointId) -> bool {
+    fn hex_field(field: &str) -> bool {
+        field.len() == 16
+            && field
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    let mut reversed = checkpoint.as_str().rsplitn(3, '-');
+    reversed.next().is_some_and(hex_field)
+        && reversed.next().is_some_and(hex_field)
+        && reversed
+            .next()
+            .is_some_and(|prefix| prefix.starts_with("cp-") && prefix.len() > 3)
+}
+
+fn original_window_closed(center: &CenterState, operation: &OperationKey) -> bool {
+    center
+        .public_request_window(&operation.owner)
+        .is_ok_and(|window| window.is_none_or(|current| current.get() > operation.window.get()))
+}
+
 /// Fixed protected capacity per deployment; owners have separate budgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -618,6 +649,31 @@ impl Record {
         )
     }
 
+    fn reclaimable(&self, center: &CenterState, now_ms: u64) -> bool {
+        let finished_without_material = self.cleaned()
+            && (self.recovery_selection() != Some(RecoverySelection::TargetEnded)
+                || !target(&self.plan.request.action).is_some_and(|target| {
+                    center
+                        .lifecycle_session(&self.plan.operation.owner, &target.execution.session)
+                        .is_some()
+                }));
+        // A confirmed retirement settles the bytes and all backing edges. A
+        // canonical ID remains fenced by its original key after the row goes.
+        let retired_save = self.physically_retired()
+            && self.saved().is_some_and(|(saved, _, _)| {
+                matches_save_operation(&saved.checkpoint, &self.plan.operation)
+            });
+        (finished_without_material || retired_save)
+            && !self.reader_held()
+            && !self.source_retirement_pending()
+            && self.view(now_ms).is_none()
+            && original_window_closed(center, &self.plan.operation)
+            && self.deletion.as_ref().is_none_or(|deletion| {
+                now_ms >= deletion.result_expires_at_ms
+                    && original_window_closed(center, &deletion.operation)
+            })
+    }
+
     pub(crate) fn is_duplicate(&self, receipt: &CheckpointReceipt) -> Result<bool, DecisionError> {
         if receipt.plan != self.plan || !self.plan.accepts(&receipt.disposition) {
             return Err(DecisionError::Conflict);
@@ -974,24 +1030,16 @@ impl CheckpointLedger {
         plan: CheckpointPlan,
         now_ms: u64,
     ) -> Result<(), DecisionError> {
-        self.records.retain(|row| {
-            !row.cleaned()
-                || (row.recovery_selection() == Some(RecoverySelection::TargetEnded)
-                    && target(&row.plan.request.action).is_some_and(|target| {
-                        center
-                            .lifecycle_session(&row.plan.operation.owner, &target.execution.session)
-                            .is_some()
-                    }))
-                || row.view(now_ms).is_some()
-                || !center
-                    .public_request_window(&row.plan.operation.owner)
-                    .is_ok_and(|window| {
-                        window.is_none_or(|window| window.get() > row.plan.operation.window.get())
-                    })
-        });
         if !plan.valid() || !self.templates.contains(&plan.template_revision) {
             return Err(DecisionError::Invalid);
         }
+        if let Allocation::Save { checkpoint, .. } = &plan.allocation
+            && reserved_save_id(checkpoint)
+            && !matches_save_operation(checkpoint, &plan.operation)
+        {
+            return Err(DecisionError::Conflict);
+        }
+        self.records.retain(|row| !row.reclaimable(center, now_ms));
         if self.records.len() >= usize::from(self.limits.max_operations) || !self.has_room(&plan) {
             return Err(DecisionError::Capacity);
         }

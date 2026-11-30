@@ -398,6 +398,40 @@ impl SharedBusinessAuthority {
         self.change_checkpoints(|ledger| ledger.begin_retirement(owner, checkpoint, now_ms))
     }
 
+    /// Bounded discovery by the original Save key, including a previously
+    /// committed permit whose host retirement has yet to be confirmed.
+    ///
+    /// # Errors
+    /// An unconfirmed authority view cannot enumerate retirement work.
+    pub fn pending_checkpoint_material_retirements(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<OperationKey>, PortError> {
+        let current = self.snapshot()?;
+        Ok(current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.pending_retirements(now_ms)))
+    }
+
+    /// Persist or resume the retirement permit under the discovered Save key.
+    ///
+    /// # Errors
+    /// A missing original Save, an open cutoff or an outstanding reference
+    /// cannot dispatch retirement.
+    pub fn drive_checkpoint_material_retirement_for_save(
+        &self,
+        saving_operation: &OperationKey,
+        now_ms: u64,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        self.change_checkpoints(|ledger| {
+            ledger.begin_retirement_for_save(saving_operation, now_ms)
+        })?;
+        self.reconcile_checkpoint_material_retirement(saving_operation, host)
+    }
+
     /// # Errors
     /// Only exact committed host retirement of the original permit releases the
     /// physical storage charge and that checkpoint's edges to its parents.
