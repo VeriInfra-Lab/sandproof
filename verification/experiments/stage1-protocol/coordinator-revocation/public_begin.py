@@ -30,7 +30,7 @@ AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
 AUDITS.update('SandproofActualRecordRust.PublicReplay.'+n for n in (
-    'hook_return', 'retained', 'conflict', 'mapped_unloads', 'changed_capture', 'journal_error'))
+    'hook_return', 'retained', 'conflict', 'mapped_unloads', 'changed_capture', 'journal_error', 'fresh_unload_gate_conflict'))
 AUDITS.update('SandproofActualRecordRust.PublicLoaded.'+n for n in (
     'replay_return', 'retained', 'conflict', 'load_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicUnload.'+n for n in (

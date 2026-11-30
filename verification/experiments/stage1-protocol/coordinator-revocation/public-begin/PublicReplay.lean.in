@@ -140,6 +140,29 @@ theorem journal_error (error : JournalError) (returned : controller.ControllerJo
   simp [journalDecision, refusal, toRequestRustResult, CoordinatorRevocation.failure]
   cases toRequest error <;> rfl
 
+include started borrowed in
+/-- On a new recording the original branch check observes the saved owner.
+A Conflict is returned before either crash hook or commit and selects no revocation. -/
+theorem fresh_unload_gate_conflict (afterSave : StandardRecord Unit) (value : model.LifecycleWorkState)
+    (source : sandproof_protocol.lifecycle.identity.IncarnationId)
+    (captureId : SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.CaptureId)
+    (operation : intent.request.operation = .Unload source captureId)
+    (recorded : record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Ok (.Recorded value), afterSave))
+    (conflict : afterSave.tx.checkParentUnload afterSave.tx.parent intent.request.binding source =
+      .ok (.Err .Conflict)) :
+    journalDecision journal intent context =
+      .ok ((.Err .Conflict, {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  have refusal : proof_public_journal hook journal intent context () =
+      .ok (.Err .Conflict, {journal with journal := ⟨after.base⟩}, ()) := by
+    apply started_reply hook journal intent context () begun after ns started borrowed
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    exact CallerBranches.actual_gate_error_precedes_commit retirement terminal renewal unload graphic
+      (CallerBranches.actualEffects codec) hook (holder begun ns) afterSave afterSave intent context ()
+      value .Conflict recorded (CallerBranches.actual_standard_record_unload_uses_original_gate_scope
+        codec afterSave intent source captureId operation (.Err .Conflict) conflict)
+  exact journal_error journal intent context .Conflict _ refusal
+
 end
 end SandproofActualRecordRust.PublicReplay
 
@@ -150,3 +173,5 @@ end SandproofActualRecordRust.PublicReplay
 #audit_controller_proof SandproofActualRecordRust.PublicReplay.mapped_unloads
 #audit_controller_proof SandproofActualRecordRust.PublicReplay.changed_capture
 #audit_controller_proof SandproofActualRecordRust.PublicReplay.journal_error
+
+#audit_controller_proof SandproofActualRecordRust.PublicReplay.fresh_unload_gate_conflict
