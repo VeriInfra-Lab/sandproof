@@ -364,8 +364,10 @@ def checked_file(path,limit,*,mode=None):
     return dict(bytes=before.st_size,sha256=list(digest),device=before.st_dev,inode=before.st_ino)
 
 
-def original_json(path,limit):
+def original_json(path,limit,*,expected_sha256=None):
     checked=checked_file(path,limit)
+    if expected_sha256 is not None and bytes(checked['sha256']).hex()!=expected_sha256:
+        raise ValueError('original JSON differs from independently approved fingerprint')
     raw=Path(path).read_bytes()
     if len(raw)!=checked['bytes'] or list(hashlib.sha256(raw).digest())!=checked['sha256']:
         raise ValueError('original JSON changed after file observation')

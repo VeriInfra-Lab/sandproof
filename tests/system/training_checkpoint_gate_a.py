@@ -16,10 +16,9 @@ from _gate_a_save_config import validate_profile, value_or_error as need
 from _runtime_services import RuntimeServices
 from _training_checkpoint_routes import CheckpointRoutes, path_id
 from _training_checkpoint_workload import CheckpointWorkload
-from hot_fanout_combined import approved_json
 from hot_fanout_host import SDK_COMMIT
 from lifecycle_unload_runtime import (
-    UnloadRuntime, add_arguments, checked_file, original_process, prepare, remaining,
+    UnloadRuntime, add_arguments, checked_file, original_json, original_process, prepare, remaining,
 )
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario, failure_details
 from server_process_crash import free_loopback_port
@@ -31,9 +30,10 @@ class GateARuntime(UnloadRuntime):
     def _prepare(self):
         args, root = self.args, self.root
         native, catalog = self.inputs['native'], self.inputs['catalog']
-        self.scope_profile = approved_json(args.save_profile, args.save_profile_sha256, 65536)
+        self.scope_profile = original_json(private_path(args.save_profile), 65536,
+                                           expected_sha256=args.save_profile_sha256)
         validate_profile(self.scope_profile)
-        receipt = approved_json(args.hot_receipt, args.hot_receipt_sha256, 65536)
+        receipt = original_json(private_path(args.hot_receipt), 65536, expected_sha256=args.hot_receipt_sha256)
         material = private_path(self.scope_profile['root'], directory=True)
         shape = receipt['binding']['resources']
         need(catalog['templates'] == [receipt['binding']] and 'fault_case' not in receipt
@@ -179,6 +179,10 @@ def adoption(conn, root, key, request, checkpoint, profile):
 def exercise(runtime, deadline, report):
     report['phase'] = 'readiness'
     runtime.start(deadline)
+    report['identity'] = runtime.measurement_identity()
+    report['identity']['workload'] = 'original registered B via E2B SDK'
+    report['identity']['gate_a_profile_sha256'] = runtime.args.save_profile_sha256
+    report['identity']['hot_receipt_sha256'] = runtime.args.hot_receipt_sha256
     client = PublicUnloadScenario(runtime.services.sdk_url, runtime.owner_key, runtime.foreign_key,
                                   runtime.services.center_config['deployment_id'], deadline)
     report['phase'] = 'create'
