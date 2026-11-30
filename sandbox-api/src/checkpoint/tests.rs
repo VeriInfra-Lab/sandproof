@@ -100,11 +100,11 @@ fn router() -> (Arc<TestPort>, Router, Value) {
         Arc::clone(&port),
         vec![
             ApiCredential {
-                tenant: "tenant-1".into(),
+                tenant: "8".into(),
                 secret: API_KEY.into(),
             },
             ApiCredential {
-                tenant: "tenant-2".into(),
+                tenant: "9".into(),
                 secret: OTHER_KEY.into(),
             },
         ],
@@ -189,7 +189,7 @@ async fn save_exposes_only_acceptance_until_the_original_key_is_ready() {
 #[tokio::test]
 async fn management_auth_precedes_lookup_and_uses_the_owners_original_key() {
     let (port, router, mut input) = router();
-    input["owner"] = json!("tenant-1");
+    input["owner"] = json!("8");
     assert_eq!(
         exchange(&router, SAVE, "wrong-key", Some(&input)).await.0,
         StatusCode::UNAUTHORIZED
