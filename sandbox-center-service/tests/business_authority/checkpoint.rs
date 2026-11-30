@@ -585,7 +585,7 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
         operation: operation.clone(),
         node: host.clone(),
         checkpoint: checkpoint.as_str().try_into().unwrap(),
-        manifest: digest(10),
+        manifest: receipt.plan.input_manifest.unwrap(),
         adoption: digest(11),
     };
     authority
