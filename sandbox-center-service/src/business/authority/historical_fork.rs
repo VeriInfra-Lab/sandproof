@@ -2,14 +2,14 @@
 use super::{
     Envelope, SharedBusinessAuthority,
     branching::{branch_plan, live_branch_incarnation, map_error},
-    checkpoint::key,
+    checkpoint::{key, require_fork_carrier},
     to_authority,
 };
 use crate::{
     application::authority_error,
     checkpoint::{
-        Allocation, CandidateEvidence, CheckpointPlan, CheckpointReceipt, HistoricalAllocation,
-        HostDisposition,
+        Allocation, CandidateEvidence, CheckpointPlan, CheckpointReceipt, ForkRouteRegistration,
+        HistoricalAllocation, HostDisposition,
     },
     historical_fork::{
         AdmissionDecision, ForkAdmission, ForkEnvironment, ForkExecution, ForkPlacement,
@@ -40,10 +40,7 @@ pub struct HistoricalForkProvision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoricalForkObservation {
     Prepared(Vec<CandidateEvidence>),
-    Activated {
-        candidates: Vec<CandidateEvidence>,
-        activation: ContentDigest,
-    },
+    Routed(Vec<ForkRouteRegistration>),
     Failed {
         ordinal: usize,
         reason: BranchStartFailure,
@@ -293,20 +290,12 @@ impl SharedBusinessAuthority {
                 }
                 if matches!(
                     observation,
-                    HistoricalForkObservation::Prepared(_)
-                        | HistoricalForkObservation::Activated { .. }
+                    HistoricalForkObservation::Prepared(_) | HistoricalForkObservation::Routed(_)
                 ) {
-                    let actual = live_branch_incarnation(
-                        current,
-                        &operation.owner,
-                        &identity.parent,
-                        now_ms,
-                        None,
-                    )
-                    .map_err(to_authority)?;
-                    if actual != identity.incarnation {
+                    let Allocation::Fork { placement } = &plan.allocation else {
                         return Err(DecisionError::Conflict.into());
-                    }
+                    };
+                    require_fork_carrier(current, plan, placement, now_ms).map_err(to_authority)?;
                 }
                 let mut next = current.clone();
                 let batch = next
@@ -321,7 +310,7 @@ impl SharedBusinessAuthority {
                 }
                 match observation {
                     HistoricalForkObservation::Prepared(_) => {}
-                    HistoricalForkObservation::Activated { .. } => {
+                    HistoricalForkObservation::Routed(_) => {
                         batch.publish(&identity, targets).map_err(map_error)?;
                     }
                     HistoricalForkObservation::Failed { reason, .. } => {
@@ -483,12 +472,8 @@ fn historical_disposition(
         HistoricalForkObservation::Prepared(candidates) => HostDisposition::Prepared {
             candidates: candidates.clone(),
         },
-        HistoricalForkObservation::Activated {
-            candidates,
-            activation,
-        } => HostDisposition::Activated {
-            candidates: candidates.clone(),
-            activation: *activation,
+        HistoricalForkObservation::Routed(routes) => HostDisposition::ForkRouted {
+            routes: routes.clone(),
         },
         HistoricalForkObservation::Failed {
             ordinal, evidence, ..

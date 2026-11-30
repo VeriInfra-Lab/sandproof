@@ -73,10 +73,20 @@ fn candidates(
 fn activated(
     plan: &sandproof_center_service::checkpoint::CheckpointPlan,
 ) -> HistoricalForkObservation {
-    HistoricalForkObservation::Activated {
-        candidates: candidates(plan),
-        activation: ContentDigest::from_sha256([8; 32]),
-    }
+    HistoricalForkObservation::Routed(
+        candidates(plan)
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, candidate)| {
+                sandproof_center_service::checkpoint::ForkRouteRegistration {
+                    candidate,
+                    registration: ContentDigest::from_sha256(
+                        [8 + u8::try_from(ordinal).unwrap(); 32],
+                    ),
+                }
+            })
+            .collect(),
+    )
 }
 
 fn provision() -> HistoricalForkProvision {
@@ -228,11 +238,12 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
     authority
         .confirm_checkpoint_reader_release(
             &plan.host,
-            &sandproof_center_service::checkpoint::ReaderRelease {
+            &sandproof_controller_service::CheckpointMaterialReaderReleased {
                 operation: plan.operation.clone(),
-                checkpoint: checkpoint.clone(),
+                node: plan.host.clone(),
+                checkpoint: checkpoint.as_str().try_into().unwrap(),
+                manifest: plan.input_manifest.unwrap(),
                 adoption: plan.input_adoption.unwrap(),
-                evidence: ContentDigest::from_sha256([9; 32]),
             },
         )
         .unwrap();

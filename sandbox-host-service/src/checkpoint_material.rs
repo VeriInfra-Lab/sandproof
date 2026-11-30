@@ -1,9 +1,9 @@
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
-    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialTarget, CheckpointMaterialWork,
-    CheckpointReadMaterial, HostCheckpointAdoption, HostCheckpointMaterialPlan,
-    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialReaderReleased,
+    CheckpointMaterialRetired, CheckpointMaterialRetirement, CheckpointMaterialTarget,
+    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 use sandproof_protocol::{
     checkpoint::{TargetId, host::ForkReadIntent},
@@ -116,7 +116,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         context: AuthenticatedCenterContext,
         root: PathBuf,
         work: CheckpointMaterialWork,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<CheckpointMaterialReaderReleased, ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {
             app.finish_checkpoint_reader(&context, &root, &work)

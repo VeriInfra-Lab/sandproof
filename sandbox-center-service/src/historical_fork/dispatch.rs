@@ -2,11 +2,11 @@
 use crate::{
     CenterApplication, HostPort, RegisteredHosts, TemplateProvider,
     business::{HistoricalForkObservation, SharedBusinessAuthority},
-    checkpoint::{Allocation, CandidateEvidence, CheckpointPlan},
+    checkpoint::{Allocation, CandidateEvidence, CheckpointPlan, WorkPosition},
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
-    checkpoint::{Action, ForkSource, Outcome, host::ForkReadIntent},
+    checkpoint::{Action, ForkSource, host::ForkReadIntent},
     internal::NodeIdentity,
     lifecycle::{LifecycleAccessIdentity, OperationKey},
 };
@@ -20,7 +20,7 @@ pub struct HistoricalHostReceipt {
 pub enum HistoricalHostWork<'a> {
     Prepare(&'a ForkReadIntent),
     Observe(&'a ForkReadIntent),
-    Activate,
+    Activate(&'a [CandidateEvidence]),
     Discard(&'a ForkReadIntent),
 }
 
@@ -59,38 +59,30 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             Err(PortError::Conflict) => (authority.checkpoint_reconciliation(operation)?, false),
             Err(error) => return Err(error),
         };
+        let current = authority.checkpoint_work(&plan.host, operation)?;
+        if current.plan != plan {
+            return Err(PortError::Conflict);
+        }
+        if !current.material_reader_held {
+            return Ok(());
+        }
         let claim = || read_intent(&plan, authority.historical_fork_destination(&plan, now)?);
         let material;
-        let work = if initial {
-            material = claim()?;
-            HistoricalHostWork::Prepare(&material)
-        } else {
-            match authority
-                .query_checkpoint_operation(
-                    &operation.owner,
-                    operation.window,
-                    operation.sequence,
-                    now,
-                )?
-                .outcome
-            {
-                Outcome::CleaningUp {} => {
-                    material = claim()?;
-                    HistoricalHostWork::Discard(&material)
-                }
-                Outcome::Reconciling {} => {
-                    match authority.checkpoint_activation_decision(operation) {
-                        Ok(planned) if planned == plan => HistoricalHostWork::Activate,
-                        Ok(_) => return Err(PortError::Conflict),
-                        Err(PortError::NotFound) => {
-                            material = claim()?;
-                            HistoricalHostWork::Observe(&material)
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                _ => return Ok(()),
+        let work = match &current.position {
+            WorkPosition::Claimed if initial => {
+                material = claim()?;
+                HistoricalHostWork::Prepare(&material)
             }
+            WorkPosition::Claimed => {
+                material = claim()?;
+                HistoricalHostWork::Observe(&material)
+            }
+            WorkPosition::Selected { candidates } => HistoricalHostWork::Activate(candidates),
+            WorkPosition::CleaningUp { .. } => {
+                material = claim()?;
+                HistoricalHostWork::Discard(&material)
+            }
+            WorkPosition::Queued | WorkPosition::Completed { .. } => return Ok(()),
         };
         let Some(reply) = host.drive_fork(&plan, work)? else {
             return Ok(());
@@ -152,7 +144,7 @@ impl HistoricalForkHost for RegisteredHosts {
             HistoricalHostWork::Discard(material) => {
                 (material, BranchControlAction::Release { branch: None })
             }
-            HistoricalHostWork::Activate => return Ok(None),
+            HistoricalHostWork::Activate(_) => return Ok(None),
         };
         let client = self.client(&original.host)?;
         let call = HistoricalPrepareCall {

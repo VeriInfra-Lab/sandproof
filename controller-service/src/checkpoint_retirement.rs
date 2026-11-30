@@ -48,3 +48,26 @@ impl CheckpointMaterialRetired {
         ))
     }
 }
+
+/// Receipt for closure of one original material reader in the host journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointMaterialReaderReleased {
+    pub operation: OperationKey,
+    pub node: NodeIdentity,
+    pub checkpoint: ResourceId,
+    pub manifest: ContentDigest,
+    pub adoption: ContentDigest,
+}
+
+impl CheckpointMaterialReaderReleased {
+    /// Digest of the original stable receipt encoding.
+    ///
+    /// # Errors
+    /// Returns the receipt encoding error.
+    pub fn digest(&self) -> Result<ContentDigest, serde_json::Error> {
+        Ok(ContentDigest::from_sha256(
+            Sha256::digest(serde_json::to_vec(self)?).into(),
+        ))
+    }
+}

@@ -3,7 +3,8 @@ use super::{
     WorldTransaction, bound_root, files, load,
 };
 use crate::{
-    CheckpointMaterialCutoff, CheckpointMaterialRetired, CheckpointMaterialRetirement, JournalError,
+    CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, JournalError,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sandproof_protocol::{
@@ -321,19 +322,27 @@ impl ControllerJournal {
         &mut self,
         root: &Path,
         work: &CheckpointMaterialWork,
-    ) -> Result<(), JournalError> {
+    ) -> Result<CheckpointMaterialReaderReleased, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
         match reader(&tx, work)? {
-            Some(true) => return Ok(()),
-            Some(false) => {}
+            Some(true) => {}
+            Some(false) => {
+                tx.execute(
+                    "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1",
+                    [serde_json::to_vec(&work.operation)?],
+                )?;
+                tx.commit()?;
+            }
             None => return Err(JournalError::Conflict),
         }
-        tx.execute(
-            "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1",
-            [serde_json::to_vec(&work.operation)?],
-        )?;
-        tx.commit()
+        Ok(CheckpointMaterialReaderReleased {
+            operation: work.operation.clone(),
+            node: work.node.clone(),
+            checkpoint: work.material.checkpoint.clone(),
+            manifest: work.material.manifest,
+            adoption: work.material.adoption,
+        })
     }
 
     /// Persist the original cutoff before touching storage. Existing readers
