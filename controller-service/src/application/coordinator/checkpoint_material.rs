@@ -123,6 +123,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
         })
     }
 
+    /// Check the original Create template associated with a private fork carrier.
+    ///
+    /// # Errors
+    /// Foreign, changed or unregistered carriers cannot run checkpoint work.
+    pub fn require_checkpoint_fork_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        if claim.node != claim.destination.node {
+            return Err(ApplicationError::Conflict);
+        }
+        self.require_checkpoint_preparation_carrier(
+            context,
+            &claim.destination,
+            &claim.template_revision,
+            descriptor,
+        )
+    }
+
+    /// Resolve only the current carrier and its original committed template descriptor.
+    ///
+    /// # Errors
+    /// Missing or changed authority, execution and template bindings fail closed.
+    pub fn require_checkpoint_preparation_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        destination: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.with_checkpoint_journal(context, &destination.node, |journal| {
+            let carrier = journal
+                .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
+                .map_err(map_journal)?;
+            if !journal
+                .checkpoint_validation_template_matches(destination, revision, &descriptor)
+                .map_err(map_journal)?
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            Ok(carrier)
+        })
+    }
+
     /// Stream the exact saved graph under the original restore/fork operation.
     ///
     /// # Errors

@@ -1,0 +1,37 @@
+use super::{InternalClient, TransportError, timeout};
+use crate::checkpoint_restore::{BODY_BYTES, PATH, RestorePreparationCall};
+use sandproof_controller_service::template_registry::evidence::encode_bounded;
+use sandproof_protocol::checkpoint::restore::RestorePreparationReceipt;
+
+impl InternalClient {
+    /// Send or read the same immutable restore work on its registered host.
+    ///
+    /// # Errors
+    /// A failed call supplies no evidence that preparation did not occur.
+    pub async fn checkpoint_restore(
+        &self,
+        call: &RestorePreparationCall,
+    ) -> Result<Option<RestorePreparationReceipt>, TransportError> {
+        if !call.matches_node(&self.endpoint.node) {
+            return Err(TransportError::Rejected);
+        }
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        timeout(self.limits.request_timeout, async {
+            let input = encode_bounded(call, BODY_BYTES).map_err(|_| TransportError::Rejected)?;
+            let output = self
+                .exchange_bytes(PATH, input, BODY_BYTES, BODY_BYTES)
+                .await?;
+            let reply: Option<RestorePreparationReceipt> =
+                serde_json::from_slice(&output).map_err(|_| TransportError::InvalidResponse)?;
+            if reply.as_ref().is_some_and(|reply| !call.accepts(reply)) {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(|_| TransportError::Deadline)?
+    }
+}

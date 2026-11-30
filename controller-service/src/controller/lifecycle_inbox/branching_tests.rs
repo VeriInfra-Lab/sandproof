@@ -516,10 +516,10 @@ fn adopted_material_allows_unload_after_exact_pending_reader_is_settled() {
 
 #[test]
 fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
-    use crate::{
-        CheckpointMaterialCutoff, CheckpointMaterialRetirement,
-        controller::checkpoint_material::{CheckpointMaterialBinding, CheckpointMaterialWork},
+    use crate::controller::checkpoint_material::{
+        CheckpointMaterialBinding, CheckpointMaterialWork,
     };
+    use crate::{CheckpointMaterialCutoff, CheckpointMaterialRetirement};
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("db");
     let (mut journal, parent, context) = running(&db);

@@ -99,13 +99,7 @@ impl SharedBusinessAuthority {
                     checkpoint: request.checkpoint.clone(),
                     batch,
                 };
-                ledger.retire_closed(|original| {
-                    match current.center.public_request_window(&original.owner) {
-                        Ok(Some(window)) => window.get() > original.window.get(),
-                        Ok(None) => true,
-                        Err(_) => false,
-                    }
-                });
+                ledger.retire_closed(|original| branch_window_retired(current, original));
                 let ports = ledger
                     .available_ports(&identity.parent, usize::from(request.count.get()))
                     .map_err(map_error)?;
@@ -171,6 +165,14 @@ impl SharedBusinessAuthority {
         now_ms: u64,
     ) -> Result<(), PortError> {
         self.change_branch_batch(operation, |current, record| {
+            if current
+                .metadata
+                .checkpoints
+                .as_ref()
+                .is_some_and(|checkpoints| checkpoints.shares_historical_batch(record))
+            {
+                return Err(PortError::Conflict);
+            }
             require_parent(current, &operation.owner, identity, now_ms, None)?;
             record.publish(identity, targets).map_err(port_error)
         })
@@ -268,6 +270,19 @@ impl SharedBusinessAuthority {
             .filter_map(|record| {
                 let action = record.next_action()?;
                 let (operation, batch, targets) = record.recorded_plan();
+                // Preparing, activating and failure cleanup use the protected
+                // checkpoint driver. Published branches share observation and release.
+                if matches!(
+                    &action,
+                    BranchControlAction::Start {} | BranchControlAction::Release { branch: None }
+                ) && current
+                    .metadata
+                    .checkpoints
+                    .as_ref()
+                    .is_some_and(|ledger| ledger.shares_historical_batch(record))
+                {
+                    return None;
+                }
                 let parent = current
                     .center
                     .lifecycle_session(&operation.owner, &batch.parent)?;
@@ -430,13 +445,31 @@ impl SharedBusinessAuthority {
                     .and_then(|ledger| ledger.find_mut(operation))
                     .ok_or(DecisionError::NotFound)?;
                 change(current, record).map_err(to_authority)?;
+                if let Some(checkpoints) = &mut next.metadata.checkpoints {
+                    checkpoints.reconcile_historical_executions(record);
+                }
                 Ok((next, ()))
             })
             .map_err(authority_error)
     }
 }
 
-fn branch_plan(batch: &ResourceId, ports: Vec<u16>) -> Result<Vec<BranchTarget>, DecisionError> {
+fn branch_window_retired(current: &Envelope, operation: &OperationKey) -> bool {
+    !current
+        .metadata
+        .checkpoints
+        .as_ref()
+        .is_some_and(|checkpoints| checkpoints.retains_historical_batch(operation))
+        && current
+            .center
+            .public_request_window(&operation.owner)
+            .is_ok_and(|window| window.is_none_or(|window| window.get() > operation.window.get()))
+}
+
+pub(super) fn branch_plan(
+    batch: &ResourceId,
+    ports: Vec<u16>,
+) -> Result<Vec<BranchTarget>, DecisionError> {
     ports
         .into_iter()
         .enumerate()
@@ -525,7 +558,7 @@ fn require_parent(
     now_ms: u64,
     expected_version: Option<u64>,
 ) -> Result<(), PortError> {
-    if live_incarnation(current, owner, &identity.parent, now_ms, expected_version)?
+    if live_branch_incarnation(current, owner, &identity.parent, now_ms, expected_version)?
         == identity.incarnation
     {
         Ok(())
@@ -548,6 +581,39 @@ pub(super) fn live_incarnation(
     {
         return Err(PortError::NotFound);
     }
+    live_carrier_incarnation(current, owner, session, now_ms, expected_version)
+}
+
+pub(super) fn live_branch_incarnation(
+    current: &Envelope,
+    owner: &TenantId,
+    session: &SessionId,
+    now_ms: u64,
+    expected_version: Option<u64>,
+) -> Result<IncarnationId, PortError> {
+    if current
+        .metadata
+        .checkpoints
+        .as_ref()
+        .is_some_and(|checkpoints| {
+            checkpoints.managed_parents().any(|history| {
+                let carrier = &history.batch.placement().execution;
+                &carrier.session == session && &carrier.environment.owner == owner
+            })
+        })
+    {
+        return live_carrier_incarnation(current, owner, session, now_ms, expected_version);
+    }
+    live_incarnation(current, owner, session, now_ms, expected_version)
+}
+
+fn live_carrier_incarnation(
+    current: &Envelope,
+    owner: &TenantId,
+    session: &SessionId,
+    now_ms: u64,
+    expected_version: Option<u64>,
+) -> Result<IncarnationId, PortError> {
     let parent = current
         .center
         .lifecycle_session(owner, session)
@@ -574,7 +640,7 @@ pub(super) fn live_incarnation(
     }
 }
 
-fn map_error(error: BatchError) -> DecisionError {
+pub(super) fn map_error(error: BatchError) -> DecisionError {
     match error {
         BatchError::Capacity => DecisionError::Capacity,
         BatchError::InvalidTargets => DecisionError::Invalid,

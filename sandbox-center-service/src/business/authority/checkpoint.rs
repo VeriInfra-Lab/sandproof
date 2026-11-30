@@ -1,7 +1,11 @@
 //! Protected adapter for the existing whole-envelope transaction. No transport
 //! or filesystem call takes place while holding the decision lock.
 
-use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation};
+use super::to_authority;
+use super::{
+    Envelope, SharedBusinessAuthority,
+    branching::{live_branch_incarnation, live_incarnation},
+};
 use crate::{
     application::authority_error,
     checkpoint::{
@@ -58,6 +62,47 @@ impl SharedBusinessAuthority {
         parents: Vec<MaterialParent>,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
+        self.accept_checkpoint_with_allocation(owner, request, || Ok(allocation), parents, now_ms)
+    }
+
+    /// Admit a public restore using the successor of the original execution.
+    ///
+    /// # Errors
+    /// The original checkpoint authority checks the target, source and
+    /// coexistence budget. Overflow forbids a fresh successor.
+    pub fn accept_checkpoint_restore(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let Action::Restore { expected, .. } = &request.action else {
+            return Err(PortError::Invalid);
+        };
+        self.accept_checkpoint_with_allocation(
+            owner,
+            request,
+            || {
+                let mut execution = expected.execution.clone();
+                execution.generation = execution
+                    .generation
+                    .checked_add(1)
+                    .ok_or(PortError::Invalid)?;
+                Ok(Allocation::Restore { execution })
+            },
+            Vec::new(),
+            now_ms,
+        )
+    }
+
+    fn accept_checkpoint_with_allocation(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        allocation: impl FnOnce() -> Result<Allocation, PortError>,
+        parents: Vec<MaterialParent>,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
@@ -98,7 +143,7 @@ impl SharedBusinessAuthority {
             &current,
             operation.clone(),
             request,
-            allocation,
+            allocation()?,
             parents,
             now_ms,
         )?;
@@ -187,6 +232,13 @@ impl SharedBusinessAuthority {
         ))
     }
 
+    pub(crate) fn unfinished_historical_forks(&self) -> Result<Vec<OperationKey>, PortError> {
+        Ok(self.snapshot()?.metadata.checkpoints.as_ref().map_or_else(
+            Vec::new,
+            crate::checkpoint::CheckpointLedger::unfinished_historical_keys,
+        ))
+    }
+
     pub(crate) fn unfinished_checkpoint_saves(&self) -> Result<Vec<OperationKey>, PortError> {
         Ok(self.snapshot()?.metadata.checkpoints.as_ref().map_or_else(
             Vec::new,
@@ -256,19 +308,31 @@ impl SharedBusinessAuthority {
         &self,
         operation: &OperationKey,
     ) -> Result<CheckpointPlan, PortError> {
-        self.claim_checkpoint_dispatch_matching(operation, false)
+        self.claim_checkpoint_dispatch_using(operation, None, false)
     }
 
     pub(crate) fn claim_checkpoint_save_dispatch(
         &self,
         operation: &OperationKey,
     ) -> Result<CheckpointPlan, PortError> {
-        self.claim_checkpoint_dispatch_matching(operation, true)
+        self.claim_checkpoint_dispatch_using(operation, None, true)
     }
 
-    fn claim_checkpoint_dispatch_matching(
+    /// # Errors
+    /// Historical preparation requires a confirmed current carrier on the
+    /// original material host. Its Create can still be pending.
+    pub fn claim_historical_fork_dispatch(
         &self,
         operation: &OperationKey,
+        now_ms: u64,
+    ) -> Result<CheckpointPlan, PortError> {
+        self.claim_checkpoint_dispatch_using(operation, Some(now_ms), false)
+    }
+
+    fn claim_checkpoint_dispatch_using(
+        &self,
+        operation: &OperationKey,
+        now_ms: Option<u64>,
         save_only: bool,
     ) -> Result<CheckpointPlan, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
@@ -284,6 +348,18 @@ impl SharedBusinessAuthority {
                     .ok_or(DecisionError::NotFound)?;
                 if save_only && !matches!(record.plan().allocation, Allocation::Save { .. }) {
                     return Err(DecisionError::Invalid.into());
+                }
+                match (&record.plan().historical, now_ms) {
+                    (Some(_), Some(now_ms)) => {
+                        let plan = record.plan();
+                        let Allocation::Fork { placement } = &plan.allocation else {
+                            return Err(DecisionError::Conflict.into());
+                        };
+                        require_fork_carrier(current, plan, placement, now_ms)
+                            .map_err(to_authority)?;
+                    }
+                    (None, None) => {}
+                    _ => return Err(DecisionError::Invalid.into()),
                 }
                 let plan = record.claim()?;
                 Ok((next, plan))
@@ -563,6 +639,9 @@ impl SharedBusinessAuthority {
         let record = ledger
             .find(&receipt.plan.operation)
             .ok_or(PortError::NotFound)?;
+        if record.plan().historical.is_some() {
+            return Err(PortError::Conflict);
+        }
         if record
             .is_duplicate(receipt)
             .map_err(|error| authority_error(error.into()))?
@@ -642,7 +721,7 @@ impl SharedBusinessAuthority {
     }
 }
 
-fn key(
+pub(super) fn key(
     current: &Envelope,
     owner: &TenantId,
     window: RequestWindowId,
@@ -730,6 +809,7 @@ fn build_plan(
         input_adoption: captured.map(|(_, _, adoption, _)| adoption),
         checkpoint_expires_at_ms,
         physical_parents: parents,
+        historical: None,
     };
     if let Allocation::Fork { placement } = &plan.allocation {
         let expected = match &request.action {
@@ -787,7 +867,7 @@ fn check_fork_admission(
     Ok(())
 }
 
-fn require_fork_carrier(
+pub(super) fn require_fork_carrier(
     current: &Envelope,
     plan: &CheckpointPlan,
     placement: &crate::checkpoint::ForkPlacement,
@@ -795,7 +875,12 @@ fn require_fork_carrier(
 ) -> Result<(), PortError> {
     let owner = &plan.operation.owner;
     let session = &placement.batch.parent;
-    if live_incarnation(current, owner, session, now_ms, None)? != placement.batch.incarnation {
+    let carrier = if plan.historical.is_some() {
+        live_branch_incarnation(current, owner, session, now_ms, Some(placement.version))
+    } else {
+        live_incarnation(current, owner, session, now_ms, Some(placement.version))
+    }?;
+    if carrier != placement.batch.incarnation {
         return Err(PortError::Conflict);
     }
     let record = current
@@ -857,7 +942,11 @@ fn live_target(
             }
         }
     }
-    let incarnation = live_incarnation(current, owner, session, now_ms, None)?;
+    let incarnation = if matches!(execution.target, TargetId::Branch { .. }) {
+        live_branch_incarnation(current, owner, session, now_ms, None)?
+    } else {
+        live_incarnation(current, owner, session, now_ms, None)?
+    };
     if incarnation != execution.incarnation
         || ledger.execution_generation(owner, execution) != execution.generation.get()
     {

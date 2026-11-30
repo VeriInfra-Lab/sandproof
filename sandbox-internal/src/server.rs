@@ -44,12 +44,29 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
-    /// The original prepare declaration and read-only reconciliation are private.
-    fn checkpoint_preparation(
+    fn historical_prepare(
         &self,
-        _call: PreparationCall,
+        _call: sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
         _context: AuthenticatedCenterContext,
-    ) -> impl std::future::Future<Output = Result<PreparationReply, ReceiveError>> + Send {
+    ) -> impl std::future::Future<
+        Output = Result<
+            sandproof_controller_service::application::branching::historical::HistoricalPrepareReply,
+            ReceiveError,
+        >,
+    > + Send{
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    fn checkpoint_restore(
+        &self,
+        _call: crate::checkpoint_restore::RestorePreparationCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<
+            Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
+            ReceiveError,
+        >,
+    > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
@@ -60,6 +77,15 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError>,
     > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    /// The original prepare declaration and read-only reconciliation are private.
+    fn checkpoint_preparation(
+        &self,
+        _call: PreparationCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<PreparationReply, ReceiveError>> + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
@@ -341,8 +367,10 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_protocol::lifecycle::WINDOW_CLOSE_PATH
             || request.uri().path() == VALIDATION_PATH
             || request.uri().path() == BRANCH_CONTROL_PATH
-            || request.uri().path() == crate::checkpoint_preparation::PATH
+            || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
+            || request.uri().path() == crate::checkpoint_preparation::PATH
+            || request.uri().path() == crate::checkpoint_restore::PATH
         {
             let call = if request.uri().path()
                 == sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH
@@ -368,10 +396,14 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 == sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_PATH
             {
                 lifecycle::Call::RenewalConfirm
-            } else if request.uri().path() == crate::checkpoint_preparation::PATH {
-                lifecycle::Call::CheckpointPreparation
+            } else if request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH {
+                lifecycle::Call::HistoricalPrepare
             } else if request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH {
                 lifecycle::Call::SaveCheckpoint
+            } else if request.uri().path() == crate::checkpoint_restore::PATH {
+                lifecycle::Call::RestoreCheckpoint
+            } else if request.uri().path() == crate::checkpoint_preparation::PATH {
+                lifecycle::Call::CheckpointPreparation
             } else if request.uri().path() == BRANCH_CONTROL_PATH {
                 lifecycle::Call::BranchControl
             } else if request.uri().path() == VALIDATION_PATH {

@@ -18,6 +18,10 @@ impl Clock for FixedClock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original HTTP operation is observed through Redis acceptance and adoption"
+)]
 async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoption() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
@@ -29,6 +33,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         CheckpointSavePolicy {
             scope: "workspace".try_into().unwrap(),
             storage_bytes: 100.try_into().unwrap(),
+            historical_fork: None,
         },
     ));
     let router = router_with_admission(
@@ -162,6 +167,7 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
             CheckpointSavePolicy {
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
+                historical_fork: None,
             },
         )),
         public_credentials(),
@@ -218,4 +224,150 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
     let new_save = serde_json::to_value(&new_save).unwrap();
     let charged = send_public(&router, "POST", submit, OWNER_KEY, Some(&new_save)).await;
     assert_eq!(charged.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+pub(super) fn recovery_router(authority: &SharedBusinessAuthority) -> axum::Router {
+    let (_, application, _) = templates::application(authority, false);
+    router_with_admission(
+        Arc::new(CenterCheckpointPort::new(
+            Arc::new(application.with_clock(Arc::new(FixedClock))),
+            CheckpointSavePolicy {
+                scope: "workspace".try_into().unwrap(),
+                storage_bytes: 100.try_into().unwrap(),
+                historical_fork: Some(sandproof_center_service::CheckpointHistoricalForkPolicy {
+                    trust_domain: "training".try_into().unwrap(),
+                    cold_create: cached_base_parameters(authority),
+                }),
+            },
+        )),
+        public_credentials(),
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap()
+}
+
+async fn observe_original_recovery(
+    router: &axum::Router,
+    authority: &mut SharedBusinessAuthority,
+    proxy: &reply_loss::ReplyLoss,
+    expected: &sandproof_protocol::lifecycle::OperationKey,
+    submit: &str,
+    body: &serde_json::Value,
+) {
+    let path = format!(
+        "/sandproof/lifecycle/operations/{}/{}",
+        expected.window.get(),
+        expected.sequence.get()
+    );
+    let denied = send_public(router, "POST", submit, "wrong-key", Some(body)).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let denied = send_public(router, "POST", submit, OTHER_KEY, Some(body)).await;
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    let mut incompatible = body.clone();
+    incompatible["protocol_version"] = 2.into();
+    let unsupported = send_public(router, "POST", submit, OWNER_KEY, Some(&incompatible)).await;
+    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+    let absent = send_public(router, "GET", &path, OWNER_KEY, None).await;
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+
+    // Drop the reply after the initial Redis reaffirmation, at the CAS.
+    proxy.lose_after(1);
+    let lost = send_public(router, "POST", submit, OWNER_KEY, Some(body)).await;
+    assert_eq!(lost.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let unknown: serde_json::Value = read_public(lost).await;
+    assert_eq!(unknown["code"], 500);
+    let fenced = send_public(router, "GET", &path, OWNER_KEY, None).await;
+    assert_eq!(fenced.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    authority.recover().unwrap();
+
+    let query = send_public(router, "GET", &path, OWNER_KEY, None).await;
+    assert_eq!(query.status(), StatusCode::OK);
+    let view: OperationView = read_public(query).await;
+    assert_eq!(&view.operation, expected);
+    assert_eq!(view.outcome, Outcome::Pending {});
+    let foreign = send_public(router, "GET", &path, OTHER_KEY, None).await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let replay = send_public(router, "POST", submit, OWNER_KEY, Some(body)).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(&read_public::<Acceptance>(replay).await.operation, expected);
+    let conflict = send_public(router, "POST", submit, OWNER_KEY, Some(&incompatible)).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_checkpoint_restore_http_reaches_the_original_restore_plan() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let input = super::fork::adopt(&authority, &owner, &expected);
+    let request = Request {
+        action: Action::Restore {
+            expected: expected.clone(),
+            checkpoint: "history-b".try_into().unwrap(),
+        },
+        ..input
+    };
+    let router = recovery_router(&authority);
+    let key = operation(&owner, &request);
+    observe_original_recovery(
+        &router,
+        &mut authority,
+        &proxy,
+        &key,
+        "/sandproof/lifecycle/checkpoint-operations",
+        &serde_json::to_value(&request).unwrap(),
+    )
+    .await;
+    let envelope = authority.snapshot().unwrap();
+    let origin = envelope
+        .center
+        .lifecycle_session(&owner, &expected.execution.session)
+        .unwrap()
+        .current_execution_origin()
+        .unwrap();
+    let host = &origin.request.binding.node;
+    let (dispatch, poll) = authority.checkpoint_restore_dispatch(host, &key).unwrap();
+    assert_eq!(
+        poll,
+        sandproof_protocol::checkpoint::restore::RestorePoll::Start
+    );
+    assert_eq!(dispatch.operation, key);
+    let mut candidate = expected.execution;
+    candidate.generation = candidate.generation.checked_add(1).unwrap();
+    assert_eq!(dispatch.candidate, candidate);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_checkpoint_fork_http_reaches_the_original_historical_plan() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let request = super::fork::adopt(&authority, &owner, &expected);
+    let router = recovery_router(&authority);
+    let path = "/sandproof/lifecycle/checkpoints/history-b/branch-batches";
+    let body = serde_json::to_value(&request).unwrap();
+    let mismatch = send_public(
+        &router,
+        "POST",
+        "/sandproof/lifecycle/checkpoints/another-b/branch-batches",
+        OWNER_KEY,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+
+    let mut over_budget = body.clone();
+    over_budget["action"]["count"] = 3.into();
+    let quota = send_public(&router, "POST", path, OWNER_KEY, Some(&over_budget)).await;
+    assert_eq!(quota.status(), StatusCode::TOO_MANY_REQUESTS);
+    let key = operation(&owner, &request);
+    assert!(matches!(
+        authority.claim_historical_fork_dispatch(&key, NOW),
+        Err(PortError::NotFound)
+    ));
+    observe_original_recovery(&router, &mut authority, &proxy, &key, path, &body).await;
+    let plan = authority.claim_historical_fork_dispatch(&key, NOW).unwrap();
+    assert_eq!(plan.operation, key);
+    assert_eq!(plan.request, request);
+    assert!(plan.historical.is_some());
 }

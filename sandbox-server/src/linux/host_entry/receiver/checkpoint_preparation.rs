@@ -1,4 +1,7 @@
 use super::RegisteredHost;
+use sandproof_controller_service::application::branching::historical::{
+    HistoricalPrepareResult, historical_guest_reply_digest,
+};
 use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial, JournalError,
     application::{
@@ -24,6 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{
     num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -102,6 +106,80 @@ impl RegisteredHost {
         })
     }
 
+    pub(super) async fn historical_preparation_state(
+        &self,
+        context: &AuthenticatedCenterContext,
+        call: &sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
+        root: &std::path::Path,
+        binding: &sandproof_host_service::HistoricalPrepareBinding,
+    ) -> Result<(CheckpointPreparationStatus, Option<HistoricalPrepareResult>), ReceiveError> {
+        use sandproof_controller_service::application::branching::BranchControlAction;
+        use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+        let config = self
+            .checkpoint_preparation
+            .as_ref()
+            .filter(|configuration| configuration.root == root)
+            .ok_or(ReceiveError::Unavailable)?;
+        let guest_plans = binding
+            .guest_plans(call)
+            .map_err(|_| ReceiveError::Conflict)?;
+        let candidate_plans = guest_plans
+            .iter()
+            .map(|plan| {
+                let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
+                Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
+            })
+            .collect::<Result<_, ReceiveError>>()?;
+        let original = CheckpointPreparation {
+            reader: historical_fork_reader_work(&call.material)
+                .map_err(|_| ReceiveError::Conflict)?,
+            original_prepare: call.original_prepare,
+            runtime_id: binding.runtime.clone(),
+            runtime_generation: binding.runtime_generation,
+            candidate_plans,
+        };
+        let action = match (&call.branches.action, call.selected.is_empty()) {
+            (BranchControlAction::Start {}, true) => CheckpointPreparationAction::Prepare,
+            (BranchControlAction::Observe {}, true) => CheckpointPreparationAction::Observe,
+            (BranchControlAction::Start {}, false) => CheckpointPreparationAction::Read,
+            _ => return Err(ReceiveError::Conflict),
+        };
+        let timeout = Duration::from_millis(config.stream_timeout_ms.get());
+        let claim = call.material.clone();
+        let failure = Arc::new(Mutex::new(None));
+        let recorded_failure = Arc::clone(&failure);
+        let status = self
+            .checkpoint_preparation(
+                context.clone(),
+                root.to_owned(),
+                original,
+                action,
+                move |driver, _, permission| {
+                    run_historical_candidates(
+                        driver,
+                        &guest_plans,
+                        timeout,
+                        permission,
+                        &claim,
+                        &recorded_failure,
+                    )
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                ApplicationError::Conflict
+                | ApplicationError::Invalid
+                | ApplicationError::NotFound => ReceiveError::Conflict,
+                ApplicationError::QuotaExceeded => ReceiveError::Capacity,
+                _ => ReceiveError::Unavailable,
+            })?;
+        let failure = failure
+            .lock()
+            .map_err(|_| ReceiveError::Unavailable)?
+            .take();
+        Ok((status, failure))
+    }
+
     // Restore and fork orchestration can call the same host authority after
     // validating their original, domain-specific dispatcher position.
     pub(crate) async fn checkpoint_preparation(
@@ -140,6 +218,50 @@ impl RegisteredHost {
             )
             .await
     }
+}
+
+fn run_historical_candidates(
+    guest: &NativeBranchControl,
+    plans: &[Value],
+    timeout: Duration,
+    permission: CheckpointPreparationIo<'_>,
+    claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+    failure: &Mutex<Option<HistoricalPrepareResult>>,
+) -> Result<Vec<Option<ContentDigest>>, JournalError> {
+    let mut source = match permission {
+        CheckpointPreparationIo::Prepare(materials) => Some(
+            sandproof_host_service::checkpoint_material::checked_fork_material(materials, claim)?,
+        ),
+        CheckpointPreparationIo::Observe(_) => None,
+    };
+    let deadline = Instant::now() + timeout;
+    let mut evidence = vec![None; plans.len()];
+    for (ordinal, plan) in plans.iter().enumerate() {
+        let command = if let Some(material) = source.as_deref_mut() {
+            if remaining(deadline)
+                .and_then(|time| import(guest, material, plan, time))
+                .is_ok()
+            {
+                "checkpoint_prepare"
+            } else {
+                // An exact refusal persisted by the receiver is recoverable
+                // after an import loses its transport acknowledgement.
+                "checkpoint_observe"
+            }
+        } else {
+            "checkpoint_observe"
+        };
+        match candidate_observation(guest, plan, command, deadline) {
+            Ok(CandidateObservation::Prepared(digest)) => evidence[ordinal] = Some(digest),
+            Ok(CandidateObservation::Unavailable(receipt)) => {
+                *failure.lock().map_err(|_| JournalError::UnresolvedAction)? =
+                    Some(HistoricalPrepareResult::Unavailable { ordinal, receipt });
+                break;
+            }
+            Ok(CandidateObservation::Unknown) | Err(_) => {}
+        }
+    }
+    Ok(evidence)
 }
 
 fn run_candidates(
@@ -205,12 +327,32 @@ fn candidate_result(
     command: &'static str,
     deadline: Instant,
 ) -> Result<Option<ContentDigest>, JournalError> {
+    Ok(
+        match candidate_observation(guest, plan, command, deadline)? {
+            CandidateObservation::Prepared(digest) => Some(digest),
+            CandidateObservation::Unavailable(_) | CandidateObservation::Unknown => None,
+        },
+    )
+}
+
+fn candidate_observation(
+    guest: &NativeBranchControl,
+    plan: &Value,
+    command: &'static str,
+    deadline: Instant,
+) -> Result<CandidateObservation, JournalError> {
     let request = serde_json::to_vec(&json!({"version":1, "operation":command, "plan":plan}))?;
     let timeout = remaining(deadline)?.min(Duration::from_secs(8));
     let reply = guest
         .exchange_checkpoint(&request, timeout)
         .map_err(|_| JournalError::UnresolvedAction)?;
-    verify_candidate_result(&reply, plan)
+    verify_candidate_observation(&reply, plan)
+}
+
+enum CandidateObservation {
+    Prepared(ContentDigest),
+    Unavailable(ContentDigest),
+    Unknown,
 }
 
 #[derive(Deserialize)]
@@ -260,10 +402,10 @@ struct PreparedReceipt {
     material_occupancy: Vec<Value>,
 }
 
-fn verify_candidate_result(
+fn verify_candidate_observation(
     reply: &[u8],
     plan: &Value,
-) -> Result<Option<ContentDigest>, JournalError> {
+) -> Result<CandidateObservation, JournalError> {
     let reply: GuestReply = serde_json::from_slice(reply)?;
     if reply.version != 1 || reply.plan != *plan {
         return Err(JournalError::InvalidHostEvidence);
@@ -281,9 +423,16 @@ fn verify_candidate_result(
             }
             // This is the same complete, canonical guest reply fingerprint
             // used by the historical fork dispatcher.
-            Ok(Some(prepared_guest_reply_digest(plan, &receipt)?))
+            Ok(CandidateObservation::Prepared(prepared_guest_reply_digest(
+                plan, &receipt,
+            )?))
         }
-        (GuestStatus::Unknown | GuestStatus::Unavailable, None) => Ok(None),
+        (GuestStatus::Unknown, None) => Ok(CandidateObservation::Unknown),
+        (GuestStatus::Unavailable, None) => Ok(CandidateObservation::Unavailable(
+            historical_guest_reply_digest(&serde_json::to_vec(
+                &json!({"version":1, "plan":plan, "status":"unavailable"}),
+            )?),
+        )),
         _ => Err(JournalError::InvalidHostEvidence),
     }
 }
@@ -305,8 +454,15 @@ mod tests {
                 "material_occupancy":[{"mount_id":20}]
             }
         });
-        let check =
-            |reply: &Value| verify_candidate_result(&serde_json::to_vec(reply).unwrap(), &plan);
+        let inspect = |reply: &Value| {
+            verify_candidate_observation(&serde_json::to_vec(reply).unwrap(), &plan)
+        };
+        let check = |reply: &Value| {
+            inspect(reply).map(|value| match value {
+                CandidateObservation::Prepared(digest) => Some(digest),
+                _ => None,
+            })
+        };
         let full_reply = serde_json::to_vec(&reply).unwrap();
         let expected = ContentDigest::from_sha256(Sha256::digest(full_reply).into());
         assert_eq!(check(&reply).unwrap(), Some(expected));
@@ -319,6 +475,14 @@ mod tests {
         reply["plan"]["operation_id"] = json!("other");
         assert!(check(&reply).is_err());
         let unknown = json!({"version":1,"plan":plan,"status":"unknown"});
-        assert_eq!(check(&unknown).unwrap(), None);
+        assert!(matches!(
+            inspect(&unknown).unwrap(),
+            CandidateObservation::Unknown
+        ));
+        let refused = json!({"version":1,"plan":plan,"status":"unavailable"});
+        assert!(matches!(
+            inspect(&refused).unwrap(),
+            CandidateObservation::Unavailable(_)
+        ));
     }
 }

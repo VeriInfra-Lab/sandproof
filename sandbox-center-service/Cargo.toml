@@ -27,6 +27,7 @@ sandbox-controller-core = { path = "../controller-core" }
 ring = "=0.17.14"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.142"
+sha2 = "=0.10.9"
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std"] }
 tokio = { version = "=1.49.0", features = ["rt-multi-thread", "time"] }
 

@@ -3,10 +3,12 @@ mod capture;
 mod files;
 mod ownership;
 mod preparation;
+mod restore_fence;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
 pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
+pub(crate) use restore_fence::RestoreFenceStatus;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -514,7 +516,9 @@ impl ControllerJournal {
     pub fn upgrade_checkpoint_preparations(&mut self, root: &Path) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         bound_root(&tx, root)?;
-        if preparation::install(&tx)? {
+        let preparation_installed = preparation::install(&tx)?;
+        let fence_installed = restore_fence::configure(&tx)?;
+        if preparation_installed || fence_installed {
             tx.commit()?;
         }
         Ok(())
@@ -543,6 +547,7 @@ impl ControllerJournal {
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
             preparation::install(&tx)?;
+            restore_fence::configure(&tx)?;
             return tx.commit();
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
@@ -550,6 +555,7 @@ impl ControllerJournal {
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
         preparation::install(&tx)?;
+        restore_fence::configure(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

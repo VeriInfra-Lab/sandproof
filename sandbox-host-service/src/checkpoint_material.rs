@@ -1,11 +1,16 @@
+pub mod restore;
+
 use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
-    CheckpointMaterialFile, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
-    HostCheckpointAdoption, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialReaderReleased,
+    CheckpointMaterialRetired, CheckpointMaterialRetirement, CheckpointMaterialTarget,
+    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
-use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
+use sandproof_protocol::{
+    checkpoint::{TargetId, host::ForkReadIntent},
+    lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
+};
 use std::{io::Read, path::PathBuf};
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
@@ -84,6 +89,26 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
+    /// Open the original adopted B under its `SQLite` reader, and keep that
+    /// reader charged throughout private transfer into the protected carrier.
+    ///
+    /// # Errors
+    /// Mismatched source, unsupported physical dependencies and transfer
+    /// uncertainty preserve the original responsibility.
+    pub async fn with_historical_fork_reader<T: Send + 'static>(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        claim: ForkReadIntent,
+        transfer: impl FnOnce(&mut CheckpointReadMaterial) -> Result<T, JournalError> + Send + 'static,
+    ) -> Result<T, ApplicationError> {
+        let work = historical_fork_reader_work(&claim).map_err(|_| ApplicationError::Invalid)?;
+        self.with_checkpoint_reader(context, root, work, move |graph| {
+            transfer(checked_fork_material(graph, &claim)?)
+        })
+        .await
+    }
+
     /// Settle only the exact reader whose protected receiver finished.
     ///
     /// # Errors
@@ -119,7 +144,6 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     }
 }
 
-use sandproof_controller_service::CheckpointMaterialTarget;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
@@ -174,7 +198,61 @@ pub fn verify_guest_export(
     )
 }
 
-/// Frame a self-contained v2 import of this preserved host manifest.
+/// Verify the original B source before lending its one self-contained material.
+///
+/// # Errors
+/// Mismatched capture identity or unsupported physical ancestry refuses import.
+pub fn checked_fork_material<'a>(
+    graph: &'a mut [CheckpointReadMaterial],
+    claim: &ForkReadIntent,
+) -> Result<&'a mut CheckpointReadMaterial, JournalError> {
+    let [material] = graph else {
+        return Err(JournalError::UnsupportedInput);
+    };
+    let plan = material.plan();
+    let source = &plan.source;
+    let target = match (&source.target, &claim.captured.target) {
+        (CheckpointMaterialTarget::Root, TargetId::Original { session }) => {
+            session == &claim.captured.session
+        }
+        (CheckpointMaterialTarget::Branch { sandbox }, TargetId::Branch { branch }) => {
+            sandbox == branch
+        }
+        _ => false,
+    };
+    if !target
+        || source.session != claim.captured.session
+        || source.incarnation != claim.captured.incarnation
+        || source.generation != claim.captured.generation
+        || plan.template_revision != claim.template_revision
+        || plan.scope != claim.scope
+    {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(material)
+}
+
+/// The same work is used when finishing the original host reader. A caller
+/// may finish it only after installing independent copies or confirming cleanup.
+///
+/// # Errors
+/// Refuses an invalid checkpoint ID.
+pub fn historical_fork_reader_work(
+    claim: &ForkReadIntent,
+) -> Result<CheckpointMaterialWork, JournalError> {
+    Ok(CheckpointMaterialWork {
+        operation: claim.reader.clone(),
+        destination: Some(claim.destination.clone()),
+        node: claim.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: claim.checkpoint.as_str().try_into()?,
+            manifest: claim.manifest,
+            adoption: claim.adoption,
+        },
+    })
+}
+
+/// Frame a self-contained import of this preserved host manifest.
 ///
 /// # Errors
 /// Refuses a mismatched destination plan or unsupported external dependencies.
@@ -217,6 +295,25 @@ pub fn write_guest_import(
     stream.write_all(manifest.as_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+/// Transfer the original files over the caller's pinned private VM stream.
+/// Keep the Firecracker stream open until the exact reply is read under the
+/// worker gate. An end frame binds the complete transfer to its manifest.
+///
+/// # Errors
+/// An invalid request, incomplete stream or mismatched reply leaves the
+/// original reader and candidate obligations with the caller.
+pub fn send_historical_fork_material<S: std::io::Write>(
+    material: &mut CheckpointReadMaterial,
+    prepare: &Value,
+    connect: impl FnOnce(&[u8]) -> Result<S, JournalError>,
+    finish: impl FnOnce(S) -> Result<Vec<u8>, JournalError>,
+) -> Result<(), JournalError> {
+    let request = import_guest_request(material, prepare)?;
+    let mut stream = connect(&request)?;
+    write_guest_import(material, &mut stream)?;
+    verify_guest_import(&finish(stream)?, prepare)
 }
 
 /// Confirm only the exact original guest import operation.

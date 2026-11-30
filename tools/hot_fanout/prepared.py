@@ -17,7 +17,8 @@ MOUNTINFO_LIMIT = 1024 * 1024
 @contextmanager
 def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scope,
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
-                       prove_continuity, registry=None, initial_checkpoint_id=None):
+                       prove_continuity, registry=None, initial_checkpoint_id=None,
+                       historical_backend=None, historical_envd=None):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -72,11 +73,15 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id) as owner:
-        if registry is None:
-            yield owner
-        else:
+        if historical_backend is not None:
+            from .checkpoint_fork import BranchListeners, HistoricalForkGuest
+            listeners = BranchListeners(backend, historical_backend, WORK / "historical-listeners",
+                                        workspace_envd=historical_envd)
+            owner = HistoricalForkGuest(owner, listeners)
+        if registry is not None:
             from .checkpoint_restore import RestoreGuest
-            yield RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry)
+            owner = RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry)
+        yield owner
 
 
 def validate_frozen_mounts(lowers, mountinfo):
@@ -112,6 +117,8 @@ def serve_prepared_checkpoint(
     workspace=None,
     envd_sha256=ENVD_SHA256,
     whole_vm=False,
+    historical_fork=False,
+    historical_envd=None,
 ):
     """Called from the administrator-installed template at its first safe point.
 
@@ -125,6 +132,10 @@ def serve_prepared_checkpoint(
             or type(max_branches) is not int or not 1 <= max_branches <= 64
             or type(max_batches) is not int or not 1 <= max_batches <= 4096):
         raise ValueError("invalid prepared checkpoint configuration")
+    if (type(historical_fork) is not bool or (historical_fork and workspace is None)
+            or (historical_envd is not None and not historical_fork)
+            or (historical_fork and whole_vm)):
+        raise ValueError("historical SDK branches require a protected workspace without the empty-roster whole-VM mode")
     lowers = tuple(Path(path) for path in frozen_lowers)
     if not lowers or any(not path.is_absolute() or path.resolve() != path for path in lowers):
         raise ValueError("frozen layer paths must be absolute and canonical")
@@ -140,7 +151,9 @@ def serve_prepared_checkpoint(
     backend = LinuxGuest(WORK / "branches", CGROUP, lowers, envd,
                          default_user=default_user, default_workdir=default_workdir,
                          envd_sha256=envd_sha256)
-    with (nullcontext() if workspace is None else prepared_workspace(**workspace)) as checkpoint:
+    workspace_owner = nullcontext() if workspace is None else prepared_workspace(
+        **workspace, historical_backend=backend if historical_fork else None, historical_envd=historical_envd)
+    with workspace_owner as checkpoint:
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches,
                               ports=PORTS, workload=workload, checkpoint=checkpoint, whole_vm=whole_vm)

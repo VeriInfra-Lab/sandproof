@@ -13,6 +13,8 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, LifecycleOperation, OperationKey},
 };
 
+#[path = "checkpoint_fork.rs"]
+mod fork;
 #[path = "checkpoint_http.rs"]
 mod http;
 
@@ -26,6 +28,14 @@ fn running(
     fixture: &Engine,
     proxy: &reply_loss::ReplyLoss,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
+    running_with_fanout(fixture, proxy, 2)
+}
+
+fn running_with_fanout(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    fanout: u16,
+) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
     let mut state = envelope();
     state.metadata = state
         .metadata
@@ -33,10 +43,21 @@ fn running(
             CheckpointLimits {
                 max_operations: 8,
                 max_storage_bytes_per_owner: 100,
-                max_executions_per_owner: 2,
+                max_executions_per_owner: fanout,
                 default_retention_ms: 3000,
                 max_retention_ms: 4000,
                 result_retention_ms: 2000,
+            },
+            vec!["base-r1".try_into().unwrap()],
+        )
+        .unwrap();
+    state.metadata = state
+        .metadata
+        .with_branch_batches(
+            sandproof_center_service::BranchBatchLimits {
+                max_batches: 4,
+                max_branches_per_vm: 4,
+                first_port: 31_000,
             },
             vec!["base-r1".try_into().unwrap()],
         )
@@ -691,6 +712,9 @@ fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
         Err(PortError::Conflict)
     );
 }
+
+#[path = "checkpoint_restore.rs"]
+mod restore_adapter;
 
 fn adopt_small(
     authority: &SharedBusinessAuthority,

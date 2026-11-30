@@ -16,7 +16,7 @@ mod query;
 mod templates;
 mod workflow;
 
-pub use authority::SharedBusinessAuthority;
+pub use authority::{HistoricalForkObservation, HistoricalForkProvision, SharedBusinessAuthority};
 pub use metadata::{MetadataBudget, RegistryMetadata, TemplateRegistration};
 pub use ports::{CandidatePort, PreparationError, ProtectedCandidate, ValidationEvidencePort};
 pub use private_builds::{BuildParameters, GlobalBuildAnchor, PrivateBuildConfig};

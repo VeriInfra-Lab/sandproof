@@ -24,6 +24,7 @@ use tokio_rustls::TlsConnector;
 mod branching;
 mod cache;
 mod checkpoint_preparation;
+mod checkpoint_restore;
 mod data;
 mod lifecycle;
 mod status;

@@ -51,7 +51,11 @@ mod branching;
 mod checkpoint_material;
 #[cfg(unix)]
 pub(super) mod checkpoint_preparation;
+#[cfg(unix)]
+mod checkpoint_restore_control;
 pub use branching::{HostBranchControl, HostBranchPermit};
+#[cfg(unix)]
+pub use checkpoint_restore_control::CheckpointRestoreIngress;
 mod data_access;
 mod data_credentials;
 mod execution;
@@ -137,6 +141,7 @@ struct Inner<H: ControllerHost> {
     active_sessions: BTreeSet<String>,
     data_revocations: BTreeMap<u64, Vec<watch::Sender<bool>>>,
     data_drains: BTreeMap<u64, DataLease>,
+    original_data_drains: BTreeMap<u64, DataLease>,
     branch_data_pins: BTreeMap<u64, BTreeMap<String, branching::BranchPins>>,
 }
 
@@ -337,6 +342,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 active_sessions: BTreeSet::new(),
                 data_revocations: BTreeMap::new(),
                 data_drains: BTreeMap::new(),
+                original_data_drains: BTreeMap::new(),
                 branch_data_pins: BTreeMap::new(),
             }),
             config,

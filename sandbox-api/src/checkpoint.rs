@@ -12,7 +12,9 @@ use axum::{
     routing::{get, post},
 };
 use sandproof_protocol::{
-    checkpoint::{Acceptance, Action, Checkpoint, CheckpointId, OperationView, Request},
+    checkpoint::{
+        Acceptance, Action, Checkpoint, CheckpointId, ForkSource, OperationView, Request,
+    },
     lifecycle::{RequestSequence, RequestWindowId},
 };
 use std::sync::Arc;
@@ -75,6 +77,10 @@ pub fn router_with_admission<P: CheckpointPort>(
             "/sandproof/lifecycle/checkpoints/{id}",
             get(checkpoint::<P>),
         )
+        .route(
+            "/sandproof/lifecycle/checkpoints/{id}/branch-batches",
+            post(fork_checkpoint::<P>),
+        )
         .route_layer(middleware::map_response(
             |mut response: axum::response::Response| async move {
                 response
@@ -100,6 +106,29 @@ async fn submit<P: CheckpointPort>(
         Action::Fork { .. } => return Err(ApiFailure::BadRequest),
     };
     let accepted = blocking(state.admission, class, move || {
+        state.port.submit_checkpoint_operation(&owner, request)
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(accepted)))
+}
+
+async fn fork_checkpoint<P: CheckpointPort>(
+    State(state): State<ApiState<P>>,
+    headers: HeaderMap,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    request: Result<Json<Request>, JsonRejection>,
+) -> Result<(StatusCode, Json<Acceptance>), ApiFailure> {
+    let owner = authenticate(&state, &headers)?;
+    let Path(id) = path.map_err(|_| ApiFailure::BadRequest)?;
+    let checkpoint = CheckpointId::try_from(id.as_str()).map_err(|_| ApiFailure::BadRequest)?;
+    let Json(request) = request.map_err(|_| ApiFailure::BadRequest)?;
+    if !matches!(&request.action, Action::Fork {
+        source: ForkSource::Checkpoint { checkpoint: source }, ..
+    } if source == &checkpoint)
+    {
+        return Err(ApiFailure::BadRequest);
+    }
+    let accepted = blocking(state.admission, RequestClass::Ordinary, move || {
         state.port.submit_checkpoint_operation(&owner, request)
     })
     .await?;

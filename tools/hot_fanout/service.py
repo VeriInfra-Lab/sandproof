@@ -22,6 +22,11 @@ def _dispatch(owner, message, checkpoint=None):
     operation = message.get("operation")
     if checkpoint is not None and isinstance(operation, str) and operation.startswith("checkpoint_"):
         return checkpoint.dispatch(message)
+    historical_control = getattr(checkpoint, "branch_control", None)
+    if historical_control is not None and operation in ("observe", "release"):
+        result = historical_control(message)
+        if result is not None:
+            return result
     if owner is None:
         raise ValueError("fan-out is disabled for this guest")
     if (operation in {"start", "observe", "release"} and checkpoint is not None

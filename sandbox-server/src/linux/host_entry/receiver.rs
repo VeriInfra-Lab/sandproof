@@ -1,5 +1,6 @@
 //! Mandatory production ports share one original facade and trusted cache.
 mod checkpoint_preparation;
+mod checkpoint_restore;
 
 use super::cache::TemplateCache;
 use axum::{
@@ -8,6 +9,7 @@ use axum::{
 };
 use sandproof_controller_service::application::branching::{
     BranchAccessIdentity, BranchControlReply, BranchControlRequest,
+    historical::{HistoricalPrepareCall, HistoricalPrepareReply},
 };
 use sandproof_controller_service::templates::ComputeLimits;
 use sandproof_host_service::HostFacade;
@@ -33,8 +35,9 @@ pub(super) struct RegisteredHost {
     pub(super) compute: ComputeLimits,
     pub(super) node: NodeIdentity,
     pub(super) retention_slots: u16,
-    pub(super) checkpoint_preparation: Option<super::configuration::CheckpointPreparationFile>,
+    pub(super) native_namespace: String,
     pub(super) checkpoint_save: Option<super::configuration::CheckpointSaveFile>,
+    pub(super) checkpoint_preparation: Option<super::configuration::CheckpointPreparationFile>,
 }
 impl LifecycleReceiver for RegisteredHost {
     async fn branch_control(
@@ -42,7 +45,25 @@ impl LifecycleReceiver for RegisteredHost {
         request: BranchControlRequest,
         context: AuthenticatedCenterContext,
     ) -> Result<BranchControlReply, ReceiveError> {
-        let checkpoint = request.batch.checkpoint.clone();
+        use sandproof_controller_service::application::branching::BranchControlAction;
+        let checkpoint = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                config.historical_fork
+                    && request.batch.checkpoint != config.native_pin
+                    && request.operation.owner.as_str()
+                        == config.isolated_validation.tenant.get().to_string()
+                    && matches!(
+                        request.action,
+                        BranchControlAction::Observe {}
+                            | BranchControlAction::Release { branch: Some(_) }
+                    )
+            })
+            .map_or_else(
+                || request.batch.checkpoint.clone(),
+                |config| config.native_pin.clone(),
+            );
         let count = request.targets.len();
         self.facade
             .lifecycle()
@@ -63,12 +84,98 @@ impl LifecycleReceiver for RegisteredHost {
             .await
     }
 
-    async fn checkpoint_preparation(
+    async fn historical_prepare(
         &self,
-        call: sandproof_internal::checkpoint_preparation::PreparationCall,
+        call: HistoricalPrepareCall,
         context: AuthenticatedCenterContext,
-    ) -> Result<sandproof_internal::checkpoint_preparation::PreparationReply, ReceiveError> {
-        self.receive_checkpoint_preparation(call, context).await
+    ) -> Result<HistoricalPrepareReply, ReceiveError> {
+        use sandproof_controller_service::application::{
+            CheckpointPreparationStatus::Prepared, branching::historical::HistoricalPrepareResult,
+        };
+
+        let claim = &call.material;
+        let config = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                config.historical_fork
+                    && config.revision == claim.template_revision
+                    && config.scope == claim.scope
+                    && config.isolated_validation.tenant.get().to_string()
+                        == claim.reader.owner.as_str()
+            })
+            .cloned()
+            .ok_or(ReceiveError::Unavailable)?;
+        let carrier = self
+            .facade
+            .lifecycle()
+            .historical_fork_carrier(
+                context.clone(),
+                call.material.clone(),
+                config.isolated_validation.descriptor_digest,
+            )
+            .await?;
+        let runtime = NodeHost::checkpoint_runtime_id(&self.native_namespace, carrier.vm());
+        let binding = sandproof_host_service::HistoricalPrepareBinding {
+            runtime: runtime
+                .as_str()
+                .try_into()
+                .map_err(|_| ReceiveError::Conflict)?,
+            runtime_generation: std::num::NonZeroU64::new(carrier.generation())
+                .ok_or(ReceiveError::Conflict)?,
+            descriptor: config.isolated_validation.descriptor_digest,
+            max_material_bytes: config.max_bytes,
+        };
+        if !matches!(
+            call.branches.action,
+            sandproof_controller_service::application::branching::BranchControlAction::Release { .. }
+        ) {
+            let (result, failure) = self
+                .historical_preparation_state(&context, &call, &config.root, &binding)
+                .await?;
+            if call.selected.is_empty() {
+                return Ok(HistoricalPrepareReply {
+                    original: call,
+                    result: failure.unwrap_or(match result {
+                        Prepared(receipts) => HistoricalPrepareResult::Prepared { receipts },
+                        _ => HistoricalPrepareResult::Pending {},
+                    }),
+                });
+            }
+            if !matches!(result, Prepared(ref receipts) if *receipts == call.selected) {
+                return Err(ReceiveError::Conflict);
+            }
+        }
+        let count = call.branches.targets.len();
+        self.facade
+            .lifecycle()
+            .prepare_historical_fork(context, call, config.root, binding, move |host, parent| {
+                let native = host.prepare_branch_control(
+                    parent.sandbox(),
+                    parent.vm(),
+                    parent.generation(),
+                    &config.native_pin,
+                    count,
+                )?;
+                Ok(native.map(|driver| {
+                    NativeSaveGuest(
+                        driver,
+                        std::time::Duration::from_millis(config.stream_timeout_ms.get()),
+                    )
+                }))
+            })
+            .await
+    }
+
+    async fn checkpoint_restore(
+        &self,
+        call: sandproof_internal::checkpoint_restore::RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
+        ReceiveError,
+    > {
+        self.receive_checkpoint_restore(call, context).await
     }
 
     async fn checkpoint_save(
@@ -147,6 +254,18 @@ impl LifecycleReceiver for RegisteredHost {
                 }
                 _ => ReceiveError::Unavailable,
             })
+    }
+
+    async fn checkpoint_preparation(
+        &self,
+        call: sandproof_internal::checkpoint_preparation::PreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::checkpoint_preparation::PreparationReply, ReceiveError> {
+        if call.action == sandproof_internal::checkpoint_preparation::PreparationAction::Prepare {
+            // Writes must use the original domain admit/prepare path.
+            return Err(ReceiveError::Unavailable);
+        }
+        self.receive_checkpoint_preparation(call, context).await
     }
 
     async fn observe_resume(
@@ -323,5 +442,33 @@ impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
             .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)?;
         let header = stream.reply()?;
         Ok((header, stream))
+    }
+}
+
+impl sandproof_host_service::HistoricalPrepareGuest for NativeSaveGuest {
+    fn exchange(
+        &self,
+        request: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+        use sandproof_host_service::CheckpointGuestPort;
+        self.capture(request)
+            .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)
+    }
+
+    fn import(
+        &self,
+        material: &mut sandproof_controller_service::CheckpointReadMaterial,
+        prepare: &serde_json::Value,
+    ) -> Result<(), sandproof_controller_service::JournalError> {
+        sandproof_host_service::checkpoint_material::send_historical_fork_material(
+            material,
+            prepare,
+            |request| {
+                self.0
+                    .open_checkpoint_material(request, self.1)
+                    .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)
+            },
+            |mut stream| Ok(stream.reply()?),
+        )
     }
 }

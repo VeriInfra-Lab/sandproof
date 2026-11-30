@@ -88,6 +88,27 @@ commands/files 沿用原凭证及请求格式。窗口、序号和持久键复�
 该相对输入在选择有效保留期或分配新身份前持久绑定。已接受的原键可跨窗口关闭重放，
 同键相同输入返回原引用，同键异参返回 `409`。历史结果仅是原操作记录，访问仍独立核验当前授权。
 
+在已配置检查点的隔离部署中，可用以下请求向同一原账本提交 Restore 或历史 Fork。
+示例中的会话、运行代、版本、已发布的 B 和未使用的窗口序号须换为当前 owner 实际值。
+两条写入是独立的用法示例，在选择操作时按该目标和宿主当时的预算执行。
+
+```sh
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" -H 'content-type: application/json' \
+  --data '{"protocol_version":1,"window":1,"sequence":2,"action":{"kind":"restore","expected":{"execution":{"target":{"kind":"original","session":"session-1"},"session":"session-1","incarnation":2,"generation":3},"version":7},"checkpoint":"checkpoint-B"}}' \
+  "$SANDPROOF_URL/sandproof/lifecycle/checkpoint-operations"
+
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" -H 'content-type: application/json' \
+  --data '{"protocol_version":1,"window":1,"sequence":3,"action":{"kind":"fork","source":{"kind":"checkpoint","checkpoint":"checkpoint-B"},"count":2}}' \
+  "$SANDPROOF_URL/sandproof/lifecycle/checkpoints/checkpoint-B/branch-batches"
+
+# 对 Restore 使用原序号 2，对历史 Fork 使用原序号 3。
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" \
+  "$SANDPROOF_URL/sandproof/lifecycle/operations/1/2"
+```
+
+`202` 表示原键已接受。若提交回包丢失或返回 `500`，使用同一窗口和序号查询，
+并在需要重试时重放相同请求。额度不足返回 `429`，该序号下没有新操作。
+
 正常 `202` 携带原 `operation`；训练适配器查原键，直到读到 `ready` 中的 `saved` 才交出 B。
 `pending` 表示已接受，`reconciling` 表示已确认原操作存在而效果或决定待核对，
 `cleaning_up` 表示尚有原责任；`failed` 只用于确认失败且本操作的必要清理已确认。
@@ -176,6 +197,42 @@ commands/files 沿用原凭证及请求格式。窗口、序号和持久键复�
 材料计划再绑定模板登记的 `scope` 和正整数 `max_material_bytes`。捕获回执按宿主清单格式列出一件 `process_image` 和从上到下排序的 `file_layer` 整卷，记录每件的逻辑长度及 SHA-256。宿主仍用原已接受操作、来源和预算登记接管，原捕获计划只向原来宾连接验证。来宾 `checkpoint_material_read` 用同一捕获计划和序号返回该件的帧头、字节及 EOF；原宿主按独立边界验证接管流。
 
 导入 `checkpoint_material_import` 使用目的运行代的原 prepare 计划及由受信宿主提供的原保存操作和来源。控制帧后发送四字节大端清单长度、原宿主清单字节及按清单顺序拼接的定长材料。Firecracker 使用导入 version 2，末尾写 `SPC-END`、一个 NUL 和原清单 SHA-256 的 32 个原始字节，等待 ACK 后关闭。每个连接承载一次导入，来宾在精确位置读取结束帧，核对原清单、作用域、原保存操作与来源及逐件字节，再同步并回 ACK。导入 version 1 保留原写半关闭语义用于对照。准备候选前须完成原导入，导入回执只表示来宾私有字节暂存。导入回包丢失时用 version 1 的 `checkpoint_material_observe` 携原 prepare 计划，只读重新核验本地字节。首版使用自包含的 ext4 卷。实体白化项、受保护 xattr、挂载和 CRIU 连续性需实机核对。
+
+新整机 Unload 在宿主原收件事务提交前核对同节点、所有者、会话和 VM 执行身份的未结捕获、
+派生及材料任务。新捕获、准备／派生材料读者和新发起的清理也在各自的原 SQLite 写事务中
+检查未结 Unload。已接管的静态材料继续受原保留合同约束。材料读者应登记原执行目的地；
+历史上缺少目的地的未结读者围住同宿主同所有者，待原读者责任结算后解除。管理身份换代使用
+原整机 Restore 激活许可、前任和目标运行身份、完整工作摘要与快照清单摘要。新 VMM 的
+设备重连后，必须读回已持久绑定的同一管理工作并取得目标代探测正证才可发布。
+
+### 历史派生的注册宿主准备与收尾（#1184）
+
+中心从原 Redis 计划通过已注册的 mTLS 端口派发，宿主以原 SQLite 的 Create
+核对实际承载 VM 和模板描述符，再持有原 VMM 门闩与分支批次登记。材料读者绑定
+原接管 B 与现行承载身份。每路按原顺序导入同一已接管材料，核对导入回应，再确认
+该路的私有准备回执。有效回应必须带原候选计划、具体进程和相同材料摘要。
+只有完整原候选集可供中心选择。导入或准备结果未知时保留原责任，由同一承载 VM 读回。
+
+明确失败后，宿主先围住原批次，再逐路发送绑定原计划的丢弃，包括准备可能未发出的序号。
+收到全部精确回应后，宿主关闭原材料读者，确认本地端口已排空，再允许中心结清整个批次。
+单路撤销先关闭对应 SDK 授权，容量保持到宿主确认该路释放；其它分支继续按原身份授权。
+公开历史派生的启用仍需要来宾在候选命名空间启动固定 envd、发布可测的原端口和凭据，
+以及在准确激活回执后通过现有 SDK 路由。原预备起点的独立路径继续使用其原计划及协议。
+
+### 历史派生的注册宿主激活（#1184）
+
+历史 Prepare、Observe 和激活前 Read 共用宿主原 SQLite 准备表。选择后，宿主核对全批
+有序的准确准备摘要，在原承载 VMM 的门闩内从原分支记录读取各路凭据。来宾对每路先
+登记原选择，再在原候选 cgroup、PID 和网络命名空间启动固定 envd。envd 的独立根
+沿用预备起点隔离，并挂接同一个已恢复的 `/work`。VM 外层数据端口只通过该路 relay
+连接到候选的私有监听。来宾核对实际 envd、监听进程、工作区身份和原凭据，再用
+原 pidfd 恢复候选进程。宿主复看全批监听，才登记 SDK 路由及关闭已独立导入的读者。
+中心在原 Redis CAS 提交全批路由、公开结果和读者回执。
+
+失败先围住原批次，逐路丢弃所有原候选，确认材料、来宾 cgroup 和原 relay 退出后
+才归还容量。发布后的单路撤销沿用现有 SDK endpoint 和原凭据排空，兄弟分支保留
+原身份。隔离验收配置显式启用历史派生，仍要求原回环单租户、固定模板和 KVM 准入；
+原预备起点使用独立 Start 和原 SDK 合同。
 
 ## 第一阶段生命周期合同
 
