@@ -321,19 +321,19 @@ impl LinuxWorker {
                 );
             }
             if pin.checkpoint_bootstrap {
-                Self::initial_binding(&name, binding.generation, pin)?.confirm(
-                    true,
-                    |request| {
-                        runtime
-                            .exchange_hot_fanout_control(
-                                &name,
-                                &identity,
-                                request,
-                                Duration::from_secs(2),
-                            )
-                            .map_err(Into::into)
-                    },
-                )?;
+                let initial = Self::initial_binding(&name, binding.generation, pin)?;
+                let exchange = |request: &[u8]| {
+                    runtime
+                        .exchange_hot_fanout_control(
+                            &name,
+                            &identity,
+                            request,
+                            Duration::from_secs(2),
+                        )
+                        .map_err(Into::into)
+                };
+                initial.confirm(true, exchange)?;
+                Self::confirm_workspace(&initial, &secret, pin, true, exchange)?;
             }
         }
         Ok(())
@@ -369,11 +369,14 @@ impl LinuxWorker {
             let name = self.vm_name(binding.vm);
             let runtime = self.runtime(binding.sandbox, binding.vm)?;
             let identity = runtime.source_process_identity(&name)?;
-            Self::initial_binding(&name, binding.generation, pin)?.confirm(false, |request| {
+            let initial = Self::initial_binding(&name, binding.generation, pin)?;
+            let exchange = |request: &[u8]| {
                 runtime
                     .exchange_hot_fanout_control(&name, &identity, request, Duration::from_secs(2))
                     .map_err(Into::into)
-            })?;
+            };
+            initial.confirm(false, exchange)?;
+            Self::confirm_workspace(&initial, secret, pin, false, exchange)?;
             let after = self.running(binding.sandbox, binding.vm)?;
             if !decisions::process_identity_matches(before, &after) {
                 return Err("VM changed while observing initial guest runtime".into());
@@ -392,6 +395,26 @@ impl LinuxWorker {
             generation: generation.try_into()?,
             checkpoint_id: &pin.checkpoint_id,
         })
+    }
+
+    fn confirm_workspace(
+        initial: &InitialBinding<'_>,
+        secret: &super::GuestSecret,
+        pin: &HotFanoutTemplate,
+        may_install: bool,
+        exchange: impl FnMut(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<()> {
+        initial.confirm_workspace(
+            secret
+                .workspace
+                .as_ref()
+                .ok_or("original Create workspace is missing")?,
+            pin.checkpoint_scope
+                .as_ref()
+                .ok_or("protected workspace scope is missing")?,
+            may_install,
+            exchange,
+        )
     }
 
     // Both callers obtain this exact immutable generation record from the
@@ -562,6 +585,7 @@ mod hot_checkpoint_tests {
             checkpoint_id: "warm-1".into(),
             max_branches: 8,
             checkpoint_bootstrap: false,
+            checkpoint_scope: None,
         };
         assert!(hot_checkpoint_matches(
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8}"#,

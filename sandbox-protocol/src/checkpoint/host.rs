@@ -9,6 +9,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
+/// Logical root target from the host's original accepted Create record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialWorkspaceTarget {
+    pub create: OperationKey,
+    pub session: crate::lifecycle::SessionId,
+}
+
 /// Exact Redis-accepted intent. Authentication of the sender and the host's
 /// live execution check are required independently of these fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

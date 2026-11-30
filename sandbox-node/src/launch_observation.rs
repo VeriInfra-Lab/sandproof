@@ -178,6 +178,7 @@ mod tests {
             env_vars: std::collections::BTreeMap::default(),
             template: None,
             hot_fanout: None,
+            workspace: None,
         }
     }
 
