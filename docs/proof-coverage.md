@@ -2,6 +2,38 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 训练检查点宿主存储退额（#1180）
+
+明确的宿主输出空间错误只有在确切暂存清理和同步后才提交失败身份并结算本地名额。
+失败终态复制原 SQLite 计划全文。同键原文经完整比较后读回失败，旧摘要行继续围住原键及存档。
+该工程切片未抽取 SQLite、文件系统、失败退额及旧行迁移，材料条件模型保持原范围。
+
+#1197 的来源比对绑定宿主候选 `05805cd23fc8faf07362b75a829aa887bb267a3c`、
+树 `73d93d39f9466902fa62a3dbed69d909468dc2cb` 和官方基线 `d18303a1`。
+固定工具实际重抽 StandardRecord、首次 Unload 分类器和公开 journal。
+三个 Funs 及分类器 Types 与旧输入逐字节相同。另两份 Types 仅
+`CrashPoint`、`CrashInjector` 的源码坐标变化，当前输入登记原重抽字节，
+保留历史生成文件和历史来源行的私有名称视图。
+
+正式快进头 `cb8f4ed22f0495223070759bc719d878bf1c6ef6`，树
+`c029417abe05fae41748c34e6e0b33c702f81d66`，在 ning 用同一工具重抽三根。
+事务调用方、首次 Unload 和公开 journal 的生成目录分别为 5、4、5 份，均与
+`05805cd2` 的实际生成目录逐字节一致。两次新运行分别保留在
+`pr1197-final-tx-4s7ouqgn` 和 `pr1197-final-public-yb9fu0fe`。
+
+独立准入提交 `a6a5d5ff96614338924297b1370f64018f44393e` 未修改生产 Rust。
+ning 的 `pr1197-tx-current-kernel-aihf8y44` 构建原事务六根，52 份实际文件的
+Lean 内核与注册服务诊断完成，原 result SHA-256 为
+`e26dc90138fb98ba90da513d483357a4ddceac73cc3021cf67376ef51ed9ff40`。
+来源行的 `pr1197-source-rows-kernel-1gxcyd17` 检查了原三根及其导入闭包，
+共 29 份实际 Lean 文件及 35 项审计，内核和注册服务诊断通过。原 result
+SHA-256 为 `08cd51f38e15a31b5a2a7ee4085a93e0fc9da31e0ca5cb347279f749b9308a7a`。
+`pr1197-tx-native.1L2Xm5lb` 保留原正确版、交换单元和前移鉴权错误版的
+原断言及恢复版，以及九项来源行断言。两个错误实现均实际编译并在原断言退出
+101。上述结果是原事务及来源行的定向证据，公开 Unload 的联合调用与全部登记下游
+仍按对应入口验收。完整 V3 事务来源范围仍需要同一树的完整原生封口。
+此节不签收 #1197 的失败重放全文、来宾和实际产品冷恢复。
+
 ## 训练检查点公共协议与既有 V3 证明
 
 #1178 的共享消息候选为 `d5bde4d82551c065c40dfe36175882e33fee9a64`，
@@ -409,12 +441,29 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
 读者、物理后继和精确退额的实际 Redis 变更在
 [material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+中心仅在原 Save 和关联 Delete 的结果期限及各自窗口均结束、原宿主物理退役确认后，
+回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
+原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，
+现有局部模型尚未连接这些 Rust 转换、持久窗口前沿和宿主调度。
 模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
 中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
+线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。
+`checkpoint_fork_routes` 再核对原载体和版本，SDK 及实际宿主路由登记需在组合候选验收。
+`finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
+中心 `confirm_checkpoint_reader_release` 绑定这些字段及稳定摘要。
+这两条桥接暂沿用条件模型，未产生 Rust 抽取或 Lean 实现对应。
 实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
 局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
 原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
 当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
+
+#1199 的独立中心栈 `713fa579` 与快进候选 `643f4891` 的 Rust、测试、Cargo 和局部 Lean
+源码逐字节相同。后者只继承 #1197 的 `e321550c` 对 Stage1 总冻结清单的三条摘要调整。
+两条历史模型证据适用于同字节的 `CenterPublication.lean` 与 `MaterialAdoption.lean`。
+V3 transaction-source 的 `controller-service/src/lib.rs` 共享收据导出需要原来源准入复核。
+Create、capture-caller、四处 pause 及 protocol-convergence 的冻结还列出已扩展的中心测试
+根和 Redis 丢回包夹具。夹具变化要按实际调用核对，局部模型不关闭 Rust、两库事务、物理
+回执或完整 Stage1 对应的证明缺口。
 
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`

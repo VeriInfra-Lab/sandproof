@@ -1,12 +1,14 @@
 use super::*;
 use sandproof_center_service::checkpoint::{
-    Allocation, CandidateEvidence, CheckpointLimits, CheckpointReceipt, HostDisposition,
-    ReaderRelease, RecoverySelection, RestoreSourceRelease, WorkPosition,
+    Allocation, CandidateEvidence, CheckpointLimits, CheckpointOwnerRetention, CheckpointReceipt,
+    ForkPlacement, ForkRouteRegistration, HostDisposition, RecoverySelection, RestoreSourceRelease,
+    WorkPosition,
 };
+use sandproof_controller_service::application::branching::{BranchBatchIdentity, BranchTarget};
 use sandproof_protocol::{
     TenantId,
     checkpoint::{
-        Action, CheckpointId, Failure, Outcome, Request, TargetExecution, TargetId,
+        Action, CheckpointId, Failure, ForkSource, Outcome, Request, TargetExecution, TargetId,
         TargetPrecondition,
     },
     lifecycle::{ContentDigest, LifecycleOperation, OperationKey},
@@ -17,6 +19,9 @@ mod http;
 
 const NOW: u64 = 20;
 
+#[path = "checkpoint/history_retirement.rs"]
+mod history_retirement;
+
 fn digest(value: u8) -> ContentDigest {
     ContentDigest::from_sha256([value; 32])
 }
@@ -25,12 +30,34 @@ fn running(
     fixture: &Engine,
     proxy: &reply_loss::ReplyLoss,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
-    let mut state = envelope();
+    running_with_operation_limit(fixture, proxy, 8)
+}
+
+fn running_with_operation_limit(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    max_operations: u16,
+) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
+    let (mut authority, limit) =
+        checkpoint_authority(fixture, proxy, max_operations, &["8"], Vec::new());
+    let owner = "8".try_into().unwrap();
+    let expected = running_target(&mut authority, &owner);
+    (authority, limit, owner, expected)
+}
+
+fn checkpoint_authority(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    max_operations: u16,
+    owners: &[&str],
+    owner_retention: Vec<CheckpointOwnerRetention>,
+) -> (SharedBusinessAuthority, usize) {
+    let mut state = envelope_with_owners(owners);
     state.metadata = state
         .metadata
-        .with_checkpoints(
+        .with_checkpoint_owner_retention(
             CheckpointLimits {
-                max_operations: 8,
+                max_operations,
                 max_storage_bytes_per_owner: 100,
                 max_executions_per_owner: 2,
                 default_retention_ms: 3000,
@@ -38,6 +65,7 @@ fn running(
                 result_retention_ms: 2000,
             },
             vec!["base-r1".try_into().unwrap()],
+            owner_retention,
         )
         .unwrap();
     let limit = state.required_block_bytes();
@@ -48,11 +76,16 @@ fn running(
         &state,
     )
     .unwrap();
-    let mut authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
-    let owner: TenantId = "8".try_into().unwrap();
-    let parameters = cached_base_parameters(&authority);
+    (
+        SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap()),
+        limit,
+    )
+}
+
+fn running_target(authority: &mut SharedBusinessAuthority, owner: &TenantId) -> TargetPrecondition {
+    let parameters = cached_base_parameters(authority);
     let create = authority
-        .create_current(&owner, &parameters, validation_policy(), 0)
+        .create_current(owner, &parameters, validation_policy(), 0)
         .unwrap();
     authority
         .accept_lifecycle_create_observation(&observed_ready(&create))
@@ -72,15 +105,10 @@ fn running(
         incarnation: target_incarnation,
         generation: 1.try_into().unwrap(),
     };
-    (
-        authority,
-        limit,
-        owner,
-        TargetPrecondition {
-            execution,
-            version: create.accepted_version,
-        },
-    )
+    TargetPrecondition {
+        execution,
+        version: create.accepted_version,
+    }
 }
 
 fn save(
@@ -115,6 +143,58 @@ fn operation(owner: &TenantId, request: &Request) -> OperationKey {
         window: request.window,
         sequence: request.sequence,
     }
+}
+
+#[test]
+fn registered_owners_have_independent_checkpoint_retention() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let owner: TenantId = "8".try_into().unwrap();
+    let other: TenantId = "9".try_into().unwrap();
+    let (mut authority, _) = checkpoint_authority(
+        &fixture,
+        &proxy,
+        8,
+        &["8", "9"],
+        vec![CheckpointOwnerRetention {
+            owner: owner.clone(),
+            default_retention_ms: 300,
+            max_retention_ms: 500,
+        }],
+    );
+    let expected = running_target(&mut authority, &owner);
+    let other_target = running_target(&mut authority, &other);
+    let (request, allocation, _) = save(&expected, 1, "owner-short");
+    let (mut too_long, too_long_allocation, _) = save(&expected, 2, "owner-too-long");
+    too_long.action = Action::Checkpoint {
+        expected,
+        retention_ms: std::num::NonZeroU64::new(501),
+    };
+    assert_eq!(
+        authority.accept_checkpoint_operation(&owner, &too_long, too_long_allocation, NOW),
+        Err(PortError::Invalid)
+    );
+    let first = authority
+        .accept_checkpoint_operation(&owner, &request, allocation, NOW)
+        .unwrap();
+    let (other_request, other_allocation, _) = save(&other_target, 1, "owner-default");
+    let second = authority
+        .accept_checkpoint_operation(&other, &other_request, other_allocation, NOW)
+        .unwrap();
+    assert_eq!(
+        authority
+            .claim_checkpoint_dispatch(&first.operation)
+            .unwrap()
+            .checkpoint_expires_at_ms,
+        Some(NOW + 300),
+    );
+    assert_eq!(
+        authority
+            .claim_checkpoint_dispatch(&second.operation)
+            .unwrap()
+            .checkpoint_expires_at_ms,
+        Some(NOW + 3000),
+    );
 }
 
 #[test]
@@ -583,11 +663,12 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
             .unwrap()
             .restore_source_retirement_pending
     );
-    let release = ReaderRelease {
+    let release = sandproof_controller_service::CheckpointMaterialReaderReleased {
         operation: operation.clone(),
-        checkpoint: checkpoint.clone(),
+        node: host.clone(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        manifest: receipt.plan.input_manifest.unwrap(),
         adoption: digest(11),
-        evidence: digest(17),
     };
     authority
         .confirm_checkpoint_reader_release(&host, &release)
@@ -612,24 +693,20 @@ fn restore_requires_reconfirmed_decision_before_activation_and_keeps_old_route_f
     );
 }
 
-#[test]
-fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
+fn close_public_window(
+    authority: &mut SharedBusinessAuthority,
+    owner: &TenantId,
+    window: sandproof_protocol::lifecycle::RequestWindowId,
+) {
     use sandproof_protocol::lifecycle::{PublicCreateRequest, PublicDestroyRequest};
 
-    let fixture = Engine::new();
-    let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
-    let (request, allocation, _) = save(&expected, 1, "save-b");
-    let accepted = authority
-        .accept_checkpoint_operation(&owner, &request, allocation.clone(), NOW)
-        .unwrap();
     let create = authority
         .accept_public_create(
-            &owner,
+            owner,
             &PublicCreateRequest {
-                window: request.window,
+                window,
                 sequence: 10.try_into().unwrap(),
-                parameters: cached_base_parameters(&authority),
+                parameters: cached_base_parameters(authority),
             },
             validation_policy(),
             || Ok(0),
@@ -637,10 +714,10 @@ fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
         .unwrap();
     let destroy = authority
         .accept_public_destroy(
-            &owner,
+            owner,
             create.request.binding.session,
             &PublicDestroyRequest {
-                window: request.window,
+                window,
                 sequence: 11.try_into().unwrap(),
                 expected_version: create.accepted_version,
             },
@@ -665,6 +742,18 @@ fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
             200,
         )
         .unwrap();
+}
+
+#[test]
+fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
+    let (request, allocation, _) = save(&expected, 1, "save-b");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, allocation.clone(), NOW)
+        .unwrap();
+    close_public_window(&mut authority, &owner, request.window);
     assert_eq!(
         authority
             .snapshot()
@@ -851,6 +940,11 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
     authority
         .refresh_node(&wire::node("host-a"), expired + 1000, resources(2))
         .unwrap();
+    let (c_request, _, _) = save(&expected, 3, c.as_str());
+    assert_eq!(
+        authority.pending_checkpoint_material_retirements(expired),
+        Ok(vec![operation(&owner, &c_request)])
+    );
     assert_eq!(
         authority.begin_checkpoint_material_retirement(&owner, &a, expired),
         Err(PortError::Conflict)
@@ -946,13 +1040,9 @@ fn retirement_preserves_physical_chain_and_releases_only_confirmed_storage() {
     reason = "one uninterrupted Redis history with exact receipts"
 )]
 fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
-    use sandproof_center_service::checkpoint::ForkPlacement;
-    use sandproof_controller_service::application::branching::{BranchBatchIdentity, BranchTarget};
-    use sandproof_protocol::checkpoint::ForkSource;
-
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (authority, _, owner, expected) = running(&fixture, &proxy);
+    let (mut authority, _, owner, expected) = running(&fixture, &proxy);
     let (save_request, _, _) = save(&expected, 1, "save-a");
     let request = Request {
         action: Action::Fork {
@@ -1019,6 +1109,20 @@ fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
         )
         .unwrap()
         .operation;
+    assert_eq!(
+        authority
+            .accept_checkpoint_operation(
+                &owner,
+                &request,
+                Allocation::Fork {
+                    placement: placement.clone()
+                },
+                NOW + 1,
+            )
+            .unwrap()
+            .operation,
+        key
+    );
     let plan = authority.claim_checkpoint_dispatch(&key).unwrap();
     let mut receipt = CheckpointReceipt {
         plan,
@@ -1061,12 +1165,54 @@ fn fork_evidence_requires_all_ordered_candidates_and_the_actual_carrier() {
         Err(PortError::NotFound)
     );
     receipt.disposition = HostDisposition::Activated {
-        candidates,
+        candidates: candidates.clone(),
         activation: digest(9),
     };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    let routes = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| ForkRouteRegistration {
+            candidate,
+            registration: digest(10 + u8::try_from(index).unwrap()),
+        })
+        .collect::<Vec<_>>();
+    let mut wrong_generation = routes.clone();
+    wrong_generation[0].candidate.execution.generation = 2.try_into().unwrap();
+    receipt.disposition = HostDisposition::ForkRouted {
+        routes: wrong_generation,
+    };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.checkpoint_fork_routes(&host, &key, NOW),
+        Err(PortError::NotFound)
+    );
+    receipt.disposition = HostDisposition::ForkRouted {
+        routes: routes.clone(),
+    };
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(
+        authority.checkpoint_fork_routes(&host, &key, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    authority.recover().unwrap();
     authority
-        .observe_checkpoint_operation(&host, &receipt, NOW)
+        .observe_checkpoint_operation(&host, &receipt, NOW + 1)
         .unwrap();
+    assert_eq!(
+        authority.checkpoint_fork_routes(&host, &key, NOW + 1),
+        Ok((placement.clone(), routes))
+    );
     assert_eq!(
         authority.checkpoint_fork_placement(&host, &key, NOW),
         Ok(placement)
@@ -1227,11 +1373,55 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         )
         .unwrap();
 
-    let reader = CheckpointMaterialWork {
-        operation: OperationKey {
-            sequence: 2.try_into().unwrap(),
-            ..operation.clone()
+    let fork = Request {
+        sequence: 2.try_into().unwrap(),
+        action: Action::Fork {
+            source: ForkSource::Checkpoint {
+                checkpoint: checkpoint.clone(),
+            },
+            count: 1.try_into().unwrap(),
         },
+        ..request.clone()
+    };
+    let sandbox: sandproof_protocol::SandboxId = "branch-historical-0".try_into().unwrap();
+    let target = BranchTarget {
+        sandbox: sandbox.clone(),
+        port: 31_001.try_into().unwrap(),
+    };
+    let execution = TargetExecution {
+        target: TargetId::Branch { branch: sandbox },
+        ..expected.execution.clone()
+    };
+    let placement = ForkPlacement {
+        batch: BranchBatchIdentity {
+            parent: execution.session.clone(),
+            incarnation: execution.incarnation,
+            checkpoint: host_plan.checkpoint.clone(),
+            batch: "historical".try_into().unwrap(),
+        },
+        version: expected.version,
+        targets: vec![target.clone()],
+        branches: vec![execution.clone()],
+    };
+    let fork_key = authority
+        .accept_checkpoint_operation(&owner, &fork, Allocation::Fork { placement }, NOW)
+        .unwrap()
+        .operation;
+    let mut fork_receipt = CheckpointReceipt {
+        plan: authority.claim_checkpoint_dispatch(&fork_key).unwrap(),
+        disposition: HostDisposition::Prepared {
+            candidates: vec![CandidateEvidence {
+                execution: execution.clone(),
+                port: Some(target.port),
+                prepared: digest(20),
+            }],
+        },
+    };
+    authority
+        .observe_checkpoint_operation(&host, &fork_receipt, NOW)
+        .unwrap();
+    let reader = CheckpointMaterialWork {
+        operation: fork_key.clone(),
         node: host.clone(),
         material: CheckpointMaterialBinding {
             checkpoint: host_plan.checkpoint.clone(),
@@ -1252,22 +1442,57 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
     authority
         .logically_delete_checkpoint(&owner, &delete, NOW)
         .unwrap();
-    {
-        let adapter = JournalRetirement {
-            journal: RefCell::new(&mut journal),
-            root: &material,
-            node: host.clone(),
-            lose_next_receipt: Cell::new(false),
-            calls: Cell::new(0),
-        };
-        assert_eq!(
-            authority.drive_checkpoint_material_retirement(&owner, &checkpoint, NOW, &adapter),
-            Ok(MaterialRetirementProgress::Held)
-        );
-    }
-    journal
+    assert_eq!(
+        authority.begin_checkpoint_material_retirement(&owner, &checkpoint, NOW),
+        Err(PortError::Conflict)
+    );
+    let released = journal
         .finish_checkpoint_reader(&material, &reader)
         .unwrap();
+    assert!(
+        authority
+            .checkpoint_work(&host, &fork_key)
+            .unwrap()
+            .material_reader_held
+    );
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(&host, &released),
+        Err(PortError::Conflict)
+    );
+    fork_receipt.disposition = HostDisposition::ForkRouted {
+        routes: vec![ForkRouteRegistration {
+            candidate: CandidateEvidence {
+                execution,
+                port: Some(target.port),
+                prepared: digest(20),
+            },
+            registration: digest(21),
+        }],
+    };
+    authority
+        .observe_checkpoint_operation(&host, &fork_receipt, NOW)
+        .unwrap();
+    let mut wrong_manifest = released.clone();
+    wrong_manifest.manifest = digest(99);
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(&host, &wrong_manifest),
+        Err(PortError::Conflict)
+    );
+    assert!(
+        authority
+            .checkpoint_work(&host, &fork_key)
+            .unwrap()
+            .material_reader_held
+    );
+    authority
+        .confirm_checkpoint_reader_release(&host, &released)
+        .unwrap();
+    assert!(
+        !authority
+            .checkpoint_work(&host, &fork_key)
+            .unwrap()
+            .material_reader_held
+    );
     {
         let adapter = JournalRetirement {
             journal: RefCell::new(&mut journal),
@@ -1303,6 +1528,21 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
     assert_eq!(
         authority.reconcile_checkpoint_material_retirement(&operation, &adapter),
         Ok(MaterialRetirementProgress::Settled)
+    );
+    let late = adapter
+        .journal
+        .borrow_mut()
+        .finish_checkpoint_reader(&material, &reader)
+        .unwrap();
+    assert_eq!(late, released);
+    authority
+        .confirm_checkpoint_reader_release(&adapter.node, &late)
+        .unwrap();
+    let mut foreign = late;
+    foreign.operation = operation.clone();
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(&adapter.node, &foreign),
+        Err(PortError::Conflict)
     );
     assert_eq!(adapter.calls.get(), 1);
     assert!(

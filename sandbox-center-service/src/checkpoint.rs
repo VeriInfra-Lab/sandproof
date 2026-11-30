@@ -4,8 +4,9 @@
 
 mod evidence;
 mod material;
+pub(crate) use evidence::ReaderRelease;
 pub use evidence::{
-    CandidateEvidence, CheckpointWork, ForkPlacement, ReaderRelease, RestoreSourceRelease,
+    CandidateEvidence, CheckpointWork, ForkPlacement, ForkRouteRegistration, RestoreSourceRelease,
     WorkPosition,
 };
 use evidence::{matches_candidates, nonzero};
@@ -25,12 +26,44 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
 const MAX_RECORD_BYTES: usize = 96 * 1024;
 const MAX_FANOUT: usize =
     sandproof_controller_service::application::branching::MAX_HOT_FANOUT_BRANCHES as usize;
+
+fn matches_save_operation(checkpoint: &CheckpointId, operation: &OperationKey) -> bool {
+    checkpoint.as_str()
+        == format!(
+            "cp-{}-{:016x}-{:016x}",
+            operation.owner.as_str(),
+            operation.window.get(),
+            operation.sequence.get()
+        )
+}
+
+fn reserved_save_id(checkpoint: &CheckpointId) -> bool {
+    fn hex_field(field: &str) -> bool {
+        field.len() == 16
+            && field
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    let mut reversed = checkpoint.as_str().rsplitn(3, '-');
+    reversed.next().is_some_and(hex_field)
+        && reversed.next().is_some_and(hex_field)
+        && reversed
+            .next()
+            .is_some_and(|prefix| prefix.starts_with("cp-") && prefix.len() > 3)
+}
+
+fn original_window_closed(center: &CenterState, operation: &OperationKey) -> bool {
+    center
+        .public_request_window(&operation.owner)
+        .is_ok_and(|window| window.is_none_or(|current| current.get() > operation.window.get()))
+}
 
 /// Fixed protected capacity per deployment; owners have separate budgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +86,15 @@ impl CheckpointLimits {
             && self.default_retention_ms <= self.max_retention_ms
             && self.result_retention_ms != 0
     }
+}
+
+/// Protected material retention for one registered owner within the deployment cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointOwnerRetention {
+    pub owner: TenantId,
+    pub default_retention_ms: u64,
+    pub max_retention_ms: u64,
 }
 
 /// Proposed allocation from the protected caller. No proposal is used during replay.
@@ -107,6 +149,9 @@ pub enum HostDisposition {
     Activated {
         candidates: Vec<CandidateEvidence>,
         activation: ContentDigest,
+    },
+    ForkRouted {
+        routes: Vec<ForkRouteRegistration>,
     },
     CleaningUp {
         evidence: ContentDigest,
@@ -206,6 +251,8 @@ impl Deletion {
 pub(crate) struct CheckpointLedger {
     limits: CheckpointLimits,
     templates: Vec<ResourceId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owner_retention: Vec<CheckpointOwnerRetention>,
     records: Vec<Record>,
 }
 
@@ -302,6 +349,22 @@ impl CheckpointPlan {
                 candidates,
                 activation,
             } => nonzero(*activation) && matches_candidates(&self.allocation, candidates),
+            HostDisposition::ForkRouted { routes } => {
+                matches!(&self.allocation, Allocation::Fork { .. })
+                    && routes.iter().enumerate().all(|(index, route)| {
+                        nonzero(route.registration)
+                            && !routes[..index]
+                                .iter()
+                                .any(|previous| previous.registration == route.registration)
+                    })
+                    && matches_candidates(
+                        &self.allocation,
+                        &routes
+                            .iter()
+                            .map(|route| route.candidate.clone())
+                            .collect::<Vec<_>>(),
+                    )
+            }
             HostDisposition::CleaningUp { evidence } => nonzero(*evidence),
             HostDisposition::Cleaned { reason, evidence } => {
                 nonzero(*evidence)
@@ -388,29 +451,31 @@ impl Record {
                             checkpoint: self.saved()?.0,
                         },
                     },
-                    HostDisposition::Activated { .. } => Outcome::Ready {
-                        completion: match &self.plan.allocation {
-                            Allocation::Restore { execution } => Completion::Restored {
-                                current: TargetPrecondition {
-                                    execution: execution.clone(),
-                                    version: target(&self.plan.request.action)?
-                                        .version
-                                        .checked_add(1)?,
-                                },
-                            },
-                            Allocation::Fork { placement } => Completion::Forked {
-                                branches: placement
-                                    .branches
-                                    .iter()
-                                    .map(|execution| TargetPrecondition {
+                    HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. } => {
+                        Outcome::Ready {
+                            completion: match &self.plan.allocation {
+                                Allocation::Restore { execution } => Completion::Restored {
+                                    current: TargetPrecondition {
                                         execution: execution.clone(),
-                                        version: placement.version,
-                                    })
-                                    .collect(),
+                                        version: target(&self.plan.request.action)?
+                                            .version
+                                            .checked_add(1)?,
+                                    },
+                                },
+                                Allocation::Fork { placement } => Completion::Forked {
+                                    branches: placement
+                                        .branches
+                                        .iter()
+                                        .map(|execution| TargetPrecondition {
+                                            execution: execution.clone(),
+                                            version: placement.version,
+                                        })
+                                        .collect(),
+                                },
+                                Allocation::Save { .. } => return None,
                             },
-                            Allocation::Save { .. } => return None,
-                        },
-                    },
+                        }
+                    }
                     HostDisposition::Cleaned { reason, .. } => Outcome::Failed { reason: *reason },
                     HostDisposition::CleaningUp { .. } | HostDisposition::Prepared { .. } => {
                         return None;
@@ -430,10 +495,20 @@ impl Record {
         matches!(
             self.progress,
             Progress::Finished {
-                disposition: HostDisposition::Activated { .. },
+                disposition: HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. },
                 ..
             }
         )
+    }
+
+    pub(crate) fn fork_routes(&self) -> Option<&[ForkRouteRegistration]> {
+        match &self.progress {
+            Progress::Finished {
+                disposition: HostDisposition::ForkRouted { routes },
+                ..
+            } => Some(routes),
+            _ => None,
+        }
     }
 
     fn source_retirement_pending(&self) -> bool {
@@ -474,6 +549,9 @@ impl Record {
             && self.plan.operation == release.operation
             && source(&self.plan.request.action) == Some(&release.checkpoint)
             && self.plan.input_adoption == Some(release.adoption)
+            && release
+                .manifest
+                .is_none_or(|manifest| self.plan.input_manifest == Some(manifest))
             && nonzero(release.evidence)
     }
 
@@ -483,11 +561,12 @@ impl Record {
         release: &ReaderRelease,
     ) -> Result<(), DecisionError> {
         if &self.plan.host != host
+            || release.manifest.is_none()
             || !self.valid_reader_release(release)
             || self
                 .reader_release
                 .as_ref()
-                .is_some_and(|previous| previous != release)
+                .is_some_and(|previous| previous.manifest.is_some() && previous != release)
         {
             return Err(DecisionError::Conflict);
         }
@@ -582,6 +661,31 @@ impl Record {
         )
     }
 
+    fn reclaimable(&self, center: &CenterState, now_ms: u64) -> bool {
+        let finished_without_material = self.cleaned()
+            && (self.recovery_selection() != Some(RecoverySelection::TargetEnded)
+                || !target(&self.plan.request.action).is_some_and(|target| {
+                    center
+                        .lifecycle_session(&self.plan.operation.owner, &target.execution.session)
+                        .is_some()
+                }));
+        // A confirmed retirement settles the bytes and all backing edges. A
+        // canonical ID remains fenced by its original key after the row goes.
+        let retired_save = self.physically_retired()
+            && self.saved().is_some_and(|(saved, _, _)| {
+                matches_save_operation(&saved.checkpoint, &self.plan.operation)
+            });
+        (finished_without_material || retired_save)
+            && !self.reader_held()
+            && !self.source_retirement_pending()
+            && self.view(now_ms).is_none()
+            && original_window_closed(center, &self.plan.operation)
+            && self.deletion.as_ref().is_none_or(|deletion| {
+                now_ms >= deletion.result_expires_at_ms
+                    && original_window_closed(center, &deletion.operation)
+            })
+    }
+
     pub(crate) fn is_duplicate(&self, receipt: &CheckpointReceipt) -> Result<bool, DecisionError> {
         if receipt.plan != self.plan || !self.plan.accepts(&receipt.disposition) {
             return Err(DecisionError::Conflict);
@@ -592,6 +696,14 @@ impl Record {
                 disposition: HostDisposition::Activated { candidates, .. },
                 ..
             } if matches!(&receipt.disposition, HostDisposition::Prepared { candidates: older } if older == candidates) => {
+                Ok(true)
+            }
+            Progress::Finished {
+                disposition: HostDisposition::ForkRouted { routes },
+                ..
+            } if matches!(&receipt.disposition, HostDisposition::Prepared { candidates }
+                if routes.iter().map(|route| &route.candidate).eq(candidates)) =>
+            {
                 Ok(true)
             }
             Progress::Finished { disposition, .. } if disposition != &receipt.disposition => {
@@ -612,11 +724,23 @@ impl Record {
                 HostDisposition::Activated {
                     candidates: original,
                     ..
-                } if original == candidates => Ok(false),
+                } if original == candidates
+                    && matches!(self.plan.allocation, Allocation::Restore { .. }) =>
+                {
+                    Ok(false)
+                }
+                HostDisposition::ForkRouted { routes }
+                    if routes.iter().map(|route| &route.candidate).eq(candidates) =>
+                {
+                    Ok(false)
+                }
                 _ => Err(DecisionError::Conflict),
             },
             Progress::Claimed {}
-                if matches!(receipt.disposition, HostDisposition::Activated { .. }) =>
+                if matches!(
+                    receipt.disposition,
+                    HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. }
+                ) =>
             {
                 Err(DecisionError::Conflict)
             }
@@ -644,10 +768,13 @@ impl CheckpointLedger {
     pub(crate) fn new(
         limits: CheckpointLimits,
         templates: Vec<ResourceId>,
+        mut owner_retention: Vec<CheckpointOwnerRetention>,
     ) -> Result<Self, DecisionError> {
+        owner_retention.sort_unstable_by(|a, b| a.owner.as_str().cmp(b.owner.as_str()));
         let ledger = Self {
             limits,
             templates,
+            owner_retention,
             records: Vec::new(),
         };
         if !ledger.config_valid() {
@@ -664,10 +791,57 @@ impl CheckpointLedger {
                 .iter()
                 .enumerate()
                 .all(|(index, template)| !self.templates[..index].contains(template))
+            && self.owner_retention.iter().all(|policy| {
+                policy.default_retention_ms > 0
+                    && policy.default_retention_ms <= policy.max_retention_ms
+                    && policy.max_retention_ms <= self.limits.max_retention_ms
+            })
+            && self
+                .owner_retention
+                .windows(2)
+                .all(|pair| pair[0].owner.as_str() < pair[1].owner.as_str())
     }
 
-    pub(crate) fn config(&self) -> (CheckpointLimits, &[ResourceId]) {
-        (self.limits, &self.templates)
+    pub(crate) const fn limits(&self) -> CheckpointLimits {
+        self.limits
+    }
+
+    pub(crate) fn protected_configuration(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Configuration<'a> {
+            Deployment(CheckpointLimits, &'a [ResourceId]),
+            Owners(
+                CheckpointLimits,
+                &'a [ResourceId],
+                &'a [CheckpointOwnerRetention],
+            ),
+        }
+        if self.owner_retention.is_empty() {
+            Configuration::Deployment(self.limits, &self.templates)
+        } else {
+            Configuration::Owners(self.limits, &self.templates, &self.owner_retention)
+        }
+    }
+
+    pub(crate) fn material_retention(
+        &self,
+        owner: &TenantId,
+        requested: Option<NonZeroU64>,
+    ) -> Option<u64> {
+        let (default, maximum) = self
+            .owner_retention
+            .iter()
+            .find(|policy| policy.owner == *owner)
+            .map_or(
+                (
+                    self.limits.default_retention_ms,
+                    self.limits.max_retention_ms,
+                ),
+                |policy| (policy.default_retention_ms, policy.max_retention_ms),
+            );
+        let duration = requested.map_or(default, NonZeroU64::get);
+        (duration <= maximum).then_some(duration)
     }
 
     pub(crate) fn required_bytes(&self) -> usize {
@@ -926,24 +1100,16 @@ impl CheckpointLedger {
         plan: CheckpointPlan,
         now_ms: u64,
     ) -> Result<(), DecisionError> {
-        self.records.retain(|row| {
-            !row.cleaned()
-                || (row.recovery_selection() == Some(RecoverySelection::TargetEnded)
-                    && target(&row.plan.request.action).is_some_and(|target| {
-                        center
-                            .lifecycle_session(&row.plan.operation.owner, &target.execution.session)
-                            .is_some()
-                    }))
-                || row.view(now_ms).is_some()
-                || !center
-                    .public_request_window(&row.plan.operation.owner)
-                    .is_ok_and(|window| {
-                        window.is_none_or(|window| window.get() > row.plan.operation.window.get())
-                    })
-        });
         if !plan.valid() || !self.templates.contains(&plan.template_revision) {
             return Err(DecisionError::Invalid);
         }
+        if let Allocation::Save { checkpoint, .. } = &plan.allocation
+            && reserved_save_id(checkpoint)
+            && !matches_save_operation(checkpoint, &plan.operation)
+        {
+            return Err(DecisionError::Conflict);
+        }
+        self.records.retain(|row| !row.reclaimable(center, now_ms));
         if self.records.len() >= usize::from(self.limits.max_operations) || !self.has_room(&plan) {
             return Err(DecisionError::Capacity);
         }
@@ -970,6 +1136,7 @@ impl CheckpointLedger {
 
     pub(crate) fn valid_for(&self, center: &CenterState) -> bool {
         self.config_valid()
+            && self.owner_retention.iter().all(|policy| center.tenant_is_registered(&policy.owner))
             && self.records.len() <= usize::from(self.limits.max_operations)
             && self.records.iter().enumerate().all(|(index, row)| {
                 let plan = &row.plan;

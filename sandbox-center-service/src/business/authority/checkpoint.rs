@@ -6,13 +6,14 @@ use crate::{
     application::authority_error,
     checkpoint::{
         Allocation, CheckpointPlan, CheckpointReceipt, CheckpointRetirementHost, CheckpointWork,
-        HostDisposition, MaterialParent, MaterialRetirement, MaterialRetirementProgress,
-        MaterialRetirementReceipt, ReaderRelease, RecoverySelection, RestoreSourceRelease, source,
-        target,
+        ForkPlacement, ForkRouteRegistration, HostDisposition, MaterialParent, MaterialRetirement,
+        MaterialRetirementProgress, MaterialRetirementReceipt, RecoverySelection,
+        RestoreSourceRelease, source, target,
     },
 };
 use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
+use sandproof_controller_service::CheckpointMaterialReaderReleased;
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{
@@ -337,7 +338,21 @@ impl SharedBusinessAuthority {
         authenticated_host: &NodeIdentity,
         operation: &OperationKey,
         now_ms: u64,
-    ) -> Result<crate::checkpoint::ForkPlacement, PortError> {
+    ) -> Result<ForkPlacement, PortError> {
+        self.checkpoint_fork_routes(authenticated_host, operation, now_ms)
+            .map(|(placement, _)| placement)
+    }
+
+    /// Read the original ordered host route receipts under the live carrier.
+    ///
+    /// # Errors
+    /// Unconfirmed, unregistered, stale, or foreign routes cannot be selected.
+    pub fn checkpoint_fork_routes(
+        &self,
+        authenticated_host: &NodeIdentity,
+        operation: &OperationKey,
+        now_ms: u64,
+    ) -> Result<(ForkPlacement, Vec<ForkRouteRegistration>), PortError> {
         let current = self.snapshot()?;
         let row = current
             .metadata
@@ -349,11 +364,9 @@ impl SharedBusinessAuthority {
         let Allocation::Fork { placement } = &row.plan().allocation else {
             return Err(PortError::NotFound);
         };
-        if !row.activated() {
-            return Err(PortError::NotFound);
-        }
+        let routes = row.fork_routes().ok_or(PortError::NotFound)?;
         require_fork_carrier(&current, row.plan(), placement, now_ms)?;
-        Ok(placement.clone())
+        Ok((placement.clone(), routes.to_vec()))
     }
 
     /// # Errors
@@ -361,13 +374,24 @@ impl SharedBusinessAuthority {
     pub fn confirm_checkpoint_reader_release(
         &self,
         host: &NodeIdentity,
-        release: &ReaderRelease,
+        receipt: &CheckpointMaterialReaderReleased,
     ) -> Result<(), PortError> {
+        if host != &receipt.node {
+            return Err(PortError::Conflict);
+        }
+        let release = crate::checkpoint::ReaderRelease {
+            operation: receipt.operation.clone(),
+            checkpoint: CheckpointId::try_from(receipt.checkpoint.as_str())
+                .map_err(|_| PortError::Invalid)?,
+            adoption: receipt.adoption,
+            manifest: Some(receipt.manifest),
+            evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
+        };
         self.change_checkpoints(|ledger| {
             ledger
                 .find_mut(&release.operation)
                 .ok_or(DecisionError::NotFound)?
-                .release_reader(host, release)
+                .release_reader(host, &release)
         })
     }
 
@@ -397,6 +421,40 @@ impl SharedBusinessAuthority {
         now_ms: u64,
     ) -> Result<MaterialRetirement, PortError> {
         self.change_checkpoints(|ledger| ledger.begin_retirement(owner, checkpoint, now_ms))
+    }
+
+    /// Bounded discovery by the original Save key, including a previously
+    /// committed permit whose host retirement has yet to be confirmed.
+    ///
+    /// # Errors
+    /// An unconfirmed authority view cannot enumerate retirement work.
+    pub fn pending_checkpoint_material_retirements(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<OperationKey>, PortError> {
+        let current = self.snapshot()?;
+        Ok(current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.pending_retirements(now_ms)))
+    }
+
+    /// Persist or resume the retirement permit under the discovered Save key.
+    ///
+    /// # Errors
+    /// A missing original Save, an open cutoff or an outstanding reference
+    /// cannot dispatch retirement.
+    pub fn drive_checkpoint_material_retirement_for_save(
+        &self,
+        saving_operation: &OperationKey,
+        now_ms: u64,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        self.change_checkpoints(|ledger| {
+            ledger.begin_retirement_for_save(saving_operation, now_ms)
+        })?;
+        self.reconcile_checkpoint_material_retirement(saving_operation, host)
     }
 
     /// # Errors
@@ -549,6 +607,7 @@ impl SharedBusinessAuthority {
             receipt.disposition,
             HostDisposition::Prepared { .. }
                 | HostDisposition::Activated { .. }
+                | HostDisposition::ForkRouted { .. }
                 | HostDisposition::Adopted { .. }
         ) {
             if let Some(expected) = target(&receipt.plan.request.action) {
@@ -570,7 +629,7 @@ impl SharedBusinessAuthority {
             }
         }
         let result_expires_at_ms = now_ms
-            .checked_add(ledger.config().0.result_retention_ms)
+            .checked_add(ledger.limits().result_retention_ms)
             .ok_or(PortError::Invalid)?;
         authority
             .decide(|confirmed| {
@@ -682,11 +741,9 @@ fn build_plan(
         return Err(PortError::NotFound);
     }
     let checkpoint_expires_at_ms = if let Action::Checkpoint { retention_ms, .. } = request.action {
-        let limits = ledger.config().0;
-        let duration = retention_ms.map_or(limits.default_retention_ms, std::num::NonZeroU64::get);
-        if duration > limits.max_retention_ms {
-            return Err(PortError::Invalid);
-        }
+        let duration = ledger
+            .material_retention(owner, retention_ms)
+            .ok_or(PortError::Invalid)?;
         Some(now_ms.checked_add(duration).ok_or(PortError::Invalid)?)
     } else {
         None

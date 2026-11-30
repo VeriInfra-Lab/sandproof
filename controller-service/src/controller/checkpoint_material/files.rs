@@ -127,7 +127,7 @@ fn copy_one(
     mut copy: &File,
     expected: &CheckpointMaterialFile,
     buffer: &mut [u8],
-) -> Result<FileIdentity, JournalError> {
+) -> Result<FileIdentity, StageError> {
     let mut remaining = expected.bytes.get();
     let mut hasher = Sha256::new();
     while remaining > 0 {
@@ -138,20 +138,53 @@ fn copy_one(
             result => result?,
         };
         if count == 0 {
-            return Err(JournalError::InvalidHostEvidence);
+            return Err(JournalError::InvalidHostEvidence.into());
         }
-        copy.write_all(&buffer[..count])?;
+        copy.write_all(&buffer[..count])
+            .map_err(StageError::output)?;
         hasher.update(&buffer[..count]);
         remaining -= count as u64;
     }
     if source.read(&mut buffer[..1])? != 0
         || ContentDigest::from_sha256(hasher.finalize().into()) != expected.sha256
     {
-        return Err(JournalError::InvalidHostEvidence);
+        return Err(JournalError::InvalidHostEvidence.into());
     }
-    copy.set_permissions(Permissions::from_mode(0o400))?;
-    copy.sync_all()?;
-    FileIdentity::read(&copy.metadata()?)
+    copy.set_permissions(Permissions::from_mode(0o400))
+        .map_err(StageError::output)?;
+    copy.sync_all().map_err(StageError::output)?;
+    Ok(FileIdentity::read(&copy.metadata()?)?)
+}
+
+pub(super) enum StageError {
+    // Returned from stage only after this writer's exact staging was removed and synced.
+    OutputSpace(io::Error),
+    Unknown(JournalError),
+}
+
+impl StageError {
+    fn output(error: io::Error) -> Self {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            Self::OutputSpace(error)
+        } else {
+            error.into()
+        }
+    }
+}
+
+impl From<io::Error> for StageError {
+    fn from(error: io::Error) -> Self {
+        Self::Unknown(error.into())
+    }
+}
+
+impl From<JournalError> for StageError {
+    fn from(error: JournalError) -> Self {
+        Self::Unknown(error)
+    }
 }
 
 pub(super) fn stage<R: Read>(
@@ -159,12 +192,23 @@ pub(super) fn stage<R: Read>(
     digest: ContentDigest,
     plan: &[CheckpointMaterialFile],
     mut connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
-) -> Result<Seal, JournalError> {
+) -> Result<Seal, StageError> {
     let path = directory(root, digest, "stage-");
-    if exists(&directory(root, digest, "adopted-"))? || exists(&path)? {
-        return Err(JournalError::Conflict);
+    let original_root = root_identity(root)?;
+    require_unused_staging(root, digest)?;
+    if let Err(error) = DirBuilder::new().mode(0o700).create(&path) {
+        let failure = StageError::output(error);
+        if matches!(&failure, StageError::OutputSpace(_)) {
+            // The exclusive writer's own mkdir was refused. Confirm this
+            // attempt left no entry and durably witnessed the original root.
+            require_unused_staging(root, digest)?;
+            if root_identity(root)? != original_root {
+                return Err(JournalError::InvalidHostEvidence.into());
+            }
+            File::open(root)?.sync_all()?;
+        }
+        return Err(failure);
     }
-    DirBuilder::new().mode(0o700).create(&path)?;
     let directory = Inode::read_private_directory(&path)?;
     let mut created = Vec::with_capacity(plan.len());
     let result = (|| {
@@ -176,18 +220,28 @@ pub(super) fn stage<R: Read>(
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(path.join(index.to_string()))?;
+                .open(path.join(index.to_string()))
+                .map_err(StageError::output)?;
             created.push(Inode::from_metadata(&copy.metadata()?));
             files.push(copy_one(&mut source, &copy, expected, &mut buffer)?);
         }
-        File::open(&path)?.sync_all()?;
-        File::open(root)?.sync_all()?;
+        File::open(&path)?.sync_all().map_err(StageError::output)?;
+        File::open(root)?.sync_all().map_err(StageError::output)?;
         Ok(Seal { directory, files })
     })();
     if result.is_err() {
         discard_staging(root, &path, directory, &created)?;
     }
     result
+}
+
+fn require_unused_staging(root: &Path, digest: ContentDigest) -> Result<(), JournalError> {
+    for prefix in ["stage-", "adopted-", "retiring-"] {
+        if exists(&directory(root, digest, prefix))? {
+            return Err(JournalError::Conflict);
+        }
+    }
+    Ok(())
 }
 
 fn discard_staging(
