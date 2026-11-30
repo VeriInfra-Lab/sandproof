@@ -84,3 +84,31 @@ class ProbeTests(unittest.TestCase):
                               return_value=Mock(returncode=1, stderr=b'Permission denied')):
                 with self.assertRaises(OSError):
                     fixture.module_intake(True)
+
+
+class LeaseBoundaryTests(unittest.TestCase):
+    def test_observer_uses_fixed_privileged_command_for_non_root_fixture(self):
+        import os
+
+        lease = 'a' * 64
+        marker = [1, 2, 0o100600, 0, 0, 1, 75, 11, 11]
+        value = dict(scope='original-root-supervisor', lease=lease, boot_id='test-boot',
+                     directory=[1, 2, 0o40700, 0, 0], admission_lock=[1, 7, 0o100600, 0, 0],
+                     markers={'paused': marker, 'exclusive-host': list(marker)})
+        with patch.object(os, 'geteuid', return_value=1000), \
+                patch.object(Path, 'read_text', return_value='test-boot\n'), \
+                patch.object(probe.subprocess, 'run', return_value=Mock(
+                    returncode=0, stdout=json.dumps(value).encode())) as run:
+            self.assertEqual(probe.lease_observation(probe.SUPERVISOR, lease), value)
+            run.assert_called_once_with(
+                ['/usr/bin/sudo', '-n', '--', '/opt/sandproof-checkpoint-observer/observe', lease],
+                capture_output=True, timeout=8)
+            with self.assertRaisesRegex(ValueError, 'fixed root supervisor'):
+                probe.lease_observation(Path('/tmp/independent'), lease)
+
+    def test_root_probe_cannot_request_kvm_test_admission(self):
+        with patch.object(probe.os, 'geteuid', return_value=0), \
+                patch.object(probe.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'non-root fixture user'):
+                probe.lease_observation(probe.SUPERVISOR, 'a' * 64)
+            run.assert_not_called()

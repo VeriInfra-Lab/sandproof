@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
+import subprocess
 import sys
 import time
 
@@ -20,6 +22,8 @@ CAPTURE = dict(RUNTIME, kind='capture', operation_id='capture-b', checkpoint_id=
                target=TARGET, scope='training-workspace', max_material_bytes=BUDGET)
 REJECTIONS = {'no-vsock', 'module-abi-mismatch', 'criu-restore-unavailable', 'deltafs-capture-unavailable',
               'deltafs-continuous-capture-unavailable'}
+SUPERVISOR = Path('/var/lib/sandproof-ci/supervisor')
+LEASE_OBSERVER = '/opt/sandproof-checkpoint-observer/observe'
 ORIGINAL_OPERATION = {'deployment': 'b-probe', 'owner': '1', 'window': 1, 'sequence': 1}
 
 
@@ -204,6 +208,27 @@ def wait_ready(serial, timeout):
     raise TimeoutError('exact fixture did not reach its startup boundary')
 
 
+def lease_observation(state, lease):
+    need(state == SUPERVISOR and os.geteuid() != 0,
+         'physical probe requires the fixed root supervisor and a non-root fixture user')
+    observed = subprocess.run(['/usr/bin/sudo', '-n', '--', LEASE_OBSERVER, lease],
+                              capture_output=True, timeout=8)
+    need(observed.returncode == 0 and len(observed.stdout) <= 4096,
+         'live original root supervisor lease unavailable')
+    value = json.loads(observed.stdout)
+    need(type(value) is dict
+         and set(value) == {'scope', 'lease', 'directory', 'admission_lock', 'markers', 'boot_id'}
+         and value['scope'] == 'original-root-supervisor' and value['lease'] == lease
+         and set(value['markers']) == {'paused', 'exclusive-host'}
+         and value['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+         'unexpected original supervisor observation')
+    for identity in (value['directory'], value['admission_lock'], *value['markers'].values()):
+        need(type(identity) is list and len(identity) in (5, 9)
+             and all(type(field) is int for field in identity) and identity[3] == 0,
+             'supervisor observation lacks root file identities')
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', action='store_true')
@@ -223,28 +248,39 @@ def main(argv=None):
             and re.fullmatch('[0-9a-f]{64}', args.lease or '')
             and re.fullmatch('[0-9a-f]{64}', args.image_sha256 or '')):
         parser.error('run requires the owned UDS, output, existing lease and approved image digest')
-    from tools.system_acceptance import json_file, private_path
-    state = private_path(args.ci_state_root, directory=True)
-    for name in ('paused', 'exclusive-host'):
-        need(json_file(private_path(state / name)) == {'e2e': args.lease}, 'original lease missing')
+    from tools.system_acceptance import private_path
+    need(args.ci_state_root == SUPERVISOR and os.geteuid() != 0,
+         'physical probe requires the fixed root supervisor and a non-root fixture user')
     need(args.vsock.is_absolute() and args.vsock.name == 'b.sock', 'exact fixture UDS path required')
     # Socket and output are private to this already admitted fixture.
     private_path(args.vsock.parent, directory=True)
     serial = private_path(args.serial)
     need(serial.parent == args.vsock.parent, 'socket and console must belong to the same fixture boot')
     os.umask(0o077)
+    need(args.output.is_absolute() and args.output.parent.resolve(strict=True) == args.output.parent,
+         'canonical fixture output required')
+    private_path(args.output.parent, directory=True)
     args.output.mkdir(mode=0o700)
     report = dict(scope='physical-single-guest-cold-material', image_sha256=args.image_sha256,
                   status='inconclusive', phase='startup')
     try:
-        wait_ready(serial, 90)
-        need(args.vsock.resolve(strict=True) == args.vsock and args.vsock.is_socket(),
-             'original Firecracker socket required')
-        exercise(Vsock(args.vsock), args.output, report)
-        report['status'] = 'physical-success'
-    except Rejected as error:
-        report.update(status='rejected', reason=error.reason)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        before = lease_observation(args.ci_state_root, args.lease)
+        try:
+            wait_ready(serial, 90)
+            socket_info = args.vsock.lstat()
+            need(args.vsock.resolve(strict=True) == args.vsock and stat.S_ISSOCK(socket_info.st_mode)
+                 and socket_info.st_uid == os.geteuid(), 'original Firecracker socket required')
+            exercise(Vsock(args.vsock), args.output, report)
+            report['status'] = 'physical-success'
+        except Rejected as error:
+            report.update(status='rejected', reason=error.reason)
+        finally:
+            after = lease_observation(args.ci_state_root, args.lease)
+            need(before == after, 'original supervisor lease changed during fixture')
+            # Retain provenance without repeating the live lease identity in output.
+            report['lease_observation'] = {key: value for key, value in after.items() if key != 'lease'}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        report.update(status='inconclusive')
         report['error'] = type(error).__name__
     with (args.output / 'result.json').open('x') as stream:
         json.dump(report, stream, indent=2)

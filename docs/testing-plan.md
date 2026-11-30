@@ -119,12 +119,23 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_guest_stage.py \
 已批准以内置方式提供 vsock 时省略 `--modules`，已批准独立模块资产时加该开关。
 主控使用原物理宿主准入与当前实验租约，从 `$PRIVATE_SHORT_FIXTURE` 启动受控 Firecracker
 `--no-api --config-file firecracker.json`，由原监督者持有 VMM 进程并将本次启动独立记录在
-该目录的私有 `serial.log`。释放由主控按同一 VMM 和租约身份收尾。
+该目录的私有 `serial.log`。Firecracker 和探针均使用持有本轮试次目录的非 root 测试账号。
+运维在受信检出从[只读观察器](../tools/checkpoint_lease_observer.py)安装固定入口：
+
+```sh
+sudo install -d -o root -g root -m 0755 /opt/sandproof-checkpoint-observer
+sudo install -o root -g root -m 0755 tools/checkpoint_lease_observer.py /opt/sandproof-checkpoint-observer/observe
+```
+
+授权测试账号以无交互 sudo 运行这个安装入口。观察器仅接收一个 64 位十六进制 ID，只读取
+`/var/lib/sandproof-ci/supervisor` 下的原标记，并用原准入锁及设备/inode 读回核对。
+试次前后必须返回同一组原身份，测试账号的自建标记不可用于物理回执。
+释放由主控按同一 VMM 和租约身份收尾。
 
 ```sh
 bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
   --vsock "$PRIVATE_SHORT_FIXTURE/b.sock" --serial "$PRIVATE_SHORT_FIXTURE/serial.log" \
-  --ci-state-root "$CI_STATE_ROOT" --lease "$EXISTING_HOST_LEASE" \
+  --ci-state-root /var/lib/sandproof-ci/supervisor --lease "$EXISTING_HOST_LEASE" \
   --image-sha256 "$STAGED_IMAGE_SHA256" --output "$PRIVATE_B_EVIDENCE"
 ```
 
