@@ -62,6 +62,47 @@ impl SharedBusinessAuthority {
         parents: Vec<MaterialParent>,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
+        self.accept_checkpoint_with_allocation(owner, request, || Ok(allocation), parents, now_ms)
+    }
+
+    /// Admit a public restore using the successor of the original execution.
+    ///
+    /// # Errors
+    /// The original checkpoint authority checks the target, source and
+    /// coexistence budget. Overflow forbids a fresh successor.
+    pub fn accept_checkpoint_restore(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let Action::Restore { expected, .. } = &request.action else {
+            return Err(PortError::Invalid);
+        };
+        self.accept_checkpoint_with_allocation(
+            owner,
+            request,
+            || {
+                let mut execution = expected.execution.clone();
+                execution.generation = execution
+                    .generation
+                    .checked_add(1)
+                    .ok_or(PortError::Invalid)?;
+                Ok(Allocation::Restore { execution })
+            },
+            Vec::new(),
+            now_ms,
+        )
+    }
+
+    fn accept_checkpoint_with_allocation(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        allocation: impl FnOnce() -> Result<Allocation, PortError>,
+        parents: Vec<MaterialParent>,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
@@ -102,7 +143,7 @@ impl SharedBusinessAuthority {
             &current,
             operation.clone(),
             request,
-            allocation,
+            allocation()?,
             parents,
             now_ms,
         )?;

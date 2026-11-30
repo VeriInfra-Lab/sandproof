@@ -331,7 +331,8 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
     });
     assert!(!check(config.clone()));
     config["native"]["hot_fanout"] = json!({
-        "template": {"descriptor_digest": vec![9; 32], "checkpoint_id": "startup", "max_branches": 1},
+        "template": {"descriptor_digest": vec![9; 32], "checkpoint_id": "startup", "max_branches": 1,
+                     "checkpoint_bootstrap": true, "checkpoint_scope": "workspace"},
         "max_batches": 1, "max_branches_per_vm": 1,
     });
     assert!(check(config.clone()));

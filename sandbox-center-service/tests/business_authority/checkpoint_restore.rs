@@ -326,8 +326,11 @@ fn lost_restore_dispatch_claim_never_reissues_start() {
     assert_eq!(original.operation, key);
 }
 
-#[test]
-fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
+    use crate::lifecycle_public::{OWNER_KEY, send_public};
+    use axum::http::StatusCode;
+
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, host, original_key) = queued_restore(&fixture, &proxy);
@@ -354,8 +357,6 @@ fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
         incarnation: target_incarnation,
         generation: 1.try_into().unwrap(),
     };
-    let mut candidate = source.clone();
-    candidate.generation = 2.try_into().unwrap();
     let request = Request {
         protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
         window: 1.try_into().unwrap(),
@@ -369,17 +370,16 @@ fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
         },
     };
     let fences = authority.public_snapshot().unwrap().checkpoint_fences;
-    assert_eq!(
-        authority.accept_checkpoint_operation(
-            &owner,
-            &request,
-            Allocation::Restore {
-                execution: candidate
-            },
-            NOW
-        ),
-        Err(PortError::QuotaExceeded)
-    );
+    let router = super::http::recovery_router(&authority);
+    let response = send_public(
+        &router,
+        "POST",
+        "/sandproof/lifecycle/checkpoint-operations",
+        OWNER_KEY,
+        Some(&serde_json::to_value(&request).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let refused = operation(&owner, &request);
     assert_eq!(
         authority.checkpoint_restore_dispatch(&host, &refused),

@@ -6,6 +6,20 @@ use super::{
     launch_observation,
 };
 use sandbox_runtime::RuntimeError;
+use sandproof_protocol::checkpoint::host::InitialWorkspaceTarget;
+
+fn initial_workspace<'a>(
+    pin: Option<&HotFanoutTemplate>,
+    target: Option<&'a InitialWorkspaceTarget>,
+) -> NodeResult<Option<&'a InitialWorkspaceTarget>> {
+    if pin.is_some_and(|pin| pin.checkpoint_bootstrap) {
+        target
+            .map(Some)
+            .ok_or_else(|| "workspace requires its original accepted Create".into())
+    } else {
+        Ok(None)
+    }
+}
 
 pub(super) fn secret_file_name(
     namespace: &str,
@@ -88,6 +102,17 @@ impl LinuxWorker {
         token: &str,
         options: &CreateOptions,
     ) -> NodeResult<()> {
+        self.put_lifecycle_launch_secret(sandbox, generation, token, options, None)
+    }
+
+    pub(crate) fn put_lifecycle_launch_secret(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        token: &str,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> NodeResult<()> {
         self.credential_context(sandbox, generation)?;
         options.validate()?;
         if let Some(template) = &options.template {
@@ -108,17 +133,19 @@ impl LinuxWorker {
             return Err("invalid guest initialization variable".into());
         }
         let sha512 = hash_token(token);
+        let hot_fanout = approved_hot_template(
+            self.config.hot_fanout_template.as_ref(),
+            options.template.as_ref(),
+        )?;
+        let workspace = initial_workspace(hot_fanout, workspace)?;
         let value = GuestSecret {
             generation,
             token: token.to_owned(),
             sha512,
             env_vars: env_vars.clone(),
             template: options.template.clone(),
-            hot_fanout: approved_hot_template(
-                self.config.hot_fanout_template.as_ref(),
-                options.template.as_ref(),
-            )?
-            .cloned(),
+            hot_fanout: hot_fanout.cloned(),
+            workspace: workspace.cloned(),
         };
         let path = self.secret_path(sandbox, generation);
         self.write_node_json(&path, &value)
@@ -192,15 +219,44 @@ impl LinuxWorker {
         generation: core::Generation,
         options: &CreateOptions,
     ) -> NodeResult<bool> {
-        if !self.has_secret(sandbox, generation)? {
+        Ok(self
+            .bound_launch_secret(sandbox, generation, options)?
+            .is_some())
+    }
+
+    pub(crate) fn has_lifecycle_launch_secret(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> NodeResult<bool> {
+        let Some(stored) = self.bound_launch_secret(sandbox, generation, options)? else {
             return Ok(false);
+        };
+        if initial_workspace(self.require_hot_fanout_pin(&stored)?, workspace)?
+            != stored.workspace.as_ref()
+        {
+            return Err("stored workspace target differs from accepted Create".into());
+        }
+        Ok(true)
+    }
+
+    fn bound_launch_secret(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+    ) -> NodeResult<Option<GuestSecret>> {
+        if !self.has_secret(sandbox, generation)? {
+            return Ok(None);
         }
         let stored = self.secret(sandbox, generation)?;
         if stored.env_vars != options.env_vars || stored.template != options.template {
             return Err("stored template or initialization differs from admitted create".into());
         }
         self.require_hot_fanout_pin(&stored)?;
-        Ok(true)
+        Ok(Some(stored))
     }
 
     /// Classify only a target credential fault after its original index binding
@@ -455,6 +511,7 @@ mod hot_fanout_tests {
             checkpoint_id: "trained".into(),
             max_branches: 4,
             checkpoint_bootstrap: false,
+            checkpoint_scope: None,
         };
         assert!(
             approved_hot_template(None, Some(&template))
@@ -497,6 +554,7 @@ mod hot_fanout_tests {
             checkpoint_id: "trained".into(),
             max_branches: 4,
             checkpoint_bootstrap: false,
+            checkpoint_scope: None,
         };
         assert!(approved_hot_template(Some(&pin), Some(&template)).is_err());
         for (checkpoint, count) in [("", 4), ("a/b", 4), ("trained", 0), ("trained", 65)] {

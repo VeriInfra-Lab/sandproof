@@ -1200,6 +1200,43 @@ impl LaunchConfiguration for NodeHost {
                 )
             })
     }
+
+    fn put_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        token: &str,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<(), ApplicationError> {
+        self.worker
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::PutCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn has_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::CheckCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
 }
 
 impl TemplateArtifacts for NodeHost {

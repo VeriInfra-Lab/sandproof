@@ -157,6 +157,7 @@ impl HostConfig {
                     let pin = configured.template();
                     pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
                         || pin.checkpoint_id != saved.native_pin.as_str()
+                        || pin.checkpoint_scope.as_ref() != Some(&saved.scope)
                 })
                 || (saved.historical_fork
                     && self
