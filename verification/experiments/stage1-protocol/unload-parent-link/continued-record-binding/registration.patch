@@ -1,0 +1,175 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -393,8 +393,8 @@
+ CRATE_CASES = ('schema-leaves', 'envelope-schema', 'envelope-bytes', 'json-wire')
+ NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 729
+-AUDIT_DECLARATION_COUNT = 3079
++AUDIT_TEMPLATE_COUNT = 733
++AUDIT_DECLARATION_COUNT = 3087
+
+
+ def native_labels(profile='full'):
+--- a/verification/experiments/stage1-protocol/unload_audits.py
++++ b/verification/experiments/stage1-protocol/unload_audits.py
+@@ -18,7 +18,9 @@
+                 'continued-history-correct', 'continued-history-ignore-status',
+                 'historical-identity-correct', 'historical-identity-same-operation',
+                 'continued-source-sql-original', 'continued-source-sql-early-count-guard',
+-                'continued-record-selection-original', 'continued-record-selection-skip-first')
++                'continued-record-selection-original', 'continued-record-selection-skip-first',
++                'continued-record-binding-original', 'continued-record-binding-ignore-operation')
++RECORD_BINDING = {'continued-record-binding/' + name for name in ('RecordBindingPort', 'RecordBindingCase')}
+ RECORD_SELECTION = {
+     'continued-record-selection/' + name for name in ('HistoryRecordSelect', 'HistoryRecordKey', 'HistoryRecordFixture')
+ }
+@@ -65,6 +67,8 @@
+     'continued-record-selection-original': RECORD_SELECTION | {
+         'continued-record-selection/HistoryRecordCaller', 'continued-record-selection/HistoryRecordCorrect'},
+     'continued-record-selection-skip-first': RECORD_SELECTION | {'continued-record-selection/HistoryRecordWrong'},
++    'continued-record-binding-original': RECORD_BINDING | {'continued-record-binding/RecordBindingCorrect'},
++    'continued-record-binding-ignore-operation': RECORD_BINDING | {'continued-record-binding/RecordBindingWrong'},
+     'begin': {'started-transaction/UnloadStartedTransaction', 'world-begin/UnloadWorldBegin'},
+     'prefix': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontier'},
+     'prefix-reordered': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontierReordered'},
+--- a/verification/experiments/stage1-protocol/test_registered.py
++++ b/verification/experiments/stage1-protocol/test_registered.py
+@@ -647,7 +647,8 @@
+             'continued-history-correct', 'continued-history-ignore-status',
+             'historical-identity-correct', 'historical-identity-same-operation',
+             'continued-source-sql-original', 'continued-source-sql-early-count-guard',
+-            'continued-record-selection-original', 'continued-record-selection-skip-first'])
++            'continued-record-selection-original', 'continued-record-selection-skip-first',
++            'continued-record-binding-original', 'continued-record-binding-ignore-operation'])
+
+     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
+         with tempfile.TemporaryDirectory() as directory:
+--- a/verification/experiments/stage1-protocol/unload_parent_transaction.py
++++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+@@ -81,6 +81,11 @@
+     record_out.mkdir()
+     result['continued_record_selection'] = record_selection.run(project, record_out)
+     result['commands'].extend(result['continued_record_selection']['commands'])
++    binding = load(PACKAGE/'continued-record-binding/native.py')
++    binding_out = output/'continued-record-binding-native'
++    binding_out.mkdir()
++    result['continued_record_binding'] = binding.run(project, binding_out)
++    result['commands'].extend(result['continued_record_binding']['commands'])
+     business = project / probe_prepare_iterators.prepare.SOURCE
+     original = business.read_text()
+     prefix = probe_prepare_iterators.rewrite(original, 'json-boundary')
+@@ -368,6 +373,27 @@
+         result['commands'].extend(caller['commands'] + physical['commands'])
+         result['cases'][case] = dict(physical['actual'], complete=True)
+     record_selection.validate(receipt['continued_record_selection'], record_inputs)
++    binding = load(PACKAGE/'continued-record-binding/native.py')
++    command(result, env, ROOT, captures, 'continued-record-binding-inputs',
++            [sys.executable, PACKAGE/'continued-record-binding/test_inputs.py'])
++    binding_inputs = {}
++    for variant in ('original', 'ignore-operation'):
++        case = 'continued-record-binding-' + variant
++        folder = output/case
++        command(result, env, ROOT, captures, case + '-check', [sys.executable,
++            PACKAGE/'continued-record-binding/check.py', '--variant', variant, '--output', folder,
++            '--selection', output/'continued-record-selection-original', '--tools', tools,
++            '--packages', packages, '--lean-mcp', mcp])
++        record = json.loads((folder/'result.json').read_bytes())
++        if record.get('complete') is not True or record.get('variant') != variant:
++            raise ValueError('incomplete first local-binding check: ' + variant)
++        binding_inputs[variant] = record['rust']
++        physical = json.loads((folder/'physical/checked.json').read_bytes())
++        result['commands'].extend(record['commands'] + physical['commands'])
++        result['cases'][case] = dict(physical['actual'], complete=True)
++    binding_native = receipt['continued_record_binding']
++    binding.validate(binding_native, binding_inputs)
++    binding.read_logs(binding_native, lambda name: receipt_path.parent/'continued-record-binding-native'/name)
+     check_parent_audits(ROOT, result, output)
+
+
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2804,3 +2804,9 @@
+ 这项覆盖从已恢复的历史身份和已加载的来源记录开始。原 Rust 取键读取捕获是否存在、
+ 来源 sandbox 和捕获 operation。遍历返回首条完整键匹配的位置，耗尽时返回 CorruptStore。
+ 保留首条工作的读取错误。相关条件及正反核验入口见[来源记录选择](../verification/experiments/stage1-protocol/unload-parent-link/continued-record-selection/README.md)。
++
++### #635 · Unload 首条匹配记录的本地绑定
++
++在已恢复身份和成功加载来源记录的前提下，比较首条匹配记录与调用方的 sandbox、owner 和 operation。
++绑定不同时返回 CorruptStore，绑定一致时保留后续工作读取的错误。错误版及逐文件验收状态随候选单列。
++正常和错误版使用的共同性质、提供者及验收命令见[本地绑定证明](../verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/README.md)。
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -861,7 +861,7 @@
+ 71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+ 1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
+-0503aa2661077bf501fae9e87161eb326a8fc2074a99e44c186db788054006fc  verification/experiments/stage1-protocol/registered.py
++dd10cd64eb8c204b6a3a077e5e15d64d0eb828c0318062c3417f24f42b17de51  verification/experiments/stage1-protocol/registered.py
+ 397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
+ a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
+ fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
+@@ -996,7 +996,7 @@
+ 46e1c1b071aaf03f5834cc3d03dd3e31d381b3d745510d26f8c3eef6e4ca5fa0  verification/experiments/stage1-protocol/terminal-binding/prepare.py
+ 4eb94c981d8bd6ec3cee2ea082195f0674c3310f09e4423e3b2f47c8a5ff0115  verification/experiments/stage1-protocol/terminal-binding/roots.rs.in
+ d17fe50c422ca1b425de04b2b3c5d2c4ece1e709db8c091bc19ad09d3529002b  verification/experiments/stage1-protocol/test_manifest_validation_formal.py
+-20f9895f7ab65b6fb8eeefdb081b65f428c73d32209ea3231db8e109e33f25f9  verification/experiments/stage1-protocol/test_registered.py
++3ae301a7abe2deb2d99c25cc89efa8a84fa1f68ea9cc2ada2f66cff09916bd09  verification/experiments/stage1-protocol/test_registered.py
+ efd023b98a9b795b4fa2d6a268f314917f376a6b39cd57d1802e81b1993973c9  verification/experiments/stage1-protocol/test_replay_formal.py
+ 63954d49c5951541c853e6bb87d8a280652076484a4e7164363537fe3b607782  verification/experiments/stage1-protocol/test_source_views.py
+ 503754f5a4eba7b399076d00887e51596eacd9c4a32b85e34fe0cf76d0259ff7  verification/experiments/stage1-protocol/unload-current-captures.json
+@@ -1015,7 +1015,7 @@
+ 284f8453a17451f153cae997ed232f6315e8070b0d6caaa93590ec81c072fc40  verification/experiments/stage1-protocol/unload-observation/test_drivers.py
+ 7ebb902f46ac7ba31b82b9496091b1305a97ee096c0dc01ec14c428d18c15448  verification/experiments/stage1-protocol/unload-observation/tests/contract.rs
+ 621b3e78e670107e2b7c88fbc7e1eaca69e50e430b0d99ca524e3e2af3d991cb  verification/experiments/stage1-protocol/unload_audit_driver.py
+-ae2171161c0aaaac7be43f7a042978a89da82e4d47aeecb58837d26d86dc65c9  verification/experiments/stage1-protocol/unload_audits.py
++b3f642453b47e6a543f4ba472ed7bdc0d3c4c1f762ad17a099f69bbe27a3e826  verification/experiments/stage1-protocol/unload_audits.py
+ 81b12c9a303fe4293b00a85271950f6c7c40380847a2bb7a759f47f2d716d835  verification/experiments/stage1-protocol/unload_current_capture.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ bfe39b44a5bbcd38f44ec479443a7456c2c7d2cdf85b8678259f343f25865656  controller-core/Cargo.toml
+@@ -1082,7 +1082,7 @@
+ 2fafbfa1abdabf6bab24e0cb34e738c718bfc1c2ff1817e079fbf757dee30ca6  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/ParentSuccess.lean.in
+ 0ae766305b253556e247543c5555e2d52c5702535bca374aaa12edd1e9fc3b73  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/FunsExternal.lean.in
+ f2c08705c6aa17c04427671ce4c6e0ad2e10bc81465e809b0f51425b0a8bfd60  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/TypesExternal.lean.in
+-763bd49fda5a3cfc9c127bfdc8666b241e49efe59e17e6478a6a2bbe8baff1b3  verification/experiments/stage1-protocol/unload_parent_transaction.py
++932b644f240b7f1dbbc2bc24cc1aa1d3f71acee4772628459cb1b2dbb8872693  verification/experiments/stage1-protocol/unload_parent_transaction.py
+ 506d1b9f1a2b487bfe821ba8075fbf39a69f9f4a472195f177f828fb90b42090  SandboxModel/Foundations/Cloning.lean
+ ef3cfe1fd47e444a87e44fb9aac092954823bca5a19abedff69ddfdf1553b70a  SandboxModel/Lifecycle/Protocol/SourceLive/Core.lean
+ b5e9d71c71c45ace75616eb2948c9f8e6ad9997d6cb0362081d60dfb9740f3e5  SandboxModel/Lifecycle/Protocol/SourceLive/Guard.lean
+@@ -1596,3 +1596,15 @@
+ 18c8ae58581061ae34f48dd44bd055ccdb5dfcb59e25e5004565e9998d46918a  verification/experiments/stage1-protocol/unload-parent-link/continued-record-selection/provider-type-attributes.json
+ 2f4ac2f6834f786e9626d3ee675087c63d1cb1149d41d075efeef39832b32282  verification/experiments/stage1-protocol/unload-parent-link/continued-record-selection/provider.py
+ cc6b966a8add400fa70f63ff8268021ebcec3a4c9b7d46e919c78692e4e63adb  verification/experiments/stage1-protocol/unload-parent-link/continued-record-selection/test_inputs.py
++df9d22c8ac281dd86367a748d16e18330c9162f5ccdd9d5aa76262aaf4275e06  verification/aeneas/stage1-protocol/source-work-match/correct/SandproofSourceWorkMatch/Funs.lean
++ff5d3f5b7d656ae51106afe6bf5b6e8fe94c34b09428f1bbe65e90056a5d2ec5  verification/experiments/stage1-protocol/source-work-match/inventory.json
++d0f842916ee5a9be96eb5c8a6f5df4bd267b702e6fe9a3d52ccbf13aa685a0ae  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingCase.lean.in
++49b606ec67e2f6509ebf121125df0cb372c29cc5593747c09c13d616a961ee36  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingCorrect.lean.in
++59106d3575cb7ec9fd8ebb837502ec556c2043adc3c1f67a4e7c6177969a0ce9  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingPort.lean.in
++29a87fb869e508ef4f7e171ca3872348a881a3033de7e7f2a7000d4b6134e2f3  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingWrong.lean.in
++a96f4e07f6e1a8c10c300619dc223e4803a2b006b2ef1682ce5910d4f931fb92  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/binding_capture.py
++19492bd27e142ed987bb2356dcb70b18e053f3afcb44ddd42d092e5ae6666ab3  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/binding_mutation.py
++f9fcdf913f25e3bf0af2a89ae630798570724200055b396cf268b7a3e291da3c  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/check.py
++ce3aace872d55c88450d1f7a2103ad8e6090f3a251281daa3a3a62bab8c5be2a  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/native.py
++b827be3dbde9c9c06c7535be4a1123c7cf05397922c6202522bb499d9c12016b  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/native.rs.in
++913cdcf48f1c12a7bda24eb7907286fe5ed7cf4ed22d0ded5540f0a516170bbf  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/test_inputs.py
+--- a/verification/v3-transaction-source-inputs.sha256
++++ b/verification/v3-transaction-source-inputs.sha256
+@@ -342,7 +342,7 @@
+ 0750324493f8f67e15ef16b22f40ec7b766f8713b07cb2ad0cd7e8d814fe757c  verification/experiments/stage1-protocol/protocol-record/standard-read/TypesExternal.lean.in
+ c57b890e1f5eee5827316279b76e4cf8d7f8f16b34c6f5bf01015eb6f993a472  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Funs.lean
+ c3d0a193cba91a5aa663cb257ce7902162f2f4128afe49f0fa3eddff674f6e2f  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Types.lean
+-0503aa2661077bf501fae9e87161eb326a8fc2074a99e44c186db788054006fc  verification/experiments/stage1-protocol/registered.py
++dd10cd64eb8c204b6a3a077e5e15d64d0eb828c0318062c3417f24f42b17de51  verification/experiments/stage1-protocol/registered.py
+ 178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1  verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in
+ b1f5519d7696c27e1b5779234d5bbfaefdd04a29471ab923f26291a19bebcc1d  verification/experiments/stage1-protocol/retention-lane/LaneModel.lean.in
+ 3f8771a4d4f4ac647bcc0c44ca6e30f2ea919f7f20e51fa4a12304480e055343  verification/experiments/stage1-protocol/retention-lane/LaneProofs.lean.in
+@@ -359,7 +359,7 @@
+ c58afadae676c43611cb3c2add28d3ab16689edf4fd8f39ae15c65b5dc196a9a  verification/experiments/stage1-protocol/standard-blob/external/TypesExternal.lean.in
+ 6981041caf19b6337b4f8d698f7c89fdc0a07001fc47d2f8d339d33809769a10  verification/experiments/stage1-protocol/terminal-binding/TerminalModel.lean.in
+ 4eab7a6b86efb3a29c0fb238123aa9076d831e6e7687191782f7ba62c38f2678  verification/experiments/stage1-protocol/terminal-binding/TerminalProofs.lean.in
+-ae2171161c0aaaac7be43f7a042978a89da82e4d47aeecb58837d26d86dc65c9  verification/experiments/stage1-protocol/unload_audits.py
++b3f642453b47e6a543f4ba472ed7bdc0d3c4c1f762ad17a099f69bbe27a3e826  verification/experiments/stage1-protocol/unload_audits.py
+ 17c85107a0cd1cfc480053649eb76562b4bf559a81bf9708ad3ab0803193872f  verification/experiments/stage1-protocol/v3-transaction-source.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ 5dc493724618578053b3a838c39153279ba80fcadd605d909e79040d04c8298b  verification/sqlite-inputs.sha256
