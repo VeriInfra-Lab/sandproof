@@ -1,0 +1,141 @@
+import CaptureCaller.Funs
+import RecoveredQuestionInputs
+import SourceEndAccessorProof
+import SandboxModel.Lifecycle.Protocol.SourceOrigin.WitnessSupport
+
+open Aeneas Aeneas.Std
+open CaptureCallerRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox
+open SandboxModel.Foundations
+
+/-- The production lookup in CaptureCaller runs the original first-match Store::get on sandboxes. -/
+theorem sandbox_contents (world : model.World) (key : ids.SandboxId) :
+    model.World.sandbox_record world key = .ok (tableLookup key world.sandboxes.entries.val) := by
+  let comparison := ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+  let view : SandproofLoopCallbacksRust.sandbox_controller_core.store.Store ids.SandboxId model.SandboxRecord :=
+    ⟨world.sandboxes.entries⟩
+  have bodies (i : Usize) : store.Store.get_loop.body comparison world.sandboxes key i =
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get_loop.body comparison view key i := by
+    rfl
+  have bridge : model.World.sandbox_record world key =
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get comparison view key := by
+    unfold model.World.sandbox_record store.Store.get store.Store.get_loop
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get_loop
+    change loop (fun i => store.Store.get_loop.body comparison world.sandboxes key i) _ = _
+    simp only [bodies]
+  exact bridge.trans (SandboxModel.Foundations.LoopCallbacks.original_get_refines comparison
+    (by intro a b; rfl) view key)
+
+private theorem lookup_project [DecidableEq K] (k : K) (f : V → P) (rows : List (K × V)) :
+    tableLookup k (rows.map fun x => (x.1, f x.2)) = (tableLookup k rows).map f := by
+  induction rows with
+  | nil => rfl
+  | cons head tail ih =>
+    rcases head with ⟨stored, v⟩
+    by_cases same : k = stored <;> simp [tableLookup, same, ih]
+
+abbrev Policies := SourceEndAccessorModel.NetworkPolicy × SourceEndAccessorModel.FilePolicy
+
+def asOriginEndpoint (v : model.Endpoint) : SandproofSourceOriginRust.sandbox_controller_core.model.Endpoint :=
+  ⟨v.address, v.prefix_length, (match v.protocol with | .Tcp => .Tcp | .Udp => .Udp), v.port⟩
+
+def asOriginCidr (v : model.Ipv4Cidr) : SandproofSourceOriginRust.sandbox_controller_core.model.Ipv4Cidr :=
+  ⟨v.network, v.prefix_length⟩
+
+private def mapVec (f : α → β) (vs : alloc.vec.Vec α) : alloc.vec.Vec β :=
+  alloc.vec.Vec.from (vs.val.map f) (by simp [vs.property])
+
+def asOriginPolicy : model.NetworkPolicy → SandproofSourceOriginRust.sandbox_controller_core.model.NetworkPolicy
+  | .DenyAll => .DenyAll
+  | .StaticAllowlist es => .StaticAllowlist (mapVec asOriginEndpoint es)
+  | .Ipv4 on ins outs => .Ipv4 on (mapVec asOriginCidr ins) (mapVec asOriginCidr outs)
+
+def fields (row : model.SandboxRecord) : Policies :=
+  (RecoveredQuestion.policy (asOriginPolicy row.policy), ⟨row.file_policy.digest⟩)
+
+def expectedFields (row : RecoveredQuestion.OriginSandbox) : Policies :=
+  (RecoveredQuestion.policy row.policy, ⟨row.file_policy.digest⟩)
+
+/-- Position, sandbox ID, network policy and file policy are sufficient for this consumer. -/
+def SameSandboxRows (world : model.World) (origin : SourceOrigin.World) : Prop :=
+  world.sandboxes.entries.val.map (fun x => (x.1, fields x.2)) =
+  origin.sandboxes.entries.val.map (fun x => (x.1, expectedFields x.2))
+
+theorem lookup_policies (world : model.World) (origin : SourceOrigin.World) (key : ids.SandboxId)
+    (rows : SameSandboxRows world origin) :
+    (do let r ← model.World.sandbox_record world key; .ok (r.map fields)) =
+      .ok ((tableLookup key origin.sandboxes.entries.val).map expectedFields) := by
+  rw [sandbox_contents]
+  simp only [bind_tc_ok]
+  exact congrArg Result.ok ((lookup_project key fields _).symm.trans
+    ((congrArg (tableLookup key) rows).trans (lookup_project key expectedFields _)))
+
+theorem found_row (world : model.World) (origin : SourceOrigin.World) (key : ids.SandboxId)
+    (rows : SameSandboxRows world origin) (expected : RecoveredQuestion.OriginSandbox)
+    (found : tableLookup key origin.sandboxes.entries.val = some expected) :
+    ∃ actual, model.World.sandbox_record world key = .ok (some actual) ∧
+      fields actual = expectedFields expected := by
+  have observed := lookup_policies world origin key rows
+  rw [sandbox_contents, found] at observed
+  simp only [bind_tc_ok, Option.map_some, Result.ok.injEq] at observed
+  cases selected : tableLookup key world.sandboxes.entries.val with
+  | none => simp [selected] at observed
+  | some actual =>
+    refine ⟨actual, (sandbox_contents world key).trans (congrArg Result.ok selected), ?_⟩
+    simpa [selected] using observed
+
+theorem missing_row (world : model.World) (origin : SourceOrigin.World) (key : ids.SandboxId)
+    (rows : SameSandboxRows world origin) (missing : tableLookup key origin.sandboxes.entries.val = none) :
+    model.World.sandbox_record world key = .ok none := by
+  have observed := lookup_policies world origin key rows
+  rw [sandbox_contents, missing] at observed
+  rw [sandbox_contents]
+  cases selected : tableLookup key world.sandboxes.entries.val with
+  | none => rfl
+  | some actual => simp [selected] at observed
+
+open SandproofUnloadContinuedReady RecordSelect
+variable (base : Representations)
+local notation "Q" => RecoveredQuestion.questionReps base
+local notation "R" => reps (recordReps Q)
+local notation "Ctor" => SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+
+theorem question_with_found_policies (world : model.World) (origin : SourceOrigin.World)
+    (b : SourceOrigin.Historical.Binding) (v : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (s : @Sources R) (row : @Row R) (expected : RecoveredQuestion.OriginSandbox)
+    (recovered : SourceOrigin.history origin b v = .ok (some id))
+    (first : RecoveredRecord.First Q id s row) (same : SameSandboxRows world origin)
+    (found : tableLookup id.key.sandbox origin.sandboxes.entries.val = some expected) :
+    letI : Representations := R
+    ∃ actual plan hand saved captured,
+      model.World.sandbox_record world id.key.sandbox = .ok (some actual) ∧
+      SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan origin id.key = .ok (some plan) ∧
+      plan.capture = some hand ∧ hand.original_continuation = some saved ∧ row.capture = some captured ∧
+      Ctor (RecoveredQuestion.identity id.key plan.epoch plan.generation saved.vm) captured.full
+        (RecoveredQuestion.requirement base row) (RecoveredQuestion.receipt saved.end_receipt)
+        (fields actual).1 (fields actual).2 =
+        .ok (⟨RecoveredQuestion.identity id.key id.epoch id.generation id.vm, captured.full,
+          RecoveredQuestion.requirement base row, RecoveredQuestion.receipt saved.end_receipt,
+          (expectedFields expected).1, (expectedFields expected).2⟩ : SourceEndAccessorModel.Question) := by
+  letI : Representations := R
+  obtain ⟨actual, selected, policies⟩ := found_row world origin id.key.sandbox same expected found
+  obtain ⟨key, plan, hand, saved, rkey, lookup, cap, cont, k, ep, gen, vm⟩ :=
+    RecoveredRecord.retained_plan Q origin b v id s row recovered first
+  subst key
+  cases retained : row.capture with
+  | none =>
+    rw [RecordKey.projection] at rkey
+    simp [RecordKey.fields, retained] at rkey
+  | some captured =>
+    refine ⟨actual, plan, hand, saved, captured, selected, lookup, cap, cont, rfl, ?_⟩
+    rw [policies]
+    exact RecoveredQuestion.of_constructor base Ctor SourceEndAccessorProof.constructor_complete_contract
+      origin b v id s row id.key plan hand saved captured expected recovered first rkey lookup cap cont retained
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.sandbox_contents
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.lookup_policies
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.found_row
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.missing_row
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredSandbox.question_with_found_policies

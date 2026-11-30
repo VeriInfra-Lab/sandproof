@@ -1,0 +1,74 @@
+import RetainedFullActual
+import RetainedFullField
+import SourceRecordProjectionsProof
+import RecoveredRecordPlan
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull
+open RecordSelect
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+local notation "Read" => RetainedFullActual.read base
+local notation "Clone" => SourceSavedQuestionActual.capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone
+
+/-- Bind the byte-identical accessor on the selected row to the original #1020 reader. -/
+theorem same_capture (row : @Row R) (src : SourceRecordProjectionsModel.Record) :
+    letI : Representations := R
+    row.capture = src.capture → Read row = SourceRecordProjectionsProof.readers.full src := by
+  letI : Representations := R
+  intro same
+  rw [SourceRecordProjectionsProof.full_reader]
+  unfold RetainedFullActual.read RetainedFullActual.controller.lifecycle_inbox.source_work.full.SourceWorkRecord.full_capture
+  rw [same]
+  cases h : src.capture <;> simp [SourceRecordProjectionsModel.expected, h, SourceSavedQuestionActual.core.option.Option.as_ref,
+    SourceRetireLibrary.optionRef, SourceSavedQuestionActual.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    SourceSavedQuestionActual.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+
+theorem reads_selected_full (row : @Row R) :
+    letI : Representations := R
+    Read row = .ok (row.capture.map (·.full)) := by
+  letI : Representations := R
+  let src : SourceRecordProjectionsModel.Record := {SourceEndReceiptValues.returnedSaved with capture := row.capture}
+  rw [same_capture base row src rfl, SourceRecordProjectionsProof.full_reader]
+  cases h : row.capture <;> simp [src, SourceRecordProjectionsModel.expected, h]
+
+theorem same_absence (row : @Row R) :
+    Read row = .ok none ↔ RecordKeyActual.key base row = .ok none := by
+  letI : Representations := R
+  rw [reads_selected_full, ← missing_full_iff_key_absent]
+  simp
+
+/-- Once full::key succeeds, the final getter and the production clone have the same complete Full. -/
+theorem no_late_missing_full (row : @Row R) (k : RecordKey.OriginKey)
+    (found : RecordKeyActual.key base row = .ok (some k)) :
+    letI : Representations := R
+    ∃ capture, row.capture = some capture ∧ k = ⟨row.work.anchor.local.sandbox, capture.operation⟩ ∧
+      Read row = .ok (some capture.full) ∧ Clone capture.full = .ok capture.full := by
+  exact clone_after_key base row k found Read (reads_selected_full base row)
+
+theorem first_record_full (id : SourceOrigin.Identity) (s : @Sources R) (row : @Row R)
+    (first : RecoveredRecord.First base id s row) :
+    letI : Representations := R
+    ∃ capture, row.capture = some capture ∧ id.key = ⟨row.work.anchor.local.sandbox, capture.operation⟩ ∧
+      Read row = .ok (some capture.full) ∧ Clone capture.full = .ok capture.full := by
+  exact no_late_missing_full base row id.key (RecoveredRecord.first_key base id s row first)
+
+/-- Two observations on a workerless capture, with all remaining capture fields taken verbatim. -/
+theorem workerless_capture (seed : @Row R) (capture : SourceRecordProjectionsModel.Capture) :
+    letI : Representations := R
+    let row := {seed with capture := some {capture with worker := none}}
+    RecordKeyActual.key base row = .ok (some ⟨seed.work.anchor.local.sandbox, capture.operation⟩) ∧
+      Read row = .ok (some capture.full) := by
+  letI : Representations := R
+  constructor
+  · rw [RecordKey.projection]; rfl
+  · rw [reads_selected_full]; rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.same_capture
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.reads_selected_full
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.same_absence
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.no_late_missing_full
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.first_record_full
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.workerless_capture
