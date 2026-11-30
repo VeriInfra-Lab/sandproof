@@ -5,9 +5,10 @@ use super::{Envelope, SharedBusinessAuthority, branching::live_incarnation};
 use crate::{
     application::authority_error,
     checkpoint::{
-        Allocation, CheckpointPlan, CheckpointReceipt, CheckpointWork, HostDisposition,
-        MaterialParent, MaterialRetirement, MaterialRetirementReceipt, ReaderRelease,
-        RecoverySelection, RestoreSourceRelease, source, target,
+        Allocation, CheckpointPlan, CheckpointReceipt, CheckpointRetirementHost, CheckpointWork,
+        HostDisposition, MaterialParent, MaterialRetirement, MaterialRetirementProgress,
+        MaterialRetirementReceipt, ReaderRelease, RecoverySelection, RestoreSourceRelease, source,
+        target,
     },
 };
 use sandproof_api::PortError;
@@ -79,6 +80,9 @@ impl SharedBusinessAuthority {
         if current.center.has_lifecycle_key(&operation)
             || current.metadata.has_branch_key(&operation)
         {
+            return Err(PortError::Conflict);
+        }
+        if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
             return Err(PortError::Conflict);
         }
         if current
@@ -222,7 +226,7 @@ impl SharedBusinessAuthority {
             return Err(PortError::Conflict);
         }
         if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
-            return Err(PortError::Invalid);
+            return Err(PortError::Conflict);
         }
         authority
             .decide(|confirmed| {
@@ -379,6 +383,53 @@ impl SharedBusinessAuthority {
         receipt: &MaterialRetirementReceipt,
     ) -> Result<(), PortError> {
         self.change_checkpoints(|ledger| ledger.confirm_retirement(host, receipt))
+    }
+
+    /// Drive one original retirement. The permit is committed before the
+    /// host call. A hold or unavailable reply is resolved with the same permit.
+    ///
+    /// # Errors
+    /// A mismatched responder, permit, or adopted byte count cannot settle quota.
+    pub fn drive_checkpoint_material_retirement(
+        &self,
+        owner: &TenantId,
+        checkpoint: &CheckpointId,
+        now_ms: u64,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        let permit = self.begin_checkpoint_material_retirement(owner, checkpoint, now_ms)?;
+        self.reconcile_checkpoint_material_retirement(&permit.saving_operation, host)
+    }
+
+    /// Resume only the already committed permit under the original save key.
+    ///
+    /// # Errors
+    /// Missing or unconfirmed material never authorizes a first host retirement.
+    pub fn reconcile_checkpoint_material_retirement(
+        &self,
+        saving_operation: &OperationKey,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        let current = self.snapshot()?;
+        let status = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(saving_operation))
+            .and_then(crate::checkpoint::Record::material_retirement)
+            .ok_or(PortError::NotFound)?;
+        let permit = &status.permit;
+        if status.evidence.is_some() {
+            return Ok(MaterialRetirementProgress::Settled);
+        }
+        let Some((authenticated, receipt)) = host.retire_material(permit)? else {
+            return Ok(MaterialRetirementProgress::Held);
+        };
+        if authenticated != permit.host || &receipt.retirement != permit {
+            return Err(PortError::Conflict);
+        }
+        self.confirm_checkpoint_material_retirement(&authenticated, &receipt)?;
+        Ok(MaterialRetirementProgress::Settled)
     }
 
     fn change_checkpoints<R>(

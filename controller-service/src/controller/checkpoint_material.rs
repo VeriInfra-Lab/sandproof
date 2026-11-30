@@ -1,10 +1,7 @@
 //! Private training checkpoint materials in the original host journal.
 mod files;
 mod ownership;
-pub use ownership::{
-    CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
-};
+pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 #[cfg(test)]
 mod tests;

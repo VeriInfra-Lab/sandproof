@@ -10,8 +10,8 @@ pub use evidence::{
 };
 use evidence::{matches_candidates, nonzero};
 pub use material::{
-    MaterialCutoff, MaterialKind, MaterialParent, MaterialRetirement, MaterialRetirementReceipt,
-    MaterialRetirementStatus,
+    CheckpointRetirementHost, MaterialCutoff, MaterialKind, MaterialParent, MaterialRetirement,
+    MaterialRetirementProgress, MaterialRetirementReceipt, MaterialRetirementStatus,
 };
 
 use sandproof_center_core::{CenterState, DecisionError};
@@ -323,6 +323,20 @@ impl CheckpointPlan {
 impl Record {
     pub(crate) const fn plan(&self) -> &CheckpointPlan {
         &self.plan
+    }
+
+    pub(crate) fn material_retirement(&self) -> Option<&MaterialRetirementStatus> {
+        self.retirement.as_ref()
+    }
+
+    fn adopted_bytes(&self) -> Option<u64> {
+        match self.progress {
+            Progress::Finished {
+                disposition: HostDisposition::Adopted { reserved_bytes, .. },
+                ..
+            } => Some(reserved_bytes),
+            _ => None,
+        }
     }
 
     fn saved(&self) -> Option<(Checkpoint, ContentDigest, ContentDigest)> {

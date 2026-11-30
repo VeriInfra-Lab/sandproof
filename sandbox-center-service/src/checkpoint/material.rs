@@ -2,11 +2,14 @@
 
 use super::{CheckpointLedger, Record, nonzero};
 use sandproof_center_core::DecisionError;
+pub use sandproof_controller_service::{
+    CheckpointMaterialCutoff as MaterialCutoff,
+    CheckpointMaterialRetired as MaterialRetirementReceipt,
+    CheckpointMaterialRetirement as MaterialRetirement,
+};
 use sandproof_protocol::{
-    TenantId,
-    checkpoint::CheckpointId,
-    internal::NodeIdentity,
-    lifecycle::{ContentDigest, OperationKey},
+    ResourceId, TenantId, checkpoint::CheckpointId, internal::NodeIdentity,
+    lifecycle::ContentDigest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,35 +31,29 @@ pub struct MaterialParent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MaterialCutoff {
-    Deleted { operation: OperationKey },
-    Expired { at_ms: u64 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MaterialRetirement {
-    pub saving_operation: OperationKey,
-    pub host: NodeIdentity,
-    pub checkpoint: CheckpointId,
-    pub manifest: ContentDigest,
-    pub adoption: ContentDigest,
-    pub cutoff: MaterialCutoff,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MaterialRetirementReceipt {
-    pub retirement: MaterialRetirement,
-    pub evidence: ContentDigest,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialRetirementStatus {
     pub permit: MaterialRetirement,
     pub evidence: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_bytes: Option<u64>,
+}
+
+/// The protected adapter dispatches only to the registered host in the
+/// permit. A receipt carries the independently authenticated responder.
+pub trait CheckpointRetirementHost {
+    /// # Errors
+    /// Transport, filesystem, and `SQLite` uncertainty leave the center permit open.
+    fn retire_material(
+        &self,
+        permit: &MaterialRetirement,
+    ) -> Result<Option<(NodeIdentity, MaterialRetirementReceipt)>, sandproof_api::PortError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialRetirementProgress {
+    Held,
+    Settled,
 }
 
 pub(super) fn valid_parents(parents: &[MaterialParent]) -> bool {
@@ -94,7 +91,7 @@ impl Record {
         Some(MaterialRetirement {
             saving_operation: self.plan.operation.clone(),
             host: self.plan.host.clone(),
-            checkpoint: checkpoint.checkpoint,
+            checkpoint: ResourceId::try_from(checkpoint.checkpoint.as_str()).ok()?,
             manifest,
             adoption,
             cutoff,
@@ -109,7 +106,20 @@ impl Record {
             };
             // A later logical deletion is refused while a retirement is open.
             self.retirement_permit(time).as_ref() == Some(&retirement.permit)
-                && retirement.evidence.is_none_or(nonzero)
+                && match (retirement.evidence, retirement.released_bytes) {
+                    (None, None) => true,
+                    (Some(evidence), Some(released_bytes)) => {
+                        self.adopted_bytes() == Some(released_bytes)
+                            && MaterialRetirementReceipt {
+                                retirement: retirement.permit.clone(),
+                                released_bytes,
+                            }
+                            .digest()
+                            .ok()
+                                == Some(evidence)
+                    }
+                    _ => false,
+                }
         })
     }
 }
@@ -152,6 +162,7 @@ impl CheckpointLedger {
         self.records[index].retirement = Some(MaterialRetirementStatus {
             permit: permit.clone(),
             evidence: None,
+            released_bytes: None,
         });
         Ok(permit)
     }
@@ -164,17 +175,21 @@ impl CheckpointLedger {
         let row = self
             .find_mut(&receipt.retirement.saving_operation)
             .ok_or(DecisionError::NotFound)?;
+        // The host releases the adopted byte count; Redis removes the
+        // original safety upper bound only after that exact fact commits.
+        if row.adopted_bytes() != Some(receipt.released_bytes) {
+            return Err(DecisionError::Conflict);
+        }
         let state = row.retirement.as_mut().ok_or(DecisionError::Conflict)?;
+        let evidence = receipt.digest().map_err(|_| DecisionError::Invalid)?;
         if &state.permit.host != authenticated
             || state.permit != receipt.retirement
-            || !nonzero(receipt.evidence)
-            || state
-                .evidence
-                .is_some_and(|original| original != receipt.evidence)
+            || state.evidence.is_some_and(|original| original != evidence)
         {
             return Err(DecisionError::Conflict);
         }
-        state.evidence = Some(receipt.evidence);
+        state.evidence = Some(evidence);
+        state.released_bytes = Some(receipt.released_bytes);
         Ok(())
     }
 }
