@@ -109,6 +109,40 @@ impl Record {
 }
 
 impl CheckpointLedger {
+    pub(crate) fn retirement_work(&self, now_ms: u64) -> Vec<(TenantId, CheckpointId)> {
+        self.records
+            .iter()
+            .filter_map(|row| {
+                let (saved, _, _) = row.saved()?;
+                let owner = &row.plan.operation.owner;
+                let checkpoint = &saved.checkpoint;
+                let eligible = match &row.retirement {
+                    Some(retirement) => retirement.evidence.is_none(),
+                    None => row.retirement_permit(now_ms).is_some_and(|permit| {
+                        !self.material_held(owner, checkpoint, permit.adoption)
+                    }),
+                };
+                eligible.then(|| (owner.clone(), checkpoint.clone()))
+            })
+            .collect()
+    }
+
+    fn material_held(
+        &self,
+        owner: &TenantId,
+        checkpoint: &CheckpointId,
+        adoption: ContentDigest,
+    ) -> bool {
+        self.find_checkpoint_reader(owner, checkpoint)
+            || self.records.iter().any(|child| {
+                child.plan.operation.owner == *owner
+                    && child.holds_parents()
+                    && child.plan.physical_parents.iter().any(|parent| {
+                        parent.checkpoint == *checkpoint && parent.adoption == adoption
+                    })
+            })
+    }
+
     pub(crate) fn begin_retirement(
         &mut self,
         owner: &TenantId,
@@ -132,15 +166,7 @@ impl CheckpointLedger {
         let permit = row
             .retirement_permit(now_ms)
             .ok_or(DecisionError::Conflict)?;
-        if self.find_checkpoint_reader(owner, checkpoint)
-            || self.records.iter().any(|child| {
-                child.plan.operation.owner == *owner
-                    && child.holds_parents()
-                    && child.plan.physical_parents.iter().any(|parent| {
-                        parent.checkpoint == *checkpoint && parent.adoption == permit.adoption
-                    })
-            })
-        {
+        if self.material_held(owner, checkpoint, permit.adoption) {
             return Err(DecisionError::Conflict);
         }
         self.records[index].retirement = Some(MaterialRetirementStatus {

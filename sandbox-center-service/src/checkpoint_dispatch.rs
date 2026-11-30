@@ -4,6 +4,7 @@ use crate::{
     CenterApplication, HostPort, TemplateProvider,
     business::SharedBusinessAuthority,
     checkpoint::{Allocation, CheckpointPlan, CheckpointReceipt, HostDisposition},
+    checkpoint::{CheckpointRetirementHost, MaterialRetirement, MaterialRetirementReceipt},
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
@@ -11,6 +12,7 @@ use sandproof_protocol::{
         Action,
         host::{SaveAdoption, SaveDispatch, SaveIntent},
     },
+    internal::NodeIdentity,
     lifecycle::{LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION},
 };
 
@@ -140,8 +142,21 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
     }
 }
 
+impl CheckpointRetirementHost for crate::RegisteredHosts {
+    fn retire_material(
+        &self,
+        permit: &MaterialRetirement,
+    ) -> Result<Option<(NodeIdentity, MaterialRetirementReceipt)>, PortError> {
+        let client = self.client(&permit.host)?;
+        self.runtime
+            .block_on(client.checkpoint_retirement(permit))
+            .map(|receipt| receipt.map(|receipt| (client.node_identity().clone(), receipt)))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+}
+
 impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::RegisteredHosts, T> {
-    /// Drive one save or historical fork from the bounded Redis ledger.
+    /// Drive one save, historical fork, or material retirement from Redis.
     ///
     /// # Errors
     /// Unknown work is left in the original ledger for observation.
@@ -166,15 +181,28 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::Regi
                 .clone();
             let saves = authority.unfinished_checkpoint_saves()?;
             let forks = authority.unfinished_historical_forks()?;
-            let count = saves.len() + forks.len();
+            let now = application.now()?;
+            let retirements = authority.checkpoint_material_retirement_work(now)?;
+            let fork_end = saves.len() + forks.len();
+            let count = fork_end + retirements.len();
             if count == 0 {
                 return Ok(());
             }
             let index = selected % count;
             if let Some(save) = saves.get(index) {
                 application.drive_checkpoint_save(save, &application.hosts)
-            } else {
+            } else if index < fork_end {
                 application.drive_historical_fork(&forks[index - saves.len()], &application.hosts)
+            } else {
+                let (owner, checkpoint) = &retirements[index - fork_end];
+                authority
+                    .drive_checkpoint_material_retirement(
+                        owner,
+                        checkpoint,
+                        now,
+                        &application.hosts,
+                    )
+                    .map(|_| ())
             }
         })
         .await

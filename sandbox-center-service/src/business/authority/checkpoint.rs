@@ -487,6 +487,21 @@ impl SharedBusinessAuthority {
         })
     }
 
+    /// List due cutoffs and already committed permits from the original ledger.
+    /// # Errors
+    /// Unknown Redis authority supplies no retirement work.
+    pub fn checkpoint_material_retirement_work(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(TenantId, CheckpointId)>, PortError> {
+        Ok(self
+            .snapshot()?
+            .metadata
+            .checkpoints
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.retirement_work(now_ms)))
+    }
+
     /// # Errors
     /// A published checkpoint with new or existing readers, a physical child,
     /// or an unconfirmed authority view cannot permit host retirement.
