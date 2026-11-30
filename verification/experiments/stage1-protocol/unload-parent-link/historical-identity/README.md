@@ -32,8 +32,16 @@ flock "$proof_lock" python3 "$component/check.py" --variant same-operation \
   --output "$run/same-operation" --tools "$aeneas_root" --packages "$lake_packages" --lean-mcp "$lean_mcp"
 ```
 
+### 错误版的生成位置
+
+错误版在真实 Pause 守卫后插入一行操作号比较。原 Aeneas 输出中的账本闭包位置从第 56 行移到第 57 行，历史读取器的结束位置从第 59 行移到第 60 行。检查器逐字节比较正常生成体，只允许错误版的类型文件出现这处闭包位置移动。函数文件还须保留读者签名和相邻全部声明，并在该读者体内出现比较两个操作号后提前返回空值的分支。源映射须指回本次抽取的本地 Rust 闭包及透明函数。
+
+Lean 直接读取各自真实生成的类型和函数文件。`HistoricalWrong.distinct_refused` 对任意 World、同一组两个不同操作号的输入证明错误读者返回空值。`HistoricalWrong.wrong` 再用原有的具体 World、计划和激活见证排除同一个 `SuccessContract`。两版形式入口及 ning 的原生探针沿用上文。
+
 ## 交给 ning 和主控
 
 主控按 #1156、#1157、#1158、#1159、#1160、本包的顺序应用组件内的登记候选。补丁给原 `stage1-unload-parent-transaction` 增加 `historical-identity-correct` 和 `historical-identity-same-operation`。ning 复用统一原生归档和 Cargo 目标，运行正常、错误、恢复三版同一个 Rust 测试。该测试在重开的真实 SQLite journal 中核对 Pause 号与来源号、恢复身份及读取工作，再逐项改变九个原生条件。错误版须编译成功并在同一身份断言处失败；恢复版须再次返回原工作。公共登记、普通与实机验收由 ning 在组合提交上取证。
 
 本切片当前的开发实测范围与仍待执行的验收项见 PR 正文。复核时保留各版原始回执和失败记录。
+
+后续组合已接入 #1168 的登记候选时，主控再应用[历史身份检查器登记修订](capture-registration.patch)。

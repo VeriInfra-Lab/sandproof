@@ -1,0 +1,27 @@
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -1556,12 +1556,12 @@
+ 0e2b32567e37adcc448632d5f9e72b4ee4c669b4e92cf7ab1f94320ae4c92d1f  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalTotal.lean.in
+ 1356db55f4bdaaf9411038ee860face6860dc9b6e30fa4d6cbb79add774c3494  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalWitness.lean.in
+ 2b39cb3460028bf11e2e169e2291c315b78f6143a0c82619928bd615c9becf89  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/HistoricalWrong.lean.in
+-186543e4d41321a5497afe27fdc9d012a650a748cff663914d36e24cc91d10c8  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/capture.py
++8ed5669ca0319882dfd5ba09bc8cdd205875079b7f8a7a293d641c231f933bab  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/capture.py
+ 96c3d707f5d39a7282bd8cf9dc1b27a76af47e8cb2a07b6e3bf9716b49ada844  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/check.py
+ d344d1540d57d6511497e25b86dce1c6bc0880831904be2fabe1c0ee64ab4824  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/native-test.rs.in
+ 9a99bfa8d37aa832dc8e941f9da10f3085e381495ea8f96aac36c87fefdb3865  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/native.py
+ 864f7c64c6b977b07cd8d26180ef24ec27f4010824817e73e17d81b5858afb1e  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/preparation.py
+-83efe5ad81b2e10bbf19cb5db44561e58390fdaa0850923f49866be6e5987a58  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/test_inputs.py
++cc60f00680a51a41a39fd09b4022dc5dc532aec6504a5d9a18916c240c2e18b4  verification/experiments/stage1-protocol/unload-parent-link/historical-identity/test_inputs.py
+ 5053c36055f19c0204d2c333e8d542a44df01d0ac3bcc2d0ec9ea8381dc013cf  verification/experiments/stage1-protocol/unload-parent-link/continued-source-sql/HistorySqlCase.lean.in
+ 4111bfdf03645d531125c458b861ff882763a95cef05bdb0fe2a960a23cae010  verification/experiments/stage1-protocol/unload-parent-link/continued-source-sql/HistorySqlConnection.lean.in
+ a504b155e027624ba743595daaab94bbb102bed1086f213ff36220e59652221b  verification/experiments/stage1-protocol/unload-parent-link/continued-source-sql/HistorySqlParent.lean.in
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2829,3 +2829,7 @@
+ ### #635 · 恢复 Unload 的 Full 和沙箱策略
+
+ 从已解码的同一 World 与首条匹配行出发，取键成功保证能在该行读到完整 Full。实际结束回执比较通过后，从恢复 World 的首条同键沙箱读取两种策略；缺沙箱则在这些调用的组合中返回 CorruptStore。真实构造器满足同一份完整问题合同，交换两份绑定的真实错误构造器被该合同排除。表示关系、原生构造计数及外层 work 的控制流缺口见[定理与验收](../verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/README.md)。
++
++### #635 · 历史 Pause 操作号错误版
++
++原始两套 Charon/Aeneas 文件对应正常代码及多要求一次操作号相等的真实 Rust。类型文件中的闭包源位置随插入行后移，函数变化限定在真实历史读者。相异操作号的同一组输入在错误生成体上得到空值，既有有值见证驳回同一个成功合同。见[生成位置与证明入口](../verification/experiments/stage1-protocol/unload-parent-link/historical-identity/README.md)。正常版包含继承的 SQLite 绑定名称诊断，全闭包验收与 ning 签收单列。

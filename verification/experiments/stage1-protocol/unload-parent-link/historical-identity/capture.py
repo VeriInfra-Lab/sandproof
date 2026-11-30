@@ -46,10 +46,75 @@ def admit(ir, target, rust):
             raise ValueError('unexpected history entry signature: ' + name)
 
 
-def check_generated(variant, hashes, normal):
-    if (variant not in ('correct', 'same-operation') or set(hashes) != {'Types.lean', 'Funs.lean'}
-            or hashes['Types.lean'] != normal['Types.lean'] or (hashes == normal) != (variant == 'correct')):
-        raise ValueError('unexpected historical-identity generated variant')
+CLOSURE_SPAN = b"    Source: '" + str(SOURCE).encode() + b"', lines 56:25-56:53 -/"
+READER_SPAN = b"    Source: '" + str(SOURCE).encode() + b"', lines 18:0-59:1 -/"
+DECL = b'\ndef\n  controller.lifecycle_inbox.source_work.full.continuation.historical_identity\n'
+ID_GUARD = ('              let b4 ←\n'
+            '                core.cmp.PartialEq.ne.trait_default\n'
+            '                  sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId\n'
+            '                  val.id «local».operation\n'
+            '              if b4\n'
+            '              then ok none\n'
+            '              else\n').encode()
+
+
+def shifted(data, span, old, new, count):
+    if data.count(span) != count:
+        raise ValueError('different original source position for historical_identity')
+    return data.replace(span, span.replace(old, new))
+
+
+def split_reader(data):
+    if data.count(DECL) != 1:
+        raise ValueError('expected the unique historical_identity declaration')
+    prefix, decl = data.split(DECL)
+    signature, start, rest = decl.partition(b'  := do\n')
+    body, stop, tail = rest.partition(b'\n\n/-- ')
+    if not start or not stop:
+        raise ValueError('incomplete generated history declaration')
+    return prefix + DECL + signature + start, body, stop + tail
+
+
+def check_generated(variant, files, normal):
+    if set(files) != {'Types.lean', 'Funs.lean'} or set(files) != set(normal):
+        raise ValueError('expected both generated historical-identity files')
+    if variant == 'correct':
+        if files != normal:
+            raise ValueError('different original historical-identity extraction')
+        return
+    if variant != 'same-operation':
+        raise ValueError('unknown historical-identity variant')
+    # The Rust mutation inserts one guard line before the ledger closure.
+    # Compare without modifying either generated input used by Lean.
+    def moved_closure(data, count):
+        return shifted(data, CLOSURE_SPAN, b'56:25-56:53', b'57:25-57:53', count)
+
+    if files['Types.lean'] != moved_closure(normal['Types.lean'], 1):
+        raise ValueError('changed generated types beyond the single ledger closure span')
+    before, correct, after = split_reader(normal['Funs.lean'])
+    prefix, wrong, suffix = split_reader(files['Funs.lean'])
+    moved = shifted(moved_closure(before, 2), READER_SPAN, b'-59:1', b'-60:1', 1)
+    if (prefix != moved or suffix != after or ID_GUARD in correct or wrong.count(ID_GUARD) != 1):
+        raise ValueError('expected only the guarded reader body and its associated source spans')
+
+
+def check_locations(mapping, rust, variant):
+    offset = int(variant == 'same-operation')
+    entries = [('types', READER+'::{closure}', 'Types.lean', 56+offset, 56+offset),
+               ('functions', READER, 'Funs.lean', 18, 59+offset)]
+    lean_reader = 'SandproofSourceOriginRust.' + READER.split('::', 1)[1].replace('::', '.')
+    for group, symbol, file, begin, end in entries:
+        entries_for_symbol = [row for row in mapping[group] if row['rust_name'] == symbol]
+        if len(entries_for_symbol) != 1:
+            raise ValueError('missing or duplicated historical identity mapping: ' + symbol)
+        row = entries_for_symbol[0]
+        if (row['source'] != dict(file=str(SOURCE), begin_line=begin, end_line=end)
+                or row['lean_file'] != LIB+'/'+file or not row['is_local']
+                or row['lean_name'] != lean_reader + ('.closure' if group == 'types' else '')
+                or (group == 'functions' and row['is_opaque'])):
+            raise ValueError('unexpected historical identity mapping: ' + symbol)
+    if rust.splitlines()[55+offset][25:53] != b'|r| r.operation == operation':
+        raise ValueError('the shifted closure must compare the complete recorded operation')
 
 
 def capture(variant, output, tools, record):
@@ -105,8 +170,12 @@ def capture(variant, output, tools, record):
         raise ValueError('IR changed during Aeneas replay')
     for name, checksum in expected.items():
         sources.checked(source/name, checksum)
-    hashes = {name: digest(generated/LIB/name) for name in ('Types.lean', 'Funs.lean')}
-    normal = inventory['generated']['correct']
-    check_generated(variant, hashes, normal)
+    reference = ROOT/'verification/aeneas/stage1-protocol/source-origin/correct'/LIB
+    normal = {name: sources.checked(reference/name, checksum)
+              for name, checksum in inventory['generated']['correct'].items()}
+    files = {name: (generated/LIB/name).read_bytes() for name in normal}
+    check_locations(json.loads((generated/'translation.json').read_bytes()), rust, variant)
+    check_generated(variant, files, normal)
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     record.update(head=head, rust=expected[str(SOURCE)], ir=ir_digest, generated=hashes)
-    return {f'{LIB}/{name}': sources.checked(generated/LIB/name, checksum) for name, checksum in hashes.items()}
+    return {f'{LIB}/{name}': data for name, data in files.items()}
