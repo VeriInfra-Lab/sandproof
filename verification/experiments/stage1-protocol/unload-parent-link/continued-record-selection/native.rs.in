@@ -1,0 +1,90 @@
+#[test]
+fn proof_continued_reader_visits_the_first_matching_source_work_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let (mut journal, resume) = material_quota::resumed_with_scene_budget(&path);
+    let failed = material_quota::next_unload(&resume, 2);
+    let previous = material_quota::continue_explicit_no_request(&mut journal, &failed);
+    let request = material_quota::next_unload(&failed, 3);
+    journal
+        .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let active = journal.active_host_epoch.clone();
+    let tx = super::super::WorldTransaction::begin(
+        &mut journal.journal.connection,
+        &journal.committed_world,
+    )
+    .unwrap();
+    let world = tx.world();
+    let inbox = super::super::codec::load(&tx).unwrap().unwrap();
+    let sources = codec::load(&tx).unwrap().unwrap();
+    let (s, e) = inbox.find(&request).unwrap().unwrap();
+    let state = inbox.state(s, e);
+    assert!(
+        state.current
+            && !state.terminal
+            && inbox.sessions[s].entries[e].unload_resolution.is_none()
+    );
+    let local = state.local.unwrap();
+    assert_eq!(active, inbox.host_epoch_observation);
+    assert!(active.is_some());
+    let origin = &inbox.sessions[s].current_execution_origin().unwrap().intent;
+    assert_eq!(origin, &resume);
+    let view = super::super::readiness::snapshot::base_snapshot(
+        &tx,
+        &journal.namespace,
+        &world,
+        origin,
+        &inbox.config.context(),
+    )
+    .unwrap()
+    .view;
+    let native = view.native.unwrap();
+    assert!(!native.has_completed_original_execution(local));
+    assert_ne!(native.current_operation.unwrap().id, local.operation);
+
+    let pause = native.current_operation.unwrap().id;
+    let mut selected = sources.clone();
+    selected
+        .records
+        .retain(|r| r.source_sandbox() == local.sandbox && r.capture_operation() == Some(pause));
+    assert_eq!(selected.records.len(), 1);
+    assert_ne!(pause, local.operation);
+    tx.execute_batch("SAVEPOINT one_capture").unwrap();
+    let (empty_bytes, empty_sha): (Vec<u8>, Vec<u8>) = tx.query_row(
+        "SELECT state_json,sha256 FROM controller_source_work_records WHERE work_key IS NULL ORDER BY id LIMIT 1",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let keep = selected.records[0].work.requirement.work_binding.as_bytes();
+    tx.execute("UPDATE controller_source_work_records SET state_json=?1,sha256=?2,work_key=NULL WHERE work_key<>?3",
+        rusqlite::params![empty_bytes, empty_sha, keep.as_slice()]).unwrap();
+    let loaded = codec::load(&tx).unwrap().unwrap();
+    assert_eq!(loaded.records, selected.records);
+    let read =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native);
+    let (outcome, work) = match read {
+        Ok(Some((work, _, _))) => ("work", Some(work.identity())),
+        Ok(None) => ("absent", None),
+        Err(JournalError::CorruptStore) => ("CorruptStore", None),
+        Err(_) => ("other error", None),
+    };
+    assert_eq!(
+        (outcome, work),
+        ("work", Some(previous.identity())),
+        "the continued reader must visit the first source-work record"
+    );
+    selected.records.clear();
+    assert_eq!(tx.execute("UPDATE controller_source_work_records SET state_json=?1,sha256=?2,work_key=NULL WHERE work_key IS NOT NULL",
+        rusqlite::params![empty_bytes, empty_sha]).unwrap(), 1);
+    assert!(codec::load(&tx).unwrap().unwrap().records.is_empty());
+    assert!(matches!(
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native),
+        Err(JournalError::CorruptStore)
+    ));
+    tx.execute_batch("ROLLBACK TO one_capture; RELEASE one_capture")
+        .unwrap();
+    assert_eq!(codec::load(&tx).unwrap().unwrap().records, sources.records);
+}

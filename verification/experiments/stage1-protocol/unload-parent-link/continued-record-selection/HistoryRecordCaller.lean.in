@@ -1,0 +1,71 @@
+import HistoryRecordContract
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect
+open controller.lifecycle_inbox.source_work full.continuation
+
+variable [Representations] [Operations]
+
+theorem exhausted_reader {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+    (b : controller.internal_inbox.model.InternalLocalBinding) (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot)
+    (id : Identity) (s : Sources)
+    (history : historical_identity world b v = .ok (some id))
+    (loaded : codec.load conn = .ok (.Ok (some s)))
+    (miss : ∀ (i : Usize) (_ : i.val < s.records.val.length),
+      ∃ row, s.records.val[i.val]? = some row ∧ keyMatches id row = .ok false) :
+    ready_records host serde conn world ns b v = .ok (.Err .CorruptStore) := by
+  let last := alloc.vec.Vec.len s.records
+  have size : last.val = s.records.val.length := rfl
+  have exhausted := first_index id s 0#usize last (by scalar_tac) (by omega)
+      (fun i _ h => miss i (by omega)) (fun h => False.elim (by omega))
+  have absent : core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row)
+      (alloc.vec.Vec.deref s.records) last = .ok none := by
+    simp [core.slice.Slice.get, core.slice.index.Usize.get,
+      alloc.vec.Vec.deref, last]
+  simp [ready_records, history, loaded, exhausted, selected, absent, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect.exhausted_reader
+
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordContract
+open RecordSelect
+open controller.lifecycle_inbox.source_work full.continuation
+
+theorem first_work_error (base : Representations) (ops : @Operations (reps (recordReps base))) :
+    FirstWorkError base ops := by
+  letI : Representations := reps (recordReps base)
+  letI : Operations := RecordKey.install base ops
+  intro E host serde conn world ns b v id s row error hist loaded found same failed
+  obtain ⟨stop, idx, loop⟩ := RecordKey.first_matching_fields base ops id s
+  have read : core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row)
+      (alloc.vec.Vec.deref s.records) stop = .ok (some row) := by
+    simp [core.slice.Slice.get, core.slice.index.Usize.get, alloc.vec.Vec.deref, idx, found]
+  simp [ready_records, hist, loaded, loop, selected, read, core.option.Option.ok_or,
+    core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, same, failed,
+    core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+theorem no_matching_fields (base : Representations) (ops : @Operations (reps (recordReps base))) :
+    letI : Representations := reps (recordReps base)
+    letI : Operations := RecordKey.install base ops
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot)
+      (id : Identity) (s : Sources),
+      historical_identity world b v = .ok (some id) → codec.load conn = .ok (.Ok (some s)) →
+      (∀ row ∈ s.records.val, RecordKey.matchesKey base id row = false) →
+      ready_records host serde conn world ns b v = .ok (.Err .CorruptStore) := by
+  letI : Representations := reps (recordReps base)
+  letI : Operations := RecordKey.install base ops
+  intro E host serde conn world ns b v id s hist loaded miss
+  apply exhausted_reader host serde conn world ns b v id s hist loaded
+  intro i h
+  refine ⟨s.records.val[i.val], List.getElem?_eq_getElem h, ?_⟩
+  rw [RecordKey.compares_fields base ops, miss _ (List.getElem_mem h)]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordContract
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordContract.first_work_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordContract.no_matching_fields
