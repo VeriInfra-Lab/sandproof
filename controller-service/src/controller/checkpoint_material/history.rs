@@ -199,14 +199,13 @@ impl ControllerJournal {
             }
             if forget_material(&tx, root, retirement, &operation)?
                 || tx.execute(
-                    "DELETE FROM host_checkpoint_material_failed WHERE operation=?1
+                    "DELETE FROM host_checkpoint_material_failed WHERE operation=?1 AND plan IS NOT NULL
                      AND (NOT EXISTS(SELECT 1 FROM host_checkpoint_capture WHERE operation=?1)
                           OR EXISTS(SELECT 1 FROM host_checkpoint_capture_release WHERE operation=?1))",
                     [&operation],
                 )? == 1
             {
                 tx.execute("DELETE FROM host_checkpoint_capture_release WHERE operation=?1", [&operation])?;
-                tx.execute("DELETE FROM host_checkpoint_capture_failed_manifest WHERE operation=?1", [&operation])?;
                 tx.execute(
                     "DELETE FROM host_checkpoint_capture WHERE operation=?1",
                     [&operation],

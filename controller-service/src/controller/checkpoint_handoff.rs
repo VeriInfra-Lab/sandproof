@@ -65,7 +65,7 @@ impl ControllerJournal {
     }
 }
 
-fn verify_save_plan(
+pub(super) fn verify_save_plan(
     intent: &SaveIntent,
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<(), JournalError> {
@@ -105,7 +105,7 @@ fn verify_save_plan(
     Ok(())
 }
 
-fn physical_parents(
+pub(super) fn physical_parents(
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<Vec<MaterialParent>, JournalError> {
     plan.physical_parents
