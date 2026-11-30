@@ -76,7 +76,7 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
         }
     }
 }
-fn branch_lifecycle_error(error: JournalError) -> ApplicationError {
+fn branch_lifecycle_error(error: &JournalError) -> ApplicationError {
     match error {
         JournalError::Conflict => ApplicationError::Conflict,
         JournalError::MaintenanceCapacity => ApplicationError::QuotaExceeded,
@@ -100,14 +100,14 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         self.execute_blocking(work, move |app| {
             let intent = roster.unload();
             app.record_frozen_branch_unload(&roster, &context)
-                .map_err(branch_lifecycle_error)?;
+                .map_err(|error| branch_lifecycle_error(&error))?;
             app.advance_recorded_frozen_lifecycle_unload(
                 intent,
                 &intent.request.binding.node,
                 &roster,
             )?;
             app.observe_branch_freeze_receipt(intent, &context)
-                .map_err(branch_lifecycle_error)
+                .map_err(|error| branch_lifecycle_error(&error))
         })
         .await
     }
@@ -127,14 +127,14 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         let work = self.work_permit(false)?;
         self.execute_blocking(work, move |app| {
             app.record_lifecycle_intent(&permit.resume, &context)
-                .map_err(branch_lifecycle_error)?;
+                .map_err(|error| branch_lifecycle_error(&error))?;
             app.advance_recorded_branch_resume(
                 &permit,
                 &permit.resume.request.binding.node,
                 compute,
             )?;
             app.observe_branch_resume_receipt(&permit, &context)
-                .map_err(branch_lifecycle_error)
+                .map_err(|error| branch_lifecycle_error(&error))
         })
         .await
     }

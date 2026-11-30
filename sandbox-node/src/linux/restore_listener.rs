@@ -170,7 +170,7 @@ impl ListenerBinding {
                     && listener_pid_namespace == pid_namespace
                     && listener_cgroup_inode == cgroup_inode =>
                 {
-                    result.retained.push(digest)
+                    result.retained.push(digest);
                 }
                 MemberProof::Discard {
                     processes_gone: true,
