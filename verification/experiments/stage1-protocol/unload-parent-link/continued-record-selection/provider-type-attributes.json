@@ -1,0 +1,56 @@
+{
+  "original_sha256": "72b4acb9d200537f4de9161d9eb86b5069efd32a6109337b8a37a866a0d92832",
+  "isolated_sha256": "409b6efc62674f91fc9b6e48e4495b35fb62cc3f1a52d11afd2af5fc6a4963a6",
+  "edits": [
+    {
+      "offset": 5952,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::Phase\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::Phase\"]\n"
+    },
+    {
+      "offset": 7790,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::Protocol\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::Protocol\"]\n"
+    },
+    {
+      "offset": 8994,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::model::NetworkPolicy\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::model::NetworkPolicy\"]\n"
+    },
+    {
+      "offset": 9706,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::FailureKind\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::FailureKind\"]\n"
+    },
+    {
+      "offset": 10415,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::model::OperationKind\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::model::OperationKind\"]\n"
+    },
+    {
+      "offset": 10987,
+      "before": "@[discriminant isize, rust_type\n  \"sandbox_controller_core::model::OperationStatus\"]\n",
+      "after": "@[rust_type\n  \"sandbox_controller_core::model::OperationStatus\"]\n"
+    },
+    {
+      "offset": 12221,
+      "before": "@[discriminant isize, rust_type \"sandbox_controller_core::model::Command\"]\n",
+      "after": "@[rust_type \"sandbox_controller_core::model::Command\"]\n"
+    },
+    {
+      "offset": 20053,
+      "before": "@[discriminant isize, rust_type \"sandproof_protocol::ResourceKind\"]\n",
+      "after": "@[rust_type \"sandproof_protocol::ResourceKind\"]\n"
+    },
+    {
+      "offset": 24037,
+      "before": "@[discriminant isize, rust_type\n  \"sandproof_protocol::lifecycle::request::LifecycleOperation\"]\n",
+      "after": "@[rust_type\n  \"sandproof_protocol::lifecycle::request::LifecycleOperation\"]\n"
+    },
+    {
+      "offset": 25329,
+      "before": "@[discriminant isize, rust_type\n  \"sandproof_protocol::lifecycle::identity::ExpectedSession\"]\n",
+      "after": "@[rust_type\n  \"sandproof_protocol::lifecycle::identity::ExpectedSession\"]\n"
+    }
+  ]
+}

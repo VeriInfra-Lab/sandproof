@@ -1,0 +1,33 @@
+import HistoryRecordSelect
+import SourceSavedQuestionProof
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.UnloadHistory
+
+/-- The continued-reader extraction leaves the capture payload abstract. Give it the
+same generated Rust capture type used by the saved-question projection. -/
+@[reducible] def recordReps (base : SandproofUnloadContinuedReady.Representations) :=
+  {base with controller_lifecycle_inbox_source_work_full_CaptureWork :=
+    SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.full.CaptureWork}
+
+namespace RecordKeyActual
+/-- Select the caller's representation while elaborating the unmodified Rust declaration. -/
+class Context where
+  base : SandproofUnloadContinuedReady.Representations
+
+variable [ctx : Context]
+local instance : SandproofUnloadContinuedReady.Representations :=
+  reps (recordReps ctx.base)
+local notation "controller.lifecycle_inbox.source_work.SourceWorkRecord" =>
+  @SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.SourceWorkRecord (reps (recordReps ctx.base))
+local notation "sandbox_controller_core.model.OperationKey" =>
+  SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey
+open SourceSavedQuestionActual
+
+-- INSERT GENERATED full.key
+
+def key (base : SandproofUnloadContinuedReady.Representations) :=
+  @controller.lifecycle_inbox.source_work.full.key ⟨base⟩
+
+end RecordKeyActual
+end SandboxModel.Stage1Protocol.UnloadHistory

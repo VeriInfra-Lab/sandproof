@@ -1,0 +1,128 @@
+import PendingContinued
+import SandboxModel.Lifecycle.Protocol.SourceOrigin.WitnessSupport
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect
+open controller.lifecycle_inbox.source_work
+open full.continuation
+
+variable [Representations] [Operations]
+abbrev Identity := sandbox_controller_core.capture.continuation.OriginalContinueIdentity
+abbrev Sources := codec.Sources
+abbrev Row := SourceWorkRecord
+
+/-- The key and comparer are the original ports on this generated view. -/
+def keyMatches (id : Identity) (row : Row) : Result Bool := do
+  let key ← full.key row
+  core.option.Option.Insts.CoreCmpPartialEqOption.eq
+    sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey key (some id.key)
+
+def selected (id : Identity) (s : Sources) (atIndex : Usize) :=
+  (id, s.config, s.node, s.max_sessions, s.records, atIndex)
+
+theorem step_end (id : Identity) (s : Sources) (i : Usize) (h : s.records.val.length ≤ i.val) :
+    ready_records_loop.body id s i = .ok (.done (selected id s i)) := by
+  have outside : ¬ i < alloc.vec.Vec.len s.records := by scalar_tac
+  simp [ready_records_loop.body, outside, selected]
+
+theorem step_hit (id : Identity) (s : Sources) (i : Usize) (h : i.val < s.records.val.length)
+    (row : Row) (look : s.records.val[i.val]? = some row) (hit : keyMatches id row = .ok true) :
+    ready_records_loop.body id s i = .ok (.done (selected id s i)) := by
+  have inside : i < alloc.vec.Vec.len s.records := by scalar_tac
+  have indexed : alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Row) s.records i =
+      .ok row := by
+    rw [SourceOrigin.readAt_actual]
+    simp [SourceOrigin.readAt, look]
+  unfold ready_records_loop.body
+  simp only [inside, if_true, indexed, bind_tc_ok]
+  rw [← bind_assoc_eq]
+  change (do let b ← keyMatches id row; _) = _
+  rw [hit]
+  simp [selected]
+
+theorem step_miss (id : Identity) (s : Sources) (i next : Usize) (h : i.val < s.records.val.length)
+    (succ : next.val = i.val + 1) (row : Row) (look : s.records.val[i.val]? = some row) (miss : keyMatches id row = .ok false) :
+    ready_records_loop.body id s i = .ok (.cont next) := by
+  have inside : i < alloc.vec.Vec.len s.records := by scalar_tac
+  have indexed : alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Row) s.records i =
+      .ok row := by
+    rw [SourceOrigin.readAt_actual]
+    simp [SourceOrigin.readAt, look]
+  obtain ⟨v, returned, value⟩ := (WP.spec_equiv_exists _ _).mp
+    (Usize.add_bv_spec (x := i) (y := 1#usize) (by scalar_tac))
+  have same : v = next := by scalar_tac
+  unfold ready_records_loop.body
+  simp only [inside, if_true, indexed, bind_tc_ok]
+  rw [← bind_assoc_eq]
+  change (do let b ← keyMatches id row; _) = _
+  rw [miss]
+  simp [returned, same]
+
+
+/-- Stop at the first matching row, or at the exact vector length after exhausting
+all rows. Every earlier comparison is the invocation from the generated body. -/
+theorem first_index (id : Identity) (s : Sources) (start stop : Usize)
+    (ordered : start.val ≤ stop.val) (bounded : stop.val ≤ s.records.val.length)
+    (before : ∀ (i : Usize) (_ : start.val ≤ i.val) (_ : i.val < stop.val),
+      ∃ row, s.records.val[i.val]? = some row ∧ keyMatches id row = .ok false)
+    (atStop : stop.val < s.records.val.length → ∃ row, s.records.val[stop.val]? = some row ∧ keyMatches id row = .ok true) :
+    ready_records_loop id s start = .ok (selected id s stop) := by
+  by_cases same : start.val = stop.val
+  · have e : start = stop := by scalar_tac
+    subst start
+    unfold ready_records_loop
+    conv_lhs => rw [loop]
+    by_cases h : stop.val < s.records.val.length
+    · obtain ⟨row, look, hit⟩ := atStop h
+      rw [step_hit id s stop h row look hit]
+      simp only [bind_ok]
+    · rw [step_end id s stop (by omega)]
+      simp only [bind_ok]
+  · have earlier : start.val < stop.val := by omega
+    let next := Usize.ofNatCore (start.val + 1) (by scalar_tac)
+    have succ : next.val = start.val + 1 := rfl
+    have later := first_index id s next stop (by omega) bounded
+      (fun i lower h => before i (by omega) h) atStop
+    unfold ready_records_loop
+    conv_lhs => rw [loop]
+    obtain ⟨row, look, miss⟩ := before start (by omega) earlier
+    rw [step_miss id s start next (by omega) succ row look miss]
+    simp only [bind_ok]
+    exact later
+termination_by stop.val - start.val
+decreasing_by
+  change stop.val - (start.val + 1) < stop.val - start.val
+  omega
+
+@[reducible] def withKeyEquality (base : Representations) (ops : @Operations (reps base)) :
+    @Operations (reps base) := by
+  letI : Representations := reps base
+  exact {ops with equalOperationKey :=
+    SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq}
+
+omit [Representations] [Operations] in
+theorem reads_full_key (base : Representations) (ops : @Operations (reps base)) :
+    letI : Representations := reps base
+    letI : Operations := withKeyEquality base ops
+    ∀ (id : Identity) (row : Row) (key : Option SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey),
+      full.key row = .ok key → keyMatches id row = .ok (decide (key = some id.key)) := by
+  letI : Representations := reps base
+  letI : Operations := withKeyEquality base ops
+  intro id row key observed
+  unfold keyMatches
+  rw [observed]
+  cases key with
+  | none => simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+  | some k =>
+    simp only [bind_tc_ok, core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+    change SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq k id.key = _
+    simpa using SourceOrigin.WitnessSupport.native_key_eq k id.key
+
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect.step_end
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect.step_hit
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect.step_miss
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect.first_index
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordSelect.reads_full_key

@@ -1,0 +1,99 @@
+import RecordKeyActual
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordKey
+open RecordSelect
+open controller.lifecycle_inbox.source_work
+
+abbrev OriginKey := SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey
+abbrev ProviderKey := SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationKey
+
+def fromProvider (key : ProviderKey) : OriginKey := ⟨key.sandbox, key.operation⟩
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+local notation "WiredRow" => @SourceWorkRecord R
+local notation "WiredIdentity" => @Identity R
+
+def fields (row : WiredRow) : Option OriginKey :=
+  letI : Representations := R
+  row.capture.map (fun c => ⟨row.work.anchor.local.sandbox, c.operation⟩)
+
+theorem projection (row : WiredRow) :
+    RecordKeyActual.key base row = .ok (fields base row) := by
+  letI : Representations := R
+  unfold RecordKeyActual.key RecordKeyActual.controller.lifecycle_inbox.source_work.full.key fields
+  cases h : row.capture <;>
+    simp [SourceSavedQuestionActual.core.option.Option.as_ref, SourceRetireLibrary.optionRef,
+      SourceSavedQuestionActual.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+      SourceSavedQuestionActual.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+
+/-- The two generated row types agree on precisely the inputs read by Rust full::key. -/
+theorem agrees_with_saved_question :
+    letI : Representations := R
+    ∀ (row : Row) (src : SourceSavedQuestionModel.Record),
+      row.work.anchor.local.sandbox = src.work.anchor.local.sandbox →
+      row.capture.map (·.operation) = src.capture.map (·.operation) →
+      RecordKeyActual.key base row =
+        (do let key ← SourceSavedQuestionActual.controller.lifecycle_inbox.source_work.full.key src
+            .ok (key.map fromProvider)) := by
+  letI : Representations := R
+  intro row src sandbox capture
+  rw [projection, SourceSavedQuestionProof.key_refines]
+  simp only [bind_tc_ok, fields, Option.map_map, fromProvider, Function.comp_def, sandbox]
+  cases a : row.capture <;> cases b : src.capture <;>
+    simp_all [Option.map]
+
+@[reducible] def install (ops : @Operations R) : @Operations R :=
+  letI : Representations := R
+  RecordSelect.withKeyEquality (recordReps base)
+    {ops with retainedKey := RecordKeyActual.key base}
+
+def matchesKey (id : WiredIdentity) (row : WiredRow) : Bool :=
+  letI : Representations := R
+  decide (fields base row = some id.key)
+
+theorem compares_fields (ops : @Operations R) :
+    letI : Representations := R
+    letI : Operations := install base ops
+    ∀ (id : Identity) (row : Row), keyMatches id row = .ok (matchesKey base id row) := by
+  letI : Representations := R
+  let original : Operations := {ops with retainedKey := RecordKeyActual.key base}
+  letI : Operations := install base ops
+  intro id row
+  exact reads_full_key (recordReps base) original id row (fields base row) (projection base row)
+
+theorem first_matching_fields (ops : @Operations R) :
+    letI : Representations := R
+    letI : Operations := install base ops
+    ∀ (id : Identity) (s : Sources), ∃ stop : Usize,
+      stop.val = s.records.val.findIdx (matchesKey base id) ∧
+      full.continuation.ready_records_loop id s 0#usize = .ok (selected id s stop) := by
+  letI : Representations := R
+  letI : Operations := install base ops
+  intro id s
+  let rows := s.records.val
+  let test := matchesKey base id
+  have bound : rows.findIdx test ≤ rows.length := List.findIdx_le_length
+  have len : rows.length = (alloc.vec.Vec.len s.records).val := rfl
+  let stop := Usize.ofNatCore (rows.findIdx test) (by scalar_tac)
+  have value : stop.val = rows.findIdx test := rfl
+  refine ⟨stop, value, first_index id s 0#usize stop (by scalar_tac) bound ?_ ?_⟩
+  · intro i _ hi
+    have before : i.val < rows.findIdx test := by omega
+    have h : i.val < rows.length := by omega
+    refine ⟨rows[i.val], List.getElem?_eq_getElem h, ?_⟩
+    rw [compares_fields base ops]
+    exact congrArg Result.ok (List.not_of_lt_findIdx before)
+  · intro h
+    have inside : rows.findIdx test < rows.length := h
+    refine ⟨rows[stop.val], List.getElem?_eq_getElem h, ?_⟩
+    rw [compares_fields base ops]
+    exact congrArg Result.ok (List.findIdx_getElem (w := inside))
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordKey
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordKey.projection
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordKey.agrees_with_saved_question
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordKey.compares_fields
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordKey.first_matching_fields

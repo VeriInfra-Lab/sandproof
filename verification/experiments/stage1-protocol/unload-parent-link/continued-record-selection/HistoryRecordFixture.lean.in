@@ -1,0 +1,60 @@
+import HistoryRecordContract
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordFixture
+open RecordSelect
+open controller.lifecycle_inbox.source_work full.continuation
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+abbrev Capture := SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.full.CaptureWork
+
+def retained (row : @Row R) (c : Capture) : @Row R :=
+  letI : Representations := R
+  {row with capture := some c}
+
+def identity (row : @Row R) (c : Capture) (id : @Identity R) : @Identity R :=
+  letI : Representations := R
+  {id with key := ⟨row.work.anchor.local.sandbox, c.operation⟩}
+
+def sources (row : @Row R) (c : Capture) (s : @Sources R) : @Sources R :=
+  letI : Representations := R
+  {s with records := .from [retained base row c] (by scalar_tac)}
+
+/-- These are boundary return values for a recovered row and its work read.
+The generated caller, retained key, key comparison and vector accesses execute in both versions. -/
+@[reducible] def ops (rest : @Operations R) (row : @Row R) (c : Capture)
+    (id : @Identity R) (s : @Sources R) : @Operations R :=
+  letI : Representations := R
+  {rest with
+    historicalIdentity := fun _ _ _ => .ok (some (identity base row c id))
+    loadRetainedSources := fun _ => .ok (.Ok (some (sources base row c s)))
+    equalLocal := fun _ _ => .ok true
+    retainedWork := fun _ _ => .ok (.Err .UnresolvedAction)}
+
+theorem head_matches (row : @Row R) (c : Capture) (id : @Identity R) (s : @Sources R) :
+    letI : Representations := R
+    let key := identity base row c id
+    let src := sources base row c s
+    src.records.val[src.records.val.findIdx (RecordKey.matchesKey base key)]? = some (retained base row c) := by
+  letI : Representations := R
+  simp [sources, retained, identity, RecordKey.matchesKey, RecordKey.fields, List.findIdx_cons]
+
+theorem contract_on_head (rest : @Operations R) (row : @Row R) (c : Capture)
+    (id : @Identity R) (s : @Sources R) (spec : RecordContract.FirstWorkError base (ops base rest row c id s)) :
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (ops base rest row c id s)
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+      ready_records host serde conn world ns row.work.anchor.local v = .ok (.Err .UnresolvedAction) := by
+  letI : Representations := R
+  letI : Operations := RecordKey.install base (ops base rest row c id s)
+  intro E host serde conn world ns v
+  exact spec host serde conn world ns row.work.anchor.local v (identity base row c id) (sources base row c s)
+    (retained base row c) .UnresolvedAction rfl rfl (head_matches base row c id s) rfl rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordFixture
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordFixture.head_matches
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordFixture.contract_on_head
