@@ -14,6 +14,8 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
+mod restore;
+
 const MAX_RECORD_BYTES: usize = 48 * 1024;
 const MAX_FANOUT: usize =
     sandproof_controller_service::application::branching::MAX_HOT_FANOUT_BRANCHES as usize;

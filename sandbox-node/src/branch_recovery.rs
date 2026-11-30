@@ -49,6 +49,7 @@ pub enum RecoveryResult {
     Rejected(AdmissionRejection),
     Failed(RecoveryFailure),
     Restored(NonZeroU64),
+    TargetEnded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,7 @@ enum Phase {
     Rejected(AdmissionRejection),
     Failed(RecoveryFailure),
     Restored,
+    TargetEnded,
 }
 
 /// A durable position reconstructed by the trusted adapters. A receipt advances
@@ -129,6 +131,8 @@ pub enum ActionOutcome {
     FreezeFailed,
     PreparationFailed,
     Decided(Selection),
+    /// The center confirmed the original target ended and its cleanup settled.
+    TargetEnded,
     Unknown,
 }
 
@@ -179,6 +183,7 @@ impl RecoveryProgress {
             Phase::Rejected(reason) => RecoveryResult::Rejected(reason),
             Phase::Failed(reason) => RecoveryResult::Failed(reason),
             Phase::Restored => RecoveryResult::Restored(self.plan.candidate_generation),
+            Phase::TargetEnded => RecoveryResult::TargetEnded,
             _ => RecoveryResult::Pending,
         }
     }
@@ -209,7 +214,7 @@ impl RecoveryProgress {
             P::SourceFenced => A::ActivateCandidate,
             P::CandidateActivated => A::PublishCandidate,
             P::CandidatePublished => A::RetireSource,
-            P::Rejected(_) | P::Failed(_) | P::Restored => return None,
+            P::Rejected(_) | P::Failed(_) | P::Restored | P::TargetEnded => return None,
         })
     }
 
@@ -249,6 +254,7 @@ impl RecoveryProgress {
                 P::SourceSelected(RecoveryFailure::SelectionDeclined)
             }
             (P::CandidatePrepared, O::Decided(Selection::Candidate)) => P::CandidateSelected,
+            (P::CandidatePrepared | P::PrecommitFailure(_), O::TargetEnded) => P::TargetEnded,
             (P::SourceSelected(reason), O::Confirmed) => P::CandidateDiscarded(reason),
             (P::CandidateDiscarded(reason), O::Confirmed) => P::SourceContinuing(reason),
             (P::SourceContinuing(reason), O::Confirmed) => P::SourcePublished(reason),

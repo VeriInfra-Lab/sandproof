@@ -599,3 +599,6 @@ fn advanced_window_replays_original_but_cannot_reserve_another_checkpoint() {
         Err(PortError::Conflict)
     );
 }
+
+#[path = "checkpoint_restore.rs"]
+mod restore_adapter;

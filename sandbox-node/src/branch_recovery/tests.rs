@@ -527,3 +527,32 @@ fn original_and_candidate_generations_must_be_distinct_and_in_order() {
         );
     }
 }
+
+#[test]
+fn confirmed_target_end_never_reopens_either_route() {
+    for fault in [None, Some(Fault::Prepare)] {
+        let mut backend = Fixture::new(fault);
+        let decision = RecoveryAction::ResolveSelection {
+            prefer: if fault.is_some() {
+                Selection::Source
+            } else {
+                Selection::Candidate
+            },
+        };
+        backend.until(decision);
+
+        let original = backend.progress.clone();
+        let ended = original
+            .with_receipt(&RecoveryReceipt {
+                expected: original.clone(),
+                action: decision,
+                outcome: ActionOutcome::TargetEnded,
+            })
+            .unwrap();
+        backend.progress = ended;
+        let previous = backend.effects.len();
+        assert_eq!(backend.finish(), RecoveryResult::TargetEnded);
+        assert_eq!(backend.effects.len(), previous);
+        assert_eq!(backend.route, None);
+    }
+}
