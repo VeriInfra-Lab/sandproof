@@ -1181,3 +1181,75 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
     );
     assert!(!closed(&journal, carrier.generation()));
 }
+
+#[test]
+fn restore_sdk_assignment_recovers_exact_old_row_and_never_mints_on_read() {
+    use crate::application::branching::BranchRelayPort;
+
+    let (fixture, mut journal) = Fixture::new(1);
+    let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    let binding = PreparationBinding {
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    let root = &fixture.material;
+    let first = BranchRelayPort::new(31_099).unwrap();
+    let foreign = BranchRelayPort::new(31_098).unwrap();
+    let original_token = "1".repeat(64);
+    assert!(
+        journal
+            .checkpoint_restore_sdk(root, &binding, None)
+            .is_err()
+    );
+    journal
+        .bind_checkpoint_restore_fence(root, &binding, Some(digest(b"original hold")))
+        .unwrap();
+    assert!(
+        journal
+            .checkpoint_restore_sdk(root, &binding, None)
+            .unwrap()
+            .is_none()
+    );
+    let original_assignment = journal
+        .checkpoint_restore_sdk(root, &binding, Some((first, original_token.clone())))
+        .unwrap()
+        .unwrap();
+    assert_eq!(original_assignment.port(), first);
+    assert!(original_assignment.credential() == original_token);
+    // Discard the reply to the first claim and re-open the exact database.
+    drop(journal);
+    let mut journal = fixture.reopen();
+    let reused = journal
+        .checkpoint_restore_sdk(root, &binding, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused.port(), first);
+    assert!(reused.credential() == original_token);
+    let same = journal
+        .checkpoint_restore_sdk(root, &binding, Some((first, "2".repeat(64))))
+        .unwrap()
+        .unwrap();
+    assert!(same.credential() == original_token);
+    assert!(matches!(
+        journal.checkpoint_restore_sdk(root, &binding, Some((foreign, "2".repeat(64)))),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.reopen_checkpoint_restore_source(&binding),
+        Err(JournalError::Conflict)
+    ));
+    let foreign_process = crate::capture::SourceProcessIdentity {
+        start_time_ticks: process.start_time_ticks + 1,
+        ..process.clone()
+    };
+    let changed = PreparationBinding {
+        process: &foreign_process,
+        ..binding
+    };
+    assert!(matches!(
+        journal.checkpoint_restore_sdk(root, &changed, None),
+        Err(JournalError::Conflict)
+    ));
+}

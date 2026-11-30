@@ -4,11 +4,13 @@ mod files;
 mod ownership;
 mod preparation;
 mod restore_fence;
+mod restore_sdk;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
 pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
 pub(crate) use restore_fence::RestoreFenceStatus;
+pub use restore_sdk::RestoreSdkAssignment;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -556,6 +558,7 @@ impl ControllerJournal {
         ))?;
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
+        restore_sdk::configure(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

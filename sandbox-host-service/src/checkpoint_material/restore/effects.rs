@@ -1,5 +1,5 @@
 use super::{PreparedRestore, RestoreGuestPlan, RestoreGuestTransport, VERSION};
-use sandproof_controller_service::JournalError;
+use sandproof_controller_service::{JournalError, application::RestoreSdkAssignment};
 use sandproof_node::branch_recovery::{RecoveryAction, RecoveryProgress};
 use sandproof_protocol::{checkpoint::TargetExecution, lifecycle::ContentDigest};
 use serde::{Deserialize, Serialize};
@@ -144,6 +144,43 @@ impl RestoreGuestPlan {
         }
     }
 
+    /// Bind the original host-protected C SDK credential to its registered
+    /// guest execution. The guest must confirm real authentication and only
+    /// echo the non-secret identity.
+    ///
+    /// # Errors
+    /// An unknown or foreign reply grants no authority to close C.
+    pub fn bind_source_credential(
+        &self,
+        credential: &str,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<bool, JournalError> {
+        let runtime = json!({
+            "runtime_id": self.wire["runtime_id"], "generation": self.wire["generation"],
+        });
+        let target = self.source_target();
+        let request = serde_json::to_vec(&json!({
+            "operation": "checkpoint_restore_bind_source_credential", "version": VERSION,
+            "runtime": runtime, "target": target, "access_token": credential,
+        }))?;
+        // Parse failure may be caused by a foreign response; never include
+        // the protected payload in any returned diagnostic.
+        let raw = guest.exchange(&request)?;
+        let reply: Value =
+            serde_json::from_slice(&raw).map_err(|_| JournalError::InvalidHostEvidence)?;
+        let mut expected =
+            json!({"version": VERSION, "runtime": runtime, "target": target, "status": "bound"});
+        if reply == expected {
+            return Ok(true);
+        }
+        expected["status"] = json!("unknown");
+        if reply == expected {
+            Ok(false)
+        } else {
+            Err(JournalError::InvalidHostEvidence)
+        }
+    }
+
     /// Request the exact protected guest reservation without freezing C.
     ///
     /// # Errors
@@ -245,6 +282,7 @@ impl RestoreGuestPlan {
         progress: &RecoveryProgress,
         source: RestoreGuestProcess,
         prepared: Option<ContentDigest>,
+        assignment: Option<&RestoreSdkAssignment>,
         observe_only: bool,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<Option<RestoreGuestObservation>, JournalError> {
@@ -252,7 +290,10 @@ impl RestoreGuestPlan {
             return Err(JournalError::Conflict);
         }
         let mut fact = None;
-        if progress.next_action() == Some(RecoveryAction::ActivateCandidate) && !observe_only {
+        if progress.next_action() == Some(RecoveryAction::ActivateCandidate)
+            && !observe_only
+            && assignment.is_some()
+        {
             let request = self.request("checkpoint_observe")?;
             fact = self.prepared(&guest.exchange(&request)?)?;
             if let Some(ref fact) = fact
@@ -267,7 +308,7 @@ impl RestoreGuestPlan {
         self.drive(
             progress,
             source,
-            fact.as_ref(),
+            fact.as_ref().map(|fact| (fact, assignment)),
             prepared,
             observe_only,
             guest,
@@ -291,7 +332,7 @@ impl RestoreGuestPlan {
         self.drive(
             progress,
             source_process,
-            prepared,
+            prepared.map(|fact| (fact, None)),
             prepared.map(|fact| fact.prepared),
             observe_only,
             guest,
@@ -302,7 +343,7 @@ impl RestoreGuestPlan {
         &self,
         progress: &RecoveryProgress,
         source_process: RestoreGuestProcess,
-        prepared: Option<&PreparedRestore>,
+        prepared: Option<(&PreparedRestore, Option<&RestoreSdkAssignment>)>,
         prepared_digest: Option<ContentDigest>,
         observe_only: bool,
         guest: &mut impl RestoreGuestTransport,
@@ -333,10 +374,17 @@ impl RestoreGuestPlan {
             return Err(JournalError::InvalidHostEvidence);
         }
         if !observe_only && expected == "candidate_active" {
-            let fact = prepared
-                .filter(|fact| fact.execution == self.candidate && fact.guest_plan == self.wire)
+            let (fact, assignment) = prepared
+                .filter(|(fact, _)| {
+                    fact.execution == self.candidate && fact.guest_plan == self.wire
+                })
                 .ok_or(JournalError::InvalidHostEvidence)?;
             request["prepared"] = fact.guest_receipt.clone();
+            if let Some(assignment) = assignment {
+                request["route"] = json!({
+                    "port": assignment.port().get(), "access_token": assignment.credential(),
+                });
+            }
         }
 
         let raw = guest.exchange(&serde_json::to_vec(&request)?)?;
