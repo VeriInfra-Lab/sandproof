@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[expect(dead_code, reason = "protected restore dispatcher assembly")]
 impl RegisteredHost {
     /// Start, observe or read the original preparation. Only confirmed
-    /// SQLite evidence is projected to the center's prepared receipt.
+    /// `SQLite` evidence is projected to the center's prepared receipt.
     pub(crate) async fn checkpoint_restore_prepare(
         &self,
         context: AuthenticatedCenterContext,

@@ -325,3 +325,75 @@ fn lost_restore_dispatch_claim_never_reissues_start() {
     assert!(original.valid());
     assert_eq!(original.operation, key);
 }
+
+#[test]
+fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, host, original_key) = queued_restore(&fixture, &proxy);
+    let owner = original_key.owner.clone();
+    let parameters = cached_base_parameters(&authority);
+    let second = authority
+        .create_current(&owner, &parameters, validation_policy(), NOW)
+        .unwrap();
+    authority
+        .accept_lifecycle_create_observation(&observed_ready(&second))
+        .unwrap();
+    let LifecycleOperation::Create {
+        target_incarnation, ..
+    } = second.request.operation
+    else {
+        panic!("expected Create intent");
+    };
+    let session = second.request.binding.session;
+    let source = TargetExecution {
+        target: TargetId::Original {
+            session: session.clone(),
+        },
+        session,
+        incarnation: target_incarnation,
+        generation: 1.try_into().unwrap(),
+    };
+    let mut candidate = source.clone();
+    candidate.generation = 2.try_into().unwrap();
+    let request = Request {
+        protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+        window: 1.try_into().unwrap(),
+        sequence: 3.try_into().unwrap(),
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: source,
+                version: second.accepted_version,
+            },
+            checkpoint: "save-b".try_into().unwrap(),
+        },
+    };
+    let fences = authority.public_snapshot().unwrap().checkpoint_fences;
+    assert_eq!(
+        authority.accept_checkpoint_operation(
+            &owner,
+            &request,
+            Allocation::Restore {
+                execution: candidate
+            },
+            NOW
+        ),
+        Err(PortError::QuotaExceeded)
+    );
+    let refused = operation(&owner, &request);
+    assert_eq!(
+        authority.checkpoint_restore_dispatch(&host, &refused),
+        Err(PortError::NotFound)
+    );
+    assert_eq!(
+        authority.public_snapshot().unwrap().checkpoint_fences,
+        fences
+    );
+    assert_eq!(
+        authority
+            .checkpoint_work(&host, &original_key)
+            .unwrap()
+            .position,
+        sandproof_center_service::checkpoint::WorkPosition::Queued
+    );
+}

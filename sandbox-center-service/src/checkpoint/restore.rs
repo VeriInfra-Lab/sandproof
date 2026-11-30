@@ -125,7 +125,7 @@ impl SharedBusinessAuthority {
             adoption: plan.input_adoption.ok_or(PortError::Invalid)?,
             original_prepare: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
         };
-        if &dispatch.carrier.node == &plan.host && dispatch.valid() {
+        if dispatch.carrier.node == plan.host && dispatch.valid() {
             Ok(dispatch)
         } else {
             Err(PortError::Conflict)
