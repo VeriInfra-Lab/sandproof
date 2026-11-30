@@ -27,7 +27,18 @@ SHA-256 为 `b7e3a6a642195bbcbb99d32ed4e75eb44735d96ffc062f96529017987385917a`�
 四个配对的原形式错误版在 `/data2/sandproof/runs/pr1191-formal-negatives.Pb5as840`
 按用例名保存原结果，每路 4 核、两路并行。各入口从原生错误版本和归档重建对应视图，
 通过各自的内核、原服务和依赖审计。此次范围限 V3 协议组件的上述五个 case。
-生产 JSON 的历史证据准入、其他登记组件、分支持久化和产品系统验收另行核对。
+同一业务源码的生产 JSON 检查在 `/data2/sandproof/runs/pr1191-json-sources.pQDzPvPB`
+重新生成 accepted 入口和 schema-result 的四份物理 Lean 输入，全部与历史视图逐字节一致。
+`984f3f0a` 的正式读回从原目录核对 15 份登记文件和 10 份物理文件，结果保存在
+`/data2/sandproof/validation/pr1191-json-readback.kqL0VGL2/readback/result.json`，
+SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`。
+
+`fd5c103e` 将新增协议模块纳入 StandardRecord 编译输入，对 `releasing` 和
+`current_operation` 两个只读方法执行原捕获、内核和服务检查。
+`/data2/sandproof/runs/pr1191-standard-read.z3FQ6zze/standard-read/result.json`
+记录实际运行，SHA-256 为 `433ef39519f19e61120a82c835c86063c93d96549813a543e2fbff7cc5df8dbf`。
+此候选的 full、protocol-convergence 和 create-delivery 均可列出登记计划。
+其他组件的正式验收、分支持久化与产品系统验收分别记录。
 
 ## 历史 Unload 重放与当前连接的授权撤销
 
