@@ -49,7 +49,9 @@
 分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
 已接受待核对、未知提交、异参、跨 owner 和额度拒绝。运行
 `cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
-HTTP、持久化和实机分别按下面的产品路径取证。
+[HTTP 组件用例](../sandbox-api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
+分别验证原键未知、202、pending、ready，未发布对象及跨 owner 不可读。实际中心和宿主持久化、
+SDK 跨层文件边界及冷恢复按下面的产品路径取证。
 
 - 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK
   核对内存步数、工作区字节和打开文件偏移属于同一步，并检查后台命令与并发文件写入边界。
