@@ -1,0 +1,245 @@
+import GetterNativeValues
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow
+
+/-- Instantiate the remaining external Rust types in the selected record at their getter types. -/
+@[reducible] def getterBase (base : Base) : Base :=
+  { base with
+    capture_source_RawSourceObservation :=
+      SandproofSourceRetentionProviders.capture.source.RawSourceObservation
+    controller_lifecycle_inbox_source_work_restore_RestoreClaim :=
+      SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.restore.RestoreClaim
+    controller_lifecycle_inbox_source_work_retirement_MaterialReleaseFacts :=
+      SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.retirement.MaterialReleaseFacts
+    controller_lifecycle_inbox_source_work_retirement_MaterialRetirementState :=
+      SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.retirement.MaterialRetirementState
+    sandproof_protocol_lifecycle_authority_AcceptedLifecycleIntent :=
+      SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent
+    sandproof_protocol_TenantId :=
+      SandproofSourceRetentionProviders.sandproof_protocol.TenantId
+    sandproof_protocol_SandboxId :=
+      SandproofSourceRetentionProviders.sandproof_protocol.SandboxId
+    sandproof_protocol_OperationId :=
+      SandproofSourceRetentionProviders.sandproof_protocol.OperationId
+    sandproof_protocol_LogicalActionId :=
+      SandproofSourceRetentionProviders.sandproof_protocol.LogicalActionId }
+
+def kind : SandproofUnloadContinuedReady.sandproof_protocol.ResourceKind ≃
+    SandproofSourceRetentionProviders.sandproof_protocol.ResourceKind where
+  toFun := RecoveredQuestion.resourceKind
+  invFun
+    | .Sandbox => .Sandbox
+    | .Vm => .Vm
+    | .Workspace => .Workspace
+    | .Snapshot => .Snapshot
+    | .NetworkSlot => .NetworkSlot
+  left_inv v := by cases v <;> rfl
+  right_inv v := by cases v <;> rfl
+
+variable (base : Base)
+local notation "B" => getterBase base
+local notation "R" => rowReps B
+
+def resource : @SandproofUnloadContinuedReady.sandproof_protocol.ResourceRef R ≃
+    SandproofSourceRetentionProviders.sandproof_protocol.ResourceRef := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      kind := kind x.kind
+      id := x.id
+    }
+    invFun x := {
+      kind := kind.symm x.kind
+      id := x.id
+    }
+    left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+    right_inv x := by cases x; simp only [Equiv.apply_symm_apply]
+  }
+
+def action : @SandproofUnloadContinuedReady.sandproof_protocol.ActionIdentity R ≃
+    SandproofSourceRetentionProviders.sandproof_protocol.ActionIdentity := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      protocol_version := x.protocol_version
+      owner := x.owner
+      sandbox := x.sandbox
+      operation := x.operation
+      epoch := x.epoch
+      generation := x.generation
+      logical_action := x.logical_action
+      attempt := x.attempt
+      resource := (resource base) x.resource
+    }
+    invFun x := {
+      protocol_version := x.protocol_version
+      owner := x.owner
+      sandbox := x.sandbox
+      operation := x.operation
+      epoch := x.epoch
+      generation := x.generation
+      logical_action := x.logical_action
+      attempt := x.attempt
+      resource := (resource base).symm x.resource
+    }
+    left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+    right_inv x := by cases x; simp only [Equiv.apply_symm_apply]
+  }
+
+def process : SandproofUnloadContinuedReady.capture.SourceProcessIdentity ≃
+    SandproofSourceRetentionProviders.capture.SourceProcessIdentity := {
+    toFun x := {
+      pid := x.pid
+      start_time_ticks := x.start_time_ticks
+      boot_id := x.boot_id
+    }
+    invFun x := {
+      pid := x.pid
+      start_time_ticks := x.start_time_ticks
+      boot_id := x.boot_id
+    }
+    left_inv x := by cases x; rfl
+    right_inv x := by cases x; rfl
+  }
+
+def requirement : @SandproofUnloadContinuedReady.capture.source.SourceObservationRequirement R ≃
+    SandproofSourceRetentionProviders.capture.source.SourceObservationRequirement := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      work_binding := x.work_binding
+      node := x.node
+      host_bootstrap := x.host_bootstrap
+      resource := (resource base) x.resource
+      source := process x.source
+      limits := x.limits
+    }
+    invFun x := {
+      work_binding := x.work_binding
+      node := x.node
+      host_bootstrap := x.host_bootstrap
+      resource := (resource base).symm x.resource
+      source := process.symm x.source
+      limits := x.limits
+    }
+    left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+    right_inv x := by cases x; simp only [Equiv.apply_symm_apply]
+  }
+
+def binding : @SandproofUnloadContinuedReady.controller.internal_inbox.model.InternalLocalBinding R ≃
+    SandproofSourceRetentionProviders.controller.internal_inbox.model.InternalLocalBinding := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      sandbox := x.sandbox
+      owner := x.owner
+      operation := x.operation
+    }
+    invFun x := {
+      sandbox := x.sandbox
+      owner := x.owner
+      operation := x.operation
+    }
+    left_inv x := by cases x; rfl
+    right_inv x := by cases x; rfl
+  }
+
+def identity : @SandproofUnloadContinuedReady.sandbox_controller_core.capture.continuation.OriginalContinueIdentity R ≃
+    SandproofSourceRetentionProviders.sandbox_controller_core.capture.continuation.OriginalContinueIdentity := by
+  letI : Base := R
+  exact {
+    toFun x := RecoveredQuestion.identity x.key x.epoch x.generation x.vm
+    invFun x := ⟨⟨x.key.sandbox, x.key.operation⟩, x.epoch, x.generation, x.vm⟩
+    left_inv x := rfl
+    right_inv x := rfl
+  }
+
+def anchor : @SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.SourceAnchor R ≃
+    SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.SourceAnchor := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      request := x.request
+      execution_origin := x.execution_origin
+      «local» := (binding base) x.«local»
+      native := native x.native
+      continued_from := (Equiv.optionCongr (identity base)) x.continued_from
+      node := x.node
+      host_bootstrap := x.host_bootstrap
+      source := process x.source
+      options_sha256 := x.options_sha256
+      credential := x.credential
+      original_actions := (vector (action base)) x.original_actions
+      original_receipts := x.original_receipts
+    }
+    invFun x := {
+      request := x.request
+      execution_origin := x.execution_origin
+      «local» := (binding base).symm x.«local»
+      native := native.symm x.native
+      continued_from := (Equiv.optionCongr (identity base)).symm x.continued_from
+      node := x.node
+      host_bootstrap := x.host_bootstrap
+      source := process.symm x.source
+      options_sha256 := x.options_sha256
+      credential := x.credential
+      original_actions := (vector (action base)).symm x.original_actions
+      original_receipts := x.original_receipts
+    }
+    left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+    right_inv x := by cases x; simp only [Equiv.apply_symm_apply]
+  }
+
+def work : @SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.SourceWork R ≃
+    SandproofSourceRetentionProviders.controller.lifecycle_inbox.source_work.SourceWork := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      anchor := (anchor base) x.anchor
+      requirement := (requirement base) x.requirement
+    }
+    invFun x := {
+      anchor := (anchor base).symm x.anchor
+      requirement := (requirement base).symm x.requirement
+    }
+    left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+    right_inv x := by cases x; simp only [Equiv.apply_symm_apply]
+  }
+
+def row : Row B ≃
+    SourceEndReceiptModel.Record := by
+  letI : Base := R
+  exact {
+    toFun x := {
+      work := (work base) x.work
+      observation := x.observation
+      capture := x.capture
+      restore := x.restore
+      retirement := x.retirement
+      material_release := x.material_release
+    }
+    invFun x := {
+      work := (work base).symm x.work
+      observation := x.observation
+      capture := x.capture
+      restore := x.restore
+      retirement := x.retirement
+      material_release := x.material_release
+    }
+    left_inv x := by cases x; simp only [Equiv.symm_apply_apply]
+    right_inv x := by cases x; simp only [Equiv.apply_symm_apply]
+  }
+
+theorem requirement_agrees (q : Req B) : requirement base q = LocalCase.transport B q := rfl
+
+theorem row_round_trip (r : Row B) : (row base).symm (row base r) = r :=
+  (row base).symm_apply_apply r
+
+theorem getter_round_trip (s : SourceEndReceiptModel.Record) : row base ((row base).symm s) = s :=
+  (row base).apply_symm_apply s
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow.requirement_agrees
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow.row_round_trip
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterRow.getter_round_trip
