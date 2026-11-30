@@ -15,10 +15,19 @@
 `CrashPoint`、`CrashInjector` 的源码坐标变化，当前输入登记原重抽字节，
 保留历史生成文件和历史来源行的私有名称视图。
 
+正式快进头 `cb8f4ed22f0495223070759bc719d878bf1c6ef6`，树
+`c029417abe05fae41748c34e6e0b33c702f81d66`，在 ning 用同一工具重抽三根。
+事务调用方、首次 Unload 和公开 journal 的生成目录分别为 5、4、5 份，均与
+`05805cd2` 的实际生成目录逐字节一致。两次新运行分别保留在
+`pr1197-final-tx-4s7ouqgn` 和 `pr1197-final-public-yb9fu0fe`。
+
 独立准入提交 `a6a5d5ff96614338924297b1370f64018f44393e` 未修改生产 Rust。
 ning 的 `pr1197-tx-current-kernel-aihf8y44` 构建原事务六根，52 份实际文件的
 Lean 内核与注册服务诊断完成，原 result SHA-256 为
 `e26dc90138fb98ba90da513d483357a4ddceac73cc3021cf67376ef51ed9ff40`。
+来源行的 `pr1197-source-rows-kernel-1gxcyd17` 检查了原三根及其导入闭包，
+共 29 份实际 Lean 文件及 35 项审计，内核和注册服务诊断通过。原 result
+SHA-256 为 `08cd51f38e15a31b5a2a7ee4085a93e0fc9da31e0ca5cb347279f749b9308a7a`。
 `pr1197-tx-native.1L2Xm5lb` 保留原正确版、交换单元和前移鉴权错误版的
 原断言及恢复版，以及九项来源行断言。两个错误实现均实际编译并在原断言退出
 101。上述结果是原事务及来源行的定向证据，公开 Unload 的联合调用与全部登记下游
