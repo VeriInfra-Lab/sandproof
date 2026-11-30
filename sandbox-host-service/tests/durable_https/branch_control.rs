@@ -946,7 +946,7 @@ mod checkpoint_save {
             intent: SaveIntent {
                 node: parent.node.clone(),
                 checkpoint: "cp-host-streams".try_into().unwrap(),
-                template_revision: "validated-r1".try_into().unwrap(),
+                template_revision: local::template().revision,
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 128.try_into().unwrap(),
                 lifecycle_version: parent.accepted_version,
@@ -989,7 +989,7 @@ mod checkpoint_save {
             Ok((
                 Guest(invoke),
                 CheckpointGuestBinding {
-                    revision: "validated-r1".try_into().unwrap(),
+                    revision: local::template().revision,
                     scope: "workspace".try_into().unwrap(),
                     template: ContentDigest::from_sha256([1; 32]),
                     tool: ContentDigest::from_sha256([2; 32]),
@@ -1022,6 +1022,21 @@ mod checkpoint_save {
             .unwrap();
         let dispatch = dispatch(&fixture);
         let calls = Arc::new(AtomicUsize::new(0));
+        let digest = ContentDigest::from_sha256(local::template().digest);
+        let wrong_template = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                false,
+                ContentDigest::from_sha256([1; 32]),
+                |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
+                    panic!("replaced descriptor must be rejected before preparing the guest")
+                },
+            )
+            .await;
+        assert!(matches!(wrong_template, Err(ApplicationError::Conflict)));
         let first = fixture
             .lifecycle
             .drive_checkpoint_capture(
@@ -1029,6 +1044,7 @@ mod checkpoint_save {
                 dispatch.clone(),
                 root.clone(),
                 false,
+                digest,
                 prepare(Arc::clone(&calls)),
             )
             .await;
@@ -1040,6 +1056,7 @@ mod checkpoint_save {
                 dispatch.clone(),
                 root.clone(),
                 false,
+                digest,
                 prepare(Arc::clone(&calls)),
             )
             .await
@@ -1052,6 +1069,7 @@ mod checkpoint_save {
                 dispatch.clone(),
                 root.clone(),
                 true,
+                digest,
                 prepare(Arc::clone(&calls)),
             )
             .await;
@@ -1063,6 +1081,7 @@ mod checkpoint_save {
                 dispatch.clone(),
                 root.clone(),
                 true,
+                digest,
                 prepare(Arc::clone(&calls)),
             )
             .await
@@ -1078,6 +1097,7 @@ mod checkpoint_save {
                 dispatch,
                 root,
                 true,
+                digest,
                 |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
                     panic!("adoption observation must not prepare a guest")
                 },

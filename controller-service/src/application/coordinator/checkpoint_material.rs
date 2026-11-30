@@ -195,6 +195,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         dispatch: &SaveDispatch,
         root: &Path,
         observe: bool,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
         prepare: impl FnOnce(&H, &crate::application::HostBranchParent) -> Result<B, ApplicationError>,
     ) -> Result<Option<CheckpointCaptureGate<B>>, ApplicationError> {
         if !dispatch.valid() {
@@ -213,6 +214,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
             .map_err(map_journal)?;
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
         let gate = inner
             .host
             .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
@@ -238,14 +240,34 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         dispatch: &SaveDispatch,
         root: &Path,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
     ) -> Result<Option<HostCheckpointMaterialPlan>, ApplicationError> {
         if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
             return Err(ApplicationError::Conflict);
         }
         self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            require_validation_template(journal, dispatch, validation_template)?;
             journal
                 .checkpoint_capture_plan(root, &dispatch.intent)
                 .map_err(map_journal)
         })
     }
+}
+
+fn require_validation_template(
+    journal: &ControllerJournal,
+    dispatch: &SaveDispatch,
+    digest: sandproof_protocol::lifecycle::ContentDigest,
+) -> Result<(), ApplicationError> {
+    if !journal
+        .checkpoint_validation_template_matches(
+            &dispatch.parent,
+            &dispatch.intent.template_revision,
+            &digest,
+        )
+        .map_err(map_journal)?
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(())
 }

@@ -119,6 +119,7 @@ struct CheckpointSaveFile {
     revision: sandproof_protocol::ResourceId,
     scope: sandproof_protocol::ResourceId,
     storage_bytes: std::num::NonZeroU64,
+    isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
 }
 
 #[derive(Deserialize)]
@@ -436,6 +437,7 @@ impl CenterAssemblyInputs {
         }
         file.data_transfer.validate().map_err(|_| invalid())?;
         let admission = RequestAdmission::new(file.request_admission).map_err(|_| invalid())?;
+        validate_checkpoint_isolation(&file)?;
         let credentials = credentials(file.credentials, &file.tenants)?;
         let token_key = data_token_key(&file.data_token_key, owner)?;
         let registration = lifecycle_registration(
@@ -507,6 +509,21 @@ impl CenterAssemblyInputs {
     }
 }
 
+fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyError> {
+    if let Some(saved) = &file.checkpoint_save {
+        let grant = &saved.isolated_validation;
+        let tenant = grant.tenant.to_string();
+        if grant.deployment != file.deployment_id
+            || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
+            || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
+            || !file.bind.ip().is_loopback()
+        {
+            return Err(AssemblyError::InvalidConfiguration);
+        }
+    }
+    Ok(())
+}
+
 fn checkpoint_registration(
     metadata: RegistryMetadata,
     checkpoint: Option<CheckpointSaveFile>,
@@ -514,8 +531,12 @@ fn checkpoint_registration(
     let Some(saved) = checkpoint else {
         return Ok((metadata, None));
     };
-    if !sandproof_protocol::checkpoint::host::product_save_approved(&saved.revision)
-        || saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
+    let grant = &saved.isolated_validation;
+    let descriptor = metadata
+        .artifact_binding(&saved.revision, grant.descriptor_digest.as_bytes())
+        .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    if saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
+        || descriptor.owner != Some(grant.tenant.get())
     {
         return Err(AssemblyError::InvalidConfiguration);
     }

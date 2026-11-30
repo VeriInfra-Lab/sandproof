@@ -310,7 +310,7 @@ fn capture_requires_same_original_layout_and_reserved_material_project() {
 }
 
 #[test]
-fn unapproved_checkpoint_revision_cannot_enable_host_capture() {
+fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
     let mut config = host_settings();
     assert!(check(config.clone()));
     config["checkpoint_save"] = json!({
@@ -321,11 +321,34 @@ fn unapproved_checkpoint_revision_cannot_enable_host_capture() {
         "tool": vec![2; 32],
         "runtime": "vm-runtime",
         "native_pin": "startup",
+        "local_descriptor_digest": vec![9; 32],
         "max_checkpoints": 8,
         "max_bytes": 1024,
         "stream_timeout_ms": 2000,
     });
-    let config: HostConfig = serde_json::from_value(config).unwrap();
-    let error = config.validate_static().err().unwrap().to_string();
-    assert!(error.contains("no approved product KVM receipt"));
+    assert!(!check(config.clone()));
+    config["checkpoint_save"]["isolated_validation"] = json!({
+        "deployment": "deployment-a", "tenant": 1, "descriptor_digest": vec![7; 32],
+    });
+    assert!(!check(config.clone()));
+    config["native"]["hot_fanout"] = json!({
+        "template": {"descriptor_digest": vec![9; 32], "checkpoint_id": "startup", "max_branches": 1},
+        "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    assert!(check(config.clone()));
+    for (path, replacement) in [
+        (
+            "/native/hot_fanout/template/descriptor_digest",
+            json!(vec![8; 32]),
+        ),
+        (
+            "/checkpoint_save/isolated_validation/deployment",
+            json!("another-deployment"),
+        ),
+        ("/checkpoint_save/native_pin", json!("replaced-startup")),
+    ] {
+        let mut changed = config.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        assert!(!check(changed));
+    }
 }

@@ -33,9 +33,11 @@ pub(super) struct CheckpointSaveFile {
     pub tool: sandproof_protocol::lifecycle::ContentDigest,
     pub runtime: sandproof_protocol::ResourceId,
     pub native_pin: sandproof_protocol::ResourceId,
+    pub local_descriptor_digest: sandproof_protocol::lifecycle::ContentDigest,
     pub max_checkpoints: std::num::NonZeroU32,
     pub max_bytes: std::num::NonZeroU64,
     pub stream_timeout_ms: std::num::NonZeroU64,
+    pub isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
 }
 
 #[derive(Deserialize)]
@@ -141,11 +143,16 @@ impl HostConfig {
         &self,
     ) -> Result<(DeploymentContract, DriverConfig), Box<dyn Error>> {
         if self.checkpoint_save.as_ref().is_some_and(|saved| {
-            !sandproof_protocol::checkpoint::host::product_save_approved(&saved.revision)
+            saved.isolated_validation.deployment != self.inbox.node.deployment_id
+                || self.native.hot_fanout.as_ref().is_none_or(|configured| {
+                    let pin = configured.template();
+                    pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
+                        || pin.checkpoint_id != saved.native_pin.as_str()
+                })
                 || !saved.root.is_absolute()
                 || saved.stream_timeout_ms.get() > 86_400_000
         }) {
-            return Err("checkpoint template revision has no approved product KVM receipt or has invalid settings".into());
+            return Err("invalid isolated checkpoint validation registration".into());
         }
         let contract = DeploymentContract::validate(&self.native)?;
         self.template_cache.validate()?;

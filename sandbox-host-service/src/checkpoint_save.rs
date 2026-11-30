@@ -52,6 +52,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         dispatch: SaveDispatch,
         root: PathBuf,
         observe: bool,
+        validation_template: ContentDigest,
         prepare: impl FnOnce(
             &H,
             &HostBranchParent,
@@ -62,7 +63,8 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         let permit = self.work_permit(observe)?;
         self.execute_blocking(permit, move |app| {
             if observe
-                && let Some(plan) = app.checkpoint_capture_plan(&context, &dispatch, &root)?
+                && let Some(plan) =
+                    app.checkpoint_capture_plan(&context, &dispatch, &root, validation_template)?
             {
                 let status = app.reconcile_checkpoint_materials(&context, &root, &plan)?;
                 return match status {
@@ -72,8 +74,14 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     _ => Ok(None),
                 };
             }
-            let Some(gate) =
-                app.prepare_checkpoint_capture(&context, &dispatch, &root, observe, prepare)?
+            let Some(gate) = app.prepare_checkpoint_capture(
+                &context,
+                &dispatch,
+                &root,
+                observe,
+                validation_template,
+                prepare,
+            )?
             else {
                 return Ok(None);
             };

@@ -84,10 +84,12 @@ pub struct SaveCall {
     pub observe: bool,
 }
 
-/// The release allowlist is populated only after a revision passes the
-/// product, same-host cold recovery KVM gate.
-#[must_use]
-pub fn product_save_approved(revision: &ResourceId) -> bool {
-    const APPROVED_PRODUCT_REVISIONS: &[&str] = &[];
-    APPROVED_PRODUCT_REVISIONS.contains(&revision.as_str())
+/// Protected assembly input for a single-tenant Gate A validation deployment.
+/// This grant conveys no production release approval.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolatedSaveValidation {
+    pub deployment: crate::DeploymentId,
+    pub tenant: NonZeroU64,
+    pub descriptor_digest: ContentDigest,
 }

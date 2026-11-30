@@ -57,7 +57,16 @@
 错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
 [宿主捕获接管回归](../sandbox-host-service/tests/durable_https/branch_control.rs)从原宿主 application
 验证初派丢回复、原捕获观察、两个独立本地 socket 流、 SQLite 重开和原接管重放。
-生产模板入口另有未批准修订的拒绝回归。
+中心和宿主的装配回归分别核对隔离门 A 描述符与运行 pin，覆盖未配置、同名替换资产、
+外部署、外租户及非回环中心监听。在受保护中心和宿主配置的 `checkpoint_save` 下各设
+`isolated_validation`，包含同一个 `deployment`、数字 `tenant` 及 32 字节 `descriptor_digest`。
+摘要使用已登记的完整 `TemplateBinding::canonical_digest()`。中心模板绑定的 `owner` 使用该租户，
+部署只登记该租户的凭证和预算。宿主 `checkpoint_save.local_descriptor_digest` 与
+`native.hot_fanout.template.descriptor_digest` 使用同一份本地缓存路径及本地 owner 投影的摘要，
+并令启动检查点 ID 与 `checkpoint_save.native_pin` 相等。复用
+[受保护模板配置入口](../tests/system/_hot_fanout_config.py)计算投影。先从同一来宾读回原启动探测，再确认
+`checkpoint_probe` 报告实际 `runtime_id`、原运行代和 `available`，随后才初派保存。
+该配置只用于一次独立租约，产品凭证与批准另行登记。
 来宾字节和宿主传输由组件夹具提供；SDK 跨层文件边界及真实冷恢复按下面的产品路径取证。
 
 - 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK

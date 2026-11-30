@@ -72,6 +72,8 @@ impl LifecycleReceiver for RegisteredHost {
             .filter(|config| {
                 config.revision == intent.template_revision
                     && config.scope == intent.scope
+                    && config.isolated_validation.tenant.get().to_string()
+                        == intent.operation.owner.as_str()
                     && intent.storage_bytes <= config.max_bytes
             })
             .cloned()
@@ -84,6 +86,7 @@ impl LifecycleReceiver for RegisteredHost {
                 call.dispatch,
                 config.root.clone(),
                 call.observe,
+                config.isolated_validation.descriptor_digest,
                 move |host, parent| {
                     let control = host
                         .prepare_branch_control(
@@ -96,11 +99,15 @@ impl LifecycleReceiver for RegisteredHost {
                         .ok_or(
                             sandproof_controller_service::application::ApplicationError::Conflict,
                         )?;
+                    let guest = NativeSaveGuest(
+                        control,
+                        std::time::Duration::from_millis(config.stream_timeout_ms.get()),
+                    );
+                    if !call.observe {
+                        guest.require_checkpoint_probe(&config.runtime, generation)?;
+                    }
                     Ok((
-                        NativeSaveGuest(
-                            control,
-                            std::time::Duration::from_millis(config.stream_timeout_ms.get()),
-                        ),
+                        guest,
                         sandproof_host_service::CheckpointGuestBinding {
                             revision: config.revision,
                             scope: config.scope,
@@ -243,6 +250,31 @@ impl StatusReceiver for RegisteredHost {
 }
 
 struct NativeSaveGuest(NativeBranchControl, std::time::Duration);
+
+impl NativeSaveGuest {
+    fn require_checkpoint_probe(
+        &self,
+        runtime_id: &sandproof_protocol::ResourceId,
+        generation: sandproof_protocol::lifecycle::IncarnationId,
+    ) -> Result<(), sandproof_controller_service::application::ApplicationError> {
+        use sandproof_controller_service::application::ApplicationError;
+        use sandproof_host_service::CheckpointGuestPort;
+        use serde_json::json;
+
+        let runtime = json!({"runtime_id": runtime_id, "generation": generation});
+        let request = serde_json::to_vec(&json!({
+            "operation": "checkpoint_probe", "version": 1, "runtime": runtime,
+        }))
+        .map_err(|_| ApplicationError::Invalid)?;
+        let reply = self.capture(&request)?;
+        if serde_json::from_slice::<serde_json::Value>(&reply).ok()
+            != Some(json!({"version": 1, "runtime": runtime, "status": "available"}))
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        Ok(())
+    }
+}
 
 impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
     type Stream = sandbox_runtime::HotFanoutMaterialStream;
