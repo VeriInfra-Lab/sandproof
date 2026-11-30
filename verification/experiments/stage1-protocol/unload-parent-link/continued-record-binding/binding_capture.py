@@ -13,6 +13,30 @@ import capture as selection
 VARIANTS = ('original', 'ignore-operation')
 
 
+RETAINED = '              val2.work.anchor.local «local»'.encode()
+REPLACED = ('              { val2.work.anchor.local with operation := «local».operation }\n'
+            '              «local»').encode()
+
+
+def wrong_type_order(original):
+    # The first access to operation changes Aeneas's discovery order for these IDs.
+    # Move only their complete pinned declarations, including attributes and locations.
+    blocks = original.split(b'\n\n')
+    names = (b'SandboxId', b'TenantId', b'OperationId')
+    indexes = []
+    for name in names:
+        header = b'/-- [sandbox_controller_core::ids::' + name + b']\n'
+        matches = [i for i, block in enumerate(blocks) if block.startswith(header)]
+        if len(matches) != 1:
+            raise ValueError('expected one external declaration for ' + name.decode())
+        indexes.append(matches[0])
+    start = indexes[0]
+    if indexes != [start, start + 1, start + 2]:
+        raise ValueError('different frozen external ID order')
+    blocks.insert(start, blocks.pop(start + 2))
+    return b'\n\n'.join(blocks)
+
+
 def read_generated(directory, variant, cfg):
     if variant == 'original':
         return selection.generated_caller(directory, variant, cfg)
@@ -25,11 +49,13 @@ def read_generated(directory, variant, cfg):
         after = (directory/selection.LIB/name).read_bytes()
         if name == 'Funs.lean':
             original, changed = selection.sources.ready_body(before), selection.sources.ready_body(after)
-            if original == changed or before.count(original) != 1 or after.count(changed) != 1:
-                raise ValueError('expected the changed complete ready_records declaration')
-            # Compare the rest of the module, including the real record loop, byte for byte.
-            before = before.replace(original, b'CHECKED_READER')
-            after = after.replace(changed, b'CHECKED_READER')
+            if original.count(RETAINED) != 1 or original.replace(RETAINED, REPLACED) != changed:
+                raise ValueError('expected only the operation substitution in the changed complete ready_records declaration')
+            before = before.replace(original, changed, 1)
+        if name == 'TypesExternal_Template.lean':
+            if wrong_type_order(before) != after:
+                raise ValueError('unexpected external ID declarations or order')
+            continue
         if selection.POSITION.sub(rb'\1#', before) != selection.POSITION.sub(rb'\1#', after):
             raise ValueError('unexpected change outside the local-binding caller: ' + name)
     return (directory/selection.LIB/'Funs.lean').read_bytes()

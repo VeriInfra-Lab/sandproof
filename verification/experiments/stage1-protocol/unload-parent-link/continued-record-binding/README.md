@@ -37,3 +37,9 @@ python3 "$component/native.py" --archive-source "$clean_archived_source" --outpu
 ```
 
 中央登记将原生三次编译的源码与形式两端逐项比对。节点实机和完整业务验收仍归 ning。
+
+### 固定抽取的操作号声明顺序
+
+`ignore-operation` 在原调用处首次直接读本地 operation。该变体的原始外部类型模板依次列出 OperationId、SandboxId、TenantId。正常模板的顺序是 SandboxId、TenantId、OperationId。检查器从固定的正常模板取三段完整声明，按错误生成体的实际顺序逐字比较，随后检查其余模板内容。该模板只作为抽取证据。Lean 工程沿用原有表示和 PartialEq 提供方。
+
+`ready_records` 的允许差异是比较左参数中单个 operation 的替换，右参数仍是完整的本地绑定。形式反例读到后续 work 的 `UnresolvedAction`；SQLite 原生见证在同一处越过绑定检查后读到 `Sqlite`。两个见证都要求正常调用先返回 `CorruptStore`。本次公共输入及覆盖记录增量在 `capture-registration.patch`，接在历史身份组件的同名候选之后。

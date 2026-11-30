@@ -8,10 +8,10 @@ open controller.lifecycle_inbox.source_work full.continuation
 theorem ignores_local_operation (base : Representations)
     (rest : @Operations (reps (recordReps base))) :
     letI : Representations := reps (recordReps base)
-    ∀ (row : Row) (c : Capture) (id : Identity) (s : Sources) {E : Type}
-      (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
-      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
-      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+    ∀ (row : Row) (c : Capture) (id : Identity) (s : Sources) {E : Type},
+      host_contract.HostEvidence E → serde_core.de.DeserializeOwned E →
+      rusqlite.Connection → sandbox_controller_core.model.World → Str →
+      controller.lifecycle_inbox.readiness.NativeCreateSnapshot →
       ¬ FirstBindingReject base (ops base rest row c id s) := by
   letI : Representations := reps (recordReps base)
   intro row c id s E host serde conn world ns v spec

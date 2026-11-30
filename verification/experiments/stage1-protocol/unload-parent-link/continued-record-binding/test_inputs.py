@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 import check
-from binding_capture import read_generated, selection
+from binding_capture import RETAINED, REPLACED, read_generated, selection
 from binding_mutation import HERE, IGNORE_OPERATION, ORIGINAL, ROOT, SOURCE, ignore_operation
 native = check.load("binding_native_probe", HERE/"native.py")
 
@@ -45,9 +45,29 @@ class Inputs(unittest.TestCase):
             self.assertEqual(read_generated(directory, 'original', cfg), original)
             with self.assertRaisesRegex(ValueError, 'changed complete'):
                 read_generated(directory, 'ignore-operation', cfg)
-            # This input checks the byte-range validator only.
-            body = selection.sources.ready_body(original)
-            path.write_bytes(original.replace(body, body + b'\n-- parser fixture') + b'\n-- changed sibling')
+            # Recreate only the two observed differences in this byte-range test.
+            types = lib/'TypesExternal_Template.lean'
+            blocks = types.read_bytes().split(b'\n\n')
+            index = next(i for i, b in enumerate(blocks) if b.startswith(b'/-- [sandbox_controller_core::ids::SandboxId]'))
+            sandbox, tenant, operation = blocks[index:index+3]
+            def ordered(ids):
+                return b'\n\n'.join(blocks[:index] + ids + blocks[index+3:])
+            valid = ordered([operation, sandbox, tenant])
+            types.write_bytes(valid)
+            wrong = original.replace(RETAINED, REPLACED)
+            path.write_bytes(wrong)
+            self.assertEqual(read_generated(directory, 'ignore-operation', cfg), wrong)
+            for invalid in (ordered([operation, tenant, sandbox]), ordered([operation, operation, tenant]),
+                            valid.replace(b'axiom sandbox_controller_core.ids.OperationId : Type',
+                                          b'axiom sandbox_controller_core.ids.OperationId : Bool')):
+                types.write_bytes(invalid)
+                with self.assertRaisesRegex(ValueError, 'external ID'):
+                    read_generated(directory, 'ignore-operation', cfg)
+            types.write_bytes(valid)
+            path.write_bytes(wrong.replace(REPLACED, REPLACED.replace(b'with operation', b'with owner')))
+            with self.assertRaisesRegex(ValueError, 'operation substitution'):
+                read_generated(directory, 'ignore-operation', cfg)
+            path.write_bytes(wrong + b'\n-- changed sibling')
             with self.assertRaisesRegex(ValueError, 'outside'):
                 read_generated(directory, 'ignore-operation', cfg)
             (lib/'Extra.lean').touch()

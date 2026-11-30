@@ -1,0 +1,29 @@
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -1601,13 +1601,13 @@
+ d0f842916ee5a9be96eb5c8a6f5df4bd267b702e6fe9a3d52ccbf13aa685a0ae  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingCase.lean.in
+ 49b606ec67e2f6509ebf121125df0cb372c29cc5593747c09c13d616a961ee36  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingCorrect.lean.in
+ 59106d3575cb7ec9fd8ebb837502ec556c2043adc3c1f67a4e7c6177969a0ce9  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingPort.lean.in
+-29a87fb869e508ef4f7e171ca3872348a881a3033de7e7f2a7000d4b6134e2f3  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingWrong.lean.in
+-a96f4e07f6e1a8c10c300619dc223e4803a2b006b2ef1682ce5910d4f931fb92  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/binding_capture.py
++81284906de80a62c4762dc8d499bfd01104313a3222d4810046f9a16e1632dac  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/RecordBindingWrong.lean.in
++1b42c32644c1122942f2500635522c1bd8e03f3b45de2d3d22cc84045f41a425  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/binding_capture.py
+ 19492bd27e142ed987bb2356dcb70b18e053f3afcb44ddd42d092e5ae6666ab3  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/binding_mutation.py
+ f9fcdf913f25e3bf0af2a89ae630798570724200055b396cf268b7a3e291da3c  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/check.py
+ ce3aace872d55c88450d1f7a2103ad8e6090f3a251281daa3a3a62bab8c5be2a  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/native.py
+ b827be3dbde9c9c06c7535be4a1123c7cf05397922c6202522bb499d9c12016b  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/native.rs.in
+-913cdcf48f1c12a7bda24eb7907286fe5ed7cf4ed22d0ded5540f0a516170bbf  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/test_inputs.py
++0b4ff39234d2109be92577b4748e9fafc4dbf02c33749e33cc788cd333cd1cae  verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/test_inputs.py
+ 5841593f07996d1a05a2b72c7e2bf65a62570595d5f0445bb9cf5415cdf128c7  verification/experiments/stage1-protocol/unload-parent-link/continued-work-question/RecoveredQuestionCase.lean.in
+ 76d707d2cedee1dec5faee233070d2ebb02bc20158a310bee584622e0f7c7d26  verification/experiments/stage1-protocol/unload-parent-link/continued-work-question/RecoveredQuestionConstructor.lean.in
+ 4f937524449d7908209413de714e0afebd08b9126c4408e4ef3fc2fcd78b9d4a  verification/experiments/stage1-protocol/unload-parent-link/continued-work-question/RecoveredQuestionInputs.lean.in
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2833,3 +2833,7 @@
+ ### #635 · 历史 Pause 操作号错误版
+
+ 原始两套 Charon/Aeneas 文件对应正常代码及多要求一次操作号相等的真实 Rust。类型文件中的闭包源位置随插入行后移，函数变化限定在真实历史读者。相异操作号的同一组输入在错误生成体上得到空值，既有有值见证驳回同一个成功合同。见[生成位置与证明入口](../verification/experiments/stage1-protocol/unload-parent-link/historical-identity/README.md)。正常版包含继承的 SQLite 绑定名称诊断，全闭包验收与 ning 签收单列。
++
++### #635 · Unload 首行本地绑定的错误调用
++
++错误 Rust 将首行的 operation 替换成调用方的 operation。固定抽取将同一个 OperationId 外部声明移到 SandboxId、TenantId 之前。复核比较三个完整声明、调用处的字段替换及其余生成内容。原首错合同在这份真实调用上被相异操作号见证驳回。本地逐文件复读与 ning 的验收分列。见[本地绑定检查](../verification/experiments/stage1-protocol/unload-parent-link/continued-record-binding/README.md)。
