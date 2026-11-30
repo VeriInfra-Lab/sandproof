@@ -106,3 +106,65 @@ class GateATests(unittest.TestCase):
             conn.execute('UPDATE host_checkpoint_material SET phase=1')
             with self.assertRaisesRegex(ValueError, 'durably adopted'):
                 gate.adoption(conn, root, key, request, checkpoint, approved)
+
+
+class GateAStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.key = dict(owner='1', deployment='fixture', window=1, sequence=1)
+        self.accepted = dict(key=self.key, session='sandbox-1', accepted_version=1)
+
+    def test_replacement_cleaned_persists_both_views_under_original_create(self):
+        from unittest.mock import Mock
+
+        creating = dict(session='sandbox-1', operation=self.key, current_version=1, phase='creating')
+        cleaned = dict(creating, operation=dict(self.key, window=2, sequence=2),
+                       current_version=2, phase='cleaned')
+        client = Mock(owner_key='fixture-credential')
+        client.call.side_effect = [(503, b''), (200, json.dumps(creating)), (200, json.dumps(cleaned))]
+        client.check_view.return_value = creating
+        client.remaining.return_value = .01
+        with TemporaryDirectory() as temp, patch('_gate_a_startup_evidence.time.sleep'):
+            root = Path(temp)
+            with self.assertRaisesRegex(gate.CreateStartupFailure, 'original-create-superseded'):
+                gate.wait_running(client, root, self.accepted)
+            evidence = json.loads((root / 'gate-a-create-failure.json').read_bytes())
+        self.assertEqual(evidence['original_create'], self.accepted)
+        self.assertEqual(evidence['last_original_view'], creating)
+        self.assertEqual(evidence['last_public_view'], cleaned)
+        client.check_view.assert_called_once_with(creating, self.accepted)
+        client.operation_completed.assert_not_called()
+
+    def test_original_owner_is_canonical_and_uses_transport_credentials(self):
+        from unittest.mock import Mock
+        import training_checkpoint_gate_a_recover as recover
+
+        config = dict(deployment_id='fixture', bind='127.0.0.1:80',
+                      credentials=[dict(tenant=1, secret='fixture-credential')])
+        current = dict(session='sandbox-1', operation=dict(self.key, window=2, sequence=2),
+                       current_version=2, phase='cleaned')
+        opener = Mock()
+        opener.open.return_value.__enter__ = Mock()
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(current).encode()
+        with patch.object(recover.urllib.request, 'build_opener', return_value=opener):
+            self.assertEqual(recover.owner_query(config, self.accepted), current)
+            sent = opener.open.call_args.args[0]
+            self.assertEqual(sent.headers['X-api-key'], 'fixture-credential')
+            with self.assertRaisesRegex(ValueError, 'noncanonical'):
+                recover.owner_query(config, dict(self.accepted, key=dict(self.key, owner='01')))
+        self.assertEqual(opener.open.call_count, 1)
+
+    def test_resume_rejects_a_manager_exit_without_its_stop_intent(self):
+        import training_checkpoint_gate_a_recover as recover
+
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            original = dict(pid=42, start_time_ticks=15)
+            with self.assertRaisesRegex(ValueError, 'without its recorded stop intent'):
+                recover.stop_role('center', output, {}, dict(center=original), 'boot')
+            self.assertFalse((output / 'center-exit.json').exists())
+            recover.write_once(output / 'center-stop-intent.json', original | {'boot_id': 'boot'})
+            with patch.object(recover, 'original_process', return_value=False):
+                recover.stop_role('center', output, {}, dict(center=original), 'boot')
+            self.assertEqual(json.loads((output / 'center-exit.json').read_text()),
+                             original | {'boot_id': 'boot'})
