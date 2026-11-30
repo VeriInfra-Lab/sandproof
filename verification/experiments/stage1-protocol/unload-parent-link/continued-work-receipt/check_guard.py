@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 
 import caller_view
+import current_caller
 from guard_input import END, HERE, PARENT, ROOT, wrong_end
 sys.path.insert(0, str(PARENT))
 import accessor_provider as accessor
@@ -38,9 +39,9 @@ def merged_normal(project, variant, provider):
     return files
 
 
-def compose(files, variant):
+def compose(files, variant, captured):
     files = dict(files)
-    caller_view.install(files, HISTORY)
+    caller_view.install(files, HISTORY, captured)
     for p in HERE.glob('*.lean.in'):
         files[p.stem] = p.read_bytes()
     return HISTORY.select(files, ROOTS[variant])
@@ -109,6 +110,7 @@ def main():
             raise ValueError('expected the completed normal recovered-question root')
         capture = caller_capture.capture(output/'comparison', args.tools.resolve(strict=True))
         result['commands'].extend(capture['commands'])
+        captured, _ = current_caller.read(output/'comparison')
         getter_hashes = {}
         for variant, root in ROOTS.items():
             folder = output/variant
@@ -116,7 +118,7 @@ def main():
             files = merged_normal(parent/'project', variant, other_project)
             getter_hashes[variant] = admitted(files, normal, other, variant, other_project, folder)
             project = folder/'project'
-            inputs = HISTORY.leaf.write_project(project, compose(files, variant), root, 'unload-receipt-guard',
+            inputs = HISTORY.leaf.write_project(project, compose(files, variant, captured), root, 'unload-receipt-guard',
                                                  packages, mcp)
             check_plan.binding.write_json(folder/'inputs.json', dict(root=root, files=inputs))
             actual = check_plan.binding.check(project, variant, inputs, folder/'physical', root=root)

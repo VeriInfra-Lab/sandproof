@@ -39,6 +39,12 @@ python3 "$component/check_guard.py" \
   --tools "$aeneas_root" --packages "$lake_packages" --lean-mcp "$lean_mcp" --output "$run/formal"
 ```
 
-入口核对 #1165 正常根的 270 个文件、#1018 错误 getter 的 217 个文件、原 Charon/Aeneas 和 Rust 变异，并对两棵新工程的物理闭包进行逐文件检查。比较器另用仓库原 `regenerate.sh caller` 的二十个根在本次源码归档上抽取，逐字核对 Types、Funs 和 translation.json。组合时只给 26 个会重名的枚举实例加限定名，仍用固定 Aeneas 生成原判别值。生成工程时核对原类型、隔离结果和反向恢复，保留业务函数体。旧 capture-caller 总清单的其它变化由原组件跟踪。
+入口核对 #1165 正常根的 270 个文件、#1018 错误 getter 的 217 个文件、原 Charon/Aeneas 和 Rust 变异，并对两棵新工程的物理闭包进行逐文件检查。比较器另用仓库原 `regenerate.sh caller` 的二十个根在本次源码归档上抽取，核对归档和 LLBC 中的 19 份本地 Rust、生成选项与全部四个 Aeneas 输出。V3 生成子进程隔离 V4 的可选捕获环境变量，沿原命令运行固定工具。下游从本次抽取读取完整 Types、Funs 和函数映射，外部声明的已审适配仍按原版内容校验。组合时只给 26 个会重名的枚举实例加限定名，仍用固定 Aeneas 生成原判别值。生成工程时核对原类型、隔离结果和反向恢复，保留业务函数体。当前映射有 222 条函数记录，涉及 192 个不同的 Rust 名称。原 V4 冻结为 218 条、190 个名称。新增的 Store 与撤销函数及修改后的补偿转换由 V4 独立复验。本包消费结束回执比较、沙箱查询和 Seal 查询。
 
 `registration.patch` 是基于 #1165 登记候选的公共改动，交主控合并。它把两棵证明根、原生失败断言及七份日志接到原协议入口。
+
+主控在 #1175 的候选之上应用 [V3 当前输入清单补丁](current-caller-registration.patch)。ning 可先单独复核生成，再运行上面的正式入口。
+
+```sh
+flock "$proof_lock" python3 "$component/caller_capture.py" --tools "$aeneas_root" --output "$run/current-caller"
+```

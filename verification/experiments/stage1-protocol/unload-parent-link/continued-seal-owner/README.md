@@ -24,4 +24,4 @@ flock "$proof_lock" python3 "$component/check_seal.py" \
   --packages "$lake_packages" --lean-mcp "$lean_mcp" --output "$run/recovered-seal-owner"
 ```
 
-全捕获差异、缺少上游完整回执或逐页诊断失败都会阻止正式入口通过。按单个符号核对生成声明及新增文件的开发结果在 PR 中单列。
+检查器读取 [V3 二十根抽取的完整回执](../continued-work-receipt/README.md)。它核对映射中的实际定义编号、LLBC 源码跨度、生成声明以及两棵工程导入的完整函数模块。输入漂移、上游回执不完整或逐页诊断失败都会阻止正式入口通过。

@@ -1,0 +1,81 @@
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -1645,18 +1645,18 @@
+ 42adee2e922de334bf192ed1fd56edea9ea85dcfb4b6c3f759ba79847d2aec39  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/RecoveredReceiptGuard.lean.in
+ c4a221246f8eae8f9662bb60b841a9066e4993001a9ba277b7b1e525f5e0411d  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/RecoveredReceiptWrong.lean.in
+ 1f62f16c7424d9611b77f8f6d195adfed894531639fb1c123d1889391c7191e2  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller-enums.txt
+-f9ae8527b36f0cae58590a70660fb8817186368a282e03f145714b582c838981  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_capture.py
+-0b5c7f6e2bfceed19f56ac2b55799db6ea6189c105a02e0befbd7572c97d529d  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_view.py
+-4542f56e11ea948f4f75f72acc33b191cb3f7d93f68107e714e4c1a7eb13d2ba  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/check_guard.py
++bfd8d98e05c6fa1500e39ab8baa06e5cbfe39b800ef6cedaf5301c53da21ff3d  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_capture.py
++c2c896bdd40e9c5794d2246bad62ac059f44dbaa4b16d3a74b813fe4d355d1fd  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/caller_view.py
++90f79e504d4c21f88c9e8623c5df60ab06a3331a86274dabb7da9e417695c295  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/check_guard.py
+ 3aa62b8e467c7a42e736e0eca8ab44384bf646f57b46d5baee2cb335add101d8  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/enum-instances.lean.txt
+ d5dccaf1c8ae7bdf131c918c9334d462c58c2de0f3df56df1803e0faaa0d8ec8  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/guard.rs.in
+ 749a3b773097323e60f8dfdd8e63d7d4221044408b676c432cc92033639f0b45  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/guard_input.py
+ 2e0b2d9c6bae4628af8728d6f44cf32a4195c0f6b375ebcd30573f0cdbc8c3a5  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/native.py
+ c999d16e5688746b79b803332cb99c9a9b156d7058e45598c25bee7421a8bc3a  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/site-observer.rs.in
+-d3a5f7ce014db4294c4d6a59cc3a6111e308812cde93a97e41f1ff5f660d57e9  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/test_guard.py
++46688cb1540258e4c41bd62ac30a58ed80b2b63dd5cdc6309b0977a3a25952c9  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/test_guard.py
+ 6163d8f51f300e5c591850fc3f7413cad8e4c8b7b567e897922a65f29a1168ee  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/RecoveredReceiptVm.lean.in
+ 7cfcdde26b1badae8180f019f27ff555c79355d30ba54c27099b67d7b171b297  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/RecoveredVmComparison.lean.in
+-8fd794dc9ba532b17dac011c8144afab32744abee32000ee67b45cbcd6c0b739  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/check_control.py
++aa48802a051ae7e485d7cedf5b2ce18c4cde951f49063141d4b0c8c1851e59cf  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/check_control.py
+ 46daa3d8e7c9520175af9fd21380654a648f0e7826785054639a863b9af8aade  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/control_input.py
+ 049424c9d08279c595a1ebaab8c4175b4cf117abbbb562ba3183f22ba39f6a02  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/native.py
+ ca424fb1a5b035056044449b6a7b05d013e71a31cd396dbca40f13b465298cb4  verification/experiments/stage1-protocol/unload-parent-link/continued-work-control/prefix.rs.in
+@@ -1670,10 +1670,10 @@
+ fd9c677a0af4b9d03ecf67101c24cb714fb56e7aba04d19c4c7c082aa53be000  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/RetainedFullActual.lean.in
+ 5ba3107e6cad6a1ad4e369d5d20104c2a663f4d3371081f06d659b60c236d14c  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/RetainedFullConnection.lean.in
+ 17cabdfceb52f0865aba8cf68aeb8f6f50b8fb10fe1367a7d6480e3d677c6f90  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/RetainedFullField.lean.in
+-64ef45692469f2f01193e92428d9ef34739a775969ce199bdb6a45387ebce4b2  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/check_payload.py
++ea9781b2dcbaf6df56a3be867492d4e8f460b305bdf0d38c9f49aab6619af5aa  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/check_payload.py
+ 2d6853b922722a1251e90f3c33ea904f5c44ee885ff1ba0f1534723abb8389ac  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/native.py
+ 8d9e5c8c7046d73b5261b14c5da57e21dc12dac1c796ddda81f82167b5630ea1  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/payload_input.py
+-dac976bf12e86bbc0fbf3f92241e8c212c8ff37d5e4791ed3dc9781a96bce291  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/payload_sources.py
++8d9d9038a4da38f9bb81763cf6a36fd6353994599bf7ae37438cf27f4fba1bde  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/payload_sources.py
+ 56d7569af3223f314d130e617a972a73ef3875d255fe72405506f3b801cd3a45  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/probe.rs.in
+ b9e26aad6e9a006344a4227f07e64d4c617b071ae535410d8247d50471f08601  verification/experiments/stage1-protocol/unload-parent-link/continued-work-payload/test_payload.py
+ 9de0c228f626039e492ae14097c1ce3b33cfb9d26ba3365ac8ba334c17b6c04b  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/RecoveredWorkPorts.lean.in
+@@ -1685,7 +1685,7 @@
+ 4d97b52a9658ad7a6b7044ab111c342864a736457bd1d4af5aa70c20db411550  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/WorkParentPrefix.lean.in
+ a90a53d190a9fbe55645430ccbef3a404399be101c9b876a5ed8260a80bade28  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/WorkParentReceiptRoutes.lean.in
+ d7f88ad0559fd40f6bce3cf2c0dc6446f39db212a2e1aad48fdd6c8a7bcc7570  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/WorkParentSpec.lean.in
+-c61cd57250c2ff5d01e1e2cf67bb14ec2fbfd0590d25c5e302ae7b562a3a16b6  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/check_parent.py
++5c1c0000c57c3eaca7c6a43b0cdf95d96708656766a52f89902d4eeebcc31352  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/check_parent.py
+ 0f8b4bc1112a5889945b485ac593320867025ded49cc17db961c2bba1599c507  verification/experiments/stage1-protocol/unload-parent-link/continued-work-parent/test_inputs.py
+ 7615e455b326f44215fe20e5ec2ff873a6542b348f992199233aaad5132fbdb8  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/GetterNativeValues.lean.in
+ f861d12368c78136bb749e61902a13e79cb0888f7b3144582222420d931c4946  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/GetterParent.lean.in
+@@ -1693,12 +1693,12 @@
+ 5280a8267f167d85717bd520960352f4149f46ad23aa983085367160950fe65e  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/GetterParentWrong.lean.in
+ 0b7cfe548f335bc7ef605240d1b93bd877a60e59f40c5a2049cdb2c908cf9758  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/GetterRecordValues.lean.in
+ 104573e78f03aa86740c6acc4fa80c556568a2e2d5d3c64ec2c208ba67d1541f  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/WorkParentGetterTransport.lean.in
+-9e61c81cb7f73969405dcdcdef779dc163ab365152032bf0e107cd11782ddf46  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/check_getter.py
++94b493a05406d4adc748bf84adc992101e1b665913ca94797d095f18aeb4e891  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/check_getter.py
+ bbc0d4e61be348de865c4e1bc936b756cb9e29886ef2d307ab77157bcfa31c05  verification/experiments/stage1-protocol/unload-parent-link/continued-work-getter/test_inputs.py
+ 4a50489dec97e45e59185bcff3defa2713bf176143fe5b260b75514d965e0cdb  verification/experiments/stage1-protocol/unload-parent-link/continued-work-fields/GetterConstruction.lean.in
+ ca9dfcedfd7640a1419f041f6d1e5ed8e48caad0eb6388d9bef680dd18cbcbcd  verification/experiments/stage1-protocol/unload-parent-link/continued-work-fields/GetterConstructionCase.lean.in
+ 7fd5a07ac5c63537a1b93c7609e0dd91f4a1dd1a6882c7ddd459b962a87bf4f5  verification/experiments/stage1-protocol/unload-parent-link/continued-work-fields/GetterConstructionLocalKey.lean.in
+-a9d57d5ca819becc29a1e98bd7b811be6120310c416e5dace8fc261a135c437c  verification/experiments/stage1-protocol/unload-parent-link/continued-work-fields/check_fields.py
++c5360b088b99ff772d941fc62aab8406a82bcff83ed3823d39271a96e7f03e14  verification/experiments/stage1-protocol/unload-parent-link/continued-work-fields/check_fields.py
+ f94ab753cfbace81b4f0ca40e1b27fe59e05dd185409fd8292ecf68bf580fdf5  verification/experiments/stage1-protocol/unload-parent-link/continued-work-fields/test_inputs.py
+ b7f4ce2d704c58d180aa47bb0938d2efe39c8359285dec2b911949327952f76a  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/SealOwnerFirst.lean.in
+ 3f535df1edaae526427294f7e19d7ac988ee900b3267c6d3f9e27e7a98867ac2  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/SealOwnerLocalKey.lean.in
+@@ -1706,5 +1706,7 @@
+ eedf317049bca4e2dc83d28d1431f4825e33c9c8796cffde3e28e011a640268f  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/SealOwnerQuestion.lean.in
+ 84b7b743edb1202a85642c7e67afd980f7d4d2ba4003ecaba566fe59ab7e5142  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/SealOwnerRead.lean.in
+ 2a1281580b37a8e18123bf772b209fb41572f634e17556e9d7de64802f2a2ef6  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/SealOwnerWorld.lean.in
+-12b75f3a660d29dbd524537f864ee0298230703b11c678ff1d21588d9be58f26  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/check_seal.py
+-687a76579c546c1acdf5afa995ad7fcc05bc2776ce253e363de8f76ed912a1f9  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/test_inputs.py
++55d19d0e2197d138539cd13356854b976b95dea3d2407a05ac9c3486721ada97  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/check_seal.py
++e85828f7c482d7f374890ab9bb21a2d0f89d9766248cfd6bb798c7aadf1fba94  verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/test_inputs.py
++ed04b7fb5fe82063e00e6623fc42d69a58efc6319b2723a876f28cd38740711f  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/current-caller.json
++3128caa0d984eabfaf83dc91dd95438929d1e012c56222cfdf190c92ae0260b3  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/current_caller.py
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2853,3 +2853,5 @@
+ ### #635 · 恢复 Unload 的请求与 Seal 所属操作
+
+ 在历史身份和有序记录选择使用的同一个 World 中，以所选行的完整 Seal 命令查询第一条匹配的逻辑效果。具体见证的首条记录通过具名校验端口，真实正常父调用构造的问题与查到的 Seal 同属操作 2、尝试号为 3。真实错误父调用返回操作 3，违背同一所有者合同。变更 manifest 摘要后查询返回空。整行校验成功、完整 matches_action 与网关仍单列。[定理、表示与复查入口](../verification/experiments/stage1-protocol/unload-parent-link/continued-seal-owner/README.md)。
++
++V3 的结束回执比较、沙箱与 Seal 查询从原二十根抽取读取当前完整的 CaptureCaller。输入检查绑定 19 份本地 Rust、LLBC 选项、映射和全部生成文件。V4 的补偿转换继续由 V4 独立验收。[输入和复跑命令](../verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/README.md)。

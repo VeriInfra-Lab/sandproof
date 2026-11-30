@@ -10,8 +10,8 @@ sys.path.insert(0, str(HERE.parent / 'continued-work-getter'))
 import check_getter as getter
 
 binding, parent, history = getter.binding, getter.parent, getter.history
-NORMAL = ('GetterParentCase', 299, '7b78f617ef6741292a49f2518c41b825b244a168a34a2423ca026bb87c93e04c')
-LOCAL = ('WorkParentLocalKeyCase', 290, 'b04abed0d01fe1cb0dded017dd72da29c5aeb70fa316af03afb9097fd72844a8')
+NORMAL = ('GetterParentCase', 299, '9fa877bea7f8d0f89b1e2d1b663f66c44f838bb2719b631b9d52ac21f0c185aa')
+LOCAL = ('WorkParentLocalKeyCase', 290, '820406f6d2d5fb2b349c77d166293f2e7fa43e86b4a333cb257e1d94b215f883')
 ROOTS = {'original': 'GetterConstructionCase', 'local-key': 'GetterConstructionLocalKey'}
 CALLS = {
     'controller.lifecycle_inbox.source_work.SourceWork.impl.requirement': 'SourceSavedQuestionView.lean',

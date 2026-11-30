@@ -75,14 +75,9 @@ def projections(original, proofs, out, files):
     return key
 
 
-def sandbox(files):
-    view = guard.caller_view
-    view.install(files, history)
-    # view.install verifies the manifest against its fixed revision.
-    manifest = (ROOT / 'verification/capture-caller-inputs.sha256').read_text().splitlines()
-    sums = {name: h for h, name in (line.split('  ', 1) for line in manifest)}
-    history.sources.checked(ROOT / 'controller-core/src/store.rs', sums['controller-core/src/store.rs'])
-    entries = json.loads((ROOT / view.RAW / 'translation.json').read_bytes())['functions']
+def sandbox(files, captured):
+    guard.caller_view.install(files, history, captured)
+    entries = json.loads(captured['translation.json'])['functions']
     entry = mapping(entries, 'sandbox_controller_core::model::{sandbox_controller_core::model::World}::sandbox_record',
                     'CaptureCallerRust.sandbox_controller_core.' + GET_SANDBOX, 'CaptureCaller/Funs.lean',
                     'controller-core/src/model.rs')
@@ -95,7 +90,7 @@ def sandbox(files):
     files['RecoveredWorldView.lean'] = render('RecoveredWorldView.lean', b'-- INSERT WORLD SANDBOX ACCESSOR', body)
 
 
-def compose(parent, wrong_parent, original, proof, output):
+def compose(parent, wrong_parent, original, proof, output, captured):
     files = guard.merged_normal(parent, 'original', None)
     other = binding.closure(wrong_parent, ['RecoveredQuestionWrong.lean'], active_view='lakefile.toml')
     guard.check_plan.check_inventory(other, 271, SWAPPED_INPUTS)
@@ -104,7 +99,7 @@ def compose(parent, wrong_parent, original, proof, output):
         if files.setdefault(name, value) != value:
             raise ValueError('different common input for the real swapped constructor: ' + name)
     key = projections(original, proof, output, files)
-    sandbox(files)
+    sandbox(files, captured)
     for name in ('RecoveredEndEquality', 'RecoveredReceiptGuard'):
         files[name + '.lean'] = (guard.HERE / (name + '.lean.in')).read_bytes()
     for name in ('RetainedFullField', 'RetainedFullConnection', 'RecoveredSandboxLookup',

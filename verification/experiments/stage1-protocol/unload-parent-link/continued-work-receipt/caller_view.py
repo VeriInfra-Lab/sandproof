@@ -10,19 +10,15 @@ ATTRIBUTE = b'@[discriminant isize]\n'
 COMPARE_INPUT = 'a2f7ae7deb0a236e58d4fa9cbca446523ff90c52'
 
 
-def install(files, history):
+def install(files, history, captured):
     from subprocess import check_output
     manifest = Path('verification/capture-caller-inputs.sha256')
     data = check_output(['git', 'show', COMPARE_INPUT+':'+str(manifest)], cwd=ROOT)
-    if (ROOT/manifest).read_bytes() != data:
-        raise ValueError('the original capture input inventory changed')
     rows = {n: h for h,n in (line.split('  ', 1) for line in data.decode().splitlines())}
-    for n in ('controller-core/src/capture/continuation.rs','controller-core/src/model.rs','controller-core/src/ids.rs'):
-        history.sources.checked(ROOT/n, rows[n])
-    for name in ('CaptureCaller/Types.lean','CaptureCaller/FunsExternal.lean','CaptureCaller/Funs.lean','translation.json'):
-        content = history.sources.checked(ROOT/RAW/name, rows[str(RAW/name)])
-        if name.endswith('.lean'):
-            files[name] = content
+    external = 'CaptureCaller/FunsExternal.lean'
+    files[external] = history.sources.checked(ROOT/RAW/external, rows[str(RAW/external)])
+    for name in ('CaptureCaller/Types.lean', 'CaptureCaller/Funs.lean'):
+        files[name] = captured[name]
     types = 'CaptureCaller/Types.lean'
     data = files[types]
     names = (HERE/'caller-enums.txt').read_text().splitlines()
@@ -35,7 +31,6 @@ def install(files, history):
     enum_types = ',\n    '.join('``'+PREFIX+n for n in names)
     stub = (HERE/'enum-instances.lean.txt').read_text()
     files['RecoveredReceiptEnums.lean'] = stub.replace('ENUM_NAMES',enum_types).encode()
-    external = 'CaptureCaller/FunsExternal.lean'
     line = b'import CaptureCaller.Types\n'
     if files[external].count(line) != 1:
         raise ValueError('expected the original capture type import')
