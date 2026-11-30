@@ -336,6 +336,15 @@ impl ControllerJournal {
         work: &CheckpointMaterialWork,
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
+        let mut material = self.open_checkpoint_reader(root, work)?;
+        transfer(&mut material)
+    }
+
+    pub(crate) fn open_checkpoint_reader(
+        &mut self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<Vec<CheckpointReadMaterial>, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let (limits, saved, inserted) = pin_reader(&tx, root, work)?;
         if inserted {
@@ -343,13 +352,12 @@ impl ControllerJournal {
         } else {
             drop(tx);
         }
-        let mut material = read_graph(
+        read_graph(
             &self.journal.connection,
             root,
             saved,
             limits.max_checkpoints,
-        )?;
-        transfer(&mut material)
+        )
     }
 
     /// Called by the trusted driver only after the original destination has

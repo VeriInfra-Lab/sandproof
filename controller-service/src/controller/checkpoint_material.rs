@@ -7,7 +7,9 @@ mod restore_fence;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 pub(crate) use preparation::PreparationBinding;
-pub use preparation::{CheckpointPreparation, CheckpointPreparationStatus};
+pub use preparation::{
+    CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
+};
 pub(crate) use restore_fence::RestoreFenceStatus;
 #[cfg(test)]
 pub(super) mod tests;

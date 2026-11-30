@@ -569,6 +569,88 @@ fn actual_enospc_releases_exact_child_after_reopen() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a dedicated XFS project with an inode hard limit of at most 256"]
+fn actual_mkdir_edquot_releases_exact_child_after_reopen() {
+    let limited = std::env::var_os("SANDPROOF_CHECKPOINT_ENOSPC_ROOT")
+        .expect("set the dedicated XFS project root from the registered run");
+    let owned = tempfile::tempdir().unwrap();
+    let material = tempfile::tempdir_in(&limited).unwrap();
+    let fillers = tempfile::tempdir_in(&limited).unwrap();
+    let database = owned.path().canonicalize().unwrap().join("controller.db");
+    fs::set_permissions(material.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut journal = tests_support::open(&database, NAMESPACE).unwrap();
+    let fixture = Fixture {
+        _directory: owned,
+        database,
+        material: material.path().canonicalize().unwrap(),
+    };
+    journal
+        .configure_checkpoint_materials(
+            &fixture.material,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 2,
+                max_bytes: 4096,
+            },
+        )
+        .unwrap();
+    let a = plan("a", 1);
+    let adoption = fixture.save(&mut journal, &a);
+    let mut b = plan("b", 2);
+    b.physical_parents.push(CheckpointMaterialParent {
+        checkpoint: a.checkpoint.clone(),
+        kind: CheckpointMaterialKind::FileLayer,
+        receipt_sha256: adoption.digest().unwrap(),
+    });
+    journal
+        .reserve_checkpoint_materials(&fixture.material, &b)
+        .unwrap();
+    for ordinal in 0..=256 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(fillers.path().join(ordinal.to_string()))
+        {
+            Ok(_) => assert!(
+                ordinal < 256,
+                "dedicated project did not enforce inode limit"
+            ),
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::QuotaExceeded);
+                break;
+            }
+        }
+    }
+    let error = journal
+        .stage_checkpoint_material_streams::<&[u8]>(&fixture.material, &b, |_, _| {
+            panic!("mkdir ran out of inodes before opening export streams")
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, JournalError::Io(error) if error.kind() == std::io::ErrorKind::QuotaExceeded)
+    );
+    drop(journal);
+    let mut journal = fixture.reopen();
+    assert!(matches!(
+        journal.checkpoint_material_status(&fixture.material, &b),
+        Err(JournalError::OperationFailed),
+    ));
+    assert_readable(&fixture, &journal, &adoption);
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &material_retirement(&adoption, 3), 50,)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&fixture.material, &plan("c", 4))
+            .unwrap(),
+        HostCheckpointMaterialReservation::Accepted,
+    );
+}
+
 fn material_work(receipt: &HostCheckpointAdoption, sequence: u64) -> CheckpointMaterialWork {
     let mut operation = receipt.operation.clone();
     operation.sequence = sequence.try_into().unwrap();
@@ -650,6 +732,7 @@ fn source_space_error_keeps_original_reservation() {
         Err(JournalError::Io(_))
     ));
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
+    drop(journal);
     assert_eq!(
         fixture
             .reopen()
@@ -953,6 +1036,7 @@ fn preparation_fixture(
         boot_id: "original-boot".into(),
     };
     let original = CheckpointPreparation {
+        domain: CheckpointPreparationDomain::Fork,
         reader,
         original_prepare: digest(b"original prepare"),
         runtime_id: "vm-fixture".try_into().unwrap(),
@@ -1028,6 +1112,31 @@ fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
         journal.checkpoint_preparation(&fixture.material, &reordered),
         Err(JournalError::Conflict)
     ));
+    // A durable claim predates delivery. Once the original guest import is
+    // read back, the matching ordinal can acquire exactly one send permit.
+    assert!(matches!(
+        journal.permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[1]),
+        Err(JournalError::Conflict),
+    ));
+    assert!(
+        journal
+            .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
+            .unwrap()
+    );
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.permit_checkpoint_prepare(&binding, 1, &original.candidate_plans[1]),
+        Err(JournalError::CommitUncertain(_)),
+    ));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    for (ordinal, plan) in original.candidate_plans.iter().enumerate() {
+        assert!(
+            !journal
+                .permit_checkpoint_prepare(&binding, ordinal, plan)
+                .unwrap()
+        );
+    }
 
     let first = digest(b"first verified preparation");
     let second = digest(b"second verified preparation");
@@ -1058,7 +1167,9 @@ fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
 fn preparation_claim_failure_rolls_back_the_original_reader() {
     let (fixture, mut journal) = Fixture::new(1);
     let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
-    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    let (mut original, carrier, process) =
+        preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    original.domain = CheckpointPreparationDomain::Restore;
     let reader = &original.reader;
     let binding = PreparationBinding {
         original: &original,
@@ -1199,6 +1310,10 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
         RestoreFenceStatus::Absent
     );
     assert!(!closed(&journal, carrier.generation()));
+    assert!(matches!(
+        journal.claim_checkpoint_preparation(&fixture.material, &binding),
+        Err(JournalError::Conflict),
+    ));
     assert!(
         journal
             .require_checkpoint_preparation_reader(&original.reader)

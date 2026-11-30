@@ -421,6 +421,12 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
 当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
 
+#1180 的宿主后续在原 SQLite 强制保留失败身份，并在原写者确认本地空间拒绝、精确临时文件及
+目录收尾后移除 Reserved 子材料和父边。未确认的传输、文件身份、同步或提交仍持原责任。
+Restore/Fork 按原候选序号和私有计划摘要提交 Prepare 许可。旧库已有未知记录没有新许可；
+Restore 还要在原 carrier gate 内核对 C 围栏和排空。上述实际文件系统、SQL 联动及来宾发送
+边界未抽取，既有局部模型和旧候选的 KVM 结果不能作为这次修改的证明。
+
 #1184 的 [HistoricalFork](../SandboxModel/BranchCheckpoint/HistoricalFork.lean)
 保持以原候选回执为前提的局部义务。注册宿主叠加候选以实际 Redis、SQLite 和原
 VMM gate 接口组合派发，准备、逐路丢弃及读者结算经过受控提供方回归。

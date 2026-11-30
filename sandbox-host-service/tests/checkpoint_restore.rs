@@ -10,19 +10,23 @@ use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
     CheckpointMaterialSource, CheckpointMaterialTarget, CheckpointMaterialWork,
     CheckpointReadMaterial, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, JournalError,
+    application::CheckpointPreparationIo,
 };
 use sandproof_host_service::{
     HostLifecycle,
     checkpoint_material::restore::{
-        RestoreGuestEffect, RestoreGuestIdentity, RestoreGuestPlan, RestoreGuestProcess,
-        RestoreGuestTransport,
+        RegisteredRestorePlan, RestoreGuestEffect, RestoreGuestIdentity, RestoreGuestPlan,
+        RestoreGuestProcess, RestoreGuestTransport,
     },
 };
 use sandproof_node::branch_recovery::{
     ActionOutcome, RecoveryPlan, RecoveryProgress, RecoveryReceipt,
 };
 use sandproof_protocol::{
-    checkpoint::{TargetExecution, TargetId, TargetPrecondition},
+    checkpoint::{
+        Action, PROTOCOL_VERSION, Request, TargetExecution, TargetId, TargetPrecondition,
+        restore::RestoreDispatch,
+    },
     lifecycle::{ContentDigest, LifecycleAccessIdentity, LifecycleOperation},
 };
 use serde_json::{Value, json};
@@ -79,6 +83,11 @@ impl RestoreGuestTransport for FakeGuest {
         let request: Value = serde_json::from_slice(request)?;
         let action = request["operation"].as_str().unwrap();
         self.history.lock().unwrap().push(action.into());
+        if action == "checkpoint_material_observe" {
+            return Ok(serde_json::to_vec(
+                &json!({"status": "imported", "plan": request["plan"]}),
+            )?);
+        }
         if matches!(
             action,
             "checkpoint_restore_observe" | "checkpoint_freeze_source"
@@ -291,7 +300,7 @@ fn check_freeze_exchange(
 }
 
 #[tokio::test]
-async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_prepare() {
+async fn restore_reader_observes_original_import_then_sends_prepare_once() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let material_root = root.join("materials");
@@ -308,7 +317,7 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
     let work = CheckpointMaterialWork {
         operation: progress.plan().key.clone(),
         node: parent.node.clone(),
-        destination: Some(parent),
+        destination: Some(parent.clone()),
         material: CheckpointMaterialBinding {
             checkpoint: adopted.checkpoint.clone(),
             manifest: adopted.manifest_sha256,
@@ -324,6 +333,33 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
         material_budget: 1024.try_into().unwrap(),
     };
     let bound = || RestoreGuestPlan::new(&progress, work.clone(), &guest).unwrap();
+    let recovery = progress.plan();
+    let original = RegisteredRestorePlan::new(
+        &RestoreDispatch {
+            operation: recovery.key.clone(),
+            request: Request {
+                protocol_version: PROTOCOL_VERSION,
+                window: recovery.key.window,
+                sequence: recovery.key.sequence,
+                action: Action::Restore {
+                    expected: recovery.source.clone(),
+                    checkpoint: recovery.checkpoint.clone(),
+                },
+            },
+            carrier: parent,
+            candidate: TargetExecution {
+                generation: recovery.candidate_generation,
+                ..recovery.source.execution.clone()
+            },
+            template_revision: "template-r1".try_into().unwrap(),
+            manifest: work.material.manifest,
+            adoption: work.material.adoption,
+            original_prepare: digest(b"original restore prepare"),
+        },
+        &progress,
+        &guest,
+    )
+    .unwrap();
     let history = Arc::new(Mutex::new(Vec::new()));
     let fake = |import_reply_lost, prepared| FakeGuest {
         history: Arc::clone(&history),
@@ -332,37 +368,54 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
         prepared,
     };
     check_freeze_exchange(&frozen_action, &bound(), fake(false, false));
+    let adapter = original.clone();
+    let position = progress.clone();
+    let mut lost = fake(true, false);
     assert!(
-        host.prepare_restore_candidate(
+        host.with_checkpoint_reader(
             context.clone(),
             material_root.clone(),
-            &progress,
-            bound(),
-            fake(true, false)
+            work.clone(),
+            move |materials| {
+                adapter.prepare_io(
+                    &position,
+                    9,
+                    CheckpointPreparationIo::Prepare(materials, &mut |_, _| {
+                        panic!("unconfirmed import granted Prepare")
+                    }),
+                    &mut lost,
+                )
+            }
         )
         .await
         .is_err()
     );
-    assert!(
-        bound()
-            .observe(&progress, &mut fake(false, false))
-            .unwrap()
-            .is_none()
-    );
-    let prepared = host
-        .prepare_restore_candidate(
-            context.clone(),
-            material_root.clone(),
+    let mut sent = false;
+    let mut permit = |ordinal: usize, plan: &ContentDigest| {
+        assert_eq!(ordinal, 0);
+        assert_eq!(*plan, original.preparation().candidate_plans[0]);
+        Ok(!std::mem::replace(&mut sent, true))
+    };
+    let mut receiver = fake(false, false);
+    let first = original
+        .prepare_io(
             &progress,
-            bound(),
-            fake(false, false),
+            9,
+            CheckpointPreparationIo::Observe(&[None], &mut permit),
+            &mut receiver,
         )
-        .await
-        .unwrap()
         .unwrap();
+    assert!(first[0].is_some());
     assert_eq!(
-        bound().observe(&progress, &mut fake(false, true)).unwrap(),
-        Some(prepared)
+        original
+            .prepare_io(
+                &progress,
+                9,
+                CheckpointPreparationIo::Observe(&[None], &mut permit),
+                &mut receiver
+            )
+            .unwrap(),
+        first,
     );
     assert_eq!(
         *history.lock().unwrap(),
@@ -370,9 +423,9 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
             "checkpoint_restore_observe",
             "checkpoint_freeze_source",
             "import",
-            "checkpoint_observe",
-            "import",
+            "checkpoint_material_observe",
             "checkpoint_prepare",
+            "checkpoint_material_observe",
             "checkpoint_observe"
         ]
     );
@@ -381,13 +434,9 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
         .await
         .unwrap();
     assert!(
-        host.prepare_restore_candidate(
-            context,
-            material_root,
-            &progress,
-            bound(),
-            fake(false, false)
-        )
+        host.with_checkpoint_reader::<()>(context, material_root, work, |_| panic!(
+            "finished reader reopened"
+        ))
         .await
         .is_err()
     );

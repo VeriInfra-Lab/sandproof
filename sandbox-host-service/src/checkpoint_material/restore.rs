@@ -4,19 +4,17 @@
 //! observations must enter the host's original durable restore record before
 //! being reported as committed host evidence to the center.
 
-use super::{
-    ApplicationError, ControllerHost, HostLifecycle, import_guest_request, verify_guest_import,
-};
+use super::{import_guest_request, verify_guest_import};
 use sandproof_controller_service::{CheckpointMaterialWork, CheckpointReadMaterial, JournalError};
 use sandproof_node::branch_recovery::{RecoveryAction, RecoveryPlan, RecoveryProgress};
 use sandproof_protocol::{
     ResourceId,
     checkpoint::{TargetExecution, TargetId},
-    lifecycle::{AuthenticatedCenterContext, ContentDigest},
+    lifecycle::ContentDigest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt::Write as _, num::NonZeroU64, path::PathBuf};
+use std::{fmt::Write as _, num::NonZeroU64};
 
 mod effects;
 mod system;
@@ -153,18 +151,17 @@ impl RestoreGuestPlan {
         })
     }
 
-    fn prepare_from_materials(
+    fn import_materials(
         &self,
         materials: &mut [CheckpointReadMaterial],
         guest: &mut impl RestoreGuestTransport,
-    ) -> Result<Option<PreparedRestore>, JournalError> {
+    ) -> Result<(), JournalError> {
         let [material] = materials else {
             return Err(JournalError::UnsupportedInput);
         };
         let request = import_guest_request(material, &self.wire)?;
         let response = guest.import(&request, material)?;
-        verify_guest_import(&response, &self.wire)?;
-        self.prepared(&guest.exchange(&self.request("checkpoint_prepare")?)?)
+        verify_guest_import(&response, &self.wire)
     }
 
     /// Re-observe an original candidate without reopening the material reader,
@@ -288,31 +285,5 @@ impl RestoreGuestTransport for &sandproof_node::NativeBranchControl {
             Ok(BranchProviderReply::Guest(bytes)) => Ok(bytes),
             _ => Err(JournalError::UnresolvedAction),
         }
-    }
-}
-
-impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
-    /// Import the unchanged adopted manifest under the real durable reader and
-    /// then prepare the same private B. Call after the original host has
-    /// persisted its preparation claim. Unknown preparation is re-observed
-    /// against that original plan. The reader is retained for explicit release.
-    ///
-    /// # Errors
-    /// Refuses work outside the preparation stage, ambiguous or changed
-    /// evidence, and material graphs the original importer cannot support.
-    pub async fn prepare_restore_candidate(
-        &self,
-        context: AuthenticatedCenterContext,
-        root: PathBuf,
-        progress: &RecoveryProgress,
-        plan: RestoreGuestPlan,
-        mut guest: impl RestoreGuestTransport + Send + 'static,
-    ) -> Result<Option<PreparedRestore>, ApplicationError> {
-        plan.require(progress, RecoveryAction::PrepareCandidate)
-            .map_err(|_| ApplicationError::Conflict)?;
-        self.with_checkpoint_reader(context, root, plan.reader.clone(), move |materials| {
-            plan.prepare_from_materials(materials, &mut guest)
-        })
-        .await
     }
 }

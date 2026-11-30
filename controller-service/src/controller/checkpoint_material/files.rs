@@ -194,13 +194,21 @@ pub(super) fn stage<R: Read>(
     mut connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
 ) -> Result<Seal, StageError> {
     let path = directory(root, digest, "stage-");
-    if exists(&directory(root, digest, "adopted-"))?
-        || exists(&directory(root, digest, "retiring-"))?
-        || exists(&path)?
-    {
-        return Err(JournalError::Conflict.into());
+    let original_root = root_identity(root)?;
+    require_unused_staging(root, digest)?;
+    if let Err(error) = DirBuilder::new().mode(0o700).create(&path) {
+        let failure = StageError::output(error);
+        if matches!(&failure, StageError::OutputSpace(_)) {
+            // The exclusive writer's own mkdir was refused. Confirm this
+            // attempt left no entry and durably witnessed the original root.
+            require_unused_staging(root, digest)?;
+            if root_identity(root)? != original_root {
+                return Err(JournalError::InvalidHostEvidence.into());
+            }
+            File::open(root)?.sync_all()?;
+        }
+        return Err(failure);
     }
-    DirBuilder::new().mode(0o700).create(&path)?;
     let directory = Inode::read_private_directory(&path)?;
     let mut created = Vec::with_capacity(plan.len());
     let result = (|| {
@@ -225,6 +233,15 @@ pub(super) fn stage<R: Read>(
         discard_staging(root, &path, directory, &created)?;
     }
     result
+}
+
+fn require_unused_staging(root: &Path, digest: ContentDigest) -> Result<(), JournalError> {
+    for prefix in ["stage-", "adopted-", "retiring-"] {
+        if exists(&directory(root, digest, prefix))? {
+            return Err(JournalError::Conflict);
+        }
+    }
+    Ok(())
 }
 
 fn discard_staging(

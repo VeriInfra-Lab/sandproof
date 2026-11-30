@@ -261,10 +261,6 @@ impl LifecycleReceiver for RegisteredHost {
         call: sandproof_internal::checkpoint_preparation::PreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<sandproof_internal::checkpoint_preparation::PreparationReply, ReceiveError> {
-        if call.action == sandproof_internal::checkpoint_preparation::PreparationAction::Prepare {
-            // Writes must use the original domain admit/prepare path.
-            return Err(ReceiveError::Unavailable);
-        }
         self.receive_checkpoint_preparation(call, context).await
     }
 
