@@ -1,0 +1,277 @@
+use super::*;
+use sandproof_center_service::business::{HistoricalForkObservation, HistoricalForkProvision};
+use sandproof_controller_service::application::branching::BranchStartFailure;
+use sandproof_protocol::{
+    checkpoint::{Completion, ForkSource},
+    lifecycle::PublicDestroyRequest,
+};
+use std::num::NonZeroU16;
+
+fn adopt(
+    authority: &SharedBusinessAuthority,
+    owner: &TenantId,
+    expected: &TargetPrecondition,
+) -> Request {
+    let (request, allocation, checkpoint) = save(expected, 1, "history-b");
+    let accepted = authority
+        .accept_checkpoint_operation(owner, &request, allocation, NOW)
+        .unwrap();
+    let plan = authority
+        .claim_checkpoint_dispatch(&accepted.operation)
+        .unwrap();
+    authority
+        .observe_checkpoint_operation(
+            &plan.host,
+            &CheckpointReceipt {
+                plan: plan.clone(),
+                disposition: HostDisposition::Adopted {
+                    manifest: ContentDigest::from_sha256([7; 32]),
+                    adoption: ContentDigest::from_sha256([11; 32]),
+                    reserved_bytes: 100,
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+    Request {
+        sequence: 2.try_into().unwrap(),
+        action: Action::Fork {
+            source: ForkSource::Checkpoint { checkpoint },
+            count: NonZeroU16::new(2).unwrap(),
+        },
+        ..request
+    }
+}
+
+fn provision() -> HistoricalForkProvision {
+    HistoricalForkProvision {
+        batch: "historical-b".try_into().unwrap(),
+        trust_domain: "training".try_into().unwrap(),
+        cold_create: None,
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "observe each phase of the same batch"
+)]
+fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+    let request = adopt(&authority, &owner, &expected);
+    let accepted = authority
+        .accept_historical_fork(&owner, &request, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&accepted.operation, NOW)
+        .unwrap();
+    let batch = &plan.historical.as_ref().unwrap().batch;
+    let targets = &batch.placement().targets;
+    let identity = batch.batch_identity();
+    use sandproof_center_service::historical_fork::guest::{
+        GuestForkAction, GuestForkResult, guest_fork_request, guest_fork_result,
+    };
+    let guest = |ordinal, action| {
+        guest_fork_request(
+            &plan,
+            ordinal,
+            &"runtime".try_into().unwrap(),
+            ContentDigest::from_sha256([5; 32]),
+            action,
+        )
+        .unwrap()
+    };
+    let first = guest(0, GuestForkAction::Prepare);
+    let second = guest(1, GuestForkAction::Prepare);
+    let prepared = serde_json::json!({
+        "version": 1, "plan": first["plan"],
+        "receipt": {"material_sha256": first["plan"]["material_sha256"], "workspace": "/work", "process": {"pid": 2}},
+        "status": "prepared"
+    });
+    assert_eq!(
+        guest_fork_result(&first, &prepared),
+        GuestForkResult::Prepared
+    );
+    assert_eq!(
+        guest_fork_result(&second, &prepared),
+        GuestForkResult::Unknown
+    );
+    assert_eq!(guest(0, GuestForkAction::Discard)["plan"], first["plan"]);
+    let route = |index: usize| {
+        authority.authorized_branch_target(
+            &accepted.operation,
+            &identity,
+            &targets[index].sandbox,
+            NOW,
+        )
+    };
+    let observe =
+        |observation| authority.observe_historical_fork(&plan.host, &plan, &observation, NOW);
+    assert_eq!(
+        plan.input_adoption,
+        Some(ContentDigest::from_sha256([11; 32]))
+    );
+    assert_eq!(route(0), Err(PortError::NotFound));
+    assert_eq!(
+        observe(HistoricalForkObservation::Prepared(targets[..1].to_vec())),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        observe(HistoricalForkObservation::Activated(targets.clone())),
+        Err(PortError::Conflict)
+    );
+    observe(HistoricalForkObservation::Prepared(targets.clone())).unwrap();
+    assert_eq!(route(1), Err(PortError::NotFound));
+    observe(HistoricalForkObservation::Activated(targets.clone())).unwrap();
+    assert_eq!(route(0), Ok(targets[0].clone()));
+    assert_eq!(route(1), Ok(targets[1].clone()));
+    let view = authority
+        .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+        .unwrap();
+    let Outcome::Ready {
+        completion: Completion::Forked { branches },
+    } = view.outcome
+    else {
+        panic!("all branches must publish together");
+    };
+    assert_eq!(branches.len(), 2);
+    let checkpoint = "history-b".try_into().unwrap();
+    assert!(
+        authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    for target in targets {
+        authority.revoke_branch(&owner, &target.sandbox).unwrap();
+        assert!(
+            authority
+                .checkpoint_has_pending_readers(&owner, &checkpoint)
+                .unwrap()
+        );
+        authority
+            .confirm_branch_release(&accepted.operation, &identity, &target.sandbox)
+            .unwrap();
+    }
+    assert!(
+        !authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "observe one offline allocation through physical cleanup"
+)]
+fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 2);
+    let request = adopt(&authority, &owner, &expected);
+    let destroy = authority
+        .accept_public_destroy(
+            &owner,
+            expected.execution.session.clone(),
+            &PublicDestroyRequest {
+                window: request.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: expected.version,
+            },
+        )
+        .unwrap();
+    authority
+        .accept_lifecycle_terminal_observation(&cleaned_observation(&destroy), NOW)
+        .unwrap();
+    let provisioning = HistoricalForkProvision {
+        cold_create: Some(cached_base_parameters(&authority)),
+        ..provision()
+    };
+    let accepted = authority
+        .accept_historical_fork(&owner, &request, &provisioning, NOW)
+        .unwrap();
+    assert_eq!(
+        authority.accept_historical_fork(&owner, &request, &provision(), NOW),
+        Ok(accepted.clone())
+    );
+    assert!(
+        authority
+            .claim_historical_fork_dispatch(&accepted.operation, NOW)
+            .is_err()
+    );
+    let snapshot = authority.snapshot().unwrap();
+    let private = snapshot.metadata.private_sandboxes();
+    assert_eq!(private.len(), 1);
+    let session = sandproof_protocol::lifecycle::SessionId::from_protocol_id(private[0].clone());
+    assert_ne!(session, expected.execution.session);
+    let carrier = snapshot
+        .center
+        .lifecycle_session(&owner, &session)
+        .unwrap()
+        .operations()[0]
+        .intent();
+    authority
+        .accept_lifecycle_create_observation(&observed_ready(carrier))
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&accepted.operation, NOW)
+        .unwrap();
+    assert_eq!(
+        plan.historical.as_ref().unwrap().managed_create.as_ref(),
+        Some(&carrier.request.binding.key)
+    );
+    let targets = plan
+        .historical
+        .as_ref()
+        .unwrap()
+        .batch
+        .placement()
+        .targets
+        .clone();
+    let fail = HistoricalForkObservation::Failed {
+        ordinal: 1,
+        reason: BranchStartFailure::GuestSetupFailed,
+    };
+    let observe =
+        |observation| authority.observe_historical_fork(&plan.host, &plan, &observation, NOW);
+    observe(fail).unwrap();
+    assert_eq!(
+        observe(HistoricalForkObservation::Prepared(targets)),
+        Err(PortError::Conflict)
+    );
+    authority.reclaim_idle_historical_parent().unwrap();
+    assert!(
+        !authority
+            .snapshot()
+            .unwrap()
+            .center
+            .lifecycle_session(&owner, &session)
+            .unwrap()
+            .terminating()
+    );
+    let checkpoint = "history-b".try_into().unwrap();
+    assert!(
+        authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    observe(HistoricalForkObservation::Cleaned).unwrap();
+    assert!(
+        !authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    authority.reclaim_idle_historical_parent().unwrap();
+    assert!(
+        authority
+            .snapshot()
+            .unwrap()
+            .center
+            .lifecycle_session(&owner, &session)
+            .unwrap()
+            .terminating()
+    );
+    assert!(authority.query_checkpoint(&owner, &checkpoint, NOW).is_ok());
+}

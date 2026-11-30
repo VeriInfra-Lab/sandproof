@@ -53,7 +53,10 @@ impl SharedBusinessAuthority {
     /// # Errors
     /// Unknown Redis, a foreign/ineligible carrier, unavailable material or
     /// exhausted budget cannot authorize any new allocation.
-    #[allow(clippy::too_many_lines, reason = "one authority transaction for source, carrier and batch")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one authority transaction for source, carrier and batch"
+    )]
     pub fn accept_historical_fork(
         &self,
         owner: &TenantId,
@@ -191,7 +194,9 @@ impl SharedBusinessAuthority {
             let mut plan = build_plan(current, operation.clone(), request, allocation, now_ms)
                 .map_err(to_authority)?;
             let identity = batch.batch_identity();
-            plan.historical = Some(HistoricalAllocation { batch: *batch, managed_create });
+            plan.historical = Some(HistoricalAllocation {
+                batch: *batch, captured: saved.captured, scope: saved.scope, managed_create
+            });
             next.metadata.branch_batches.as_mut().ok_or(DecisionError::Unavailable)?
                 .start(operation.clone(), identity, PublicBranchBatchRequest {
                     window: operation.window,

@@ -82,6 +82,8 @@ pub struct CheckpointPlan {
 #[serde(deny_unknown_fields)]
 pub struct HistoricalAllocation {
     pub batch: HistoricalForkPlan,
+    pub captured: TargetExecution,
+    pub scope: ResourceId,
     pub managed_create: Option<OperationKey>,
 }
 
@@ -218,6 +220,7 @@ impl CheckpointPlan {
             if plan.operation() != &self.operation
                 || placement.execution.environment.node != self.host
                 || source.environment.template_revision != self.template_revision
+                || history.captured.session != source.original_session
                 || self.input_manifest != Some(source.material_digest)
                 || self
                     .input_adoption

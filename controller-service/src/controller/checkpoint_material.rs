@@ -131,6 +131,23 @@ pub struct HostCheckpointAdoption {
     pub reserved_bytes: u64,
 }
 
+/// The original center read claim, projected from the committed fork plan by
+/// the authenticated host adapter. It binds the complete proven capture
+/// identity as well as both material digests.
+pub struct HostCheckpointReadBinding {
+    pub reader: OperationKey,
+    pub checkpoint: ResourceId,
+    pub node: NodeIdentity,
+    pub session: SessionId,
+    pub target: CheckpointMaterialTarget,
+    pub incarnation: IncarnationId,
+    pub generation: NonZeroU64,
+    pub template_revision: ResourceId,
+    pub scope: ResourceId,
+    pub manifest: ContentDigest,
+    pub adoption: ContentDigest,
+}
+
 impl HostCheckpointAdoption {
     /// # Errors
     /// Returns the original encoding error, if any.
@@ -604,5 +621,38 @@ impl ControllerJournal {
         let seal = saved.seal.ok_or(JournalError::CorruptStore)?;
         let files = files::open_published(root, saved.digest, &seal)?;
         Ok((saved.plan, files))
+    }
+
+    /// Open one adopted B for the exact protected read claim. The host keeps
+    /// these file handles until the private import has finished.
+    ///
+    /// # Errors
+    /// Refuses mismatched adoption, capture identity or physical files.
+    pub fn open_checkpoint_materials_for(
+        &self,
+        root: &Path,
+        receipt: &HostCheckpointAdoption,
+        expected: &HostCheckpointReadBinding,
+    ) -> Result<(HostCheckpointMaterialPlan, Vec<File>), JournalError> {
+        let source = &receipt.source;
+        if receipt.operation.owner != expected.reader.owner
+            || receipt.operation.deployment != expected.reader.deployment
+            || receipt.operation == expected.reader
+            || receipt.checkpoint != expected.checkpoint
+            || source.node != expected.node
+            || source.session != expected.session
+            || source.target != expected.target
+            || source.incarnation != expected.incarnation
+            || source.generation != expected.generation
+            || receipt.manifest_sha256 != expected.manifest
+            || receipt.digest()? != expected.adoption
+        {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        let (plan, files) = self.open_checkpoint_materials(root, receipt)?;
+        if plan.template_revision != expected.template_revision || plan.scope != expected.scope {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        Ok((plan, files))
     }
 }
