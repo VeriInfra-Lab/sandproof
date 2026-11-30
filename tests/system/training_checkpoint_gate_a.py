@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _center_host_services import role_facts
 from _gate_a_guest_assets import verify_assets
 from _gate_a_saved_b import consume, match_saved_b, workload_witness
-from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, wait_running
+from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, ready_host_log, wait_running
 from _gate_a_save_config import validate_profile, value_or_error as need
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
@@ -245,6 +245,8 @@ def exercise(runtime, deadline, report):
                                   runtime.services.center_config['deployment_id'], deadline)
     processes = runtime.services.processes
     write_once(runtime.root / 'gate-a-ready-processes.json', processes.observe())
+    ready_log = ready_host_log(processes.logs)
+    write_once(runtime.root / 'gate-a-ready-host-log.json', ready_log)
     report['phase'] = 'create'
     parameters = runtime.create_parameters()
     if runtime.args.cold_fork:
@@ -261,7 +263,7 @@ def exercise(runtime, deadline, report):
         report['create_startup'] = dict(reason=error.reason)
         try:
             report['create_startup'].update(failure_logs(runtime.root, processes.logs,
-                runtime.services.host_configs[0]['native']['bounded_host'].get('console_policy')))
+                runtime.services.host_configs[0]['native']['bounded_host'].get('console_policy'), ready=ready_log))
         except (OSError, ValueError) as diagnostic_error:
             report['create_startup']['diagnostic_error'] = type(diagnostic_error).__name__
         raise
