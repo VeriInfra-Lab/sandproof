@@ -14,7 +14,8 @@ pub mod application;
 pub mod capture;
 mod checkpoint_retirement;
 pub use checkpoint_retirement::{
-    CheckpointMaterialCutoff, CheckpointMaterialRetired, CheckpointMaterialRetirement,
+    CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement,
 };
 pub mod lifecycle_renewal;
 pub use application::BuildWindow;

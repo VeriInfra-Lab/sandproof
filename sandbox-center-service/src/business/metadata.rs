@@ -117,6 +117,17 @@ impl RegistryMetadata {
                         .clone()
                 })
             }))
+            .chain(self.checkpoints.iter().flat_map(|ledger| {
+                ledger.managed_parents().map(|history| {
+                    history
+                        .batch
+                        .placement()
+                        .execution
+                        .session
+                        .as_protocol_id()
+                        .clone()
+                })
+            }))
             .collect()
     }
     /// # Errors
@@ -426,6 +437,11 @@ impl BusinessMetadata for RegistryMetadata {
         let mut next = self.clone();
         if let Some(batches) = &mut next.branch_batches {
             batches.retire_cleaned_parents(center);
+            if let Some(checkpoints) = &mut next.checkpoints {
+                for batch in batches.batches() {
+                    checkpoints.reconcile_historical_executions(batch);
+                }
+            }
         }
         next.private_builds = self
             .private_builds
@@ -440,10 +456,10 @@ impl BusinessMetadata for RegistryMetadata {
         if self.checkpoints.as_ref().is_some_and(|ledger| {
             !ledger.valid_for(center)
                 || self.branch_batches.as_ref().is_some_and(|batches| {
-                    batches
-                        .batches()
-                        .iter()
-                        .any(|batch| ledger.has_key(batch.recorded_plan().0))
+                    batches.batches().iter().any(|batch| {
+                        ledger.has_key(batch.recorded_plan().0)
+                            && !ledger.shares_historical_batch(batch)
+                    })
                 })
         }) {
             return false;

@@ -51,6 +51,8 @@ mod branching;
 mod checkpoint_material;
 #[cfg(unix)]
 pub(super) mod checkpoint_preparation;
+#[cfg(unix)]
+mod checkpoint_restore_control;
 pub use branching::{HostBranchControl, HostBranchPermit};
 mod data_access;
 mod data_credentials;

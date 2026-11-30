@@ -6,10 +6,36 @@ use sandproof_controller_service::{
     },
     capture::SourceProcessIdentity,
 };
-use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
+use sandproof_protocol::{
+    ResourceId,
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity},
+};
 use std::path::PathBuf;
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    /// Confirm the original carrier and template over the bounded host work lane.
+    ///
+    /// # Errors
+    /// A changed carrier, unrecognized template, or overload refuses.
+    pub async fn checkpoint_preparation_carrier(
+        &self,
+        context: AuthenticatedCenterContext,
+        destination: LifecycleAccessIdentity,
+        revision: ResourceId,
+        descriptor: ContentDigest,
+    ) -> Result<HostBranchParent, ApplicationError> {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.require_checkpoint_preparation_carrier(
+                &context,
+                &destination,
+                &revision,
+                descriptor,
+            )
+        })
+        .await
+    }
+
     /// Run original checkpoint candidate work on the bounded blocking worker.
     ///
     /// # Errors

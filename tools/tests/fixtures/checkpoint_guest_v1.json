@@ -195,7 +195,36 @@
           "start_ticks": 720,
           "pid_namespace": 4026532123
         },
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "keeper": {
+          "pid": 310,
+          "start_ticks": 700,
+          "pid_namespace": 4026532123
+        },
+        "scope": {
+          "device": 29,
+          "inode": 345
+        },
+        "material_occupancy": [
+          {
+            "name": "process",
+            "bytes": 2097152,
+            "allocated_bytes": 2097152,
+            "backing_inode": 410,
+            "backing_device": 64768,
+            "mount_id": 51,
+            "mount_device": "7:0"
+          },
+          {
+            "name": "layer-00",
+            "bytes": 2097152,
+            "allocated_bytes": 2097152,
+            "backing_inode": 411,
+            "backing_device": 64768,
+            "mount_id": 52,
+            "mount_device": "7:1"
+          }
+        ]
       }
     }
   },
@@ -248,7 +277,36 @@
           "start_ticks": 720,
           "pid_namespace": 4026532123
         },
-        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "material_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "keeper": {
+          "pid": 310,
+          "start_ticks": 700,
+          "pid_namespace": 4026532123
+        },
+        "scope": {
+          "device": 29,
+          "inode": 345
+        },
+        "material_occupancy": [
+          {
+            "name": "process",
+            "bytes": 2097152,
+            "allocated_bytes": 2097152,
+            "backing_inode": 410,
+            "backing_device": 64768,
+            "mount_id": 51,
+            "mount_device": "7:0"
+          },
+          {
+            "name": "layer-00",
+            "bytes": 2097152,
+            "allocated_bytes": 2097152,
+            "backing_inode": 411,
+            "backing_device": 64768,
+            "mount_id": 52,
+            "mount_device": "7:1"
+          }
+        ]
       }
     }
   },

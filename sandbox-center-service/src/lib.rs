@@ -44,7 +44,9 @@ pub use create_binding::LifecyclePolicy;
 pub use private_gate::CenterBuildPort;
 pub use projection::DataRoute;
 pub use public_snapshot::PublicSnapshot;
-pub use sdk::{CenterCheckpointPort, CenterPort, CheckpointSavePolicy};
+pub use sdk::{
+    CenterCheckpointPort, CenterPort, CheckpointHistoricalForkPolicy, CheckpointSavePolicy,
+};
 pub use transport::{RegisteredHost, RegisteredHosts};
 
 #[cfg(all(test, unix))]
@@ -52,3 +54,5 @@ pub use transport::{RegisteredHost, RegisteredHosts};
 mod test_tls;
 #[cfg(test)]
 mod tests;
+
+pub mod historical_fork;

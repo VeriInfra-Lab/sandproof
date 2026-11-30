@@ -6,7 +6,7 @@ use sandproof_protocol::lifecycle::{
     ExpectedSession, IncarnationId, LifecycleOperation, LifecycleRequest, OperationBinding,
     OperationKey, RequestWindowId, SessionId, TerminalLifecycleObservation,
 };
-use sandproof_protocol::{SandboxId, TenantId};
+use sandproof_protocol::{SandboxId, TenantId, internal::NodeIdentity};
 use serde::{Deserialize, Serialize};
 mod key;
 mod ready;
@@ -617,7 +617,7 @@ impl CenterState {
         submission: &LifecycleSubmission,
         now_ms: u64,
     ) -> Result<(Self, AcceptedLifecycleIntent), DecisionError> {
-        self.accept_lifecycle_for_role(owner, submission, now_ms, NodeRole::Runtime)
+        self.accept_lifecycle_for_role(owner, submission, now_ms, NodeRole::Runtime, None)
     }
     /// Protected private-build admission, using the same original allocator.
     /// No public request can select this role.
@@ -632,7 +632,24 @@ impl CenterState {
         if !matches!(submission, LifecycleSubmission::Create { .. }) {
             return Err(DecisionError::Invalid);
         }
-        self.accept_lifecycle_for_role(owner, submission, now_ms, NodeRole::Builder)
+        self.accept_lifecycle_for_role(owner, submission, now_ms, NodeRole::Builder, None)
+    }
+    /// Use the original Create allocator but restrict eligible capacity to a
+    /// protected node with already-adopted historical material.
+    ///
+    /// # Errors
+    /// A non-Create or any replay, template, capacity or node mismatch is refused.
+    pub fn accept_lifecycle_on_node(
+        &self,
+        owner: &TenantId,
+        submission: &LifecycleSubmission,
+        node: &NodeIdentity,
+        now_ms: u64,
+    ) -> Result<(Self, AcceptedLifecycleIntent), DecisionError> {
+        if !matches!(submission, LifecycleSubmission::Create { .. }) {
+            return Err(DecisionError::Invalid);
+        }
+        self.accept_lifecycle_for_role(owner, submission, now_ms, NodeRole::Runtime, Some(node))
     }
     fn accept_lifecycle_for_role(
         &self,
@@ -640,13 +657,14 @@ impl CenterState {
         submission: &LifecycleSubmission,
         now_ms: u64,
         role: NodeRole,
+        required_node: Option<&NodeIdentity>,
     ) -> Result<(Self, AcceptedLifecycleIntent), DecisionError> {
         if let Some(intent) = self.replay_lifecycle(owner, submission)? {
             if matches!(submission, LifecycleSubmission::Create { .. })
-                && !self
-                    .nodes
-                    .iter()
-                    .any(|node| node.identity == intent.request.binding.node && node.role == role)
+                && (required_node.is_some_and(|node| node != &intent.request.binding.node)
+                    || !self.nodes.iter().any(|node| {
+                        node.identity == intent.request.binding.node && node.role == role
+                    }))
             {
                 return Err(DecisionError::Conflict);
             }
@@ -664,7 +682,7 @@ impl CenterState {
         }
         match submission {
             LifecycleSubmission::Create { parameters, .. } => {
-                self.accept_lifecycle_create(submission, parameters, now_ms, role)
+                self.accept_lifecycle_create(submission, parameters, now_ms, role, required_node)
             }
             LifecycleSubmission::Unload {
                 session,
@@ -700,6 +718,7 @@ impl CenterState {
         parameters: &CreateParameters,
         now_ms: u64,
         role: NodeRole,
+        required_node: Option<&NodeIdentity>,
     ) -> Result<(Self, AcceptedLifecycleIntent), DecisionError> {
         if parameters.startup_timeout_ms == 0 {
             return Err(DecisionError::Invalid);
@@ -708,7 +727,13 @@ impl CenterState {
             .binding_at(now_ms)
             .ok_or(DecisionError::Exhausted)?;
         // The original allocator returns current fields; it constructs no old wire request.
-        let allocation = self.allocate_session(&submission.key().owner, &create, now_ms, role)?;
+        let allocation = self.allocate_session(
+            &submission.key().owner,
+            &create,
+            now_ms,
+            role,
+            required_node,
+        )?;
         let intent = AcceptedLifecycleIntent {
             retention: allocation.retention,
             center: self.lifecycle.center.clone(),

@@ -1,6 +1,10 @@
 //! TCP and pinned mutual TLS with a controlled receiver.
 use axum::body::Body;
 use hyper::{Request, Response};
+use sandproof_controller_service::application::branching::{
+    BranchBatchIdentity, BranchControlAction, BranchControlRequest, BranchTarget,
+    historical::{HistoricalPrepareCall, HistoricalPrepareReply, HistoricalPrepareResult},
+};
 use sandproof_internal::{
     ClientTls, DataReceiver, InternalClient, InternalServer, LifecycleReceiver, Limits,
     ReceiveError, RegisteredEndpoint, RejectLifecycle, ServerTls, TransportError,
@@ -8,6 +12,7 @@ use sandproof_internal::{
         GuestTarget, GuestTargetKind, PreparationAction, PreparationCall, PreparationCandidate,
         PreparationKind, PreparationPlan, PreparationReply, PreparationStatus,
     },
+    checkpoint_restore::{RestorePreparationAction, RestorePreparationCall},
     diagnostic::RejectTemplateCache,
     lifecycle::CenterPeerRegistration,
     template::{ValidationEvidence, ValidationReceiver, ValidationRequest},
@@ -15,7 +20,8 @@ use sandproof_internal::{
 use sandproof_protocol::{
     checkpoint::{
         Action, Request as CheckpointRequest, TargetExecution, TargetId, TargetPrecondition,
-        host::{SaveAdoption, SaveCall, SaveDispatch, SaveIntent},
+        host::{ForkReadIntent, SaveAdoption, SaveCall, SaveDispatch, SaveIntent},
+        restore::{RestoreDispatch, RestorePreparationReceipt, RestorePreparationStatus},
     },
     internal::NodeIdentity,
     lifecycle::{
@@ -141,6 +147,72 @@ fn save_call(preparation: &PreparationCall) -> SaveCall {
     }
 }
 
+fn followups(save: &SaveCall) -> (RestorePreparationCall, HistoricalPrepareCall) {
+    let intent = &save.dispatch.intent;
+    let parent = &save.dispatch.parent;
+    let Action::Checkpoint { expected, .. } = &intent.request.action else {
+        panic!("expected original save");
+    };
+    let mut restore_operation = intent.operation.clone();
+    restore_operation.sequence = 4.try_into().unwrap();
+    let restore = RestorePreparationCall {
+        action: RestorePreparationAction::Observe,
+        dispatch: RestoreDispatch {
+            request: CheckpointRequest {
+                sequence: restore_operation.sequence,
+                action: Action::Restore {
+                    expected: expected.clone(),
+                    checkpoint: intent.checkpoint.clone(),
+                },
+                ..intent.request.clone()
+            },
+            operation: restore_operation,
+            carrier: parent.clone(),
+            candidate: TargetExecution {
+                generation: NonZeroU64::new(2).unwrap(),
+                ..expected.execution.clone()
+            },
+            template_revision: intent.template_revision.clone(),
+            manifest: digest(2),
+            adoption: digest(3),
+            original_prepare: digest(10),
+        },
+    };
+    let mut fork_operation = intent.operation.clone();
+    fork_operation.sequence = 5.try_into().unwrap();
+    let fork = HistoricalPrepareCall {
+        branches: BranchControlRequest {
+            parent: parent.clone(),
+            operation: fork_operation.clone(),
+            batch: BranchBatchIdentity {
+                parent: parent.session.clone(),
+                incarnation: parent.incarnation,
+                checkpoint: intent.checkpoint.as_str().try_into().unwrap(),
+                batch: "fork-a".try_into().unwrap(),
+            },
+            targets: vec![BranchTarget {
+                sandbox: "branch-a".try_into().unwrap(),
+                port: 31_001.try_into().unwrap(),
+            }],
+            action: BranchControlAction::Observe {},
+        },
+        material: ForkReadIntent {
+            destination: parent.clone(),
+            reader: fork_operation,
+            checkpoint: intent.checkpoint.clone(),
+            captured: expected.execution.clone(),
+            node: intent.node.clone(),
+            template_revision: intent.template_revision.clone(),
+            scope: intent.scope.clone(),
+            manifest: digest(2),
+            adoption: digest(3),
+        },
+        original_prepare: digest(11),
+        selected: vec![],
+    };
+    (restore, fork)
+}
+
 #[derive(Default)]
 struct State {
     claimed: Option<PreparationPlan>,
@@ -148,6 +220,8 @@ struct State {
     applied: u8,
     observed: u8,
     saved: u8,
+    restored: u8,
+    forked: u8,
 }
 
 struct Receiver(Arc<Mutex<State>>);
@@ -159,6 +233,42 @@ impl LifecycleReceiver for Receiver {
         _: AuthenticatedCenterContext,
     ) -> Result<ResumeObservation, ReceiveError> {
         Err(ReceiveError::Unavailable)
+    }
+
+    async fn checkpoint_restore(
+        &self,
+        call: RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
+        assert_eq!(
+            context,
+            AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
+        );
+        self.0.lock().unwrap().restored += 1;
+        Ok(Some(RestorePreparationReceipt {
+            dispatch: call.dispatch,
+            status: RestorePreparationStatus::Prepared {
+                prepared: digest(12),
+            },
+        }))
+    }
+
+    async fn historical_prepare(
+        &self,
+        call: HistoricalPrepareCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<HistoricalPrepareReply, ReceiveError> {
+        assert_eq!(
+            context,
+            AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
+        );
+        self.0.lock().unwrap().forked += 1;
+        Ok(HistoricalPrepareReply {
+            original: call,
+            result: HistoricalPrepareResult::Prepared {
+                receipts: vec![digest(13)],
+            },
+        })
     }
 
     async fn checkpoint_save(
@@ -281,11 +391,18 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     };
     let mut call = call();
     let save = save_call(&call);
+    let (restore, fork) = followups(&save);
     let foreign = client(&certificates.other);
     assert!(foreign.checkpoint_preparation(&call).await.is_err());
     assert!(foreign.checkpoint_save(&save).await.is_err());
     assert_eq!(state.lock().unwrap().applied, 0);
     assert_eq!(state.lock().unwrap().saved, 0);
+    assert!(foreign.checkpoint_restore(&restore).await.is_err());
+    assert!(foreign.historical_prepare(&fork).await.is_err());
+    {
+        let state = state.lock().unwrap();
+        assert_eq!((state.restored, state.forked), (0, 0));
+    }
 
     let client = client(&certificates.center);
     let saved = client.checkpoint_save(&save).await.unwrap().unwrap();
@@ -293,6 +410,22 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     assert_eq!(
         (saved.manifest, saved.adoption),
         (call.plan.manifest, call.plan.adoption)
+    );
+    let restored = client.checkpoint_restore(&restore).await.unwrap().unwrap();
+    assert_eq!(restored.dispatch, restore.dispatch);
+    assert_eq!(
+        restored.status,
+        RestorePreparationStatus::Prepared {
+            prepared: digest(12)
+        }
+    );
+    let forked = client.historical_prepare(&fork).await.unwrap();
+    assert_eq!(forked.original, fork);
+    assert_eq!(
+        forked.result,
+        HistoricalPrepareResult::Prepared {
+            receipts: vec![digest(13)]
+        }
     );
     assert!(client.checkpoint_preparation(&call).await.is_err());
     call.action = PreparationAction::Read;
@@ -323,7 +456,16 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     );
     {
         let state = state.lock().unwrap();
-        assert_eq!((state.applied, state.observed, state.saved), (1, 1, 1));
+        assert_eq!(
+            (
+                state.applied,
+                state.observed,
+                state.saved,
+                state.restored,
+                state.forked
+            ),
+            (1, 1, 1, 1, 1)
+        );
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

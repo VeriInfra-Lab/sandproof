@@ -114,6 +114,7 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 
 离线装配用 [build_workspace_checkpoint_guest.py](../tools/build_workspace_checkpoint_guest.py) 的 `--assets`、`--inventory-sha256`、`--output`。
 受信材料目录提供 `inputs.json`，按文件名登记 `bytes` 和 `sha256`，包含 `rootfs.ext4`、`kernel`、`criu-real`、动态加载器 `loader` 及 CRIU 依赖的实际 SONAME 文件。装配器用[原型输入锁](../references/checkpoint-guest.json)核对前三项，并用独立提供的清单摘要核对全量输入。使用受信 Linux x86_64 的 e2fsprogs 对私有镜像装配，读回并比对安装的字节、原 envd 和输出摘要；装配不会启用监听器。
+重建修订 `lane8-criu411` 通过独立的[修订输入锁](../references/checkpoint-guest-lane8-criu411.json)指定原型锁、线 8 原回执、六件运行依赖和独立清单摘要。装配命令增加 `--revision lane8-criu411`，并使用锁中的 `E2FSPROGS_FAKE_TIME`。两次独立构建都比较整盘摘要和逐件读回；只在实际摘要相等时记录镜像字节等价。该修订仍使用原型内核和基盘的原版 envd。
 固定模板启动时在自己的私有工作盘运行 `probe_workspace_tools`，以实机 CRIU check 和独立测试 OverlayFS 的 DeltaFS ioctl 验证配置。该回执只用于证明能力探测，仍须核对模板与宿主设备及实际监听器。原型核验的是 QEMU/KVM 使用的内核；候选 Firecracker 启动、裁剪配置、动态依赖封存和第二次干净装配需要各自原始回执。
 
 [材料专项回归](../tools/tests/test_checkpoint_material.py)覆盖错作用域、操作变更、超额、截断、多余与错摘要字节、原导入重放，以及真实 ext4 镜像中的文件内容、硬链接、属主、xattr。真实白化设备、受保护属性、挂载和 CRIU 恢复仍使用下述 KVM 场景。
@@ -121,6 +122,7 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 原型的 Linux 6.8 内核未内置或配置 vsock。可把固定 Linux v6.8 构建出的完整三件 virtio-vsock 模块集装入禁用镜像作候选，装配器只核对来源清单和安装字节。启用前须核对固定 ELF 导出、模块 ABI 和加载结果，并由实际 Firecracker 经宿主 UDS 发送管理探针。模块装配或内核版本字符串相同仅用于进入后续探测。
 
 真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
+
 ### 检查点跨库材料退额组件（#1185）
 
 以原 Redis 业务包络、原宿主 SQLite 和一次性材料目录检查同一保存键的截止、已有宿主读者、物理删除、丢回执、宿主重新打开和中心退还原上界。在正常链中宿主只回报原接管的实际字节，中心仍保留完整上界直至 Redis 确认。另拒绝异令牌和不同实际字节。入口为 `sandproof-center-service/test:business_authority checkpoint::original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound`；受控调用替代节点传输，真实产品 mTLS 与 KVM 另验。

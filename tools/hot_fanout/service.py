@@ -1,5 +1,6 @@
 """Bounded local transport for the privileged fan-out guest adapter."""
 
+import logging
 import os
 from pathlib import Path
 import socket
@@ -12,6 +13,7 @@ from .control import GuestFanout, private_directory
 from .linux import MAX_MESSAGE, _decode, _encode, _packet, _receive
 
 CONTROL_PORT = 770
+LOGGER = logging.getLogger(__name__)
 
 
 def _dispatch(owner, message, checkpoint=None):
@@ -20,6 +22,11 @@ def _dispatch(owner, message, checkpoint=None):
     operation = message.get("operation")
     if checkpoint is not None and isinstance(operation, str) and operation.startswith("checkpoint_"):
         return checkpoint.dispatch(message)
+    historical_control = getattr(checkpoint, "branch_control", None)
+    if historical_control is not None and operation in ("observe", "release"):
+        result = historical_control(message)
+        if result is not None:
+            return result
     if owner is None:
         raise ValueError("fan-out is disabled for this guest")
     if operation == "probe" and message.keys() == {"operation"}:
@@ -36,14 +43,20 @@ def _dispatch(owner, message, checkpoint=None):
 
 
 TRANSFER_SECONDS = 90
+IMPORT_FRAMED_VERSION = 2
+
+
+def import_trailer(manifest_sha256):
+    return b"SPC-END\0" + bytes.fromhex(manifest_sha256)
 
 
 class _MaterialReader:
-    def __init__(self, connection, length, deadline, last):
+    def __init__(self, connection, length, deadline, last, trailer):
         self.connection = connection
         self.remaining = length
         self.deadline = deadline
         self.last = last
+        self.trailer = trailer
 
     def read(self, size):
         if self.remaining:
@@ -51,6 +64,10 @@ class _MaterialReader:
             self.remaining -= len(data)
             return data
         if self.last:
+            if self.trailer is not None:
+                if _read_exact(self.connection, len(self.trailer), self.deadline) != self.trailer:
+                    raise ValueError("checkpoint import end marker differs from the manifest")
+                return b""
             self.connection.settimeout(_remaining(self.deadline))
             return self.connection.recv(1)
         return b""
@@ -65,7 +82,8 @@ def _material_exchange(owner, connection, message):
     expected = {"operation", "version", "plan", "ordinal"} if reading else {
         "operation", "version", "plan", "original_operation", "original_source",
     }
-    if message.keys() != expected or type(message["version"]) is not int or message["version"] != VERSION:
+    versions = (VERSION,) if reading else (VERSION, IMPORT_FRAMED_VERSION)
+    if message.keys() != expected or type(message["version"]) is not int or message["version"] not in versions:
         raise ValueError("invalid checkpoint material request")
     plan = Plan.parse(message["plan"])
     deadline = time.monotonic() + TRANSFER_SECONDS
@@ -87,7 +105,8 @@ def _material_exchange(owner, connection, message):
     manifest = bytes(_read_exact(connection, count, deadline))
     original_operation, original_source = message["original_operation"], message["original_source"]
     records = _host_records(plan, manifest, original_operation, original_source)
-    readers = tuple(_MaterialReader(connection, row["bytes"], deadline, index == len(records) - 1)
+    trailer = import_trailer(plan.material_sha256) if message["version"] == IMPORT_FRAMED_VERSION else None
+    readers = tuple(_MaterialReader(connection, row["bytes"], deadline, index == len(records) - 1, trailer)
                     for index, row in enumerate(records))
     owner.import_materials(plan, manifest, original_operation, original_source, readers)
     if any(reader.remaining for reader in readers):
@@ -112,7 +131,9 @@ def _reply(owner, connection, receive, send, checkpoint=None):
                     and message.get("operation") in ("checkpoint_material_read", "checkpoint_material_import")):
                 try:
                     _material_exchange(checkpoint, connection, message)
-                except (ValueError, RecursionError, RuntimeError):
+                except (OSError, ValueError, RecursionError, RuntimeError) as error:
+                    LOGGER.warning("%s interrupted (%s, errno=%s)", message["operation"],
+                                   type(error).__name__, getattr(error, "errno", None))
                     return
                 return
             result = _dispatch(owner, message, checkpoint)
@@ -225,14 +246,17 @@ def serve(owner, endpoint):
 
 
 def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
-                          max_branches, max_batches, ports, workload=None):
+                          max_branches, max_batches, ports, workload=None, checkpoint=None):
     """Use at the trusted workload's single-threaded preparation boundary."""
+    if endpoint is not None and checkpoint is not None:
+        raise ValueError("workspace checkpoint requires the host-only vsock")
     with GuestFanout(state, checkpoint_id, backend, max_branches=max_branches,
                      max_batches=max_batches, ports=ports) as owner:
-        backend.attach_prepared_donor(workload, manager_fds=(owner._lock,))
+        locks = (owner._lock,) if checkpoint is None else (owner._lock, checkpoint.lock)
+        backend.attach_prepared_donor(workload, manager_fds=locks)
         try:
             if endpoint is None:
-                serve_vsock(owner)
+                serve_vsock(owner, checkpoint=checkpoint)
             else:
                 serve(owner, endpoint)
         finally:

@@ -18,9 +18,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 mod branching;
 #[cfg(unix)]
+mod checkpoint_fork;
+#[cfg(unix)]
 pub mod checkpoint_material;
 mod checkpoint_save;
 pub mod data_gateway;
+#[cfg(unix)]
+pub use checkpoint_fork::{HistoricalPrepareBinding, HistoricalPrepareGuest};
 pub use checkpoint_save::{CheckpointGuestBinding, CheckpointGuestPort};
 mod driver;
 mod facade;

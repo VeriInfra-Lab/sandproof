@@ -4,8 +4,9 @@
 
 mod evidence;
 mod material;
+pub(crate) use evidence::ReaderRelease;
 pub use evidence::{
-    CandidateEvidence, CheckpointWork, ForkPlacement, ReaderRelease, RestoreSourceRelease,
+    CandidateEvidence, CheckpointWork, ForkPlacement, ForkRouteRegistration, RestoreSourceRelease,
     WorkPosition,
 };
 use evidence::{matches_candidates, nonzero};
@@ -14,6 +15,7 @@ pub use material::{
     MaterialRetirementProgress, MaterialRetirementReceipt, MaterialRetirementStatus,
 };
 
+use crate::historical_fork::HistoricalForkPlan;
 use sandproof_center_core::{CenterState, DecisionError};
 use sandproof_protocol::{
     ResourceId, TenantId,
@@ -25,6 +27,9 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
+
+mod restore;
+pub use restore::CheckpointRestoreHost;
 
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
@@ -88,6 +93,18 @@ pub struct CheckpointPlan {
     pub checkpoint_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub physical_parents: Vec<MaterialParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical: Option<HistoricalAllocation>,
+}
+
+/// The batch and its original carrier ownership reserved in the same envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalAllocation {
+    pub batch: HistoricalForkPlan,
+    pub captured: TargetExecution,
+    pub scope: ResourceId,
+    pub managed_create: Option<OperationKey>,
 }
 
 /// A trusted receiver must report committed `SQLite` facts. Unknown transport
@@ -107,6 +124,9 @@ pub enum HostDisposition {
     Activated {
         candidates: Vec<CandidateEvidence>,
         activation: ContentDigest,
+    },
+    ForkRouted {
+        routes: Vec<ForkRouteRegistration>,
     },
     CleaningUp {
         evidence: ContentDigest,
@@ -162,6 +182,8 @@ pub(crate) struct Record {
     reader_release: Option<ReaderRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_release: Option<RestoreSourceRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_executions: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<MaterialRetirementStatus>,
 }
@@ -235,6 +257,38 @@ pub(crate) fn source(action: &Action) -> Option<&CheckpointId> {
 
 impl CheckpointPlan {
     pub(super) fn valid(&self) -> bool {
+        if let Some(history) = &self.historical {
+            let plan = &history.batch;
+            let placement = plan.placement();
+            let source = plan.source();
+            if plan.operation() != &self.operation
+                || placement.execution.environment.node != self.host
+                || source.environment.template_revision != self.template_revision
+                || history.captured.session != source.original_session
+                || self.input_manifest != Some(source.material_digest)
+                || self
+                    .input_adoption
+                    .is_none_or(|digest| *digest.as_bytes() == [0; 32])
+                || plan.managed_parent() != history.managed_create.is_some()
+                || history.managed_create.as_ref().is_some_and(|create| {
+                    create == &self.operation
+                        || create.owner != self.operation.owner
+                        || create.deployment != self.operation.deployment
+                })
+                || !matches!(&self.request.action, Action::Fork {
+                    source: ForkSource::Checkpoint { checkpoint }, ..
+                } if checkpoint.as_str() == source.checkpoint.as_str())
+                || !matches!(&self.allocation, Allocation::Fork { placement: original } if
+                    original.batch == plan.batch_identity() && original.targets == placement.targets
+                        && original.branches.len() == placement.targets.len()
+                        && original.branches.iter().zip(&placement.targets).all(|(branch, target)|
+                            branch.session == placement.execution.session
+                                && branch.incarnation == placement.execution.incarnation
+                                && matches!(&branch.target, TargetId::Branch { branch } if branch == &target.sandbox)))
+            {
+                return false;
+            }
+        }
         if self.operation.deployment != self.host.deployment_id
             || self.operation.window != self.request.window
             || self.operation.sequence != self.request.sequence
@@ -302,6 +356,22 @@ impl CheckpointPlan {
                 candidates,
                 activation,
             } => nonzero(*activation) && matches_candidates(&self.allocation, candidates),
+            HostDisposition::ForkRouted { routes } => {
+                matches!(&self.allocation, Allocation::Fork { .. })
+                    && routes.iter().enumerate().all(|(index, route)| {
+                        nonzero(route.registration)
+                            && !routes[..index]
+                                .iter()
+                                .any(|previous| previous.registration == route.registration)
+                    })
+                    && matches_candidates(
+                        &self.allocation,
+                        &routes
+                            .iter()
+                            .map(|route| route.candidate.clone())
+                            .collect::<Vec<_>>(),
+                    )
+            }
             HostDisposition::CleaningUp { evidence } => nonzero(*evidence),
             HostDisposition::Cleaned { reason, evidence } => {
                 nonzero(*evidence)
@@ -388,29 +458,31 @@ impl Record {
                             checkpoint: self.saved()?.0,
                         },
                     },
-                    HostDisposition::Activated { .. } => Outcome::Ready {
-                        completion: match &self.plan.allocation {
-                            Allocation::Restore { execution } => Completion::Restored {
-                                current: TargetPrecondition {
-                                    execution: execution.clone(),
-                                    version: target(&self.plan.request.action)?
-                                        .version
-                                        .checked_add(1)?,
-                                },
-                            },
-                            Allocation::Fork { placement } => Completion::Forked {
-                                branches: placement
-                                    .branches
-                                    .iter()
-                                    .map(|execution| TargetPrecondition {
+                    HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. } => {
+                        Outcome::Ready {
+                            completion: match &self.plan.allocation {
+                                Allocation::Restore { execution } => Completion::Restored {
+                                    current: TargetPrecondition {
                                         execution: execution.clone(),
-                                        version: placement.version,
-                                    })
-                                    .collect(),
+                                        version: target(&self.plan.request.action)?
+                                            .version
+                                            .checked_add(1)?,
+                                    },
+                                },
+                                Allocation::Fork { placement } => Completion::Forked {
+                                    branches: placement
+                                        .branches
+                                        .iter()
+                                        .map(|execution| TargetPrecondition {
+                                            execution: execution.clone(),
+                                            version: placement.version,
+                                        })
+                                        .collect(),
+                                },
+                                Allocation::Save { .. } => return None,
                             },
-                            Allocation::Save { .. } => return None,
-                        },
-                    },
+                        }
+                    }
                     HostDisposition::Cleaned { reason, .. } => Outcome::Failed { reason: *reason },
                     HostDisposition::CleaningUp { .. } | HostDisposition::Prepared { .. } => {
                         return None;
@@ -430,10 +502,20 @@ impl Record {
         matches!(
             self.progress,
             Progress::Finished {
-                disposition: HostDisposition::Activated { .. },
+                disposition: HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. },
                 ..
             }
         )
+    }
+
+    pub(crate) fn fork_routes(&self) -> Option<&[ForkRouteRegistration]> {
+        match &self.progress {
+            Progress::Finished {
+                disposition: HostDisposition::ForkRouted { routes },
+                ..
+            } => Some(routes),
+            _ => None,
+        }
     }
 
     fn source_retirement_pending(&self) -> bool {
@@ -474,6 +556,9 @@ impl Record {
             && self.plan.operation == release.operation
             && source(&self.plan.request.action) == Some(&release.checkpoint)
             && self.plan.input_adoption == Some(release.adoption)
+            && release
+                .manifest
+                .is_none_or(|manifest| self.plan.input_manifest == Some(manifest))
             && nonzero(release.evidence)
     }
 
@@ -483,11 +568,12 @@ impl Record {
         release: &ReaderRelease,
     ) -> Result<(), DecisionError> {
         if &self.plan.host != host
+            || release.manifest.is_none()
             || !self.valid_reader_release(release)
             || self
                 .reader_release
                 .as_ref()
-                .is_some_and(|previous| previous != release)
+                .is_some_and(|previous| previous.manifest.is_some() && previous != release)
         {
             return Err(DecisionError::Conflict);
         }
@@ -594,6 +680,14 @@ impl Record {
             } if matches!(&receipt.disposition, HostDisposition::Prepared { candidates: older } if older == candidates) => {
                 Ok(true)
             }
+            Progress::Finished {
+                disposition: HostDisposition::ForkRouted { routes },
+                ..
+            } if matches!(&receipt.disposition, HostDisposition::Prepared { candidates }
+                if routes.iter().map(|route| &route.candidate).eq(candidates)) =>
+            {
+                Ok(true)
+            }
             Progress::Finished { disposition, .. } if disposition != &receipt.disposition => {
                 Err(DecisionError::Conflict)
             }
@@ -606,17 +700,30 @@ impl Record {
                 _ => Err(DecisionError::Conflict),
             },
             Progress::Decided { candidates } => match &receipt.disposition {
+                HostDisposition::CleaningUp { .. } if self.plan.historical.is_some() => Ok(false),
                 HostDisposition::Prepared {
                     candidates: original,
                 } if original == candidates => Ok(true),
                 HostDisposition::Activated {
                     candidates: original,
                     ..
-                } if original == candidates => Ok(false),
+                } if original == candidates
+                    && matches!(self.plan.allocation, Allocation::Restore { .. }) =>
+                {
+                    Ok(false)
+                }
+                HostDisposition::ForkRouted { routes }
+                    if routes.iter().map(|route| &route.candidate).eq(candidates) =>
+                {
+                    Ok(false)
+                }
                 _ => Err(DecisionError::Conflict),
             },
             Progress::Claimed {}
-                if matches!(receipt.disposition, HostDisposition::Activated { .. }) =>
+                if matches!(
+                    receipt.disposition,
+                    HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. }
+                ) =>
             {
                 Err(DecisionError::Conflict)
             }
@@ -795,6 +902,14 @@ impl CheckpointLedger {
             .collect()
     }
 
+    pub(crate) fn unfinished_historical_keys(&self) -> Vec<OperationKey> {
+        self.records
+            .iter()
+            .filter(|row| !row.settled() && row.plan.historical.is_some())
+            .map(|row| row.plan.operation.clone())
+            .collect()
+    }
+
     pub(crate) fn unfinished_save_keys(&self) -> Vec<OperationKey> {
         self.records
             .iter()
@@ -831,6 +946,58 @@ impl CheckpointLedger {
             .unwrap_or(1)
     }
 
+    pub(crate) fn retains_historical_batch(&self, operation: &OperationKey) -> bool {
+        self.find(operation)
+            .is_some_and(|row| row.plan.historical.is_some() && !row.settled())
+    }
+
+    pub(crate) fn shares_historical_batch(
+        &self,
+        batch: &crate::branch_batch::BranchBatchRecord,
+    ) -> bool {
+        let (operation, identity, targets) = batch.recorded_plan();
+        self.find(operation).is_some_and(|record| {
+            record.plan.historical.as_ref().is_some_and(|history| {
+                history.batch.batch_identity() == *identity
+                    && history.batch.placement().targets == targets
+            })
+        })
+    }
+
+    pub(crate) fn reconcile_historical_executions(
+        &mut self,
+        batch: &crate::branch_batch::BranchBatchRecord,
+    ) {
+        if !self.shares_historical_batch(batch) {
+            return;
+        }
+        if let Some(row) = self.find_mut(batch.recorded_plan().0)
+            && matches!(
+                &row.progress,
+                Progress::Finished {
+                    disposition: HostDisposition::ForkRouted { .. },
+                    ..
+                }
+            )
+        {
+            row.historical_executions = u16::try_from(batch.reserved()).ok();
+        }
+    }
+
+    pub(crate) fn queued_historical_plans(&self) -> impl Iterator<Item = &CheckpointPlan> {
+        self.records.iter().filter_map(|row| {
+            (matches!(row.progress, Progress::Queued {}) && row.plan.historical.is_some())
+                .then_some(&row.plan)
+        })
+    }
+
+    pub(crate) fn managed_parents(&self) -> impl Iterator<Item = &HistoricalAllocation> {
+        self.records
+            .iter()
+            .filter_map(|row| row.plan.historical.as_ref())
+            .filter(|history| history.managed_create.is_some())
+    }
+
     pub(crate) fn blocks_session(&self, owner: &TenantId, session: &SessionId) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner
@@ -840,8 +1007,11 @@ impl CheckpointLedger {
                     || (row.source_retirement_pending()
                         && target(&row.plan.request.action)
                             .is_some_and(|exec| exec.execution.session == *session))
-                    || (!row.cleaned()
-                        && matches!(&row.plan.allocation, Allocation::Fork { placement }
+                    || ((if row.plan.historical.is_some() {
+                        !row.settled()
+                    } else {
+                        !row.cleaned()
+                    }) && matches!(&row.plan.allocation, Allocation::Fork { placement }
                         if placement.batch.parent == *session)))
         })
     }
@@ -872,7 +1042,8 @@ impl CheckpointLedger {
 
     pub(crate) fn holds_branch_port(&self, parent: &SessionId, port: std::num::NonZeroU16) -> bool {
         self.records.iter().any(|row| {
-            !row.cleaned()
+            row.plan.historical.is_none()
+                && !row.cleaned()
                 && matches!(&row.plan.allocation,
                     Allocation::Fork { placement } if placement.batch.parent == *parent
                         && placement.targets.iter().any(|endpoint| endpoint.port == port)
@@ -894,7 +1065,7 @@ impl CheckpointLedger {
                 let additional_executions = if row.source_release.is_some() {
                     0
                 } else {
-                    additional_executions
+                    row.historical_executions.unwrap_or(additional_executions)
                 };
                 Some((
                     bytes.checked_add(additional_bytes)?,
@@ -928,6 +1099,15 @@ impl CheckpointLedger {
     ) -> Result<(), DecisionError> {
         self.records.retain(|row| {
             !row.cleaned()
+                || row.plan.historical.as_ref().is_some_and(|history| {
+                    history.managed_create.is_some()
+                        && center
+                            .lifecycle_session(
+                                &row.plan.operation.owner,
+                                &history.batch.placement().execution.session,
+                            )
+                            .is_some_and(|record| !record.released())
+                })
                 || (row.recovery_selection() == Some(RecoverySelection::TargetEnded)
                     && target(&row.plan.request.action).is_some_and(|target| {
                         center
@@ -963,6 +1143,7 @@ impl CheckpointLedger {
             deletion: None,
             reader_release: None,
             source_release: None,
+            historical_executions: None,
             retirement: None,
         });
         Ok(())
@@ -983,6 +1164,13 @@ impl CheckpointLedger {
                     && row.reader_release.as_ref().is_none_or(|release| row.valid_reader_release(release))
                     && row.source_release.as_ref().is_none_or(|release| row.valid_source_release(release))
                     && row.valid_retirement()
+                    && row.historical_executions.is_none_or(|count| {
+                        plan.historical.is_some()
+                            && count <= plan.charges().1
+                            && matches!(&row.progress, Progress::Finished {
+                                disposition: HostDisposition::ForkRouted { .. }, ..
+                            })
+                    })
                     && (!row.reader_held() || self.records[..index].iter().any(|parent| {
                         parent.plan.host == plan.host && parent.plan.operation.owner == plan.operation.owner
                             && parent.retirement.is_none()
@@ -1059,11 +1247,16 @@ fn conflicting_records(left: &CheckpointPlan, right: &CheckpointPlan) -> bool {
                 a == b
             }
             (Allocation::Fork { placement: a }, Allocation::Fork { placement: b }) => {
+                // Historical pairs already use the original BranchBatchLedger to
+                // fence each live port and allow reuse after its exact release.
+                let compare_ports = left.historical.is_none() || right.historical.is_none();
                 a.batch.batch == b.batch.batch
                     || a.targets.iter().any(|x| {
                         b.targets.iter().any(|y| {
                             x.sandbox == y.sandbox
-                                || (a.batch.parent == b.batch.parent && x.port == y.port)
+                                || (compare_ports
+                                    && a.batch.parent == b.batch.parent
+                                    && x.port == y.port)
                         })
                     })
             }
