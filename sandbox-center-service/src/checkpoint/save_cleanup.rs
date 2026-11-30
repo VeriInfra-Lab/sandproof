@@ -31,15 +31,17 @@ impl Record {
         let evidence = digest((
             "save-host-cleanup",
             &receipt.intent,
-            receipt.failed_manifest,
+            receipt.manifest,
+            receipt.host_cleanup,
         ))?;
         let final_disposition = || {
             receipt
-                .capture_release
-                .map(|release| {
+                .guest
+                .as_ref()
+                .map(|guest| {
                     Ok(HostDisposition::Cleaned {
                         reason: Failure::CaptureFailed,
-                        evidence: digest(("save-guest-closure", evidence, release))?,
+                        evidence: digest(("save-guest-closure", evidence, guest))?,
                     })
                 })
                 .transpose()

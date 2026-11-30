@@ -338,8 +338,9 @@ impl LifecycleReceiver for Receiver {
         );
         Ok(Some(SaveOutcome::Cleanup(SaveCleanup {
             intent: call.dispatch.intent,
-            failed_manifest: digest(8),
-            capture_release: None,
+            manifest: digest(8),
+            host_cleanup: digest(9),
+            guest: None,
         })))
     }
 
@@ -488,8 +489,9 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     observe.dispatch.intent.operation.sequence = observe.dispatch.intent.request.sequence;
     let expected = SaveOutcome::Cleanup(SaveCleanup {
         intent: observe.dispatch.intent.clone(),
-        failed_manifest: digest(8),
-        capture_release: None,
+        manifest: digest(8),
+        host_cleanup: digest(9),
+        guest: None,
     });
     assert_eq!(
         client.checkpoint_save_outcome(&observe).await.unwrap(),

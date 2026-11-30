@@ -1,7 +1,9 @@
 use super::*;
 use sandproof_center_service::CheckpointSaveHost;
 use sandproof_controller_service::application::Clock;
-use sandproof_protocol::checkpoint::host::{SaveAdoption, SaveCleanup, SaveDispatch, SaveOutcome};
+use sandproof_protocol::checkpoint::host::{
+    SaveAdoption, SaveCleanup, SaveDispatch, SaveGuestCleanup, SaveOutcome,
+};
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
@@ -51,8 +53,12 @@ impl CleanupHost<'_> {
     fn receipt(&self) -> SaveCleanup {
         SaveCleanup {
             intent: self.original.borrow().as_ref().unwrap().intent.clone(),
-            failed_manifest: digest(2),
-            capture_release: self.complete.get().then(|| digest(4)),
+            manifest: digest(2),
+            host_cleanup: digest(3),
+            guest: self.complete.get().then(|| SaveGuestCleanup {
+                staging_retired: digest(4),
+                source_continues: digest(5),
+            }),
         }
     }
 }
@@ -125,13 +131,19 @@ fn save_cleanup_retains_quota_until_original_guest_closure() {
         Err(PortError::Conflict)
     );
     let mut changed = receipt.clone();
-    changed.failed_manifest = digest(99);
+    changed.manifest = digest(99);
+    assert_eq!(
+        authority.observe_checkpoint_save_cleanup(&receipt.intent.node, &changed, NOW),
+        Err(PortError::Conflict)
+    );
+    changed.manifest = receipt.manifest;
+    changed.host_cleanup = digest(98);
     assert_eq!(
         authority.observe_checkpoint_save_cleanup(&receipt.intent.node, &changed, NOW),
         Err(PortError::Conflict)
     );
     let mut missing_source = receipt.clone();
-    missing_source.capture_release = Some(digest(0));
+    missing_source.guest.as_mut().unwrap().source_continues = digest(0);
     assert_eq!(
         authority.observe_checkpoint_save_cleanup(&receipt.intent.node, &missing_source, NOW),
         Err(PortError::Conflict)
@@ -167,7 +179,7 @@ fn save_cleanup_retains_quota_until_original_guest_closure() {
         .unwrap();
     assert_eq!(query(&authority), Ok(terminal));
     let mut changed_final = receipt.clone();
-    changed_final.capture_release = Some(digest(42));
+    changed_final.guest.as_mut().unwrap().staging_retired = digest(42);
     assert_eq!(
         authority.observe_checkpoint_save_cleanup(&receipt.intent.node, &changed_final, NOW),
         Err(PortError::Conflict)

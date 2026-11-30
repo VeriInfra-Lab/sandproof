@@ -102,10 +102,9 @@ impl SaveOutcome {
 #[serde(deny_unknown_fields)]
 pub struct SaveCleanup {
     pub intent: SaveIntent,
-    pub failed_manifest: ContentDigest,
-    /// The host verified both staging retirement and continuation of the
-    /// original source, then committed their bound guest receipt.
-    pub capture_release: Option<ContentDigest>,
+    pub manifest: ContentDigest,
+    pub host_cleanup: ContentDigest,
+    pub guest: Option<SaveGuestCleanup>,
 }
 
 impl SaveCleanup {
@@ -113,9 +112,20 @@ impl SaveCleanup {
     pub fn matches(&self, intent: &SaveIntent) -> bool {
         let nonzero = |evidence: ContentDigest| *evidence.as_bytes() != [0; 32];
         self.intent == *intent
-            && nonzero(self.failed_manifest)
-            && self.capture_release.is_none_or(nonzero)
+            && nonzero(self.manifest)
+            && nonzero(self.host_cleanup)
+            && self.guest.as_ref().is_none_or(|guest| {
+                nonzero(guest.staging_retired) && nonzero(guest.source_continues)
+            })
     }
+}
+
+/// Both observations must be verified under the original capture identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveGuestCleanup {
+    pub staging_retired: ContentDigest,
+    pub source_continues: ContentDigest,
 }
 
 /// Original parent route selected by the center, plus the exact save intent.
