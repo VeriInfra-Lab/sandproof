@@ -1,0 +1,171 @@
+use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
+use crate::{
+    CheckpointMaterialRetired, CheckpointMaterialWork, CheckpointReadMaterial, ControllerJournal,
+    HostCheckpointAdoption, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus, JournalError,
+};
+use sandproof_protocol::{
+    internal::NodeIdentity,
+    lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
+};
+use std::{io::Read, path::Path};
+
+impl<H: ControllerHost> ControllerApplication<H> {
+    fn with_checkpoint_journal<T>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        node: &NodeIdentity,
+        apply: impl FnOnce(&mut ControllerJournal) -> Result<T, ApplicationError>,
+    ) -> Result<T, ApplicationError> {
+        if node != context.expected_node() || node.deployment_id != context.center().deployment {
+            return Err(ApplicationError::Conflict);
+        }
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if !inner.journal.checkpoint_material_node_is_current(node) {
+            return Err(ApplicationError::Conflict);
+        }
+        apply(&mut inner.journal)
+    }
+
+    /// Register the exclusively managed root during trusted host initialization.
+    ///
+    /// # Errors
+    /// Refuses changed or invalid registration and unavailable storage.
+    pub fn configure_checkpoint_materials(
+        &self,
+        root: &Path,
+        limits: HostCheckpointMaterialLimits,
+    ) -> Result<(), ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .configure_checkpoint_materials(root, limits)
+            .map_err(map_journal)
+    }
+
+    /// Reserve from the authenticated center's original accepted capture plan.
+    ///
+    /// # Errors
+    /// Refuses foreign, stale, conflicting or over-budget work.
+    pub fn reserve_checkpoint_materials(
+        &self,
+        context: &AuthenticatedCenterContext,
+        parent: &LifecycleAccessIdentity,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+    ) -> Result<HostCheckpointMaterialReservation, ApplicationError> {
+        self.with_checkpoint_journal(context, &plan.source.node, |journal| {
+            journal
+                .require_checkpoint_capture_parent(plan, parent, context, self.clock.now_ms()?)
+                .map_err(map_journal)?;
+            journal
+                .reserve_checkpoint_materials(root, plan)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Receive independent EOF-bounded artifact streams from the protected
+    /// capture driver. The caller holds the original VM/worker gate and a
+    /// finite I/O deadline until all reads and syncs finish.
+    ///
+    /// # Errors
+    /// Keeps the original responsibility if bytes, identity or storage fail.
+    pub fn receive_checkpoint_materials(
+        &self,
+        context: &AuthenticatedCenterContext,
+        parent: &LifecycleAccessIdentity,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        inputs: &mut [&mut dyn Read],
+    ) -> Result<HostCheckpointAdoption, ApplicationError> {
+        self.with_checkpoint_journal(context, &plan.source.node, |journal| {
+            journal
+                .require_checkpoint_capture_parent(plan, parent, context, self.clock.now_ms()?)
+                .map_err(map_journal)?;
+            journal
+                .stage_checkpoint_materials(root, plan, inputs)
+                .map_err(map_journal)?;
+            journal
+                .adopt_checkpoint_materials(root, plan)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Reconcile the original save without obtaining new guest streams.
+    ///
+    /// # Errors
+    /// Refuses mismatched or unverifiable work and leaves the original charge.
+    pub fn reconcile_checkpoint_materials(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+    ) -> Result<Option<HostCheckpointMaterialStatus>, ApplicationError> {
+        self.with_checkpoint_journal(context, &plan.source.node, |journal| {
+            let status = journal
+                .checkpoint_material_status(root, plan)
+                .map_err(map_journal)?;
+            if status == Some(HostCheckpointMaterialStatus::Sealed) {
+                return journal
+                    .adopt_checkpoint_materials(root, plan)
+                    .map(|receipt| Some(HostCheckpointMaterialStatus::Adopted(Box::new(receipt))))
+                    .map_err(map_journal);
+            }
+            Ok(status)
+        })
+    }
+
+    /// Stream the exact saved graph under the original restore/fork operation.
+    ///
+    /// # Errors
+    /// Refuses unknown or closed work. Failed transfer retains the reader pin.
+    pub fn with_checkpoint_reader<T>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+        transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
+    ) -> Result<T, ApplicationError> {
+        self.with_checkpoint_journal(context, &work.node, |journal| {
+            journal
+                .with_checkpoint_reader(root, work, transfer)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Finish the reader after verified installation or known receiver cleanup.
+    ///
+    /// # Errors
+    /// Refuses unknown, foreign or mismatched readers.
+    pub fn finish_checkpoint_reader(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<(), ApplicationError> {
+        self.with_checkpoint_journal(context, &work.node, |journal| {
+            journal
+                .finish_checkpoint_reader(root, work)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Install the exact center cutoff and, once unheld, remove and sync the
+    /// original local materials before returning the durable retirement.
+    ///
+    /// # Errors
+    /// Unknown filesystem or commit results retain their original charge.
+    pub fn retire_checkpoint_materials(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<Option<CheckpointMaterialRetired>, ApplicationError> {
+        self.with_checkpoint_journal(context, &work.node, |journal| {
+            journal
+                .retire_checkpoint_materials(root, work)
+                .map_err(map_journal)
+        })
+    }
+}

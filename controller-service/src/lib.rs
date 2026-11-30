@@ -57,10 +57,11 @@ pub use controller::{
 
 #[cfg(all(feature = "durable", unix))]
 pub use controller::{
-    CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialParent,
-    CheckpointMaterialSource, CheckpointMaterialTarget, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
+    CheckpointMaterialParent, CheckpointMaterialRetired, CheckpointMaterialSource,
+    CheckpointMaterialTarget, CheckpointMaterialWork, CheckpointReadMaterial,
+    HostCheckpointAdoption, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 #[cfg(feature = "durable")]
 pub use dispatch::DispatchResult;

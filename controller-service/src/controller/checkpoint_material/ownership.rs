@@ -1,0 +1,283 @@
+use super::*;
+
+pub(super) const READER_SQL: &str = "CREATE TABLE host_checkpoint_material_reader (
+    operation BLOB PRIMARY KEY NOT NULL CHECK(length(operation)<=512),
+    checkpoint TEXT NOT NULL REFERENCES host_checkpoint_material(checkpoint),
+    binding BLOB NOT NULL CHECK(length(binding)<=2048),
+    finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1))
+)";
+pub(super) const READER_INDEX_SQL: &str = "CREATE INDEX host_checkpoint_material_reader_target ON host_checkpoint_material_reader(checkpoint,finished)";
+pub(super) const RETIRE_SQL: &str = "CREATE TABLE host_checkpoint_material_retirement (
+    checkpoint TEXT PRIMARY KEY NOT NULL REFERENCES host_checkpoint_material(checkpoint),
+    binding BLOB NOT NULL CHECK(length(binding)<=2048),
+    removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1))
+)";
+
+/// Full material identity selected by the original center plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointMaterialBinding {
+    pub checkpoint: ResourceId,
+    pub manifest: ContentDigest,
+    pub adoption: ContentDigest,
+}
+
+impl CheckpointMaterialBinding {
+    fn load(
+        &self,
+        connection: &Connection,
+        operation: &OperationKey,
+        node: &NodeIdentity,
+    ) -> Result<Saved, JournalError> {
+        let saved = load(connection, "checkpoint=?1", [self.checkpoint.as_str()])?
+            .ok_or(JournalError::InvalidHostEvidence)?;
+        if !saved.adopted
+            || self.manifest != saved.digest
+            || self.adoption != saved.receipt().digest()?
+            || node != &saved.plan.source.node
+            || operation.owner != saved.plan.operation.owner
+            || operation.deployment != saved.plan.operation.deployment
+            || operation == &saved.plan.operation
+        {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        Ok(saved)
+    }
+}
+
+/// The operation is the original restore, fork, delete or trusted expiry key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointMaterialWork {
+    pub operation: OperationKey,
+    pub node: NodeIdentity,
+    pub material: CheckpointMaterialBinding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointMaterialRetired {
+    pub work: CheckpointMaterialWork,
+    pub node: NodeIdentity,
+    pub released_bytes: u64,
+}
+
+/// A borrowed host reader can copy bytes and inspect the original ordered plan.
+/// Its descriptors are private and cannot escape into the restore driver.
+pub struct CheckpointReadMaterial {
+    plan: HostCheckpointMaterialPlan,
+    files: Vec<File>,
+}
+
+impl CheckpointReadMaterial {
+    #[must_use]
+    pub const fn plan(&self) -> &HostCheckpointMaterialPlan {
+        &self.plan
+    }
+
+    pub fn inputs(&mut self) -> impl Iterator<Item = &mut dyn Read> {
+        self.files.iter_mut().map(|file| file as &mut dyn Read)
+    }
+}
+
+pub(super) fn cutoff(
+    connection: &Connection,
+    checkpoint: &ResourceId,
+) -> Result<bool, JournalError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_material_retirement WHERE checkpoint=?1)",
+        [checkpoint.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+fn reader(
+    connection: &Connection,
+    work: &CheckpointMaterialWork,
+) -> Result<Option<bool>, JournalError> {
+    let row: Option<(Vec<u8>, bool)> = connection
+        .query_row(
+            "SELECT binding,finished FROM host_checkpoint_material_reader WHERE operation=?1",
+            [serde_json::to_vec(&work.operation)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((original, finished)) if original == serde_json::to_vec(work)? => Ok(Some(finished)),
+        Some(_) => Err(JournalError::Conflict),
+        None => Ok(None),
+    }
+}
+
+fn retire_row(
+    connection: &Connection,
+    work: &CheckpointMaterialWork,
+) -> Result<Option<bool>, JournalError> {
+    let row: Option<(Vec<u8>, bool)> = connection
+        .query_row(
+            "SELECT binding,removed FROM host_checkpoint_material_retirement WHERE checkpoint=?1",
+            [work.material.checkpoint.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((original, removed)) if original == serde_json::to_vec(work)? => Ok(Some(removed)),
+        Some(_) => Err(JournalError::Conflict),
+        None => Ok(None),
+    }
+}
+
+fn read_graph(
+    connection: &Connection,
+    root: &Path,
+    first: Saved,
+    max_checkpoints: u32,
+) -> Result<Vec<CheckpointReadMaterial>, JournalError> {
+    let mut pending = vec![first];
+    let mut visited = HashSet::new();
+    let mut materials = Vec::new();
+    while let Some(saved) = pending.pop() {
+        if !visited.insert(saved.plan.checkpoint.clone()) {
+            continue;
+        }
+        if !saved.adopted || visited.len() as u64 > u64::from(max_checkpoints) {
+            return Err(JournalError::CorruptStore);
+        }
+        let seal = saved.seal.as_ref().ok_or(JournalError::CorruptStore)?;
+        let files = files::open_published(root, saved.digest, seal)?;
+        for reference in saved.plan.physical_parents.iter().rev() {
+            let parent = load(connection, "checkpoint=?1", [reference.checkpoint.as_str()])?
+                .ok_or(JournalError::CorruptStore)?;
+            if parent.receipt().digest()? != reference.receipt_sha256 {
+                return Err(JournalError::CorruptStore);
+            }
+            pending.push(parent);
+        }
+        materials.push(CheckpointReadMaterial {
+            plan: saved.plan,
+            files,
+        });
+    }
+    Ok(materials)
+}
+
+impl ControllerJournal {
+    /// Establish and retain a reader before giving the trusted restore driver
+    /// any bytes. The operation may read through its existing cutoff. An
+    /// ambiguous receiver outcome retains the same durable pin.
+    ///
+    /// # Errors
+    /// Refuses new readers after cutoff, finished readers, changed inputs,
+    /// exhausted reader records, and unverified physical material.
+    pub fn with_checkpoint_reader<T>(
+        &mut self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+        transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let limits = bound_root(&tx, root)?;
+        let saved = work.material.load(&tx, &work.operation, &work.node)?;
+        match reader(&tx, work)? {
+            Some(false) => drop(tx),
+            Some(true) => return Err(JournalError::Conflict),
+            None => {
+                if cutoff(&tx, &work.material.checkpoint)? {
+                    return Err(JournalError::Conflict);
+                }
+                let count: i64 = tx.query_row(
+                    "SELECT count(*) FROM host_checkpoint_material_reader",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if count >= i64::from(limits.max_checkpoints) * 16 {
+                    return Err(JournalError::MaintenanceCapacity);
+                }
+                tx.execute("INSERT INTO host_checkpoint_material_reader(operation,checkpoint,binding) VALUES(?1,?2,?3)",
+                    params![serde_json::to_vec(&work.operation)?, work.material.checkpoint.as_str(), serde_json::to_vec(work)?])?;
+                tx.commit()?;
+            }
+        }
+        let mut material = read_graph(
+            &self.journal.connection,
+            root,
+            saved,
+            limits.max_checkpoints,
+        )?;
+        transfer(&mut material)
+    }
+
+    /// Called by the trusted driver only after the original destination has
+    /// installed an independent copy or conclusively stopped using this pin.
+    ///
+    /// # Errors
+    /// A missing or mismatched reader cannot be closed.
+    pub fn finish_checkpoint_reader(
+        &mut self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        match reader(&tx, work)? {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => return Err(JournalError::Conflict),
+        }
+        tx.execute(
+            "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1",
+            [serde_json::to_vec(&work.operation)?],
+        )?;
+        tx.commit()
+    }
+
+    /// Persist the original cutoff before touching storage. Existing readers
+    /// and all unfinished or retained physical descendants hold the material.
+    ///
+    /// # Errors
+    /// Wrong bindings, unknown material, or any ambiguous filesystem outcome
+    /// keep the charge. A known hold returns `Ok(None)`.
+    pub fn retire_checkpoint_materials(
+        &mut self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+    ) -> Result<Option<CheckpointMaterialRetired>, JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        let saved = work.material.load(&tx, &work.operation, &work.node)?;
+        let receipt = CheckpointMaterialRetired {
+            work: work.clone(),
+            node: saved.plan.source.node.clone(),
+            released_bytes: saved.reserved.unsigned_abs(),
+        };
+        match retire_row(&tx, work)? {
+            Some(true) => return Ok(Some(receipt)),
+            Some(false) => drop(tx),
+            None => {
+                tx.execute("INSERT INTO host_checkpoint_material_retirement(checkpoint,binding) VALUES(?1,?2)",
+                    params![work.material.checkpoint.as_str(), serde_json::to_vec(work)?])?;
+                tx.commit()?;
+            }
+        }
+        let held: bool = self.journal.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM host_checkpoint_material_reader WHERE checkpoint=?1 AND finished=0)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_material_parent AS edge WHERE edge.parent=?1
+                AND NOT EXISTS(SELECT 1 FROM host_checkpoint_material_retirement AS retired
+                    WHERE retired.checkpoint=edge.child AND retired.removed=1))",
+            [work.material.checkpoint.as_str()], |r| r.get(0),
+        )?;
+        if held {
+            return Ok(None);
+        }
+        let seal = saved.seal.as_ref().ok_or(JournalError::CorruptStore)?;
+        files::remove_published(root, saved.digest, seal)?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let changed = tx.execute("UPDATE host_checkpoint_material_retirement SET removed=1 WHERE checkpoint=?1 AND removed=0",
+            [work.material.checkpoint.as_str()])?;
+        if changed != 1 {
+            return Err(JournalError::Conflict);
+        }
+        tx.commit()?;
+        Ok(Some(receipt))
+    }
+}

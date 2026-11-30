@@ -282,3 +282,18 @@ pub(super) fn publish(root: &Path, digest: ContentDigest, seal: &Seal) -> Result
     File::open(root)?.sync_all()?;
     Ok(())
 }
+
+pub(super) fn remove_published(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<(), JournalError> {
+    let files = open_published(root, digest, seal)?;
+    let path = directory(root, digest, "adopted-");
+    for (index, _) in files.iter().enumerate() {
+        fs::remove_file(path.join(index.to_string()))?;
+    }
+    fs::remove_dir(path)?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}

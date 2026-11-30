@@ -17,6 +17,8 @@ use std::sync::atomic::AtomicUsize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 mod branching;
+#[cfg(unix)]
+mod checkpoint_material;
 pub mod data_gateway;
 mod driver;
 mod facade;

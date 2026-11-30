@@ -184,14 +184,14 @@ fn reopens_original_receipt_and_files_without_source() {
             .reserve_checkpoint_materials(&fixture.material, &original)
             .unwrap(),
         HostCheckpointMaterialReservation::Existing(HostCheckpointMaterialStatus::Adopted(
-            receipt.clone()
+            Box::new(receipt.clone())
         )),
     );
     assert_eq!(
         journal
             .stage_checkpoint_materials(&fixture.material, &original, &mut [])
             .unwrap(),
-        HostCheckpointMaterialStatus::Adopted(receipt.clone()),
+        HostCheckpointMaterialStatus::Adopted(Box::new(receipt.clone())),
     );
     let replay = journal
         .adopt_checkpoint_materials(&fixture.material, &original)
@@ -386,11 +386,11 @@ fn wrong_parent_receipt_and_unsealed_directory_cannot_publish() {
         .reserve_checkpoint_materials(&fixture.material, &b)
         .unwrap();
     let hash = digest(&b.encoding().unwrap().0);
-    let name = hash
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    use std::fmt::Write as _;
+    let mut name = String::new();
+    for byte in hash.as_bytes() {
+        write!(name, "{byte:02x}").unwrap();
+    }
     let forged = fixture.material.join(format!("adopted-{name}"));
     fs::DirBuilder::new().mode(0o700).create(&forged).unwrap();
     fs::write(forged.join("0"), IMAGE).unwrap();
@@ -545,4 +545,223 @@ fn actual_enospc_keeps_previous_checkpoint_and_charge() {
     );
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 1);
     assert_readable(&fixture, &journal, &receipt);
+}
+
+fn material_work(receipt: &HostCheckpointAdoption, sequence: u64) -> CheckpointMaterialWork {
+    let mut operation = receipt.operation.clone();
+    operation.sequence = sequence.try_into().unwrap();
+    CheckpointMaterialWork {
+        operation,
+        node: receipt.source.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: receipt.checkpoint.clone(),
+            manifest: receipt.manifest_sha256,
+            adoption: receipt.digest().unwrap(),
+        },
+    }
+}
+
+#[test]
+fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    let (fixture, mut journal) = Fixture::new(2);
+    let a = plan("a", 1);
+    journal
+        .reserve_checkpoint_materials(&fixture.material, &a)
+        .unwrap();
+    let (mut image_source, mut image_receiver) = UnixStream::pair().unwrap();
+    let (mut layer_source, mut layer_receiver) = UnixStream::pair().unwrap();
+    image_source.write_all(IMAGE).unwrap();
+    layer_source.write_all(LAYER).unwrap();
+    image_source.shutdown(Shutdown::Write).unwrap();
+    layer_source.shutdown(Shutdown::Write).unwrap();
+    journal
+        .stage_checkpoint_materials(
+            &fixture.material,
+            &a,
+            &mut [&mut image_receiver, &mut layer_receiver],
+        )
+        .unwrap();
+    let receipt = journal
+        .adopt_checkpoint_materials(&fixture.material, &a)
+        .unwrap();
+    let reader = material_work(&receipt, 2);
+    let delete = material_work(&receipt, 3);
+    let failed = journal.with_checkpoint_reader(&fixture.material, &reader, |_| {
+        Err::<(), _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+    });
+    assert!(matches!(failed, Err(JournalError::Io(_))));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    assert_eq!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &delete)
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        journal.with_checkpoint_reader(&fixture.material, &material_work(&receipt, 4), |_| Ok(())),
+        Err(JournalError::Conflict),
+    ));
+    let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+    journal
+        .with_checkpoint_reader(&fixture.material, &reader, |bundle| {
+            assert_eq!(bundle.len(), 1);
+            assert_eq!(bundle[0].plan(), &a);
+            for source in bundle[0].inputs() {
+                std::io::copy(source, &mut sender)?;
+            }
+            sender.shutdown(Shutdown::Write)?;
+            Ok(())
+        })
+        .unwrap();
+    let mut bytes = Vec::new();
+    receiver.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, [IMAGE, LAYER].concat());
+    journal
+        .finish_checkpoint_reader(&fixture.material, &reader)
+        .unwrap();
+    let retired = journal
+        .retire_checkpoint_materials(&fixture.material, &delete)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.released_bytes, receipt.reserved_bytes);
+    assert_eq!(retired.work, delete);
+    assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
+    assert!(matches!(
+        journal.with_checkpoint_reader(&fixture.material, &reader, |_| Ok(())),
+        Err(JournalError::Conflict),
+    ));
+    drop(journal);
+    assert_eq!(
+        fixture
+            .reopen()
+            .retire_checkpoint_materials(&fixture.material, &delete)
+            .unwrap(),
+        Some(retired)
+    );
+}
+
+#[test]
+fn retired_ancestor_remains_pinned_until_last_physical_successor_retires() {
+    let (fixture, mut journal) = Fixture::new(4);
+    let a = plan("a", 1);
+    let original = fixture.save(&mut journal, &a);
+    let mut b = plan("b", 2);
+    let parent = CheckpointMaterialParent {
+        checkpoint: a.checkpoint.clone(),
+        kind: CheckpointMaterialKind::FileLayer,
+        receipt_sha256: original.digest().unwrap(),
+    };
+    b.physical_parents.push(parent.clone());
+    journal
+        .reserve_checkpoint_materials(&fixture.material, &b)
+        .unwrap();
+    let remove_a = material_work(&original, 10);
+    assert_eq!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &remove_a)
+            .unwrap(),
+        None
+    );
+    let mut unreserved = plan("d", 4);
+    unreserved.physical_parents.push(parent);
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &unreserved),
+        Err(JournalError::Conflict),
+    ));
+    fixture.stage(&mut journal, &b);
+    let child = journal
+        .adopt_checkpoint_materials(&fixture.material, &b)
+        .unwrap();
+    let mut c = plan("c", 3);
+    c.physical_parents.push(CheckpointMaterialParent {
+        checkpoint: b.checkpoint.clone(),
+        kind: CheckpointMaterialKind::ProcessImage,
+        receipt_sha256: child.digest().unwrap(),
+    });
+    let grandchild = fixture.save(&mut journal, &c);
+    let remove_b = material_work(&child, 11);
+    assert_eq!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &remove_b)
+            .unwrap(),
+        None
+    );
+    let reader = material_work(&grandchild, 12);
+    journal
+        .with_checkpoint_reader(&fixture.material, &reader, |bundle| {
+            assert_eq!(
+                bundle
+                    .iter()
+                    .map(CheckpointReadMaterial::plan)
+                    .collect::<Vec<_>>(),
+                [&c, &b, &a]
+            );
+            Ok(())
+        })
+        .unwrap();
+    journal
+        .finish_checkpoint_reader(&fixture.material, &reader)
+        .unwrap();
+    let remove_c = material_work(&grandchild, 13);
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &remove_c)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &remove_b)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &remove_a)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn missing_directory_and_unknown_retirement_never_make_release_receipt() {
+    let (fixture, mut journal) = Fixture::new(1);
+    let a = plan("a", 1);
+    let original = fixture.save(&mut journal, &a);
+    let delete = material_work(&original, 2);
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.retire_checkpoint_materials(&fixture.material, &delete),
+        Err(JournalError::CommitUncertain(_)),
+    ));
+    let adopted = fs::read_dir(&fixture.material)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::rename(
+        adopted,
+        fixture.database.with_extension("unexpectedly-moved"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            journal.retire_checkpoint_materials(&fixture.material, &delete),
+            Err(JournalError::Io(_)),
+        ));
+    }
+    let removed: bool = journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT removed FROM host_checkpoint_material_retirement WHERE checkpoint='a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!removed);
 }

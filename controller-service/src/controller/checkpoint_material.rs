@@ -1,5 +1,11 @@
 //! Private training checkpoint materials in the original host journal.
 mod files;
+mod ownership;
+pub use ownership::{
+    CheckpointMaterialBinding, CheckpointMaterialRetired, CheckpointMaterialWork,
+    CheckpointReadMaterial,
+};
+use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
 #[cfg(test)]
 mod tests;
 
@@ -9,7 +15,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sandproof_protocol::{
     ResourceId, SandboxId,
     internal::NodeIdentity,
-    lifecycle::{CaptureId, ContentDigest, IncarnationId, OperationKey, SessionId},
+    lifecycle::{
+        AuthenticatedCenterContext, CaptureId, ContentDigest, IncarnationId,
+        LifecycleAccessIdentity, OperationKey, SessionId,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +32,7 @@ const MAX_REQUEST_BYTES: usize = 4_096;
 const MAX_SEAL_BYTES: usize = 8_192;
 
 const CONFIG_SQL: &str = "CREATE TABLE host_checkpoint_material_config (
-    id INTEGER PRIMARY KEY CHECK(id=1), format INTEGER NOT NULL CHECK(format=1),
+    id INTEGER PRIMARY KEY CHECK(id=1), format INTEGER NOT NULL CHECK(format=2),
     root BLOB NOT NULL, max_checkpoints INTEGER NOT NULL CHECK(max_checkpoints>0),
     max_bytes INTEGER NOT NULL CHECK(max_bytes>0)
 )";
@@ -143,7 +152,7 @@ impl HostCheckpointAdoption {
 pub enum HostCheckpointMaterialStatus {
     Reserved,
     Sealed,
-    Adopted(HostCheckpointAdoption),
+    Adopted(Box<HostCheckpointAdoption>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,7 +237,7 @@ impl Saved {
 
     fn status(&self) -> HostCheckpointMaterialStatus {
         if self.adopted {
-            HostCheckpointMaterialStatus::Adopted(self.receipt())
+            HostCheckpointMaterialStatus::Adopted(Box::new(self.receipt()))
         } else if self.seal.is_some() {
             HostCheckpointMaterialStatus::Sealed
         } else {
@@ -333,6 +342,9 @@ fn registered(
         ("host_checkpoint_material", MATERIAL_SQL),
         ("host_checkpoint_material_parent", REFERENCE_SQL),
         ("host_checkpoint_material_by_parent", INDEX_SQL),
+        ("host_checkpoint_material_reader", READER_SQL),
+        ("host_checkpoint_material_reader_target", READER_INDEX_SQL),
+        ("host_checkpoint_material_retirement", RETIRE_SQL),
     ];
     let mut found = 0;
     for (name, expected) in schemas {
@@ -356,7 +368,7 @@ fn registered(
         return Err(JournalError::CorruptStore);
     }
     let (root, max_checkpoints, max_bytes): (Vec<u8>, u32, i64) = connection.query_row(
-        "SELECT root,max_checkpoints,max_bytes FROM host_checkpoint_material_config WHERE id=1 AND format=1",
+        "SELECT root,max_checkpoints,max_bytes FROM host_checkpoint_material_config WHERE id=1 AND format=2",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -411,6 +423,31 @@ fn require_physical_parents(
 }
 
 impl ControllerJournal {
+    pub(crate) fn checkpoint_material_node_is_current(&self, node: &NodeIdentity) -> bool {
+        self.active_host_epoch
+            .as_ref()
+            .is_some_and(|epoch| &epoch.node == node)
+    }
+
+    pub(crate) fn require_checkpoint_capture_parent(
+        &self,
+        plan: &HostCheckpointMaterialPlan,
+        parent: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        now: i64,
+    ) -> Result<(), JournalError> {
+        if plan.source.node != parent.node
+            || plan.source.session != parent.session
+            || plan.source.incarnation != parent.incarnation
+            || plan.operation.owner != parent.operation.owner
+            || plan.operation == parent.operation
+        {
+            return Err(JournalError::Conflict);
+        }
+        self.current_branch_parent(parent, context, now)?;
+        Ok(())
+    }
+
     /// Register a provisioned private storage directory. Reopening uses the
     /// existing journal and requires the same root identity and limits.
     ///
@@ -436,10 +473,10 @@ impl ControllerJournal {
             };
         }
         tx.execute_batch(&format!(
-            "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};"
+            "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
         tx.execute(
-            "INSERT INTO host_checkpoint_material_config VALUES(1,1,?1,?2,?3)",
+            "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],
         )?;
         tx.commit()
@@ -466,7 +503,9 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         let (count, used): (u32, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(reserved_bytes),0) FROM host_checkpoint_material",
+            "SELECT count(*),coalesce(sum(CASE WHEN retired.removed=1 THEN 0 ELSE material.reserved_bytes END),0)
+                FROM host_checkpoint_material AS material
+                LEFT JOIN host_checkpoint_material_retirement AS retired ON retired.checkpoint=material.checkpoint",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -475,6 +514,11 @@ impl ControllerJournal {
             || limits.max_bytes.saturating_sub(used) < reserved.unsigned_abs()
         {
             return Err(JournalError::MaintenanceCapacity);
+        }
+        for reference in &plan.physical_parents {
+            if cutoff(&tx, &reference.checkpoint)? {
+                return Err(JournalError::Conflict);
+            }
         }
         require_physical_parents(&tx, root, plan)?;
         let hash = digest(&bytes);
@@ -587,7 +631,8 @@ impl ControllerJournal {
     ///
     /// # Errors
     /// Refuses any receipt mismatch or changed physical identity.
-    pub fn open_checkpoint_materials(
+    #[cfg(test)]
+    fn open_checkpoint_materials(
         &self,
         root: &Path,
         receipt: &HostCheckpointAdoption,
