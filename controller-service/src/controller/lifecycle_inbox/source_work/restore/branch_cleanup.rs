@@ -1,4 +1,4 @@
-//! Append-only cleanup on the original RestoreClaim and acknowledged target.
+//! Append-only cleanup on the original `RestoreClaim` and acknowledged target.
 use super::{ControllerJournal, RestoreClaim, SourceWorkRecord, codec, validate_record, work};
 use crate::{
     JournalError,

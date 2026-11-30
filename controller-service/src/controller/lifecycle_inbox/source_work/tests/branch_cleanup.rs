@@ -199,23 +199,24 @@ fn route(
     )
 }
 
-#[test]
-fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let (mut journal, original, mut key) = active_fixture(&path);
-    let context = v3::context();
-    let sandbox = journal
-        .lifecycle_work_state(&original.resume, &context)
-        .unwrap()
-        .local
-        .unwrap()
-        .sandbox;
-    let action = claim_restore_action(&mut journal, sandbox, |command| {
+struct InFlightClose {
+    action: sandproof_protocol::WorkAction<core::EffectId>,
+    install: crate::capture::RestoreWorkRequest,
+    original_installed: BranchInstallEvidence,
+    cleanup: BranchResumeCleanup,
+}
+
+fn stage_before_activation_receipt(
+    journal: &mut ControllerJournal,
+    sandbox: core::SandboxId,
+    original: &BranchResumePermit,
+    context: &AuthenticatedCenterContext,
+) -> InFlightClose {
+    let action = claim_restore_action(journal, sandbox, |command| {
         matches!(command, core::Command::ActivateVm { .. })
     });
     let install = journal
-        .lifecycle_restore_work(&original.resume, &context)
+        .lifecycle_restore_work(&original.resume, context)
         .unwrap();
     let original_installed = BranchInstallEvidence {
         decision: install.branch_install().unwrap().decision_digest().unwrap(),
@@ -232,19 +233,46 @@ fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
         initial_decision: original.digest().unwrap(),
         member: revoked.clone(),
     };
-    journal.stage_branch_cleanup(&cleanup, &context).unwrap();
+    journal.stage_branch_cleanup(&cleanup, context).unwrap();
     assert!(
         journal
-            .branch_cleanup_work(&cleanup, &context)
+            .branch_cleanup_work(&cleanup, context)
             .unwrap()
             .is_none()
     );
     assert!(
         journal
-            .lifecycle_branch_install_result(&original, &context, 10)
+            .lifecycle_branch_install_result(original, context, 10)
             .unwrap()
             .is_none()
     );
+    InFlightClose {
+        action,
+        install,
+        original_installed,
+        cleanup,
+    }
+}
+
+#[test]
+fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, original, mut key) = active_fixture(&path);
+    let context = v3::context();
+    let sandbox = journal
+        .lifecycle_work_state(&original.resume, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let InFlightClose {
+        action,
+        install,
+        original_installed,
+        cleanup,
+    } = stage_before_activation_receipt(&mut journal, sandbox, &original, &context);
+    let revoked = cleanup.member.clone();
     drop(journal);
     let mut journal = v3::open(&path);
     bootstrap(&mut journal);
