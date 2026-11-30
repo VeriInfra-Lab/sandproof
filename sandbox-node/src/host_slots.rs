@@ -395,11 +395,14 @@ fn maximum_runtime_config(
     position: HostSlotId,
     gate: &sandbox_runtime::RuntimeHelperGate,
 ) -> RuntimeConfig {
+    let checkpoint_bootstrap = config
+        .hot_fanout_template
+        .as_ref()
+        .is_some_and(|pin| pin.checkpoint_bootstrap);
     RuntimeConfig {
-        workcheckpoint_legacy_mmio: config
-            .hot_fanout_template
-            .as_ref()
-            .is_some_and(|pin| pin.checkpoint_bootstrap),
+        workcheckpoint_legacy_mmio: checkpoint_bootstrap,
+        workcheckpoint_kernel: checkpoint_bootstrap
+            .then_some(sandbox_runtime::WorkcheckpointKernel::MemcgStableV1),
         guest_instance_id: format!("sb-{}-{}", config.namespace, u64::MAX),
         console_policy: bounded.console_policy.map(|policy| match policy {
             sandproof_controller_service::ConsolePolicy::Discard => {
@@ -1287,6 +1290,7 @@ impl LinuxWorker {
             )?;
             RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: format!("sb-{}-{}", self.config.namespace, binding.sandbox.0),
                 console_policy: self.config.bounded_host.console_policy.map(
                     |policy| match policy {

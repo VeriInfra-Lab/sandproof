@@ -452,6 +452,7 @@ mod tests {
         let runtime = Runtime {
             config: RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -589,6 +590,7 @@ mod tests {
         let disabled = Runtime {
             config: RuntimeConfig {
                 workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_resources: None,
