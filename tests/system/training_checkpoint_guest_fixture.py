@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 from _training_checkpoint_workload import CheckpointWorkload
-from training_checkpoint_guest_probe import BUDGET, CAPTURE, RUNTIME, Rejected, cold_runtime, need
+from training_checkpoint_guest_probe import BUDGET, CAPTURE, RUNTIME, TRIAL_MODES, Rejected, cold_runtime, need
 
 
 HERE = Path(__file__).resolve()
@@ -30,7 +30,7 @@ MODULES = ('vsock.ko', 'vmw_vsock_virtio_transport_common.ko', 'vmw_vsock_virtio
 SDK_PIN = 'ccaf9fc0ffe6ac39c7ec786af7608ab1de19467b'
 
 
-def guest_sdk(action, token):
+def guest_sdk(action, token, session):
     # Same SDK constructor and loopback envd contract as the fixed pilot.
     from e2b import Sandbox
     from e2b.connection_config import ConnectionConfig
@@ -61,10 +61,12 @@ def guest_sdk(action, token):
     config = ConnectionConfig(api_key='private-fixture', api_url='http://127.0.0.1:1',
                               domain='example.invalid', sandbox_url=url, retries=0,
                               request_timeout=10, extra_sandbox_headers={'X-Access-Token': token})
-    sandbox = Sandbox(sandbox_id='b-probe', sandbox_domain='example.invalid',
+    sandbox = Sandbox(sandbox_id=session, sandbox_domain='example.invalid',
                       envd_version=Version('0.9.0'), envd_access_token=token, connection_config=config)
     if action == 'start':
         WORKLOAD.start(sandbox)
+        return WORKLOAD.observe(sandbox)
+    if action == 'observe':
         return WORKLOAD.observe(sandbox)
     if action == 'advance':
         return WORKLOAD.advance_to_c(sandbox)
@@ -157,9 +159,9 @@ def bounded_check(argv, *, env, timeout):
             'diagnostic': output, 'truncated': dropped}
 
 
-def probe_with_diagnostic(linux, scratch, record):
-    # This fixture intercepts the exact check already performed by the original
-    # capability probe. Other commands and its DeltaFS checks are unmodified.
+def probe_with_diagnostic(linux, scratch, record, *, delta=True):
+    # Stable and cold use the original CRIU command without the delta ioctl.
+    # The delta comparison keeps the full original capability probe.
     check = [linux.CRIU, 'check', '--no-default-config']
     original = linux._run_tool
     seen = False
@@ -180,7 +182,12 @@ def probe_with_diagnostic(linux, scratch, record):
 
     linux._run_tool = run
     try:
-        linux.probe_workspace_tools(scratch)
+        if delta:
+            linux.probe_workspace_tools(scratch)
+        else:
+            need(os.uname().machine == 'x86_64' and hasattr(os, 'pidfd_open'),
+                 'unsupported checkpoint guest tools')
+            run(check, timeout=linux.DEADLINE)
         need(seen, 'original capability probe did not run CRIU check')
     finally:
         linux._run_tool = original
@@ -254,7 +261,7 @@ def retire_step(completed, step, code):
 
 
 class Fixture:
-    def __init__(self, root, runtime):
+    def __init__(self, root, runtime, mode):
         from tools.hot_fanout import checkpoint_linux as linux
         from tools.hot_fanout.checkpoint import Plan
         from tools.hot_fanout.checkpoint_candidate import CandidateScopes
@@ -273,11 +280,15 @@ class Fixture:
         materials = CheckpointMaterials(self.store, max_bytes=BUDGET,
                                         volume_sizes=volume_sizes)
         self.source = None
+        self.mode = mode
+        self.source_before = self.zero_step = self.source_after = None
         self.capture_path = root / 'checkpoint'
         self.backend = linux.LinuxCheckpoint(self.capture_path, capability=lambda: True,
             capture_boundary=self.capture_boundary, materials=materials,
             material_mounts=MaterialMounts(root / 'mounts'), candidate_scope=self.scopes.start,
-            candidate_lookup=self.scopes.lookup, candidate_retire=self.scopes.retire)
+            candidate_lookup=self.scopes.lookup, candidate_retire=self.scopes.retire,
+            capture_mode='delta' if mode == 'delta' else 'stable',
+            prove_continuity=self.prove_continuity if mode == 'stable' else None)
         self.restore_failed = False
         self.criu_check = None
         original = linux._criu
@@ -296,11 +307,11 @@ class Fixture:
         need(process.current(), 'original namespace keeper gone')
         return ['/usr/bin/nsenter', '-t', str(process.pid), '--mount', '--pid', '--net', '--']
 
-    def sdk(self, init, action, token):
+    def sdk(self, init, action, token, *, session='b-probe'):
         prefix = ['/usr/bin/nsenter', '-t', str(init.pid), '--net', '--']
         need(init.current(), 'original SDK namespace gone')
         result = subprocess.run([*prefix, sys.executable, str(HERE), '--sdk-child'],
-                                input=json.dumps([action, token]), capture_output=True,
+                                input=json.dumps([action, token, session]), capture_output=True,
                                 text=True, check=True, timeout=55)
         return json.loads(result.stdout)
 
@@ -325,19 +336,23 @@ class Fixture:
         need(plan.wire() == CAPTURE and self.source is not None, 'fixture only owns original B capture')
         yield self.source
 
-    def start(self):
+    def check_capability(self):
         linux = self.linux
-        need(self.source is None, 'fixture already started')
         def record_check(value):
             self.criu_check = value
             print('SP_CHECKPOINT_B_CRIU_CHECK ' + json.dumps(value, separators=(',', ':')), flush=True)
 
         try:
-            probe_with_diagnostic(linux, self.root / 'capability', record_check)
+            probe_with_diagnostic(linux, self.root / 'capability', record_check, delta=self.mode == 'delta')
         except OSError as error:
-            if error.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
+            if self.mode == 'delta' and error.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
                 raise Rejected('deltafs-capture-unavailable') from None
             raise
+
+    def start(self):
+        linux = self.linux
+        need(self.source is None, 'fixture already started')
+        self.check_capability()
         keeper = self.scopes.start(self.source_plan, SimpleNamespace(lowers=(self.base,)))
         envd, self.source_token = self.start_envd(keeper.init)
         before = self.sdk(keeper.init, 'start', self.source_token)
@@ -364,7 +379,34 @@ class Fixture:
         self.source_envd = envd
         self.source = linux.Source(keeper.init, worker, self.workers, keeper.merged,
                                    (self.base,), keeper.merged.parent / 'upper')
+        self.source_before = before
         return {'before': before, 'process': asdict(worker)}
+
+    def prove_continuity(self, plan, source):
+        need(plan.wire() == CAPTURE and source is self.source, 'continuation is for the original capture')
+        self.zero_step = self.sdk(source.init, 'observe', self.source_token)
+        return self.zero_step == self.source_before
+
+    def capture_observation(self):
+        path = self.capture_path / CAPTURE['operation_id'] / 'source-observation'
+        with path.open('rb') as stream:
+            raw = stream.read(8193)
+        need(len(raw) <= 8192, 'oversized original capture observation')
+        observation = json.loads(raw)
+        need(observation['after_resume']['process'] == asdict(self.source.worker),
+             'observation refers to a different original worker')
+        return observation
+
+    def advance_stable(self):
+        source = self.source
+        need(self.mode == 'stable' and self.source_after is None and source is not None
+             and self.zero_step is not None and self.zero_step == self.source_before
+             and self.linux.source_matches(source), 'original stable SDK continuation is unconfirmed')
+        after = self.sdk(source.init, 'advance', self.source_token)
+        need(after == dict(self.source_before, counter=20, offset=20, file='twenty')
+             and self.linux.source_matches(source), 'original SDK advance did not reach C on the same worker')
+        self.source_after = after
+        return dict(after=after, zero_step=self.zero_step)
 
     def retire_source(self):
         completed = []
@@ -378,21 +420,18 @@ class Fixture:
         with retire_step(completed, 'source-namespace', 'source-keeper-no-longer-current'):
             need(source.init.current(), 'original SDK namespace gone')
         with retire_step(completed, 'sdk-advance', 'source-sdk-advance-failed'):
-            after = self.sdk(source.init, 'advance', self.source_token)
-        # The original backend explicitly rejects the next capture until its
-        # active upper is reconciled. Use the actual attempt and retain the reason.
-        try:
-            self.backend._capture(self.Plan.parse(dict(CAPTURE, operation_id='capture-next')))
-        except ValueError as error:
-            if str(error) != 'checkpoint source upper requires reconciliation':
-                raise RetireFailure('second-capture', 'unexpected-capture-refusal', error, completed) from error
-            continuity = {'status': 'rejected', 'reason': 'deltafs-continuous-capture-unavailable'}
-        except (OSError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
-            raise RetireFailure('second-capture', 'second-capture-outcome-unknown', error, completed) from error
+            if self.mode == 'stable':
+                need(self.source_after is not None, 'stable SDK advance has no prior readback')
+                after = self.source_after
+            else:
+                after = self.sdk(source.init, 'advance', self.source_token)
+        if self.mode == 'stable':
+            with retire_step(completed, 'sdk-zero-step', 'original-sdk-continuation-missing'):
+                need(self.zero_step is not None and self.zero_step == self.source_before,
+                     'stable capture did not prove original SDK continuation')
+            continuity = dict(status='sdk-zero-step', before=self.zero_step)
         else:
-            error = ValueError('fixture must be updated to validate supported continuous capture')
-            raise RetireFailure('second-capture', 'unexpected-capture-success', error, completed)
-        completed.append('second-capture')
+            continuity = self.delta_reconciliation(completed)
         with retire_step(completed, 'worker-scope-exit', 'worker-exit-or-cgroup-unknown'):
             (self.workers / 'cgroup.kill').write_text('1')
             self.linux._wait(lambda: not source.worker.current() and not self.linux._pids(self.workers))
@@ -411,6 +450,22 @@ class Fixture:
         self.source = None
         return dict(after=after, source_gone=True, guest_export_gone=True,
                     continuity=continuity, retire_steps=completed)
+
+    def delta_reconciliation(self, completed):
+        # The original backend rejects a second delta capture before upper reconciliation.
+        try:
+            self.backend._capture(self.Plan.parse(dict(CAPTURE, operation_id='capture-next')))
+        except ValueError as error:
+            if str(error) != 'checkpoint source upper requires reconciliation':
+                raise RetireFailure('second-capture', 'unexpected-capture-refusal', error, completed) from error
+            continuity = {'status': 'rejected', 'reason': 'deltafs-continuous-capture-unavailable'}
+        except (OSError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+            raise RetireFailure('second-capture', 'second-capture-outcome-unknown', error, completed) from error
+        else:
+            error = ValueError('fixture must be updated to validate supported continuous capture')
+            raise RetireFailure('second-capture', 'unexpected-capture-success', error, completed)
+        completed.append('second-capture')
+        return continuity
 
     def observe_restored(self, raw_plan, raw_process):
         plan = self.Plan.parse(raw_plan)
@@ -431,7 +486,7 @@ class Fixture:
         # The candidate is exposed only through its own disposable loopback.
         envd, token = self.start_envd(candidate.init)
         try:
-            return self.sdk(candidate.init, 'verify', token)
+            return self.sdk(candidate.init, 'verify', token, session=plan.target.session_id)
         finally:
             envd.terminate()
             envd.wait(timeout=5)
@@ -439,12 +494,19 @@ class Fixture:
     def dispatch(self, message):
         action = message['action']
         if action == 'start':
-            need(self.runtime == RUNTIME, 'cold-only fixture cannot start a save source')
+            need(self.mode != 'cold-only-v2' and message['mode'] == self.mode and self.runtime == RUNTIME,
+                 'different capture mode cannot start this save source')
             return self.start()
         if action == 'cold-ready':
-            need(self.runtime != RUNTIME and message['runtime'] == self.runtime,
+            need(self.mode == 'cold-only-v2' and self.runtime != RUNTIME and message['runtime'] == self.runtime,
                  'wrong cold-only runtime')
+            if self.criu_check is None:
+                self.check_capability()
             return {'runtime': self.runtime}
+        if action == 'capture-observation':
+            return {'observation': self.capture_observation()}
+        if action == 'advance-stable':
+            return self.advance_stable()
         if action == 'retire-source':
             return self.retire_source()
         if action == 'restore-status' and self.restore_failed:
@@ -503,25 +565,26 @@ def observe_import_wire(service):
                 if name in allowed:
                     locations.append(name)
                 tb = tb.tb_next
-            value = dict(observed.evidence(), status='failed', error=type(error).__name__,
-                         errno=getattr(error, 'errno', None), checks=locations[-12:])
+            value = dict(observed.evidence(), version=message.get('version'), status='failed',
+                         error=type(error).__name__, errno=getattr(error, 'errno', None),
+                         checks=locations[-12:])
             print('SP_CHECKPOINT_B_IMPORT ' + json.dumps(value, separators=(',', ':')), flush=True)
             raise
-        print('SP_CHECKPOINT_B_IMPORT ' + json.dumps(dict(observed.evidence(), status='imported'),
+        print('SP_CHECKPOINT_B_IMPORT ' + json.dumps(dict(observed.evidence(), version=message['version'], status='imported'),
                                                      separators=(',', ':')), flush=True)
         return result
 
     service._material_exchange = exchange
 
 
-def serve(root, use_modules, runtime):
+def serve(root, use_modules, runtime, mode):
     from tools.hot_fanout import service
     from tools.hot_fanout.checkpoint import CheckpointGuest
 
     # Early failures before a listener is possible go to bounded serial evidence.
     module_intake(use_modules)
     observe_import_wire(service)
-    fixture = Fixture(root, runtime)
+    fixture = Fixture(root, runtime, mode)
     with CheckpointGuest(root / 'journal', **runtime, backend=fixture.backend, max_plans=4) as owner:
         threading.Thread(target=service.serve_vsock, args=(None,), kwargs={'checkpoint': owner},
                          daemon=True).start()
@@ -559,14 +622,17 @@ def main():
     parser.add_argument('--sdk-child', action='store_true')
     parser.add_argument('--modules', action='store_true', help='load approved fixture modules without force')
     parser.add_argument('--cold-id')
+    parser.add_argument('--mode', choices=TRIAL_MODES)
     args = parser.parse_args()
     if args.sdk_child:
-        action, token = json.loads(sys.stdin.read(1024))
-        print(json.dumps(guest_sdk(action, token)))
+        action, token, session = json.loads(sys.stdin.read(1024))
+        print(json.dumps(guest_sdk(action, token, session)))
         return 0
+    if args.mode is None or (args.mode == 'cold-only-v2') != (args.cold_id is not None):
+        parser.error('exact guest mode and cold identity are required')
     try:
         runtime = cold_runtime(args.cold_id) if args.cold_id is not None else RUNTIME
-        serve(Path('/checkpoint-b-probe'), args.modules, runtime)
+        serve(Path('/checkpoint-b-probe'), args.modules, runtime, args.mode)
     except Rejected as error:
         print('SP_CHECKPOINT_B_REJECT ' + error.reason, flush=True)
         return 2

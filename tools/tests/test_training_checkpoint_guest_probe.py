@@ -99,6 +99,32 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(failure.exception.detail, dict(step='manifest', framed_manifest_bytes=3,
             materials=[], error='BrokenPipeError', errno=errno.EPIPE))
 
+    def test_v2_waits_for_bound_ack_without_shutting_down_the_stream(self):
+        client = probe.Vsock.__new__(probe.Vsock)
+        client.service = Mock()
+        manifest = b'original'
+        plan = dict(material_sha256=hashlib.sha256(manifest).hexdigest())
+        trailer = b'SPC-END\0' + bytes.fromhex(plan['material_sha256'])
+        client.service.import_trailer.return_value = trailer
+        client.service._read_frame.return_value = dict(status='imported', plan=plan)
+        sock = Mock()
+        sent = bytearray()
+        def write(chunk):
+            sent.extend(chunk)
+            return len(chunk)
+        sock.send.side_effect = write
+        client.open = Mock()
+        client.open.return_value.__enter__ = Mock(return_value=(sock, 3))
+        client.open.return_value.__exit__ = Mock(return_value=False)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'volume'
+            path.write_bytes(b'one')
+            client.import_b(plan, manifest, {}, [path])
+        self.assertEqual(client.open.call_args.args[1]['version'], 2)
+        self.assertEqual(sent, len(manifest).to_bytes(4, 'big') + manifest + b'one' + trailer)
+        sock.shutdown.assert_not_called()
+        client.service._read_frame.assert_called_once_with(sock, 3)
+
     def test_guest_meter_observes_fragmented_header_material_and_eof(self):
         conn = Mock()
         chunks = [b'\0\0', b'\0\x03', b'abc', b'volume', b'']
@@ -207,6 +233,7 @@ class CriuDiagnosticTests(unittest.TestCase):
 class RetireWitnessTests(unittest.TestCase):
     def test_retire_stage_distinguishes_original_source_and_sdk_exit(self):
         harness = fixture.Fixture.__new__(fixture.Fixture)
+        harness.mode = 'delta'
         harness.source = Mock()
         harness.source.worker.current.return_value = False
         facts = dict(expected_pid=75, expected_start_ticks=19, present=True, zombie=True, pidfd='exited')
@@ -232,6 +259,7 @@ class RetireWitnessTests(unittest.TestCase):
 
     def test_retire_does_not_turn_unexpected_second_refusal_into_success(self):
         harness = fixture.Fixture.__new__(fixture.Fixture)
+        harness.mode = 'delta'
         harness.source = Mock()
         harness.source_token = 'private'
         harness.sdk = Mock()
@@ -248,7 +276,7 @@ class RetireWitnessTests(unittest.TestCase):
         process = {'pid': 19, 'start_ticks': 123, 'pid_namespace': 8}
         before = {'counter': 12, 'offset': 12, 'file': 'twelve'}
         receipt = {'checkpoint_id': probe.CAPTURE['checkpoint_id'], 'process': process,
-                   'workspace': '/work', 'files': []}
+                   'workspace': '/work', 'files': [dict(name=name) for name in ('process', 'layer-00', 'layer-01')]}
         captured = dict(status='captured', plan=probe.CAPTURE, receipt=receipt)
         error = dict(step='envd-exit', code='source-envd-exit-unconfirmed',
                      error='TimeoutExpired', completed=['source-scope-exit'])
@@ -259,6 +287,7 @@ class RetireWitnessTests(unittest.TestCase):
             dict(status='unknown', retire_failure=error),
         ]
         module = Mock()
+        module._size.return_value = probe.BUDGET
         report = {}
         with TemporaryDirectory() as directory, patch.dict(sys.modules, {
             'tools.hot_fanout.checkpoint_material': module,
@@ -276,6 +305,28 @@ class RetireWitnessTests(unittest.TestCase):
                 raw = (root / evidence['file']).read_bytes()
                 self.assertEqual(json.loads(raw), expected)
                 self.assertEqual(evidence['sha256'], hashlib.sha256(raw).hexdigest())
+
+    def test_original_stable_worker_observes_zero_before_advancing_without_a_delta_capture(self):
+        harness = fixture.Fixture.__new__(fixture.Fixture)
+        harness.mode = 'stable'
+        harness.source = Mock()
+        harness.source_token = 'private'
+        harness.source_before = dict(pid=7, start_ticks=22, nonce='a' * 64, counter=12, offset=12, file='twelve')
+        harness.source_after = None
+        c = dict(harness.source_before, counter=20, offset=20, file='twenty')
+        harness.sdk = Mock(side_effect=[harness.source_before, c])
+        harness.linux = Mock()
+        harness.delta_reconciliation = Mock()
+        plan = Mock()
+        plan.wire.return_value = probe.CAPTURE
+        self.assertTrue(harness.prove_continuity(plan, harness.source))
+        self.assertEqual(harness.advance_stable(), dict(after=c, zero_step=harness.source_before))
+        self.assertEqual([call.args[1] for call in harness.sdk.call_args_list], ['observe', 'advance'])
+        with patch.object(fixture, 'retire_step') as step:
+            step.side_effect = RuntimeError('stop before resource teardown')
+            with self.assertRaises(RuntimeError):
+                harness.retire_source()
+        harness.delta_reconciliation.assert_not_called()
 
 
 class ColdOnlyTests(unittest.TestCase):

@@ -146,8 +146,9 @@ envd、10 GiB 镜像及原版 SDK 逐项核对。[暂存入口](../tests/system/
 从受保护镜像建立一次性副本，写入独立试次的 init 和 Firecracker 配置。示例参数如下。
 
 ```sh
-bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py --plan
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py --plan --mode stable
 bash scripts/python-entry.sh tests/system/training_checkpoint_guest_stage.py \
+  --mode stable \
   --image "$APPROVED_GUEST_IMAGE" --image-sha256 "$APPROVED_IMAGE_SHA256" \
   --kernel "$APPROVED_KERNEL" --kernel-sha256 "$APPROVED_KERNEL_SHA256" \
   --sdk-site "$PINNED_SDK_SITE" --output "$PRIVATE_SHORT_FIXTURE"
@@ -171,6 +172,7 @@ sudo install -o root -g root -m 0755 tools/checkpoint_lease_observer.py /opt/san
 
 ```sh
 bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
+  --mode stable \
   --vsock "$PRIVATE_SHORT_FIXTURE/b.sock" --serial "$PRIVATE_SHORT_FIXTURE/serial.log" \
   --ci-state-root /var/lib/sandproof-ci/supervisor --lease "$EXISTING_HOST_LEASE" \
   --image-sha256 "$STAGED_IMAGE_SHA256" --output "$PRIVATE_B_EVIDENCE"
@@ -188,17 +190,21 @@ DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定
 源退休未定时按源身份、SDK 推进、第二次捕获、两类 scope 退出、envd 退出和材料去除记录
 有限错误与已确认步骤。原 worker 仅在异常退出时打开来宾串口输出原文件操作、errno 和身份；
 退休侧另读原 PID/start、pidfd、进程状态和原 cgroup。冷导入未定时记录客户端已写字节、
-来宾已读字节、原接收检查点与实际 errno。首次 B 可在当前受保护工作区策略
-拒绝连续捕获时独立通过。该来宾试次不签收正式中心、宿主账本或跨 VMM 恢复。
+来宾已读字节、原接收检查点与实际 errno。import v2 写入 `SPC-END\0` 和原清单二进制摘要，
+保持连接直到原 ACK。stable 保持原 `/work` 的挂载，导出两卷。源恢复执行后先用原 SDK
+完成同进程零步并核对 B，再推进到 C/20。冷准备分配新的私有会话，核对 B/12→13。
+DeltaFS 对照片在暂存和探针同时传 `--mode delta`，保留三卷和原第二次捕获拒绝判据。
+该来宾试次的验收覆盖隔离 770/771、真实材料和原 SDK。
 
 #### 使用原 B 材料的独立冷导入
 
-主控可在同一独占窗口另外暂存一份新磁盘。暂存命令增加 `--cold-only`，在 init
+主控可在同一独占窗口另外暂存一份新磁盘。暂存与探针均选择 `--mode cold-only-v2`，在 init
 中写入独立的来宾运行身份和新运行代。新 VM 使用与原试次相同的批准内核、镜像及 SDK。
 运行探针时使用上面的宿主参数并增加以下三份原始摘要。
 
 ```sh
 bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
+  --mode cold-only-v2 \
   --vsock "$PRIVATE_COLD_FIXTURE/b.sock" --serial "$PRIVATE_COLD_FIXTURE/serial.log" \
   --ci-state-root /var/lib/sandproof-ci/supervisor --lease "$EXISTING_HOST_LEASE" \
   --image-sha256 "$COLD_STAGED_SHA256" --output "$PRIVATE_COLD_EVIDENCE" \

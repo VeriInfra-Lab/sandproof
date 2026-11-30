@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tarfile
 
-from training_checkpoint_guest_probe import ROOT, RUNTIME, cold_runtime
+from training_checkpoint_guest_probe import ROOT, RUNTIME, TRIAL_MODES, cold_runtime
 
 SDK_PIN = 'ccaf9fc0ffe6ac39c7ec786af7608ab1de19467b'
 INIT = """#!/bin/sh
@@ -48,6 +48,9 @@ def omit_cache(info):
 
 
 def stage(args):
+    mode = args.mode or ('cold-only-v2' if args.cold_only else 'delta')
+    if args.cold_only and mode != 'cold-only-v2':
+        raise ValueError('cold-only cannot stage a source capture mode')
     if not re.fullmatch('[0-9a-f]{64}', args.image_sha256) or digest(args.image) != args.image_sha256:
         raise ValueError('approved base guest image fingerprint mismatch')
     if not re.fullmatch('[0-9a-f]{64}', args.kernel_sha256) or digest(args.kernel) != args.kernel_sha256:
@@ -61,6 +64,9 @@ def stage(args):
     for name in ('checkpoint.py', 'checkpoint_linux.py', 'checkpoint_candidate.py', 'checkpoint_material.py'):
         if not (modules / name).is_file():
             raise ValueError('integrated lane 2 backend checkout required')
+    from tools.hot_fanout.service import IMPORT_FRAMED_VERSION, import_trailer
+    if IMPORT_FRAMED_VERSION != 2 or import_trailer('0' * 64) != b'SPC-END\0' + bytes(32):
+        raise ValueError('integrated lane 2 import v2 backend required')
     os.umask(0o077)
     args.output.mkdir(mode=0o700)
     output = args.output.resolve()
@@ -81,9 +87,11 @@ def stage(args):
         for name in ('training_checkpoint_guest_probe.py', 'training_checkpoint_guest_fixture.py',
                      '_training_checkpoint_workload.py', '_training_checkpoint_worker.py'):
             payload.add(ROOT / 'tests/system' / name, arcname='tests/system/' + name)
-    runtime = cold_runtime(secrets.token_hex(16)) if args.cold_only else RUNTIME
-    options = ['--modules'] if args.modules else []
-    if args.cold_only:
+    runtime = cold_runtime(secrets.token_hex(16)) if mode == 'cold-only-v2' else RUNTIME
+    options = ['--mode', mode]
+    if args.modules:
+        options.append('--modules')
+    if mode == 'cold-only-v2':
         options.extend(('--cold-id', runtime['runtime_id'].removeprefix('b-cold-')))
     (output / 'init').write_text(INIT.replace('@MODULES@', ' '.join(options)))
     for command in ('write payload.tar /sandproof-b-fixture.tar', 'write init /sandproof-b-init',
@@ -109,7 +117,8 @@ def stage(args):
     identity = disk.stat()
     receipt = dict(runtime=runtime, disk_identity=[identity.st_dev, identity.st_ino, identity.st_size],
                    kernel_sha256=args.kernel_sha256, image_sha256=args.image_sha256, staged_sha256=digest(disk), sdk_commit=SDK_PIN,
-                   staged_disk=str(disk), module_load=args.modules)
+                   staged_disk=str(disk), module_load=args.modules, trial_mode=mode, import_version=2,
+                   guest_files=dict(payload_sha256=digest(output/'payload.tar'), init_sha256=digest(output/'init')))
     (output / 'staged.json').write_text(json.dumps(receipt, indent=2) + '\n')
     print(json.dumps(receipt))
     return 0
@@ -122,6 +131,7 @@ def main():
     parser.add_argument('--image-sha256', required=True)
     parser.add_argument('--kernel-sha256', required=True)
     parser.add_argument('--modules', action='store_true')
+    parser.add_argument('--mode', choices=TRIAL_MODES, help='exact protected diagnostic mode for this disk')
     parser.add_argument('--cold-only', action='store_true', help='stage a new import-only runtime identity')
     return stage(parser.parse_args())
 
