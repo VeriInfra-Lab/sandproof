@@ -44,7 +44,7 @@ pub enum HistoricalForkObservation {
         ordinal: usize,
         reason: BranchStartFailure,
     },
-    Cleaned,
+    Cleaned(crate::historical_fork::guest::GuestForkCleanup),
 }
 
 impl SharedBusinessAuthority {
@@ -247,9 +247,12 @@ impl SharedBusinessAuthority {
                 HostDisposition::CleaningUp {}
             }
             HistoricalForkObservation::Failed { .. } => return Err(PortError::Invalid),
-            HistoricalForkObservation::Cleaned => HostDisposition::Cleaned {
-                reason: Failure::ForkFailed,
-            },
+            HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => {
+                HostDisposition::Cleaned {
+                    reason: Failure::ForkFailed,
+                }
+            }
+            HistoricalForkObservation::Cleaned(_) => return Err(PortError::Conflict),
         };
         let receipt = CheckpointReceipt {
             plan: plan.clone(),
@@ -304,7 +307,7 @@ impl SharedBusinessAuthority {
                     HistoricalForkObservation::Failed { reason, .. } => {
                         batch.begin_cleanup(*reason);
                     }
-                    HistoricalForkObservation::Cleaned => {
+                    HistoricalForkObservation::Cleaned(_) => {
                         batch.confirm_cleanup(&identity).map_err(map_error)?;
                     }
                 }

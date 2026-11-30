@@ -1,6 +1,7 @@
 use super::*;
 use sandproof_center_service::historical_fork::guest::{
-    GuestForkAction, GuestForkContext, GuestForkResult, guest_fork_request, guest_fork_result,
+    GuestForkAction, GuestForkContext, GuestForkResult, discard_guest_fork, guest_fork_request,
+    guest_fork_result,
 };
 
 use sandproof_center_service::business::{HistoricalForkObservation, HistoricalForkProvision};
@@ -288,7 +289,51 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
             .checkpoint_has_pending_readers(&owner, &checkpoint)
             .unwrap()
     );
-    observe(HistoricalForkObservation::Cleaned).unwrap();
+    let runtime = "runtime".try_into().unwrap();
+    let guest = GuestForkContext {
+        runtime: &runtime,
+        generation: NonZeroU64::MIN,
+        max_material_bytes: 100.try_into().unwrap(),
+    };
+    let discard = |request: &serde_json::Value| serde_json::json!({"version": 1, "plan": request["plan"], "status": "discarded"});
+    let mut visited = Vec::new();
+    let unknown = discard_guest_fork(&plan, &guest, |request| {
+        visited.push(
+            request["plan"]["target"]["target_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        if visited.len() == 1 {
+            Err(())
+        } else {
+            Ok(discard(request))
+        }
+    });
+    assert!(unknown.is_none());
+    assert_eq!(visited.len(), 2);
+    assert!(
+        authority
+            .checkpoint_has_pending_readers(&owner, &checkpoint)
+            .unwrap()
+    );
+    let wrong_incarnation = discard_guest_fork(&plan, &guest, |request| {
+        let mut reply = discard(request);
+        reply["plan"]["generation"] = 2.into();
+        Ok::<_, ()>(reply)
+    });
+    assert!(wrong_incarnation.is_none());
+    let mut other_plan = plan.clone();
+    other_plan.input_adoption = Some(ContentDigest::from_sha256([4; 32]));
+    let wrong_original =
+        discard_guest_fork(&other_plan, &guest, |request| Ok::<_, ()>(discard(request))).unwrap();
+    assert_eq!(
+        observe(HistoricalForkObservation::Cleaned(wrong_original)),
+        Err(PortError::Conflict)
+    );
+    let cleaned =
+        discard_guest_fork(&plan, &guest, |request| Ok::<_, ()>(discard(request))).unwrap();
+    observe(HistoricalForkObservation::Cleaned(cleaned)).unwrap();
     assert!(
         !authority
             .checkpoint_has_pending_readers(&owner, &checkpoint)

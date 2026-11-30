@@ -123,3 +123,39 @@ pub fn guest_fork_result(request: &Value, reply: &Value) -> GuestForkResult {
         _ => GuestForkResult::Unknown,
     }
 }
+
+/// One exact discard acknowledgement for every original candidate. This value
+/// can only be obtained by checking the private guest replies against the
+/// original ordered plan. The host still owns physical and reader settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestForkCleanup(Box<CheckpointPlan>);
+
+impl GuestForkCleanup {
+    pub(crate) fn matches(&self, plan: &CheckpointPlan) -> bool {
+        self.0.as_ref() == plan
+    }
+}
+
+/// Reconcile all original candidate scopes, including ordinals whose prepare
+/// may not have been sent. The worker must hold the original VMM gate for
+/// `exchange`. Transport loss or a mismatched reply keeps the batch unresolved.
+/// Already discarded scopes are safe to query again through the same plan.
+pub fn discard_guest_fork<E>(
+    original: &CheckpointPlan,
+    context: &GuestForkContext<'_>,
+    mut exchange: impl FnMut(&Value) -> Result<Value, E>,
+) -> Option<GuestForkCleanup> {
+    let history = original.historical.as_ref()?;
+    let count = history.batch.placement().targets.len();
+    if count == 0 {
+        return None;
+    }
+    let mut complete = true;
+    for ordinal in 0..count {
+        let request = guest_fork_request(original, ordinal, context, GuestForkAction::Discard)?;
+        let discarded = exchange(&request)
+            .is_ok_and(|reply| guest_fork_result(&request, &reply) == GuestForkResult::Discarded);
+        complete &= discarded;
+    }
+    complete.then(|| GuestForkCleanup(Box::new(original.clone())))
+}
