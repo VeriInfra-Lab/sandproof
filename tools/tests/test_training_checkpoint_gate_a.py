@@ -151,6 +151,9 @@ class GateAStartupTests(unittest.TestCase):
             self.assertEqual(recover.owner_lookup(config, self.accepted)['view'], current)
             sent = opener.open.call_args.args[0]
             self.assertEqual(sent.headers['X-api-key'], 'fixture-credential')
+            self.assertEqual(sent.full_url, 'http://127.0.0.1:80/sandproof/lifecycle/sessions/sandbox-1')
+            with self.assertRaisesRegex(ValueError, 'foreign original owner API'):
+                recover.owner_lookup(dict(config, bind='127.0.1:80'), self.accepted)
             with self.assertRaisesRegex(ValueError, 'noncanonical'):
                 recover.owner_lookup(config, dict(self.accepted, key=dict(self.key, owner='01')))
         self.assertEqual(opener.open.call_count, 1)
