@@ -333,16 +333,15 @@ impl LinuxWorker {
         {
             return Err("revoked branch relay has not drained".into());
         }
-        let observed = match listener.reconfirm_branch(plan, item, true, exchange) {
-            Ok(receipt) => receipt,
-            Err(_) => {
-                let effected = listener.reconfirm_branch(plan, item, false, exchange)?;
-                let observed = listener.reconfirm_branch(plan, item, true, exchange)?;
-                if observed != effected {
-                    return Err("branch cleanup evidence changed on readback".into());
-                }
-                observed
+        let observed = if let Ok(receipt) = listener.reconfirm_branch(plan, item, true, exchange) {
+            receipt
+        } else {
+            let effected = listener.reconfirm_branch(plan, item, false, exchange)?;
+            let observed = listener.reconfirm_branch(plan, item, true, exchange)?;
+            if observed != effected {
+                return Err("branch cleanup evidence changed on readback".into());
             }
+            observed
         };
         listener.observe(exchange)?;
         if observe()? != original || self.secret(sandbox, generation)? != secret {
