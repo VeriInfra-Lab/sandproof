@@ -1,0 +1,13 @@
+import CaptureCaller.Types
+open Lean Elab Command
+
+run_cmd do
+  for typeName in [ENUM_NAMES] do
+    let commands ← liftTermElabM (Aeneas.Discriminant.generateReadDiscriminantCmds typeName .Isize none)
+    let [definition, _] := commands | throwError "expected the fixed discriminant definition and instance"
+    elabCommand definition
+    let enumId := mkIdent typeName
+    let instanceId := mkIdent (typeName ++ `recoveredReceiptDiscriminant)
+    let tag := mkIdent (typeName ++ `read_discriminant)
+    elabCommand (← `(instance $instanceId:ident : Aeneas.Std.Discriminant $enumId:ident Aeneas.Std.Isize where
+      read_discriminant := $tag:ident))

@@ -1,0 +1,30 @@
+import RecoveredReceiptFirst
+import SourceEndReceiptValues
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.Case
+
+open SourceEndReceiptValues
+def saved : Saved :=
+  ⟨digest, digest, .NoRequest ⟨sealResult.attempt, sealResult.workspace, sealResult.snapshot, ⟨sealResult.manifest.digest⟩⟩⟩
+def expected : Observed := ⟨digest, digest, .NoRequest sealResult⟩
+
+theorem expected_on_row : SourceEndReceiptModel.outcome io noRequestSaved = .ok (.Ok (some expected)) := by
+  rw [← SourceEndAccessorProof.getter_actual_contract io noRequestSaved represented_no_request,
+    SourceEndAccessorProof.original_receipt_same]
+  exact normal_no_request
+
+theorem same_case (get : Getter) (provides : Contract get) :
+    ∃ observed, get io noRequestSaved = .ok (.Ok (some observed)) ∧ different saved observed = .ok false := by
+  obtain ⟨r, h, evaluated⟩ := provides io noRequestSaved saved expected represented_no_request expected_on_row
+  refine ⟨r, h, ?_⟩
+  simpa [show RecoveredQuestion.receipt saved = expected from rfl] using evaluated
+
+theorem original_preserves_end : ∃ observed, Original io noRequestSaved = .ok (.Ok (some observed)) ∧
+    different saved observed = .ok false := same_case Original correct
+
+end SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.Case
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.Case.expected_on_row
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.Case.same_case
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.Case.original_preserves_end
