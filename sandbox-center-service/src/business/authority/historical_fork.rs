@@ -298,25 +298,7 @@ impl SharedBusinessAuthority {
             return Err(PortError::Conflict);
         }
         let reader = reader
-            .map(|receipt| {
-                if &receipt.node != host
-                    || receipt.operation != plan.operation
-                    || !matches!(observation, HistoricalForkObservation::Routed(_))
-                {
-                    return Err(PortError::Conflict);
-                }
-                Ok(crate::checkpoint::ReaderRelease {
-                    operation: receipt.operation.clone(),
-                    checkpoint: receipt
-                        .checkpoint
-                        .as_str()
-                        .try_into()
-                        .map_err(|_| PortError::Invalid)?,
-                    adoption: receipt.adoption,
-                    manifest: Some(receipt.manifest),
-                    evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
-                })
-            })
+            .map(|receipt| historical_reader_release(host, plan, observation, receipt))
             .transpose()?;
         let operation = &plan.operation;
         let identity = history.batch.batch_identity();
@@ -525,6 +507,31 @@ fn unstarted_carrier_ended(
             return None;
         }
         Some((plan, carrier.operations().last()?.terminal()?))
+    })
+}
+
+fn historical_reader_release(
+    host: &NodeIdentity,
+    plan: &CheckpointPlan,
+    observation: &HistoricalForkObservation,
+    receipt: &sandproof_controller_service::CheckpointMaterialReaderReleased,
+) -> Result<crate::checkpoint::ReaderRelease, PortError> {
+    if &receipt.node != host
+        || receipt.operation != plan.operation
+        || !matches!(observation, HistoricalForkObservation::Routed(_))
+    {
+        return Err(PortError::Conflict);
+    }
+    Ok(crate::checkpoint::ReaderRelease {
+        operation: receipt.operation.clone(),
+        checkpoint: receipt
+            .checkpoint
+            .as_str()
+            .try_into()
+            .map_err(|_| PortError::Invalid)?,
+        adoption: receipt.adoption,
+        manifest: Some(receipt.manifest),
+        evidence: receipt.digest().map_err(|_| PortError::Invalid)?,
     })
 }
 

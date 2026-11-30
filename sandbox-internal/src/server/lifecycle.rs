@@ -29,6 +29,21 @@ pub(super) enum Call {
     CheckpointPreparation,
 }
 
+impl Call {
+    const fn body_limit(self) -> usize {
+        match self {
+            Self::SaveCheckpoint => sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES,
+            Self::HistoricalPrepare => HISTORICAL_PREPARE_BYTES,
+            Self::BranchControl => BRANCH_CONTROL_BODY_BYTES,
+            Self::CheckpointPreparation => PREPARATION_BODY_BYTES,
+            Self::Validation => crate::template::VALIDATION_REQUEST_BODY_BYTES,
+            Self::RenewalConfirm => sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_BODY_BYTES,
+            Self::Confirm | Self::Close => sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES,
+            _ => REQUEST_BODY_BYTES,
+        }
+    }
+}
+
 pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     request: Request<Incoming>,
     peer: CertificatePin,
@@ -48,24 +63,7 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     if request.method() != Method::POST {
         return response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
     }
-    let limit = if matches!(call, Call::SaveCheckpoint) {
-        sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES
-    } else if matches!(call, Call::HistoricalPrepare) {
-        HISTORICAL_PREPARE_BYTES
-    } else if matches!(call, Call::BranchControl) {
-        BRANCH_CONTROL_BODY_BYTES
-    } else if matches!(call, Call::CheckpointPreparation) {
-        PREPARATION_BODY_BYTES
-    } else if matches!(call, Call::Validation) {
-        crate::template::VALIDATION_REQUEST_BODY_BYTES
-    } else if matches!(call, Call::RenewalConfirm) {
-        sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_BODY_BYTES
-    } else if matches!(call, Call::Confirm | Call::Close) {
-        sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES
-    } else {
-        REQUEST_BODY_BYTES
-    };
-    let body = match read_command(request, limit).await {
+    let body = match read_command(request, call.body_limit()).await {
         Ok(body) => body,
         Err(status) => return response(status, Bytes::new()),
     };

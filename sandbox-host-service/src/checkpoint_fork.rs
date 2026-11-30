@@ -64,11 +64,15 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .map_err(receive_error)
     }
 
-    /// Drive private preparation using the same carrier reservation that the
-    /// original branch router requires. No route is armed by this operation.
+    /// Drive the original historical batch while the native carrier gate is held.
+    /// Activation arms routes only after every exact listener has been observed.
     ///
     /// # Errors
     /// Identity changes, unavailable gates and incomplete material refuse work.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the original gate guard spans preparation, activation and exact cleanup"
+    )]
     pub async fn prepare_historical_fork<G: HistoricalPrepareGuest + Send + 'static>(
         &self,
         context: AuthenticatedCenterContext,
