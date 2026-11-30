@@ -244,20 +244,20 @@ impl LinuxWorker {
     /// `workcheckpoint` approval before deriving snapshot compatibility.
     pub(super) fn require_checkpoint_snapshot_pin(&self, secret: &GuestSecret) -> NodeResult<bool> {
         let template = secret.template.as_ref();
-        let accepted = workcheckpoint_legacy_mmio(secret.hot_fanout.as_ref(), template)?;
+        let accepted = workcheckpoint_boot(secret.hot_fanout.as_ref(), template)?;
         let protected = template.is_some_and(|binding| binding.template_id == "workcheckpoint")
             && self
                 .config
                 .hot_fanout_template
                 .as_ref()
                 .is_some_and(|pin| pin.checkpoint_bootstrap);
-        if !accepted && !protected {
+        if !accepted.0 && !protected {
             return Ok(false);
         }
         let pin = self
             .require_hot_fanout_pin(secret)?
             .ok_or("workcheckpoint snapshot lacks its original protected template")?;
-        if !workcheckpoint_legacy_mmio(Some(pin), template)? {
+        if !accepted.0 || workcheckpoint_boot(Some(pin), template)? != accepted {
             return Err("workcheckpoint snapshot boot approval changed".into());
         }
         Ok(true)

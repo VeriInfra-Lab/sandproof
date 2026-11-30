@@ -295,12 +295,10 @@ impl CaptureWorkerJob {
         let core::Command::SealSnapshot { vm, .. } = self.action.command.command() else {
             return Err("capture worker requires its original SealSnapshot".into());
         };
-        if self.runtime.workcheckpoint_legacy_mmio
+        if let Some((sha256, bytes)) = self.runtime.workcheckpoint_kernel_identity()
             && (self.template.template_id != "workcheckpoint"
-                || self.template.kernel.sha256
-                    != sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_SHA256
-                || self.template.kernel.size_bytes
-                    != sandbox_runtime::WORKCHECKPOINT_LEGACY_KERNEL_BYTES)
+                || self.template.kernel.sha256 != sha256
+                || self.template.kernel.size_bytes != bytes)
         {
             return Err("capture worker protected boot template differs".into());
         }

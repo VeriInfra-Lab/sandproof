@@ -327,7 +327,11 @@ impl Runtime {
             self.config.vm_gid,
         )?;
         if protected {
-            verify_workcheckpoint_legacy_kernel(&mut kernel)?;
+            let (sha256, bytes) = self
+                .config
+                .workcheckpoint_kernel_identity()
+                .ok_or_else(|| error("missing protected restore kernel profile"))?;
+            verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
             matches_entry(root, OsStr::new("vmlinux"), &kernel)?;
         }
         Ok(())
@@ -401,7 +405,7 @@ impl Runtime {
                 &self.api(id, "GET", "/vm/config", None)?,
                 intent.track_dirty_pages,
             )?;
-            Self::verify_restored_workcheckpoint_kernel(&source)?;
+            self.verify_restored_workcheckpoint_kernel(&source)?;
             self.verify_original_source(&source, state == LoadedSnapshotState::Paused)?;
         }
         Ok(LoadedSnapshotObservation { process, state })
