@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.build_workspace_checkpoint_guest import LOCK, _manifest
+from tools.build_workspace_checkpoint_guest import LANE8_LOCK, LOCK, _manifest
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout.service import _dispatch
 
@@ -176,3 +176,31 @@ class CheckpointGuestInventoryTests(unittest.TestCase):
             entries["criu-real"]["sha256"] = "4" * 64
             with self.assertRaises(ValueError):
                 _manifest(assets, digest(), lock)
+
+
+    def test_rebuilt_revision_requires_the_independently_sealed_closure(self):
+        pilot = json.loads(LOCK.read_bytes())
+        revision = json.loads(LANE8_LOCK.read_bytes())
+        inventory = {
+            "rootfs.ext4": {"bytes": 1073741824, "sha256": pilot["envd"]["base_image_sha256"]},
+            "kernel": {"bytes": 45348080, "sha256": pilot["deltafs"]["pilot_kernel_sha256"]},
+            **revision["runtime"],
+        }
+        self.assertNotEqual(inventory["criu-real"]["sha256"], pilot["criu"]["pilot_binary_sha256"])
+        with tempfile.TemporaryDirectory() as temporary:
+            assets = Path(temporary)
+
+            def write():
+                raw = (json.dumps(inventory, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                (assets / "inputs.json").write_bytes(raw)
+                return hashlib.sha256(raw).hexdigest()
+
+            digest = write()
+            self.assertEqual(digest, revision["inventory_sha256"])
+            self.assertEqual(_manifest(assets, digest, pilot, revision), inventory)
+            with self.assertRaises(ValueError):
+                _manifest(assets, digest, pilot)
+            inventory["libnet.so.1"]["bytes"] += 1
+            digest = write()
+            with self.assertRaises(ValueError):
+                _manifest(assets, digest, pilot, revision)
