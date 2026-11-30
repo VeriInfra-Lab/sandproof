@@ -21,17 +21,18 @@ private def callerRaw (raw : SourceRaw) (commit : CommitReply) (v5 : SandproofPa
 /-- Add only the call observations needed by the existing recording view. The base
 connection, drop behavior, memo, candidate and allocator frontier come from BEGIN. -/
 def callerOwner (owner : SourceOwner) (commit : CommitReply) (v5 : SandproofParentCommitRust.V5CallObservations)
-    (terminate : TerminateObservation) : CallerOwnerView where
+    (terminate : TerminateObservation) (gate : UnloadGateObservation) : CallerOwnerView where
   parent := {
     transaction := owner.transaction.map (fun raw => callerRaw raw commit v5)
     committed := ⟨owner.committed.value, owner.committed.data_version⟩
     candidate := owner.candidate
     input_start := owner.input_start }
   terminate := terminate
+  checkParentUnload := gate
 
 theorem erases_to_entire_owner (owner : SourceOwner) (commit : CommitReply)
-    (v5 : SandproofParentCommitRust.V5CallObservations) (terminate : TerminateObservation) :
-    ownerToSource (callerOwner owner commit v5 terminate).parent = owner := by
+    (v5 : SandproofParentCommitRust.V5CallObservations) (terminate : TerminateObservation) (gate : UnloadGateObservation) :
+    ownerToSource (callerOwner owner commit v5 terminate gate).parent = owner := by
   obtain ⟨slot, memo, candidate, start⟩ := owner
   cases slot <;> simp [ownerToSource, callerOwner, callerRaw, rawToSource]
 

@@ -22,7 +22,7 @@ CALLER = Path('controller-service/src/application/coordinator/lifecycle_intent.r
 AREA = Path('verification/experiments/stage1-protocol')
 
 
-def parent_sources(view, read_source, *, refactored):
+def parent_sources(view, read_source, *, refactored=False):
     """Read the complete Rust source attached to each of the two checked declarations."""
     hashes = {}
     definitions = [('caller', PARENT, CALLER),

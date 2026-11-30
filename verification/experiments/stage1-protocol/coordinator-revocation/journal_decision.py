@@ -118,7 +118,7 @@ def readback(root, captures, original, target):
     selected = check_journal_hook(parent, root)
     caller = Path('controller-service/src/application/coordinator/lifecycle_intent.rs')
     result = {'coordinator': {'ir': sha(folder/'actual.llbc'), 'caller': sha(root/caller),
-        'guard': guard, 'senders': inspect_senders(parent, branch), 'hook': selected, 'journal': check_entry(parent)}}
+        'guard': guard, 'senders': inspect_senders(parent, branch, branch_pins=True), 'hook': selected, 'journal': check_entry(parent)}}
     for mode in PAGES:
         folder = captures/mode
         view = original(json.loads((folder/'actual.llbc').read_bytes()))
