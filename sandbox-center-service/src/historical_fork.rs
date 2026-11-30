@@ -340,3 +340,6 @@ pub fn can_reclaim_parent(
 mod tests;
 
 pub mod guest;
+
+mod dispatch;
+pub use dispatch::{HistoricalForkHost, HistoricalHostReceipt, HistoricalHostWork};

@@ -552,24 +552,28 @@ fn historical_read_checks_both_digests_and_exact_captured_generation() {
     let (fixture, mut journal) = Fixture::new(1);
     let original = plan("a", 1);
     let receipt = fixture.save(&mut journal, &original);
-    let mut expected = HostCheckpointReadBinding {
+    let mut expected = sandproof_protocol::checkpoint::host::ForkReadIntent {
         reader: OperationKey {
             sequence: 2.try_into().unwrap(),
             ..original.operation.clone()
         },
-        checkpoint: original.checkpoint.clone(),
+        checkpoint: original.checkpoint.as_str().try_into().unwrap(),
         node: original.source.node.clone(),
-        session: original.source.session.clone(),
-        target: original.source.target.clone(),
-        incarnation: original.source.incarnation,
-        generation: original.source.generation,
+        captured: sandproof_protocol::checkpoint::TargetExecution {
+            session: original.source.session.clone(),
+            target: sandproof_protocol::checkpoint::TargetId::Original {
+                session: original.source.session.clone(),
+            },
+            incarnation: original.source.incarnation,
+            generation: original.source.generation,
+        },
         template_revision: original.template_revision.clone(),
         scope: original.scope.clone(),
         manifest: receipt.manifest_sha256,
         adoption: receipt.digest().unwrap(),
     };
     let (saved, mut files) = journal
-        .open_checkpoint_materials_for(&fixture.material, &receipt, &expected)
+        .open_checkpoint_materials_for(&fixture.material, &expected)
         .unwrap();
     assert_eq!(saved, original);
     let mut first = Vec::new();
@@ -577,13 +581,13 @@ fn historical_read_checks_both_digests_and_exact_captured_generation() {
     assert_eq!(first, IMAGE);
     expected.adoption = ContentDigest::from_sha256([3; 32]);
     assert!(matches!(
-        journal.open_checkpoint_materials_for(&fixture.material, &receipt, &expected),
+        journal.open_checkpoint_materials_for(&fixture.material, &expected),
         Err(JournalError::InvalidHostEvidence)
     ));
     expected.adoption = receipt.digest().unwrap();
-    expected.generation = NonZeroU64::new(original.source.generation.get() + 1).unwrap();
+    expected.captured.generation = NonZeroU64::new(original.source.generation.get() + 1).unwrap();
     assert!(matches!(
-        journal.open_checkpoint_materials_for(&fixture.material, &receipt, &expected),
+        journal.open_checkpoint_materials_for(&fixture.material, &expected),
         Err(JournalError::InvalidHostEvidence)
     ));
 }

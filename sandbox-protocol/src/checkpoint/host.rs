@@ -49,3 +49,17 @@ pub struct SaveAdoption {
     pub adoption: ContentDigest,
     pub reserved_bytes: NonZeroU64,
 }
+
+/// Material identity conveyed with a durable historical fork read claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkReadIntent {
+    pub reader: OperationKey,
+    pub checkpoint: CheckpointId,
+    pub captured: super::TargetExecution,
+    pub node: NodeIdentity,
+    pub template_revision: ResourceId,
+    pub scope: ResourceId,
+    pub manifest: ContentDigest,
+    pub adoption: ContentDigest,
+}
