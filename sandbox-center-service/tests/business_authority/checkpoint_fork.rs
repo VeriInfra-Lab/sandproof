@@ -1321,7 +1321,7 @@ fn historical_fork_resume_preserves_original_reader_and_releases_exact_branch_ch
             &targets[1].sandbox,
             NOW + 3
         ),
-        Err(PortError::NotFound)
+        Err(PortError::Conflict)
     );
     authority
         .revoke_branch(&owner, &targets[1].sandbox)

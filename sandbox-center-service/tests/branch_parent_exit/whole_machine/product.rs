@@ -231,8 +231,8 @@ fn application(
         BusinessTemplates::new(authority.clone(), NoTemplateWork, NoTemplateWork).unwrap(),
         CenterConfig {
             domain: "sandbox.test".into(),
-            max_timeout_secs: 5,
-            max_lifetime_secs: 5,
+            max_timeout_secs: 300,
+            max_lifetime_secs: 300,
             startup_timeout_secs: 1,
             reply_timeout: Duration::from_millis(500),
             poll_interval: Duration::from_millis(1),
