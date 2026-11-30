@@ -180,6 +180,10 @@ class CheckpointMaterials:
         if needed > self.max_bytes - consumed:
             raise ValueError("material staging capacity unavailable")
 
+    def require_capacity(self, plan, roots):
+        with self.lock:
+            self._check_budget(plan, tuple(self.volume_sizes(plan, roots)))
+
     @contextmanager
     def _stage(self, plan, lengths):
         with self.lock:
@@ -294,6 +298,14 @@ class CheckpointMaterials:
     def retire_import(self, plan):
         if plan.kind != "prepare":
             raise ValueError("only a private candidate's import can be retired here")
+        self._retire(plan)
+
+    def retire_capture(self, plan):
+        if plan.kind != "capture":
+            raise ValueError("only an adopted capture can be retired here")
+        self._retire(plan)
+
+    def _retire(self, plan):
         with self.lock:
             slot = self.root / plan.operation_id
             if slot.exists():

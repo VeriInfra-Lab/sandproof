@@ -26,9 +26,12 @@ def startup_workspace(checkpoint_id):
         LOGGER.warning("workspace registration unavailable (%s)", type(error).__name__)
         return None
     cfg = registry.profile
+    scratch = cfg.get("capture_scratch")
     return dict(root=ROOT, candidate_cgroups=CANDIDATES, runtime_id=None, incarnation=None,
                 initial_checkpoint_id=checkpoint_id,
                 scope=cfg["scope"], max_plans=cfg["max_plans"], max_bytes=cfg["max_bytes"],
+                max_capture_history=cfg.get("max_capture_history"),
+                capture_scratch=None if scratch is None else (scratch["bytes"], scratch["inodes"]),
                 volume_sizes=registry.volume_sizes, current_source=registry.current_source,
                 capture_boundary=registry.capture_boundary, prove_continuity=registry.prove_continuity,
                 registry=registry)

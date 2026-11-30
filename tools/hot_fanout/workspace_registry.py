@@ -91,8 +91,9 @@ class WorkspaceRegistry:
     def __init__(self, state, profile):
         self.state = Path(state)
         private_directory(self.state)
+        required = {"scope", "max_plans", "max_bytes", "volume_bytes", "slots"}
         if (type(profile) is not dict
-                or profile.keys() != {"scope", "max_plans", "max_bytes", "volume_bytes", "slots"}
+                or not required <= profile.keys() <= required | {"max_capture_history", "capture_scratch"}
                 or type(profile["slots"]) is not list or not 1 <= len(profile["slots"]) <= 64):
             raise ValueError("invalid protected workspace profile")
         _public_id(profile["scope"])
@@ -100,6 +101,11 @@ class WorkspaceRegistry:
                 or type(profile["volume_bytes"]) is not int or type(profile["max_bytes"]) is not int
                 or not 0 < 2 * profile["volume_bytes"] <= profile["max_bytes"] < 1 << 63):
             raise ValueError("invalid protected workspace budget")
+        scratch = profile.get("capture_scratch")
+        if ("capture_scratch" in profile and (type(scratch) is not dict or scratch.keys() != {"bytes", "inodes"}
+                or type(scratch["bytes"]) is not int or not 1024**2 <= scratch["bytes"] <= profile["volume_bytes"]
+                or type(scratch["inodes"]) is not int or not 1 <= scratch["inodes"] <= 65536)):
+            raise ValueError("invalid protected capture scratch budget")
         self.profile = profile
         self.slots = {}
         self.entries = {}

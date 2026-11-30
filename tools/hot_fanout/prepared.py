@@ -47,7 +47,8 @@ def _workspace_capability(scratch, probe):
 @contextmanager
 def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scope,
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
-                       prove_continuity, registry=None, initial_checkpoint_id=None):
+                       prove_continuity, registry=None, initial_checkpoint_id=None,
+                       max_capture_history=None, capture_scratch=None):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -102,9 +103,12 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                               material_mounts=MaterialMounts(root / "mounts"),
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity,
-                              candidate_absent=candidates.absent)
+                              candidate_absent=candidates.absent,
+                              capture_source=None if registry is None else lambda plan: registry.source_for(plan.target),
+                              capture_scratch=capture_scratch)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
-                         max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id) as owner:
+                         max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id,
+                         max_capture_history=max_capture_history) as owner:
         if registry is None:
             yield owner, start_probe, wait_for_tools
         else:

@@ -1,5 +1,6 @@
 """Incarnation-scoped execution of private workspace checkpoint plans."""
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
 import json
@@ -116,7 +117,7 @@ class CheckpointGuest:
     """
 
     def __init__(self, state, runtime_id, generation, backend, *, max_plans, scope=None,
-                 initial_checkpoint_id=None):
+                 initial_checkpoint_id=None, max_capture_history=None):
         self.initial_checkpoint_id = (None if initial_checkpoint_id is None
                                       else identifier(initial_checkpoint_id))
         self.initial_binding = None
@@ -124,9 +125,14 @@ class CheckpointGuest:
                         else _runtime({"runtime_id": runtime_id, "generation": generation}))
         if type(max_plans) is not int or not 1 <= max_plans <= 4096:
             raise ValueError("invalid checkpoint history budget")
+        if max_capture_history is None:
+            max_capture_history = max_plans
+        if type(max_capture_history) is not int or not max_plans <= max_capture_history <= 4096:
+            raise ValueError("invalid capture replay history budget")
         self.state = Path(state)
         self.backend = backend
         self.max_plans = max_plans
+        self.max_capture_history = max_capture_history
         self.scope = None if scope is None else _public_id(scope)
         self.bindings = []
         self.requests = RLock()
@@ -212,6 +218,8 @@ class CheckpointGuest:
             self._check_runtime(_runtime(request["runtime"]))
             return {"version": VERSION, "runtime": request["runtime"],
                     "status": "available" if self.backend.available() else "unavailable"}
+        if operation == "checkpoint_capture_retire":
+            return self._retire_capture(request)
         if request.keys() != {"operation", "version", "plan"}:
             raise ValueError("invalid checkpoint operation")
         plan = Plan.parse(request["plan"])
@@ -274,7 +282,8 @@ class CheckpointGuest:
         else:
             self._check_runtime(previous)
             if len(self.bindings) >= self.max_plans or any(
-                path.stem not in frozen_roster and json.loads(path.read_bytes())["phase"] != "discarded"
+                path.stem not in frozen_roster
+                and json.loads(path.read_bytes())["phase"] not in {"discarded", "retired_capture"}
                 for path in self.state.glob("*.json")
             ):
                 raise ValueError("checkpoint runtime has unsettled work or binding history is full")
@@ -283,9 +292,11 @@ class CheckpointGuest:
             self.runtime, self.bindings = runtime, bindings
         return {"version": VERSION, "status": "bound", "binding": binding}
 
+    @contextmanager
     def export_materials(self, plan):
         with self.requests:
-            return self._export_materials(plan)
+            with self._export_materials(plan) as export:
+                yield export
 
     def _export_materials(self, plan):
         """Open the exact captured bytes under the authenticated guest owner."""
@@ -297,6 +308,53 @@ class CheckpointGuest:
         if row != {"plan": plan.wire(), "phase": "started"}:
             raise ValueError("export does not match the original capture")
         return self.backend.export_materials(plan)
+
+    def _retire_capture(self, request):
+        if request.keys() != {"operation", "version", "plan", "adoption"}:
+            raise ValueError("invalid capture retirement")
+        plan = Plan.parse(request["plan"])
+        self._check_plan(plan)
+        adoption = request["adoption"]
+        if (plan.kind != "capture" or type(adoption) is not dict
+                or adoption.keys() != {"manifest_sha256", "files"}
+                or type(adoption["manifest_sha256"]) is not str
+                or not SHA256.fullmatch(adoption["manifest_sha256"])):
+            raise ValueError("invalid capture adoption identity")
+        from .checkpoint_material import _size
+        _size(adoption["files"], plan.max_material_bytes)
+
+        path = self.state / (plan.operation_id + ".json")
+        row = self._row(path, plan)
+        reply = {"version": VERSION, "plan": plan.wire(), "adoption": adoption}
+        if row is None:
+            return dict(reply, status="unknown")
+        phase = row["phase"]
+        receipt = row.get("receipt") if phase in {"retiring_capture", "retired_capture"} else None
+        try:
+            if phase == "started":
+                receipt = self.backend.observe(plan)
+        except (OSError, ValueError, RuntimeError):
+            return dict(reply, status="unknown")
+        if receipt is None:
+            return dict(reply, status="unknown")
+        if (receipt["files"] != adoption["files"]
+                or (phase != "started" and row["manifest_sha256"] != adoption["manifest_sha256"])):
+            raise ValueError("adoption differs from the original capture")
+        if phase == "retired_capture":
+            return dict(reply, status="retired")
+
+        # Attach the original receipt to the durable intent before any unlink.
+        row = {"plan": plan.wire(), "phase": "retiring_capture", "receipt": receipt,
+               "manifest_sha256": adoption["manifest_sha256"]}
+        try:
+            if phase == "started":
+                self._write(path, row)
+            if self.backend.retire_capture(plan) is not True:
+                return dict(reply, status="unknown")
+            self._write(path, dict(row, phase="retired_capture"))
+        except (OSError, ValueError, RuntimeError):
+            return dict(reply, status="unknown")
+        return dict(reply, status="retired")
 
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         with self.requests:
@@ -358,10 +416,11 @@ class CheckpointGuest:
     def _reserve(self, plan):
         key = "candidate_id" if plan.kind == "prepare" else "checkpoint_id"
         original = plan.wire()
-        existing = [json.loads(path.read_bytes())["plan"] for path in self.state.glob("*.json")]
-        if len(existing) >= self.max_plans or any(
-            item["kind"] == plan.kind and item[key] == original[key] for item in existing
-        ):
+        rows = [json.loads(path.read_bytes()) for path in self.state.glob("*.json")]
+        existing = [row["plan"] for row in rows if row["plan"]["kind"] == plan.kind]
+        if (sum(row["phase"] != "retired_capture" for row in rows) >= self.max_plans
+                or (plan.kind == "capture" and len(existing) >= self.max_capture_history)
+                or any(item[key] == original[key] for item in existing)):
             raise ValueError("checkpoint scope already reserved or history full")
 
     def _apply(self, operation, plan):
@@ -370,6 +429,8 @@ class CheckpointGuest:
         row = self._row(path, plan)
         phase = row["phase"] if row is not None else None
         reply = {"version": VERSION, "plan": original}
+        if phase in {"retiring_capture", "retired_capture"}:
+            return dict(reply, status="captured", receipt=row["receipt"])
         if operation == "checkpoint_discard" and phase not in {"discarding", "discarded"}:
             if row is None:
                 self._reserve(plan)
@@ -379,7 +440,9 @@ class CheckpointGuest:
               or (phase == "imported" and operation == "checkpoint_prepare")):
             if row is None:
                 self._reserve(plan)
-            if not self.backend.available():
+            ready = (getattr(self.backend, "capture_available", None)
+                     if plan.kind == "capture" else None)
+            if not (self.backend.available() if ready is None else ready(plan)):
                 return dict(reply, status="unavailable")
             phase = "started"
             self._write(path, {"plan": original, "phase": phase})

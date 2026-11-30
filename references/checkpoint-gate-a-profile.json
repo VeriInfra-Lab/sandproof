@@ -1,8 +1,13 @@
 {
   "scope": "training-workspace",
   "max_plans": 16,
+  "max_capture_history": 256,
   "max_bytes": 201326592,
   "volume_bytes": 67108864,
+  "capture_scratch": {
+    "bytes": 67108864,
+    "inodes": 1024
+  },
   "slots": [
     {
       "slot": "original",

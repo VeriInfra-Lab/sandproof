@@ -147,7 +147,7 @@ class WholeVmGuest:
         for path in self.owner.state.glob("*.json"):
             operation = json.loads(path.read_bytes())
             plan = Plan.parse(operation["plan"])
-            if operation["phase"] == "discarded" or plan.operation_id in settled:
+            if operation["phase"] in {"discarded", "retired_capture"} or plan.operation_id in settled:
                 settled.add(plan.operation_id)
             elif plan.kind == "capture" and operation["phase"] == "started" and self.owner.backend.observe(plan):
                 settled.add(plan.operation_id)
