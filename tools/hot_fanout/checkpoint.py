@@ -220,6 +220,8 @@ class CheckpointGuest:
                     "status": "available" if self.backend.available() else "unavailable"}
         if operation == "checkpoint_capture_retire":
             return self._retire_capture(request)
+        if operation in {"checkpoint_capture_failure_cleanup", "checkpoint_capture_failure_observe"}:
+            return self._cleanup_failed_capture(request)
         if request.keys() != {"operation", "version", "plan"}:
             raise ValueError("invalid checkpoint operation")
         plan = Plan.parse(request["plan"])
@@ -283,7 +285,7 @@ class CheckpointGuest:
             self._check_runtime(previous)
             if len(self.bindings) >= self.max_plans or any(
                 path.stem not in frozen_roster
-                and json.loads(path.read_bytes())["phase"] not in {"discarded", "retired_capture"}
+                and json.loads(path.read_bytes())["phase"] not in {"discarded", "retired_capture", "failed_capture"}
                 for path in self.state.glob("*.json")
             ):
                 raise ValueError("checkpoint runtime has unsettled work or binding history is full")
@@ -356,6 +358,51 @@ class CheckpointGuest:
             return dict(reply, status="unknown")
         return dict(reply, status="retired")
 
+    def _cleanup_failed_capture(self, request):
+        from .checkpoint_material import capture_failure_manifest
+
+        if request.keys() != {"operation", "version", "plan", "manifest", "manifest_sha256"}:
+            raise ValueError("invalid failed capture cleanup request")
+        plan = Plan.parse(request["plan"])
+        self._check_plan(plan)
+        digest = request["manifest_sha256"]
+        operation, files = capture_failure_manifest(plan, request["manifest"], digest)
+        path = self.state / (plan.operation_id + ".json")
+        row = self._row(path, plan)
+        reply = {"version": VERSION, "plan": plan.wire(), "operation": operation,
+                 "manifest_sha256": digest, "status": "unknown", "source": None}
+        if row is None:
+            return reply
+        phase = row["phase"]
+        if phase in {"retiring_capture", "retired_capture"}:
+            raise ValueError("capture is owned by its successful adoption")
+        if phase in {"cleaning_failed_capture", "failed_capture"}:
+            if row["manifest_sha256"] != digest or row["operation"] != operation:
+                raise ValueError("failed cleanup already binds another original manifest")
+            if phase == "failed_capture":
+                return dict(reply, status="cleaned", source=row["receipt"]["process"])
+        if request["operation"] == "checkpoint_capture_failure_observe":
+            return reply
+        try:
+            receipt = self.backend.observe(plan) if phase == "started" else row.get("receipt")
+            if type(receipt) is not dict:
+                return reply
+            if receipt.get("files") != files or receipt.get("checkpoint_id") != plan.checkpoint_id:
+                raise ValueError("failed manifest file set differs from captured bytes")
+            if not self.backend.capture_cleanup_continuity(plan, receipt):
+                return reply
+            row = {"plan": plan.wire(), "phase": "cleaning_failed_capture", "receipt": receipt,
+                   "operation": operation, "manifest_sha256": digest}
+            if phase == "started":
+                self._write(path, row)
+            if (self.backend.retire_capture(plan) is not True
+                    or not self.backend.capture_cleanup_continuity(plan, receipt)):
+                return reply
+            self._write(path, dict(row, phase="failed_capture"))
+        except OSError:
+            return reply
+        return dict(reply, status="cleaned", source=receipt["process"])
+
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         with self.requests:
             return self._import_materials(plan, host_manifest, original_operation, original_source, readers)
@@ -418,7 +465,7 @@ class CheckpointGuest:
         original = plan.wire()
         rows = [json.loads(path.read_bytes()) for path in self.state.glob("*.json")]
         existing = [row["plan"] for row in rows if row["plan"]["kind"] == plan.kind]
-        if (sum(row["phase"] != "retired_capture" for row in rows) >= self.max_plans
+        if (sum(row["phase"] not in {"retired_capture", "failed_capture"} for row in rows) >= self.max_plans
                 or (plan.kind == "capture" and len(existing) >= self.max_capture_history)
                 or any(item[key] == original[key] for item in existing)):
             raise ValueError("checkpoint scope already reserved or history full")
@@ -429,6 +476,8 @@ class CheckpointGuest:
         row = self._row(path, plan)
         phase = row["phase"] if row is not None else None
         reply = {"version": VERSION, "plan": original}
+        if phase in {"cleaning_failed_capture", "failed_capture"}:
+            return dict(reply, status="capture_failed" if phase == "failed_capture" else "unknown")
         if phase in {"retiring_capture", "retired_capture"}:
             return dict(reply, status="captured", receipt=row["receipt"])
         if operation == "checkpoint_discard" and phase not in {"discarding", "discarded"}:

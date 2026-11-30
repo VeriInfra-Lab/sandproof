@@ -162,6 +162,98 @@ class MaterialTests(unittest.TestCase):
             libc.return_value.umount2.assert_called_once()
 
     @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
+    def test_failed_save_cleanup_is_bound_to_full_manifest_and_original_running_source(self):
+        operation = dict(OP, owner="1")
+        name = "cp-1-0000000000000001-0000000000000002"
+        plan = Plan.parse(dict(self.capture.wire(), operation_id=name, checkpoint_id=name))
+        record = self.materials.capture(plan, BLOBS)
+        worker = linux.Process.read(os.getpid())
+        source = linux.Source(worker, worker, self.root, self.root, (), self.root)
+        approved = Mock(return_value=False)
+        backend = linux.LinuxCheckpoint(
+            self.root / "capture", capability=lambda: True, capture_boundary=None, materials=self.materials,
+            material_mounts=object(), candidate_scope=None, candidate_lookup=None, candidate_retire=None,
+            capture_source=lambda _: source, cleanup_continuity=approved)
+        slot = backend.paths / plan.operation_id
+        slot.mkdir()
+        (slot / "raw").write_bytes(b"temporary")
+        running_work = self.root / "active-upper"
+        running_work.write_bytes(b"unchanged original C")
+        linux._write_receipt(slot, {"files": record, "process": asdict(worker),
+                                   "source_observation": {}, "checkpoint_id": plan.checkpoint_id})
+        node = {"deployment_id": operation["deployment"], "node_id": "ning", "node_generation": 1}
+        public_target = {"kind": "original", "session": plan.target.session_id}
+        intent = {"operation": operation, "checkpoint": name, "scope": plan.scope,
+                  "template_revision": "original", "node": node, "storage_bytes": plan.max_material_bytes,
+                  "request": {"protocol_version": 1, "window": 1, "sequence": 2,
+                              "action": {"kind": "checkpoint", "expected": {"execution": {
+                                  "session": plan.target.session_id, "target": public_target,
+                                  "generation": plan.target.generation, "incarnation": 3,
+                              }}}}}
+        manifest = {"operation": operation, "accepted_request": list(json.dumps(intent).encode()),
+                    "checkpoint": name, "source": {"node": node, "session": plan.target.session_id,
+                        "target": {"kind": "root"}, "generation": plan.target.generation,
+                        "incarnation": 3, "capture": operation["sequence"], "writer": name},
+                    "template_revision": "original", "template": [0] * 32, "scope": plan.scope,
+                    "tool": [1] * 32, "logical_parent": None, "physical_parents": [], "files": record}
+
+        def cleanup_request(data):
+            raw = json.dumps(data, separators=(",", ":"))
+            return {"operation": "checkpoint_capture_failure_cleanup", "version": 1, "plan": plan.wire(),
+                    "manifest": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest()}
+
+        cleanup = cleanup_request(manifest)
+        observe = dict(cleanup, operation="checkpoint_capture_failure_observe")
+        journal = self.root / "journal"
+        with (CheckpointGuest(journal, plan.runtime_id, plan.generation, backend, max_plans=8) as owner,
+              patch.object(linux, "source_matches", return_value=True),
+              patch.object(linux, "_state", return_value="S"),
+              patch.object(linux.signal, "pidfd_send_signal") as signal_worker):
+            owner._write(journal / (name + ".json"), {"phase": "started", "plan": plan.wire()})
+            self.assertEqual(owner.dispatch(observe)["status"], "unknown")
+            approved.assert_not_called()
+            for wrong in (dict(cleanup, plan=dict(plan.wire(), generation=plan.generation + 1)),
+                          cleanup_request(dict(manifest, operation=dict(operation, owner="2"))),
+                          cleanup_request(dict(manifest, files=list(reversed(record))))):
+                with self.assertRaises(ValueError):
+                    owner.dispatch(wrong)
+            self.assertEqual(owner.dispatch(cleanup)["status"], "unknown")
+            self.assertTrue(slot.is_dir())
+            approved.return_value = True
+            retire = backend.retire_capture
+
+            def interrupt_after_removal(original):
+                retire(original)
+                raise OSError("lost cleanup journal reply")
+
+            with patch.object(backend, "retire_capture", side_effect=interrupt_after_removal):
+                self.assertEqual(owner.dispatch(cleanup)["status"], "unknown")
+            self.assertEqual(owner.dispatch(observe)["status"], "unknown")
+            self.assertFalse(slot.exists())
+            self.assertFalse((self.materials.root / name).exists())
+            client, server = socket.socketpair()
+            with client, server:
+                client.settimeout(2)
+                data = cleanup["manifest"].encode()
+                framed = {key: value for key, value in cleanup.items() if key != "manifest"}
+                _write_frame(client, dict(framed, version=2))
+                client.sendall(len(data).to_bytes(4, "big") + data)
+                _reply(None, server, _read_frame, _write_frame, owner)
+                reply = _read_frame(client)
+            self.assertEqual(reply["status"], "cleaned")
+            self.assertEqual(reply["source"], asdict(worker))
+            self.assertEqual(reply["operation"], operation)
+            self.assertEqual(running_work.read_bytes(), b"unchanged original C")
+            signal_worker.assert_not_called()
+        with CheckpointGuest(journal, plan.runtime_id, plan.generation, backend, max_plans=8) as owner:
+            self.assertEqual(owner.dispatch(observe), reply)
+            self.assertEqual(owner.dispatch(cleanup), reply)
+            with self.assertRaises(ValueError):
+                owner.dispatch(cleanup_request(dict(manifest, tool=[2] * 32)))
+            self.assertEqual(owner.dispatch({"operation": "checkpoint_observe", "version": 1,
+                                             "plan": plan.wire()})["status"], "capture_failed")
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
     def test_pidfd_closed_when_poll_registration_fails(self):
         process = linux.Process.read(os.getpid())
         source = linux.Source(process, process, self.root, self.root, (), self.root)
