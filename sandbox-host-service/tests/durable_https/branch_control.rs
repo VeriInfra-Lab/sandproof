@@ -951,6 +951,7 @@ mod checkpoint_save {
                 storage_bytes: 128.try_into().unwrap(),
                 lifecycle_version: parent.accepted_version,
                 checkpoint_expires_at_ms: 999,
+                physical_parents: Vec::new(),
                 request: Request {
                     protocol_version: 1,
                     window: operation.window,

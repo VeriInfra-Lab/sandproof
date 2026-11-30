@@ -88,7 +88,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let Some(receipt) = receipt else {
             return Ok(());
         };
-        if receipt.intent != *intent || receipt.reserved_bytes > intent.storage_bytes {
+        if receipt.intent != *intent
+            || receipt.reserved_bytes > intent.storage_bytes
+            || receipt.physical_parents != plan.physical_parents
+        {
             return Err(PortError::Conflict);
         }
         authority.observe_checkpoint_operation(
@@ -99,6 +102,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     manifest: receipt.manifest,
                     adoption: receipt.adoption,
                     reserved_bytes: receipt.reserved_bytes.get(),
+                    physical_parents: receipt.physical_parents,
                 },
             },
             self.now()?,
@@ -127,6 +131,7 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
             .map_err(|_| PortError::Invalid)?,
         lifecycle_version: plan.lifecycle_version.ok_or(PortError::Invalid)?,
         checkpoint_expires_at_ms: plan.checkpoint_expires_at_ms.ok_or(PortError::Invalid)?,
+        physical_parents: plan.physical_parents.clone(),
     };
     if result.valid() {
         Ok(result)

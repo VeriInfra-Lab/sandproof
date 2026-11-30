@@ -23,6 +23,8 @@ pub struct SaveIntent {
     pub storage_bytes: NonZeroU64,
     pub lifecycle_version: u64,
     pub checkpoint_expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physical_parents: Vec<MaterialParent>,
 }
 
 impl SaveIntent {
@@ -40,6 +42,22 @@ impl SaveIntent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialKind {
+    ProcessImage,
+    FileLayer,
+}
+
+/// Physical dependency on the exact adopted parent of the given kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialParent {
+    pub checkpoint: CheckpointId,
+    pub adoption: ContentDigest,
+    pub kind: MaterialKind,
+}
+
 /// Only constructed after the original host journal has confirmed adoption.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +66,7 @@ pub struct SaveAdoption {
     pub manifest: ContentDigest,
     pub adoption: ContentDigest,
     pub reserved_bytes: NonZeroU64,
+    pub physical_parents: Vec<MaterialParent>,
 }
 
 /// Original parent route selected by the center, plus the exact save intent.

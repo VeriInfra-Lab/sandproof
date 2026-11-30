@@ -108,10 +108,14 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
         read_public::<OperationView>(queried).await.outcome,
         Outcome::Reconciling {}
     );
+    assert_eq!(
+        application.drive_checkpoint_save(&pending.operation, &host),
+        Err(PortError::Conflict)
+    );
     application
         .drive_checkpoint_save(&pending.operation, &host)
         .unwrap();
-    assert_eq!(host.calls(), (1, 2));
+    assert_eq!(host.calls(), (1, 3));
     let queried = send_public(&router, "GET", operation_path, OWNER_KEY, None).await;
     assert_eq!(queried.status(), StatusCode::OK);
     let view: OperationView = read_public(queried).await;
@@ -144,6 +148,7 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
             manifest: ContentDigest::from_sha256([7; 32]),
             adoption: ContentDigest::from_sha256([11; 32]),
             reserved_bytes: 100,
+            physical_parents: Vec::new(),
         },
     };
     authority

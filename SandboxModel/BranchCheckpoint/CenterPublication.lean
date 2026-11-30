@@ -66,3 +66,32 @@ theorem release_requires_cleanup {phase : Phase} {receipt : Evidence}
 #print axioms release_requires_cleanup
 
 end SandboxModel.BranchCheckpoint.CenterPublication
+
+namespace SandboxModel.BranchCheckpoint.CenterPublication
+
+/-- Retirement uses the original material reservation. The Boolean guards
+stand for the authenticated cutoff and absence of durable references. -/
+def retirementAllowed (cutoff reader child : Bool) : Bool :=
+  cutoff && !reader && !child
+
+/-- A previously issued permit still needs exact host evidence and a confirmed
+center commit. Observing a candidate Redis value supplies no such evidence. -/
+def storageReleased (permit exact committed : Bool) : Bool :=
+  permit && exact && committed
+
+theorem retirement_blocks_existing_reader (cutoff child : Bool) :
+    retirementAllowed cutoff true child = false := by
+  cases cutoff <;> rfl
+
+theorem retirement_blocks_physical_child (cutoff reader : Bool) :
+    retirementAllowed cutoff reader true = false := by
+  cases cutoff <;> cases reader <;> rfl
+
+theorem retirement_release_requires_exact_confirmed_receipt
+    {permit exact committed : Bool} (released : storageReleased permit exact committed = true) :
+    permit = true ∧ exact = true ∧ committed = true := by
+  cases permit <;> cases exact <;> cases committed <;> simp_all [storageReleased]
+
+#print axioms retirement_release_requires_exact_confirmed_receipt
+
+end SandboxModel.BranchCheckpoint.CenterPublication

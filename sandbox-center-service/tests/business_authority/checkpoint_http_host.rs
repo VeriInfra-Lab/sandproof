@@ -5,7 +5,9 @@ use sandproof_controller_service::{
     CheckpointMaterialTarget, ControllerJournal, HostCheckpointMaterialLimits,
     HostCheckpointMaterialPlan, JournalError,
 };
-use sandproof_protocol::checkpoint::host::{SaveAdoption, SaveDispatch, SaveIntent};
+use sandproof_protocol::checkpoint::host::{
+    MaterialKind, MaterialParent, SaveAdoption, SaveDispatch, SaveIntent,
+};
 use std::{
     fs::DirBuilder,
     os::unix::fs::DirBuilderExt,
@@ -104,6 +106,17 @@ impl CheckpointSaveHost for Host {
             .unwrap();
         if observation == 0 {
             receipt.as_mut().unwrap().intent.scope = "changed-scope".try_into().unwrap();
+        }
+        if observation == 1 {
+            receipt
+                .as_mut()
+                .unwrap()
+                .physical_parents
+                .push(MaterialParent {
+                    checkpoint: "substituted-parent".try_into().unwrap(),
+                    adoption: ContentDigest::from_sha256([6; 32]),
+                    kind: MaterialKind::FileLayer,
+                });
         }
         Ok(receipt)
     }

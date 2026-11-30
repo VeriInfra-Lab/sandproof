@@ -57,9 +57,8 @@ pub use checkpoint::{
 };
 #[cfg(unix)]
 pub use checkpoint_material::{
-    CheckpointMaterialBinding, CheckpointMaterialCutoff, CheckpointMaterialFile,
-    CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement, CheckpointMaterialSource, CheckpointMaterialTarget,
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
+    CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
     CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
     HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
     HostCheckpointMaterialStatus,

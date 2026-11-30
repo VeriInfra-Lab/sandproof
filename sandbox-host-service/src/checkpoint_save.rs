@@ -4,8 +4,8 @@ use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use crate::checkpoint_material::{export_guest_request, verify_guest_export};
 use sandproof_controller_service::{
     CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialSource,
-    CheckpointMaterialTarget, HostCheckpointAdoption, HostCheckpointMaterialPlan,
-    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus, application::HostBranchParent,
+    CheckpointMaterialTarget, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus, application::HostBranchParent,
 };
 use sandproof_protocol::{
     ResourceId,
@@ -60,6 +60,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         + Send
         + 'static,
     ) -> Result<Option<SaveAdoption>, ApplicationError> {
+        // This guest revision exports complete image and layer artifacts. It
+        // has no protocol for referencing parent artifacts on the host.
+        if !dispatch.intent.physical_parents.is_empty() {
+            return Err(ApplicationError::Conflict);
+        }
         let permit = self.work_permit(observe)?;
         self.execute_blocking(permit, move |app| {
             // A sealed original plan may be reconciled after its source retires.
@@ -68,9 +73,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             {
                 let status = app.reconcile_checkpoint_materials(&context, &root, &plan)?;
                 return match status {
-                    Some(HostCheckpointMaterialStatus::Adopted(receipt)) => {
-                        adoption(&dispatch, &receipt).map(Some)
-                    }
+                    Some(HostCheckpointMaterialStatus::Adopted(receipt)) => receipt
+                        .for_save(&dispatch.intent, &plan)
+                        .map(Some)
+                        .map_err(|_| ApplicationError::OutcomeUnknown),
                     _ => Ok(None),
                 };
             }
@@ -106,7 +112,10 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 &plan,
                 |ordinal, file| material_stream(guest, &plan, &capture, ordinal, file),
             )?;
-            adoption(&dispatch, &receipt).map(Some)
+            receipt
+                .for_save(&dispatch.intent, &plan)
+                .map(Some)
+                .map_err(|_| ApplicationError::OutcomeUnknown)
         })
         .await
     }
@@ -247,21 +256,4 @@ fn material_stream<G: CheckpointGuestPort>(
     let (reply, stream) = guest.open_material(&request)?;
     verify_guest_export(&reply, capture, ordinal, file)?;
     Ok(stream)
-}
-
-fn adoption(
-    dispatch: &SaveDispatch,
-    receipt: &HostCheckpointAdoption,
-) -> Result<SaveAdoption, ApplicationError> {
-    Ok(SaveAdoption {
-        intent: dispatch.intent.clone(),
-        manifest: receipt.manifest_sha256,
-        adoption: receipt
-            .digest()
-            .map_err(|_| ApplicationError::OutcomeUnknown)?,
-        reserved_bytes: receipt
-            .reserved_bytes
-            .try_into()
-            .map_err(|_| ApplicationError::OutcomeUnknown)?,
-    })
 }
