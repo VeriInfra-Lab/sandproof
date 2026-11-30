@@ -1,10 +1,9 @@
 //! Read-only evidence collection; never dispatch execution.
+use super::execution::{ActivationCheck, ActivationResult, activation_error};
 use super::{
     FailureCode, HostObservation, LinuxWorker, MetadataExt, NodeResult, ObservedResult, Path,
     VmState, WorkAction, WorkOutcome, WorkReceipt, core, fs, require_absent,
 };
-use crate::fault::{ActivationResult, activation_error};
-use sandproof_controller_service::application::fault::ActivationCheck;
 
 impl LinuxWorker {
     /// Reconstruct a receipt only from current host state. This path never

@@ -630,12 +630,11 @@ impl WorkRecovery for NodeHost {
         match self.worker.observe_action(action) {
             Ok(receipt) => Some(receipt),
             Err(error) => {
-                project(
+                crate::linux::emit_work_fault(
                     FaultStage::Observe,
                     FaultContext::action(action),
                     error.as_ref(),
-                )
-                .emit();
+                );
                 None
             }
         }

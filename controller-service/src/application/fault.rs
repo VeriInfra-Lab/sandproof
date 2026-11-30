@@ -91,7 +91,6 @@ pub enum FaultKind {
     FirecrackerApi,
     Protocol,
     RouteCapacity,
-    GuestHttpStatus,
     HostInvariant,
     CredentialUnavailable,
     CredentialMismatch,
@@ -100,25 +99,6 @@ pub enum FaultKind {
     TaskCancelled,
     EntropyUnavailable,
     Application(ApplicationError),
-}
-
-/// Local checks used by the original ActivateVm worker and observer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActivationCheck {
-    ActionIdentity,
-    Fence,
-    SlotBinding,
-    RunningVm,
-    GuestCredential,
-    EnvdHealth,
-    EnvdInit,
-    EnvdFileAccess,
-    TemplatePin,
-    DonorProbe,
-    InitialRuntime,
-    WorkspaceRegistration,
-    TemplateStartup,
-    SourceIdentity,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -249,7 +229,6 @@ pub struct FaultRecord {
     pub code: Option<i32>,
     pub io_kind: Option<io::ErrorKind>,
     pub context: FaultContext,
-    pub activation_check: Option<ActivationCheck>,
 }
 
 impl FaultRecord {
@@ -266,7 +245,6 @@ impl FaultRecord {
             code: None,
             io_kind: None,
             context,
-            activation_check: None,
         }
     }
 
@@ -342,7 +320,6 @@ impl FaultRecord {
             code,
             io_kind,
             context,
-            activation_check: None,
         }
     }
 
@@ -371,11 +348,7 @@ impl fmt::Display for FaultRecord {
             self.context.vm,
             self.context.epoch,
             self.context.command
-        )?;
-        if let Some(check) = self.activation_check {
-            write!(f, " activation_check={check:?}")?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -537,7 +510,6 @@ mod tests {
             kind: FaultKind::MismatchedObservation,
             code: Some(i32::MIN),
             io_kind: Some(io::ErrorKind::PermissionDenied),
-            activation_check: None,
             context: FaultContext {
                 sandbox: Some(u64::MAX),
                 operation: Some(u64::MAX),

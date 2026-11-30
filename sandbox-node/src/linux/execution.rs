@@ -7,9 +7,102 @@ use super::{
 };
 #[path = "initial_listener.rs"]
 mod initial_listener;
-use crate::fault::{ActivationResult, activation_error, guest_status_error};
 use initial_listener::InitialBinding;
-use sandproof_controller_service::application::fault::ActivationCheck;
+use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
+use std::{error::Error, fmt, io::Write};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationCheck {
+    ActionIdentity,
+    Fence,
+    SlotBinding,
+    RunningVm,
+    GuestCredential,
+    EnvdHealth,
+    EnvdInit,
+    EnvdFileAccess,
+    TemplatePin,
+    DonorProbe,
+    InitialRuntime,
+    WorkspaceRegistration,
+    TemplateStartup,
+    SourceIdentity,
+}
+
+#[derive(Debug)]
+struct ActivationFault {
+    check: ActivationCheck,
+    source: Box<dyn Error>,
+    guest_http_status: Option<u16>,
+}
+
+impl fmt::Display for ActivationFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "guest activation check failed: {:?}", self.check)
+    }
+}
+
+impl Error for ActivationFault {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub(super) trait ActivationResult<T> {
+    fn during(self, check: ActivationCheck) -> NodeResult<T>;
+}
+
+impl<T, E: Into<Box<dyn Error>>> ActivationResult<T> for Result<T, E> {
+    fn during(self, check: ActivationCheck) -> NodeResult<T> {
+        self.map_err(|source| activation_error(check, source.into()))
+    }
+}
+
+pub(super) fn activation_error(check: ActivationCheck, source: Box<dyn Error>) -> Box<dyn Error> {
+    Box::new(ActivationFault {
+        check,
+        source,
+        guest_http_status: None,
+    })
+}
+
+fn guest_status_error(check: ActivationCheck, status: &str) -> Box<dyn Error> {
+    let guest_http_status = status
+        .parse::<u16>()
+        .ok()
+        .filter(|code| status.len() == 3 && (100..=599).contains(code));
+    Box::new(ActivationFault {
+        check,
+        source: "guest HTTP check failed".into(),
+        guest_http_status,
+    })
+}
+
+pub(crate) fn emit_work_fault(
+    stage: FaultStage,
+    context: FaultContext,
+    error: &(dyn Error + 'static),
+) -> FaultRecord {
+    let record = crate::fault::project(stage, context, error);
+    if let Some(activation) = error.downcast_ref::<ActivationFault>() {
+        let _ = write_activation_fault(std::io::stderr().lock(), &record, activation);
+    } else {
+        record.emit();
+    }
+    record
+}
+
+fn write_activation_fault(
+    mut output: impl Write,
+    record: &FaultRecord,
+    activation: &ActivationFault,
+) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "{record} activation_check={:?} guest_http_status={:?}",
+        activation.check, activation.guest_http_status
+    )
+}
 
 /// One execution's receipt and payload-free diagnostic. No shared error slot is
 /// overwritten when independent sandboxes execute concurrently.
@@ -60,12 +153,11 @@ impl LinuxWorker {
         let (outcome, diagnostic) = match self.perform(action) {
             Ok(evidence) => (WorkOutcome::ObservedSuccess(evidence), None),
             Err(error) => {
-                let fault = crate::fault::project(
+                let fault = emit_work_fault(
                     sandproof_controller_service::application::fault::FaultStage::Execute,
                     sandproof_controller_service::application::fault::FaultContext::action(action),
                     error.as_ref(),
                 );
-                fault.emit();
                 (
                     WorkOutcome::Unknown {
                         reason: UnknownReason::ObservationUnavailable,
@@ -483,10 +575,7 @@ impl LinuxWorker {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err(activation_error(
-                    ActivationCheck::EnvdHealth,
-                    guest_status_error(&status),
-                ));
+                return Err(guest_status_error(ActivationCheck::EnvdHealth, &status));
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -500,10 +589,7 @@ impl LinuxWorker {
             .guest_status(name, "POST", "/init", Some(&body))
             .during(ActivationCheck::EnvdInit)?;
         if status != "204" {
-            return Err(activation_error(
-                ActivationCheck::EnvdInit,
-                guest_status_error(&status),
-            ));
+            return Err(guest_status_error(ActivationCheck::EnvdInit, &status));
         }
         // A debug-only crash window after envd accepted the request but
         // before the host can record authenticated readiness.
@@ -516,6 +602,16 @@ impl LinuxWorker {
             std::process::exit(88);
         }
         self.require_guest_file_access(name, &secret.token)
+    }
+
+    pub(super) fn require_guest_file_access(&self, name: &str, token: &str) -> NodeResult<()> {
+        let status = self
+            .guest_file_status(name, token)
+            .during(ActivationCheck::EnvdFileAccess)?;
+        if status != "200" {
+            return Err(guest_status_error(ActivationCheck::EnvdFileAccess, &status));
+        }
+        Ok(())
     }
 
     /// Intent is durable before dispatch. Recovery reuses confirmed dispatch,
@@ -636,6 +732,64 @@ impl LinuxWorker {
 #[cfg(test)]
 mod hot_checkpoint_tests {
     use super::*;
+    use sandproof_controller_service::application::fault::FaultKind;
+
+    #[test]
+    fn activation_fault_retains_the_failed_check_and_only_safe_source_fields() {
+        for (stage, error, kind, code, check, guest_status) in [
+            (
+                FaultStage::Observe,
+                guest_status_error(ActivationCheck::EnvdFileAccess, "401"),
+                FaultKind::HostInvariant,
+                None,
+                ActivationCheck::EnvdFileAccess,
+                Some(401),
+            ),
+            (
+                FaultStage::Execute,
+                activation_error(
+                    ActivationCheck::DonorProbe,
+                    RuntimeError::Io(std::io::Error::from_raw_os_error(111)).into(),
+                ),
+                FaultKind::Io,
+                Some(111),
+                ActivationCheck::DonorProbe,
+                None,
+            ),
+            (
+                FaultStage::Observe,
+                activation_error(
+                    ActivationCheck::InitialRuntime,
+                    "private initial reply".into(),
+                ),
+                FaultKind::HostInvariant,
+                None,
+                ActivationCheck::InitialRuntime,
+                None,
+            ),
+            (
+                FaultStage::Execute,
+                guest_status_error(ActivationCheck::WorkspaceRegistration, "private status"),
+                FaultKind::HostInvariant,
+                None,
+                ActivationCheck::WorkspaceRegistration,
+                None,
+            ),
+        ] {
+            let record = crate::fault::project(stage, FaultContext::default(), error.as_ref());
+            assert_eq!((record.kind, record.code), (kind, code));
+            let activation = error.downcast_ref::<ActivationFault>().unwrap();
+            assert_eq!(activation.check, check);
+            assert_eq!(activation.guest_http_status, guest_status);
+            let mut line = Vec::new();
+            write_activation_fault(&mut line, &record, activation).unwrap();
+            let line = String::from_utf8(line).unwrap();
+            assert!(line.contains(&format!("stage={stage:?}")));
+            assert!(line.contains(&format!("activation_check={check:?}")));
+            assert!(line.contains(&format!("guest_http_status={guest_status:?}")));
+            assert!(!line.contains("private"));
+        }
+    }
 
     #[test]
     fn positive_guest_probe_binds_exact_checkpoint_and_capacity() {

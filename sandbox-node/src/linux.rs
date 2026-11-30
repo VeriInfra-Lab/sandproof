@@ -65,6 +65,7 @@ mod source_process;
 mod terminated_capture;
 use decisions::fence_can_advance;
 pub use execution::ExecutionReport;
+pub(crate) use execution::emit_work_fault;
 pub use readonly::LinuxObservation;
 #[path = "host_lease.rs"]
 mod host_lease;

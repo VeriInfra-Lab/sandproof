@@ -1,8 +1,6 @@
 //! Synchronous guest transports with exact-child ownership.
 use super::{ENVD_URL, LinuxWorker, NodeResult, Process, Stdio, core};
-use crate::fault::{ActivationResult, activation_error, guest_status_error};
 use sandbox_runtime::HelperLimits;
-use sandproof_controller_service::application::fault::ActivationCheck;
 
 impl LinuxWorker {
     pub(super) fn namespace_command(
@@ -124,18 +122,5 @@ impl LinuxWorker {
             return Err("envd file observation failed".into());
         }
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    }
-
-    pub(super) fn require_guest_file_access(&self, name: &str, token: &str) -> NodeResult<()> {
-        let status = self
-            .guest_file_status(name, token)
-            .during(ActivationCheck::EnvdFileAccess)?;
-        if status != "200" {
-            return Err(activation_error(
-                ActivationCheck::EnvdFileAccess,
-                guest_status_error(&status),
-            ));
-        }
-        Ok(())
     }
 }
