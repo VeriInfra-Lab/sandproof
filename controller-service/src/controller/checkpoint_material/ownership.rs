@@ -1,5 +1,6 @@
 use super::{
-    ControllerJournal, HostCheckpointMaterialPlan, Saved, WorldTransaction, bound_root, files, load,
+    ControllerJournal, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, Saved,
+    WorldTransaction, bound_root, files, load,
 };
 use crate::{
     CheckpointMaterialCutoff, CheckpointMaterialRetired, CheckpointMaterialRetirement, JournalError,
@@ -8,7 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sandproof_protocol::{
     ResourceId,
     internal::NodeIdentity,
-    lifecycle::{ContentDigest, OperationKey},
+    lifecycle::{
+        ContentDigest, IncarnationId, LifecycleAccessIdentity, OperationBinding, OperationKey,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs::File, io::Read, path::Path};
@@ -65,6 +68,10 @@ pub struct CheckpointMaterialWork {
     pub operation: OperationKey,
     pub node: NodeIdentity,
     pub material: CheckpointMaterialBinding,
+    /// The original live Restore or Fork carrier. Older readers lack this
+    /// field and conservatively fence this owner on the same node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<LifecycleAccessIdentity>,
 }
 
 /// A borrowed host reader can copy bytes and inspect the original ordered plan.
@@ -140,6 +147,63 @@ fn reader(
     }
 }
 
+impl CheckpointMaterialWork {
+    fn validate_destination(&self) -> Result<(), JournalError> {
+        if self.destination.as_ref().is_some_and(|destination| {
+            destination.node != self.node
+                || destination.operation.owner != self.operation.owner
+                || destination.operation.deployment != self.operation.deployment
+                || destination.operation == self.operation
+        }) {
+            return Err(JournalError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_parent_unload_readers(
+    tx: &WorldTransaction<'_>,
+    binding: &OperationBinding,
+    incarnation: IncarnationId,
+    limits: HostCheckpointMaterialLimits,
+) -> Result<(), JournalError> {
+    let maximum = u64::from(limits.max_checkpoints) * 16;
+    let mut query = tx.prepare(
+        "SELECT operation,checkpoint,binding FROM host_checkpoint_material_reader
+         WHERE finished=0 LIMIT ?1",
+    )?;
+    let rows = query.query_map([i64::from(limits.max_checkpoints) * 16 + 1], |row| {
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    for (index, row) in rows.enumerate() {
+        if index as u64 >= maximum {
+            return Err(JournalError::CorruptStore);
+        }
+        let (operation, checkpoint, encoded) = row?;
+        let work: CheckpointMaterialWork = serde_json::from_slice(&encoded)?;
+        if operation != serde_json::to_vec(&work.operation)?
+            || encoded != serde_json::to_vec(&work)?
+            || checkpoint != work.material.checkpoint.as_str()
+            || work.validate_destination().is_err()
+        {
+            return Err(JournalError::CorruptStore);
+        }
+        if work.node == binding.node
+            && work.operation.owner == binding.key.owner
+            && work.destination.as_ref().is_none_or(|target| {
+                target.session == binding.session && target.incarnation == incarnation
+            })
+        {
+            return Err(JournalError::Conflict);
+        }
+    }
+    Ok(())
+}
+
 fn retire_row(
     connection: &Connection,
     permit: &CheckpointMaterialRetirement,
@@ -208,11 +272,20 @@ impl ControllerJournal {
     ) -> Result<T, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let limits = bound_root(&tx, root)?;
+        work.validate_destination()?;
         let saved = work.material.load(&tx, &work.operation, &work.node)?;
         match reader(&tx, work)? {
             Some(false) => drop(tx),
             Some(true) => return Err(JournalError::Conflict),
             None => {
+                super::super::lifecycle_inbox::require_checkpoint_work_compatible(
+                    &tx,
+                    &work.node,
+                    &work.operation.owner,
+                    work.destination
+                        .as_ref()
+                        .map(|target| (&target.session, target.incarnation)),
+                )?;
                 if cutoff(&tx, &work.material.checkpoint)? {
                     return Err(JournalError::Conflict);
                 }
@@ -318,6 +391,12 @@ impl ControllerJournal {
                         }
                     }
                 }
+                super::super::lifecycle_inbox::require_checkpoint_work_compatible(
+                    &tx,
+                    &saved.plan.source.node,
+                    &saved.plan.operation.owner,
+                    Some((&saved.plan.source.session, saved.plan.source.incarnation)),
+                )?;
                 tx.execute("INSERT INTO host_checkpoint_material_retirement(checkpoint,binding) VALUES(?1,?2)",
                     params![permit.checkpoint.as_str(), serde_json::to_vec(permit)?])?;
                 tx.commit()?;

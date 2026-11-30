@@ -8,7 +8,7 @@ use sandproof_api::PortError;
 use sandproof_protocol::{
     checkpoint::{Action, ForkSource, Outcome, host::ForkReadIntent},
     internal::NodeIdentity,
-    lifecycle::OperationKey,
+    lifecycle::{LifecycleAccessIdentity, OperationKey},
 };
 
 pub struct HistoricalHostReceipt {
@@ -59,8 +59,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             Err(PortError::Conflict) => (authority.checkpoint_reconciliation(operation)?, false),
             Err(error) => return Err(error),
         };
-        let claim = read_intent(&plan)?;
+        let claim;
         let work = if initial {
+            let destination = authority.historical_fork_destination(&plan, now)?;
+            claim = read_intent(&plan, destination)?;
             HistoricalHostWork::Prepare(&claim)
         } else {
             match authority
@@ -99,7 +101,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
     }
 }
 
-fn read_intent(plan: &CheckpointPlan) -> Result<ForkReadIntent, PortError> {
+fn read_intent(
+    plan: &CheckpointPlan,
+    destination: LifecycleAccessIdentity,
+) -> Result<ForkReadIntent, PortError> {
     let history = plan.historical.as_ref().ok_or(PortError::Invalid)?;
     let Action::Fork {
         source: ForkSource::Checkpoint { checkpoint },
@@ -109,6 +114,7 @@ fn read_intent(plan: &CheckpointPlan) -> Result<ForkReadIntent, PortError> {
         return Err(PortError::Invalid);
     };
     Ok(ForkReadIntent {
+        destination,
         reader: plan.operation.clone(),
         checkpoint: checkpoint.clone(),
         captured: history.captured.clone(),

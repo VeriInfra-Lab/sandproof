@@ -126,6 +126,86 @@ fn terminal_cut(
     (port, observed, Release(Some(proceed)))
 }
 
+#[test]
+fn pending_unload_accepts_public_destroy_and_releases_quota_only_on_cleaned() {
+    let engine = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(engine.address);
+    let authority = lifecycle_public::setup(&engine, &proxy);
+    let (app, host, clock) = application(&authority);
+    let (session, unload, original) = accept_unload(&app);
+    let quota = app.snapshot().unwrap().reserved(None, None);
+    assert_ne!(quota, Some(Resources::ZERO));
+    let replay = app.unload_lifecycle("8", &session, &unload).unwrap();
+    assert_eq!(replay.key, original.request.request.binding.key);
+    assert_eq!(
+        app.query_lifecycle("8", &session).unwrap().phase,
+        PublicSessionPhase::Unloading
+    );
+    assert_eq!(
+        app.query_lifecycle("8", &session).unwrap().unload_outcome,
+        Some(UnloadOutcome::Pending)
+    );
+    assert_eq!(app.snapshot().unwrap().reserved(None, None), quota);
+    assert_eq!(
+        app.resume_lifecycle(
+            "8",
+            &session,
+            &PublicResumeRequest {
+                window: unload.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: replay.accepted_version,
+            }
+        ),
+        Err(PortError::Conflict)
+    );
+
+    let destroy = PublicDestroyRequest {
+        window: unload.window,
+        sequence: 3.try_into().unwrap(),
+        expected_version: replay.accepted_version,
+    };
+    let accepted = app
+        .destroy_lifecycle("8", session.clone(), &destroy)
+        .unwrap();
+    assert_eq!(
+        app.destroy_lifecycle("8", session.clone(), &destroy),
+        Ok(accepted.clone())
+    );
+    assert_eq!(
+        app.query_lifecycle("8", &session).unwrap().phase,
+        PublicSessionPhase::Terminating
+    );
+    assert_eq!(app.snapshot().unwrap().reserved(None, None), quota);
+    assert_eq!(app.unload_lifecycle("8", &session, &unload), Ok(replay));
+
+    let [intent]: [AcceptedLifecycleIntent; 1] = app
+        .snapshot()
+        .unwrap()
+        .pending_lifecycle()
+        .try_into()
+        .unwrap();
+    assert_eq!(intent.request.binding.key, accepted.key);
+    let port = TerminalHost {
+        host,
+        result: TerminalLifecycleObservation {
+            request: intent,
+            status: TerminalStatus::Cleaned,
+        },
+        calls: Arc::new(Mutex::new(Vec::new())),
+        cut: Mutex::new(None),
+    };
+    let app = application_with_host(&authority, port, clock);
+    app.reconcile_once().unwrap();
+    let cleaned = app.query_lifecycle("8", &session).unwrap();
+    assert_eq!(cleaned.phase, PublicSessionPhase::Cleaned);
+    assert_eq!(cleaned.operation, accepted.key);
+    assert!(cleaned.unload_outcome.is_none());
+    assert_eq!(
+        app.snapshot().unwrap().reserved(None, None),
+        Some(Resources::ZERO)
+    );
+}
+
 fn terminal_redis_reply_loss(boundary: Boundary) {
     let engine = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(engine.address);

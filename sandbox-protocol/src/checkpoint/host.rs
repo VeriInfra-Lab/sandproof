@@ -117,6 +117,7 @@ pub struct IsolatedSaveValidation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForkReadIntent {
+    pub destination: crate::lifecycle::LifecycleAccessIdentity,
     pub reader: OperationKey,
     pub checkpoint: CheckpointId,
     pub captured: super::TargetExecution,

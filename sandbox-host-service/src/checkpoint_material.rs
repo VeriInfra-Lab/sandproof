@@ -229,6 +229,7 @@ pub fn historical_fork_reader_work(
 ) -> Result<CheckpointMaterialWork, JournalError> {
     Ok(CheckpointMaterialWork {
         operation: claim.reader.clone(),
+        destination: Some(claim.destination.clone()),
         node: claim.node.clone(),
         material: CheckpointMaterialBinding {
             checkpoint: claim.checkpoint.as_str().try_into()?,

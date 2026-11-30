@@ -858,6 +858,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         },
         template_revision: plan.template_revision,
         scope: plan.scope,
+        destination: parent.clone(),
     };
     let mut bad = read.clone();
     bad.captured.incarnation = bad.captured.incarnation.checked_next().unwrap();

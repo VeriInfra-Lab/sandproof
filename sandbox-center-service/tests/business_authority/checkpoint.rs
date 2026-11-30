@@ -1249,6 +1249,7 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         .unwrap();
 
     let reader = CheckpointMaterialWork {
+        destination: None,
         operation: OperationKey {
             sequence: 2.try_into().unwrap(),
             ..operation.clone()

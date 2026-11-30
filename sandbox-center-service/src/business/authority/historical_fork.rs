@@ -26,7 +26,7 @@ use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{Acceptance, Action, Failure, ForkSource, Request, TargetExecution, TargetId},
     internal::NodeIdentity,
-    lifecycle::{ContentDigest, CreateParameters, LifecycleOperation},
+    lifecycle::{ContentDigest, CreateParameters, LifecycleAccessIdentity, LifecycleOperation},
 };
 
 /// Only a protected provisioner supplies the VM shape, template and trust
@@ -53,6 +53,27 @@ pub enum HistoricalForkObservation {
 }
 
 impl SharedBusinessAuthority {
+    pub(crate) fn historical_fork_destination(
+        &self,
+        plan: &CheckpointPlan,
+        now_ms: u64,
+    ) -> Result<LifecycleAccessIdentity, PortError> {
+        let history = plan.historical.as_ref().ok_or(PortError::Invalid)?;
+        let batch = history.batch.batch_identity();
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let record = current
+            .center
+            .lifecycle_session(&plan.operation.owner, &batch.parent)
+            .ok_or(PortError::NotFound)?;
+        let destination =
+            crate::projection::route_for_record(&current.center, record, now_ms)?.identity;
+        if destination.node != plan.host || destination.incarnation != batch.incarnation {
+            return Err(PortError::Conflict);
+        }
+        Ok(destination)
+    }
+
     /// Accept a historical fork and persist B's read hold, N original relay
     /// reservations and (if offline) the original lifecycle Create atomically.
     ///

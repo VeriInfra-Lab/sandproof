@@ -134,6 +134,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
+            if let Some(destination) = &work.destination {
+                journal
+                    .require_checkpoint_reader_destination(
+                        destination,
+                        context,
+                        self.clock.now_ms()?,
+                    )
+                    .map_err(map_journal)?;
+            }
             journal
                 .with_checkpoint_reader(root, work, transfer)
                 .map_err(map_journal)
