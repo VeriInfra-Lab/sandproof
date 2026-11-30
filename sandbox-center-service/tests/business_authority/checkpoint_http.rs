@@ -64,6 +64,19 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     conflicting["protocol_version"] = (input.protocol_version + 1).into();
     let rejected = send_public(&router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
     assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    conflicting["sequence"] = 2.into();
+    let unsupported =
+        send_public(&router, "POST", submit_path, OWNER_KEY, Some(&conflicting)).await;
+    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+    let missing = send_public(
+        &router,
+        "GET",
+        "/sandproof/lifecycle/operations/1/2",
+        OWNER_KEY,
+        None,
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     let host = host::Host::new();
     assert_eq!(
