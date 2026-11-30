@@ -1,0 +1,95 @@
+#[test]
+fn proof_record_plan_prepare_journal() {
+    let dir = std::path::PathBuf::from(std::env::var_os("SANDPROOF_RECORD_PLAN_DB").unwrap());
+    let path = dir.join("journal");
+    let (mut journal, resume) = material_quota::resumed_with_scene_budget(&path);
+    let failed = material_quota::next_unload(&resume, 2);
+    let _previous = material_quota::continue_explicit_no_request(&mut journal, &failed);
+    let request = material_quota::next_unload(&failed, 3);
+    journal
+        .record_lifecycle_intent(&request, &v3::context(), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    std::fs::write(
+        dir.join("request.json"),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn proof_record_plan_read_recovered_pause_question() {
+    let dir = std::path::PathBuf::from(std::env::var_os("SANDPROOF_RECORD_PLAN_DB").unwrap());
+    let path = dir.join("journal");
+    let request =
+        serde_json::from_slice(&std::fs::read(dir.join("request.json")).unwrap()).unwrap();
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    let active = journal.active_host_epoch.clone();
+    let tx = super::super::WorldTransaction::begin(
+        &mut journal.journal.connection,
+        &journal.committed_world,
+    )
+    .unwrap();
+    let world = tx.world();
+    let inbox = super::super::codec::load(&tx).unwrap().unwrap();
+    let sources = codec::load(&tx).unwrap().unwrap();
+    let (s, e) = inbox.find(&request).unwrap().unwrap();
+    let state = inbox.state(s, e);
+    assert!(
+        state.current
+            && !state.terminal
+            && inbox.sessions[s].entries[e].unload_resolution.is_none()
+    );
+    let local = state.local.unwrap();
+    assert_eq!(active, inbox.host_epoch_observation);
+    assert!(active.is_some());
+    let origin = &inbox.sessions[s].current_execution_origin().unwrap().intent;
+    let view = super::super::readiness::snapshot::base_snapshot(
+        &tx,
+        &journal.namespace,
+        &world,
+        origin,
+        &inbox.config.context(),
+    )
+    .unwrap()
+    .view;
+    let native = view.native.unwrap();
+    assert!(!native.has_completed_original_execution(local));
+    assert_ne!(native.current_operation.unwrap().id, local.operation);
+
+    let pause = native.current_operation.unwrap().id;
+    let mut selected = sources.clone();
+    selected
+        .records
+        .retain(|r| r.source_sandbox() == local.sandbox && r.capture_operation() == Some(pause));
+    assert_eq!(selected.records.len(), 1);
+    assert_ne!(pause, local.operation);
+    let recovered = full::continued_identity(&world, local, &native).unwrap();
+    let row = &selected.records[0];
+    let plan = world.operation_plan(recovered.key).unwrap();
+    let saved = plan.capture.unwrap().original_continuation().unwrap();
+    assert_eq!(row.work.anchor.local, local);
+    assert_eq!(row.capture_operation(), Some(recovered.key.operation));
+    assert_eq!(saved.vm, recovered.vm);
+    assert_eq!(plan.generation, recovered.generation);
+    assert_eq!(plan.epoch, recovered.epoch);
+    let answer =
+        full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native);
+    assert_eq!(
+        answer
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|v| v.0.identity()),
+        Some(recovered),
+        "the question must retain the recovered Pause operation and plan"
+    );
+    let question = answer.unwrap().unwrap().0;
+    let sandbox = world.sandbox_record(recovered.key.sandbox).unwrap();
+    assert_eq!(question.full(), row.full_capture().unwrap());
+    assert_eq!(question.source(), row.work.requirement());
+    assert_eq!(question.end_receipt(), saved.end_receipt);
+    assert_eq!(question.network_policy(), &sandbox.policy);
+    assert_eq!(question.file_policy(), sandbox.file_policy);
+}
