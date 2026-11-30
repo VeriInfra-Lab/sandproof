@@ -9,11 +9,21 @@ use sandproof_controller_service::{
     },
 };
 use sandproof_host_service::checkpoint_material::restore::{
-    RegisteredRestorePlan, RestoreGuestObservation, RestoreGuestProcess, RestoreQualifiedRoute,
+    RegisteredRestorePlan, RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess,
+    RestoreGuestTransport, RestoreQualifiedRoute,
+};
+use sandproof_internal::{
+    ReceiveError,
+    checkpoint_restore::{
+        RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt, RestorePhaseStatus,
+        RestorePreparationCall,
+    },
 };
 use sandproof_node::{
     NativeBranchControl, NodeHost,
-    branch_recovery::{RecoveryAction, RecoveryProgress},
+    branch_recovery::{
+        ActionOutcome, RecoveryAction, RecoveryProgress, RecoveryReceipt, Selection,
+    },
 };
 use sandproof_protocol::{
     checkpoint::{TargetId, restore::RestorePreparationReceipt},
@@ -24,11 +34,93 @@ use std::path::PathBuf;
 impl RegisteredHost {
     pub(super) async fn receive_checkpoint_restore(
         &self,
-        call: sandproof_internal::checkpoint_restore::RestorePreparationCall,
+        call: RestorePreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
+        let (root, original, progress) = self.registered_restore_plan(&call, &context).await?;
+        Box::pin(self.drive_restore_preparation(context, root, original, progress, call.action)).await
+    }
+
+    async fn drive_restore_preparation(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        original: RegisteredRestorePlan,
+        progress: RecoveryProgress,
+        requested: sandproof_internal::checkpoint_restore::RestorePreparationAction,
+    ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
+        use sandproof_internal::checkpoint_restore::RestorePreparationAction;
+        let prior = self
+            .checkpoint_preparation(
+                context.clone(),
+                root.clone(),
+                original.preparation().clone(),
+                CheckpointPreparationAction::Read,
+                |_, _, _| Err(JournalError::UnresolvedAction),
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        if requested == RestorePreparationAction::Read
+            || matches!(prior, CheckpointPreparationStatus::Prepared(_))
+        {
+            return original.receipt(prior).map_err(|_| ReceiveError::Conflict);
+        }
+        let action = match (requested, prior) {
+            (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => {
+                CheckpointPreparationAction::Prepare
+            }
+            (_, CheckpointPreparationStatus::Unknown(_)) => CheckpointPreparationAction::Observe,
+            _ => return Ok(None),
+        };
+        let source = self
+            .checkpoint_restore_source(context.clone(), root.clone(), original.clone())
+            .await
+            .map_err(restore_receive_error)?
+            .ok_or(ReceiveError::Unavailable)?;
+        let close = confirmed_position(progress, RecoveryAction::VerifyAndReserve)?;
+        let initial = action == CheckpointPreparationAction::Prepare;
+        if initial {
+            self.checkpoint_restore_close_ingress(
+                context.clone(),
+                root.clone(),
+                original.clone(),
+                close.clone(),
+                source,
+                false,
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        }
+        // Observations never establish the first fence or send Freeze. The
+        // drained ingress guard independently checks the exact durable host
+        // reservation, gate, and relay census on both paths.
+        let freeze = confirmed_position(close, RecoveryAction::CloseRoutes)?;
+        let frozen = self
+            .checkpoint_restore_effect(
+                context.clone(),
+                root.clone(),
+                original.clone(),
+                freeze.clone(),
+                source,
+                !initial,
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        if !frozen.is_some_and(|evidence| evidence.effect == RestoreGuestEffect::SourceFrozen) {
+            return Err(ReceiveError::Unavailable);
+        }
+        let prepare = confirmed_position(freeze, RecoveryAction::DrainAndFreezeSource)?;
+        self.checkpoint_restore_prepare(context, root, original, prepare, action)
+            .await
+            .map_err(restore_receive_error)
+    }
+
+    async fn registered_restore_plan(
+        &self,
+        call: &RestorePreparationCall,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<(PathBuf, RegisteredRestorePlan, RecoveryProgress), ReceiveError> {
         use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
-        use sandproof_internal::ReceiveError;
         use sandproof_node::branch_recovery::RecoveryPlan;
         use sandproof_protocol::checkpoint::Action;
         use std::num::NonZeroU64;
@@ -104,84 +196,82 @@ impl RegisteredHost {
             },
         )
         .map_err(|_| ReceiveError::Conflict)?;
-        Box::pin(self.drive_restore_preparation(context, root, original, &progress, call.action))
-            .await
+        Ok((root, original, progress))
     }
 
-    async fn drive_restore_preparation(
+    pub(super) async fn receive_checkpoint_restore_phase(
         &self,
+        call: RestorePhaseCall,
         context: AuthenticatedCenterContext,
-        root: PathBuf,
-        original: RegisteredRestorePlan,
-        progress: &RecoveryProgress,
-        requested: sandproof_internal::checkpoint_restore::RestorePreparationAction,
-    ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
-        use sandproof_host_service::checkpoint_material::restore::RestoreGuestEffect;
-        use sandproof_internal::{ReceiveError, checkpoint_restore::RestorePreparationAction};
+    ) -> Result<Option<RestorePhaseReceipt>, ReceiveError> {
+        use sandproof_internal::checkpoint_restore::RestorePreparationAction;
 
-        let prior = self
-            .checkpoint_preparation(
-                context.clone(),
-                root.clone(),
-                original.preparation().clone(),
-                CheckpointPreparationAction::Read,
-                |_, _, _| Err(JournalError::UnresolvedAction),
-            )
-            .await
-            .map_err(restore_receive_error)?;
-        if requested == RestorePreparationAction::Read
-            || matches!(prior, CheckpointPreparationStatus::Prepared(_))
-        {
-            return original.receipt(prior).map_err(|_| ReceiveError::Conflict);
-        }
-        let action = match (requested, prior) {
-            (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => {
-                CheckpointPreparationAction::Prepare
-            }
-            (_, CheckpointPreparationStatus::Unknown(_)) => CheckpointPreparationAction::Observe,
-            _ => return Ok(None),
+        let original_call = RestorePreparationCall {
+            dispatch: call.dispatch.clone(),
+            action: RestorePreparationAction::Read,
         };
-        let source = self
-            .checkpoint_restore_source(context.clone(), root.clone(), original.clone())
-            .await
-            .map_err(restore_receive_error)?
-            .ok_or(ReceiveError::Unavailable)?;
-        let close = confirmed_position(progress, RecoveryAction::VerifyAndReserve)?;
-        let initial = action == CheckpointPreparationAction::Prepare;
-        if initial {
-            self.checkpoint_restore_close_ingress(
-                context.clone(),
-                root.clone(),
-                original.clone(),
-                close.clone(),
-                source,
-                false,
+        let (root, original, progress) = self
+            .registered_restore_plan(&original_call, &context)
+            .await?;
+        let progress = selected_position(progress)?;
+        let prepared = call.action.prepared();
+        let port = match call.action {
+            RestorePhaseAction::ActivateSelected { port, .. } => {
+                Some(BranchRelayPort::new(port.get()).ok_or(ReceiveError::Conflict)?)
+            }
+            _ => None,
+        };
+        let action = call.action;
+        let result = self
+            .restore_control(
+                context,
+                root,
+                original,
+                CheckpointRestoreIngress::SelectedSdk { prepared, port },
+                move |plan, mut guest, _, assignment, _| {
+                    let Some(assignment) = assignment else {
+                        return Ok(None);
+                    };
+                    match action {
+                        RestorePhaseAction::RetireSource {
+                            port,
+                            activation,
+                            observe_only,
+                            ..
+                        } => {
+                            if port != assignment.port().nonzero() {
+                                return Err(JournalError::Conflict);
+                            }
+                            retire_registered_source(
+                                plan.guest(),
+                                progress,
+                                assignment,
+                                prepared,
+                                activation,
+                                observe_only,
+                                &mut guest,
+                            )
+                        }
+                        RestorePhaseAction::ActivateSelected { .. }
+                        | RestorePhaseAction::ObserveSelected { .. } => {
+                            observe_registered_selection(
+                                plan.guest(),
+                                progress,
+                                assignment,
+                                prepared,
+                                matches!(action, RestorePhaseAction::ActivateSelected { .. }),
+                                &mut guest,
+                            )
+                        }
+                    }
+                },
             )
             .await
             .map_err(restore_receive_error)?;
-        }
-        // Observations never establish the first fence or send Freeze. The
-        // drained ingress guard independently checks the exact durable host
-        // reservation, gate, and relay census on both paths.
-        let freeze = confirmed_position(&close, RecoveryAction::CloseRoutes)?;
-        let frozen = self
-            .checkpoint_restore_effect(
-                context.clone(),
-                root.clone(),
-                original.clone(),
-                freeze.clone(),
-                source,
-                !initial,
-            )
-            .await
-            .map_err(restore_receive_error)?;
-        if !frozen.is_some_and(|evidence| evidence.effect == RestoreGuestEffect::SourceFrozen) {
-            return Err(ReceiveError::Unavailable);
-        }
-        let prepare = confirmed_position(&freeze, RecoveryAction::DrainAndFreezeSource)?;
-        self.checkpoint_restore_prepare(context, root, original, prepare, action)
-            .await
-            .map_err(restore_receive_error)
+        Ok(result.map(|status| RestorePhaseReceipt {
+            dispatch: call.dispatch,
+            status,
+        }))
     }
 }
 
@@ -197,17 +287,145 @@ fn restore_receive_error(error: ApplicationError) -> sandproof_internal::Receive
 }
 
 fn confirmed_position(
-    progress: &RecoveryProgress,
+    progress: RecoveryProgress,
     action: RecoveryAction,
 ) -> Result<RecoveryProgress, sandproof_internal::ReceiveError> {
-    use sandproof_node::branch_recovery::{ActionOutcome, RecoveryReceipt};
+    recovery_position(progress, action, ActionOutcome::Confirmed)
+        .map_err(|_| ReceiveError::Conflict)
+}
+
+fn recovery_position(
+    progress: RecoveryProgress,
+    action: RecoveryAction,
+    outcome: ActionOutcome,
+) -> Result<RecoveryProgress, JournalError> {
     progress
         .with_receipt(&RecoveryReceipt {
             expected: progress.clone(),
             action,
-            outcome: ActionOutcome::Confirmed,
+            outcome,
         })
-        .map_err(|_| sandproof_internal::ReceiveError::Conflict)
+        .map_err(|_| JournalError::Conflict)
+}
+
+fn selected_position(mut progress: RecoveryProgress) -> Result<RecoveryProgress, ReceiveError> {
+    // The receiver rechecks both the exact durable Prepared row and the
+    // original drained native gate before consuming this confirmed choice.
+    for action in [
+        RecoveryAction::VerifyAndReserve,
+        RecoveryAction::CloseRoutes,
+        RecoveryAction::DrainAndFreezeSource,
+        RecoveryAction::PrepareCandidate,
+    ] {
+        progress = confirmed_position(progress, action)?;
+    }
+    let progress = recovery_position(
+        progress,
+        RecoveryAction::ResolveSelection {
+            prefer: Selection::Candidate,
+        },
+        ActionOutcome::Decided(Selection::Candidate),
+    )
+    .map_err(|_| ReceiveError::Conflict)?;
+    confirmed_position(progress, RecoveryAction::FenceSource)
+}
+
+fn observe_registered_selection(
+    plan: &sandproof_host_service::checkpoint_material::restore::RestoreGuestPlan,
+    progress: RecoveryProgress,
+    assignment: &RestoreSdkAssignment,
+    prepared: ContentDigest,
+    apply: bool,
+    guest: &mut impl RestoreGuestTransport,
+) -> Result<Option<RestorePhaseStatus>, JournalError> {
+    let Some(source) = plan.observe_source(guest)? else {
+        return Ok(None);
+    };
+    let mut active = plan.drive_registered_effect(
+        &progress,
+        source,
+        Some(prepared),
+        Some(assignment),
+        true,
+        guest,
+    )?;
+    if active.is_none() && apply {
+        active = plan.drive_registered_effect(
+            &progress,
+            source,
+            Some(prepared),
+            Some(assignment),
+            false,
+            guest,
+        )?;
+    }
+    let Some(RestoreGuestObservation {
+        effect: RestoreGuestEffect::CandidateActive(candidate),
+        ..
+    }) = active
+    else {
+        return Ok(None);
+    };
+    let ready = recovery_position(
+        progress,
+        RecoveryAction::ActivateCandidate,
+        ActionOutcome::Confirmed,
+    )?;
+    let Some(route) = plan.observe_ready_route(&ready, candidate, guest)? else {
+        return Ok(None);
+    };
+    if route.port != assignment.port().nonzero() {
+        return Err(JournalError::InvalidHostEvidence);
+    }
+    Ok(Some(RestorePhaseStatus::CandidateReady {
+        prepared,
+        port: route.port,
+        activation: route.evidence,
+    }))
+}
+
+fn retire_registered_source(
+    plan: &sandproof_host_service::checkpoint_material::restore::RestoreGuestPlan,
+    progress: RecoveryProgress,
+    assignment: &RestoreSdkAssignment,
+    prepared: ContentDigest,
+    activation: ContentDigest,
+    observe_only: bool,
+    guest: &mut impl RestoreGuestTransport,
+) -> Result<Option<RestorePhaseStatus>, JournalError> {
+    let Some((source, candidate)) = plan.observe_retirement_pair(prepared, guest)? else {
+        return Ok(None);
+    };
+    let ready = recovery_position(
+        progress,
+        RecoveryAction::ActivateCandidate,
+        ActionOutcome::Confirmed,
+    )?;
+    let Some(route) = plan.observe_ready_route(&ready, candidate, guest)? else {
+        return Ok(None);
+    };
+    if route.port != assignment.port().nonzero() || route.evidence != activation {
+        return Err(JournalError::ConflictingReceipt);
+    }
+    let published = recovery_position(
+        ready.clone(),
+        RecoveryAction::PublishCandidate,
+        ActionOutcome::Confirmed,
+    )?;
+    let retired =
+        plan.retire_registered_source(&published, source, prepared, observe_only, guest)?;
+    let Some(evidence) = retired else {
+        return Ok(None);
+    };
+    if plan.observe_ready_route(&ready, candidate, guest)?.as_ref() != Some(&route) {
+        return Ok(None);
+    }
+    Ok(Some(RestorePhaseStatus::SourceRetired {
+        prepared,
+        port: route.port,
+        activation,
+        evidence,
+    }))
 }
 
 impl RegisteredHost {
@@ -324,37 +542,21 @@ impl RegisteredHost {
         observe_only: bool,
     ) -> Result<Option<RestoreGuestObservation>, ApplicationError> {
         let ingress = match progress.next_action() {
-            Some(RecoveryAction::ActivateCandidate) if !observe_only => {
-                return Err(ApplicationError::Conflict);
-            }
-            Some(RecoveryAction::ActivateCandidate | RecoveryAction::RetireSource) => {
-                CheckpointRestoreIngress::SelectedSdk(None)
-            }
+            Some(RecoveryAction::DrainAndFreezeSource) => CheckpointRestoreIngress::Drained,
             Some(RecoveryAction::ContinueSource) => CheckpointRestoreIngress::KeepSource,
-            _ => CheckpointRestoreIngress::Drained,
+            _ => return Err(ApplicationError::Conflict),
         };
         self.restore_control(
             context,
             root,
             original,
             ingress,
-            move |plan, mut guest, local, assignment, _| {
-                let prepared = if matches!(
-                    progress.next_action(),
-                    Some(RecoveryAction::ActivateCandidate | RecoveryAction::RetireSource)
-                ) {
-                    if assignment.is_none() {
-                        return Ok(None);
-                    }
-                    Some(prepared_digest(local)?)
-                } else {
-                    None
-                };
+            move |plan, mut guest, _, _, _| {
                 plan.guest().drive_registered_effect(
                     &progress,
                     source,
-                    prepared,
-                    assignment,
+                    None,
+                    None,
                     observe_only,
                     &mut guest,
                 )
@@ -363,47 +565,8 @@ impl RegisteredHost {
         .await
     }
 
-    /// Install the SDK route owned by the already confirmed Redis selection.
-    /// The supplied port is the original protected allocation and must come
-    /// from the Restore-only range assigned by the product caller.
-    #[expect(dead_code, reason = "called by the dedicated restore selection driver")]
-    pub(crate) async fn checkpoint_restore_activate_selected(
-        &self,
-        context: AuthenticatedCenterContext,
-        root: PathBuf,
-        original: RegisteredRestorePlan,
-        progress: RecoveryProgress,
-        source: RestoreGuestProcess,
-        port: BranchRelayPort,
-    ) -> Result<Option<RestoreGuestObservation>, ApplicationError> {
-        if original.guest().recovery_plan() != progress.plan()
-            || progress.next_action() != Some(RecoveryAction::ActivateCandidate)
-        {
-            return Err(ApplicationError::Conflict);
-        }
-        self.restore_control(
-            context,
-            root,
-            original,
-            CheckpointRestoreIngress::SelectedSdk(Some(port)),
-            move |plan, mut guest, local, assignment, _| {
-                plan.guest().drive_registered_effect(
-                    &progress,
-                    source,
-                    Some(prepared_digest(local)?),
-                    assignment,
-                    false,
-                    &mut guest,
-                )
-            },
-        )
-        .await
-    }
-
-    /// Verify the selected worker and exact application endpoint after the
-    /// center's confirmed decision. A qualified C reopens only its own native
-    /// ingress. B qualification keeps C fenced; it grants no public route.
-    #[expect(dead_code, reason = "called by the dedicated restore phase driver")]
+    /// Reopen C only after the confirmed KeepSource decision and exact listener proof.
+    #[expect(dead_code, reason = "called by the KeepSource phase driver")]
     pub(crate) async fn checkpoint_restore_route_qualification(
         &self,
         context: AuthenticatedCenterContext,
@@ -412,68 +575,35 @@ impl RegisteredHost {
         active: RecoveryProgress,
         source: RestoreGuestProcess,
     ) -> Result<Option<RestoreQualifiedRoute>, ApplicationError> {
-        let (action, selection_effect) = match active.next_action() {
-            Some(action @ RecoveryAction::ContinueSource) => (action, false),
-            Some(action @ RecoveryAction::ActivateCandidate) => (action, true),
-            _ => return Err(ApplicationError::Conflict),
-        };
-        let ingress = if selection_effect {
-            CheckpointRestoreIngress::SelectedSdk(None)
-        } else {
-            CheckpointRestoreIngress::ReopenSource
-        };
+        if active.next_action() != Some(RecoveryAction::ContinueSource) {
+            return Err(ApplicationError::Conflict);
+        }
         self.restore_control(
             context,
             root,
             original,
-            ingress,
-            move |plan, mut guest, local, assignment, source_port| {
-                use sandproof_host_service::checkpoint_material::restore::RestoreGuestEffect;
-                use sandproof_node::branch_recovery::{ActionOutcome, RecoveryReceipt};
-
-                if selection_effect && assignment.is_none() {
-                    return Ok(None);
+            CheckpointRestoreIngress::ReopenSource,
+            move |plan, mut guest, _, _, source_port| {
+                let effect = plan
+                    .guest()
+                    .drive_registered_effect(&active, source, None, None, true, &mut guest)?;
+                if !effect.is_some_and(|value| value.effect == RestoreGuestEffect::SourceContinuing)
+                {
+                    return Err(JournalError::UnresolvedAction);
                 }
-                let prepared = selection_effect
-                    .then(|| prepared_digest(local))
-                    .transpose()?;
-                let Some(effect) = plan.guest().drive_registered_effect(
-                    &active, source, prepared, assignment, true, &mut guest,
-                )?
-                else {
-                    return if selection_effect {
-                        Ok(None)
-                    } else {
-                        Err(JournalError::UnresolvedAction)
-                    };
-                };
-                let process = match effect.effect {
-                    RestoreGuestEffect::SourceContinuing => source,
-                    RestoreGuestEffect::CandidateActive(candidate) => candidate,
-                    _ => return Err(JournalError::InvalidHostEvidence),
-                };
-                let ready = active
-                    .with_receipt(&RecoveryReceipt {
-                        expected: active.clone(),
-                        action,
-                        outcome: ActionOutcome::Confirmed,
-                    })
-                    .map_err(|_| JournalError::Conflict)?;
+                let ready = recovery_position(
+                    active,
+                    RecoveryAction::ContinueSource,
+                    ActionOutcome::Confirmed,
+                )?;
                 let route = plan
                     .guest()
-                    .observe_ready_route(&ready, process, &mut guest)?;
-                if let (Some(route), Some(assignment)) = (&route, assignment)
-                    && route.port != assignment.port().nonzero()
-                {
+                    .observe_ready_route(&ready, source, &mut guest)?
+                    .ok_or(JournalError::UnresolvedAction)?;
+                if source_port.is_some_and(|port| route.port != port.nonzero()) {
                     return Err(JournalError::InvalidHostEvidence);
                 }
-                if !selection_effect {
-                    let route = route.as_ref().ok_or(JournalError::UnresolvedAction)?;
-                    if source_port.is_some_and(|port| route.port != port.nonzero()) {
-                        return Err(JournalError::InvalidHostEvidence);
-                    }
-                }
-                Ok(route)
+                Ok(Some(route))
             },
         )
         .await
@@ -519,14 +649,4 @@ impl RegisteredHost {
             )
             .await
     }
-}
-
-fn prepared_digest(local: CheckpointPreparationStatus) -> Result<ContentDigest, JournalError> {
-    let CheckpointPreparationStatus::Prepared(evidence) = local else {
-        return Err(JournalError::UnresolvedAction);
-    };
-    let [digest] = evidence.as_slice() else {
-        return Err(JournalError::InvalidHostEvidence);
-    };
-    Ok(*digest)
 }

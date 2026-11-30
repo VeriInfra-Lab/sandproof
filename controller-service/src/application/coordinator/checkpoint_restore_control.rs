@@ -35,7 +35,10 @@ pub enum CheckpointRestoreIngress<B> {
     KeepSource,
     /// Read the original assignment. Only the confirmed original activation
     /// receives a protected planned port and can create an assignment.
-    SelectedSdk(Option<BranchRelayPort>),
+    SelectedSdk {
+        prepared: ContentDigest,
+        port: Option<BranchRelayPort>,
+    },
     /// Reopen only C after the trusted caller confirms KeepSource and the
     /// callback proves the original application listener is restored.
     ReopenSource,
@@ -112,7 +115,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)?;
         let driver = connect(&inner.host, &carrier, &process)?;
         let selected_sdk = match &ingress {
-            CheckpointRestoreIngress::SelectedSdk(port) => Some(*port),
+            CheckpointRestoreIngress::SelectedSdk { prepared, port } => Some((*prepared, *port)),
             _ => None,
         };
         let reopen_source = matches!(ingress, CheckpointRestoreIngress::ReopenSource);
@@ -175,10 +178,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
         {
             return Err(ApplicationError::Conflict);
         }
-        let assignment = if let Some(port) = selected_sdk {
-            if !matches!(&prior, CheckpointPreparationStatus::Prepared(digests) if digests.len() == 1)
-            {
-                return Err(ApplicationError::OutcomeUnknown);
+        let assignment = if let Some((prepared, port)) = selected_sdk {
+            match &prior {
+                CheckpointPreparationStatus::Prepared(digests)
+                    if digests.as_slice() == [prepared] => {}
+                CheckpointPreparationStatus::Prepared(_) => return Err(ApplicationError::Conflict),
+                _ => return Err(ApplicationError::OutcomeUnknown),
             }
             let assignment = inner
                 .journal

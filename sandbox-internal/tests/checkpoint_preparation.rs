@@ -12,7 +12,10 @@ use sandproof_internal::{
         GuestTarget, GuestTargetKind, PreparationAction, PreparationCall, PreparationCandidate,
         PreparationKind, PreparationPlan, PreparationReply, PreparationStatus,
     },
-    checkpoint_restore::{RestorePreparationAction, RestorePreparationCall},
+    checkpoint_restore::{
+        RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt, RestorePhaseStatus,
+        RestorePreparationAction, RestorePreparationCall,
+    },
     checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement},
     diagnostic::RejectTemplateCache,
     lifecycle::CenterPeerRegistration,
@@ -225,6 +228,8 @@ struct State {
     observed: u8,
     saved: u8,
     restored: u8,
+    selected: Option<RestorePhaseCall>,
+    source_retired: bool,
     forked: u8,
     retirement: Option<CheckpointMaterialRetirement>,
 }
@@ -255,6 +260,67 @@ impl LifecycleReceiver for Receiver {
             status: RestorePreparationStatus::Prepared {
                 prepared: digest(12),
             },
+        }))
+    }
+
+    async fn checkpoint_restore_phase(
+        &self,
+        call: RestorePhaseCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<RestorePhaseReceipt>, ReceiveError> {
+        assert_eq!(
+            context,
+            AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
+        );
+        let mut state = self.0.lock().unwrap();
+        let prepared = call.action.prepared();
+        let Some(original) = &state.selected else {
+            if !matches!(call.action, RestorePhaseAction::ActivateSelected { .. }) {
+                return Ok(None);
+            }
+            state.selected = Some(call);
+            return Err(ReceiveError::Unavailable);
+        };
+        let RestorePhaseAction::ActivateSelected { port, .. } = original.action else {
+            unreachable!()
+        };
+        if original.dispatch != call.dispatch || prepared != original.action.prepared() {
+            return Err(ReceiveError::Conflict);
+        }
+        let activation = digest(61);
+        let status = match call.action {
+            RestorePhaseAction::RetireSource {
+                port: expected,
+                activation: accepted,
+                observe_only,
+                ..
+            } => {
+                if expected != port || accepted != activation {
+                    return Err(ReceiveError::Conflict);
+                }
+                if !state.source_retired {
+                    if observe_only {
+                        return Ok(None);
+                    }
+                    state.source_retired = true;
+                    return Err(ReceiveError::Unavailable);
+                }
+                RestorePhaseStatus::SourceRetired {
+                    prepared,
+                    port,
+                    activation,
+                    evidence: digest(62),
+                }
+            }
+            _ => RestorePhaseStatus::CandidateReady {
+                prepared,
+                port,
+                activation,
+            },
+        };
+        Ok(Some(RestorePhaseReceipt {
+            dispatch: call.dispatch,
+            status,
         }))
     }
 
@@ -464,6 +530,15 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     assert_eq!(state.lock().unwrap().applied, 0);
     assert_eq!(state.lock().unwrap().saved, 0);
     assert!(foreign.checkpoint_restore(&restore).await.is_err());
+    let selected = RestorePhaseCall {
+        dispatch: restore.dispatch.clone(),
+        action: RestorePhaseAction::ActivateSelected {
+            prepared: digest(12),
+            port: 31_099.try_into().unwrap(),
+        },
+    };
+    assert!(foreign.checkpoint_restore_phase(&selected).await.is_err());
+    assert!(state.lock().unwrap().selected.is_none());
     assert!(foreign.historical_prepare(&fork).await.is_err());
     {
         let state = state.lock().unwrap();
@@ -559,6 +634,7 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
         );
     }
     assert_retirement_replays(&client, &retirement).await;
+    assert_restore_phase_replays(&client, &selected).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -580,4 +656,92 @@ async fn assert_retirement_replays(client: &InternalClient, permit: &CheckpointM
     let receipt = client.checkpoint_retirement(permit).await.unwrap().unwrap();
     assert_eq!(&receipt.retirement, permit);
     assert_eq!(receipt.released_bytes, 1024);
+}
+
+async fn assert_restore_phase_replays(client: &InternalClient, selected: &RestorePhaseCall) {
+    let prepared = selected.action.prepared();
+    let port = 31_099.try_into().unwrap();
+    let mut observe = selected.clone();
+    observe.action = RestorePhaseAction::ObserveSelected { prepared };
+    assert!(
+        client
+            .checkpoint_restore_phase(&observe)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut wrong_node = selected.clone();
+    wrong_node.dispatch.carrier.node.node_id = "host-b".try_into().unwrap();
+    assert!(matches!(
+        client.checkpoint_restore_phase(&wrong_node).await,
+        Err(TransportError::Rejected)
+    ));
+    assert!(client.checkpoint_restore_phase(selected).await.is_err());
+    let ready = client
+        .checkpoint_restore_phase(&observe)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.dispatch, selected.dispatch);
+    assert_eq!(
+        ready.status,
+        RestorePhaseStatus::CandidateReady {
+            prepared,
+            port,
+            activation: digest(61)
+        }
+    );
+
+    let mut changed = observe.clone();
+    changed.dispatch.original_prepare = digest(97);
+    assert!(matches!(
+        client.checkpoint_restore_phase(&changed).await,
+        Err(TransportError::Rejected)
+    ));
+    let mut wrong_port = selected.clone();
+    wrong_port.action = RestorePhaseAction::ActivateSelected {
+        prepared,
+        port: 31_098.try_into().unwrap(),
+    };
+    assert!(client.checkpoint_restore_phase(&wrong_port).await.is_err());
+
+    let mut retire = observe.clone();
+    retire.action = RestorePhaseAction::RetireSource {
+        prepared,
+        port,
+        activation: digest(99),
+        observe_only: false,
+    };
+    assert!(matches!(
+        client.checkpoint_restore_phase(&retire).await,
+        Err(TransportError::Rejected)
+    ));
+    retire.action = RestorePhaseAction::RetireSource {
+        prepared,
+        port,
+        activation: digest(61),
+        observe_only: false,
+    };
+    assert!(client.checkpoint_restore_phase(&retire).await.is_err());
+    retire.action = RestorePhaseAction::RetireSource {
+        prepared,
+        port,
+        activation: digest(61),
+        observe_only: true,
+    };
+    let exited = client
+        .checkpoint_restore_phase(&retire)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exited.dispatch, selected.dispatch);
+    assert_eq!(
+        exited.status,
+        RestorePhaseStatus::SourceRetired {
+            prepared,
+            port,
+            activation: digest(61),
+            evidence: digest(62)
+        }
+    );
 }

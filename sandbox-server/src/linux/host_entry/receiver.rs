@@ -178,6 +178,15 @@ impl LifecycleReceiver for RegisteredHost {
         Box::pin(self.receive_checkpoint_restore(call, context)).await
     }
 
+    async fn checkpoint_restore_phase(
+        &self,
+        call: sandproof_internal::checkpoint_restore::RestorePhaseCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_internal::checkpoint_restore::RestorePhaseReceipt>, ReceiveError>
+    {
+        self.receive_checkpoint_restore_phase(call, context).await
+    }
+
     async fn checkpoint_retirement(
         &self,
         permit: sandproof_internal::checkpoint_retirement::CheckpointMaterialRetirement,

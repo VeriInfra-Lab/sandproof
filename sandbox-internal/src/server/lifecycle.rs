@@ -25,6 +25,7 @@ pub(super) enum Call {
     RenewalConfirm,
     BranchControl,
     SaveCheckpoint,
+    RestoreCheckpointPhase,
     RestoreCheckpoint,
     HistoricalPrepare,
     CheckpointRetirement,
@@ -34,6 +35,7 @@ pub(super) enum Call {
 impl Call {
     const fn body_limit(self) -> usize {
         match self {
+            Self::RestoreCheckpointPhase => crate::checkpoint_restore::BODY_BYTES,
             Self::RestoreCheckpoint => crate::checkpoint_restore::BODY_BYTES,
             Self::SaveCheckpoint => sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES,
             Self::HistoricalPrepare => HISTORICAL_PREPARE_BYTES,
@@ -73,6 +75,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Ok(body) => body,
         Err(status) => return response(status, Bytes::new()),
     };
+    if matches!(call, Call::RestoreCheckpointPhase) {
+        return checkpoint_restore_phase(&body.to_bytes(), context, handler).await;
+    }
     if matches!(call, Call::RestoreCheckpoint) {
         return checkpoint_restore(&body.to_bytes(), context, handler).await;
     }
@@ -190,6 +195,32 @@ async fn historical_prepare<H: LifecycleReceiver>(
     }
     match handler.historical_prepare(command.clone(), context).await {
         Ok(reply) if reply.matches(&command) => json_response(&reply, HISTORICAL_PREPARE_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_restore_phase<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::checkpoint_restore::{BODY_BYTES, RestorePhaseCall};
+    let Ok(call) = serde_json::from_slice::<RestorePhaseCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler
+        .checkpoint_restore_phase(call.clone(), context)
+        .await
+    {
+        Ok(reply) if reply.as_ref().is_none_or(|value| call.accepts(value)) => {
+            json_response(&reply, BODY_BYTES)
+        }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())

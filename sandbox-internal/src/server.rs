@@ -71,6 +71,16 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
+    fn checkpoint_restore_phase(
+        &self,
+        _call: crate::checkpoint_restore::RestorePhaseCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<crate::checkpoint_restore::RestorePhaseReceipt>, ReceiveError>,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
     fn checkpoint_save(
         &self,
         _call: sandproof_protocol::checkpoint::host::SaveCall,
@@ -396,6 +406,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
             || request.uri().path() == crate::checkpoint_retirement::PATH
             || request.uri().path() == crate::checkpoint_preparation::PATH
+            || request.uri().path() == crate::checkpoint_restore::PHASE_PATH
             || request.uri().path() == crate::checkpoint_restore::PATH
         {
             let call = if request.uri().path()
@@ -426,6 +437,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 lifecycle::Call::HistoricalPrepare
             } else if request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH {
                 lifecycle::Call::SaveCheckpoint
+            } else if request.uri().path() == crate::checkpoint_restore::PHASE_PATH {
+                lifecycle::Call::RestoreCheckpointPhase
             } else if request.uri().path() == crate::checkpoint_restore::PATH {
                 lifecycle::Call::RestoreCheckpoint
             } else if request.uri().path() == crate::checkpoint_retirement::PATH {
