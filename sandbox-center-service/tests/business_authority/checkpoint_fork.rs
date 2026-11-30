@@ -89,6 +89,20 @@ fn activated(
     )
 }
 
+fn publish_historical_fork(
+    authority: &SharedBusinessAuthority,
+    plan: &sandproof_center_service::checkpoint::CheckpointPlan,
+) {
+    for observation in [
+        HistoricalForkObservation::Prepared(candidates(plan)),
+        activated(plan),
+    ] {
+        authority
+            .observe_historical_fork(&plan.host, plan, &observation, NOW)
+            .unwrap();
+    }
+}
+
 fn provision() -> HistoricalForkProvision {
     HistoricalForkProvision {
         batch: "historical-b".try_into().unwrap(),
@@ -420,6 +434,10 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "follow one managed carrier from original route publication to final release"
+)]
 fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
     use sandproof_controller_service::application::ConnectCommand;
 
@@ -476,17 +494,7 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
         connect(targets[0].sandbox.as_str()),
         Err(PortError::NotFound)
     );
-    authority
-        .observe_historical_fork(
-            &plan.host,
-            &plan,
-            &HistoricalForkObservation::Prepared(candidates(&plan)),
-            NOW,
-        )
-        .unwrap();
-    authority
-        .observe_historical_fork(&plan.host, &plan, &activated(&plan), NOW)
-        .unwrap();
+    publish_historical_fork(&authority, &plan);
     let (placement, registered) = authority
         .checkpoint_fork_routes(&plan.host, &accepted.operation, NOW)
         .unwrap();
@@ -519,7 +527,19 @@ fn managed_carrier_hides_root_but_sdk_connects_its_branch() {
             .map(|_| ())
     });
     let last = &targets[1].sandbox;
-    app.kill(owner.as_str(), last.as_str()).unwrap();
+    let close = Request {
+        sequence: 4.try_into().unwrap(),
+        action: Action::Close {
+            expected: TargetPrecondition {
+                execution: placement.branches[1].clone(),
+                version: placement.version,
+            },
+        },
+        ..request
+    };
+    authority
+        .accept_checkpoint_branch_close(&owner, &close, NOW)
+        .unwrap();
     assert_managed_carrier_waits_for_last_release(&authority, &owner, &carrier_session, last);
 }
 
@@ -613,5 +633,167 @@ fn assert_managed_carrier_waits_for_last_release(
             .lifecycle_session(owner, carrier)
             .unwrap()
             .released()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "follow the same public Close through reply loss and physical release"
+)]
+async fn public_checkpoint_close_replays_the_original_revocation_after_lost_reply() {
+    use crate::lifecycle_public::{OTHER_KEY, OWNER_KEY, read_public, send_public};
+    use axum::http::StatusCode;
+    use sandproof_protocol::checkpoint::{Acceptance, OperationView};
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 2);
+    let fork = adopt(&authority, &owner, &expected);
+    let accepted = authority
+        .accept_historical_fork(&owner, &fork, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&accepted.operation, NOW)
+        .unwrap();
+    publish_historical_fork(&authority, &plan);
+    let Allocation::Fork { placement } = &plan.allocation else {
+        unreachable!()
+    };
+    let target = &placement.targets[0].sandbox;
+    let sibling = &placement.targets[1].sandbox;
+    let router = super::http::recovery_router(&authority);
+    let fork_view: OperationView = read_public(
+        send_public(
+            &router,
+            "GET",
+            "/sandproof/lifecycle/operations/1/2",
+            OWNER_KEY,
+            None,
+        )
+        .await,
+    )
+    .await;
+    let Outcome::Ready {
+        completion: Completion::Forked { branches },
+    } = fork_view.outcome
+    else {
+        panic!("original Fork must be published before closing a branch");
+    };
+    let close = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Close {
+            expected: branches[0].clone(),
+        },
+        ..fork
+    };
+    let input = serde_json::to_value(close).unwrap();
+    let endpoint = "/sandproof/lifecycle/checkpoint-operations";
+    let read = "/sandproof/lifecycle/operations/1/3";
+    let mut wrong = input.clone();
+    wrong["action"]["expected"]["version"] = (placement.version + 1).into();
+    let mut wrong_generation = input.clone();
+    wrong_generation["action"]["expected"]["execution"]["generation"] = 2.into();
+    for (credential, form, code) in [
+        (OWNER_KEY, &wrong, StatusCode::CONFLICT),
+        (OWNER_KEY, &wrong_generation, StatusCode::CONFLICT),
+        (OTHER_KEY, &input, StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            send_public(&router, "POST", endpoint, credential, Some(form))
+                .await
+                .status(),
+            code
+        );
+    }
+    assert!(
+        authority
+            .authorized_branch_target(&accepted.operation, &placement.batch, target, NOW)
+            .is_ok()
+    );
+
+    proxy.lose_after(1);
+    assert_eq!(
+        send_public(&router, "POST", endpoint, OWNER_KEY, Some(&input))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    authority.recover().unwrap();
+    let view: OperationView =
+        read_public(send_public(&router, "GET", read, OWNER_KEY, None).await).await;
+    assert_eq!(
+        view.outcome,
+        Outcome::Ready {
+            completion: Completion::Closed {
+                branch: target.clone()
+            }
+        }
+    );
+    assert_eq!(
+        send_public(&router, "GET", read, OTHER_KEY, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let repeated = send_public(&router, "POST", endpoint, OWNER_KEY, Some(&input)).await;
+    assert_eq!(repeated.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        read_public::<Acceptance>(repeated).await.operation,
+        view.operation
+    );
+    let mut wrong_action = input.clone();
+    wrong_action["action"] = serde_json::json!({"kind": "delete", "checkpoint": "history-b"});
+    for changed in [&wrong, &wrong_action] {
+        assert_eq!(
+            send_public(&router, "POST", endpoint, OWNER_KEY, Some(changed))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+
+    assert_eq!(
+        authority.authorized_branch_target(&accepted.operation, &placement.batch, target, NOW),
+        Err(PortError::NotFound)
+    );
+    assert!(
+        authority
+            .authorized_branch_target(&accepted.operation, &placement.batch, sibling, NOW)
+            .is_ok()
+    );
+    assert_checkpoint_close_reuses_release_work(&authority, &accepted.operation, target, &view);
+}
+
+fn assert_checkpoint_close_reuses_release_work(
+    authority: &SharedBusinessAuthority,
+    original: &sandproof_protocol::lifecycle::OperationKey,
+    target: &sandproof_protocol::SandboxId,
+    view: &sandproof_protocol::checkpoint::OperationView,
+) {
+    use sandproof_controller_service::application::branching::{
+        BranchControlAction, BranchControlReply, BranchControlStatus,
+    };
+    let released = authority.pending_branch_work(NOW).unwrap().into_iter().find(|work|
+        matches!(&work.action, BranchControlAction::Release { branch: Some(branch) } if branch == target)
+    ).unwrap();
+    assert_eq!(&released.operation, original);
+    let response = BranchControlReply {
+        original: released.clone(),
+        status: BranchControlStatus::Released {},
+    };
+    authority
+        .observe_branch_work(&released, &response, NOW)
+        .unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(
+                &view.operation.owner,
+                view.operation.window,
+                view.operation.sequence,
+                NOW
+            )
+            .unwrap(),
+        *view
     );
 }
