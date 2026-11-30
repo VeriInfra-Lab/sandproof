@@ -1,6 +1,6 @@
 //! Protected control exchange for restore effects outside material preparation.
 
-use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
+use super::{ApplicationError, ControllerApplication, ControllerHost, Inner, core, map_journal};
 use crate::{
     JournalError,
     application::HostBranchParent,
@@ -103,7 +103,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         .journal
                         .bind_checkpoint_restore_fence(root, &binding, Some(reservation));
                 if result.is_ok() || matches!(result, Err(JournalError::CommitUncertain(_))) {
-                    inner.revoke_original_data(carrier.sandbox());
+                    revoke_original_routes(&inner, carrier.sandbox());
                 }
                 fence = result.map_err(map_journal)?;
             }
@@ -116,7 +116,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             if fence != RestoreFenceStatus::Closed {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            inner.revoke_original_data(carrier.sandbox());
+            revoke_original_routes(&inner, carrier.sandbox());
             if inner
                 .original_data_drains
                 .get(&carrier.sandbox().0)
@@ -145,5 +145,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map_err(map_journal)?;
         }
         Ok(observed)
+    }
+}
+
+// Restore owns only the source listener; lifecycle stop also revokes branches.
+fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::SandboxId) {
+    if let Some(signals) = inner.data_revocations.get(&sandbox.0) {
+        for signal in signals {
+            signal.send_replace(true);
+        }
     }
 }

@@ -169,10 +169,6 @@ impl<H: ControllerHost> Inner<H> {
 
     fn revoke_data(&mut self, sandbox: core::SandboxId) {
         self.revoke_branch_data(sandbox);
-        self.revoke_original_data(sandbox);
-    }
-
-    fn revoke_original_data(&self, sandbox: core::SandboxId) {
         if let Some(signals) = self.data_revocations.get(&sandbox.0) {
             for signal in signals {
                 signal.send_replace(true);
