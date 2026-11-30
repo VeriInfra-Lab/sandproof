@@ -10,6 +10,7 @@ import sys
 import tarfile
 
 from preparation import HERE, ROOT, SOURCE, STAGE, VARIANTS, selected
+from projection import check_function_mapping
 
 sys.path.insert(0, str(STAGE))
 sys.path.insert(0, str(HERE.parent/'continued-history'))
@@ -52,6 +53,7 @@ def check_ir(ir, rust, target, cfg):
         name = Path(entry['name']['Local'])
         if not name.is_absolute() and entry['contents'].encode() != (rust if name == SOURCE else (ROOT/name).read_bytes()):
             raise ValueError('different embedded Rust file: ' + str(name))
+    return view['fun_decls']
 
 
 def generated_files(directory):
@@ -130,9 +132,13 @@ def capture(variant, output, tools):
         command(record, env, project, output, 'charon', [charon, 'cargo', '--preset=aeneas', '--error-on-warnings',
                 '--sysroot', 'default', *flags, '--dest-file', ir, '--', '--manifest-path',
                 'controller-service/Cargo.toml', '--lib', '--locked', '--offline', '--target', target])
-        check_ir(ir, rust, target, cfg)
+        declarations = check_ir(ir, rust, target, cfg)
         checksum = digest(ir)
         command(record, env, project, output, 'aeneas', [aeneas, *cfg['aeneas_options'], '-dest', gen, ir])
+        functions = json.loads((gen/'translation.json').read_bytes())['functions']
+        scope = cfg['charon_options']['start_from'][0].rsplit('::', 1)[0]
+        for name in cfg['roots']:
+            check_function_mapping(declarations, functions, scope + '::' + name, LIB, str(SOURCE), has_loop=True)
         generated_caller(gen, variant, cfg)
         if digest(ir) != checksum or (project/SOURCE).read_bytes() != rust:
             raise ValueError('reader inputs changed during translation')

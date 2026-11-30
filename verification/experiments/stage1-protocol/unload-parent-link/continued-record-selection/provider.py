@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 
 from preparation import HERE, ROOT
-from projection import key_body
+from projection import check_function_mapping, key_body
 
 REVISION = '072f73feb1629ccd11395875ac3b662f5b3f8937'
 
@@ -40,6 +40,10 @@ def admitted_key(directory, output, load):
             if bundle.extractfile(name).read() != (ROOT/name).read_bytes():
                 raise ValueError('record-projection Rust input changed: ' + name)
     full = 'controller-service/src/controller/lifecycle_inbox/source_work/full.rs'
+    functions = json.loads((directory/'generated/translation.json').read_bytes())['functions']
+    check_function_mapping(ir['fun_decls'], functions,
+                           'sandproof_controller_service::controller::lifecycle_inbox::source_work::full::key',
+                           'SandproofSourceRecordProjections', full)
     current = (ROOT/full).read_bytes()
     embedded, = [f for f in ir['files'] if f and f['name'].get('Local') == full]
     # The admitted old provider staged extra methods in its extract-only wrapper.

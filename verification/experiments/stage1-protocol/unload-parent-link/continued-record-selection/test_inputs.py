@@ -3,7 +3,7 @@ import unittest
 
 import capture
 from preparation import AFTER, BEFORE, ROOT, SOURCE, selected, restore
-from projection import MARKER, key_body, render_key
+from projection import MARKER, check_function_mapping, key_body, render_key
 
 
 class Inputs(unittest.TestCase):
@@ -41,6 +41,21 @@ class Inputs(unittest.TestCase):
         self.assertEqual(normal(line), normal(other))
         self.assertNotEqual(normal(line), normal(other.replace(b'full.rs', b'codec.rs')))
         self.assertNotEqual(normal(capture.START), normal(capture.SKIP))
+
+    def test_loop_and_entry_must_come_from_the_same_definition(self):
+        rust = 'crate::source::read'
+        decl = dict(def_id=2, item_meta=dict(name=[{'Ident': [p, 0]} for p in rust.split('::')],
+                                             opacity='Transparent'), body={'Structured': {}})
+        rows = [dict(rust_name=rust, lean_name='Reader.source.read' + suffix, def_id=2, is_local=True,
+                     is_opaque=False, lean_file='Reader/Funs.lean', source={'file': 'read.rs'})
+                for suffix in ('', '_loop', '_loop.body')]
+        def verify(table):
+            check_function_mapping([decl], table, rust, 'Reader', 'read.rs', has_loop=True)
+        verify(rows)
+        for invalid in (rows[1:], rows + rows[-1:], rows[:2] + [dict(rows[2], def_id=3)],
+                        rows[:2] + [dict(rows[2], is_opaque=True)]):
+            with self.assertRaises(ValueError):
+                verify(invalid)
 
 
 if __name__ == '__main__':
