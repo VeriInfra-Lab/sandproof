@@ -1331,6 +1331,7 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
     let reader = CheckpointMaterialWork {
         operation: fork_key.clone(),
         node: host.clone(),
+        destination: None,
         material: CheckpointMaterialBinding {
             checkpoint: host_plan.checkpoint.clone(),
             manifest: adopted.manifest_sha256,

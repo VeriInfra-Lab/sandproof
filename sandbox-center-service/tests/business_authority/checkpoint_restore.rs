@@ -18,10 +18,14 @@ fn prepared(plan: &sandproof_center_service::checkpoint::CheckpointPlan) -> Host
     }
 }
 
-fn claimed_restore(
+fn queued_restore(
     fixture: &Engine,
     proxy: &reply_loss::ReplyLoss,
-) -> (SharedBusinessAuthority, CheckpointReceipt) {
+) -> (
+    SharedBusinessAuthority,
+    sandproof_protocol::internal::NodeIdentity,
+    OperationKey,
+) {
     let (authority, _, owner, expected) = running(fixture, proxy);
     let (request, proposal, checkpoint) = save(&expected, 1, "save-b");
     let saved = authority
@@ -30,6 +34,7 @@ fn claimed_restore(
     let plan = authority
         .claim_checkpoint_dispatch(&saved.operation)
         .unwrap();
+    let save_host = plan.host.clone();
     authority
         .observe_checkpoint_operation(
             &plan.host.clone(),
@@ -66,9 +71,15 @@ fn claimed_restore(
             NOW,
         )
         .unwrap();
-    let plan = authority
-        .claim_checkpoint_dispatch(&accepted.operation)
-        .unwrap();
+    (authority, save_host, accepted.operation)
+}
+
+fn claimed_restore(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+) -> (SharedBusinessAuthority, CheckpointReceipt) {
+    let (authority, _, key) = queued_restore(fixture, proxy);
+    let plan = authority.claim_checkpoint_dispatch(&key).unwrap();
     let disposition = prepared(&plan);
     (authority, CheckpointReceipt { plan, disposition })
 }
@@ -276,4 +287,41 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
             .checkpoint_fences
             .is_empty()
     );
+}
+
+#[test]
+fn registered_restore_dispatch_replays_original_without_another_start() {
+    use sandproof_protocol::checkpoint::restore::RestorePoll;
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, host, key) = queued_restore(&fixture, &proxy);
+    let (original, poll) = authority.checkpoint_restore_dispatch(&host, &key).unwrap();
+    assert_eq!(poll, RestorePoll::Start);
+    assert!(original.valid());
+    assert_eq!(original.operation, key);
+    assert_eq!(original.carrier.node, host);
+    assert_eq!(
+        authority.checkpoint_restore_dispatch(&host, &key),
+        Ok((original, RestorePoll::Observe))
+    );
+}
+
+#[test]
+fn lost_restore_dispatch_claim_never_reissues_start() {
+    use sandproof_protocol::checkpoint::restore::RestorePoll;
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, host, key) = queued_restore(&fixture, &proxy);
+    // Work projection and carrier lookup reaffirm, then claim reaffirms.
+    proxy.lose_after(3);
+    assert_eq!(
+        authority.checkpoint_restore_dispatch(&host, &key),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(authority.checkpoint_restore_dispatch(&host, &key).is_err());
+    authority.recover().unwrap();
+    let (original, poll) = authority.checkpoint_restore_dispatch(&host, &key).unwrap();
+    assert_eq!(poll, RestorePoll::Observe);
+    assert!(original.valid());
+    assert_eq!(original.operation, key);
 }

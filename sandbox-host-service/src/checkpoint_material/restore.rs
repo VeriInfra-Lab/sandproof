@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, num::NonZeroU64, path::PathBuf};
 
 mod effects;
+mod system;
 pub use effects::{RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess};
+pub use system::RegisteredRestorePlan;
 
 const VERSION: u32 = 1;
 
@@ -35,6 +37,7 @@ pub struct RestoreGuestIdentity {
     pub material_budget: NonZeroU64,
 }
 
+#[derive(Clone)]
 pub struct RestoreGuestPlan {
     recovery: RecoveryPlan,
     reader: CheckpointMaterialWork,
@@ -120,26 +123,40 @@ impl RestoreGuestPlan {
     fn prepared(&self, response: &[u8]) -> Result<Option<PreparedRestore>, JournalError> {
         let reply = self.reply(response)?;
         match reply.status {
-            GuestStatus::Prepared => {
-                let original = reply.receipt.ok_or(JournalError::InvalidHostEvidence)?;
-                let receipt: GuestPrepared = serde_json::from_value(original.clone())?;
-                if receipt.workspace != "/work"
-                    || self.wire["material_sha256"] != receipt.material_sha256
-                {
-                    return Err(JournalError::InvalidHostEvidence);
-                }
-                let bytes =
-                    serde_json::to_vec(&(&self.reader, &self.candidate, &self.wire, &original))?;
-                Ok(Some(PreparedRestore {
-                    execution: self.candidate.clone(),
-                    prepared: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
-                    guest_plan: self.wire.clone(),
-                    guest_receipt: original,
-                }))
-            }
+            GuestStatus::Prepared => self
+                .prepared_fact(reply.receipt.ok_or(JournalError::InvalidHostEvidence)?)
+                .map(Some),
             GuestStatus::Unknown | GuestStatus::Unavailable if reply.receipt.is_none() => Ok(None),
             _ => Err(JournalError::InvalidHostEvidence),
         }
+    }
+
+    fn prepared_fact(&self, original: Value) -> Result<PreparedRestore, JournalError> {
+        let receipt: GuestPrepared = serde_json::from_value(original.clone())?;
+        if receipt.workspace != "/work" || self.wire["material_sha256"] != receipt.material_sha256 {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        let bytes = serde_json::to_vec(&(&self.reader, &self.candidate, &self.wire, &original))?;
+        Ok(PreparedRestore {
+            execution: self.candidate.clone(),
+            prepared: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
+            guest_plan: self.wire.clone(),
+            guest_receipt: original,
+        })
+    }
+
+    fn prepare_from_materials(
+        &self,
+        materials: &mut [CheckpointReadMaterial],
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<PreparedRestore>, JournalError> {
+        let [material] = materials else {
+            return Err(JournalError::UnsupportedInput);
+        };
+        let request = import_guest_request(material, &self.wire)?;
+        let response = guest.import(&request, material)?;
+        verify_guest_import(&response, &self.wire)?;
+        self.prepared(&guest.exchange(&self.request("checkpoint_prepare")?)?)
     }
 
     /// Re-observe an original candidate without reopening the material reader,
@@ -239,18 +256,13 @@ pub trait RestoreGuestTransport {
 }
 
 #[cfg(target_os = "linux")]
-impl RestoreGuestTransport
-    for sandproof_controller_service::application::HostBranchControl<
-        sandproof_node::NativeBranchControl,
-    >
-{
+impl RestoreGuestTransport for &sandproof_node::NativeBranchControl {
     fn import(
         &mut self,
         request: &[u8],
         material: &mut CheckpointReadMaterial,
     ) -> Result<Vec<u8>, JournalError> {
         let mut stream = self
-            .driver()
             .open_checkpoint_material(request, std::time::Duration::from_secs(60))
             .map_err(|_| JournalError::UnresolvedAction)?;
         material.write_import_payload(&mut stream)?;
@@ -262,10 +274,10 @@ impl RestoreGuestTransport
         use sandproof_controller_service::application::branching::{
             BranchProviderReply, BranchProviderRequest,
         };
-        match self
-            .driver()
-            .exchange(BranchProviderRequest::Guest(request))
-        {
+        match sandproof_node::NativeBranchControl::exchange(
+            self,
+            BranchProviderRequest::Guest(request),
+        ) {
             Ok(BranchProviderReply::Guest(bytes)) => Ok(bytes),
             _ => Err(JournalError::UnresolvedAction),
         }
@@ -292,14 +304,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         plan.require(progress, RecoveryAction::PrepareCandidate)
             .map_err(|_| ApplicationError::Conflict)?;
         self.with_checkpoint_reader(context, root, plan.reader.clone(), move |materials| {
-            let [material] = materials else {
-                return Err(JournalError::UnsupportedInput);
-            };
-            let request = import_guest_request(material, &plan.wire)?;
-            let response = guest.import(&request, material)?;
-            verify_guest_import(&response, &plan.wire)?;
-            let bytes = guest.exchange(&plan.request("checkpoint_prepare")?)?;
-            plan.prepared(&bytes)
+            plan.prepare_from_materials(materials, &mut guest)
         })
         .await
     }

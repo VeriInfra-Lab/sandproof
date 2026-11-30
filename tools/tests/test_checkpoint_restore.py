@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, Target
 from tools.hot_fanout.checkpoint_linux import Process, _state, _wait
@@ -35,6 +36,7 @@ class KernelWitnesses(LinuxRestoreEffects):
 
     def __init__(self, source, candidate, directory):
         self.source = source
+        self.source_lookup = lambda _: SimpleNamespace(worker=source)
         self.candidate = candidate
         info = directory.stat()
         self.identity = {
@@ -201,6 +203,19 @@ class CheckpointRestoreTest(unittest.TestCase):
         self.assertEqual(self.advance(child), "14:14")
         self.assertEqual([event for _, event in self.effects.signals],
                          [signal.SIGSTOP, signal.SIGCONT, signal.SIGKILL])
+
+    def test_source_probe_uses_registered_process_and_rejects_changed_runtime(self):
+        request = {
+            "operation": "checkpoint_restore_probe_source", "version": 1,
+            "plan": self.plan.wire(), "source": asdict(self.source_target),
+        }
+        reply = self.restore.dispatch(request)
+        self.assertEqual(reply["status"], "source_observed")
+        self.assertEqual(reply["process"], asdict(Process.read(self.source.pid)))
+        self.assertEqual(self.effects.signals, [])
+        request["plan"]["generation"] += 1
+        with self.assertRaises(ValueError):
+            self.restore.dispatch(request)
 
     def test_observe_does_not_dispatch_and_stale_process_is_not_signaled(self):
         self.assertEqual(self.request("restore_observe")["status"], "unknown")

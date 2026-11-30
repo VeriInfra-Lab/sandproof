@@ -307,7 +307,8 @@ async fn restore_reader_transfers_original_bytes_and_observes_without_rerunning_
     let progress = progress(&parent, 3);
     let work = CheckpointMaterialWork {
         operation: progress.plan().key.clone(),
-        node: parent.node,
+        node: parent.node.clone(),
+        destination: Some(parent),
         material: CheckpointMaterialBinding {
             checkpoint: adopted.checkpoint.clone(),
             manifest: adopted.manifest_sha256,

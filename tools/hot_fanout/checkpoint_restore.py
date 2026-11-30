@@ -17,7 +17,8 @@ _CONTINUE = "checkpoint_continue_source"
 _ACTIVATE = "checkpoint_activate_candidate"
 _EXIT = "checkpoint_retire_source"
 _OBSERVE = "checkpoint_restore_observe"
-_OPERATIONS = {_FREEZE, _CONTINUE, _ACTIVATE, _EXIT, _OBSERVE}
+_PROBE_SOURCE = "checkpoint_restore_probe_source"
+_OPERATIONS = {_FREEZE, _CONTINUE, _ACTIVATE, _EXIT, _OBSERVE, _PROBE_SOURCE}
 _RUNNING = {"R", "S"}
 _FINISHED = {
     "freezing": "source_frozen",
@@ -188,7 +189,9 @@ class RestoreGuest:
         sync_directory(self.directory)
 
     def _dispatch(self, action, request):
-        fields = {"operation", "version", "plan", "source", "process"}
+        fields = {"operation", "version", "plan", "source"}
+        if action != _PROBE_SOURCE:
+            fields.add("process")
         if action == _ACTIVATE:
             fields.add("prepared")
         if request.keys() != fields or type(request["version"]) is not int or request["version"] != VERSION:
@@ -200,6 +203,8 @@ class RestoreGuest:
                 or target.kind != plan.target.kind or target.target_id != plan.target.target_id
                 or target.generation >= plan.target.generation):
             raise ValueError("restore source and candidate differ in logical target")
+        if action == _PROBE_SOURCE:
+            return self._probe_source(plan, target)
         process = _process(request["process"])
         original = {"plan": plan.wire(), "source": asdict(target), "process": asdict(process)}
         reply = {"version": VERSION, **original}
@@ -217,6 +222,28 @@ class RestoreGuest:
             if status == "unknown":
                 return dict(reply, status=status)
             return dict(reply, status=status, receipt=self._receipt(row))
+        except OSError:
+            return dict(reply, status="unknown")
+
+    def _probe_source(self, plan, target):
+        reply = {"version": VERSION, "plan": plan.wire(), "source": asdict(target)}
+        try:
+            row = self._load(plan)
+            if row is not None:
+                if row["source"] != asdict(target):
+                    raise ValueError("restore operation already binds another source")
+                worker = _process(row["process"])
+                identity = row["scope"]
+            else:
+                source = self.effects.source_lookup(target)
+                if source is None:
+                    return dict(reply, status="unknown")
+                worker = source.worker
+                _, identity = self.effects.source_binding(target, worker)
+            state = self.effects.source_state(target, worker, identity)
+            if state not in _RUNNING and state != "T":
+                return dict(reply, status="unknown")
+            return dict(reply, status="source_observed", process=asdict(worker), scope=identity)
         except OSError:
             return dict(reply, status="unknown")
 
@@ -273,6 +300,7 @@ class RestoreGuest:
         proof = {"source_scope": row["scope"]}
         if "prepared" in row:
             proof["candidate"] = row["prepared"]["process"]
+            proof["prepared"] = row["prepared"]
         return proof
 
     def _observe(self, plan, target, process, row, apply):
