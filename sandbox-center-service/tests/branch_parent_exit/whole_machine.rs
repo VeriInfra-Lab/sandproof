@@ -341,7 +341,10 @@ fn frozen_resume_expiry_at_publication_cannot_resurrect_members() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines, reason = "one uninterrupted Redis restart and accounting history")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one uninterrupted Redis restart and accounting history"
+)]
 fn appended_close_survives_redis_reopen_and_lost_confirmation() {
     let mut engine = engine::Engine::new();
     let proxy = reply_loss::ReplyLoss::new(engine.address);

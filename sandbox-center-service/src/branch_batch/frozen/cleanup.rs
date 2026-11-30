@@ -40,13 +40,21 @@ impl ResumeInstall {
             && self.permit.digest().ok() == Some(self.decision)
             && self.permit.selection.retained.len() + self.permit.selection.discard.len()
                 == snapshot.members().len()
-            && snapshot.members().iter()
+            && snapshot
+                .members()
+                .iter()
                 .filter(|member| self.permit.selection.retained.contains(member))
                 .eq(&self.permit.selection.retained)
-            && snapshot.members().iter()
+            && snapshot
+                .members()
+                .iter()
                 .filter(|member| self.permit.selection.discard.contains(member))
                 .eq(&self.permit.selection.discard)
-            && self.permit.selection.retained.iter()
+            && self
+                .permit
+                .selection
+                .retained
+                .iter()
                 .all(|member| !self.permit.selection.discard.contains(member))
             && self.cleanup.iter().enumerate().all(|(index, row)| {
                 self.member(&row.branch).is_some()
