@@ -77,6 +77,47 @@ pub struct SaveAdoption {
     pub physical_parents: Vec<MaterialParent>,
 }
 
+/// Preserve the existing successful JSON shape on the registered Save path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SaveOutcome {
+    Adopted(SaveAdoption),
+    Cleanup(SaveCleanup),
+}
+
+impl SaveOutcome {
+    #[must_use]
+    pub fn matches(&self, intent: &SaveIntent) -> bool {
+        match self {
+            Self::Adopted(receipt) => {
+                receipt.intent == *intent && receipt.reserved_bytes <= intent.storage_bytes
+            }
+            Self::Cleanup(receipt) => receipt.matches(intent),
+        }
+    }
+}
+
+/// Original authenticated host's durable failure and optional guest closure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveCleanup {
+    pub intent: SaveIntent,
+    pub failed_manifest: ContentDigest,
+    /// The host verified both staging retirement and continuation of the
+    /// original source, then committed their bound guest receipt.
+    pub capture_release: Option<ContentDigest>,
+}
+
+impl SaveCleanup {
+    #[must_use]
+    pub fn matches(&self, intent: &SaveIntent) -> bool {
+        let nonzero = |evidence: ContentDigest| *evidence.as_bytes() != [0; 32];
+        self.intent == *intent
+            && nonzero(self.failed_manifest)
+            && self.capture_release.is_none_or(nonzero)
+    }
+}
+
 /// Original parent route selected by the center, plus the exact save intent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

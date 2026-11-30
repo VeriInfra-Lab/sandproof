@@ -4,6 +4,7 @@
 
 mod evidence;
 mod material;
+mod save_cleanup;
 pub(crate) use evidence::ReaderRelease;
 pub use evidence::{
     CandidateEvidence, CheckpointWork, ForkPlacement, ForkRouteRegistration, RestoreSourceRelease,
@@ -204,6 +205,9 @@ enum Progress {
         candidates: Vec<CandidateEvidence>,
     },
     CleaningUp {
+        evidence: ContentDigest,
+    },
+    SaveCleaningUp {
         evidence: ContentDigest,
     },
     Finished {
@@ -487,7 +491,9 @@ impl Record {
         let (outcome, result_expires_at_ms) = match &self.progress {
             Progress::Queued {} => (Outcome::Pending {}, None),
             Progress::Claimed {} | Progress::Decided { .. } => (Outcome::Reconciling {}, None),
-            Progress::CleaningUp { .. } => (Outcome::CleaningUp {}, None),
+            Progress::CleaningUp { .. } | Progress::SaveCleaningUp { .. } => {
+                (Outcome::CleaningUp {}, None)
+            }
             Progress::Finished {
                 disposition,
                 result_expires_at_ms,
@@ -580,9 +586,11 @@ impl Record {
                 Progress::Decided { candidates } => WorkPosition::Selected {
                     candidates: candidates.clone(),
                 },
-                Progress::CleaningUp { evidence } => WorkPosition::CleaningUp {
-                    evidence: *evidence,
-                },
+                Progress::CleaningUp { evidence } | Progress::SaveCleaningUp { evidence } => {
+                    WorkPosition::CleaningUp {
+                        evidence: *evidence,
+                    }
+                }
                 Progress::Finished { disposition, .. } => WorkPosition::Completed {
                     disposition: disposition.clone(),
                 },
@@ -661,7 +669,10 @@ impl Record {
     pub(crate) fn reconciling(&self) -> bool {
         matches!(
             self.progress,
-            Progress::Claimed {} | Progress::Decided { .. } | Progress::CleaningUp { .. }
+            Progress::Claimed {}
+                | Progress::Decided { .. }
+                | Progress::CleaningUp { .. }
+                | Progress::SaveCleaningUp { .. }
         )
     }
 
@@ -689,7 +700,7 @@ impl Record {
                 disposition: HostDisposition::Cleaned { .. },
                 ..
             } => RecoverySelection::KeepSource,
-            Progress::Finished { .. } => return None,
+            Progress::Finished { .. } | Progress::SaveCleaningUp { .. } => return None,
         })
     }
 
@@ -751,7 +762,7 @@ impl Record {
             return Err(DecisionError::Conflict);
         }
         match &self.progress {
-            Progress::Queued {} => Err(DecisionError::Conflict),
+            Progress::Queued {} | Progress::SaveCleaningUp { .. } => Err(DecisionError::Conflict),
             Progress::Finished {
                 disposition: HostDisposition::Activated { candidates, .. },
                 ..
@@ -1347,6 +1358,9 @@ impl CheckpointLedger {
                         }
                         Progress::Decided { candidates } => matches_candidates(&plan.allocation, candidates),
                         Progress::CleaningUp { evidence } => nonzero(*evidence),
+                        Progress::SaveCleaningUp { evidence } => {
+                            matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
+                        }
                         _ => true,
                     }
                     && serde_json::to_vec(row).is_ok_and(|value| value.len() <= MAX_RECORD_BYTES)

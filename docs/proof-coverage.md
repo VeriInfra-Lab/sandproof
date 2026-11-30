@@ -413,6 +413,10 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
 原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，
 现有局部模型尚未连接这些 Rust 转换、持久窗口前沿和宿主调度。
+原 Save 空间失败由 [save_cleanup.rs](../sandbox-center-service/src/checkpoint/save_cleanup.rs)
+保留持久的宿主清理阶段。只有同一意图、清单和宿主事实对应的来宾 staging 收尾及 C 继续
+回执才提交失败终局并释放中心额度。线上的宿主/来宾证据生产、稳定摘要、Redis 转换和
+旧 Save wire 兼容由定向工程验收覆盖，局部 Lean 尚无这些接线的实现对应。
 模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
 中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
 线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。

@@ -18,6 +18,8 @@ use sandproof_protocol::{
 mod fork;
 #[path = "checkpoint_http.rs"]
 mod http;
+#[path = "checkpoint_save_cleanup.rs"]
+mod save_cleanup;
 
 const NOW: u64 = 20;
 
@@ -1556,7 +1558,9 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
     );
     let ready = vec![operation.clone()];
     assert_eq!(
-        authority.pending_checkpoint_material_retirements(NOW).unwrap(),
+        authority
+            .pending_checkpoint_material_retirements(NOW)
+            .unwrap(),
         ready
     );
     {
@@ -1573,7 +1577,9 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
         );
     }
     assert_eq!(
-        authority.pending_checkpoint_material_retirements(NOW).unwrap(),
+        authority
+            .pending_checkpoint_material_retirements(NOW)
+            .unwrap(),
         ready
     );
     assert_eq!(std::fs::read_dir(&material).unwrap().count(), 0);

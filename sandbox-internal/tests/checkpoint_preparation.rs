@@ -21,7 +21,10 @@ use sandproof_internal::{
 use sandproof_protocol::{
     checkpoint::{
         Action, Request as CheckpointRequest, TargetExecution, TargetId, TargetPrecondition,
-        host::{ForkReadIntent, SaveAdoption, SaveCall, SaveDispatch, SaveIntent},
+        host::{
+            ForkReadIntent, SaveAdoption, SaveCall, SaveCleanup, SaveDispatch, SaveIntent,
+            SaveOutcome,
+        },
         restore::{RestoreDispatch, RestorePreparationReceipt, RestorePreparationStatus},
     },
     internal::NodeIdentity,
@@ -318,6 +321,28 @@ impl LifecycleReceiver for Receiver {
         Err(ReceiveError::Unavailable)
     }
 
+    async fn checkpoint_save_outcome(
+        &self,
+        call: SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<SaveOutcome>, ReceiveError> {
+        if !call.observe {
+            return self
+                .checkpoint_save(call, context)
+                .await
+                .map(|reply| reply.map(SaveOutcome::Adopted));
+        }
+        assert_eq!(
+            context,
+            AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
+        );
+        Ok(Some(SaveOutcome::Cleanup(SaveCleanup {
+            intent: call.dispatch.intent,
+            failed_manifest: digest(8),
+            capture_release: None,
+        })))
+    }
+
     async fn checkpoint_preparation(
         &self,
         call: PreparationCall,
@@ -380,6 +405,10 @@ impl ValidationReceiver for Receiver {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one registered mTLS connection exercises compatible typed replies and original replay"
+)]
 async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     let certificates = tls::certificates();
     let state = Arc::new(Mutex::new(State::default()));
@@ -447,6 +476,30 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
         (saved.manifest, saved.adoption),
         (call.plan.manifest, call.plan.adoption)
     );
+    assert_eq!(
+        serde_json::to_vec(&saved).unwrap(),
+        serde_json::to_vec(&SaveOutcome::Adopted(saved)).unwrap(),
+    );
+    let mut observe = SaveCall {
+        observe: true,
+        ..save.clone()
+    };
+    observe.dispatch.intent.request.sequence = 4.try_into().unwrap();
+    observe.dispatch.intent.operation.sequence = observe.dispatch.intent.request.sequence;
+    let expected = SaveOutcome::Cleanup(SaveCleanup {
+        intent: observe.dispatch.intent.clone(),
+        failed_manifest: digest(8),
+        capture_release: None,
+    });
+    assert_eq!(
+        client.checkpoint_save_outcome(&observe).await.unwrap(),
+        Some(expected)
+    );
+    assert!(foreign.checkpoint_save_outcome(&observe).await.is_err());
+    assert!(matches!(
+        client.checkpoint_save(&observe).await,
+        Err(TransportError::InvalidResponse)
+    ));
     let restored = client.checkpoint_restore(&restore).await.unwrap().unwrap();
     assert_eq!(restored.dispatch, restore.dispatch);
     assert_eq!(

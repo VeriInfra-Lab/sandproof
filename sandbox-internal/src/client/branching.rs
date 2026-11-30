@@ -52,7 +52,23 @@ impl InternalClient {
         &self,
         call: &sandproof_protocol::checkpoint::host::SaveCall,
     ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, TransportError> {
-        use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SAVE_PATH, SaveAdoption};
+        use sandproof_protocol::checkpoint::host::SaveOutcome;
+        match self.checkpoint_save_outcome(call).await? {
+            Some(SaveOutcome::Adopted(receipt)) => Ok(Some(receipt)),
+            Some(SaveOutcome::Cleanup(_)) => Err(TransportError::InvalidResponse),
+            None => Ok(None),
+        }
+    }
+
+    /// Read the original adoption or durable cleanup through registered mTLS.
+    ///
+    /// # Errors
+    /// Malformed or different work supplies no evidence.
+    pub async fn checkpoint_save_outcome(
+        &self,
+        call: &sandproof_protocol::checkpoint::host::SaveCall,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveOutcome>, TransportError> {
+        use sandproof_protocol::checkpoint::host::{SAVE_BODY_BYTES, SAVE_PATH, SaveOutcome};
         let intent = &call.dispatch.intent;
         if !call.dispatch.valid() || intent.node != self.endpoint.node {
             return Err(TransportError::Rejected);
@@ -67,12 +83,9 @@ impl InternalClient {
             let output = self
                 .exchange_bytes(SAVE_PATH, input, SAVE_BODY_BYTES, SAVE_BODY_BYTES)
                 .await?;
-            let reply: Option<SaveAdoption> =
+            let reply: Option<SaveOutcome> =
                 serde_json::from_slice(&output).map_err(|_| TransportError::InvalidResponse)?;
-            if reply
-                .as_ref()
-                .is_some_and(|r| r.intent != *intent || r.reserved_bytes > intent.storage_bytes)
-            {
+            if reply.as_ref().is_some_and(|r| !r.matches(intent)) {
                 return Err(TransportError::InvalidResponse);
             }
             Ok(reply)
