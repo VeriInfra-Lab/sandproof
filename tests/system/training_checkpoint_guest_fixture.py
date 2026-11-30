@@ -96,6 +96,10 @@ def module_intake(use_modules):
         raise
 
 
+def volume_sizes(_plan, roots):
+    return [64 * 1024**2] * len(roots)
+
+
 class Fixture:
     def __init__(self, root):
         from tools.hot_fanout import checkpoint_linux as linux
@@ -113,7 +117,7 @@ class Fixture:
         self.workers = Path('/sys/fs/cgroup/b-probe-worker')
         self.store = root / 'material'
         materials = CheckpointMaterials(self.store, max_bytes=BUDGET,
-                                        volume_sizes=lambda roots: [64 * 1024**2] * len(roots))
+                                        volume_sizes=volume_sizes)
         self.source = None
         self.capture_path = root / 'checkpoint'
         self.backend = linux.LinuxCheckpoint(self.capture_path, capability=lambda: True,

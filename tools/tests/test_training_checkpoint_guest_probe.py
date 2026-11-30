@@ -38,6 +38,10 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'same process'):
             probe.check_content(b, c, cold, dict(resumed, pid=21))
 
+    def test_lane_two_material_allocator_receives_the_original_plan_and_roots(self):
+        self.assertEqual(sum(fixture.volume_sizes(probe.CAPTURE, ('images', 'upper', 'base'))),
+                         probe.BUDGET)
+
     def test_manifest_binds_source_budget_and_original_material_order(self):
         source = dict(pid=14, start_ticks=5, pid_namespace=100)
         records = [dict(name='process'), dict(name='layer-00')]
