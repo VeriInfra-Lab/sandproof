@@ -8,6 +8,7 @@ use sandproof_controller_service::{
 use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +181,10 @@ impl ListenerBinding {
             retained: Vec::new(),
             discard: Vec::new(),
         };
+        let mut processes = BTreeSet::new();
+        let mut namespaces = BTreeSet::new();
+        let mut cgroups = BTreeSet::new();
+        let mut workspace_mounts = BTreeSet::new();
         for target in plan.targets() {
             if observe_only && revoked.contains(target.member) {
                 continue;
@@ -244,6 +249,17 @@ impl ListenerBinding {
                     && listener_pid_namespace == pid_namespace
                     && listener_cgroup_inode == cgroup_inode =>
                 {
+                    if ![keeper_pid, worker_pid, listener_pid]
+                        .into_iter()
+                        .all(|pid| processes.insert(pid))
+                        || !namespaces.insert(pid_namespace)
+                        || !cgroups.insert((cgroup_device, cgroup_inode))
+                        || !workspace_mounts.insert(mount_id)
+                    {
+                        return Err(
+                            "retained branch proof reuses another execution identity".into()
+                        );
+                    }
                     result.retained.push(digest);
                 }
                 MemberProof::Discard {
@@ -331,7 +347,7 @@ impl ListenerBinding {
 mod tests {
     use super::*;
 
-    fn branch_install_fixture() -> (ListenerBinding, BranchInstallPlan) {
+    fn branch_install_fixture(retain_sibling: bool) -> (ListenerBinding, BranchInstallPlan) {
         let binding: ListenerBinding = serde_json::from_value(serde_json::json!({
             "operation_id": "op-test-1", "work_sha256": "work", "manifest_sha256": "manifest",
             "previous": {"runtime_id": "vm-old", "generation": 1},
@@ -348,6 +364,16 @@ mod tests {
                 },
                 "target":{"sandbox":branch,"port":port}
             })
+        };
+        let sibling = member("b", 31001);
+        let (retained, discard, tokens) = if retain_sibling {
+            (
+                vec![member("a", 31000), sibling],
+                vec![],
+                vec![token, "b".repeat(64)],
+            )
+        } else {
+            (vec![member("a", 31000)], vec![sibling], vec![token])
         };
         let plan: BranchInstallPlan = serde_json::from_value(serde_json::json!({
             "permit":{
@@ -367,16 +393,16 @@ mod tests {
                     "retention":{"slot":1,"window":1}
                 },
                 "frozen_members":vec![7;32],
-                "selection":{"target_incarnation":2,"retained":[member("a",31000)],"discard":[member("b",31001)]}
+                "selection":{"target_incarnation":2,"retained":retained,"discard":discard}
             },
-            "tokens":[&token]
+            "tokens":tokens
         })).unwrap();
         (binding, plan)
     }
 
     #[test]
     fn restored_branches_require_exact_member_proof_and_never_send_tokens_on_observe() {
-        let (binding, plan) = branch_install_fixture();
+        let (binding, plan) = branch_install_fixture(false);
         let exchange = |read_only: bool, valid: bool| {
             move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
                 let received: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -421,8 +447,57 @@ mod tests {
     }
 
     #[test]
+    fn restored_siblings_require_distinct_workspace_and_execution_identities() {
+        let (binding, plan) = branch_install_fixture(true);
+        let exchange = |alias: Option<&'static str>| {
+            move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
+                let request: serde_json::Value = serde_json::from_slice(bytes)?;
+                let restore = &request["restore"];
+                let port = restore["member"]["target"]["port"].as_u64().unwrap();
+                let sibling = port == 31001;
+                let offset = if sibling { 20 } else { 0 };
+                let identity = |name, original| {
+                    if sibling && alias != Some(name) {
+                        original + offset
+                    } else {
+                        original
+                    }
+                };
+                let namespace = identity("namespace", 9);
+                let scope = identity("cgroup", 11);
+                Ok(serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "status": "installed", "restore": restore,
+                    "proof": {
+                        "kind": "retained",
+                        "keeper_pid": 6 + offset, "keeper_start_ticks": 84,
+                        "worker_pid": identity("process", 7), "worker_start_ticks": 86,
+                        "pid_namespace": namespace, "cgroup_device": 10, "cgroup_inode": scope,
+                        "mount_id": identity("mount", 12), "listener_port": port,
+                        "listener_pid": 13 + offset, "listener_start_ticks": 90,
+                        "listener_pid_namespace": namespace, "listener_cgroup_inode": scope
+                    }
+                }))?)
+            }
+        };
+        for observe_only in [false, true] {
+            let received = binding
+                .branch_install(&plan, observe_only, &[], exchange(None))
+                .unwrap();
+            assert!(received.matches(&plan).unwrap());
+            for alias in ["mount", "cgroup", "namespace", "process"] {
+                assert!(
+                    binding
+                        .branch_install(&plan, observe_only, &[], exchange(Some(alias)))
+                        .is_err(),
+                    "aliased {alias} was accepted"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reconfirm_branch_requires_exact_target_and_complete_absence_without_credentials() {
-        let (binding, plan) = branch_install_fixture();
+        let (binding, plan) = branch_install_fixture(false);
         let item = BranchCleanupItem {
             member: plan.permit().selection.retained[0].clone(),
             installed_outcome: ContentDigest::from_sha256([12; 32]),
