@@ -20,6 +20,33 @@
     assert_ne!(key.operation, returned_binding.operation);
     assert!(std::ptr::eq(world.sandbox_record(key.sandbox).unwrap(), returned_record));
 
+    let limits = core::checkpoint::CheckpointLimits { max_records: 100_000, max_references: 1_000_000 };
+    let restore = |wire| {
+        let checkpoint = serde_json::from_value(wire).unwrap();
+        core::checkpoint::restore(checkpoint, limits)
+    };
+    let checkpoint = core::checkpoint::capture(&world, limits).unwrap();
+    let restored = restore(serde_json::to_value(checkpoint).unwrap()).unwrap();
+    assert_eq!(restored.operation_plan(key), Some(plan));
+    let restored_record = restored.sandbox_record(key.sandbox).unwrap();
+    let restored_question = full::proof_recovered_work(row, &restored).unwrap().unwrap();
+    assert_eq!(restored_question.identity().key, key);
+    assert_eq!(restored_question.network_policy(), &restored_record.policy);
+    assert_eq!(restored_question.file_policy(), restored_record.file_policy);
+    assert_eq!(restored_record, returned_record);
+
+    // Start with a valid empty checkpoint and add just the actual recovered Pause rows.
+    let empty = core::checkpoint::capture(&core::initial_world(), limits).unwrap();
+    let mut wire = serde_json::to_value(empty).unwrap();
+    let baseline = restore(wire.clone()).unwrap();
+    assert!(baseline.sandbox_record(key.sandbox).is_none());
+    assert!(baseline.operation_record(key).is_none());
+    assert!(baseline.operation_plan(key).is_none());
+    wire["operation_plans"] = serde_json::json!([[key, plan]]);
+    assert_eq!(restore(wire.clone()).unwrap_err(), core::checkpoint::CheckpointReject::InvalidReference);
+    wire["operations"] = serde_json::json!([[key, world.operation_record(key).unwrap()]]);
+    assert_eq!(restore(wire).unwrap_err(), core::checkpoint::CheckpointReject::InvalidReference);
+
     // Keep the transaction and its inbox intact while changing the supplied World.
     let empty_world = core::initial_world();
     assert!(empty_world.sandbox_record(returned_binding.sandbox).is_none());

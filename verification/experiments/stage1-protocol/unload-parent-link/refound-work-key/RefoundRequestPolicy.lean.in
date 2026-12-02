@@ -1,0 +1,119 @@
+import RefoundWorkKey
+import RefoundPolicyClone
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.RefoundRequestPolicy
+open SandproofJointRow
+open controller.lifecycle_inbox.source_work
+open RecoveredRowValidation
+
+private theorem bind_success {m : Result α} {k : α → Result β} {v : β}
+    (done : m >>= k = .ok v) : ∃ x, m = .ok x ∧ k x = .ok v := by
+  cases m <;> simp_all
+
+-- On an Err or an absent required value, Rust's ? cannot return a question.
+local macro "reduceRead" loc:Lean.Parser.Tactic.location : tactic => `(tactic|
+  simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame] $loc)
+
+section
+variable [Representations] [Calls]
+
+/-- Invert only the real parent's successful request return. Even when clones
+    can fail or return different values, the exact policy clone call is exposed. -/
+theorem returned_policy (row : Row) (world : World) (q : Question)
+    (done : work row world = .ok (.Ok (some q))) :
+    full.key row = .ok (some q.identity.key) ∧
+    ∃ record, sandbox_controller_core.model.World.sandbox_record world q.identity.key.sandbox =
+      .ok (some record) ∧
+      sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone record.policy =
+        .ok q.network_policy ∧ q.file_policy = record.file_policy := by
+  unfold work full.continuation.work at done
+  obtain ⟨_ | key, readKey, done⟩ := bind_success done
+  · simp at done
+  obtain ⟨_ | plan, _, done⟩ := bind_success done
+  · reduceRead at done
+  reduceRead at done
+  obtain ⟨_ | saved, _, done⟩ := bind_success done
+  · simp at done
+  obtain ⟨valid, _, done⟩ := bind_success done
+  cases valid <;> reduceRead at done
+  obtain ⟨readReceipt, _, done⟩ := bind_success done
+  rcases readReceipt with (_ | receipt) | err <;> reduceRead at done
+  obtain ⟨badReceipt, _, done⟩ := bind_success done
+  cases badReceipt <;> simp at done
+  obtain ⟨badVm, _, done⟩ := bind_success done
+  cases badVm <;> simp at done
+  obtain ⟨_ | record, readSandbox, done⟩ := bind_success done
+  · reduceRead at done
+  reduceRead at done
+  obtain ⟨_ | request, _, done⟩ := bind_success done
+  · reduceRead at done
+  reduceRead at done
+  obtain ⟨fullCopy, _, done⟩ := bind_success done
+  obtain ⟨source, _, done⟩ := bind_success done
+  obtain ⟨sourceCopy, _, done⟩ := bind_success done
+  obtain ⟨network, cloned, done⟩ := bind_success done
+  simp [capture.continuation.OriginalContinueWorkRequest.from_ended_source] at done
+  subst q
+  exact ⟨readKey, record, readSandbox, cloned, rfl⟩
+
+end
+
+/-- Use the concrete policy and its derived Clone implementation in the joint work view. -/
+@[reducible] def policyReps (rest : Representations) : Representations :=
+  {rest with sandbox_controller_core_model_NetworkPolicy := SandproofRestoreWorkRust.sandbox_controller_core.model.NetworkPolicy}
+
+variable (rest : Representations) (other : SandproofUnloadBaseSnapshot.Representations)
+local notation "R" => policyReps rest
+local notation "J" => RefoundWorkKey.rowReps R
+local notation "B" => RefoundWorkKey.baseReps R other
+
+@[reducible] def installClone (io : @Calls J) : @Calls J :=
+  letI : Representations := J
+  {io with sandbox_controller_core_model_NetworkPolicy_Insts_CoreCloneClone_clone :=
+    SandproofRestoreWorkRust.sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone}
+
+/-- On the refound prefix, a returned question has the policies of the exact record
+    used to build the native snapshot. No success of an intermediate call is assumed separately. -/
+theorem refound_request_policies (ops : @SandproofUnloadBaseSnapshot.Operations B) (io : @Calls J) :
+  letI : Representations := J
+  letI : Calls := installClone rest io
+  letI : SandproofUnloadBaseSnapshot.Representations := B
+  letI : SandproofUnloadBaseSnapshot.Operations := RefoundWorkKey.install R other ops (installClone rest io)
+  ∀ {tx ns world intent context candidate native conn inbox slot} (binding : RefoundWorkKey.ProviderLocal)
+    (row : @Row J) (capture : @Capture J) (q : @Question J)
+    (_deref : ops.deref tx = .ok conn)
+    (_refound : ∃ (pos : Usize) (session : SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.model.Session),
+      ops.loadInbox conn = .ok (.Ok (some inbox)) ∧ ops.findIntent inbox intent = .ok (.Ok (some (slot, pos))) ∧
+      inbox.sessions.val[slot.val]? = some session ∧ session.«local» = some (RefoundWorkKey.baseLocal R other binding))
+    (_returned : SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+      tx ns world intent context = .ok (.Ok candidate)) (_native : candidate.view.native = some native)
+    (_matched : RefoundWorkKey.compareLocal (RefoundWorkKey.rowLocal R row) binding = .ok true)
+    (_captured : row.capture = some capture) (_question : @work J (installClone rest io) row world = .ok (.Ok (some q))),
+    q.identity.key.sandbox = binding.sandbox ∧ q.identity.key.operation = capture.operation ∧
+    ∃ record, @sandbox_controller_core.model.World.sandbox_record J (installClone rest io) world q.identity.key.sandbox = .ok (some record) ∧
+      ops.nativeSnapshot tx ns world (RefoundWorkKey.baseLocal R other binding) record = .ok (.Ok native) ∧
+      q.network_policy = record.policy ∧ q.file_policy = record.file_policy := by
+  letI : Representations := J
+  letI : Calls := installClone rest io
+  letI : SandproofUnloadBaseSnapshot.Representations := B
+  letI : SandproofUnloadBaseSnapshot.Operations := RefoundWorkKey.install R other ops (installClone rest io)
+  intro tx ns world intent context candidate native conn inbox slot binding row capture q deref refound returned present matched captured made
+  obtain ⟨key, sandbox, operation, _, record, read, nativeCall⟩ :=
+    RefoundWorkKey.selected_work_key R other ops (installClone rest io) binding row capture
+      deref refound returned present matched captured
+  obtain ⟨qKey, used, qRead, cloned, file⟩ := @returned_policy J (installClone rest io) row world q made
+  have sameKey : q.identity.key = rowKey row capture := by simpa only [key, Result.ok.injEq, Option.some.injEq] using qKey.symm
+  rw [sameKey] at qRead ⊢
+  have sameRecord : used = record := by simpa only [read, Result.ok.injEq, Option.some.injEq] using qRead.symm
+  subst used
+  have exactClone := RestoreWork.NewCloning.sandbox_controller_core_model_NetworkPolicy_clone_exact record.policy
+  change SandproofRestoreWorkRust.sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone record.policy = _ at cloned
+  exact ⟨sandbox, operation, record, read, nativeCall, Result.ok_injective (cloned.symm.trans exactClone), file⟩
+
+end SandboxModel.Stage1Protocol.RefoundRequestPolicy
+
+#audit_controller_proof SandboxModel.Stage1Protocol.RefoundRequestPolicy.returned_policy
+#audit_controller_proof SandboxModel.Stage1Protocol.RefoundRequestPolicy.refound_request_policies

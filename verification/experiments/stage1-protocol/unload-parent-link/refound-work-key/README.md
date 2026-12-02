@@ -24,3 +24,13 @@ flock "$proof_lock" python3 "$component/check_key.py" \
 ```
 
 主控在 #1214 登记后应用[公共登记增量](registration.patch)，沿 `verify-stage1-protocol.sh` 的父调用事务入口复用同批捕获，并校验新增根的物理文件和审计。[输入闭包](inputs.json)
+
+**从请求结果反推策略来源**
+
+`returned_policy` 从真实 `work(row, world) = Ok(Some(q))` 反演请求构造。实际键等于 `q.identity.key`，查到的记录直接给出文件策略，记录的网络策略传给的那次克隆返回了 `q.network_policy`。这条定理量化全部生成调用的返回值，包括可能失败的依赖。[返回值反演](RefoundRequestPolicy.lean.in)
+
+`refound_request_policies` 将反演接到 `selected_work_key`。在上文同一事务、执行来源重找、绑定比较及捕获行的前提下，若返回 native 和请求，则生成 native 的记录、请求键查得的记录是同一条，两项策略都等于该记录的字段。网络策略克隆使用已有 restore-work 的真实派生实现与精确性定理，覆盖 DenyAll、全部静态端点和 IPv4 出入列表。取材时核对原包 Rust 输入、生成体、克隆字典、字符串正常值合同及 Vec 引理。[克隆提供者](policy_clone.py) · [原证明](../../restore-work/RestoreWorkCloning.lean.in)
+
+原生对照将重开 SQLite 后的 World 交给核心 checkpoint 的 capture 和 restore，再调用真实 `work` 核对请求键及两项策略。另从可恢复的空 checkpoint 依次加入同一 Pause 的计划、该计划及账本，两次都要求 restore 返回 `InvalidReference`。这些具体输入交给 World 提供者复用。所有可接受 checkpoint 的计划、账本和沙箱之间的普遍关系，以及服务级事件重放后的可达状态，仍由该提供者证明。[原生入口](../continued-work-control/prefix.rs.in)
+
+沿用上面的 `check_key.py` 命令检查两个根。主控在 #1215 的登记后应用[策略证明登记增量](policy-registration.patch)。普通验收、共享原生封口和整套登记结果由 ning 汇总。

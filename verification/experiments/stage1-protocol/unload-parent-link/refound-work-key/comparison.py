@@ -12,10 +12,10 @@ IDS = ('SandboxId', 'TenantId', 'OperationId')
 LOCAL = 'controller.internal_inbox.model.InternalLocalBinding'
 
 
-def declaration(text, name):
-    blocks = re.split(r'(?=^/-- |^end ' + NAMESPACE + r'$)', text, flags=re.M)
+def declaration(text, name, namespace=NAMESPACE):
+    blocks = re.split(r'(?=^/-- |^end ' + namespace + r'$)', text, flags=re.M)
     found = [block for block in blocks if re.search(
-        r'^(?:def|structure)\s+' + re.escape(name) + r'(?=\s|:)', block, re.M)]
+        r'^(?:def|structure|inductive)\s+' + re.escape(name) + r'(?=\s|:)', block, re.M)]
     if len(found) != 1:
         raise ValueError('expected one complete generated declaration: ' + name)
     return found[0].rstrip() + '\n\n'

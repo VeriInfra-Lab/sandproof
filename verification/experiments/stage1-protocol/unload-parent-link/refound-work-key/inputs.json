@@ -8,6 +8,11 @@
     "SandproofUnloadBaseSnapshot/TypesExternal.lean": "951a35d0e6417e72985dac7069ae0401c8e2ebefd6d8d95007c0385bd7315b12"
   },
   "comparison": "d2e18bfd673d4a98e74f06aaa7873df3b127963387dbf4eaae48dba1bd76caf8",
+  "policy_clone": {
+    "foundation": "506d1b9f1a2b487bfe821ba8075fbf39a69f9f4a472195f177f828fb90b42090",
+    "inventory": "25dbad73df783e1b5588bfe1ea4b8ad132ecdc6a84d2ee789d57fef93b9ca210",
+    "module": "3d642d57cb9c5a189930fe2f72558425462d9012e5c69bc3f76d6bae9da31869"
+  },
   "provider_inventory": "ff5d3f5b7d656ae51106afe6bf5b6e8fe94c34b09428f1bbe65e90056a5d2ec5",
   "row": {
     "RowValidationSpec.lean": "c0e5d3d9942f41911be6d9ffed133bfd7c435a33a120cfe33ec5dead316e1ea3",
