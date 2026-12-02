@@ -2,6 +2,42 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 训练检查点宿主存储退额（#1180）
+
+明确的宿主输出空间错误只有在确切暂存清理和同步后才提交失败身份并结算本地名额。
+失败终态复制原 SQLite 计划全文。同键原文经完整比较后读回失败，旧摘要行继续围住原键及存档。
+该工程切片未抽取 SQLite、文件系统、失败退额及旧行迁移，材料条件模型保持原范围。
+
+在 `dcc2d979`（树 `655391d9`）按原入口核对了两项下游。生产 JSON 两个提供方的四份生成文件与原登记逐字节一致。原入口复核了 10 份物理文件及 30 项审计，ning 回执 `pr1197-consumer-json-exact.1bG1wwR5`，SHA-256 为 `ca549c8a78f6233e7a3e98007e46db861fd01fe9b3e93d6e3bc315d29dbe2b80`。
+
+StandardRecord 的两条读路径从当前 Rust 重新抽取并核对六个外部调用。11 份 Lean 文件经内核和登记服务检查，9 项审计通过。原作业 `pr1197-consumer-standard-read.DudWEQqo`，结果 SHA-256 为 `6a277731d00715dbb99503cb96faa43d2589ed41421bdbcae62166222c7e780c`。源文件多一个字节时原准入拒绝，恢复原字节后通过。下游清单之前仍引用 `3bb50958d` 的捕获登记，此次按上述实际重抽结果更新相应条目。Stage1 注册仍在基线已有的 access-identity 协议来源差异处停止。SQLite commit、BLOB 及完整 Stage1 单独跟踪。
+
+#1197 的来源比对绑定宿主候选 `05805cd23fc8faf07362b75a829aa887bb267a3c`、
+树 `73d93d39f9466902fa62a3dbed69d909468dc2cb` 和官方基线 `d18303a1`。
+固定工具实际重抽 StandardRecord、首次 Unload 分类器和公开 journal。
+三个 Funs 及分类器 Types 与旧输入逐字节相同。另两份 Types 仅
+`CrashPoint`、`CrashInjector` 的源码坐标变化，当前输入登记原重抽字节，
+保留历史生成文件和历史来源行的私有名称视图。
+
+正式快进头 `cb8f4ed22f0495223070759bc719d878bf1c6ef6`，树
+`c029417abe05fae41748c34e6e0b33c702f81d66`，在 ning 用同一工具重抽三根。
+事务调用方、首次 Unload 和公开 journal 的生成目录分别为 5、4、5 份，均与
+`05805cd2` 的实际生成目录逐字节一致。两次新运行分别保留在
+`pr1197-final-tx-4s7ouqgn` 和 `pr1197-final-public-yb9fu0fe`。
+
+独立准入提交 `a6a5d5ff96614338924297b1370f64018f44393e` 未修改生产 Rust。
+ning 的 `pr1197-tx-current-kernel-aihf8y44` 构建原事务六根，52 份实际文件的
+Lean 内核与注册服务诊断完成，原 result SHA-256 为
+`e26dc90138fb98ba90da513d483357a4ddceac73cc3021cf67376ef51ed9ff40`。
+来源行的 `pr1197-source-rows-kernel-1gxcyd17` 检查了原三根及其导入闭包，
+共 29 份实际 Lean 文件及 35 项审计，内核和注册服务诊断通过。原 result
+SHA-256 为 `08cd51f38e15a31b5a2a7ee4085a93e0fc9da31e0ca5cb347279f749b9308a7a`。
+`pr1197-tx-native.1L2Xm5lb` 保留原正确版、交换单元和前移鉴权错误版的
+原断言及恢复版，以及九项来源行断言。两个错误实现均实际编译并在原断言退出
+101。上述结果是原事务及来源行的定向证据，公开 Unload 的联合调用与全部登记下游
+仍按对应入口验收。完整 V3 事务来源范围仍需要同一树的完整原生封口。
+此节不签收 #1197 的失败重放全文、来宾和实际产品冷恢复。
+
 ## 训练检查点公共协议与既有 V3 证明
 
 #1178 的共享消息候选为 `d5bde4d82551c065c40dfe36175882e33fee9a64`，
