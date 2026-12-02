@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from threading import Lock
 
+from .checkpoint import CaptureFailure
 from .control import private_directory, sync_directory
 from .linux import OVERLAY_PATH, _decode
 
@@ -135,74 +136,6 @@ def _host_records(plan, host_manifest, original_operation, original_source):
     return records
 
 
-def capture_failure_manifest(plan, raw, digest):
-    from .checkpoint import SHA256, _generation, _public_id
-
-    if (plan.kind != "capture" or type(raw) is not str or type(digest) is not str
-            or not SHA256.fullmatch(digest)):
-        raise ValueError("invalid failed capture manifest")
-    encoded = raw.encode()
-    if (not 0 < len(encoded) <= MAX_HOST_PLAN_BYTES
-            or hashlib.sha256(encoded).hexdigest() != digest):
-        raise ValueError("failed capture manifest digest mismatch")
-    manifest = _decode(encoded)
-    if type(manifest) is not dict or manifest.keys() != {
-            "operation", "accepted_request", "checkpoint", "source", "template_revision", "template",
-            "scope", "tool", "logical_parent", "physical_parents", "files"}:
-        raise ValueError("invalid complete host capture manifest")
-    try:
-        operation = manifest["operation"]
-        if type(operation) is not dict or operation.keys() != {"deployment", "owner", "window", "sequence"}:
-            raise ValueError("invalid original Save operation")
-        for key in ("deployment", "owner"):
-            _public_id(operation[key])
-        for key in ("window", "sequence"):
-            _generation(operation[key])
-        # The public Save allocator derives its private writer/checkpoint
-        # identity from this exact owner, window and request sequence.
-        checkpoint = f"cp-{operation['owner']}-{operation['window']:016x}-{operation['sequence']:016x}"
-        if plan.operation_id != checkpoint or plan.checkpoint_id != checkpoint:
-            raise ValueError("failed manifest belongs to another accepted Save")
-        accepted = manifest["accepted_request"]
-        if (type(accepted) is not list or not accepted
-                or any(type(byte) is not int or not 0 <= byte <= 255 for byte in accepted)):
-            raise ValueError("invalid original accepted request bytes")
-        intent = _decode(bytes(accepted))
-        wire = intent["request"]
-        action = wire["action"]
-        execution = action["expected"]["execution"]
-        target = plan.target
-        public_target, stored_target = (
-            ({"kind": "original", "session": target.session_id}, {"kind": "root"})
-            if target.kind == "session" else
-            ({"kind": "branch", "branch": target.target_id},
-             {"kind": "branch", "sandbox": target.target_id})
-        )
-        expected_source = {"node": intent["node"], "session": target.session_id, "target": stored_target,
-                           "incarnation": _generation(execution["incarnation"]), "generation": target.generation,
-                           "capture": operation["sequence"], "writer": plan.operation_id}
-        if (not _same_json(manifest["source"], expected_source)
-                or not _same_json(intent["operation"], operation)
-                or intent["node"]["deployment_id"] != operation["deployment"]
-                or not _same_json({"window": wire["window"], "sequence": wire["sequence"]},
-                                  {key: operation[key] for key in ("window", "sequence")})
-                or type(wire["protocol_version"]) is not int or wire["protocol_version"] != 1
-                or action["kind"] != "checkpoint" or execution["target"] != public_target
-                or execution["session"] != target.session_id
-                or _generation(execution["generation"]) != target.generation
-                or manifest["checkpoint"] != plan.checkpoint_id or intent["checkpoint"] != plan.checkpoint_id
-                or manifest["scope"] != plan.scope or intent["scope"] != plan.scope
-                or manifest["template_revision"] != intent["template_revision"]
-                or _generation(intent["storage_bytes"]) != plan.max_material_bytes
-                or manifest["physical_parents"] != [] or intent.get("physical_parents", []) != []
-                or manifest["logical_parent"] is not None):
-            raise ValueError("failed manifest differs from the original Save")
-    except (IndexError, KeyError, TypeError) as error:
-        raise ValueError("incomplete failed Save identity") from error
-    _size(manifest["files"], plan.max_material_bytes)
-    return operation, manifest["files"]
-
-
 def write_ext4_volume(root, output, length):
     """Produce a private whole ext4 volume, preserving filesystem metadata."""
     if not root.is_dir() or root.is_symlink() or type(length) is not int or length < 1024**2 or length % 4096:
@@ -298,11 +231,20 @@ class CheckpointMaterials:
         with self._stage(plan, lengths) as stage:
             for index, (root, length) in enumerate(zip(roots, lengths, strict=True)):
                 volume = stage / (_label(index) + ".ext4")
-                self.encode(root, volume, length)
-                with _open_regular(volume) as stream:
-                    os.fchmod(stream.fileno(), 0o400)
-                    digest = _hash_stream(stream, length)
-                    os.fsync(stream.fileno())
+                try:
+                    self.encode(root, volume, length)
+                except OSError as error:
+                    if index == 0 and isinstance(error.__cause__, subprocess.SubprocessError):
+                        raise CaptureFailure("seal-process-material", error, tool="process-mke2fs") from error
+                    raise
+                try:
+                    with _open_regular(volume) as stream:
+                        os.fchmod(stream.fileno(), 0o400)
+                        digest = _hash_stream(stream, length)
+                        os.fsync(stream.fileno())
+                except OSError as error:
+                    phase = "sync-process-material" if index == 0 else "sync-root-material"
+                    raise CaptureFailure(phase, error) from error
                 records.append(_record(index, length, digest))
             self._seal(stage, plan, records)
         return records

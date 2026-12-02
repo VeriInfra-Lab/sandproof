@@ -12,7 +12,9 @@ from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, Target
 from tools.hot_fanout.checkpoint_linux import Process
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_resources import OBSERVE, RESERVE, RestoreResources
-from tools.hot_fanout.checkpoint_restore_routes import OBSERVE as OBSERVE_ROUTE, RestoreRoutes
+from tools.hot_fanout.checkpoint_restore_routes import (
+    BIND_SOURCE, OBSERVE as OBSERVE_ROUTE, RestoreRoutes, RestoreSourceCredentials,
+)
 from tools.hot_fanout.prepared import _configure_restore
 from tools.hot_fanout.service import _dispatch
 
@@ -209,6 +211,8 @@ class ProductRestore(unittest.TestCase):
             ready = self.routes.dispatch(request)
             self.assertEqual(ready["status"], "ready")
             self.assertEqual(ready["listener"]["port"], 31007)
+            self.assertEqual(len(ready["listener"]["source_revoked"]), 32)
+            self.assertNotEqual(ready["listener"]["source_revoked"], ready["listener"]["evidence"])
             self.assertNotIn("token", str(ready))
             self.assertEqual(probe.call_args.args, (31007, "old-token"))
             self.assertEqual(self.routes.dispatch(self.route(self.target, self.c))["status"], "unknown")
@@ -217,6 +221,12 @@ class ProductRestore(unittest.TestCase):
             self.registry.fenced = lambda *_: True
             probe.return_value = 200
             self.assertEqual(self.routes.dispatch(request)["status"], "unknown")
+            probe.side_effect = TimeoutError
+            self.assertEqual(self.routes.dispatch(request)["status"], "unknown")
+            probe.side_effect = None
+            probe.return_value = 401
+            with patch.object(self.listeners, "ready", side_effect=[True, False]):
+                self.assertEqual(self.routes.dispatch(request)["status"], "unknown")
         self.assertEqual(self.listeners.launches, 1)
 
     def test_candidate_route_loss_cannot_launch_from_observation(self):
@@ -276,3 +286,212 @@ class ProductRestore(unittest.TestCase):
             finally:
                 endpoint.shutdown()
                 server.join()
+
+
+    def test_branch_credential_binds_exact_770_port_and_rechecks_after_ack_loss(self):
+        branch = Target("session", "branch", "branch-c", 1)
+        sibling = Target("session", "branch", "sibling", 1)
+        branch_sdk, sibling_sdk = Process(23, 33, 43), Process(24, 34, 44)
+        self.registry._entry = {
+            branch: SimpleNamespace(port=31007, sdk=branch_sdk, gate="branch-c", source=self.witnesses.source),
+            sibling: SimpleNamespace(port=31008, sdk=sibling_sdk, gate="sibling", source=self.witnesses.source),
+        }.__getitem__
+        request = {"operation": BIND_SOURCE, "version": 1, "target": asdict(branch),
+                   "runtime": {"runtime_id": "runtime", "generation": 1},
+                   "source_port": 31007, "access_token": "branch-secret"}
+        credentials = RestoreSourceCredentials(self.owner, self.registry)
+        self.restore.product = self.resources, self.routes, credentials
+
+        def bind(message):
+            return _dispatch(None, message, self.restore)
+
+        expected = {"version": 1, "runtime": request["runtime"], "target": asdict(branch),
+                    "source_port": 31007, "status": "bound"}
+        listeners = {(31007, "branch-secret"): 200, (31008, "sibling-secret"): 200}
+        with (patch.object(Process, "current", return_value=True),
+              patch("tools.hot_fanout.checkpoint_restore_routes._pids",
+                    side_effect=lambda gate: {23} if gate == "branch-c" else {24}),
+              patch("tools.hot_fanout.checkpoint_restore_routes._workspace_matches", return_value=True),
+              patch("tools.hot_fanout.checkpoint_restore_routes._owns_tcp_listener", return_value=True),
+              patch("tools.hot_fanout.checkpoint_restore_routes._probe",
+                    side_effect=lambda port, token: listeners.get((port, token), 401)) as probe):
+            self.assertEqual(bind(dict(request, access_token="sibling-secret"))["status"], "unknown")
+            with self.assertRaises(ValueError):
+                bind(dict(request, target=asdict(sibling)))
+            self.assertEqual(bind(request), expected)
+            reopened = RestoreSourceCredentials(self.owner, self.registry)
+            self.restore.product = self.resources, self.routes, reopened
+            self.assertEqual(bind(request), expected)
+            with self.assertRaises(ValueError):
+                bind(dict(request, source_port=31008))
+            del listeners[(31007, "branch-secret")]
+            self.assertEqual(bind(request)["status"], "unknown")
+            self.assertTrue(all(call.args[0] == 31007 for call in probe.call_args_list))
+
+    def test_framed_retirement_keeps_original_until_both_writers_are_gone(self):
+        import socket
+        import threading
+        import time
+
+        from tools.hot_fanout.service import _firecracker_exchange, _read_frame, _reply, _write_frame
+
+        def exchange(message, *, drop_reply=False):
+            device, host = socket.socketpair()
+
+            def handle():
+                with device:
+                    line = device.makefile("rb", buffering=0).readline()
+                    if line != b"CONNECT 770\n":
+                        return
+                    device.sendall(b"OK 5252\n")
+                    send = (lambda *_: None) if drop_reply else _write_frame
+                    _reply(None, device, _read_frame, send, self.restore)
+
+            thread = threading.Thread(target=handle)
+            thread.start()
+            try:
+                with host:
+                    host.settimeout(2)
+                    return _firecracker_exchange(host, message, time.monotonic() + 2)
+            finally:
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+
+        self.assertEqual(self.resources.dispatch(self.allocation(RESERVE))["status"], "reserved")
+        self.restore.ingress = self.registry
+        self.restore.product = self.resources, self.routes, None
+        self.witnesses.c_state = "T"
+        self.phase("activating")
+        sdk = {"gone": False}
+        self.registry.retired_fenced_sdk = lambda *_: sdk["gone"]
+        self.registry.retire_fenced_sdk = Mock(side_effect=[
+            OSError("SDK gate is still populated"), None
+        ])
+
+        self.witnesses.source_signal = Mock(side_effect=lambda *_: setattr(self.witnesses, "c_state", "exited"))
+        context = {"version": 1, "plan": self.plan.wire(), "source": asdict(self.source)}
+        probe = dict(context, operation="checkpoint_restore_probe_retirement")
+        apply = dict(context, operation="checkpoint_restore_retire_registered_source", process=asdict(self.c))
+        observe = dict(apply, operation="checkpoint_restore_observe_retired_source")
+        route = self.route(self.target, self.b)
+        with patch("tools.hot_fanout.checkpoint_restore_routes._probe", return_value=401):
+            self.assertTrue(self.routes.install_selected(self.plan, self.prepared, 31007, "new-token"))
+            self.phase("candidate_active")
+            before = exchange(route)["listener"]
+            self.assertEqual(exchange(probe)["process"], asdict(self.c))
+            self.assertEqual(exchange(observe)["status"], "candidate_active")
+            self.assertEqual(exchange(apply)["status"], "unknown")
+            self.assertEqual(exchange(observe)["status"], "unknown")
+            self.assertTrue(self.restore.has_pending_effects())
+            self.assertFalse(self.resources.released(self.plan))
+            original_retire = self.registry.retire_fenced_sdk
+
+            def finish(*args):
+                original_retire(*args)
+                sdk["gone"] = True
+
+            self.registry.retire_fenced_sdk = finish
+            with self.assertRaises(OSError):
+                exchange(apply, drop_reply=True)
+            retired = exchange(observe)
+            self.assertEqual(retired["status"], "source_exited")
+            self.assertEqual(retired["receipt"]["candidate"], asdict(self.b))
+            self.assertEqual(exchange(probe)["process"], asdict(self.c))
+            self.assertEqual(exchange(route)["listener"], before)
+            self.assertEqual(exchange(dict(observe, process=asdict(self.b))), {"status": "rejected"})
+            self.assertNotIn("token", str(retired))
+        self.assertFalse(self.restore.has_pending_effects())
+        self.assertTrue(self.resources.released(self.plan))
+        self.witnesses.source_signal.assert_called_once()
+        self.assertEqual(original_retire.call_count, 2)
+
+    def test_retired_source_requires_original_managed_sdk_unit_stopped(self):
+        from tools.hot_fanout.workspace_registry import CGROUP, WorkspaceRegistry
+
+        registry = object.__new__(WorkspaceRegistry)
+        entry = SimpleNamespace(gate=CGROUP / "system.slice/sandproof-envd.service",
+                                source=SimpleNamespace(workspace="/work"),
+                                sdk=SimpleNamespace(current=lambda: False), identities=[None, (1, 2)])
+        registry._retirement_entry = lambda *_: entry
+        registry._retirement_gate = lambda *_: None
+        state = {"stopped": False}
+
+        def systemctl(args, **_):
+            self.assertEqual(args[-1], "sandproof-envd.service")
+            if "stop" in args:
+                state["stopped"] = True
+                return SimpleNamespace(returncode=0, stdout="")
+            output = ("ActiveState=inactive\nSubState=dead\n" if state["stopped"] else
+                      "ActiveState=activating\nSubState=auto-restart\n")
+            return SimpleNamespace(returncode=0, stdout=output)
+
+        with (patch("tools.hot_fanout.workspace_registry.subprocess.run", side_effect=systemctl) as service,
+              patch("tools.hot_fanout.workspace_registry._write_control") as kill):
+            self.assertFalse(registry.retired_fenced_sdk(self.plan, self.source))
+            registry.retire_fenced_sdk(self.plan, self.source)
+            self.assertTrue(registry.retired_fenced_sdk(self.plan, self.source))
+            registry.retire_fenced_sdk(self.plan, self.source)
+            self.assertEqual(sum("stop" in call.args[0] for call in service.call_args_list), 1)
+            kill.assert_not_called()
+
+    def test_whole_root_sdk_retirement_requires_its_protected_leaf(self):
+        from tools.hot_fanout import whole_root
+        from tools.hot_fanout.workspace_registry import WorkspaceRegistry
+
+        whole = SimpleNamespace(gate=whole_root.SDK, source=SimpleNamespace(workspace="/"))
+        self.assertEqual(WorkspaceRegistry._managed_sdk_unit(whole), "sandproof-envd.service")
+        whole.source.workspace = "/work"
+        self.assertIsNone(WorkspaceRegistry._managed_sdk_unit(whole))
+
+    def test_selected_socket_reports_actual_old_sdk_http_denial(self):
+        import http.server
+        import threading
+
+        from tools.hot_fanout.linux import _status
+
+        calls = []
+        state = {"old_status": 401}
+
+        class Endpoint(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                credential = self.headers.get("X-Access-Token")
+                calls.append(credential)
+                status = 200 if credential == "new-token" else state["old_status"]
+                self.send_response(status)
+                self.end_headers()
+
+        endpoint = http.server.HTTPServer(("127.0.0.1", 0), Endpoint)
+        with endpoint:
+            worker = threading.Thread(target=endpoint.serve_forever, daemon=True)
+            worker.start()
+            try:
+                port = endpoint.server_port
+                self.routes.ports = frozenset({port})
+                self.assertEqual(self.resources.dispatch(self.allocation(RESERVE))["status"], "reserved")
+                self.witnesses.c_state = "T"
+                self.phase("activating")
+
+                def ready(_plan, _prepared, port, token, binding):
+                    return (binding == {"listener_inode": 123}
+                            and _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.5, token=token) == 200)
+
+                with patch.object(self.listeners, "ready", side_effect=ready):
+                    self.assertTrue(self.routes.install_selected(self.plan, self.prepared, port, "new-token"))
+                    self.phase("candidate_active")
+                    request = self.route(self.target, self.b)
+                    calls.clear()
+                    first = self.routes.dispatch(request)["listener"]
+                    self.assertEqual(calls, ["new-token", "old-token", "new-token"])
+                    self.assertEqual(first["port"], port)
+                    state["old_status"] = 503
+                    self.assertEqual(self.routes.dispatch(request)["status"], "unknown")
+                    state["old_status"] = 403
+                    second = self.routes.dispatch(request)["listener"]
+                    self.assertEqual(second["evidence"], first["evidence"])
+                    self.assertNotEqual(second["source_revoked"], first["source_revoked"])
+            finally:
+                endpoint.shutdown()
+                worker.join()

@@ -12,12 +12,23 @@ import time
 NESTED = "/work/checkpoint-probe-" + "b" * 32
 
 
-def observe(pid, ticks, namespace):
+def observe(pid, ticks, namespace, whole_root=False):
     proc = Path("/proc") / str(pid)
     if (proc / "ns/pid").stat().st_ino != namespace:
         return False
     token = secrets.token_hex(16)
-    directory = os.open(NESTED, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    local_pid = pid
+    if whole_root:
+        status = (proc / "status").read_text().splitlines()
+        local_pid = next(int(row.split()[-1]) for row in status if row.startswith("NSpid:"))
+        workspace = os.open("work", flags)
+        try:
+            directory = os.open(Path(NESTED).name, flags, dir_fd=workspace)
+        finally:
+            os.close(workspace)
+    else:
+        directory = os.open(NESTED, flags)
     temporary = ".health-" + token
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
@@ -44,7 +55,7 @@ def observe(pid, ticks, namespace):
                 value = {}
             if value.get("token") == token:
                 fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-                return (value["pid"] == pid and value["start_ticks"] == int(fields[19]) == ticks
+                return (value["pid"] == local_pid and value["start_ticks"] == int(fields[19]) == ticks
                         and (proc / "ns/pid").stat().st_ino == namespace
                         and type(value["counter"]) is int and value["counter"] == value["offset"]
                         and type(value["nonce"]) is str and len(value["nonce"]) == 64)
@@ -56,7 +67,9 @@ def observe(pid, ticks, namespace):
 
 if __name__ == "__main__":
     try:
-        valid = observe(*map(int, sys.argv[1:]))
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        args = sys.argv[1:]
+        whole_root = args[-1:] == ["--whole-root"]
+        valid = observe(*map(int, args[:-1] if whole_root else args), whole_root=whole_root)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration):
         valid = False
     sys.exit(0 if valid else 1)

@@ -98,7 +98,9 @@ class WholeVmGuest:
                 return self.checkpoint.dispatch(request)
         if action in {"checkpoint_restore_whole_vm_branches", "checkpoint_observe_restored_whole_vm_branches"}:
             return self._fault("protocol", "requires-per-member-request")
-        if self.blocks_fanout() and action not in {"checkpoint_probe", "checkpoint_observe_runtime_binding"}:
+        if self.blocks_fanout() and action not in {
+            "checkpoint_probe", "checkpoint_observe_runtime_binding", "checkpoint_capture_diagnostic",
+        }:
             return self._fault("frozen-roster", "managed-ingress-fenced")
         return self.checkpoint.dispatch(request)
 
@@ -147,7 +149,7 @@ class WholeVmGuest:
         for path in self.owner.state.glob("*.json"):
             operation = json.loads(path.read_bytes())
             plan = Plan.parse(operation["plan"])
-            if operation["phase"] in {"discarded", "retired_capture", "failed_capture"} or plan.operation_id in settled:
+            if operation["phase"] in {"discarded", "retired_capture"} or plan.operation_id in settled:
                 settled.add(plan.operation_id)
             elif plan.kind == "capture" and operation["phase"] == "started" and self.owner.backend.observe(plan):
                 settled.add(plan.operation_id)

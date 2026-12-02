@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from dataclasses import asdict
+import hashlib
 import os
 from pathlib import Path
 import select
@@ -10,9 +11,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, Target
+from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, PreparationToolFailed, Target
 from tools.hot_fanout.checkpoint_linux import Process, _state, _wait
 from tools.hot_fanout.checkpoint_restore import LinuxRestoreEffects, RestoreGuest, _signal_exact
 
@@ -35,6 +37,7 @@ class KernelWitnesses(LinuxRestoreEffects):
 
     def __init__(self, source, candidate, directory):
         self.source = source
+        self.source_lookup = lambda _: SimpleNamespace(worker=source)
         self.candidate = candidate
         info = directory.stat()
         self.identity = {
@@ -184,7 +187,9 @@ class CheckpointRestoreTest(unittest.TestCase):
     def test_private_b_activation_and_old_writer_exit_are_real_and_replayed(self):
         self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
         child = self.prepare()
-        self.assertEqual(self.request("activate_candidate", prepared=self.prepared)["status"], "candidate_active")
+        active = self.request("activate_candidate", prepared=self.prepared)
+        self.assertEqual(active["status"], "candidate_active")
+        self.assertEqual(active["receipt"]["prepared"], self.prepared)
         self.open_owner()
         self.assertEqual(self.request("restore_observe")["status"], "candidate_active")
         with self.assertRaises(ValueError):
@@ -202,6 +207,19 @@ class CheckpointRestoreTest(unittest.TestCase):
         self.assertEqual([event for _, event in self.effects.signals],
                          [signal.SIGSTOP, signal.SIGCONT, signal.SIGKILL])
 
+    def test_source_probe_uses_registered_process_and_rejects_changed_runtime(self):
+        request = {
+            "operation": "checkpoint_restore_probe_source", "version": 1,
+            "plan": self.plan.wire(), "source": asdict(self.source_target),
+        }
+        reply = self.restore.dispatch(request)
+        self.assertEqual(reply["status"], "source_observed")
+        self.assertEqual(reply["process"], asdict(Process.read(self.source.pid)))
+        self.assertEqual(self.effects.signals, [])
+        request["plan"]["generation"] += 1
+        with self.assertRaises(ValueError):
+            self.restore.dispatch(request)
+
     def test_observe_does_not_dispatch_and_stale_process_is_not_signaled(self):
         self.assertEqual(self.request("restore_observe")["status"], "unknown")
         stale = Process(self.source.pid, self.effects.source.start_ticks + 1,
@@ -214,8 +232,138 @@ class CheckpointRestoreTest(unittest.TestCase):
     def test_discard_fences_activation_even_while_discard_is_unknown(self):
         self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
         child = self.prepare()
-        self.assertEqual(self.discard()["status"], "unknown")
+        with patch.object(self.owner.backend, "discard", wraps=self.owner.backend.discard) as clean:
+            self.assertEqual(self.discard()["status"], "unknown")
+            read = {"operation": "checkpoint_restore_observe_discarded", "version": 1,
+                    "plan": self.plan.wire()}
+            self.assertEqual(self.restore.dispatch(read)["status"], "unknown")
+            clean.assert_called_once()
         with self.assertRaises(ValueError):
             self.request("activate_candidate", prepared=self.prepared)
         self.assertEqual(_state(child.pid), "T")
         self.assertEqual(_state(self.source.pid), "T")
+
+    def test_refused_prepare_and_lost_discard_ack_keep_original_worker_and_fd(self):
+        first = {"version": 1, "plan": self.plan.wire(), "operation": "checkpoint_prepare"}
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        self.owner._write(self.owner.state / "restore.json", {"plan": self.plan.wire(), "phase": "imported"})
+        with (patch.object(self.owner.backend, "available", return_value=False, create=True),
+              patch.object(self.owner.backend, "execute", create=True) as execute):
+            # Simulate loss after writing the guest result. The next call is Observe.
+            self.restore.dispatch(first)
+            execute.assert_not_called()
+        self.open_owner()
+        self.assertEqual(self.restore.dispatch(dict(first, operation="checkpoint_observe"))["status"], "unavailable")
+        self.assertEqual(self.request("restore_observe")["status"], "source_frozen")
+        with self.assertRaises(ValueError):
+            self.request("continue_source")
+        observe_discard = dict(first, operation="checkpoint_restore_observe_discarded")
+        self.discard()  # Lose the successful discard response.
+        with patch.object(self.owner.backend, "discard", side_effect=AssertionError("observer retried discard")):
+            self.assertEqual(self.restore.dispatch(observe_discard)["status"], "discarded")
+        self.assertEqual(_state(self.source.pid), "T")
+        self.request("continue_source")  # Lose the successful response.
+        self.assertEqual(self.request("restore_observe")["status"], "source_continuing")
+        self.assertEqual(self.restore.dispatch(observe_discard)["status"], "discarded")
+        self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP),
+                                                (self.effects.source, signal.SIGCONT)])
+        self.assertEqual(Process.read(self.source.pid), self.effects.source)
+        self.assertEqual(self.advance(self.source), "21:21")
+
+    def test_reaped_prepare_tool_failure_is_distinct_from_ambiguous_exit(self):
+        from tools.hot_fanout.checkpoint_linux import ToolExitUnknown
+
+        def reply(operation):
+            return self.restore.dispatch({"version": 1, "plan": self.plan.wire(), "operation": operation})
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        journal = self.owner.state / "restore.json"
+        for failure, status in ((ToolExitUnknown("tool group remains"), "unknown"),
+                                (PreparationToolFailed("launcher exited"), "unavailable")):
+            self.owner._write(journal, {"plan": self.plan.wire(), "phase": "imported"})
+            with (patch.object(self.owner.backend, "available", return_value=True, create=True),
+                  patch.object(self.owner.backend, "execute", side_effect=failure, create=True)):
+                self.assertEqual(reply("checkpoint_prepare")["status"], status)
+            self.assertEqual(reply("checkpoint_observe")["status"], status)
+            self.assertEqual(_state(self.source.pid), "T")
+        self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP)])
+
+    def test_ingress_stays_closed_on_observe_and_reopens_only_on_continue(self):
+        class Ingress:
+            held_now = False
+
+            def fence(self, *_):
+                self.held_now = True
+
+            def fenced(self, *_):
+                return self.held_now
+
+            def held(self, *_):
+                return self.held_now
+
+            def release_if_held(self, *_):
+                self.held_now = False
+
+        self.restore.ingress = ingress = Ingress()
+        self.assertEqual(self.request("restore_observe")["status"], "unknown")
+        self.assertFalse(ingress.held_now)
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        self.assertTrue(ingress.held_now)
+        self.assertEqual(self.discard()["status"], "discarded")
+        signals = list(self.effects.signals)
+        self.assertEqual(self.request("restore_observe")["status"], "source_frozen")
+        self.assertEqual(self.effects.signals, signals)
+        self.assertTrue(ingress.held_now)
+        self.assertEqual(self.request("continue_source")["status"], "source_continuing")
+        self.assertFalse(ingress.held_now)
+        self.assertEqual(self.advance(self.source), "21:21")
+
+    def test_checkpoint_and_historical_selectors_share_the_original_listener(self):
+        from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest
+        from tools.hot_fanout.service import _dispatch
+
+        self.restore.owner = historical = HistoricalForkGuest(self.restore.owner, None)
+        request = {"operation": "observe", "batch_id": "legacy"}
+        with patch.object(historical, "branch_control", return_value={"status": "historical"}) as select_branch:
+            self.assertEqual(_dispatch(None, request, self.restore), {"status": "historical"})
+            select_branch.assert_called_once_with(request)
+            reply = _dispatch(None, {"operation": "checkpoint_restore_probe_source", "version": 1,
+                                    "plan": self.plan.wire(), "source": asdict(self.source_target)}, self.restore)
+            self.assertEqual(reply["status"], "source_observed")
+            select_branch.assert_called_once_with(request)
+        self.assertEqual(self.effects.signals, [])
+
+
+@unittest.skipUnless(sys.platform == "linux", "guest payload uses Linux memfd")
+class CompositionPayload(unittest.TestCase):
+    def test_archive_keeps_product_entry_and_both_checkpoint_handlers(self):
+        from zipfile import ZipFile
+        from tools.build_workspace_checkpoint_guest import _payload
+
+        with tempfile.TemporaryDirectory() as work:
+            first = Path(work) / "first"
+            second = Path(work) / "second"
+            _payload(first, entrypoint=b"# protected entry\n")
+            _payload(second, entrypoint=b"# protected entry\n")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            with ZipFile(first) as archive:
+                self.assertEqual(archive.read("__main__.py"), b"# protected entry\n")
+                for module in ("checkpoint_restore", "checkpoint_fork", "workspace_registry",
+                               "workspace_startup", "whole_vm", "service"):
+                    self.assertIn(f"tools/hot_fanout/{module}.py", archive.namelist())
+
+    def test_envd_memfd_uses_the_configured_product_digest(self):
+        from tools.hot_fanout.linux import pin_envd
+
+        image = b"isolated executable fixture"
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "envd"
+            path.write_bytes(image)
+            fd = pin_envd(path, hashlib.sha256(image).hexdigest())
+            try:
+                self.assertEqual(os.pread(fd, len(image), 0), image)
+                with self.assertRaises(OSError):
+                    os.write(fd, b"wrong")
+            finally:
+                os.close(fd)
+            with self.assertRaisesRegex(ValueError, "pinned build"):
+                pin_envd(path)

@@ -11,6 +11,7 @@ import stat
 from .checkpoint import Plan, Target, VERSION
 from .checkpoint_linux import Process, _pids, _state, _wait, _workspace_matches, source_matches
 from .control import private_directory, sync_directory
+from .linux import WHOLE_ROOT_SCOPE, _whole_root_matches
 from .workspace_registry import OBSERVE, REGISTER
 
 _FREEZE = "checkpoint_freeze_source"
@@ -18,7 +19,13 @@ _CONTINUE = "checkpoint_continue_source"
 _ACTIVATE = "checkpoint_activate_candidate"
 _EXIT = "checkpoint_retire_source"
 _OBSERVE = "checkpoint_restore_observe"
-_OPERATIONS = {_FREEZE, _CONTINUE, _ACTIVATE, _EXIT, _OBSERVE}
+_OBSERVE_DISCARD = "checkpoint_restore_observe_discarded"
+_PROBE_SOURCE = "checkpoint_restore_probe_source"
+_PROBE_RETIREMENT = "checkpoint_restore_probe_retirement"
+_RETIRE_REGISTERED = "checkpoint_restore_retire_registered_source"
+_OBSERVE_RETIRED = "checkpoint_restore_observe_retired_source"
+_OPERATIONS = {_FREEZE, _CONTINUE, _ACTIVATE, _EXIT, _OBSERVE, _PROBE_SOURCE,
+               _PROBE_RETIREMENT, _RETIRE_REGISTERED, _OBSERVE_RETIRED}
 _RUNNING = {"R", "S"}
 _FINISHED = {
     "freezing": "source_frozen",
@@ -108,11 +115,15 @@ class LinuxRestoreEffects:
         keeper = _process(receipt["keeper"])
         info = _scope(candidate.scope, candidate.merged)
         pids = _pids(candidate.scope)
-        if (receipt["scope"] != info["cgroup"] or candidate.init != keeper
+        whole = plan.scope == WHOLE_ROOT_SCOPE
+        workspace = "/" if whole else "/work"
+        matches = _whole_root_matches if whole else _workspace_matches
+        if (candidate.workspace != workspace or (whole and receipt.get("workspace") != workspace)
+                or receipt["scope"] != info["cgroup"] or candidate.init != keeper
                 or worker.pid_namespace != keeper.pid_namespace
                 or not {keeper.pid, worker.pid} <= pids or not _single_worker(worker)
-                or not _workspace_matches(keeper, candidate.merged)
-                or not _workspace_matches(worker, candidate.merged)
+                or not matches(keeper, candidate.merged)
+                or not matches(worker, candidate.merged)
                 or pids != _pids(candidate.scope) or info != _scope(candidate.scope, candidate.merged)):
             return None
         return _state(worker.pid)
@@ -147,8 +158,12 @@ class RestoreGuest:
         return getattr(self.owner, name)
 
     def has_pending_effects(self):
-        return any(json.loads(path.read_bytes())["phase"] not in {"source_continuing", "source_exited"}
-                   for path in self.directory.glob("*.json"))
+        for path in self.directory.glob("*.json"):
+            row = json.loads(path.read_bytes())
+            if (row["phase"] not in {"source_continuing", "source_exited"}
+                    or row.get("registered_retirement") and not row.get("registered_retired")):
+                return True
+        return False
 
     def export_materials(self, plan):
         return self.owner.export_materials(plan)
@@ -160,7 +175,7 @@ class RestoreGuest:
                 self._require_frozen(row)
             return self.owner.import_materials(plan, *args)
 
-    def dispatch(self, request):
+    def dispatch(self, request, *, prepare_failure=None):
         from .checkpoint_restore_resources import OPERATIONS as RESOURCE_OPERATIONS
         from .checkpoint_restore_routes import BIND_SOURCE, OBSERVE as OBSERVE_ROUTE
 
@@ -189,17 +204,30 @@ class RestoreGuest:
                 if self.product_required and self.product is None:
                     raise ValueError("protected Restore resources are unavailable")
                 return self._dispatch(action, request)
-            if action in {"checkpoint_prepare", "checkpoint_discard", "checkpoint_observe"}:
+            if action in {"checkpoint_prepare", "checkpoint_discard", "checkpoint_observe", _OBSERVE_DISCARD}:
                 if (request.keys() != {"operation", "version", "plan"}
                         or type(request["version"]) is not int or request["version"] != VERSION):
                     raise ValueError("invalid candidate request")
                 plan = Plan.parse(request["plan"])
                 self.owner._check_plan(plan)
                 row = self._load(plan)
+                if action == _OBSERVE_DISCARD:
+                    if plan.kind != "prepare":
+                        raise ValueError("discard observation requires the original candidate")
+                    candidate = self.owner._row(self.owner.state / (plan.operation_id + ".json"), plan)
+                    status = "unknown"
+                    if (row is not None and row["phase"] in {
+                            "discarding_candidate", "continuing", "source_continuing"}
+                            and candidate is not None and candidate["phase"] == "discarded"):
+                        sync_directory(self.owner.state)
+                        status = "discarded"
+                    return {"version": VERSION, "plan": plan.wire(), "status": status}
                 if row is not None:
                     phase = row["phase"]
                     if action == "checkpoint_prepare":
                         self._require_frozen(row)
+                        return self.owner._apply(action, plan, prepare_failure,
+                                                 remember_prepare_refusal=True)
                     if action == "checkpoint_discard":
                         if phase == "source_frozen":
                             self._require_frozen(row)
@@ -208,7 +236,7 @@ class RestoreGuest:
                         elif phase != "discarding_candidate":
                             raise ValueError("restore candidate is fenced against discard")
                         sync_directory(self.directory)
-            return self.owner.dispatch(request)
+            return self.owner.dispatch(request, prepare_failure=prepare_failure)
 
     def _require_frozen(self, row):
         if (row["phase"] != "source_frozen" or self.effects.source_state(
@@ -225,7 +253,14 @@ class RestoreGuest:
         sync_directory(self.directory)
 
     def _dispatch(self, action, request):
-        fields = {"operation", "version", "plan", "source", "process"}
+        fields = {"operation", "version", "plan", "source"}
+        probing = action in {_PROBE_SOURCE, _PROBE_RETIREMENT}
+        if not probing:
+            fields.add("process")
+        registered = action in {_PROBE_RETIREMENT, _RETIRE_REGISTERED, _OBSERVE_RETIRED}
+        if registered and (self.product is None or self.ingress is None):
+            raise ValueError("protected source retirement is unavailable")
+        action = {_RETIRE_REGISTERED: _EXIT, _OBSERVE_RETIRED: _OBSERVE}.get(action, action)
         if action == _ACTIVATE:
             fields.add("prepared")
             if self.product is not None:
@@ -239,6 +274,8 @@ class RestoreGuest:
                 or target.kind != plan.target.kind or target.target_id != plan.target.target_id
                 or target.generation >= plan.target.generation):
             raise ValueError("restore source and candidate differ in logical target")
+        if probing:
+            return self._probe(plan, target, action == _PROBE_RETIREMENT)
         process = _process(request["process"])
         original = {"plan": plan.wire(), "source": asdict(target), "process": asdict(process)}
         reply = {"version": VERSION, **original}
@@ -257,10 +294,15 @@ class RestoreGuest:
                 row = self._begin(plan, target, process, original)
             elif action != _OBSERVE:
                 row = self._advance(plan, target, process, row, action, request.get("prepared"), route)
+            if registered and action == _EXIT and not row.get("registered_retirement"):
+                row["registered_retirement"] = True
+                self._store(plan, row)
             if self.ingress is not None and row["phase"] not in {"source_continuing", "source_exited"}:
                 if row["phase"] == "freezing" and action == _FREEZE:
                     self.ingress.fence(plan, target)
-                if not self.ingress.fenced(plan, target):
+                exited = (registered and row["phase"] == "exiting"
+                          and self._retirement_worker_state(plan, target, process, row) == "exited")
+                if not exited and not self.ingress.fenced(plan, target):
                     return dict(reply, status="unknown")
             status = self._observe(plan, target, process, row, action != _OBSERVE)
             if self.ingress is not None and status == "source_continuing":
@@ -270,15 +312,54 @@ class RestoreGuest:
                     return dict(reply, status="unknown")
             if status == "unknown":
                 return dict(reply, status=status)
+            if status == "source_exited" and registered:
+                if not row.get("registered_retirement"):
+                    return dict(reply, status="unknown")
+                if action == _EXIT:
+                    self.ingress.retire_fenced_sdk(plan, target)
+                if not self.ingress.retired_fenced_sdk(plan, target):
+                    return dict(reply, status="unknown")
             if self.product is not None and status in {"source_continuing", "source_exited"}:
                 resources = self.product[0]
                 if action in {_CONTINUE, _EXIT}:
                     resources.release(plan)
                 if not resources.released(plan):
                     return dict(reply, status="unknown")
+            if status == "source_exited" and registered and not row.get("registered_retired"):
+                row["registered_retired"] = True
+                self._store(plan, row)
             return dict(reply, status=status, receipt=self._receipt(row))
         except OSError:
             return dict(reply, status="unknown")
+
+    def _probe(self, plan, target, retirement):
+        reply = {"version": VERSION, "plan": plan.wire(), "source": asdict(target)}
+        try:
+            row = self._load(plan)
+            if row is not None:
+                if row["source"] != asdict(target):
+                    raise ValueError("restore operation already binds another source")
+                worker = _process(row["process"])
+                scope = row["scope"]
+            else:
+                source = self.effects.source_lookup(target)
+                if source is None:
+                    return dict(reply, status="unknown")
+                worker = source.worker
+                _, scope = self.effects.source_binding(target, worker)
+            state = (self._retirement_worker_state(plan, target, worker, row)
+                     if retirement and row is not None else self.effects.source_state(target, worker, scope))
+            if retirement:
+                if (row is not None and row["phase"] in {"candidate_active", "exiting", "source_exited"}
+                        and state in {"T", "exited"}
+                        and self.effects.candidate_state(plan, row["prepared"]) in _RUNNING):
+                    return dict(reply, status="retirement_observed", process=asdict(worker),
+                                prepared=row["prepared"])
+            elif state in _RUNNING or state == "T":
+                return dict(reply, status="source_observed", process=asdict(worker), scope=scope)
+        except OSError:
+            pass
+        return dict(reply, status="unknown")
 
     def _begin(self, plan, target, worker, original):
         rows = list(self.directory.glob("*.json"))
@@ -340,7 +421,17 @@ class RestoreGuest:
         proof = {"source_scope": row["scope"]}
         if "prepared" in row:
             proof["candidate"] = row["prepared"]["process"]
+            proof["prepared"] = row["prepared"]
         return proof
+
+    def _retirement_worker_state(self, plan, target, worker, row):
+        try:
+            return self.effects.source_state(target, worker, row["scope"])
+        except FileNotFoundError:
+            if (row.get("registered_retirement") and row["phase"] in {"exiting", "source_exited"}
+                    and self.ingress.retired_worker(plan, target, worker, row["scope"])):
+                return "exited"
+            return None
 
     def _observe(self, plan, target, process, row, apply):
         phase = row["phase"]
@@ -360,7 +451,7 @@ class RestoreGuest:
                 dispatch = lambda: self.product[1].install_selected(
                     plan, row["prepared"], row["route"]["port"], row["route"]["access_token"])
         else:
-            state = lambda: self.effects.source_state(target, process, row["scope"])
+            state = lambda: self._retirement_worker_state(plan, target, process, row)
             done, initial, event = {
                 "freezing": ({"T"}, _RUNNING, signal.SIGSTOP),
                 "source_frozen": ({"T"}, set(), None),

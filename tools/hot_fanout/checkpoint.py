@@ -16,6 +16,44 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 PUBLIC_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
+class PrepareFailure(ValueError):
+    """A protected prepare boundary and a diagnostic without guest data."""
+
+    def __init__(self, stage, error=None):
+        super().__init__(stage)
+        self.stage = stage
+        self.errno = getattr(error, "errno", None)
+        self.exit_status = getattr(error, "exit_status", None)
+
+
+class PreparationToolFailed(PrepareFailure):
+    """The private Restore tool was reaped with a failed exit status."""
+
+    def __init__(self, error=None):
+        super().__init__("prepare_criu_restore", error)
+
+
+class CaptureFailure(OSError):
+    """Bounded private diagnosis, with no authority to retire a capture."""
+
+    def __init__(self, stage, error, *, tool=None, state_unknown=False):
+        super().__init__(str(error))
+        errno = getattr(error, "errno", None)
+        status = getattr(error, "exit_status", getattr(error.__cause__, "returncode", None))
+        kind = type(error).__name__
+        if type(error.__cause__).__name__ == "TimeoutExpired":
+            kind = "TimeoutError"
+        classes = {"OSError", "TimeoutError", "PermissionError", "FileNotFoundError",
+                   "ProcessLookupError", "CheckpointToolExit", "ToolExitUnknown", "ValueError",
+                   "RuntimeError"}
+        self.detail = {
+            "stage": stage, "error": kind if kind in classes else "error",
+            "errno": errno if type(errno) is int and 0 < errno <= 4095 else None,
+            "exit_status": status if type(status) is int and -255 <= status <= 255 else None,
+            "tool": tool, "tool_exit_unconfirmed": state_unknown,
+        }
+
+
 def _public_id(value):
     # Public ids are compared as data. Private operation and candidate ids
     # keep their separate constraints because they become path components.
@@ -198,11 +236,11 @@ class CheckpointGuest:
         stage.replace(path)
         sync_directory(self.state)
 
-    def dispatch(self, request, *, frozen_roster=()):
+    def dispatch(self, request, *, frozen_roster=(), prepare_failure=None):
         with self.requests:
-            return self._dispatch(request, frozen_roster=frozen_roster)
+            return self._dispatch(request, frozen_roster=frozen_roster, prepare_failure=prepare_failure)
 
-    def _dispatch(self, request, *, frozen_roster=()):
+    def _dispatch(self, request, *, frozen_roster=(), prepare_failure=None):
         if self.lock is None:
             raise OSError("checkpoint journal is closed")
         if type(request.get("version")) is not int or request["version"] != VERSION:
@@ -220,14 +258,28 @@ class CheckpointGuest:
                     "status": "available" if self.backend.available() else "unavailable"}
         if operation == "checkpoint_capture_retire":
             return self._retire_capture(request)
-        if operation in {"checkpoint_capture_failure_cleanup", "checkpoint_capture_failure_observe"}:
-            return self._cleanup_failed_capture(request)
         if request.keys() != {"operation", "version", "plan"}:
             raise ValueError("invalid checkpoint operation")
         plan = Plan.parse(request["plan"])
         self._check_plan(plan)
         if operation == "checkpoint_material_observe":
             return self._observe_import(plan)
+        if operation == "checkpoint_capture_diagnostic":
+            if plan.kind != "capture":
+                raise ValueError("diagnostic requires its original capture")
+            row = self._row(self.state / (plan.operation_id + ".json"), plan)
+            phase = None if row is None else row["phase"]
+            failure = (None if row is None else row.get("capture_failure")) or self._capture_preflight_failure(plan)
+            receipt_written = phase in {"retiring_capture", "retired_capture"}
+            if phase == "started":
+                probe = getattr(self.backend, "capture_receipt_written", None)
+                try:
+                    receipt_written = None if probe is None else probe(plan)
+                except (OSError, ValueError, RuntimeError) as error:
+                    receipt_written = None
+                    failure = failure or CaptureFailure("read-capture-receipt", error).detail
+            return {"version": VERSION, "plan": plan.wire(),
+                    "journal_phase": phase, "receipt_written": receipt_written, "failure": failure}
         if operation == "checkpoint_discard":
             if plan.kind != "prepare":
                 raise ValueError("discard requires a candidate plan")
@@ -235,7 +287,7 @@ class CheckpointGuest:
             raise ValueError("invalid checkpoint operation")
         elif operation != "checkpoint_observe" and operation != "checkpoint_" + plan.kind:
             raise ValueError("operation does not match checkpoint plan")
-        return self._apply(operation, plan)
+        return self._apply(operation, plan, prepare_failure)
 
     def _initial_runtime(self, operation, request):
         if request.keys() != {"operation", "version", "binding"}:
@@ -285,7 +337,7 @@ class CheckpointGuest:
             self._check_runtime(previous)
             if len(self.bindings) >= self.max_plans or any(
                 path.stem not in frozen_roster
-                and json.loads(path.read_bytes())["phase"] not in {"discarded", "retired_capture", "failed_capture"}
+                and json.loads(path.read_bytes())["phase"] not in {"discarded", "retired_capture"}
                 for path in self.state.glob("*.json")
             ):
                 raise ValueError("checkpoint runtime has unsettled work or binding history is full")
@@ -358,51 +410,6 @@ class CheckpointGuest:
             return dict(reply, status="unknown")
         return dict(reply, status="retired")
 
-    def _cleanup_failed_capture(self, request):
-        from .checkpoint_material import capture_failure_manifest
-
-        if request.keys() != {"operation", "version", "plan", "manifest", "manifest_sha256"}:
-            raise ValueError("invalid failed capture cleanup request")
-        plan = Plan.parse(request["plan"])
-        self._check_plan(plan)
-        digest = request["manifest_sha256"]
-        operation, files = capture_failure_manifest(plan, request["manifest"], digest)
-        path = self.state / (plan.operation_id + ".json")
-        row = self._row(path, plan)
-        reply = {"version": VERSION, "plan": plan.wire(), "operation": operation,
-                 "manifest_sha256": digest, "status": "unknown", "source": None}
-        if row is None:
-            return reply
-        phase = row["phase"]
-        if phase in {"retiring_capture", "retired_capture"}:
-            raise ValueError("capture is owned by its successful adoption")
-        if phase in {"cleaning_failed_capture", "failed_capture"}:
-            if row["manifest_sha256"] != digest or row["operation"] != operation:
-                raise ValueError("failed cleanup already binds another original manifest")
-            if phase == "failed_capture":
-                return dict(reply, status="cleaned", source=row["receipt"]["process"])
-        if request["operation"] == "checkpoint_capture_failure_observe":
-            return reply
-        try:
-            receipt = self.backend.observe(plan) if phase == "started" else row.get("receipt")
-            if type(receipt) is not dict:
-                return reply
-            if receipt.get("files") != files or receipt.get("checkpoint_id") != plan.checkpoint_id:
-                raise ValueError("failed manifest file set differs from captured bytes")
-            if not self.backend.capture_cleanup_continuity(plan, receipt):
-                return reply
-            row = {"plan": plan.wire(), "phase": "cleaning_failed_capture", "receipt": receipt,
-                   "operation": operation, "manifest_sha256": digest}
-            if phase == "started":
-                self._write(path, row)
-            if (self.backend.retire_capture(plan) is not True
-                    or not self.backend.capture_cleanup_continuity(plan, receipt)):
-                return reply
-            self._write(path, dict(row, phase="failed_capture"))
-        except OSError:
-            return reply
-        return dict(reply, status="cleaned", source=receipt["process"])
-
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         with self.requests:
             return self._import_materials(plan, host_manifest, original_operation, original_source, readers)
@@ -465,19 +472,30 @@ class CheckpointGuest:
         original = plan.wire()
         rows = [json.loads(path.read_bytes()) for path in self.state.glob("*.json")]
         existing = [row["plan"] for row in rows if row["plan"]["kind"] == plan.kind]
-        if (sum(row["phase"] not in {"retired_capture", "failed_capture"} for row in rows) >= self.max_plans
+        if (sum(row["phase"] != "retired_capture" for row in rows) >= self.max_plans
                 or (plan.kind == "capture" and len(existing) >= self.max_capture_history)
                 or any(item[key] == original[key] for item in existing)):
             raise ValueError("checkpoint scope already reserved or history full")
 
-    def _apply(self, operation, plan):
+    def _capture_preflight_failure(self, plan):
+        try:
+            row = json.loads((self.state / ".capture-preflight").read_bytes())
+        except (OSError, ValueError):
+            return None
+        return row["capture_failure"] if row["plan"] == plan.wire() else None
+
+    def _remember_capture_failure(self, path, row, failure):
+        try:
+            self._write(path, dict(row, capture_failure=failure))
+        except OSError:
+            pass  # Diagnostic failure never changes the charged outcome.
+
+    def _apply(self, operation, plan, prepare_failure=None, *, remember_prepare_refusal=False):
         original = plan.wire()
         path = self.state / (plan.operation_id + ".json")
         row = self._row(path, plan)
         phase = row["phase"] if row is not None else None
         reply = {"version": VERSION, "plan": original}
-        if phase in {"cleaning_failed_capture", "failed_capture"}:
-            return dict(reply, status="capture_failed" if phase == "failed_capture" else "unknown")
         if phase in {"retiring_capture", "retired_capture"}:
             return dict(reply, status="captured", receipt=row["receipt"])
         if operation == "checkpoint_discard" and phase not in {"discarding", "discarded"}:
@@ -487,22 +505,66 @@ class CheckpointGuest:
             self._write(path, {"plan": original, "phase": phase})
         elif ((phase is None and operation == "checkpoint_capture")
               or (phase == "imported" and operation == "checkpoint_prepare")):
-            if row is None:
-                self._reserve(plan)
-            ready = (getattr(self.backend, "capture_available", None)
-                     if plan.kind == "capture" else None)
-            if not (self.backend.available() if ready is None else ready(plan)):
+            if operation == "checkpoint_capture":
+                first_failure = self._capture_preflight_failure(plan)
+                refusal = getattr(self.backend, "capture_refusal", None)
+                stage = "capture-reservation"
+                try:
+                    self._reserve(plan)
+                    stage = "capture-available"
+                    if refusal is None:
+                        ready = getattr(self.backend, "capture_available", None)
+                        available = self.backend.available() if ready is None else ready(plan)
+                        error = None if available else CaptureFailure(stage, RuntimeError("capture unavailable"))
+                    else:
+                        error = refusal(plan)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self._remember_capture_failure(self.state / ".capture-preflight", {"plan": original},
+                                                  first_failure or CaptureFailure(stage, error).detail)
+                    if isinstance(error, RuntimeError):
+                        return dict(reply, status="unknown")
+                    raise
+                if error is not None:
+                    self._remember_capture_failure(self.state / ".capture-preflight", {"plan": original},
+                                                  first_failure or error.detail)
+                    return dict(reply, status="unavailable")
+            elif not self.backend.available():
+                if prepare_failure is not None and operation == "checkpoint_prepare":
+                    prepare_failure(PrepareFailure("prepare_capability"))
+                if remember_prepare_refusal:
+                    self._write(path, {"plan": original, "phase": "prepare_unavailable"})
                 return dict(reply, status="unavailable")
             phase = "started"
-            self._write(path, {"plan": original, "phase": phase})
+            started = {"plan": original, "phase": phase}
+            if operation == "checkpoint_capture" and first_failure is not None:
+                started["capture_failure"] = first_failure
+            try:
+                self._write(path, started)
+            except (OSError, ValueError, RuntimeError) as error:
+                if operation == "checkpoint_capture":
+                    self._remember_capture_failure(self.state / ".capture-preflight", {"plan": original},
+                                                  first_failure or CaptureFailure("write-capture-start", error).detail)
+                raise
             try:
                 self.backend.execute(plan)
-            except (OSError, ValueError, RuntimeError):
+            except (OSError, ValueError, RuntimeError) as error:
+                if operation == "checkpoint_capture" and first_failure is None:
+                    failure = error if isinstance(error, CaptureFailure) else CaptureFailure("capture-execution", error)
+                    self._remember_capture_failure(path, started, failure.detail)
+                if prepare_failure is not None and operation == "checkpoint_prepare":
+                    prepare_failure(error if isinstance(error, PrepareFailure)
+                                    else PrepareFailure("prepare_execution", error))
+                if remember_prepare_refusal and isinstance(error, PreparationToolFailed):
+                    self._write(path, {"plan": original, "phase": "prepare_unavailable"})
+                    return dict(reply, status="unavailable")
                 return dict(reply, status="unknown")
         elif phase in {None, "importing", "imported"}:
             return dict(reply, status="unknown")
         if phase == "discarded":
             return dict(reply, status="discarded")
+        if phase == "prepare_unavailable":
+            sync_directory(self.state)
+            return dict(reply, status="unavailable")
         try:
             if phase == "discarding":
                 if self.backend.discard(plan) is not True:

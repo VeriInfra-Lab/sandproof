@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from threading import Event, Thread
 
+from .checkpoint import CaptureFailure
 from .control import identifier
 from .linux import ENVD_SHA256, LinuxGuest, _write_control
 from .service import serve_from_checkpoint
@@ -55,11 +56,14 @@ def _configure_restore(restore, candidates, limits, native, envd):
 
 def _workspace_capability(scratch, probe):
     ready = Event()
+    failure = None
 
     def run():
+        nonlocal failure
         try:
             probe(scratch)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
+            failure = CaptureFailure("capture-tools-probe", error)
             LOGGER.warning("workspace tools probe failed (%s, errno=%s)",
                            type(error).__name__, getattr(error, "errno", None))
         else:
@@ -77,7 +81,12 @@ def _workspace_capability(scratch, probe):
         # path closed until the background probe has fully exited.
         return ready.is_set() and not worker.is_alive()
 
-    return start, available, worker
+    def capture_failure():
+        if available():
+            return None
+        return failure or CaptureFailure("capture-tools-probe-pending", RuntimeError("probe not ready"))
+
+    return start, available, worker, capture_failure
 
 
 @contextmanager
@@ -97,8 +106,9 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
     from .checkpoint import CheckpointGuest
     from .checkpoint_candidate import CandidateScopes
     from .checkpoint_linux import DEADLINE, LinuxCheckpoint, Source, probe_workspace_tools, source_matches
-    from .checkpoint_material import CheckpointMaterials, MaterialMounts
+    from .checkpoint_material import CheckpointMaterials, MaterialMounts, write_ext4_volume
     from .control import private_directory
+    from . import whole_root
 
     root = Path(root)
     candidate_cgroups = Path(candidate_cgroups)
@@ -107,8 +117,12 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
             or candidate_cgroups.parent != Path('/sys/fs/cgroup')):
         raise ValueError("workspace checkpoint paths must belong to protected guest startup")
     private_directory(root)
-    start_probe, tools_available, probe_worker = _workspace_capability(
+    start_probe, tools_available, probe_worker, capture_capability_failure = _workspace_capability(
         root / "capability", partial(probe_workspace_tools, require_deltafs=require_deltafs))
+    whole = scope == whole_root.SCOPE
+    if whole:
+        if registry is None or not registry.whole_root:
+            raise ValueError("whole-root checkpoint requires its protected boot registration")
 
     def wait_for_tools():
         # Only historical import waits. The boot identity listener and its old
@@ -116,9 +130,16 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
         probe_worker.join(timeout=2 * DEADLINE)
         return not probe_worker.is_alive()
 
+    if whole:
+        registry.tools_available = lambda: wait_for_tools() and tools_available()
+
     def available():
         if not tools_available():
             return False
+        if whole:
+            # A historical VM can prepare from its adopted B before any
+            # original source is admitted on that VM.
+            return True
         try:
             source = current_source()
             return isinstance(source, Source) and source_matches(source)
@@ -134,16 +155,21 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
             yield source
 
     candidates = CandidateScopes(root / "candidates", candidate_cgroups)
+
+    def encode(volume_root, volume, length):
+        writer = whole_root.write_root_volume if whole and volume.name == "layer-00.ext4" else write_ext4_volume
+        writer(volume_root, volume, length)
+
     backend = LinuxCheckpoint(root / "capture", capability=available, capture_boundary=exact_capture,
                               materials=CheckpointMaterials(root / "material", max_bytes=max_bytes,
-                                                          volume_sizes=volume_sizes),
+                                                          volume_sizes=volume_sizes, encode=encode),
                               material_mounts=MaterialMounts(root / "mounts"),
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity,
                               candidate_absent=candidates.absent,
                               capture_source=None if registry is None else lambda plan: registry.source_for(plan.target),
                               capture_scratch=capture_scratch,
-                              cleanup_continuity=None if registry is None else registry.prove_cleanup_continuity)
+                              capture_capability_failure=capture_capability_failure)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id,
                          max_capture_history=max_capture_history) as owner:

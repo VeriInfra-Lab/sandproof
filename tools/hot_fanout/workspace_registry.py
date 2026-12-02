@@ -11,8 +11,9 @@ from pathlib import Path
 import stat
 import subprocess
 
-from .checkpoint import Target, VERSION, _generation, _public_id, _runtime
+from .checkpoint import CaptureFailure, Target, VERSION, _generation, _public_id, _runtime
 from .checkpoint_linux import Process, Source, _pids, _wait, _workspace_matches, source_matches
+from . import whole_root
 from .control import identifier, private_directory, sync_directory
 from .linux import _decode, _owns_tcp_listener, _write_control
 
@@ -59,7 +60,7 @@ def _identity(path):
     return st.st_dev, st.st_ino
 
 
-def _sdk_cgroups_readonly(sdk):
+def _sdk_cgroups_readonly(sdk, *, whole=False):
     with Path(f"/proc/{sdk.pid}/mountinfo").open() as stream:
         data = stream.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
@@ -72,7 +73,7 @@ def _sdk_cgroups_readonly(sdk):
             if "ro" not in fields[5].split(","):
                 return False
             roots.append(fields[4])
-    return roots.count(str(CGROUP)) == 1
+    return not roots if whole else roots.count(str(CGROUP)) == 1
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,7 @@ class WorkspaceRegistry:
         required = {"scope", "max_plans", "max_bytes", "volume_bytes", "slots"}
         if (type(profile) is not dict
                 or not required <= profile.keys() <= required | {"max_capture_history", "capture_scratch",
-                                                                 "restore_resources"}
+                                                                 "restore_resources", "root_volume_bytes"}
                 or type(profile["slots"]) is not list or not 1 <= len(profile["slots"]) <= 64):
             raise ValueError("invalid protected workspace profile")
         _public_id(profile["scope"])
@@ -115,6 +116,16 @@ class WorkspaceRegistry:
                 or not restore["disk_bytes"] <= profile["max_bytes"]):
             raise ValueError("invalid protected original Restore budget")
         self.profile = profile
+        self.whole_root = profile["scope"] == whole_root.SCOPE
+        self.tools_available = None
+        if self.whole_root:
+            root_bytes = profile.get("root_volume_bytes")
+            if (type(root_bytes) is not int
+                    or not 1024**2 <= root_bytes <= profile["max_bytes"] - profile["volume_bytes"]
+                    or root_bytes % 4096):
+                raise ValueError("invalid whole-root volume geometry")
+        elif "root_volume_bytes" in profile:
+            raise ValueError("whole-root geometry cannot change the workspace format")
         self.slots = {}
         self.entries = {}
         self.reported_startup_failures = set()
@@ -128,6 +139,11 @@ class WorkspaceRegistry:
                     or type(slot["worker_unit"]) is not str
                     or not re.fullmatch(r"sandproof-checkpoint-[a-z0-9-]+\.service", slot["worker_unit"])):
                 raise ValueError("duplicate or invalid workspace slot")
+            if self.whole_root and (len(profile["slots"]) != 1
+                    or slot["kind"] != "session" or slot["workspace"] != str(whole_root.MERGED)
+                    or slot["work_cgroup"] != str(whole_root.WORKERS)
+                    or slot["sdk_cgroup"] != str(whole_root.SDK)):
+                raise ValueError("whole-root source requires its dedicated boot protected slot")
             self.slots[key] = slot
             original = self._record(key)
             if original is not None:
@@ -162,7 +178,8 @@ class WorkspaceRegistry:
         work, gate, merged, health = (Path(slot[key]) for key in
                                      ("work_cgroup", "sdk_cgroup", "workspace", "health"))
         worker, sdk = Process(**physical["worker"]), Process(**physical["sdk"])
-        source = Source(worker, worker, work, merged, (), merged)
+        init = Process(**physical["keeper"]) if self.whole_root else worker
+        source = self._source(init, worker, work, merged)
         self.entries[target] = Registration(source, sdk, gate, slot["port"], health,
                                             tuple(tuple(value) for value in physical["scope"]))
 
@@ -184,12 +201,30 @@ class WorkspaceRegistry:
                     or hashlib.file_digest(binary, "sha256").hexdigest() != SOURCE_ENVD_SHA256
                     or not sdk.current()):
                 raise ValueError("unexpected stock SDK executable")
-        source = Source(worker, worker, work, merged, (), merged)
-        if (not source_matches(source) or not _workspace_matches(sdk, merged)
-                or not _sdk_cgroups_readonly(sdk) or not _owns_tcp_listener(gate, slot["port"], observe=True)
+        init = whole_root.keeper() if self.whole_root else worker
+        source = self._source(init, worker, work, merged)
+        if (not source_matches(source) or not self._sdk_matches(source, sdk)
+                or not _sdk_cgroups_readonly(sdk, whole=self.whole_root)
+                or not _owns_tcp_listener(gate, slot["port"], observe=True)
                 or not self._application_health(health, source)):
             raise ValueError("workspace worker or SDK endpoint cannot be verified")
-        return {"worker": vars(worker), "sdk": vars(sdk), "scope": identities}
+        physical = {"worker": vars(worker), "sdk": vars(sdk), "scope": identities}
+        if self.whole_root:
+            physical["keeper"] = vars(init)
+        return physical
+
+    def _source(self, init, worker, work, merged):
+        if self.whole_root:
+            return Source(init, worker, work, merged, (whole_root.LOWER,), whole_root.ROOT / "upper", "/")
+        return Source(init, worker, work, merged, (), merged)
+
+    @staticmethod
+    def _sdk_matches(source, sdk):
+        if source.workspace == "/":
+            return (whole_root.matches(sdk, source.merged)
+                    and sdk.pid_namespace == source.init.pid_namespace
+                    and whole_root.same_mount_namespace(source.init, source.worker, sdk))
+        return _workspace_matches(sdk, source.merged)
 
     def _report_startup_failure(self, stage, error):
         if stage not in self.reported_startup_failures:
@@ -223,7 +258,7 @@ class WorkspaceRegistry:
             raise ValueError("workspace slot is already registered")
         observing = request["operation"] == OBSERVE
         if original is None:
-            if observing:
+            if observing or self.whole_root and (self.tools_available is None or not self.tools_available()):
                 return dict(reply, status="unknown")
             for other in self.slots:
                 recorded = self._record(other)
@@ -243,6 +278,8 @@ class WorkspaceRegistry:
             if observing:
                 return dict(reply, status="unknown")
             try:
+                if self.whole_root:
+                    _wait(lambda: len(_pids(whole_root.WORKERS)) == 1)
                 original["members"] = self._discover(slot)
             except (OSError, ValueError) as error:
                 self._report_startup_failure("writer-and-listener-observation", error)
@@ -254,7 +291,7 @@ class WorkspaceRegistry:
         try:
             entry = self._entry(target)
             ready = (source_matches(entry.source) and entry.sdk.current()
-                     and _workspace_matches(entry.sdk, entry.source.merged)
+                     and self._sdk_matches(entry.source, entry.sdk)
                      and _owns_tcp_listener(entry.gate, entry.port, observe=True))
         except (OSError, ValueError):
             ready = False
@@ -286,12 +323,17 @@ class WorkspaceRegistry:
         size = self.profile["volume_bytes"]
         if type(size) is not int or size <= 0:
             raise ValueError("invalid workspace volume geometry")
+        if self.whole_root:
+            if len(roots) != 2:
+                raise ValueError("whole-root standard capture requires exactly two volumes")
+            return [size, self.profile["root_volume_bytes"]]
         return [size] * len(roots)
 
     @staticmethod
     def _sdk_quiescent(entry):
-        if (not entry.sdk.current() or not _workspace_matches(entry.sdk, entry.source.merged)
-                or not _sdk_cgroups_readonly(entry.sdk)
+        whole = entry.source.workspace == "/"
+        if (not entry.sdk.current() or not WorkspaceRegistry._sdk_matches(entry.source, entry.sdk)
+                or not _sdk_cgroups_readonly(entry.sdk, whole=whole)
                 or _pids(entry.gate) != {entry.sdk.pid}
                 or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
             return False
@@ -300,8 +342,10 @@ class WorkspaceRegistry:
                 path = os.readlink(fd)
             except FileNotFoundError:
                 return False
-            if any(path == scope or path.startswith(scope + "/")
-                   for scope in ("/work", str(entry.source.merged))):
+            if whole and path.startswith("/") and path != "/dev/null":
+                return False
+            if not whole and any(path == scope or path.startswith(scope + "/")
+                                 for scope in ("/work", str(entry.source.merged))):
                 return False
         port = f"{entry.port:04X}"
         for kind in ("tcp", "tcp6"):
@@ -332,31 +376,148 @@ class WorkspaceRegistry:
         device, inode = entry.identities[1]
         return self.state / f"{device}-{inode}"
 
-    def fence(self, plan, target):
-        entry = self._entry(target)
-        path = self._fence_path(entry)
-        original = plan.wire()
-        if path.exists():
-            if _decode(path.read_bytes()) != original:
-                raise ValueError("workspace ingress is already held for another plan")
-        else:
-            if self._frozen(entry) or not self._sdk_quiescent(entry):
-                raise OSError("workspace SDK drain has not been confirmed")
-            with path.open("x", encoding="utf-8") as stream:
-                json.dump(original, stream, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            sync_directory(path.parent)
-        _write_control(entry.gate / "cgroup.freeze", b"1")
-        _wait(lambda: self._frozen(entry))
-        if not self.fenced(plan, target):
-            raise OSError("workspace SDK drain changed while fencing")
+    def fence(self, plan, target, *, diagnose_capture=False):
+        stage = "fence-sdk-registration"
+        try:
+            entry = self._entry(target)
+            path = self._fence_path(entry)
+            original = plan.wire()
+            stage = "fence-sdk-owner"
+            if path.exists():
+                if _decode(path.read_bytes()) != original:
+                    raise ValueError("workspace ingress is already held for another plan")
+            else:
+                stage = "fence-sdk-drain"
+                if self._frozen(entry) or not self._sdk_quiescent(entry):
+                    raise OSError("workspace SDK drain has not been confirmed")
+                stage = "fence-sdk-write"
+                with path.open("x", encoding="utf-8") as stream:
+                    json.dump(original, stream, separators=(",", ":"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                sync_directory(path.parent)
+            stage = "fence-sdk-freeze"
+            _write_control(entry.gate / "cgroup.freeze", b"1")
+            _wait(lambda: self._frozen(entry))
+            stage = "fence-sdk-recheck"
+            if not self.fenced(plan, target):
+                raise OSError("workspace SDK drain changed while fencing")
+        except (OSError, ValueError, RuntimeError) as error:
+            if diagnose_capture:
+                raise CaptureFailure(stage, error) from error
+            raise
 
     def fenced(self, plan, target):
         entry = self._entry(target)
         path = self._fence_path(entry)
         return (path.exists() and _decode(path.read_bytes()) == plan.wire()
                 and self._frozen(entry) and self._sdk_quiescent(entry))
+
+    def _retirement_entry(self, plan, target):
+        entry = self.entries.get(target)
+        if entry is None:
+            raise ValueError("workspace target has no protected registration")
+        path = self._fence_path(entry)
+        if (not path.exists() or _decode(path.read_bytes()) != plan.wire()
+                or _identity(entry.source.merged) != entry.identities[2]):
+            raise OSError("original SDK scope has no exact retirement fence")
+        return entry
+
+    @staticmethod
+    def _retirement_gate(path, identity):
+        # systemd can remove a service's empty cgroup after the process exits.
+        # An absent leaf is evidence only under its original protected parent.
+        _protected(path.parent)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        gate = _protected(path, cgroup=True)
+        if _identity(gate) != identity:
+            raise ValueError("retirement scope was replaced")
+        return gate
+
+    @staticmethod
+    def _retirement_empty(gate, *, frozen=False):
+        if gate is None:
+            return True
+        events = dict(row.split() for row in (gate / "cgroup.events").read_text().splitlines())
+        return (not _pids(gate) and events.get("populated") == "0"
+                and (not frozen or events.get("frozen") == "1"))
+
+    def retired_worker(self, plan, target, worker, scope):
+        entry = self._retirement_entry(plan, target)
+        if (entry.source.worker != worker or worker.current()
+                or scope != {
+                    "cgroup": {"device": entry.identities[0][0], "inode": entry.identities[0][1]},
+                    "workspace": {"device": entry.identities[2][0], "inode": entry.identities[2][1]},
+                }):
+            return False
+        gate = self._retirement_gate(entry.source.scope, entry.identities[0])
+        return self._retirement_empty(gate)
+
+    @staticmethod
+    def _managed_sdk_unit(entry):
+        if entry.gate == whole_root.SDK and entry.source.workspace == "/":
+            return "sandproof-envd.service"
+        if not entry.gate.is_relative_to(CGROUP / "system.slice"):
+            return None
+        unit = entry.gate.name
+        if (entry.gate.parent != CGROUP / "system.slice" or
+                (unit != "sandproof-envd.service"
+                 and not re.fullmatch(r"sandproof-checkpoint-[a-z0-9-]+-sdk\.service", unit))):
+            raise ValueError("unrecognized managed SDK retirement unit")
+        return unit
+
+    @staticmethod
+    def _managed_sdk_stopped(unit):
+        try:
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "--no-ask-password", "show",
+                 "--property=ActiveState", "--property=SubState", unit],
+                check=False, timeout=2, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        return (result.returncode == 0
+                and set(result.stdout.splitlines()) == {"ActiveState=inactive", "SubState=dead"})
+
+    def retired_fenced_sdk(self, plan, target):
+        entry = self._retirement_entry(plan, target)
+        gate = self._retirement_gate(entry.gate, entry.identities[1])
+        unit = self._managed_sdk_unit(entry)
+        return (not entry.sdk.current() and self._retirement_empty(gate, frozen=unit is None)
+                and (unit is None or self._managed_sdk_stopped(unit)))
+
+    def retire_fenced_sdk(self, plan, target):
+        if self.retired_fenced_sdk(plan, target):
+            return
+        entry = self._retirement_entry(plan, target)
+        gate = self._retirement_gate(entry.gate, entry.identities[1])
+        unit = self._managed_sdk_unit(entry)
+        live = gate is not None and not self._retirement_empty(gate)
+        # A replaced or shared leaf is never a cleanup target.
+        if live and (not self._frozen(entry) or not self._sdk_quiescent(entry)):
+            raise OSError("original SDK writers are still uncertain")
+        if unit is not None:
+            # Prevent Restart=on-failure from recreating C after cgroup.kill.
+            try:
+                subprocess.run(
+                    ["/usr/bin/systemctl", "--no-ask-password", "--no-block", "stop", unit],
+                    check=True, timeout=2, stdin=subprocess.DEVNULL, capture_output=True,
+                )
+            except subprocess.SubprocessError as error:
+                raise OSError("cannot stop original SDK restart authority") from error
+        if live:
+            # systemd may have deleted the cgroup after accepting the stop.
+            gate = self._retirement_gate(entry.gate, entry.identities[1])
+            if gate is not None and not self._retirement_empty(gate):
+                if not self._frozen(entry) or not self._sdk_quiescent(entry):
+                    raise OSError("original SDK writers changed while stopping")
+                _write_control(gate / "cgroup.kill", b"1")
+        _wait(lambda: self.retired_fenced_sdk(plan, target))
+        if not self.retired_fenced_sdk(plan, target):
+            raise OSError("original SDK writers are not confirmed gone")
 
     def release(self, plan, target):
         entry = self._entry(target)
@@ -380,25 +541,16 @@ class WorkspaceRegistry:
 
     @contextmanager
     def capture_boundary(self, plan):
-        self.fence(plan, plan.target)
-        yield self.source_for(plan.target)
+        self.fence(plan, plan.target, diagnose_capture=True)
+        try:
+            source = self.source_for(plan.target)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise CaptureFailure("fence-sdk-source", error) from error
+        yield source
         self.release(plan, plan.target)
 
     def prove_continuity(self, plan, source):
         return self._prove(plan, source, plan.target)
-
-    def prove_cleanup_continuity(self, plan, source):
-        target = plan.target
-        entry = self._entry(target)
-
-        def exact():
-            return (entry.source == source and not self.held(target)
-                    and source_matches(source) and entry.sdk.current()
-                    and _pids(entry.gate) == {entry.sdk.pid}
-                    and _workspace_matches(entry.sdk, source.merged)
-                    and _owns_tcp_listener(entry.gate, entry.port, observe=True))
-
-        return exact() and self._application_health(entry.health, source) and exact()
 
     def _prove(self, plan, source, target):
         entry = self._entry(target)
@@ -412,8 +564,11 @@ class WorkspaceRegistry:
     def _application_health(health, source):
         # The protected program queries this exact worker outside the SDK gateway.
         try:
-            subprocess.run([str(health), str(source.worker.pid), str(source.worker.start_ticks),
-                            str(source.worker.pid_namespace)], check=True, timeout=5,
+            args = [str(health), str(source.worker.pid), str(source.worker.start_ticks),
+                    str(source.worker.pid_namespace)]
+            if source.workspace == "/":
+                args.append("--whole-root")
+            subprocess.run(args, check=True, timeout=5,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            cwd=source.merged, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
         except (OSError, subprocess.SubprocessError):

@@ -10,7 +10,7 @@ from .checkpoint_linux import _pids, _workspace_matches
 from .checkpoint_restore import _process
 from .checkpoint_restore_resources import digest, original_pair
 from .control import private_directory, sync_directory
-from .linux import _owns_tcp_listener, _status
+from .linux import WHOLE_ROOT_SCOPE, _owns_tcp_listener, _status
 
 OBSERVE = "checkpoint_restore_observe_route"
 BIND_SOURCE = "checkpoint_restore_bind_source_credential"
@@ -20,6 +20,10 @@ _RUNNING = {"R", "S"}
 def _probe(port, token):
     # No client URL or path participates in this private SDK check.
     return _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.5, token=token)
+
+
+def _branch_source_port(value):
+    return type(value) is int and 31000 <= value < 31100
 
 
 def _credential(value):
@@ -123,9 +127,21 @@ class RestoreRoutes:
             return False
 
     def _candidate_ready(self, plan, row, old_token):
-        return (row["phase"] == "ready" and row["token"] != old_token
-                and self.listeners.ready(plan, row["prepared"], row["port"], row["token"], row["binding"])
-                and _probe(row["port"], old_token) in {401, 403})
+        return self._candidate_denial(plan, row, old_token) is not None
+
+    def _candidate_denial(self, plan, row, old_token):
+        if row["phase"] != "ready" or row["token"] == old_token:
+            return None
+
+        def same_listener():
+            return self.listeners.ready(plan, row["prepared"], row["port"], row["token"], row["binding"])
+
+        if not same_listener():
+            return None
+        denial = _probe(row["port"], old_token)
+        # A timeout, missing listener, or answer from a changed socket supplies
+        # no authentication fact about the original selected generation.
+        return denial if denial in {401, 403} and same_listener() else None
 
     def _source_listener(self, plan, target, process, restore):
         source, scope = self.restore.effects.source_binding(target, process)
@@ -140,7 +156,8 @@ class RestoreRoutes:
 
         def exact():
             return (entry.sdk.current() and _pids(entry.gate) == {entry.sdk.pid}
-                    and _workspace_matches(entry.sdk, source.merged)
+                    and (self.registry._sdk_matches(source, entry.sdk)
+                         if plan.scope == WHOLE_ROOT_SCOPE else _workspace_matches(entry.sdk, source.merged))
                     and _owns_tcp_listener(entry.gate, entry.port, observe=True)
                     and self.restore.effects.source_state(target, process, scope) in _RUNNING
                     and not self.registry.held(target))
@@ -151,7 +168,7 @@ class RestoreRoutes:
         return None
 
     def _candidate_listener(self, plan, process, restore):
-        if (restore["phase"] not in {"candidate_active", "source_exited"}
+        if (restore["phase"] not in {"candidate_active", "exiting", "source_exited"}
                 or restore.get("prepared", {}).get("process") != asdict(process)):
             return None
         row = self.owner._row(self._path(plan), plan)
@@ -162,9 +179,17 @@ class RestoreRoutes:
                 self.restore.effects.source_state(old, _process(restore["process"]), restore["scope"]) != "T"
                 or not self.registry.fenced(plan, old)):
             return None
-        if self._candidate_ready(plan, row, _credential(self.source_credential(old))):
+        if restore["phase"] == "exiting":
+            state = self.restore._retirement_worker_state(plan, old, _process(restore["process"]), restore)
+            if state not in {"T", "exited"} or (state == "T" and not self.registry.fenced(plan, old)):
+                return None
+        denial = self._candidate_denial(plan, row, _credential(self.source_credential(old)))
+        if denial is not None:
             facts = {key: row[key] for key in ("plan", "source", "process", "scope", "prepared", "binding", "port")}
-            return {"port": row["port"], "evidence": digest(facts)}
+            listener = digest(facts)
+            return {"port": row["port"], "evidence": listener,
+                    "source_revoked": digest({"source": restore["source"], "listener": listener,
+                                              "decision": "old_sdk_credential_rejected", "http_status": denial})}
         return None
 
     def dispatch(self, request):
@@ -218,10 +243,13 @@ class RestoreSourceCredentials:
         row = json.loads(self._path(target).read_bytes())
         if (row["target"] != asdict(target) or _runtime(row["runtime"]) != self.owner.runtime):
             raise ValueError("restore source credential belongs to another execution")
+        if target.kind == "branch" and not _branch_source_port(row.get("source_port")):
+            raise ValueError("restore source credential has no original branch port")
         return _credential(row["token"])
 
     def bind(self, request):
-        if (request.keys() != {"operation", "version", "runtime", "target", "access_token"}
+        fields = {"operation", "version", "runtime", "target", "access_token"}
+        if (request.keys() not in (fields, fields | {"source_port"})
                 or request["operation"] != BIND_SOURCE
                 or type(request["version"]) is not int or request["version"] != VERSION):
             raise ValueError("invalid protected restore source credential")
@@ -229,19 +257,35 @@ class RestoreSourceCredentials:
         target = Target.parse(request["target"])
         token = _credential(request["access_token"])
         original = {"runtime": request["runtime"], "target": asdict(target)}
+        if target.kind == "branch":
+            port = request.get("source_port")
+            if not _branch_source_port(port):
+                raise ValueError("missing protected branch source port")
+            original["source_port"] = port
+        elif "source_port" in request:
+            raise ValueError("original workspace has its template SDK port")
         row = dict(original, token=token)
         path = self._path(target)
-        if path.exists():
-            if json.loads(path.read_bytes()) != row:
-                raise ValueError("original restore source credential changed")
-        else:
+        exists = path.exists()
+        if exists and json.loads(path.read_bytes()) != row:
+            raise ValueError("original restore source credential changed")
+        if not exists or target.kind == "branch":
             entry = self.registry._entry(target)
-            if (self.registry.held(target) or not entry.sdk.current()
-                    or _pids(entry.gate) != {entry.sdk.pid}
-                    or not _owns_tcp_listener(entry.gate, entry.port, observe=True)
-                    or _probe(entry.port, token) != 200
-                    or not entry.sdk.current() or self.registry.held(target)):
+            if target.kind == "branch" and entry.port != original["source_port"]:
+                raise ValueError("registered branch SDK port changed")
+
+            def exact():
+                return (not self.registry.held(target) and entry.sdk.current()
+                        and _pids(entry.gate) == {entry.sdk.pid}
+                        and _owns_tcp_listener(entry.gate, entry.port, observe=True)
+                        and (self.registry._sdk_matches(entry.source, entry.sdk)
+                             if getattr(self.owner, "scope", None) == WHOLE_ROOT_SCOPE
+                             else (target.kind == "session"
+                                   or _workspace_matches(entry.sdk, entry.source.merged))))
+
+            if not exact() or _probe(entry.port, token) != 200 or not exact():
                 return dict(original, version=VERSION, status="unknown")
+        if not exists:
             if len(list(self.directory.glob("*.json"))) >= self.owner.max_plans:
                 raise ValueError("protected Restore source history full")
             self.owner._write(path, row)
