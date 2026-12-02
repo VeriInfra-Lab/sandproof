@@ -453,7 +453,7 @@ bash scripts/python-entry.sh -m tools.ci_lookup_acceptance closeout \
 
 试点固定 [QEDup 源码版本 dffb0fc](https://github.com/ningZhang-cs/qedup/tree/dffb0fc64b53d1f8c001041de94bbc6778acfab7)。从该提交预装 CLI，使用 ning 上已配置的 Rust nightly、Charon/Aeneas 及 Lean/Lake 环境。首次运行保留工具和依赖摘要；`QEDUP_LAKE_PROJECT` 应指向具有匹配 Aeneas 导入的已构建项目。
 
-首个单元对应宿主重开后重新授权前的身份检查。规格要求请求、中心、操作种类、父载体和端口五项都相同。Lean 定理直接引用从 Rust 生成的函数，原宿主回归另行检查迟到授权与首次实际派发。配置位于 [qedup.toml](../qedup.toml)。
+首个单元对应宿主重开后重新授权前的身份检查。规格要求请求、中心、操作种类、父载体和端口五项都相同。Lean 定理直接引用从 Rust 生成的函数，对应的 Cargo 用例复用已有 32 种布尔组合的 Rust 反例入口。涉及 SQLite、mTLS 和时间的宿主回归单独从 PR 的正式用例清单执行，保留当次派发结果。配置位于 [qedup.toml](../qedup.toml)。
 
 在本次候选的干净检出中，`base` 使用真实 PR 基线提交。每个运行单独保存 JSON 和退出码。
 

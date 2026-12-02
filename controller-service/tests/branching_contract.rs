@@ -1,3 +1,6 @@
+#[path = "../../verification/experiments/branch-observation-wait/extract.rs"]
+mod observation_guard_contract;
+
 use sandproof_controller_service::application::branching::{
     BranchTarget, PublicBranchBatchRequest, PublicBranchBatchResult, valid_ready_targets,
 };
