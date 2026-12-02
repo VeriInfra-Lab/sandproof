@@ -1,0 +1,28 @@
+import GetterConstructionCase
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationPremises
+open SourceEndReceiptValues
+
+theorem full_binding : SourceFullBindingActual.controller.lifecycle_inbox.source_work.full.validate.full_binding
+    noRequestSaved noRequestCapture.full = .ok (.Ok ()) := by
+  have normal := SourceFullBindingValues.normal
+  rw [SourceFullBindingProof.actual_contract _ _ SourceFullBindingValues.represented] at normal
+  exact (SourceFullBindingProof.actual_contract _ _ SourceFullBindingValues.represented).trans normal
+
+theorem generation_values :
+    GetterParent.Case.plan.generation = 2#u64 ∧ noRequestSaved.work.anchor.native.generation = 101#u64 :=
+  ⟨rfl, rfl⟩
+
+theorem generation_refuses : GetterParent.Case.plan.generation ≠ noRequestSaved.work.anchor.native.generation :=
+  by decide
+
+theorem material_values : noRequestCapture.completed = none ∧ noRequestCapture.material_bytes = some 3#u64 :=
+  ⟨rfl, rfl⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationPremises
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationPremises.full_binding
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationPremises.generation_values
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationPremises.generation_refuses
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationPremises.material_values

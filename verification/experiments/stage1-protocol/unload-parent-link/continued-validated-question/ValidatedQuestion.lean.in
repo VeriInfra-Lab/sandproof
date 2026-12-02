@@ -1,0 +1,56 @@
+import JointRowConnected
+import JointRowEncoding
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion
+open JointRow
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+
+def sharedEnd (other : Ports) (io : SourceEndReceiptModel.Ports) : Ports :=
+  {other with endCalls := io.validation}
+
+def calls (other : Ports) (late : Later B) (io : SourceEndReceiptModel.Ports) :=
+  letI := withMatcher (sharedEnd other io)
+  GetterParent.calls base ReceiptGuard.Original (GetterConstruction.calls base (plugged base late)) io
+
+/-- For an arbitrary recovered identity and first matching row, use the real validator,
+    the row's own getter, and the sandbox read from this same World. -/
+theorem first_answer (other : Ports) (late : Later B) (io : SourceEndReceiptModel.Ports)
+    (world : SourceOrigin.World) (b : SourceOrigin.Historical.Binding) (snap : SourceOrigin.Native)
+    (id : SourceOrigin.Identity) (rows : @RecordSelect.Sources (rowReps B)) (r : Row B)
+    (recover : SourceOrigin.history world b snap = .ok (some id))
+    (first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id rows r)
+    (rep : SourceEndReceiptModel.Representable (GetterRow.row base r)) :
+    letI : Base := rowReps B
+    ∃ plan hand saved capture, planAt world id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ r.capture = some capture ∧
+      ∀ seen box, @check (withMatcher (sharedEnd other io)) (GetterRow.row base r) world = .ok (.Ok ()) →
+        SourceEndReceiptModel.outcome io (GetterRow.row base r) = .ok (.Ok (some seen)) →
+        RecoveredQuestion.receipt saved.end_receipt = seen → r.work.anchor.native.current_vm = some saved.vm →
+        sandboxAt world id.key.sandbox = .ok (some box) →
+        actual B (calls base other late io) r world =
+          .ok (.Ok (some (GetterConstruction.answer base id capture.full r.work.requirement seen box))) := by
+  letI := withMatcher (sharedEnd other io)
+  exact GetterConstruction.first_answer base (plugged base late) io world b snap id rows r recover first rep
+
+def answer (id : SourceOrigin.Identity) (box : RecoveredQuestion.OriginSandbox) :=
+  letI : Base := rowReps B
+  GetterConstruction.answer base id ValidationCandidate.capture.full
+    (ValidationCandidate.selected base).work.requirement ReceiptGuard.Case.expected box
+
+def Contract (run : Run B) (other : Ports) (late : Later B) (box : RecoveredQuestion.OriginSandbox) : Prop :=
+  run (calls base other late SourceEndReceiptValues.io) (ValidationCandidate.selected base) (ValidationCandidate.world box) =
+    .ok (.Ok (some (answer base ValidationCandidate.id box)))
+
+theorem normal (other : Ports) (late : Later B) (box : RecoveredQuestion.OriginSandbox) (bytes : alloc.vec.Vec U8)
+    (encoded : other.encoded.encode_capture ValidationCandidate.capture = .ok (.Ok bytes))
+    (fits : alloc.vec.Vec.len bytes ≤ 131072#usize) :
+    Contract base (actual B) other late box :=
+  constructed (sharedEnd other SourceEndReceiptValues.io) base box late bytes encoded fits rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion.first_answer
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion.normal

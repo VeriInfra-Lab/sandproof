@@ -1,0 +1,72 @@
+import ValidatedQuestion
+import GetterConstructionLocalView
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion
+open JointRow ValidationCandidate
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+local notation "changed" => @LocalKeyActual.controller.lifecycle_inbox.source_work.full.continuation.work ⟨B⟩
+
+theorem wrong_answer (other : Ports) (late : Later B) (box : RecoveredQuestion.OriginSandbox) (bytes : alloc.vec.Vec U8)
+    (encoded : other.encoded.encode_capture capture = .ok (.Ok bytes))
+    (fits : alloc.vec.Vec.len bytes ≤ 131072#usize) :
+    changed (calls base other late SourceEndReceiptValues.io) (selected base) (world box) =
+      .ok (.Ok (some (answer base {ValidationCandidate.id with key := {ValidationCandidate.id.key with operation := 3#u64}} box))) := by
+  letI : Base := rowReps B
+  let port := calls base other late SourceEndReceiptValues.io
+  have keyRead : keyOf B (selected base) = .ok (some id.key) :=
+    (RecordKey.projection (RecoveredQuestion.questionReps B) (selected base)).trans (by rfl)
+  have fullRead : fullOf B (selected base) = .ok (some capture.full) :=
+    (RetainedFull.reads_selected_full (RecoveredQuestion.questionReps B) (selected base)).trans (by rfl)
+  have planRead := plan_read box
+  have boxRead : sandboxAt (world box) ValidationCandidate.id.key.sandbox = .ok (some box) := box_read box
+  unfold keyOf at keyRead
+  unfold fullOf at fullRead
+  unfold planAt at planRead
+  unfold sandboxAt at boxRead
+  have valid : port.validate (selected base) (world box) = .ok (.Ok ()) := by
+    change @check (withMatcher (sharedEnd other SourceEndReceiptValues.io)) (GetterRow.row base ((GetterRow.row base).symm source)) _ = _
+    rw [Equiv.apply_symm_apply]
+    exact checked_seal (sharedEnd other SourceEndReceiptValues.io) box bytes encoded fits rfl
+  have got : port.receipt (selected base) = .ok (.Ok (some GetterParent.Case.saved.end_receipt)) := by
+    change GetterTransport.mapRead (ReceiptGuard.Original _ (GetterRow.row base ((GetterRow.row base).symm source))) = _
+    rw [Equiv.apply_symm_apply, correct_getter]
+    simp [GetterTransport.mapRead, ReceiptGuard.Case.expected, ReceiptGuard.Case.saved,
+      GetterTransport.restore, GetterTransport.toOriginSeal]
+  have equal : port.compareReceipt.eq GetterParent.Case.saved.end_receipt GetterParent.Case.saved.end_receipt = .ok true := by
+    change LocalCase.compare.eq _ _ = _
+    simp [LocalCase.compare, EndComparison.receipt_eq]
+  have vmRead : (selected base).work.anchor.native.current_vm = some GetterParent.Case.saved.vm := rfl
+  have vm := SourceSavedQuestionProof.option_vm_eq (some GetterParent.Case.saved.vm) (some GetterParent.Case.saved.vm)
+  have req : port.requirement (selected base).work = .ok (selected base).work.requirement := GetterConstruction.reads_requirement base _
+  have copy : port.cloneRequirement (selected base).work.requirement = .ok (selected base).work.requirement :=
+    GetterConstruction.copies_requirement base _
+  have net : port.cloneNetwork box.policy = .ok box.policy := GetterConstruction.copies_policy _
+  have hand : pausePlan.capture = some GetterParent.Case.hand := rfl
+  change changed port _ _ = _
+  simp only [LocalKeyActual.controller.lifecycle_inbox.source_work.full.continuation.work,
+    keyRead, planRead, hand, core.option.Option.ok_or, bind_tc_ok, core.result.Result.Insts.CoreOpsTry.branch,
+    CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, port.onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    valid, got, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, equal,
+    vmRead, vm, decide_true, boxRead, fullRead, SourceSavedQuestionProof.clone_full, req, copy, net]
+  simp only [not_true_eq_false, decide_false, Bool.false_eq_true, if_false, port, calls, GetterParent.calls,
+    GetterConstruction.calls, GetterConstruction.answer, answer,
+    SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source, bind_tc_ok]
+  rfl
+
+theorem rejects (other : Ports) (late : Later B) (box : RecoveredQuestion.OriginSandbox) (bytes : alloc.vec.Vec U8)
+    (encoded : other.encoded.encode_capture capture = .ok (.Ok bytes))
+    (fits : alloc.vec.Vec.len bytes ≤ 131072#usize) :
+    ¬ Contract base changed other late box := by
+  intro claimed
+  have same := claimed.symm.trans (wrong_answer base other late box bytes encoded fits)
+  simp only [Result.ok.injEq, core.result.Result.Ok.injEq, Option.some.injEq] at same
+  exact (by decide : (2#u64 : U64) ≠ 3#u64) (congrArg (fun (q : Question) => q.identity.key.operation) same)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion.wrong_answer
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidatedQuestion.rejects

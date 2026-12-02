@@ -1,0 +1,28 @@
+#[cfg(test)]
+impl SourceWorkRecord {
+    pub(in crate::controller) fn proof_validated_question(&self, world: &core::World) {
+        let key = key(self).unwrap();
+        let plan = world.operation_plan(key).unwrap();
+        let saved = plan.capture.unwrap().original_continuation().unwrap();
+        let sandbox = world.sandbox_record(key.sandbox).unwrap();
+        let end = self.capture_work_end_receipt().unwrap().unwrap();
+        assert_eq!(saved.end_receipt, end);
+        assert_ne!(key.operation, self.work.anchor.local.operation);
+        super::validate_record(self, world).expect("the recovered Full row must pass validation");
+        let question = work(self, world).unwrap().expect("a validated question");
+        let identity = question.identity();
+        assert_eq!(identity.epoch, plan.epoch);
+        assert_eq!(identity.generation, plan.generation);
+        assert_eq!(identity.vm, saved.vm);
+        assert_eq!(identity.key.sandbox, key.sandbox);
+        assert_eq!(question.full(), self.full_capture().unwrap());
+        assert_eq!(question.source(), self.work.requirement());
+        assert_eq!(question.end_receipt(), end);
+        assert_eq!(question.network_policy(), &sandbox.policy);
+        assert_eq!(question.file_policy(), sandbox.file_policy);
+        assert_eq!(
+            identity.key.operation, key.operation,
+            "the validated question must use the recovered capture operation"
+        );
+    }
+}
