@@ -84,6 +84,13 @@ AUDITS.update('SandproofActualRecordRust.ValidatedUnloadMapping.'+n for n in (
 
 SHA = {'Types': 'db97009e871f38f0a63b65375f6a876736292ef6bf45bf7bf1dfe06aec60cdc6',
        'Funs': 'a0f22ba475ab2ac45b8475697e41ddcf235816b43aa737f3a16c1a03871de486'}
+# The current recording provider and the public extraction must move together.
+# Preserve the raw comparison for both registered source pairs.
+TYPES_BY_RECORDING_PROVIDER = {
+    '9337104b6809b423b01f16c795a13fdab7baea02be82e1bfa56a17745361aaa4': SHA['Types'],
+    '7150f5d8c572b3b62c5eae6bacb4398ef765fce30a517643d842efb727041596':
+        'df14354ab9c1fb1f7752ef8c7d8c76e7cd987c5d51f18a4c6c574ffec384e115',
+}
 BINDERS = {'Types': b'variable [FileHandle]',
            'Funs': b'variable [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]'}
 NAMESPACE = b'namespace SandproofActualRecordRust\n'
@@ -91,7 +98,9 @@ PROVIDER = Path('verification/experiments/create-transaction-link/current')
 
 
 def bound_page(name, public, previous):
-    require(codec.digest(public) == SHA[name] and public.count(NAMESPACE) == 1,
+    expected = (TYPES_BY_RECORDING_PROVIDER.get(codec.digest(previous))
+                if name == 'Types' else SHA[name])
+    require(codec.digest(public) == expected and public.count(NAMESPACE) == 1,
             'public journal translation changed: '+name)
     # Each previous generated declaration (including its Rust source annotation) is retained.
     blocks = re.split(rb'^/-- ', previous.split(b'\nend SandproofActualRecordRust')[0], flags=re.M)[1:]
