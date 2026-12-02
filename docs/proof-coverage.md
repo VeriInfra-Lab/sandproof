@@ -579,6 +579,13 @@ mTLS、SQLite 准备/释放、实际来宾 cgroup/网络与分支 SDK 对应仍�
 配置可单独切换，持久记录仍以原修订验证。该登记和解析实现的形式对应、完整冷启动链及
 同部署切换/回退的隔离实机仍待独立验收。
 
+#1199 的独立中心栈 `713fa579` 与快进候选 `643f4891` 的 Rust、测试、Cargo 和局部 Lean
+源码逐字节相同。后者只继承 #1197 的 `e321550c` 对 Stage1 总冻结清单的三条摘要调整。
+两条历史模型证据适用于同字节的 `CenterPublication.lean` 与 `MaterialAdoption.lean`。
+V3 transaction-source 的 `controller-service/src/lib.rs` 共享收据导出需要原来源准入复核。
+Create、capture-caller、四处 pause 及 protocol-convergence 的冻结还列出已扩展的中心测试
+根和 Redis 丢回包夹具。夹具变化要按实际调用核对，局部模型不关闭 Rust、两库事务、物理
+回执或完整 Stage1 对应的证明缺口。
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`
 身份按明确影响核对复用，不称七场都在 b81 重跑。续期组合另有真实 Redis 正反回归。
