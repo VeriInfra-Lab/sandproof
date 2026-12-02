@@ -425,12 +425,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host_branch_data_route(identity, context, kind, self.clock.now_ms()?)
             .map_err(route_error)?;
         if let Some(original) = original
-            && (original.identity != *identity
-                || original.context != *context
-                || original.kind != kind
-                || original.route.parent() != route.parent()
-                || original.route.port() != route.port()
-                || !same_secret(original.route.token().as_bytes(), route.token().as_bytes()))
+            && (!crate::application::branching::observation_guard::metadata_matches(
+                original.identity == *identity,
+                original.context == *context,
+                original.kind == kind,
+                original.route.parent() == route.parent(),
+                original.route.port() == route.port(),
+            ) || !same_secret(original.route.token().as_bytes(), route.token().as_bytes()))
         {
             return Err(ApplicationError::NotFound.into());
         }

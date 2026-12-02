@@ -5,6 +5,8 @@ pub mod historical;
 mod authorization;
 #[cfg(feature = "durable")]
 pub use authorization::{HostBranchAuthorizationError, HostBranchObservation};
+#[cfg(feature = "durable")]
+pub(crate) use authorization::observation_guard;
 
 use sandproof_protocol::{
     ResourceId, SandboxId,
