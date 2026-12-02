@@ -274,6 +274,21 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --case "
 停住时实际枚举未发布的路由，最终核对原逐路清理和 C 继续。该驱动保持准备、发布和真实
 资源收尾分开取证。完整物理与租约收据由主控归档。
 
+### 门 C 的整根 Unload 与 Resume
+
+使用已封存的 `wholecheckpoint/stable-memcg-gate-c-v1`。先在独立输入渲染器传 `--gate-c`，
+再在门 A 驱动传 `--gate-c idle`、`--gate-c retain-both` 或 `--gate-c revoke-one`，每种使用
+各自的隔离部署与原租约。驱动还要求已核准的 `--whole-root-packages-manifest`、对应
+`--whole-root-packages-sha256` 和 `--whole-root-packages-source`。阶段 C 的角色配置必须在首次
+启动前核对并封存。B-only 媒体保留其原公开行为。
+
+三种模式都要从同一原 Create 和 Save 读回实际 B。确认 Full 捕获的原 VMM 与 helper 退出，
+原位置 Free 后再发原 Resume。重启管理服务后按原键查询和重放，核对新代 770 与旧令牌拒绝。
+父进程通过默认用户 SDK 持续观察 C/20→21、PID、RAM nonce、文件偏移、`/home/ubuntu` 和
+jq/tree。活成员模式分别确认两支或撤销后的单支从原 B/12→13；关闭一支后再读兄弟。
+[独立核验](../tests/system/training_checkpoint_gate_c_verify.py)接受原停止回执和完整候选与租约身份。
+卷、cgroup 和 HostLease 的实际回收由主控按同一试次单独签收。
+
 ### 首个 B 的来宾能力试次
 
 [计划与运行入口](../tests/system/training_checkpoint_guest_probe.py) 只运行一次 B。主控在批准候选整合
