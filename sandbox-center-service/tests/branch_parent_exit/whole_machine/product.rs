@@ -65,6 +65,7 @@ struct DurableEffects {
 #[derive(Clone)]
 struct Host {
     create: CreateObservation,
+    member_count: usize,
     journal: Arc<Mutex<DurableEffects>>,
 }
 impl Host {
@@ -91,7 +92,7 @@ impl Host {
         else {
             panic!("the accepted Unload must be carried with the roster");
         };
-        assert_eq!(roster.members().len(), 2);
+        assert_eq!(roster.members().len(), self.member_count);
         let facts = self.facts();
         let receipt = BranchFreezeReceipt {
             frozen_members: roster.digest().unwrap(),
@@ -133,7 +134,7 @@ impl Host {
         }
         let (_, captured) = trace.capture.as_ref().unwrap();
         assert_eq!(permit.frozen_members, captured.frozen_members);
-        assert_eq!(permit.selection.retained.len(), 2);
+        assert_eq!(permit.selection.retained.len(), self.member_count);
         assert!(permit.selection.discard.is_empty());
         trace.resume = Some(answer(
             permit.clone(),
@@ -272,6 +273,7 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
     let clock = Arc::new(ClockAt(AtomicI64::new(25)));
     let host = Host {
         create,
+        member_count: 2,
         journal: Arc::new(Mutex::new(DurableEffects::default())),
     };
     let disabled = application(&authority, host.clone(), clock.clone(), None);
@@ -334,15 +336,7 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
     engine.stop();
     engine.start();
     let mut authority = support::reopen_at(&engine, proxy.address, limit);
-    let app = application(
-        &authority,
-        Host {
-            create: host.create.clone(),
-            journal: host.journal.clone(),
-        },
-        clock,
-        None,
-    );
+    let app = application(&authority, host.clone(), clock, None);
     assert_eq!(
         app.resume_lifecycle("8", session, &resume).unwrap(),
         accepted
@@ -379,4 +373,100 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
         app.query_lifecycle("8", session).unwrap().phase,
         PublicSessionPhase::Running
     );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one public operation history and its exact replays"
+)]
+fn product_public_empty_roster_requires_gate_c_and_publishes_same_resume() {
+    let engine = engine::Engine::new();
+    let (mut authority, mut request) = support::authority(&engine);
+    request.parameters.timeout_ms = 1000;
+    let create = start_parent(&mut authority, &request);
+    let binding = &create.request.request.binding;
+    let session = binding.session.clone();
+    let owner = binding.key.owner.clone();
+    let node = binding.node.clone();
+    let unload = PublicUnloadRequest {
+        window: request.window,
+        sequence: 2.try_into().unwrap(),
+        expected_version: create.request.accepted_version,
+    };
+    let scope = IsolatedSaveValidation {
+        deployment: node.deployment_id.clone(),
+        tenant: 8.try_into().unwrap(),
+        descriptor_digest: ContentDigest::from_sha256(request.parameters.template_digest),
+    };
+    let clock = Arc::new(ClockAt(AtomicI64::new(25)));
+    let host = Host {
+        create,
+        member_count: 0,
+        journal: Arc::new(Mutex::new(DurableEffects::default())),
+    };
+    let disabled = application(&authority, host.clone(), clock.clone(), None);
+    assert_eq!(
+        disabled.unload_lifecycle("8", &session, &unload),
+        Err(PortError::Conflict)
+    );
+    assert!(host.journal.lock().unwrap().capture.is_none());
+    drop(disabled);
+    let app = application(&authority, host.clone(), clock.clone(), Some(scope));
+    let accepted = app.unload_lifecycle("8", &session, &unload).unwrap();
+    assert_eq!(
+        app.unload_lifecycle("8", &session, &unload),
+        Ok(accepted.clone())
+    );
+    assert_eq!(app.reconcile_once(), Ok(0));
+    {
+        let trace = host.journal.lock().unwrap();
+        let (roster, _) = trace.capture.as_ref().unwrap();
+        assert!(roster.members().is_empty());
+        assert_eq!(roster.unload().request.binding.key, accepted.key);
+        assert_eq!(roster.unload().request.binding.node, node);
+        assert!(trace.resume.is_none());
+    }
+    let unloaded = app.query_lifecycle("8", &session).unwrap();
+    assert_eq!(unloaded.phase, PublicSessionPhase::Unloaded);
+    assert_eq!(unloaded.operation, accepted.key);
+
+    clock.0.store(28, Ordering::SeqCst);
+    let resume = PublicResumeRequest {
+        window: request.window,
+        sequence: 3.try_into().unwrap(),
+        expected_version: accepted.accepted_version,
+    };
+    let accepted = app.resume_lifecycle("8", &session, &resume).unwrap();
+    assert_eq!(app.reconcile_once(), Ok(0));
+    {
+        let trace = host.journal.lock().unwrap();
+        let receipt = trace.resume.as_ref().unwrap();
+        assert!(receipt.retained_receipts.is_empty() && receipt.discard_receipts.is_empty());
+        assert_eq!(receipt.permit.resume.request.binding.key, accepted.key);
+        assert_eq!(receipt.permit.resume.request.binding.session, session);
+        assert_eq!(receipt.permit.resume.request.binding.node, node);
+        assert_eq!(
+            authority.branch_resume_publication(&node, &receipt.permit.resume),
+            Ok(None)
+        );
+    }
+    assert_eq!(
+        app.resume_lifecycle("8", &session, &resume),
+        Ok(accepted.clone())
+    );
+    let resumed = app.query_lifecycle("8", &session).unwrap();
+    assert_eq!(resumed.phase, PublicSessionPhase::Running);
+    assert_eq!(resumed.operation, accepted.key);
+    assert_eq!(resumed.current_version, accepted.accepted_version);
+    let view = authority.public_snapshot().unwrap();
+    assert!(view.branch_routes.is_empty());
+    assert_eq!(
+        view.state
+            .lifecycle_session(&owner, &session)
+            .unwrap()
+            .phase(),
+        SessionPhase::Running
+    );
+    assert!(host.journal.lock().unwrap().cleanup.is_none());
 }
