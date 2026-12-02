@@ -45,6 +45,13 @@ def verify(run, stopped, candidate, lease, mode):
             and parent['system']['tree_installed'] is True and parent['system']['sdk_read_write_agreed'] is True
             and content(parent['before'], 20, 'twenty') == content(parent['after'], 21, 'twenty'),
             'missing clean old VMM exit, new 770 generation or parent SDK continuation')
+    sdk = parent['sdk_execution']
+    resume_key, sdk_key = recovery['resume']['key'], sdk['operation']
+    require((sdk['current_version'] == recovery['resumed_version'] and sdk_key == resume_key)
+            or (sdk['current_version'] == recovery['resumed_version'] + 1
+                and sdk_key == dict(resume_key, window=2, sequence=sdk_key['sequence'])
+                and sdk_key['sequence'] > resume_key['sequence']),
+            'parent SDK connection did not preserve the original operation or its exact renewal')
     if mode == 'idle':
         require(type(recovery['branch_operations']) is int and recovery['branch_operations'] == 0,
                 'idle device evidence includes branch operations')

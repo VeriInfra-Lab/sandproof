@@ -1,6 +1,7 @@
 """Exercise one whole-root Gate C mode through the original deployed roles."""
 from copy import deepcopy
 
+from _training_checkpoint_routes import original_running
 from lifecycle_unload_runtime import original_process
 from tools.system_acceptance import write_once
 from training_checkpoint_acceptance import content, require
@@ -104,6 +105,15 @@ def resume_members(saved, packages, members, revoked):
     return retained, evidence
 
 
+def connect_resumed_parent(client, old_token):
+    parent = connect(client, client.session)
+    require(parent._envd_access_token != old_token, 'resumed parent reused captured authority')
+    # Stock session Connect may renew. Read the original successor before
+    # another lifecycle request uses its version.
+    current = original_running(client, after_sdk_connect=True)
+    return parent, dict(operation=current['operation'], current_version=current['current_version'])
+
+
 def exercise_gate_c(runtime, saved, mode, deadline, probe):
     client, workload, stores = saved.client, saved.workload, saved.store
     packages = runtime.whole_root_packages
@@ -144,8 +154,7 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     [management] = probe(runtime, recovered, client.create_acceptance['key'], deadline, initial_boot=False)
     client.assert_resume_replay(client.resume_request, resume, resumed)
 
-    parent = connect(client, client.session)
-    require(parent._envd_access_token != source._envd_access_token, 'resumed parent reused captured authority')
+    parent, sdk_execution = connect_resumed_parent(client, source._envd_access_token)
     defaults = sdk_defaults(parent)
     parent_home = home_view(parent, home)
     parent_before = workload.observe(parent)
@@ -162,7 +171,7 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
                     resume=resume, resumed_version=resumed['current_version'], running=recovered,
                     parent=dict(management=management, original_source_exited=True, old_credential_closed=True,
                                 before=parent_before, after=parent_after, defaults=defaults,
-                                system=system, home=home, home_path=parent_home))
+                                system=system, home=home, home_path=parent_home, sdk_execution=sdk_execution))
     if mode == 'idle':
         require(not any(row['plan']['request']['action']['kind'] == 'fork'
                         for row in stores.state()['records']), 'idle recovery accepted a Fork')
