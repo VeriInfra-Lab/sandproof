@@ -471,6 +471,93 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
 }
 
 #[test]
+fn online_fork_honors_requested_count_and_replays_only_the_exact_request() {
+    for branch_count in [1, 4] {
+        let fixture = Engine::new();
+        let proxy = reply_loss::ReplyLoss::new(fixture.address);
+        let (authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+        let original = adopt(&authority, &owner, &expected);
+        let Action::Fork { source, .. } = &original.action else {
+            unreachable!()
+        };
+        let with_count = |count| Request {
+            action: Action::Fork {
+                source: source.clone(),
+                count: NonZeroU16::new(count).unwrap(),
+            },
+            ..original.clone()
+        };
+        let request = with_count(branch_count);
+        let snapshot = || serde_json::to_vec(&authority.snapshot().unwrap()).unwrap();
+        let before = snapshot();
+        assert_eq!(
+            authority.accept_historical_fork(&owner, &with_count(5), &provision(), NOW),
+            Err(PortError::QuotaExceeded)
+        );
+        assert_eq!(snapshot(), before);
+
+        let accepted = authority
+            .accept_historical_fork(&owner, &request, &provision(), NOW)
+            .unwrap();
+        let reserved = authority.snapshot().unwrap();
+        assert!(reserved.metadata.private_sandboxes().is_empty());
+        let plan = authority
+            .claim_historical_fork_dispatch(&accepted.operation, NOW)
+            .unwrap();
+        let historical = plan.historical.as_ref().unwrap();
+        assert_eq!(historical.captured, expected.execution);
+        assert!(!historical.batch.managed_parent());
+        assert!(historical.managed_create.is_none());
+        assert_eq!(
+            historical.batch.placement().execution.session,
+            expected.execution.session
+        );
+        assert_eq!(
+            historical.batch.placement().execution.incarnation,
+            expected.execution.incarnation
+        );
+
+        let dispatched = snapshot();
+        let wrong_source = Request {
+            action: Action::Fork {
+                source: ForkSource::Checkpoint {
+                    checkpoint: "different-b".try_into().unwrap(),
+                },
+                count: NonZeroU16::new(branch_count).unwrap(),
+            },
+            ..request.clone()
+        };
+        for conflicting in [&with_count(2), &wrong_source] {
+            assert_eq!(
+                authority.accept_historical_fork(&owner, conflicting, &provision(), NOW),
+                Err(PortError::Conflict)
+            );
+        }
+        assert_eq!(
+            authority.accept_historical_fork(&owner, &request, &provision(), NOW),
+            Ok(accepted)
+        );
+        assert_eq!(snapshot(), dispatched);
+
+        publish_historical_fork(&authority, &plan);
+        let view = authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+            .unwrap();
+        let Outcome::Ready {
+            completion: Completion::Forked { branches },
+        } = view.outcome
+        else {
+            panic!("the original batch must publish together");
+        };
+        assert_eq!(branches.len(), usize::from(branch_count));
+        assert!(branches.iter().all(|branch| {
+            branch.execution.session == expected.execution.session
+                && branch.execution.incarnation == expected.execution.incarnation
+        }));
+    }
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "observe one offline allocation through physical cleanup"
