@@ -119,7 +119,7 @@ def connect_resumed_parent(client, old_token):
 
 def resumed_execution(runtime, saved, resume, recovered, deadline):
     session = saved.client.session
-    def read(_audit, _local, _lifetime, conn):
+    def read(conn):
         config = runtime.services.host_configs[0]
         [original] = [record['restore']['intent'] for record in checked_source_records(conn, config, deadline)
                       if record['restore'] is not None
@@ -133,10 +133,10 @@ def resumed_execution(runtime, saved, resume, recovered, deadline):
         # replacement generation is local to that incarnation and starts at one.
         return dict(target=dict(kind='original', session=session), session=session,
                     incarnation=command['target_incarnation'], generation=1)
-    return runtime._host_snapshot(session, deadline, read)
+    return saved.store.host(read)
 
 
-def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, packages, deadline):
+def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, packages, recovered):
     from training_checkpoint_gate_a import adoption
     from _gate_a_saved_b import verify_material_version
 
@@ -186,8 +186,11 @@ def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, package
     branch = entry['execution']['target']['branch']
     fork_redis = stores.center(fork_key, fork, view)
     reader = stores.read_work(cid, material['manifest_sha256'], fork_key, 1)
-    require(reader['completed'] == 1 and entry['execution']['target']['kind'] == 'branch',
-            'new Fork has no complete original host reader')
+    require(reader['completed'] == 1 and entry['execution']['target']['kind'] == 'branch'
+            and entry['execution']['session'] == expected['session']
+            and entry['execution']['incarnation'] == expected['incarnation']
+            and original_process(recovered['source']),
+            'new Fork lacks the original resumed carrier or its finished reader')
     write_once(output/'gate-c-new-fork-ready.json', dict(operation=fork_key, result=view, reader=reader))
 
     sdk = client.sdk_branch(branch)
@@ -277,7 +280,7 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     if mode == 'idle':
         expected = resumed_execution(runtime, saved, resume, recovered, deadline)
         evidence['unloaded_branch_operations'] = 0
-        evidence['new_branch'] = idle_new_checkpoint(runtime, saved, parent, parent_after, expected, packages, deadline)
+        evidence['new_branch'] = idle_new_checkpoint(runtime, saved, parent, parent_after, expected, packages, recovered)
     else:
         retained, witnesses = resume_members(saved, packages, members, revoked)
         evidence.update(fork=fork, retained_members=retained, revoked_members=revoked,

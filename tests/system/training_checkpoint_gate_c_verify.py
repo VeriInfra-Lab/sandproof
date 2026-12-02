@@ -50,6 +50,8 @@ def verify_idle_new_branch(run, recovery, summary):
     endpoint = ready['result']['outcome']['completion']
     [route] = endpoint['branches']
     require(endpoint['kind'] == 'forked' and route['execution']['target']['branch'] == child['branch']
+            and route['execution']['session'] == child['execution']['session']
+            and route['execution']['incarnation'] == child['execution']['incarnation']
             and content(saved['parent'], 21, 'twenty') == content(parent['after'], 21, 'twenty')
             == content(child['before'], 21, 'twenty') == content(child['after'], 22, 'twenty')
             and child['defaults'] == parent['defaults'] and child['system'] == parent['system']

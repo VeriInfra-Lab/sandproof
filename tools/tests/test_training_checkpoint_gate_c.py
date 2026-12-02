@@ -104,7 +104,7 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
             save_result = dict(operation=save, outcome=dict(state="ready", completion=dict(kind="saved",
                 checkpoint=dict(captured=execution, checkpoint=checkpoint))))
             fork_result = dict(outcome=dict(completion=dict(kind="forked",
-                branches=[dict(execution=dict(target=dict(branch=branch)))])))
+                branches=[dict(execution=dict(execution, target=dict(branch=branch)))])))
             for name, document in (
                 ("gate-c-idle-unloaded.json", dict(unload=unload, branch_operations=0, authority=dict(sha256="d"*64))),
                 ("gate-c-new-saved-b.json", dict(result=save_result, adoption=adoption, parent=worker,
