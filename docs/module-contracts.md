@@ -172,6 +172,17 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
 
 导入 `checkpoint_material_import` 使用目的运行代的原 prepare 计划及由受信宿主提供的原保存操作和来源。控制帧后发送四字节大端清单长度、原宿主清单字节及按清单顺序拼接的定长材料。Firecracker 使用导入 version 2，末尾写 `SPC-END`、一个 NUL 和原清单 SHA-256 的 32 个原始字节，等待 ACK 后关闭。每个连接承载一次导入，来宾在精确位置读取结束帧，核对原清单、作用域、原保存操作与来源及逐件字节，再同步并回 ACK。导入 version 1 保留原写半关闭语义用于对照。准备候选前须完成原导入，导入回执只表示来宾私有字节暂存。导入回包丢失时用 version 1 的 `checkpoint_material_observe` 携原 prepare 计划，只读重新核验本地字节。实体白化项、受保护 xattr、挂载和 CRIU 连续性需实机核对。
 
+
+标准整根模板使用 `training-whole-root-v1` scope，保留旧受信工作区 scope。
+固定只读系统盘与受保护私有可写层组成同代根视图。冻结边界内复制整根文件树
+和 CRIU 材料，随后让原工作进程继续。历史 Fork 先恢复该分支的私有根及已登记
+本地挂载，再从同代视图启动 CRIU 与 stock envd。普通整根镜像使用已固定的 Linux
+6.8 MEMCG 内核及 OverlayFS。启用整机冻结与逐成员恢复须另选隔离试验。
+失败 Save 的来宾清退通过同代 `checkpoint_capture_failure_cleanup` 核对原
+已接受请求、完整宿主 manifest 和源连续性，再回收原暂存。只读
+`checkpoint_capture_failure_observe` 可按原键确认。宿主与中心的失败结算
+仍须各自原许可及持久回执。实际组装见[整根来宾离线构建](whole-root-guest-build.md)。
+
 ## 第一阶段生命周期合同
 
 本节定义第一阶段必须满足的生命周期合同；实现、工程验收和机器证明是三种不同状态，统一在[覆盖记录](proof-coverage.md#current-status)登记。生产沿唯一当前协议与存储格式前进，不以旧版本备用入口绕过检查；历史组件格式不作为另一产品模式。合同文字不是启用开关，也不是已证明声明。
