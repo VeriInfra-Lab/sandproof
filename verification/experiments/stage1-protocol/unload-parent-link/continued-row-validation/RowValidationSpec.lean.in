@@ -1,0 +1,104 @@
+import SandproofJointRow.Funs
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.RecoveredRowValidation
+
+open SandproofJointRow
+open controller.lifecycle_inbox.source_work
+variable [Representations] [Calls]
+
+abbrev Row := SourceWorkRecord
+abbrev Capture := full.CaptureWork
+abbrev World := sandbox_controller_core.model.World
+abbrev Key := sandbox_controller_core.model.OperationKey
+abbrev Plan := sandbox_controller_core.model.OperationPlan
+abbrev Handoff := sandbox_controller_core.capture.CaptureHandoff
+abbrev Saved := sandbox_controller_core.capture.continuation.OriginalContinuation
+abbrev Error := JournalError
+abbrev Question := capture.continuation.OriginalContinueWorkRequest
+abbrev validate := full.validate.validate_record
+abbrev work := full.continuation.work
+
+def rowKey (r : Row) (c : Capture) : Key := ⟨r.work.anchor.local.sandbox, c.operation⟩
+
+def destroyRow (r : Row) (c : Capture) : Row :=
+  { r with capture := some c, work := { r.work with anchor := { r.work.anchor with
+    request := { r.work.anchor.request with request := { r.work.anchor.request.request with
+      operation := .Destroy } } } } }
+
+/-- This prefix consists of the two lookups between the decoded key and validation. -/
+structure Prefix (w : World) (k : Key) (p : Plan) (h : Handoff) (s : Saved) : Prop where
+  plan : sandbox_controller_core.model.World.operation_plan w k = .ok (some p)
+  capture : p.capture = some h
+  saved : sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation h = .ok (some s)
+
+/-- Both variants use the same validator and parent specifications. -/
+def ValidatorContract (checked : Row → World → Result (core.result.Result Unit Error)) : Prop :=
+  ∀ (r : Row) (c : Capture) (w : World), checked (destroyRow r c) w = .ok (.Err .CorruptStore)
+
+def ParentContract (called : Row → World → Result (core.result.Result (Option Question) Error)) : Prop :=
+  ∀ (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved),
+    Prefix w (rowKey r c) p h s → called (destroyRow r c) w = .ok (.Err .CorruptStore)
+
+theorem binding_refusal (r : Row) (c : Capture) :
+    full.validate.full_binding (destroyRow r c) c.full = .ok (.Err .Conflict) := by
+  simp [full.validate.full_binding, SourceWork.request, destroyRow]
+
+omit [Calls] in
+theorem key_present (r : Row) (c : Capture) (present : r.capture = some c) :
+    full.key r = .ok (some (rowKey r c)) := by
+  simp [full.key, present, rowKey, SandproofFoundationsRust.core.option.Option.as_ref,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch]
+
+theorem absent_capture (r : Row) (w : World) (missing : r.capture = none) :
+    validate r w = .ok (.Ok ()) ∧ work r w = .ok (.Ok none) := by
+  simp [validate, full.validate.validate_record, work, full.continuation.work, full.key, missing,
+    SandproofFoundationsRust.core.option.Option.as_ref,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+
+theorem missing_plan (r : Row) (c : Capture) (w : World) (present : r.capture = some c)
+    (missing : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok none) :
+    work r w = .ok (.Err .CorruptStore) := by
+  simp [work, full.continuation.work, key_present r c present, missing, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, core.convert.FromSame.from,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+theorem missing_plan_capture (r : Row) (c : Capture) (w : World) (p : Plan) (present : r.capture = some c)
+    (plan : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p))
+    (missing : p.capture = none) : work r w = .ok (.Ok none) := by
+  simp [work, full.continuation.work, key_present r c present, plan, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, missing, SandproofJointRow.core.option.Option.and_then]
+
+theorem missing_saved (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff)
+    (present : r.capture = some c)
+    (plan : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p))
+    (hand : p.capture = some h)
+    (missing : sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation h = .ok none) :
+    work r w = .ok (.Ok none) := by
+  simp [work, full.continuation.work, key_present r c present, plan, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, hand, SandproofJointRow.core.option.Option.and_then,
+    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once, missing]
+
+theorem parent_first_error (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff)
+    (s : Saved) (e : Error) (present : r.capture = some c)
+    (found : Prefix w (rowKey r c) p h s) (first : validate r w = .ok (.Err e)) :
+    work r w = .ok (.Err e) := by
+  change full.validate.validate_record r w = .ok (.Err e) at first
+  simp [work, full.continuation.work, key_present r c present, found.plan,
+    core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, found.capture,
+    SandproofJointRow.core.option.Option.and_then,
+    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once,
+    found.saved, first, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from]
+
+end SandboxModel.Stage1Protocol.RecoveredRowValidation
+
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.binding_refusal
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.key_present
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.absent_capture
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.missing_plan
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.missing_plan_capture
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.missing_saved
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.parent_first_error
