@@ -162,6 +162,27 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
   "$SANDPROOF_URL/sandproof/lifecycle/operations/1/4"
 ```
 
+在已配置检查点的隔离部署中，可用以下请求向同一原账本提交 Restore 或历史 Fork。
+示例中的会话、运行代、版本、已发布的 B 和未使用的窗口序号须换为当前 owner 实际值。
+两条写入是独立的用法示例，在选择操作时按该目标和宿主当时的预算执行。
+
+```sh
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" -H 'content-type: application/json' \
+  --data '{"protocol_version":1,"window":1,"sequence":2,"action":{"kind":"restore","expected":{"execution":{"target":{"kind":"original","session":"session-1"},"session":"session-1","incarnation":2,"generation":3},"version":7},"checkpoint":"checkpoint-B"}}' \
+  "$SANDPROOF_URL/sandproof/lifecycle/checkpoint-operations"
+
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" -H 'content-type: application/json' \
+  --data '{"protocol_version":1,"window":1,"sequence":3,"action":{"kind":"fork","source":{"kind":"checkpoint","checkpoint":"checkpoint-B"},"count":2}}' \
+  "$SANDPROOF_URL/sandproof/lifecycle/checkpoints/checkpoint-B/branch-batches"
+
+# 对 Restore 使用原序号 2，对历史 Fork 使用原序号 3。
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" \
+  "$SANDPROOF_URL/sandproof/lifecycle/operations/1/2"
+```
+
+`202` 表示原键已接受。若提交回包丢失或返回 `500`，使用同一窗口和序号查询，
+并在需要重试时重放相同请求。额度不足返回 `429`，该序号下没有新操作。
+
 正常 `202` 携带原 `operation`；训练适配器查原键，直到读到 `ready` 中的 `saved` 才交出 B。
 `pending` 表示已接受，`reconciling` 表示已确认原操作存在而效果或决定待核对，
 `cleaning_up` 表示尚有原责任；`failed` 只用于确认失败且本操作的必要清理已确认。
