@@ -1,0 +1,10 @@
+[extract]
+roots = ["sandproof_controller_service::application::branching::authorization::observation_guard::metadata_matches"]
+
+[proof]
+theorem = "Qc99e54f69f80d5e4.recheck_exact"
+spec = "Qc99e54f69f80d5e4.expected"
+
+[[test]]
+target = "sandproof-host-service/test:durable_https"
+case = "branch_data::native_branch_start_waits_for_original_observe_without_predispatch_or_replay"

@@ -10,3 +10,4 @@ __pycache__/
 .lake/
 target/
 .venv/
+/.qedup/
