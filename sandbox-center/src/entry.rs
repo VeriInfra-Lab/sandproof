@@ -23,7 +23,7 @@ pub fn execute(command: Command) -> Result<(), &'static str> {
         Command::Audit(path) => inspect(load(&path)?),
         Command::AppendCheckpointCarrier(previous, desired) => {
             let receipt = load(&previous)?
-                .append_checkpoint_carrier(load(&desired)?)
+                .append_checkpoint_carrier(&load(&desired)?)
                 .map_err(|error| match error {
                     StoreError::OutcomeUnknown => {
                         "checkpoint registration outcome unknown; repeat the same protected inputs"
