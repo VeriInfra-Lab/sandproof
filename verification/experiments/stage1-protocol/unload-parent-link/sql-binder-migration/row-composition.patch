@@ -1,0 +1,43 @@
+--- a/verification/experiments/stage1-protocol/unload-parent-link/prepare_source_row_sql_composition.py
++++ b/verification/experiments/stage1-protocol/unload-parent-link/prepare_source_row_sql_composition.py
+@@ -32,6 +32,22 @@
+
+ def select_template(name):
+     return read_exact(SELECT / (name + '.lean.in'), SELECT_SHA[name]).decode()
++
++
++def binder_names(name, data):
++    # The Rust traits, rust_fun lookup strings and dictionary field names keep their spelling.
++    sites = {
++        f'{NAMESPACE}/Funs.lean': {'Tuple': 2, 'ArrayT1': 2, 'ArrayT4': 2},
++        'SourceRowSelectInputs.lean': {'Tuple': 2, 'ArrayT1': 2},
++        'ComposedEffects.lean': {'ArrayT4': 2},
++    }
++    for receiver, count in sites.get(name, {}).items():
++        prefix = receiver.encode() + b'.Insts.RusqliteParamsParams.'
++        old, new = prefix + b'__bind_in', prefix + b'bindIn'
++        if data.count(old) != count or new in data:
++            raise ValueError('ambiguous SQL parameter binder in ' + name)
++        data = data.replace(old, new)
++    return data
+
+
+ def captured(directory, mode):
+@@ -137,7 +153,7 @@
+         path = output / name
+         path.parent.mkdir(parents=True, exist_ok=True)
+         with path.open('xb') as file:
+-            file.write(body)
++            file.write(binder_names(name, body))
+
+     for name in (AUDIT, 'lean-toolchain', 'lake-manifest.json', 'tools/lean_session.py', 'scripts/lean-mcp-server.sh'):
+         copy(name, (ROOT / name).read_bytes())
+@@ -169,8 +185,6 @@
+                         'SandproofDigestArray32', 'SandproofStandardDigest', NAMESPACE,
+                         'SourceRowSelectInputs', 'ActualRead', 'ComposedEffects', 'RowComposition', root):
+             lake.write(f'\n[[lean_lib]]\nname = "{library}"\n')
+-            if library == NAMESPACE:
+-                lake.write('leanOptions = { weak.linter.style.nameCheck = false }\n')
+     files = closure(output, [root + '.lean'], active_view='lakefile.toml')
+     physical = {str(path.relative_to(output)) for path in output.rglob('*.lean') if not path.is_symlink()}
+     if files.keys() != physical:
