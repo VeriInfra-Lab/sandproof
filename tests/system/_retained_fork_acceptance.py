@@ -372,11 +372,16 @@ def run_combined(runtime, output, deadline, report, *, upgraded_center, upgraded
     require(runtime.whole_root_packages is not None and runtime.args.cold_fork
             and not runtime.args.gate_b_live_restore,
             'the two-version cold Fork deployment needs the fixed offline package inputs')
-    fault_directory = private_path(fault_directory, directory=True)
+    if fault_directory is not None:
+        fault_directory = private_path(fault_directory, directory=True)
+    report['fault_mode'] = 'physical-partial-start' if fault_directory is not None else 'separate-trial'
     report['identity'] = runtime.measurement_identity()
     report['identity']['workload'] = 'original v6 and B-only v7 via stock E2B SDK'
     steps = {}
-    for name in ('save-v6', 'to-v7', 'fail-v6-n4', 'fork-v6-n1', 'save-v7', 'to-v6', 'fork-v7-n4'):
+    step_names = ['save-v6', 'to-v7', 'fork-v6-n1', 'save-v7', 'to-v6', 'fork-v7-n4']
+    if fault_directory is not None:
+        step_names.insert(2, 'fail-v6-n4')
+    for name in step_names:
         steps[name] = output/name
         steps[name].mkdir(mode=0o700)
 
@@ -396,9 +401,10 @@ def run_combined(runtime, output, deadline, report, *, upgraded_center, upgraded
     report['phase'] = 'to-v7'
     switch_managers(runtime, v6, steps['to-v7'], deadline, upgraded_center, upgraded_host,
                     carriers[REVISIONS[0]], phase='to-v7')
-    report['phase'] = 'fail-v6-n4'
-    partial_cold(runtime, v6.client, v6.routes, v6.store, v6.bundle, steps['fail-v6-n4'], deadline,
-                 fault_directory, ordinal=2, count=4, runtime_digest=original_reader(upgraded_host, v6.bundle))
+    if fault_directory is not None:
+        report['phase'] = 'fail-v6-n4'
+        partial_cold(runtime, v6.client, v6.routes, v6.store, v6.bundle, steps['fail-v6-n4'], deadline,
+                     fault_directory, ordinal=2, count=4, runtime_digest=original_reader(upgraded_host, v6.bundle))
     report['phase'] = 'fork-v6-n1'
     positive_cold(runtime, v6, steps['fork-v6-n1'], deadline, carriers[REVISIONS[0]], count=1)
     report['phase'] = 'save-v7'

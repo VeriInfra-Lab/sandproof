@@ -70,7 +70,8 @@ class GateARuntime(UnloadRuntime):
                  and [f"{row['template_id']}-{row['revision']}" for row in catalog['templates']] == list(REVISIONS)
                  and catalog['templates'][0] == receipt['binding']
                  and native['templates']['templates'] == [receipt['binding']]
-                 and private_path(args.whole_root_matrix_fault_directory, directory=True),
+                 and (args.whole_root_matrix_positive_only or
+                      private_path(args.whole_root_matrix_fault_directory, directory=True)),
                  'matrix approval needs both staged descriptors, the original native catalog and the real fault supervisor')
         else:
             need(catalog['templates'] == [receipt['binding']], 'one approved Gate A/B catalog required')
@@ -501,7 +502,7 @@ def exercise(runtime, deadline, report):
     report['complete'] = True
 
 
-def main():
+def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_only=False):
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
     for name in ('save-profile', 'hot-receipt'):
@@ -519,6 +520,14 @@ def main():
     parser.add_argument('--whole-root-packages-sha256')
     parser.add_argument('--whole-root-packages-source', type=Path)
     args = parser.parse_args()
+    if matrix_configure is None:
+        if matrix_fault_directory is not None or matrix_positive_only:
+            parser.error('protected matrix role preparation is required')
+    elif matrix_positive_only == (matrix_fault_directory is not None):
+        parser.error('select separately approved matrix-positive or the real fault supervisor')
+    args.whole_root_matrix_positive_only = matrix_positive_only
+    args.whole_root_matrix_configure = matrix_configure
+    args.whole_root_matrix_fault_directory = matrix_fault_directory
     package_inputs = (args.whole_root_packages_manifest, args.whole_root_packages_sha256,
                       args.whole_root_packages_source)
     need(not any(package_inputs) or args.gate_b and all(package_inputs),
