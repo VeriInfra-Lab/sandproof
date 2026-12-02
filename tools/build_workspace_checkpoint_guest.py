@@ -76,8 +76,10 @@ def _payload(output, *, entrypoint=None):
     files = ["tools/__init__.py", *("tools/hot_fanout/" + name for name in (
         "__init__.py", "checkpoint.py", "checkpoint_candidate.py", "checkpoint_linux.py",
         "checkpoint_fork.py", "checkpoint_material.py", "checkpoint_restore.py",
-        "checkpoint_restore_resources.py", "checkpoint_restore_routes.py", "control.py", "linux.py", "prepared.py",
-        "service.py", "whole_vm.py", "workspace_registry.py", "workspace_startup.py", "DELTABOX-LICENSE",
+        "checkpoint_restore_detail.py", "checkpoint_restore_resources.py", "checkpoint_restore_routes.py",
+        "control.py", "linux.py", "prepared.py",
+        "service.py", "whole_root.py", "whole_vm.py", "workspace_registry.py", "workspace_startup.py",
+        "DELTABOX-LICENSE",
     ))]
     with zipfile.ZipFile(output, "x") as archive:
         if entrypoint is not None:

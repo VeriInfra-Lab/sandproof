@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from threading import Lock
 
+from .checkpoint import CaptureFailure
 from .control import private_directory, sync_directory
 from .linux import OVERLAY_PATH, _decode
 
@@ -230,11 +231,20 @@ class CheckpointMaterials:
         with self._stage(plan, lengths) as stage:
             for index, (root, length) in enumerate(zip(roots, lengths, strict=True)):
                 volume = stage / (_label(index) + ".ext4")
-                self.encode(root, volume, length)
-                with _open_regular(volume) as stream:
-                    os.fchmod(stream.fileno(), 0o400)
-                    digest = _hash_stream(stream, length)
-                    os.fsync(stream.fileno())
+                try:
+                    self.encode(root, volume, length)
+                except OSError as error:
+                    if index == 0 and isinstance(error.__cause__, subprocess.SubprocessError):
+                        raise CaptureFailure("seal-process-material", error, tool="process-mke2fs") from error
+                    raise
+                try:
+                    with _open_regular(volume) as stream:
+                        os.fchmod(stream.fileno(), 0o400)
+                        digest = _hash_stream(stream, length)
+                        os.fsync(stream.fileno())
+                except OSError as error:
+                    phase = "sync-process-material" if index == 0 else "sync-root-material"
+                    raise CaptureFailure(phase, error) from error
                 records.append(_record(index, length, digest))
             self._seal(stage, plan, records)
         return records

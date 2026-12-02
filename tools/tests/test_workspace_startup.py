@@ -1,6 +1,9 @@
 from pathlib import Path
+from contextlib import ExitStack, contextmanager
+import errno
 import hashlib
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -22,6 +25,178 @@ from tools.tests.test_checkpoint_guest import SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_whole_root_members_pin_the_management_cgroup_before_setns(self):
+        from tools.hot_fanout import whole_root
+
+        for role, failed in (("envd", False), ("worker", False), ("envd", True), ("worker", True)):
+            with self.subTest(role=role, failed=failed), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp).resolve()
+                proc, sdk, work = (base / name for name in ("process", "sdk", "work"))
+                for path in (proc / "root", proc / "ns", sdk, work):
+                    path.mkdir(parents=True)
+                for name in ("mnt", "pid"):
+                    (proc / "ns" / name).touch()
+                worker_script = base / "worker.py"
+                worker_script.write_text("pass")
+                identity = Process(1, 2, (proc / "ns/pid").stat().st_ino)
+                expected = sdk if role == "envd" else work
+                original_open = os.open
+                scopes, transitions, children = [], [], []
+                parent_sid = os.getsid(0)
+                received, report = os.pipe()
+                self.addCleanup(os.close, received)
+                self.addCleanup(os.close, report)
+
+                @contextmanager
+                def process_dir(_):
+                    fd = original_open(proc, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        yield fd
+                    finally:
+                        os.close(fd)
+
+                def open_path(path, flags, *args, **kwargs):
+                    if path == expected:
+                        self.assertFalse(transitions, "opened management cgroup after setns")
+                        self.assertTrue(flags & os.O_NOFOLLOW and flags & os.O_CLOEXEC)
+                        fd = original_open(path, flags, *args, **kwargs)
+                        scopes.append(fd)
+                        return fd
+                    return original_open(path, flags, *args, **kwargs)
+
+                def setns(_fd, namespace):
+                    transitions.append(namespace)
+                    return 0
+
+                def clone(fd, launch):
+                    self.assertEqual(transitions, [whole_root.CLONE_NEWNS, whole_root.CLONE_NEWPID])
+                    self.assertEqual(scopes, [fd])
+                    self.assertTrue(os.path.samestat(os.fstat(fd), expected.stat()))
+                    if failed:
+                        raise OSError(errno.EPERM, "clone3 rejected")
+                    child = os.fork()
+                    if child == 0:
+                        os.close(fd)
+                        try:
+                            launch()
+                        finally:
+                            os._exit(1)
+                    children.append(child)
+                    return child
+
+                def observe_exec(*_):
+                    identity = (os.getpid(), os.getsid(0), os.getpgrp())
+                    os.write(report, json.dumps(identity).encode() + b"\n")
+                    os._exit(0)
+
+                module = "tools.hot_fanout"
+                with (ExitStack() as child_setup,
+                      patch.object(whole_root, "KEEPER", proc),
+                      patch.object(whole_root, "keeper", return_value=identity),
+                      patch.object(whole_root, "SDK", sdk), patch.object(whole_root, "WORKERS", work),
+                      patch.object(whole_root, "WORKER", worker_script),
+                      patch.object(whole_root, "MERGED", proc / "root"),
+                      patch.object(whole_root, "pin_envd", side_effect=lambda *_: original_open(os.devnull, os.O_RDONLY)),
+                      patch(f"{module}.checkpoint_linux._process_directory", process_dir),
+                      patch.object(Process, "_read_directory", return_value=identity),
+                      patch(f"{module}.workspace_registry._protected", side_effect=lambda path, **_: path) as validate,
+                      patch.object(whole_root.os, "open", side_effect=open_path),
+                      patch.object(whole_root.ctypes, "CDLL", return_value=SimpleNamespace(setns=setns)),
+                      patch.object(whole_root, "_spawn_member_fd", side_effect=clone) as spawn,
+                      patch.object(whole_root, "_wait_exit", wraps=whole_root._wait_exit) as wait):
+                    child_setup.enter_context(patch.object(whole_root, "_restrict"))
+                    for name in ("chroot", "chdir", "setgroups", "setgid", "setuid"):
+                        child_setup.enter_context(patch.object(os, name))
+                    child_setup.enter_context(patch.object(os, "execve", side_effect=observe_exec))
+                    if failed:
+                        with self.assertRaisesRegex(OSError, "clone3 rejected"):
+                            whole_root.enter(role)
+                        wait.assert_not_called()
+                    else:
+                        self.assertEqual(whole_root.enter(role), 0)
+                        child, = children
+                        wait.assert_called_once_with(child)
+                        pid, sid, group = json.loads(os.read(received, 128))
+                        self.assertEqual(pid, child)
+                        if role == "worker":
+                            self.assertEqual((sid, group), (pid, pid))
+                        else:
+                            self.assertEqual(sid, parent_sid)
+                    self.assertEqual(os.getsid(0), parent_sid)
+                    validate.assert_called_once_with(expected, cgroup=True)
+                    spawn.assert_called_once()
+                with self.assertRaises(OSError):
+                    os.fstat(scopes[0])
+
+    def test_whole_root_rejects_replaced_cgroup_before_namespace_entry(self):
+        from tools.hot_fanout import whole_root
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            proc = base / "proc"
+            original, replacement = base / "original", base / "replacement"
+            for path in (proc, original, replacement):
+                path.mkdir()
+            open_path = os.open
+
+            @contextmanager
+            def process_dir(_):
+                fd = open_path(proc, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    yield fd
+                finally:
+                    os.close(fd)
+
+            descriptors = []
+
+            def swapped(path, flags, *args, **kwargs):
+                fd = open_path(replacement if path == original else path, flags, *args, **kwargs)
+                descriptors.append(fd)
+                return fd
+
+            with (patch.object(whole_root, "KEEPER", proc),
+                  patch.object(whole_root, "keeper", return_value=Process(1, 2, 3)),
+                  patch.object(whole_root, "SDK", original),
+                  patch("tools.hot_fanout.checkpoint_linux._process_directory", process_dir),
+                  patch("tools.hot_fanout.workspace_registry._protected", return_value=original),
+                  patch.object(whole_root.os, "open", side_effect=swapped),
+                  patch.object(whole_root.ctypes, "CDLL") as libc,
+                  patch.object(whole_root, "_spawn_member_fd") as spawn):
+                with self.assertRaisesRegex(OSError, "cgroup changed"):
+                    whole_root.enter("envd")
+                libc.return_value.setns.assert_not_called()
+                spawn.assert_not_called()
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
+
+    def test_clone_into_pinned_cgroup_closes_child_copy_before_work(self):
+        from tools.hot_fanout import linux
+
+        with tempfile.TemporaryDirectory() as temp:
+            fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            hooks = Mock()
+
+            def verify_syscall(_number, args, _length):
+                value = args._obj
+                self.assertEqual(value.cgroup, fd)
+                self.assertEqual(value.flags, linux.CLONE_INTO_CGROUP)
+                return 0
+
+            def work():
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
+            with (patch.object(linux.ctypes, "pythonapi", hooks),
+                  patch.object(linux.ctypes, "PyDLL") as api,
+                  patch.object(linux.os, "_exit", side_effect=SystemExit) as exit_child):
+                api.return_value.syscall.side_effect = verify_syscall
+                callback = Mock(side_effect=work)
+                with self.assertRaises(SystemExit):
+                    linux._spawn_member_fd(fd, callback)
+                hooks.PyOS_AfterFork_Child.assert_called_once()
+                callback.assert_called_once()
+                exit_child.assert_called_once_with(1)
+
     def test_stable_kernel_receipt_requires_exact_isolated_profile_and_boot_shape(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -85,7 +260,8 @@ class WorkspaceStartupTests(unittest.TestCase):
             finally:
                 finished.set()
 
-        start, available, _ = _workspace_capability(Path("/capability"), blocked_probe)
+        start, available, _, failure = _workspace_capability(Path("/capability"), blocked_probe)
+        self.assertEqual(failure().detail["stage"], "capture-tools-probe-pending")
         donor, listener = Mock(), MagicMock()
         listener.__enter__.return_value = listener
         donor.checkpoint_available.return_value = True
@@ -234,7 +410,7 @@ class WorkspaceStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "unknown"):
             with registry.capture_boundary(plan):
                 raise OSError("unknown")
-        registry.fence.assert_called_once_with(plan, plan.target)
+        registry.fence.assert_called_once_with(plan, plan.target, diagnose_capture=True)
         registry.release.assert_not_called()
 
     def test_whole_vm_freeze_observes_exact_empty_roster_and_refuses_residual_scope(self):

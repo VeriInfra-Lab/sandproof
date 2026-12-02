@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 
@@ -14,12 +15,14 @@ if __package__:
     from .build_workspace_checkpoint_guest import INSTALL, LANE8_LOCK, LOCK, _command, _payload
     from .hot_fanout.checkpoint import SHA256
     from .hot_fanout.control import identifier
+    from .hot_fanout import whole_root
 else:
     from build_base_guest import debugfs, digest, safe_path, verified_copy
     from build_hot_fanout_guest import LINK, PLATFORM, SERVICE, START, UNIT, WORKLOAD, artifact, put_file
     from build_workspace_checkpoint_guest import INSTALL, LANE8_LOCK, LOCK, _command, _payload
     from hot_fanout.checkpoint import SHA256
     from hot_fanout.control import identifier
+    from hot_fanout import whole_root
 
 MODULES = {
     "vsock.ko": "076032c9992e4ad362f3a0ce0718140e8853cd8f7fac1d97ad5cd64980fa033f",
@@ -46,6 +49,8 @@ GATE_A_PROFILE = PROJECT / "references/checkpoint-gate-a-profile.json"
 GATE_A_WORKER_SHA256 = "79fa61847f92f9099c1c5b710144ac068b77d64793f9d5a15ff8d01bb479238b"
 NESTED = "/work/checkpoint-probe-" + "b" * 32
 WORKER_UNIT = "/etc/systemd/system/sandproof-checkpoint-worker.service"
+ROOT_UNIT = "/etc/systemd/system/sandproof-whole-root.service"
+ZIP_ENTRY = f"/usr/bin/python3 -I -B {PLATFORM}/checkpoint.pyz"
 WORKER_SERVICE = f"""[Unit]
 Description=Sandproof isolated gate A checkpoint workload
 After=sandproof-envd.service
@@ -63,32 +68,41 @@ StandardError=null
 """
 
 
-def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False):
+def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False, root_bytes=None):
     account = [row.split(":") for row in debugfs(disk, "cat /etc/passwd").splitlines()
                if row.startswith("ubuntu:")]
     if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
         raise ValueError("original Ubuntu workspace account does not match")
-    for where in ("/work", NESTED):
+    for where in ("/work", NESTED) if root_bytes is None else ():
         if "Inode:" in debugfs(disk, f"stat {where}"):
             raise ValueError("isolated workspace path already exists")
         debugfs(disk, f"mkdir {where}", writable=True)
-    for key, value in (("uid", "1000"), ("gid", "1000"), ("mode", "0040700")):
-        debugfs(disk, f"set_inode_field {NESTED} {key} {value}", writable=True)
-    info = debugfs(disk, f"stat {NESTED}")
-    if "Mode:  0700" not in info or "User:  1000" not in info or "Group:  1000" not in info:
-        raise ValueError("isolated workspace directory ownership differs")
-    for name, data in (("marker", "twelve"), ("cursor", "abcdefghijklmnopqrstuvwxyz0123456789")):
-        local = scratch / name
-        local.write_text(data, encoding="ascii")
-        path = f"{NESTED}/{name}"
-        put_file(disk, local, path, 0o644)
-        for key in ("uid", "gid"):
-            debugfs(disk, f"set_inode_field {path} {key} 1000", writable=True)
-        info = debugfs(disk, f"stat {path}")
-        if "User:  1000" not in info or "Group:  1000" not in info:
-            raise ValueError("original workload file ownership differs")
+    if root_bytes is None:
+        for key, value in (("uid", "1000"), ("gid", "1000"), ("mode", "0040700")):
+            debugfs(disk, f"set_inode_field {NESTED} {key} {value}", writable=True)
+        info = debugfs(disk, f"stat {NESTED}")
+        if "Mode:  0700" not in info or "User:  1000" not in info or "Group:  1000" not in info:
+            raise ValueError("isolated workspace directory ownership differs")
+        for name, data in (("marker", "twelve"), ("cursor", "abcdefghijklmnopqrstuvwxyz0123456789")):
+            local = scratch / name
+            local.write_text(data, encoding="ascii")
+            path = f"{NESTED}/{name}"
+            put_file(disk, local, path, 0o644)
+            for key in ("uid", "gid"):
+                debugfs(disk, f"set_inode_field {path} {key} 1000", writable=True)
+            info = debugfs(disk, f"stat {path}")
+            if "User:  1000" not in info or "Group:  1000" not in info:
+                raise ValueError("original workload file ownership differs")
     unit = scratch / "gate-a-unit"
-    unit.write_text(WORKER_SERVICE)
+    unit.write_text(WORKER_SERVICE if root_bytes is None else f"""[Unit]
+Description=Sandproof isolated whole-root checkpoint workload
+Requires=sandproof-whole-root.service
+After=sandproof-whole-root.service sandproof-envd.service
+[Service]
+Type=simple
+ExecStart={ZIP_ENTRY} worker
+Restart=no
+""")
     modules = PROJECT / "tools/hot_fanout"
     worker = modules / "gate_a_worker.py"
     if digest(worker) != GATE_A_WORKER_SHA256:
@@ -101,12 +115,121 @@ def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False
             config["restore_resources"] = {"pool_memory_bytes": 512 * 1024**2,
                                            "candidate_memory_bytes": 256 * 1024**2,
                                            "disk_bytes": 256 * 1024**2}
+        if root_bytes is not None:
+            config.update(scope=whole_root.SCOPE, root_volume_bytes=root_bytes,
+                          max_bytes=2 * (root_bytes + config["volume_bytes"]))
+            config["slots"][0].update(workspace=str(whole_root.MERGED),
+                                      work_cgroup=str(whole_root.WORKERS), sdk_cgroup=str(whole_root.SDK))
+            if restore_resources:
+                config["restore_resources"]["disk_bytes"] = root_bytes + config["volume_bytes"]
         profile = scratch / "isolated-bc.json"
         profile.write_text(json.dumps(config, indent=2) + "\n")
     return [(profile, PRODUCT_CONFIG + "/workspace.json", 0o400),
             (worker, f"{INSTALL}/gate-a-worker.py", 0o444),
             (modules / "gate_a_health.py", f"{INSTALL}/gate-a-health", 0o500),
             (unit, WORKER_UNIT, 0o444)]
+
+
+def _whole_root_template(args, directory, locked_base_sha256, envd_sha256):
+    template = args.whole_root_template or args.lower
+    expected = args.whole_root_template_sha256 or locked_base_sha256
+    image = directory / "whole-root.ext4"
+    size = template.stat().st_size
+    if not 0 < size <= args.whole_root_volume_mib * 1024**2:
+        raise ValueError("whole-root base exceeds the chosen layer envelope")
+    verified_copy(template, image, {"bytes": size, "sha256": expected})
+    _command("/usr/sbin/e2fsck", "-fn", image)
+    account = [row.split(":") for row in debugfs(image, "cat /etc/passwd").splitlines()
+               if row.startswith("ubuntu:")]
+    if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
+        raise ValueError("whole-root SDK account differs from the protected template")
+    for path in ("/", "/proc", "/sys", "/dev", "/tmp", "/run", "/home/ubuntu", "/bin/sh",
+                 "/usr/bin/python3", "/usr/bin/apt-get", "/usr/bin/dpkg",
+                 "/usr/local/bin/envd"):
+        if "Inode:" not in debugfs(image, f"stat {path}"):
+            raise ValueError(f"whole-root template path unavailable: {path}")
+    envd = directory / "whole-root-envd"
+    debugfs(image, f"dump /usr/local/bin/envd {envd}")
+    if digest(envd) != envd_sha256:
+        raise ValueError("whole-root template stock envd differs")
+    if args.whole_root_offline_manifest is not None:
+        _whole_root_packages(args, directory, image)
+    effective_digest = digest(image) if args.whole_root_offline_manifest is not None else expected
+    service = directory / "whole-root.service"
+    service.write_text(f"""[Unit]
+Description=Sandproof protected whole-root source
+After=local-fs.target
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=60
+ExecStart={ZIP_ENTRY} whole-root-init {effective_digest} --acceptance-probe
+Restart=no
+""")
+    return image, service
+
+
+def _whole_root_packages(args, directory, image):
+    manifest = directory / "offline-manifest.json"
+    supplied = args.whole_root_offline_manifest
+    size = supplied.stat().st_size
+    if not 0 < size <= 8192:
+        raise ValueError("invalid whole-root package manifest size")
+    verified_copy(supplied, manifest, {"bytes": size, "sha256": args.whole_root_offline_sha256})
+    groups = json.loads(manifest.read_bytes())
+    if type(groups) is not dict or groups.keys() != {"jq", "tree"}:
+        raise ValueError("the protected trial requires both offline package groups")
+    status = debugfs(image, "cat /var/lib/dpkg/status")
+    packages = {}
+    for paragraph in status.split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in paragraph.splitlines()
+                      if not line.startswith((" ", "\t")) and ": " in line)
+        if fields.get("Status") == "install ok installed" and "Package" in fields:
+            packages[fields["Package"]] = fields
+    if ("jq" in packages or "tree" in packages or packages.get("libc6", {}).get("Architecture") != "amd64"):
+        raise ValueError("whole-root base differs from the uninstalled offline package trial")
+    _command("/usr/bin/dpkg", "--compare-versions", packages["libc6"]["Version"], "ge", "2.39")
+    staged = directory / "offline-debs"
+    staged.mkdir(mode=0o700)
+    image.chmod(0o600)
+    dest = "/opt/sandproof-acceptance"
+    if "Inode:" not in debugfs(image, "stat /opt"):
+        debugfs(image, "mkdir /opt", writable=True)
+    for path in (dest, dest + "/apt"):
+        if "Inode:" in debugfs(image, f"stat {path}"):
+            raise ValueError("whole-root offline package directory already exists")
+        debugfs(image, f"mkdir {path}", writable=True)
+    for group, rows in groups.items():
+        if type(rows) is not list or not 1 <= len(rows) <= 8:
+            raise ValueError("invalid offline package group")
+        members = set()
+        for row in rows:
+            if type(row) is not dict or row.keys() != {"package", "version", "file", "sha256"}:
+                raise ValueError("invalid offline package record")
+            name, version, file, sha = (row[key] for key in ("package", "version", "file", "sha256"))
+            if (not all(type(value) is str for value in (name, version, file, sha))
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9.+-]{0,63}", name)
+                    or not re.fullmatch(r"[A-Za-z0-9.+~:-]{1,96}", version)
+                    or file != f"{name}_{version}_amd64.deb" or not SHA256.fullmatch(sha)
+                    or name in members):
+                raise ValueError("invalid offline package identity")
+            members.add(name)
+            source, target = args.whole_root_offline_debs / file, staged / file
+            actual = source.stat().st_size
+            if not 0 < actual <= 8 * 1024**2:
+                raise ValueError("whole-root offline package exceeds its reservation")
+            verified_copy(source, target, {"bytes": actual, "sha256": sha})
+            path = dest + "/apt/" + file
+            put_file(image, target, path, 0o444)
+            readback = staged / "readback"
+            debugfs(image, f"dump {path} {readback}")
+            if digest(readback) != sha:
+                raise ValueError("whole-root offline package readback differs")
+            readback.unlink()
+        if group not in members:
+            raise ValueError("whole-root offline package group lacks its target")
+    _command("/usr/sbin/e2fsck", "-fn", image)
+    image.chmod(0o400)
 
 
 def _kernel_candidate(args):
@@ -148,6 +271,18 @@ def build(args):
     if (not 2 <= args.max_branches <= 64 or not 1 <= args.max_batches <= 1024
             or not 1 <= args.vcpus <= 32 or not 128 <= args.memory_mib < args.host_memory_mib):
         raise ValueError("invalid isolated product capacities")
+    package_args = (args.whole_root_offline_manifest, args.whole_root_offline_sha256,
+                    args.whole_root_offline_debs)
+    if ((any(package_args) and (not all(package_args) or not args.isolated_whole_root
+                                or not SHA256.fullmatch(args.whole_root_offline_sha256)))
+            or (args.whole_root_template is None) != (args.whole_root_template_sha256 is None)
+            or (args.whole_root_template_sha256 is not None
+                and not SHA256.fullmatch(args.whole_root_template_sha256))
+            or (args.isolated_whole_root and (not args.isolated_bc
+                or args.whole_root_volume_mib is None or not 1024 <= args.whole_root_volume_mib <= 3072))
+            or (not args.isolated_whole_root
+                and (args.whole_root_template is not None or args.whole_root_volume_mib is not None))):
+        raise ValueError("whole-root trial requires its protected BC template and explicit disk geometry")
     pilot = json.loads(LOCK.read_bytes())
     lock = json.loads(LANE8_LOCK.read_bytes())
     seed_receipt = args.seed / "receipt.json"
@@ -158,6 +293,8 @@ def build(args):
             or seed["artifacts"]["kernel"]["sha256"] != pilot["deltafs"]["pilot_kernel_sha256"]):
         raise ValueError("tool image kernel or stock envd differs from the protected profile")
     kernel_candidate = _kernel_candidate(args)
+    if args.isolated_whole_root and kernel_candidate is None:
+        raise ValueError("whole-root trial requires the pinned stable MEMCG compatibility candidate")
     output = safe_path(args.output)
     if output.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError("product image belongs outside the checkout")
@@ -193,6 +330,11 @@ def build(args):
                   "logging.basicConfig(level=logging.INFO)\n"
                   f"CHECKPOINT = {args.checkpoint!r}\nBRANCHES = {args.max_branches}\n"
                   f"BATCHES = {args.max_batches}\nENVD_PIN = {lock['envd']['sha256']!r}\n")
+        if args.isolated_whole_root:
+            prefix += ("import sys\n"
+                       "if len(sys.argv) > 1:\n"
+                       "    from tools.hot_fanout.whole_root import cli\n"
+                       "    sys.exit(cli(sys.argv[1:]))\n")
         _payload(exe, entrypoint=prefix + bootstrap)
         module_load = "".join(f"stage={name}\n/usr/sbin/insmod {INSTALL}/{name}\n" for name in MODULES)
         diagnostic = """stage=initialization
@@ -203,10 +345,23 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s
                          .replace("mount -t", "stage=lower-mount\nmount -t")
                          .replace("exec /usr", "stage=protected-manager\nexec /usr"))
         unit.write_text(SERVICE.replace("After=local-fs.target", "After=local-fs.target sandproof-envd.service"))
-        gate.write_text(ENVD_GATE)
+        gate.write_text(ENVD_GATE if not args.isolated_whole_root else f"""[Unit]
+Requires=sandproof-whole-root.service
+After=sandproof-whole-root.service
+[Service]
+ExecStart=
+ExecStart={ZIP_ENTRY} envd
+Restart=no
+""")
         items = [(exe, PLATFORM + "/checkpoint.pyz", 0o400), (start, PLATFORM + "/start", 0o500),
                  (unit, UNIT, 0o444), (gate, DROP_IN + "/checkpoint.conf", 0o444),
                  (lower, PLATFORM + "/lower.ext4", 0o444)]
+        root_bytes = None
+        if args.isolated_whole_root:
+            root_bytes = args.whole_root_volume_mib * 1024**2
+            template, service = _whole_root_template(
+                args, root, pilot["envd"]["base_image_sha256"], lock["envd"]["sha256"])
+            items.extend([(template, str(whole_root.BASE_IMAGE), 0o400), (service, ROOT_UNIT, 0o444)])
         if kernel_candidate is not None:
             approved = root / "kernel-build.json"
             approved.write_bytes(kernel_candidate[0])
@@ -220,7 +375,8 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s
             items.append((copied, f"{INSTALL}/{name}", 0o400))
         if args.isolated_gate_a or args.isolated_bc:
             items.extend(_isolated_gate_a(disk, root, historical=args.isolated_bc,
-                                          restore_resources=args.isolated_restore_resources))
+                                          restore_resources=args.isolated_restore_resources,
+                                          root_bytes=root_bytes))
         elif args.profile is not None:
             if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
                 raise ValueError("protected workspace profile requires a pinned bounded file")
@@ -231,7 +387,7 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s
         readback = root / "readback"
         tools = {}
         for source, path, mode in items:
-            put_file(disk, source, path, mode, immutable=source == lower)
+            put_file(disk, source, path, mode, immutable=source == lower or path == str(whole_root.BASE_IMAGE))
             debugfs(disk, f"dump {path} {readback}")
             tools[path] = {"bytes": readback.stat().st_size, "sha256": digest(readback)}
             if tools[path] != {"bytes": source.stat().st_size, "sha256": digest(source)}:
@@ -272,6 +428,19 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s
         "workspace_profile_installed": args.profile is not None or args.isolated_gate_a or args.isolated_bc,
         "isolated_gate_a": args.isolated_gate_a, "isolated_bc": args.isolated_bc,
         "product_launch_approved": False}
+    if args.isolated_whole_root:
+        payload["whole_root"] = {
+            "scope": whole_root.SCOPE, "workspace": "/", "base": tools[str(whole_root.BASE_IMAGE)],
+            "base_source_sha256": args.whole_root_template_sha256 or pilot["envd"]["base_image_sha256"],
+            "offline_packages_manifest_sha256": args.whole_root_offline_sha256,
+            "file_layer_bytes": root_bytes, "process_bytes": 64 * 1024**2,
+            "filesystem": "ext4-overlayfs-full-v1", "mount_policy": whole_root.SCOPE,
+            "kernel_profile": MEMCG_PROFILE, "boot_args": MEMCG_BOOT_ARGS,
+            "upstream": {"commit": "1054de552758229f34daebd34f696da0d56e7919",
+                         "path": "backends/deltabox/gsd/root_sandbox.py",
+                         "sha256": "30654a5c08c81a93101a3d53cc78d2d4d2b6709d4c365a283af2308ad11f59f2"},
+            "capabilities": {"physical": "requires-kvm-probe", "action_policy": False,
+                             "async_incremental": False, "lazy_pages": False}}
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
     manifest.chmod(0o400)
     receipt.chmod(0o400)
@@ -294,6 +463,13 @@ def main():
     parser.add_argument("--kernel-candidate-receipt", type=Path)
     parser.add_argument("--kernel-candidate-receipt-sha256")
     parser.add_argument("--isolated-restore-resources", action="store_true")
+    parser.add_argument("--isolated-whole-root", action="store_true")
+    parser.add_argument("--whole-root-volume-mib", type=int)
+    parser.add_argument("--whole-root-template", type=Path)
+    parser.add_argument("--whole-root-template-sha256")
+    parser.add_argument("--whole-root-offline-manifest", type=Path)
+    parser.add_argument("--whole-root-offline-sha256")
+    parser.add_argument("--whole-root-offline-debs", type=Path)
     print(build(parser.parse_args()))
 
 

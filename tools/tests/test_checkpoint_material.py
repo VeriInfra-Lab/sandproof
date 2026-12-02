@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout import checkpoint_linux as linux
+from tools.hot_fanout import checkpoint_candidate, checkpoint_linux as linux
 from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
 from tools.hot_fanout.service import _read_frame, _reply, _write_frame, import_trailer
 from tools.tests.test_checkpoint_guest import SAMPLES
@@ -26,6 +27,57 @@ OP = {"deployment": "demo", "owner": "owner", "window": 1, "sequence": 2}
 SOURCE = {"incarnation": 3, "session": "training", "target": {"kind": "root"},
           "generation": 3, "capture": 5, "writer": "capture-worker"}
 BLOBS = (b"CRIU image", b"frozen upper", b"initial lower")
+
+
+class CandidateRootModeTests(unittest.TestCase):
+    def test_capture_criu_diagnostic_is_sanitized_and_uses_private_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory)
+            log = logs / "dump.log"
+            log.write_bytes(b"(00.005) Error (criu/mount.c:58): Cannot open /private/token: Permission denied\n")
+            fact = linux._capture_criu_detail(logs)
+            self.assertEqual((fact["source"], fact["line"], fact["code"]), ("mount.c", 58, "permission"))
+            self.assertNotIn("/private/token", json.dumps(fact))
+            log.rename(logs / "original")
+            log.symlink_to(logs / "original")
+            self.assertIsNone(linux._capture_criu_detail(logs))
+
+    def test_upper_root_uses_leftmost_layer_mode_despite_restrictive_umask(self):
+        for expected, covered in ((0o755, 0o700), (0o700, 0o755), (0o7755, 0o755)):
+            with self.subTest(expected=oct(expected)), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch).resolve()
+                cgroups = root / "cgroups"
+                cgroups.mkdir()
+                (cgroups / "cgroup.controllers").touch()
+                top, bottom = root / "top", root / "bottom"
+                for layer, mode in ((top, expected), (bottom, covered)):
+                    layer.mkdir()
+                    layer.chmod(mode)
+                scope = checkpoint_candidate.CandidateScopes(root / "candidates", cgroups)
+                plan = SimpleNamespace(candidate_id="branch-mode", scope="training-workspace")
+                candidate = SimpleNamespace(init=object())
+                slot = scope.directory / plan.candidate_id
+                observed = {}
+
+                def inspect_mount(_libc, source, target, kind, *, options):
+                    self.assertEqual((source, target, kind), ("overlay", slot / "root", "overlay"))
+                    self.assertIn(f"lowerdir={top}:{bottom},", options)
+                    for path in (slot, slot / "root", slot / "upper", slot / "work"):
+                        observed[path.name] = stat.S_IMODE(path.stat().st_mode)
+
+                previous = os.umask(0o777)
+                try:
+                    with (patch.object(checkpoint_candidate, "_mount", side_effect=inspect_mount),
+                          patch.object(checkpoint_candidate, "_spawn_member"),
+                          patch.object(checkpoint_candidate, "_workspace_matches", return_value=True),
+                          patch.object(scope, "lookup", return_value=candidate)):
+                        self.assertIs(scope.start(plan, SimpleNamespace(lowers=(top, bottom))), candidate)
+                finally:
+                    os.umask(previous)
+                self.assertEqual(observed, {"branch-mode": 0o700, "root": 0o700,
+                                            "upper": expected, "work": 0o700})
+                self.assertEqual(stat.S_IMODE(top.stat().st_mode), expected)
+                self.assertEqual(stat.S_IMODE(bottom.stat().st_mode), covered)
 
 
 class MaterialTests(unittest.TestCase):

@@ -410,6 +410,7 @@ class ProductRestore(unittest.TestCase):
 
         registry = object.__new__(WorkspaceRegistry)
         entry = SimpleNamespace(gate=CGROUP / "system.slice/sandproof-envd.service",
+                                source=SimpleNamespace(workspace="/work"),
                                 sdk=SimpleNamespace(current=lambda: False), identities=[None, (1, 2)])
         registry._retirement_entry = lambda *_: entry
         registry._retirement_gate = lambda *_: None
@@ -432,6 +433,15 @@ class ProductRestore(unittest.TestCase):
             registry.retire_fenced_sdk(self.plan, self.source)
             self.assertEqual(sum("stop" in call.args[0] for call in service.call_args_list), 1)
             kill.assert_not_called()
+
+    def test_whole_root_sdk_retirement_requires_its_protected_leaf(self):
+        from tools.hot_fanout import whole_root
+        from tools.hot_fanout.workspace_registry import WorkspaceRegistry
+
+        whole = SimpleNamespace(gate=whole_root.SDK, source=SimpleNamespace(workspace="/"))
+        self.assertEqual(WorkspaceRegistry._managed_sdk_unit(whole), "sandproof-envd.service")
+        whole.source.workspace = "/work"
+        self.assertIsNone(WorkspaceRegistry._managed_sdk_unit(whole))
 
     def test_selected_socket_reports_actual_old_sdk_http_denial(self):
         import http.server

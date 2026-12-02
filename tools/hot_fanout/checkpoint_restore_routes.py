@@ -10,7 +10,7 @@ from .checkpoint_linux import _pids, _workspace_matches
 from .checkpoint_restore import _process
 from .checkpoint_restore_resources import digest, original_pair
 from .control import private_directory, sync_directory
-from .linux import _owns_tcp_listener, _status
+from .linux import WHOLE_ROOT_SCOPE, _owns_tcp_listener, _status
 
 OBSERVE = "checkpoint_restore_observe_route"
 BIND_SOURCE = "checkpoint_restore_bind_source_credential"
@@ -156,7 +156,8 @@ class RestoreRoutes:
 
         def exact():
             return (entry.sdk.current() and _pids(entry.gate) == {entry.sdk.pid}
-                    and _workspace_matches(entry.sdk, source.merged)
+                    and (self.registry._sdk_matches(source, entry.sdk)
+                         if plan.scope == WHOLE_ROOT_SCOPE else _workspace_matches(entry.sdk, source.merged))
                     and _owns_tcp_listener(entry.gate, entry.port, observe=True)
                     and self.restore.effects.source_state(target, process, scope) in _RUNNING
                     and not self.registry.held(target))
@@ -277,8 +278,10 @@ class RestoreSourceCredentials:
                 return (not self.registry.held(target) and entry.sdk.current()
                         and _pids(entry.gate) == {entry.sdk.pid}
                         and _owns_tcp_listener(entry.gate, entry.port, observe=True)
-                        and (target.kind == "session"
-                             or _workspace_matches(entry.sdk, entry.source.merged)))
+                        and (self.registry._sdk_matches(entry.source, entry.sdk)
+                             if getattr(self.owner, "scope", None) == WHOLE_ROOT_SCOPE
+                             else (target.kind == "session"
+                                   or _workspace_matches(entry.sdk, entry.source.merged))))
 
             if not exact() or _probe(entry.port, token) != 200 or not exact():
                 return dict(original, version=VERSION, status="unknown")

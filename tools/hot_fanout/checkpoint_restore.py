@@ -11,6 +11,7 @@ import stat
 from .checkpoint import Plan, Target, VERSION
 from .checkpoint_linux import Process, _pids, _state, _wait, _workspace_matches, source_matches
 from .control import private_directory, sync_directory
+from .linux import WHOLE_ROOT_SCOPE, _whole_root_matches
 from .workspace_registry import OBSERVE, REGISTER
 
 _FREEZE = "checkpoint_freeze_source"
@@ -114,11 +115,15 @@ class LinuxRestoreEffects:
         keeper = _process(receipt["keeper"])
         info = _scope(candidate.scope, candidate.merged)
         pids = _pids(candidate.scope)
-        if (receipt["scope"] != info["cgroup"] or candidate.init != keeper
+        whole = plan.scope == WHOLE_ROOT_SCOPE
+        workspace = "/" if whole else "/work"
+        matches = _whole_root_matches if whole else _workspace_matches
+        if (candidate.workspace != workspace or (whole and receipt.get("workspace") != workspace)
+                or receipt["scope"] != info["cgroup"] or candidate.init != keeper
                 or worker.pid_namespace != keeper.pid_namespace
                 or not {keeper.pid, worker.pid} <= pids or not _single_worker(worker)
-                or not _workspace_matches(keeper, candidate.merged)
-                or not _workspace_matches(worker, candidate.merged)
+                or not matches(keeper, candidate.merged)
+                or not matches(worker, candidate.merged)
                 or pids != _pids(candidate.scope) or info != _scope(candidate.scope, candidate.merged)):
             return None
         return _state(worker.pid)
@@ -170,7 +175,7 @@ class RestoreGuest:
                 self._require_frozen(row)
             return self.owner.import_materials(plan, *args)
 
-    def dispatch(self, request):
+    def dispatch(self, request, *, prepare_failure=None):
         from .checkpoint_restore_resources import OPERATIONS as RESOURCE_OPERATIONS
         from .checkpoint_restore_routes import BIND_SOURCE, OBSERVE as OBSERVE_ROUTE
 
@@ -221,7 +226,8 @@ class RestoreGuest:
                     phase = row["phase"]
                     if action == "checkpoint_prepare":
                         self._require_frozen(row)
-                        return self.owner._apply(action, plan, remember_prepare_refusal=True)
+                        return self.owner._apply(action, plan, prepare_failure,
+                                                 remember_prepare_refusal=True)
                     if action == "checkpoint_discard":
                         if phase == "source_frozen":
                             self._require_frozen(row)
@@ -230,7 +236,7 @@ class RestoreGuest:
                         elif phase != "discarding_candidate":
                             raise ValueError("restore candidate is fenced against discard")
                         sync_directory(self.directory)
-            return self.owner.dispatch(request)
+            return self.owner.dispatch(request, prepare_failure=prepare_failure)
 
     def _require_frozen(self, row):
         if (row["phase"] != "source_frozen" or self.effects.source_state(
