@@ -126,7 +126,7 @@ impl PartialStart {
         if ordinal == 0 && reply["status"] == "routed" {
             let listener = &reply["listener"];
             for key in ["pid", "start_ticks", "pid_namespace"] {
-                if !listener[key].as_u64().is_some_and(|value| value > 0) {
+                if listener[key].as_u64().is_none_or(|value| value == 0) {
                     return Err(invalid());
                 }
             }
