@@ -133,7 +133,14 @@ class GateARuntime(UnloadRuntime):
             checkpoint_matrix=matrix)
         if gate_c:
             need(matrix is None, 'Gate C requires its own new isolated deployment')
-            self.services.center_config['whole_machine_branch_lifecycle'] = True
+            center = self.services.center_config
+            save = center['checkpoint_save']
+            material = save['whole_root_material']
+            # verify_assets already bound the explicit whole-VM launcher flag
+            # and tool manifest to the fixed sealed donor.
+            save['registered_whole_roots'] = [dict(revision=save['revision'], material=material,
+                                                  whole_machine_tool=material['tool'])]
+            center['whole_machine_branch_lifecycle'] = True
             self.services.seal_fresh_center_config()
         self.material_binding = self.services.host_configs[0]['checkpoint_save']
         self.template_registration = descriptor_facts(self.services, receipt)
