@@ -69,8 +69,22 @@ def admit_space():
         raise ValueError('ning data2 is not mounted')
     disk = shutil.disk_usage(HOST_ROOT)
     limit = int((HOST_ROOT/'bin/workspace-limit-gib').read_text()) * 1024**3
+
     def allocated(path):
-        return int(subprocess.check_output(['du', '-sx', '-B1', path]).split()[0])
+        command = ['/usr/bin/du', '-sx', '-B1', '--', str(path)]
+        if path == HOST_ROOT:
+            # Root-private preserved runs still count toward the workspace.
+            # Invoke only the installed metadata reader with the fixed root.
+            command[:0] = ['/usr/bin/sudo', '-n', '--']
+        try:
+            output = subprocess.check_output(command, text=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError(f'ning storage allocation unreadable: {path}') from error
+        size, separator, observed = output.removesuffix('\n').partition('\t')
+        if not separator or observed != str(path) or not size.isascii() or not size.isdecimal():
+            raise ValueError(f'invalid ning storage allocation: {path}')
+        return int(size)
+
     # Used blocks on the entire device upper-bound a same-device du. Avoid a
     # full traversal before each PR when the cheaper observation suffices.
     if (disk.free < 48 * 1024**3 or disk.used >= limit and allocated(HOST_ROOT) >= limit
