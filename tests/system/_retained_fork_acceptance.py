@@ -335,6 +335,7 @@ def verify_selection(runtime, saved, operation, expected, output, deadline):
 
 
 def positive_cold(runtime, saved, output, deadline, expected, *, count):
+    from lifecycle_unload_runtime import original_json
     from training_checkpoint_whole_root import open_cold_slice, settle_cold_slice, verify_cold_branches
 
     client, routes, store, bundle, workload = saved.client, saved.routes, saved.store, saved.bundle, saved.workload
@@ -344,6 +345,12 @@ def positive_cold(runtime, saved, output, deadline, expected, *, count):
                                                        count=count)
     require(reader['reader_runtime_sha256'] == original_reader(runtime.services.host_configs[0], bundle),
             'actual reader differs from the original retained runtime')
+    original = original_json(output/'cold-fork-request.json', 65536)
+    require(original['key'] == view['operation'], 'cold Fork replay does not name the observed Ready')
+    [before] = store.matching(view['operation'])
+    replay(routes, client, original['request'], view)
+    require(store.matching(view['operation']) == [before],
+            'known successful cold Fork replay changed the original allocation')
     verify_selection(runtime, saved, view['operation'], expected, output, deadline)
     sandboxes = verify_cold_branches(client, view, bundle, runtime.whole_root_packages, workload, output,
                     carrier=carrier, whole_root_scope=WHOLE_ROOT_SCOPE, count=count,

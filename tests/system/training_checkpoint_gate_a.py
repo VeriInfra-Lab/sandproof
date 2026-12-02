@@ -39,6 +39,9 @@ from tools.system_acceptance import private_path, write_once
 class GateARuntime(UnloadRuntime):
     def _prepare(self):
         args, root = self.args, self.root
+        matrix = getattr(args, 'whole_root_matrix_configure', None)
+        if matrix is not None:
+            from _retained_fork_acceptance import REVISIONS
         native, catalog = self.inputs['native'], self.inputs['catalog']
         self.scope_profile = original_json(private_path(args.save_profile), 65536,
                                            expected_sha256=args.save_profile_sha256)
@@ -62,19 +65,30 @@ class GateARuntime(UnloadRuntime):
             need(not any(package_inputs), 'offline whole-root payload requires the registered whole-root donor')
         material = private_path(self.scope_profile['root'], directory=True)
         shape = receipt['binding']['resources']
-        need(catalog['templates'] == [receipt['binding']] and 'fault_case' not in receipt
+        if matrix is not None:
+            need(callable(matrix) and args.gate_b and args.cold_fork and not args.gate_b_live_restore
+                 and [f"{row['template_id']}-{row['revision']}" for row in catalog['templates']] == list(REVISIONS)
+                 and catalog['templates'][0] == receipt['binding']
+                 and native['templates']['templates'] == [receipt['binding']]
+                 and private_path(args.whole_root_matrix_fault_directory, directory=True),
+                 'matrix approval needs both staged descriptors, the original native catalog and the real fault supervisor')
+        else:
+            need(catalog['templates'] == [receipt['binding']], 'one approved Gate A/B catalog required')
+        need('fault_case' not in receipt
              and receipt['tool_sha256'] == policy['tool_sha256']
              and receipt['native_hot_fanout']['template']['descriptor_digest']
                  == list(descriptor_digest(receipt['binding']))
              and shape['memory_mib'] == 2048 and shape['disk_bytes'] == 10 * 1024**3,
              'one approved, non-faulting 2 GiB/10 GiB template required')
-        count = 2 if args.cold_fork or args.gate_b_live_restore else 1
+        # Two public parents and three managed carriers can retain distinct histories.
+        count = 5 if matrix is not None else (2 if args.cold_fork or args.gate_b_live_restore else 1)
         cold = ({field: self.inputs[field] for field in ('startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms')}
                 if args.cold_fork else None)
         slots = 2 if args.gate_b else 1
         need(native['bounded_host']['maintenance']['max_host_slots'] == native['max_active_global']
              == native['max_active_per_tenant'] == slots
-             and self.scope_profile['limits']['max_executions_per_owner'] == (3 if args.gate_b else 1),
+             and self.scope_profile['limits']['max_executions_per_owner']
+             == (4 if matrix is not None else (3 if args.gate_b else 1)),
              'protected checkpoint profile differs from the selected physical slot and execution bounds')
         capture = self.captures[0]
         project = capture['material_project']
@@ -101,9 +115,12 @@ class GateARuntime(UnloadRuntime):
         self.services = RuntimeServices.prepare(args, root, [native], [catalog], self.owner_key,
             '127.0.0.1:' + str(free_loopback_port()), args.service_cgroup_record, count,
             registry_config=self.inputs['registry'], activation_ceiling_bytes=self.inputs['activation_ceiling_bytes'],
-            hot_fanout=receipt, checkpoint_save=policy, checkpoint_cold=cold,
+            hot_fanout=receipt if matrix is None else None,
+            checkpoint_save=policy if matrix is None else None,
+            checkpoint_cold=cold if matrix is None else None,
             checkpoint_restore=args.gate_b_live_restore,
-            checkpoint_tools=tools if scope == WHOLE_ROOT_SCOPE else None)
+            checkpoint_tools=tools if matrix is None and scope == WHOLE_ROOT_SCOPE else None,
+            checkpoint_matrix=matrix)
         self.material_binding = self.services.host_configs[0]['checkpoint_save']
         self.template_registration = descriptor_facts(self.services, receipt)
         self.configs = self.role_configuration_facts()
@@ -131,13 +148,14 @@ class GateARuntime(UnloadRuntime):
 
 def descriptor_facts(services, receipt):
     center = services.center_config
-    [staged] = center['templates']['templates']
+    revision = center['checkpoint_save']['revision']
+    [staged] = [row for row in center['templates']['templates']
+                if f"{row['template_id']}-{row['revision']}" == revision]
     host = services.host_configs[0]
     pin = host['native']['hot_fanout']['template']
     grant = center['checkpoint_save']['isolated_validation']
     global_digest = descriptor_digest(staged)
     cache = Path(host['template_cache']['root']) / 'artifacts'
-    revision = center['checkpoint_save']['revision']
     tree = cache / hashlib.sha256(revision.encode() + b'\0' + global_digest).hexdigest()
     projected = dict(staged, kernel=dict(staged['kernel'], path=str(tree / 'kernel')),
                      rootfs=dict(staged['rootfs'], path=str(tree / 'rootfs.ext4')))
@@ -417,6 +435,12 @@ def retire_parent(runtime, saved, deadline, report):
 def exercise(runtime, deadline, report):
     report['phase'] = 'readiness'
     runtime.start(deadline)
+    if runtime.services.checkpoint_matrix_next is not None:
+        from _retained_fork_acceptance import run_combined
+        center, host = runtime.services.checkpoint_matrix_next
+        report.update(kind='production-whole-root-version-matrix', scope=WHOLE_ROOT_SCOPE)
+        return run_combined(runtime, runtime.root, deadline, report, upgraded_center=center, upgraded_host=host,
+                            fault_directory=runtime.args.whole_root_matrix_fault_directory)
     report['identity'] = runtime.measurement_identity()
     report['identity']['workload'] = 'original registered B via E2B SDK'
     report['identity']['gate_a_profile_sha256'] = runtime.args.save_profile_sha256

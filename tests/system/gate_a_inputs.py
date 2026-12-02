@@ -14,7 +14,10 @@ sys.path.insert(0, str(ROOT))
 from _center_host_services import identities
 from _complete_runtime import complete_runtime
 from _gate_a_save_config import WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_gate_selection, value_or_error as need
-from _hot_fanout_config import descriptor_digest
+from _hot_fanout_config import (
+    WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_TEMPLATE_ID,
+    descriptor_digest,
+)
 from _gate_a_guest_assets import WORKLOAD, verify_assets
 from lifecycle_unload_runtime import original_json
 from tools.capture_acceptance import bind_settings, instantiate_copy_limits, require_capacity
@@ -60,7 +63,7 @@ def retained_artifact_length(artifact):
         return info.st_size
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None):
     validate_gate_selection(gate_b=gate_b, cold_fork=cold_fork, live_restore=live_restore,
                             revision=donor['binding']['revision'])
     slots = 2 if gate_b else 1
@@ -86,14 +89,31 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
          and set(request) == {'startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms'}
          and all(type(value) is int and value > 0 for value in request.values()),
          'fresh original settings seed and explicit request deadlines required')
-    for artifact in (kernel, disk):
-        observed = (trusted_path(Path(artifact['path'])).stat().st_size if planning_backing is None
-                    else retained_artifact_length(artifact))
-        need(observed == artifact['size_bytes'], 'original donor artifact length changed')
-    asset_bytes = kernel['size_bytes'] + disk['size_bytes']
+    bindings = [binding]
+    if matrix_peer is not None:
+        need(gate_b and cold_fork and not live_restore
+             and binding['revision'] == WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+             and matrix_peer['template_id'] == WHOLE_ROOT_TEMPLATE_ID
+             and matrix_peer['revision'] == WHOLE_ROOT_B_ONLY_V7_REVISION
+             and matrix_peer['owner'] == 1 and matrix_peer['resources'] == shape
+             and matrix_peer['kernel']['sha256'] == kernel['sha256']
+             and matrix_peer['rootfs']['sha256'] != disk['sha256']
+             and matrix_peer['rootfs']['size_bytes'] == disk['size_bytes']
+             and all(matrix_peer[kind]['path'] != binding[kind]['path'] for kind in ('kernel', 'rootfs')),
+             'matrix capacity requires its independently reviewed v7 projection beside the original v6')
+        descriptor_digest(matrix_peer)
+        bindings.append(matrix_peer)
+    asset_bytes = 0
+    for item in bindings:
+        for kind in ('kernel', 'rootfs'):
+            artifact = item[kind]
+            observed = (trusted_path(Path(artifact['path'])).stat().st_size if planning_backing is None
+                        else retained_artifact_length(artifact))
+            need(observed == artifact['size_bytes'], 'original donor artifact length changed')
+            asset_bytes += observed
     need(asset_bytes <= registry['max_artifact_bytes_global'],
-         'single new donor exceeds the approved original physical registry ceiling')
-    registry.update(max_templates_global=1, max_templates_per_tenant=1,
+         'staged donors exceed the approved original physical registry ceiling')
+    registry.update(max_templates_global=len(bindings), max_templates_per_tenant=len(bindings),
                     max_artifact_bytes_global=asset_bytes, max_artifact_bytes_per_tenant=asset_bytes)
     catalog['templates'] = [binding]
     catalog['compute_limits'].update(
@@ -102,14 +122,15 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
         max_memory_bytes_global=slots * shape['host_memory_bytes'])
     original_cleanup = native['cleanup_reserve_bytes']
     native.update(database=str(run/'db/controller.db'), node_state_dir=str(run/'state'),
-                  chroot_base=str(run/'p/v'), templates=catalog,
+                  chroot_base=str(run/'p/v'), templates=copy.deepcopy(catalog),
                   kernel=kernel['path'], rootfs=disk['path'], max_active_global=slots, max_active_per_tenant=slots,
                   vcpu_count=shape['cpu_count'], max_disk_bytes_global=slots * disk['size_bytes'] + original_cleanup,
                   max_disk_bytes_per_tenant=slots * disk['size_bytes'])
     native['host_resources']['memory_max_bytes'] = shape['host_memory_bytes']
     for field in ('firecracker', 'jailer'):
         trusted_path(Path(native[field]))
-    retained = 2 if cold_fork or live_restore else 1
+    catalog['templates'] = bindings
+    retained = 5 if matrix_peer is not None else (2 if cold_fork or live_restore else 1)
     native = complete_runtime(native, slots=slots, inbox_sessions=retained)
     native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
     captures = [instantiate_copy_limits(capture, native, catalog)
@@ -135,15 +156,22 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                 tool_sha256=donor['tool_sha256'], root=str(run/'checkpoint-materials'),
                 storage_bytes=save_bytes, max_checkpoints=2 if scope == WHOLE_ROOT_SCOPE else 1,
                 max_bytes=store_bytes, stream_timeout_ms=90000,
-                limits=dict(max_operations=4, max_storage_bytes_per_owner=store_bytes,
-                            max_executions_per_owner=3 if gate_b else 1, default_retention_ms=600000,
-                            max_retention_ms=1200000, result_retention_ms=600000))
+                limits=dict(max_operations=10 if matrix_peer is not None else 4,
+                            max_storage_bytes_per_owner=store_bytes,
+                            max_executions_per_owner=4 if matrix_peer is not None else (3 if gate_b else 1),
+                            default_retention_ms=1200000 if matrix_peer is not None else 600000,
+                            max_retention_ms=1200000,
+                            result_retention_ms=1200000 if matrix_peer is not None else 600000))
     observed = plan(profile, directory if planning_backing is None else planning_backing,
                     image_bytes=None, host_reserve_bytes=host_reserve)
     summary = dict(project=project, physical_inodes=profile['filesystem_overhead_inodes'],
                    capture_overlap_floor_bytes=overlap,
                    project_size_floor_bytes=project_floor, activation=activation_budget(profile),
                    storage=observed, run_root=str(run))
+    if matrix_peer is not None:
+        [cache] = profile['host_template_caches']
+        summary.update(slots=slots, retained_sessions=retained, branch_count=4,
+                       center_asset_bytes=asset_bytes, host_cache_bytes=cache['artifact_bytes'])
     return dict(fixture=fixture, physical_profile=profile, capture_settings=captures,
                 save_profile=save, build_summary=summary)
 
@@ -169,7 +197,11 @@ def main():
     parser.add_argument('--cold-fork', action='store_true', help='budget two retained sessions on one physical slot')
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
     parser.add_argument('--gate-b-live-restore', action='store_true', help='use the registered MEMCG SDK Restore donor')
+    parser.add_argument('--matrix-peer', type=Path, help='independently reviewed projected B-only v7 binding')
+    parser.add_argument('--matrix-peer-sha256')
     a = parser.parse_args()
+    need(bool(a.matrix_peer) == bool(a.matrix_peer_sha256), 'matrix peer binding and independent SHA required together')
+    matrix_peer = read_original(a.matrix_peer, a.matrix_peer_sha256) if a.matrix_peer else None
     git = ['git', '-C', str(ROOT)]
     need(os.geteuid() == 0 and a.host_reserve_bytes > 0
          and subprocess.check_output([*git, 'rev-parse', 'HEAD', 'HEAD^{tree}'], text=True).splitlines()
@@ -187,7 +219,7 @@ def main():
                      dict(center=trusted_path(a.center), host=trusted_path(a.host)),
                      check_material(a.redis_material, protected=True),
                      (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork,
-                     gate_b=a.gate_b, live_restore=a.gate_b_live_restore)
+                     gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer)
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

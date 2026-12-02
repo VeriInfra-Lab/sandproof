@@ -181,7 +181,7 @@ class RuntimeServices:
     def prepare(cls,args,root,native_pools,registered_catalogs,key,public_address,record,
                 retained_sessions,private_builds=None,registry_config=None,extra_credentials=None,
                 activation_ceiling_bytes=None,hot_fanout=None,checkpoint_save=None,checkpoint_cold=None,
-                checkpoint_restore=False,checkpoint_tools=None):
+                checkpoint_restore=False,checkpoint_tools=None,checkpoint_matrix=None):
         redis_operation_timeout_ms=validate_redis_operation_timeout_ms(args.redis_operation_timeout_ms)
         if os.geteuid()!=0 or not 1<=len(native_pools)<=2 or len(native_pools)!=len(registered_catalogs):
             raise ValueError('explicit isolated root host cohort required')
@@ -192,6 +192,11 @@ class RuntimeServices:
         if checkpoint_tools is not None and (
                 checkpoint_save is None or not (checkpoint_restore or checkpoint_cold is not None)):
             raise ValueError('whole-root tools need protected Save and registered preparation')
+        if checkpoint_matrix is not None and (not callable(checkpoint_matrix) or len(native_pools) != 1
+                or any(value is not None for value in
+                       (private_builds, extra_credentials, hot_fanout, checkpoint_save, checkpoint_cold, checkpoint_tools))
+                or checkpoint_restore):
+            raise ValueError('matrix requires its own approved paired role preparation')
         if type(retained_sessions) is not int or not 1<=retained_sessions<=2**16-1:
             raise ValueError('explicit finite retained-session count required')
         test_credentials(key,extra_credentials)
@@ -318,7 +323,7 @@ class RuntimeServices:
             artifact_address='127.0.0.1:'+str(artifact_port),redis_address='127.0.0.1:'+str(redis_port),
             password=password,key=key,retained_sessions=retained_sessions,registry=registry,versions=versions,
             capture_settings=captures,private_builds=private_builds,private_build_boundary=private_boundary,extra_credentials=extra_credentials,
-            redis_operation_timeout_ms=redis_operation_timeout_ms)
+            redis_operation_timeout_ms=redis_operation_timeout_ms, whole_root_matrix=checkpoint_matrix is not None)
         if hot_fanout is not None:
             from _hot_fanout_config import protected_configs
             protected_configs(center,host_configs,hot_fanout)
@@ -335,12 +340,26 @@ class RuntimeServices:
             from _hot_fanout_config import protected_checkpoint_cold
             protected_checkpoint_cold(center,host_configs,checkpoint_cold)
         center['redis']['writer_root']=str(layout['writer'])
+        matrix_next = None
+        if checkpoint_matrix is not None:
+            from _retained_fork_acceptance import matrix_plan
+            [host] = host_configs
+            projected = dict(zip(('v6', 'v7'), center['templates']['templates'], strict=True))
+            phases = checkpoint_matrix(center, host, projected)
+            center, initial_host = phases['v6']
+            matrix_next = phases['v7']
+            matrix_plan(center, initial_host, *matrix_next)
+            host_configs = [initial_host]
         write_role(layout['center_control']/'token.key',secrets.token_bytes(32),uid=ids['center'][0],gid=ids['center'][1])
         center_path=layout['center_control']/'center.json'
         write_role(center_path,center,uid=ids['center'][0],gid=ids['center'][1])
         host_paths=[]
         for control,config in zip(layout['host_controls'],host_configs):
             host_paths.append(_provision_host(control/'sandproof-host',control,config,record))
+        if matrix_next is not None:
+            # Fresh original host provisioning assigns the only admissible epoch.
+            matrix_next[1]['inbox']['host_epoch'] = copy.deepcopy(host_configs[0]['inbox']['host_epoch'])
+            matrix_plan(center, host_configs[0], *matrix_next)
         redis_path=layout['redis']/'redis.conf'
         write_role(redis_path,redis_configuration(layout['redis'],port=redis_port,password=password).encode(),
                    uid=ids['redis'][0],gid=ids['redis'][1])
@@ -348,6 +367,7 @@ class RuntimeServices:
         value.native_pools,value.host_configs,value.center_config=pools,host_configs,center
         value.layout,value.key,value.sdk_url=layout,key,'http://'+public_address
         value.pending_assets=pending_copies
+        value.checkpoint_matrix_next=matrix_next
         value.manifest,value.redis_receipt,value.tls_receipt=manifest,redis_receipt,tls_receipt
         value.manifest_sha256=digest(args.candidate_manifest)
         value.staging_identity={name:(layout[name].stat().st_dev,layout[name].stat().st_ino)
