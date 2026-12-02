@@ -143,13 +143,7 @@ impl SharedBusinessAuthority {
             .as_ref()
             .ok_or(PortError::NotFound)?;
         let operation = key(&current, owner, request.window, request.sequence);
-        if let Some(original) = ledger.find(&operation) {
-            if original.plan().request != *request {
-                return Err(PortError::Conflict);
-            }
-            if original.view(now_ms).is_none() {
-                return Err(PortError::NotFound);
-            }
+        if replay_checkpoint_request(ledger, &operation, request, now_ms)? {
             return Ok(Acceptance { operation });
         }
         if ledger.deletion(&operation).is_some() {
@@ -193,6 +187,35 @@ impl SharedBusinessAuthority {
                 Ok((next, Acceptance { operation }))
             })
             .map_err(authority_error)
+    }
+
+    /// Reaffirm the original recovery key when admission of new requests is disabled.
+    pub(crate) fn replay_checkpoint_recovery(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let current = self.snapshot()?;
+        let operation = key(&current, owner, request.window, request.sequence);
+        let replayed = match &request.action {
+            Action::Close { .. } => match &current.metadata.branch_batches {
+                Some(batches) => batches
+                    .replay_checkpoint_close(&operation, request, now_ms)
+                    .map_err(|error| authority_error(error.into()))?,
+                None => false,
+            },
+            Action::Restore { .. } => match &current.metadata.checkpoints {
+                Some(ledger) => replay_checkpoint_request(ledger, &operation, request, now_ms)?,
+                None => false,
+            },
+            _ => false,
+        };
+        if replayed {
+            Ok(Acceptance { operation })
+        } else {
+            Err(PortError::Conflict)
+        }
     }
 
     /// # Errors
@@ -1230,6 +1253,24 @@ pub(super) fn key(
         window,
         sequence,
     }
+}
+
+fn replay_checkpoint_request(
+    ledger: &crate::checkpoint::CheckpointLedger,
+    operation: &OperationKey,
+    request: &Request,
+    now_ms: u64,
+) -> Result<bool, PortError> {
+    let Some(original) = ledger.find(operation) else {
+        return Ok(false);
+    };
+    if original.plan().request != *request {
+        return Err(PortError::Conflict);
+    }
+    if original.view(now_ms).is_none() {
+        return Err(PortError::NotFound);
+    }
+    Ok(true)
 }
 
 fn build_plan(

@@ -361,6 +361,28 @@ async fn observe_original_recovery(
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
 }
 
+pub(super) async fn assert_recovery_replay_with_admission_off(
+    router: &axum::Router,
+    body: &serde_json::Value,
+    original: &sandproof_protocol::lifecycle::OperationKey,
+) {
+    let submit = "/sandproof/lifecycle/checkpoint-operations";
+    let replay = send_public(router, "POST", submit, OWNER_KEY, Some(body)).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(&read_public::<Acceptance>(replay).await.operation, original);
+
+    let mut changed = body.clone();
+    changed["protocol_version"] = 2.into();
+    for (credential, input) in [(OWNER_KEY, &changed), (OTHER_KEY, body)] {
+        assert_eq!(
+            send_public(router, "POST", submit, credential, Some(input))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_checkpoint_restore_http_reaches_the_original_restore_plan() {
     let fixture = Engine::new();
@@ -401,6 +423,7 @@ async fn durable_checkpoint_restore_http_reaches_the_original_restore_plan() {
         &serde_json::to_value(&request).unwrap(),
     )
     .await;
+    assert_recovery_replay_with_admission_off(&default_router, &body, &key).await;
     let envelope = authority.snapshot().unwrap();
     let origin = envelope
         .center

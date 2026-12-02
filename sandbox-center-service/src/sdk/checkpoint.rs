@@ -60,10 +60,18 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         request: Request,
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
+        if (matches!(&request.action, Action::Close { .. })
+            && !self.policy.allow_conditional_close)
+            || (matches!(&request.action, Action::Restore { .. }) && !self.policy.allow_restore)
+        {
+            return self
+                .application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .replay_checkpoint_recovery(&owner, &request, self.application.now()?);
+        }
         if matches!(&request.action, Action::Close { .. }) {
-            if !self.policy.allow_conditional_close {
-                return Err(PortError::Conflict);
-            }
             return self
                 .application
                 .authority
@@ -80,9 +88,6 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
                 .logically_delete_checkpoint(&owner, &request, self.application.now()?);
         }
         if matches!(&request.action, Action::Restore { .. }) {
-            if !self.policy.allow_restore {
-                return Err(PortError::Conflict);
-            }
             return self
                 .application
                 .authority

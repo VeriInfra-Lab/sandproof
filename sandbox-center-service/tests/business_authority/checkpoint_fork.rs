@@ -1044,6 +1044,12 @@ async fn public_checkpoint_close_replays_the_original_revocation_after_lost_repl
             .status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
+    assert_eq!(
+        send_public(&default_router, "POST", endpoint, OWNER_KEY, Some(&input))
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
     authority.recover().unwrap();
     let view: OperationView =
         read_public(send_public(&router, "GET", read, OWNER_KEY, None).await).await;
@@ -1067,6 +1073,8 @@ async fn public_checkpoint_close_replays_the_original_revocation_after_lost_repl
         read_public::<Acceptance>(repeated).await.operation,
         view.operation
     );
+    super::http::assert_recovery_replay_with_admission_off(&default_router, &input, &view.operation)
+        .await;
     let mut wrong_action = input.clone();
     wrong_action["action"] = serde_json::json!({"kind": "delete", "checkpoint": "history-b"});
     for changed in [&wrong, &wrong_action] {
