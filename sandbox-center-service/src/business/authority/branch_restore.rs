@@ -1,6 +1,9 @@
 //! Whole-machine branch decisions in the original business envelope.
 use super::{Envelope, SharedBusinessAuthority, branching::map_error};
-use crate::{application::authority_error, branch_batch::ResumeInstall};
+use crate::{
+    application::authority_error,
+    branch_batch::{BranchBatchLedger, FrozenBranches, ResumeInstall},
+};
 use sandproof_api::PortError;
 use sandproof_center_core::{DecisionError, SessionPhase};
 use sandproof_center_store::authority::{AuthorityError, AuthorityState};
@@ -133,6 +136,22 @@ impl SharedBusinessAuthority {
         Ok(frozen.publication_receipt)
     }
 
+    /// Give the original host its monotone retained/discard projection for
+    /// this activation. The first install permit remains unchanged.
+    ///
+    /// # Errors
+    /// Missing, superseded, foreign and uncertain authority cannot issue work.
+    pub fn branch_resume_cleanup_permit(
+        &self,
+        node: &NodeIdentity,
+        resume: &AcceptedLifecycleIntent,
+    ) -> Result<BranchResumePermit, PortError> {
+        let current = self.snapshot()?;
+        let frozen = cleanup_source(&current, node, resume)?;
+        let install = frozen.install.as_ref().ok_or(PortError::NotFound)?;
+        Ok(install.cleanup_permit(&frozen.snapshot))
+    }
+
     /// Read only the still-pending appended removals on this original target.
     ///
     /// # Errors
@@ -142,20 +161,9 @@ impl SharedBusinessAuthority {
         node: &NodeIdentity,
         resume: &AcceptedLifecycleIntent,
     ) -> Result<Vec<BranchResumeCleanup>, PortError> {
-        if node != &resume.request.binding.node {
-            return Err(PortError::Conflict);
-        }
         let current = self.snapshot()?;
-        require_resume_target(&current, resume).map_err(|error| authority_error(error.into()))?;
-        Ok(current
-            .metadata
-            .branch_batches
-            .as_ref()
-            .and_then(|batches| batches.frozen_resume(resume))
-            .and_then(|row| row.install.as_ref())
-            .filter(|install| &install.permit.resume == resume)
-            .ok_or(PortError::NotFound)?
-            .work())
+        let frozen = cleanup_source(&current, node, resume)?;
+        Ok(frozen.install.as_ref().ok_or(PortError::NotFound)?.work())
     }
 
     /// Settle only the original appended close, once the new generation has
@@ -226,17 +234,29 @@ impl SharedBusinessAuthority {
                     .as_ref()
                     .and_then(|batches| batches.frozen_resume(resume))
                     .ok_or(DecisionError::NotFound)?;
-                if let Some(saved) = frozen.publication_receipt {
-                    return if saved == digest {
-                        Ok((current.clone(), ()))
-                    } else {
-                        Err(DecisionError::Conflict.into())
-                    };
+                if frozen.publication_receipt == Some(digest) {
+                    return Ok((current.clone(), ()));
+                }
+                let install = frozen.install.as_ref().ok_or(DecisionError::Conflict)?;
+                let reconciled = receipt.permit != install.permit
+                    && receipt.permit == install.cleanup_permit(&frozen.snapshot);
+                if frozen.publication_receipt.is_some() {
+                    if !reconciled {
+                        return Err(DecisionError::Conflict.into());
+                    }
+                    require_resume_target(current, resume)?;
+                    let mut next = current.clone();
+                    let batches = next
+                        .metadata
+                        .branch_batches
+                        .as_mut()
+                        .ok_or(DecisionError::NotFound)?;
+                    settle_reconciled_receipts(batches, receipt, install)?;
+                    return Ok((next, ()));
                 }
                 let now_ms = now().map_err(super::to_authority)?;
                 let selected = permit(current, resume, now_ms)?;
-                let install = selected.install.ok_or(DecisionError::Conflict)?;
-                if install.permit != receipt.permit
+                if (!reconciled && install.permit != receipt.permit)
                     || selected.expired
                     || now_ms < facts.observed_at_ms
                     || now_ms >= facts.end_at_ms
@@ -248,10 +268,15 @@ impl SharedBusinessAuthority {
                     .center
                     .accept_lifecycle_resume_observation(observation)?;
                 let mut next = current.with_center(center);
-                next.metadata
+                let batches = next
+                    .metadata
                     .branch_batches
                     .as_mut()
-                    .ok_or(DecisionError::Invalid)?
+                    .ok_or(DecisionError::NotFound)?;
+                if reconciled {
+                    settle_reconciled_receipts(batches, receipt, install)?;
+                }
+                batches
                     .publish_resumed(
                         resume,
                         &selected.current.selection,
@@ -451,6 +476,48 @@ fn select_branches_at(
         .select_resumed_branches(snapshot, target, !expired)
         .map_err(map_error)?;
     Ok((selection, expired))
+}
+
+fn cleanup_source<'a>(
+    current: &'a Envelope,
+    node: &NodeIdentity,
+    resume: &AcceptedLifecycleIntent,
+) -> Result<&'a FrozenBranches, PortError> {
+    if node != &resume.request.binding.node {
+        return Err(PortError::Conflict);
+    }
+    require_resume_target(current, resume).map_err(|error| authority_error(error.into()))?;
+    current
+        .metadata
+        .branch_batches
+        .as_ref()
+        .and_then(|batches| batches.frozen_resume(resume))
+        .filter(|row| {
+            row.install
+                .as_ref()
+                .is_some_and(|install| &install.permit.resume == resume)
+        })
+        .ok_or(PortError::NotFound)
+}
+
+fn settle_reconciled_receipts(
+    batches: &mut BranchBatchLedger,
+    receipt: &BranchResumeReceipt,
+    install: &ResumeInstall,
+) -> Result<(), AuthorityError> {
+    for proof in &receipt.discard_receipts {
+        if install.has_close(&proof.member) {
+            let close = BranchResumeCleanupReceipt {
+                cleanup: install.request(&proof.member),
+                removed: proof.durable_outcome,
+            };
+            let digest = receipt_digest(&close).map_err(super::to_authority)?;
+            batches
+                .settle_resume_close(&close.cleanup, digest)
+                .map_err(map_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn require_resume_target(
