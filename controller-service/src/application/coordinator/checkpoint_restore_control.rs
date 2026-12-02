@@ -75,6 +75,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
             bool,
         ) -> Result<(T, Option<RestoreRouteIdentity>), JournalError>,
     ) -> Result<T, ApplicationError> {
+        // A refusal before invoking the provider leaves its captures to be
+        // dropped after the original management guard has been released.
+        let mut ingress = Some(ingress);
+        let mut apply = Some(apply);
         let work = &original.reader;
         let destination = work
             .destination
@@ -136,10 +140,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
             &mut inner,
             plan,
             prior,
-            ingress,
+            &mut ingress,
             &driver,
             |host| connect(host, &carrier, &process).map(drop),
-            apply,
+            |driver, prior, assignment, source_port, send_rollback| {
+                apply.take().ok_or(JournalError::InvalidHostEvidence)?(
+                    driver,
+                    prior,
+                    assignment,
+                    source_port,
+                    send_rollback,
+                )
+            },
         )
     }
 }
@@ -156,7 +168,7 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
     inner: &mut Inner<H>,
     plan: RestoreControlPlan<'_>,
     prior: CheckpointPreparationStatus,
-    ingress: CheckpointRestoreIngress<B>,
+    ingress: &mut Option<CheckpointRestoreIngress<B>>,
     driver: &B,
     recheck: impl Fn(&H) -> Result<(), ApplicationError>,
     apply: impl FnOnce(
@@ -170,29 +182,30 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
     let binding = plan.binding;
     let carrier = binding.carrier;
     let source_port = plan.source_port;
-    let selected_sdk = match &ingress {
-        CheckpointRestoreIngress::SelectedSdk { prepared, port } => Some((*prepared, *port)),
+    let selected_sdk = match ingress.as_ref() {
+        Some(CheckpointRestoreIngress::SelectedSdk { prepared, port }) => Some((*prepared, *port)),
         _ => None,
     };
-    let rollback = match &ingress {
-        CheckpointRestoreIngress::DiscardCandidate(refusal) => Some((*refusal, 1)),
-        CheckpointRestoreIngress::ContinueSource(refusal) => Some((*refusal, 2)),
-        CheckpointRestoreIngress::ReopenSource(refusal) => Some((*refusal, 3)),
+    let rollback = match ingress.as_ref() {
+        Some(CheckpointRestoreIngress::DiscardCandidate(refusal)) => Some((*refusal, 1)),
+        Some(CheckpointRestoreIngress::ContinueSource(refusal)) => Some((*refusal, 2)),
+        Some(CheckpointRestoreIngress::ReopenSource(refusal)) => Some((*refusal, 3)),
         _ => None,
     };
     let reopen_source = rollback.is_some_and(|(_, step)| step == 3);
     let mut send_rollback = false;
-    if !matches!(ingress, CheckpointRestoreIngress::Read) {
+    if !matches!(ingress, Some(CheckpointRestoreIngress::Read)) {
         let mut fence = inner
             .journal
             .bind_checkpoint_restore_fence(plan.root, binding, None, None)
             .map_err(map_journal)?;
         if fence == RestoreFenceStatus::Absent
-            && let CheckpointRestoreIngress::Close {
+            && matches!(ingress, Some(CheckpointRestoreIngress::Close { .. }))
+            && let Some(CheckpointRestoreIngress::Close {
                 reader_profiles,
                 check_material,
                 admit,
-            } = ingress
+            }) = ingress.take()
         {
             fence = close_restore_ingress(
                 inner,

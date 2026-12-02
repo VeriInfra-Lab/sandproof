@@ -505,6 +505,10 @@ VMM gate 接口组合派发，准备、逐路丢弃及读者结算经过受控�
 以及候选 envd 激活、原 SDK 数据授权和实际 VMM 退出的组合证明。
 旧预备起点和历史派生的原证据分别绑定实际候选，详见 [#1201](https://github.com/VeriInfra-Lab/sandproof/pull/1201)。
 
+严格 Clippy 后继把原准备 claim、Restore 围栏及首次启动凭据复核拆为同一作用域内的步骤。原顺序仍由实际 Rust 和事务组件验收。
+`execution.rs` 与 `snapshot_restore.rs` 的字节变化进入若干 V3 冻结清单，原收据适用原已登记版本。
+后继的相关抽取入口、负例和冻结闭包须依原准入重新核对，SDK 与 Clippy 检查只覆盖工程入口。
+
 #1184 的历史激活候选把实际宿主准备、来宾 pidfd、固定 envd 原凭据探测和
 中心全批发布连接到原权威。此前局部模型只把认证回执与全批选择作为前提。新增
 mTLS、SQLite 准备/释放、实际来宾 cgroup/网络与分支 SDK 对应仍须针对精确组合

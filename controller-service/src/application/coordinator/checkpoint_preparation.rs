@@ -81,6 +81,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             action,
             reader_profiles,
         } = request;
+        let mut guest = Some(guest);
         let work = &original.reader;
         let destination = work
             .destination
@@ -156,7 +157,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let readers = reader.as_ref().map(std::slice::from_ref);
         let observed =
             exchange_checkpoint_preparation(&mut inner, root, &binding, evidence, readers, |io| {
-                guest(&driver, generation, io)
+                guest.take().ok_or(JournalError::InvalidHostEvidence)?(&driver, generation, io)
             })?;
         // Transport completion alone cannot record new evidence for an exited
         // VMM or a recycled PID. The production connector verifies the same
