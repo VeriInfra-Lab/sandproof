@@ -30,7 +30,16 @@
     assert_eq!(restored.operation_plan(key), Some(plan));
     let restored_record = restored.sandbox_record(key.sandbox).unwrap();
     let restored_question = full::proof_recovered_work(row, &restored).unwrap().unwrap();
-    assert_eq!(restored_question.identity().key, key);
+    let restored_plan = restored.operation_plan(key).unwrap();
+    let restored_saved = restored_plan.capture.unwrap().original_continuation().unwrap();
+    let identity = restored_question.identity();
+    assert_eq!(identity.key, key);
+    assert_eq!((identity.epoch, identity.generation), (restored_plan.epoch, restored_plan.generation));
+    assert_eq!(identity.vm, restored_saved.vm);
+    assert_eq!(row.work.anchor.native.current_vm, Some(identity.vm));
+    full::validate_record(row, &restored).unwrap();
+    assert_eq!(row.capture_work_end_receipt().unwrap(), Some(restored_question.end_receipt()));
+    assert_eq!(restored_question.end_receipt(), restored_saved.end_receipt);
     assert_eq!(restored_question.network_policy(), &restored_record.policy);
     assert_eq!(restored_question.file_policy(), restored_record.file_policy);
     assert_eq!(restored_record, returned_record);
