@@ -212,7 +212,10 @@ pub struct CheckpointReceipt {
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Progress {
     Queued {},
-    Claimed {},
+    Claimed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_anchor: Option<Box<SaveExitAnchor>>,
+    },
     Decided {
         candidates: Vec<CandidateEvidence>,
     },
@@ -574,7 +577,7 @@ impl Record {
     pub(crate) fn view(&self, now_ms: u64) -> Option<OperationView> {
         let (outcome, result_expires_at_ms) = match &self.progress {
             Progress::Queued {} => (Outcome::Pending {}, None),
-            Progress::Claimed {} | Progress::Decided { .. } => (Outcome::Reconciling {}, None),
+            Progress::Claimed { .. } | Progress::Decided { .. } => (Outcome::Reconciling {}, None),
             Progress::CleaningUp { .. } | Progress::SaveCleaningUp { .. } => {
                 (Outcome::CleaningUp {}, None)
             }
@@ -669,7 +672,7 @@ impl Record {
             plan: self.plan.clone(),
             position: match &self.progress {
                 Progress::Queued {} => WorkPosition::Queued,
-                Progress::Claimed {} => WorkPosition::Claimed,
+                Progress::Claimed { .. } => WorkPosition::Claimed,
                 Progress::Decided { candidates } => WorkPosition::Selected {
                     candidates: candidates.clone(),
                 },
@@ -745,18 +748,21 @@ impl Record {
         Ok(())
     }
 
-    pub(crate) fn claim(&mut self) -> Result<CheckpointPlan, DecisionError> {
+    pub(crate) fn claim(
+        &mut self,
+        exit_anchor: Option<Box<SaveExitAnchor>>,
+    ) -> Result<CheckpointPlan, DecisionError> {
         if !matches!(self.progress, Progress::Queued {}) {
             return Err(DecisionError::Conflict);
         }
-        self.progress = Progress::Claimed {};
+        self.progress = Progress::Claimed { exit_anchor };
         Ok(self.plan.clone())
     }
 
     pub(crate) fn reconciling(&self) -> bool {
         matches!(
             self.progress,
-            Progress::Claimed {}
+            Progress::Claimed { .. }
                 | Progress::Decided { .. }
                 | Progress::CleaningUp { .. }
                 | Progress::SaveCleaningUp { .. }
@@ -768,7 +774,7 @@ impl Record {
             return None;
         }
         Some(match self.progress {
-            Progress::Queued {} | Progress::Claimed {} => RecoverySelection::Undecided,
+            Progress::Queued {} | Progress::Claimed { .. } => RecoverySelection::Undecided,
             Progress::Decided { .. }
             | Progress::Finished {
                 disposition: HostDisposition::Activated { .. },
@@ -900,7 +906,7 @@ impl Record {
                 }
                 _ => Err(DecisionError::Conflict),
             },
-            Progress::Claimed {}
+            Progress::Claimed { .. }
                 if matches!(
                     receipt.disposition,
                     HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. }
@@ -908,7 +914,7 @@ impl Record {
             {
                 Err(DecisionError::Conflict)
             }
-            Progress::Claimed {} => Ok(false),
+            Progress::Claimed { .. } => Ok(false),
         }
     }
 
@@ -1587,6 +1593,8 @@ impl CheckpointLedger {
                         }
                         Progress::Decided { candidates } => matches_candidates(&plan.allocation, candidates),
                         Progress::CleaningUp { evidence } => nonzero(*evidence),
+                        Progress::Claimed { exit_anchor } =>
+                            exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan)),
                         Progress::SaveCleaningUp { evidence, exit_anchor } => {
                             matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
                                 && exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))

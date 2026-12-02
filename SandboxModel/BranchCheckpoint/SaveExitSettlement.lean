@@ -50,13 +50,15 @@ theorem original_cleanup_and_exact_exit_are_reachable :
 durable row retains both the exact parent and the confirmed Destroy. -/
 def permitsHistoricalObserve (progress : Progress) (exactParent confirmedDestroy : Bool)
     (initial : Bool) : Bool :=
-  decide (progress = .hostCleanup) && exactParent && confirmedDestroy && !initial
+  (decide (progress = .claimed) || decide (progress = .hostCleanup)) &&
+    exactParent && confirmedDestroy && !initial
 
 theorem historical_observe_requires_both_original_facts (progress : Progress)
     (exactParent confirmedDestroy initial : Bool)
     (allowed : permitsHistoricalObserve progress exactParent confirmedDestroy initial = true) :
-    progress = .hostCleanup ∧ exactParent = true ∧ confirmedDestroy = true ∧ initial = false := by
-  simpa [permitsHistoricalObserve, Bool.and_eq_true, and_assoc] using allowed
+    (progress = .claimed ∨ progress = .hostCleanup) ∧ exactParent = true ∧
+    confirmedDestroy = true ∧ initial = false := by
+  simpa [permitsHistoricalObserve, Bool.and_eq_true, Bool.or_eq_true, and_assoc] using allowed
 
 theorem legacy_host_cleanup_cannot_recover_historical_route (confirmedDestroy : Bool) :
     permitsHistoricalObserve .hostCleanup false confirmedDestroy false = false := by
@@ -67,6 +69,11 @@ theorem retained_observe_route_never_allows_initial_dispatch (progress : Progres
     permitsHistoricalObserve progress exactParent confirmedDestroy true = false := by
   simp [permitsHistoricalObserve]
 
+theorem historical_observe_can_recover_first_cleanup :
+    permitsHistoricalObserve .claimed true true false = true ∧
+      terminal .claimed ⟨true, true, true, true, true, true⟩ true = none := by
+  decide
+
 #audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.target_ended_requires_original_proofs
 #audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.unconfirmed_destroy_retains_original
 #audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.unknown_commit_cannot_publish
@@ -75,5 +82,6 @@ theorem retained_observe_route_never_allows_initial_dispatch (progress : Progres
 #audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.historical_observe_requires_both_original_facts
 #audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.legacy_host_cleanup_cannot_recover_historical_route
 #audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.retained_observe_route_never_allows_initial_dispatch
+#audit_controller_proof SandboxModel.BranchCheckpoint.SaveExitSettlement.historical_observe_can_recover_first_cleanup
 
 end SandboxModel.BranchCheckpoint.SaveExitSettlement

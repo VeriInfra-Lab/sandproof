@@ -49,6 +49,13 @@ impl Record {
             evidence: digest(("save-source-exit-closure-v1", receipt))?,
         };
         match &self.progress {
+            Progress::Claimed {
+                exit_anchor: Some(anchor),
+            } if anchor.parent == receipt.parent && anchor.destroy.is_some() => {
+                // A lost first reply can be recovered from the authenticated
+                // old host. Preserve its host-only fact before terminal CAS.
+                return self.with_save_cleanup(host, prior, now_ms, result_retention_ms);
+            }
             Progress::SaveCleaningUp {
                 evidence,
                 exit_anchor: Some(anchor),
@@ -79,7 +86,6 @@ impl Record {
         receipt: &SaveCleanup,
         now_ms: u64,
         result_retention_ms: u64,
-        anchor: Option<Box<SaveExitAnchor>>,
     ) -> Result<Option<Self>, DecisionError> {
         let original = crate::checkpoint_dispatch::save_intent(&self.plan)
             .map_err(|_| DecisionError::Conflict)?;
@@ -100,9 +106,9 @@ impl Record {
                 .transpose()
         };
         let progress = match &self.progress {
-            Progress::Claimed {} => Progress::SaveCleaningUp {
+            Progress::Claimed { exit_anchor } => Progress::SaveCleaningUp {
                 evidence,
-                exit_anchor: anchor,
+                exit_anchor: exit_anchor.clone(),
             },
             Progress::SaveCleaningUp {
                 evidence: original, ..
@@ -157,40 +163,47 @@ impl SaveExitAnchor {
 
 impl Record {
     pub(crate) fn save_exit_observe_dispatch(&self) -> Option<SaveDispatch> {
-        let Progress::SaveCleaningUp {
-            exit_anchor: Some(anchor),
-            ..
-        } = &self.progress
-        else {
-            return None;
-        };
+        let anchor = self.save_exit_anchor()?;
         anchor.destroy.as_ref()?;
         Some(SaveDispatch {
             intent: crate::checkpoint_dispatch::save_intent(&self.plan).ok()?,
             parent: anchor.parent.clone(),
         })
     }
+
+    fn save_exit_anchor(&self) -> Option<&SaveExitAnchor> {
+        match &self.progress {
+            Progress::Claimed { exit_anchor } | Progress::SaveCleaningUp { exit_anchor, .. } => {
+                exit_anchor.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    fn save_exit_anchor_mut(&mut self) -> Option<&mut SaveExitAnchor> {
+        match &mut self.progress {
+            Progress::Claimed { exit_anchor } | Progress::SaveCleaningUp { exit_anchor, .. } => {
+                exit_anchor.as_deref_mut()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl CheckpointLedger {
     pub(crate) fn new_save_exit_anchor(
-        &self,
         center: &CenterState,
-        record: &Record,
+        plan: &CheckpointPlan,
     ) -> Option<Box<SaveExitAnchor>> {
-        if !matches!(record.progress, Progress::Claimed {})
-            || !matches!(&record.plan.request.action, Action::Checkpoint { expected, .. }
-                if matches!(expected.execution.target, TargetId::Original { .. }))
+        if !matches!(&plan.request.action, Action::Checkpoint { expected, .. }
+            if matches!(expected.execution.target, TargetId::Original { .. }))
         {
             return None;
         }
-        let dispatch = crate::checkpoint_dispatch::save_dispatch(center, &record.plan).ok()?;
-        let destroy = original_save_source_ended(center, self, &record.plan, &dispatch.parent)
-            .ok()
-            .cloned();
+        let dispatch = crate::checkpoint_dispatch::save_dispatch(center, plan).ok()?;
         Some(Box::new(SaveExitAnchor {
             parent: dispatch.parent,
-            destroy,
+            destroy: None,
         }))
     }
 
@@ -210,11 +223,7 @@ impl CheckpointLedger {
         let mut changed = false;
         for index in 0..self.records.len() {
             let row = &self.records[index];
-            let Progress::SaveCleaningUp {
-                exit_anchor: Some(anchor),
-                ..
-            } = &row.progress
-            else {
+            let Some(anchor) = row.save_exit_anchor() else {
                 continue;
             };
             if anchor.destroy.is_some()
@@ -224,11 +233,7 @@ impl CheckpointLedger {
             {
                 continue;
             }
-            if let Progress::SaveCleaningUp {
-                exit_anchor: Some(anchor),
-                ..
-            } = &mut self.records[index].progress
-            {
+            if let Some(anchor) = self.records[index].save_exit_anchor_mut() {
                 anchor.destroy = Some(result.clone());
                 changed = true;
             }
