@@ -3642,7 +3642,7 @@
       "mode": "100644"
     },
     "sandbox-center-service/tests/business_authority.rs": {
-      "sha256": "08bee20bafa5037680639600e8b60860f6317323158667da3fb92d4476cb23f9",
+      "sha256": "17b2fa8136a1c50acb9b021ba6fec49ead96871e1fe73f1acc3b74da84c34717",
       "mode": "100644"
     },
     "sandbox-center-service/tests/business_authority/lifecycle_continued_reunload.rs": {
@@ -3778,7 +3778,7 @@
       "mode": "100644"
     },
     "sandbox-center-store/tests/support/reply_loss.rs": {
-      "sha256": "4ec67489ee9775c6ae1f9368ee4f4c9c5fe7d9b1cdf63ee5ab0b3eb1aa44fb8d",
+      "sha256": "0de3fac142e1aca4d6bc20e7daecc5fb58c255a7cf2a11c3d10efa4b7604a70d",
       "mode": "100644"
     },
     "sandbox-center-store/tests/unit_contract.rs": {

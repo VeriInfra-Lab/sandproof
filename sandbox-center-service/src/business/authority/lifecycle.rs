@@ -235,7 +235,7 @@ impl SharedBusinessAuthority {
                     session,
                     expected_version: request.expected_version,
                 };
-                if current.metadata.has_branch_key(submission.key()) {
+                if current.metadata.has_training_key(submission.key()) {
                     return Err(DecisionError::Conflict.into());
                 }
                 let (next, intent) = current.center.accept_lifecycle(owner, &submission, 0)?;
@@ -307,7 +307,7 @@ impl SharedBusinessAuthority {
                     },
                     parameters: parameters.clone(),
                 };
-                if current.metadata.has_branch_key(submission.key()) {
+                if current.metadata.has_training_key(submission.key()) {
                     return Err(DecisionError::Conflict.into());
                 }
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
@@ -446,7 +446,7 @@ impl SharedBusinessAuthority {
                     session: session.clone(),
                     expected_version: request.expected_version,
                 };
-                if current.metadata.has_branch_key(submission.key()) {
+                if current.metadata.has_training_key(submission.key()) {
                     return Err(DecisionError::Conflict.into());
                 }
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
@@ -500,7 +500,7 @@ impl SharedBusinessAuthority {
                     session: session.clone(),
                     expected_version: request.expected_version,
                 };
-                if current.metadata.has_branch_key(submission.key()) {
+                if current.metadata.has_training_key(submission.key()) {
                     return Err(DecisionError::Conflict.into());
                 }
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
@@ -544,7 +544,7 @@ impl SharedBusinessAuthority {
                     session: session.clone(),
                     expected_version: request.expected_version,
                 };
-                if current.metadata.has_branch_key(submission.key()) {
+                if current.metadata.has_training_key(submission.key()) {
                     return Err(DecisionError::Conflict.into());
                 }
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
@@ -586,6 +586,9 @@ impl SharedBusinessAuthority {
 }
 
 fn blocks_public_unload(current: &Envelope, owner: &TenantId, session: &SessionId) -> bool {
+    if current.metadata.checkpoint_blocks_session(owner, session) {
+        return true;
+    }
     let Some(batches) = &current.metadata.branch_batches else {
         return false;
     };

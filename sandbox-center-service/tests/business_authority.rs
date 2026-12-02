@@ -1,6 +1,8 @@
 //! Actual fixed Redis and original journal certificates. Physical effects in
 //! certificate fixtures are controlled; these tests do NOT claim KVM.
 #![cfg(unix)]
+#[path = "business_authority/checkpoint.rs"]
+mod checkpoint;
 #[allow(
     dead_code,
     reason = "shared fixed Redis fixture exposes other storage scenarios"
