@@ -65,37 +65,8 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             Err(PortError::Conflict) => (authority.checkpoint_reconciliation(key)?, false),
             Err(error) => return Err(error),
         };
-        let intent = save_intent(&plan)?;
-        let Action::Checkpoint { expected, .. } = &intent.request.action else {
-            return Err(PortError::Invalid);
-        };
         let envelope = authority.snapshot()?;
-        let parent = envelope
-            .center
-            .lifecycle_session(&intent.operation.owner, &expected.execution.session)
-            .and_then(|record| {
-                record
-                    .operations()
-                    .iter()
-                    .map(sandproof_center_core::LifecycleOperationRecord::intent)
-                    .find(|parent| parent.accepted_version == intent.lifecycle_version)
-            })
-            .ok_or(PortError::NotFound)?;
-        let dispatch = SaveDispatch {
-            parent: LifecycleAccessIdentity {
-                protocol_version: PROTOCOL_VERSION,
-                center: parent.center.clone(),
-                node: parent.request.binding.node.clone(),
-                session: parent.request.binding.session.clone(),
-                operation: parent.request.binding.key.clone(),
-                accepted_version: parent.accepted_version,
-                incarnation: expected.execution.incarnation,
-            },
-            intent,
-        };
-        if !dispatch.valid() {
-            return Err(PortError::Conflict);
-        }
+        let dispatch = save_dispatch(&envelope.center, &plan)?;
         let intent = &dispatch.intent;
         let Some(outcome) = host.save_outcome(&dispatch, initial)? else {
             return Ok(());
@@ -115,9 +86,53 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     self.now()?,
                 );
             }
+            SaveOutcome::SourceExited(receipt) if !initial && receipt.parent == dispatch.parent => {
+                return authority.observe_checkpoint_save_exit_cleanup(
+                    &intent.node,
+                    &receipt,
+                    self.now()?,
+                );
+            }
+            SaveOutcome::SourceExited(_) => return Err(PortError::Conflict),
         };
         authority.observe_checkpoint_save_adoption(&intent.node, plan, receipt, self.now()?)
     }
+}
+
+pub(crate) fn save_dispatch(
+    center: &sandproof_center_core::CenterState,
+    plan: &CheckpointPlan,
+) -> Result<SaveDispatch, PortError> {
+    let intent = save_intent(plan)?;
+    let Action::Checkpoint { expected, .. } = &intent.request.action else {
+        return Err(PortError::Invalid);
+    };
+    let parent = center
+        .lifecycle_session(&intent.operation.owner, &expected.execution.session)
+        .and_then(|record| {
+            record
+                .operations()
+                .iter()
+                .map(sandproof_center_core::LifecycleOperationRecord::intent)
+                .find(|parent| parent.accepted_version == intent.lifecycle_version)
+        })
+        .ok_or(PortError::NotFound)?;
+    let dispatch = SaveDispatch {
+        parent: LifecycleAccessIdentity {
+            protocol_version: PROTOCOL_VERSION,
+            center: parent.center.clone(),
+            node: parent.request.binding.node.clone(),
+            session: parent.request.binding.session.clone(),
+            operation: parent.request.binding.key.clone(),
+            accepted_version: parent.accepted_version,
+            incarnation: expected.execution.incarnation,
+        },
+        intent,
+    };
+    if !dispatch.valid() {
+        return Err(PortError::Conflict);
+    }
+    Ok(dispatch)
 }
 
 pub(crate) fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {

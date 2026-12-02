@@ -527,6 +527,10 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 保留持久的宿主清理阶段。只有同一意图、清单和宿主事实对应的来宾 staging 收尾及 C 继续
 回执才提交失败终局并释放中心额度。线上的宿主/来宾证据生产、稳定摘要、Redis 转换和
 旧 Save wire 兼容由定向工程验收覆盖，局部 Lean 尚无这些接线的实现对应。
+[#1182 原 Save 退出后终局](../SandboxModel/BranchCheckpoint/SaveExitSettlement.lean)是待验收的条件模型。
+真实中心只在相同 host-only 清退与原 Destroy 的 Cleaned 持久记录仍可核对时承接受保护回执。
+旧 VMM 进程、原 staging 实体及精确源代的持久连接仍待宿主提供，原输入不足时保留原责任。
+
 模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
 中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
 线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。
