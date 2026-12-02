@@ -19,12 +19,10 @@ set_option maxRecDepth 2048
 namespace BranchObservationWrong
 
 /-- [branch_observation_guard::observation_guard::metadata_matches]:
-    Source: 'verification/experiments/branch-observation-wait/../../../controller-service/src/application/branching/observation_guard.rs', lines 2:0-10:1 -/
+    Source: 'verification/experiments/branch-observation-wait/../../../controller-service/src/application/branching/observation_guard.rs', lines 2:0-5:1 -/
 def observation_guard.metadata_matches
-  (same_request : Bool) (same_center : Bool) (same_kind : Bool)
-  (_same_parent : Bool) (same_port : Bool) :
-  Result Bool
-  := do
+  («matches» : (Bool × Bool × Bool × Bool × Bool)) : Result Bool := do
+  let (same_request, same_center, same_kind, _, same_port) := «matches»
   if same_request
   then
     if same_center
@@ -42,6 +40,6 @@ def route_matches
   :
   Result Bool
   := do
-  observation_guard.metadata_matches request center kind parent port
+  observation_guard.metadata_matches (request, center, kind, parent, port)
 
 end BranchObservationWrong
