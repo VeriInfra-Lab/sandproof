@@ -36,8 +36,10 @@ const CONFIG_BYTES: usize = 1024 * 1024;
 const TLS_FILE_BYTES: usize = 64 * 1024;
 mod artifacts;
 mod builds;
+mod carrier_append;
 pub use artifacts::{ArtifactAssembly, ArtifactPeer};
 pub use builds::PrivateBuildBoundary;
+pub use carrier_append::CarrierAppendReceipt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssemblyError {

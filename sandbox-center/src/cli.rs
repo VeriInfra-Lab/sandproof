@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-const USAGE: &str =
-    "usage: sandproof-center initialize|serve|audit --config ABSOLUTE_CONFIG, or contract-versions";
+const USAGE: &str = "usage: sandproof-center initialize|serve|audit --config ABSOLUTE_CONFIG, \
+    append-checkpoint-carrier --config ABSOLUTE_CONFIG --new-config ABSOLUTE_CONFIG, or contract-versions";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -9,13 +9,25 @@ pub enum Command {
     Initialize(PathBuf),
     Serve(PathBuf),
     Audit(PathBuf),
+    AppendCheckpointCarrier(PathBuf, PathBuf),
 }
 
 impl Command {
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self, &'static str> {
-        let arguments: Vec<_> = arguments.into_iter().take(4).collect();
+        let arguments: Vec<_> = arguments.into_iter().take(6).collect();
         if arguments.len() == 1 && arguments[0] == "contract-versions" {
             return Ok(Self::Versions);
+        }
+        if let [command, config, previous, new_config, desired] = arguments.as_slice()
+            && command == "append-checkpoint-carrier"
+            && config == "--config"
+            && new_config == "--new-config"
+        {
+            let previous = PathBuf::from(previous);
+            let desired = PathBuf::from(desired);
+            if previous.is_absolute() && desired.is_absolute() {
+                return Ok(Self::AppendCheckpointCarrier(previous, desired));
+            }
         }
         if arguments.len() != 3 || arguments[1] != "--config" {
             return Err(USAGE);
@@ -56,6 +68,19 @@ mod tests {
             parse(&["audit", "--config", "/protected/center.json"]),
             Ok(Command::Audit("/protected/center.json".into()))
         );
+        assert_eq!(
+            parse(&[
+                "append-checkpoint-carrier",
+                "--config",
+                "/old",
+                "--new-config",
+                "/new"
+            ]),
+            Ok(Command::AppendCheckpointCarrier(
+                "/old".into(),
+                "/new".into()
+            ))
+        );
         for invalid in [
             vec![],
             vec!["serve"],
@@ -64,6 +89,13 @@ mod tests {
             vec!["serve", "--config", "/protected/center.json", "--legacy"],
             vec!["contract-versions", "--config", "/protected/center.json"],
             vec!["initialize-and-serve", "--config", "/protected/center.json"],
+            vec![
+                "append-checkpoint-carrier",
+                "--config",
+                "/old",
+                "--new-config",
+                "new",
+            ],
         ] {
             assert!(parse(&invalid).is_err());
         }

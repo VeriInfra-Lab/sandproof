@@ -132,6 +132,57 @@ impl RegistryMetadata {
                 .map(CheckpointLedger::protected_configuration),
         ))
     }
+
+    // Construct the only permitted delta from the live metadata. In
+    // particular, none of the desired provisioning's empty histories is used.
+    pub(crate) fn append_whole_root_registration(
+        &self,
+        desired: &Self,
+        previous_writer: &ResourceId,
+        added: &ResourceId,
+    ) -> Result<Self, PortError> {
+        if self.registrations.iter().any(|row| &row.revision == added) {
+            return Err(PortError::Conflict);
+        }
+        let old = self
+            .registrations
+            .iter()
+            .find(|row| &row.revision == previous_writer)
+            .ok_or(PortError::Conflict)?;
+        let row = desired
+            .registrations
+            .iter()
+            .find(|row| &row.revision == added && row.template_id == old.template_id)
+            .ok_or(PortError::Conflict)?;
+        let binding = row.binding(&desired.catalog).ok_or(PortError::Conflict)?;
+        if old
+            .binding(&self.catalog)
+            .and_then(|previous| previous.owner)
+            != binding.owner
+            || binding.owner.is_none()
+        {
+            return Err(PortError::Conflict);
+        }
+        let mut next = self.clone();
+        next.catalog.templates.push(binding.clone());
+        next.registrations.push(row.clone());
+        next.branch_batches
+            .as_mut()
+            .ok_or(PortError::Conflict)?
+            .append_template(added.clone());
+        next.checkpoints
+            .as_mut()
+            .ok_or(PortError::Conflict)?
+            .append_whole_root_from(
+                desired.checkpoints.as_ref().ok_or(PortError::Conflict)?,
+                added,
+            )
+            .map_err(|_| PortError::Conflict)?;
+        if !next.registration_matches(desired) {
+            return Err(PortError::Conflict);
+        }
+        Ok(next)
+    }
     /// Internal validation remains hidden even after its active pin settles.
     /// This projection is taken from the SAME envelope as the public state.
     #[must_use]
