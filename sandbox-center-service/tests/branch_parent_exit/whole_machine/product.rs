@@ -65,6 +65,7 @@ struct DurableEffects {
 #[derive(Clone)]
 struct Host {
     create: CreateObservation,
+    clock: Arc<ClockAt>,
     member_count: usize,
     journal: Arc<Mutex<DurableEffects>>,
 }
@@ -160,7 +161,12 @@ impl HostPort for Host {
         _: Duration,
     ) -> Result<CreateObservation, PortError> {
         assert_eq!(request, &self.create.request);
-        Ok(self.create.clone())
+        let mut view = self.create.clone();
+        let CurrentCreateReadiness::Observed { facts } = &mut view.readiness else {
+            panic!("controlled source must have an original Create");
+        };
+        facts.observed_at_ms = u64::try_from(self.clock.0.load(Ordering::SeqCst)).unwrap();
+        Ok(view)
     }
 
     fn observe_lifecycle_resume(
@@ -273,6 +279,7 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
     let clock = Arc::new(ClockAt(AtomicI64::new(25)));
     let host = Host {
         create,
+        clock: clock.clone(),
         member_count: 2,
         journal: Arc::new(Mutex::new(DurableEffects::default())),
     };
@@ -417,6 +424,7 @@ fn product_public_empty_roster_requires_gate_c_and_publishes_same_resume() {
     let clock = Arc::new(ClockAt(AtomicI64::new(25)));
     let host = Host {
         create,
+        clock: clock.clone(),
         member_count: 0,
         journal: Arc::new(Mutex::new(DurableEffects::default())),
     };
