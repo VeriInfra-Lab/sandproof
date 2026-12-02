@@ -7,6 +7,7 @@ import sys
 
 from comparison import HERE, ROOT, STAGE, source
 from policy_clone import source as clone_source
+from return_comparison import source as comparison_source
 
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / 'continued-row-validation')]
 from check_revision_pair import checked_capture, git, source_identity
@@ -14,10 +15,10 @@ from prepare import checked, sha
 from revision_capture import configuration
 from check_row import leaf, common_files, modules, read
 
-PROOF = 'RefoundRequestPolicy'
+PROOF = 'ReturnedWorkIdentity'
 
 
-def check(base, revision, row, tools, packages, mcp, out):
+def check(base, revision, row, tools, packages, mcp, out, comparison=None):
     head = git('rev-parse', 'HEAD').decode().strip()
     if git('status', '--porcelain', '-z'):
         raise ValueError('expected a clean candidate checkout')
@@ -59,9 +60,19 @@ def check(base, revision, row, tools, packages, mcp, out):
     files['RefoundPolicyClone.lean'] = cloning
     foundation = 'SandboxModel/Foundations/Cloning.lean'
     files[foundation] = checked(ROOT, foundation, policy['foundation'])
-    files['RefoundWorkKey.lean'] = (HERE / 'RefoundWorkKey.lean.in').read_bytes()
-    files[PROOF + '.lean'] = (HERE / (PROOF + '.lean.in')).read_bytes()
     out.mkdir(mode=0o700)
+    commands = []
+    if comparison is None:
+        import caller_capture
+        comparison = out / 'comparison'
+        commands = caller_capture.capture(comparison, tools)['commands']
+    providers = inventory['return_comparison']
+    page, comparison_ir = comparison_source(comparison, checked, providers, head, receipt['archive'])
+    if sha(page) != providers['module']:
+        raise ValueError('different materialized receipt or VM comparison')
+    files['WorkReturnComparators.lean'] = page
+    for name in ('RefoundWorkKey', 'RefoundRequestPolicy', PROOF):
+        files[name + '.lean'] = (HERE / (name + '.lean.in')).read_bytes()
     project = out / 'project'
     expected = leaf.write_project(project, files, PROOF, 'refound-work-key', packages, mcp)
     os.environ['SANDPROOF_FORMAL_PACKAGES'] = str(packages)
@@ -69,14 +80,16 @@ def check(base, revision, row, tools, packages, mcp, out):
     physical = json.loads((out / 'physical/checked.json').read_bytes())
     leaf.write_json(out / 'result.json', dict(complete=True, source=head, archive=receipt['archive'],
                     base_ir=base_input['ir_sha256'], work_ir=receipt['ir'], actual=actual,
-                    commands=physical['commands'], ning_acceptance=False))
+                    comparison_ir=comparison_ir, commands=commands + physical['commands'], ning_acceptance=False))
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ('base', 'revision', 'row', 'tools', 'packages', 'lean-mcp', 'output'):
         cli.add_argument('--' + name, required=True, type=Path)
+    cli.add_argument('--comparison', type=Path, help='admitted CaptureCaller output from the same archive')
     args = cli.parse_args()
     os.umask(0o077)
     check(*(p.resolve(strict=True) for p in (args.base, args.revision, args.row, args.tools, args.packages,
-                                             args.lean_mcp)), args.output.resolve())
+                                             args.lean_mcp)), args.output.resolve(),
+          args.comparison.resolve(strict=True) if args.comparison else None)

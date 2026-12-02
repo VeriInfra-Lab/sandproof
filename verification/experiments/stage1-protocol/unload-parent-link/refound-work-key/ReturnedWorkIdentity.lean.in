@@ -1,0 +1,97 @@
+import RefoundRequestPolicy
+import WorkReturnComparators
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.ReturnedWorkIdentity
+open SandproofJointRow
+open controller.lifecycle_inbox.source_work
+open RecoveredRowValidation
+
+abbrev CoreReceipt := CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt
+abbrev CoreVm := CaptureCallerRust.sandbox_controller_core.ids.VmId
+
+@[reducible] def reps (rest : Representations) : Representations :=
+  {rest with sandbox_controller_core_capture_continuation_CaptureWorkEndReceipt := CoreReceipt
+             sandbox_controller_core_ids_VmId := CoreVm}
+
+variable (rest : Representations)
+local notation "R" => reps rest
+
+@[reducible] def installComparisons (ports : @Calls R) : @Calls R :=
+  letI : Representations := R
+  {ports with
+    sandbox_controller_core_capture_continuation_CaptureWorkEndReceipt_Insts_CoreCmpPartialEqCaptureWorkEndReceipt_eq :=
+      CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq
+    sandbox_controller_core_ids_VmId_Insts_CoreCmpPartialEqVmId_eq :=
+      CaptureCallerRust.sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq}
+
+/-- A successful work return supplies the capture, the same-key plan and saved
+    continuation, a successful row validation, and both complete value equalities. -/
+theorem returned_identity (ports : @Calls R) :
+    letI : Representations := R
+    letI : Calls := installComparisons rest ports
+    ∀ (row : @Row R) (world : @World R) (q : @Question R), work row world = .ok (.Ok (some q)) →
+      ∃ c plan hand saved, row.capture = some c ∧ Prefix world (rowKey row c) plan hand saved ∧
+        q.identity = ⟨rowKey row c, plan.epoch, plan.generation, saved.vm⟩ ∧
+        validate row world = .ok (.Ok ()) ∧
+        full.end.SourceWorkRecord.capture_work_end_receipt row = .ok (.Ok (some q.end_receipt)) ∧
+        q.end_receipt = saved.end_receipt ∧ row.work.anchor.native.current_vm = some q.identity.vm := by
+  letI : Representations := R
+  letI : Calls := installComparisons rest ports
+  intro row world q done
+  obtain ⟨plan, hand, saved, reads⟩ := RefoundRequestPolicy.returned_reads row world q done
+  cases cap : row.capture with
+  | none => rw [(absent_capture row world cap).2] at done; simp at done
+  | some c =>
+    have sameKey : q.identity.key = rowKey row c := by
+      simpa only [key_present row c cap, Result.ok.injEq, Option.some.injEq] using reads.key.symm
+    have equality := reads.receiptGuard
+    classical
+    change (do let b ← CaptureCallerRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq
+                    saved.end_receipt q.end_receipt
+               ok (decide (¬ b = true))) = .ok false at equality
+    rw [UnloadHistory.EndComparison.receipt_eq] at equality
+    have receipt : q.end_receipt = saved.end_receipt := by
+      by_contra mismatch
+      have differs : saved.end_receipt ≠ q.end_receipt := Ne.symm mismatch
+      simp [differs] at equality
+    have vmGuard := reads.vmGuard
+    have current : row.work.anchor.native.current_vm = some saved.vm := by
+      cases found : row.work.anchor.native.current_vm with
+      | none =>
+        simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+          core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+          found] at vmGuard
+      | some vm =>
+        change (do let b ← core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                             sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId
+                             (some saved.vm) row.work.anchor.native.current_vm
+                   ok (decide (¬ b = true))) = .ok false at vmGuard
+        rw [found] at vmGuard
+        change (do let b ← CaptureCallerRust.sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq saved.vm vm
+                   ok (decide (¬ b = true))) = .ok false at vmGuard
+        by_contra mismatch
+        have differs : saved.vm ≠ vm := fun same => mismatch (congrArg some same.symm)
+        simp [CaptureCallerRust.sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq, differs] at vmGuard
+    refine ⟨c, plan, hand, saved, rfl, sameKey ▸ reads.lookups, ?_, reads.valid, reads.receipt, receipt, ?_⟩
+    · calc
+        q.identity = ⟨q.identity.key, q.identity.epoch, q.identity.generation, q.identity.vm⟩ := rfl
+        _ = _ := by rw [sameKey, reads.epoch, reads.generation, reads.vm]
+    · rw [reads.vm]
+      exact current
+
+theorem current_vm_excludes_question (ports : @Calls R) :
+    letI : Representations := R
+    letI : Calls := installComparisons rest ports
+    ∀ (row : @Row R) (world : @World R) (q : @Question R),
+      row.work.anchor.native.current_vm ≠ some q.identity.vm → work row world ≠ .ok (.Ok (some q)) := by
+  letI : Representations := R
+  letI : Calls := installComparisons rest ports
+  intro row world q differs done
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, current⟩ := returned_identity rest ports row world q done
+  exact differs current
+
+end SandboxModel.Stage1Protocol.ReturnedWorkIdentity
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedWorkIdentity.returned_identity
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedWorkIdentity.current_vm_excludes_question

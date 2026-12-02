@@ -34,3 +34,11 @@ flock "$proof_lock" python3 "$component/check_key.py" \
 原生对照将重开 SQLite 后的 World 交给核心 checkpoint 的 capture 和 restore，再调用真实 `work` 核对请求键及两项策略。另从可恢复的空 checkpoint 依次加入同一 Pause 的计划、该计划及账本，两次都要求 restore 返回 `InvalidReference`。这些具体输入交给 World 提供者复用。所有可接受 checkpoint 的计划、账本和沙箱之间的普遍关系，以及服务级事件重放后的可达状态，仍由该提供者证明。[原生入口](../continued-work-control/prefix.rs.in)
 
 沿用上面的 `check_key.py` 命令检查两个根。主控在 #1215 的登记后应用[策略证明登记增量](policy-registration.patch)。普通验收、共享原生封口和整套登记结果由 ning 汇总。
+
+**返回请求的身份及结束回执**
+
+`returned_identity` 只取解码行、World 和真实 `work` 成功返回的请求。由此可取回捕获、按该行键查到的计划、计划中的交接和已保存的 continuation。请求身份中的键、epoch、generation 和 VM 分别等于实际行键、计划 epoch、计划 generation 和保存的 VM。行验证已返回成功，行的结束回执读取返回请求所带回执，且该值与保存回执全文相等。行上当前 VM 必为请求中的 VM。`current_vm_excludes_question` 因而能排除一个 VM 不符的请求返回，包括缺少当前 VM 的所有请求。[定理](ReturnedWorkIdentity.lean.in)
+
+`returned_reads` 从生成控制流逐步反推每个读取和两个实际守卫。策略定理复用同一份反演。结束回执和 VM 的值等式来自同提交 CaptureCaller 的原生派生比较器。回执复用 #1166 的数组、seal、结束类别及整份回执等式定理，保留两份 32 字节绑定的全部字节。VM 比较核对完整编号。此处保留 World 查询、交接读取和结束回执读取的实际返回值；持久表来源、实际 VM 存在及哈希计算仍由各自提供者负责。[读取反演](RefoundRequestPolicy.lean.in) · [比较器输入](return_comparison.py) · [原回执证明](../continued-work-receipt/RecoveredEndEquality.lean.in)
+
+同批已抽取 CaptureCaller 时，给上面的 `check_key.py` 增加 `--comparison "$recovered_receipt/comparison"`，入口核对源码归档、LLBC、生成体和输入。独立运行时省略该参数会调用原 CaptureCaller 抽取入口。SQLite 原生对照在核心 checkpoint 恢复后读取同一键的计划及保存的 continuation，核对真实请求的全部身份字段、完整回执和当前 VM。主控在 #1218 的策略增量之后应用[本次登记增量](identity-registration.patch)。

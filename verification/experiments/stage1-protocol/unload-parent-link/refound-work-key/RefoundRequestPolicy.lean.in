@@ -20,30 +20,43 @@ local macro "reduceRead" loc:Lean.Parser.Tactic.location : tactic => `(tactic|
 section
 variable [Representations] [Calls]
 
-/-- Invert only the real parent's successful request return. Even when clones
-    can fail or return different values, the exact policy clone call is exposed. -/
-theorem returned_policy (row : Row) (world : World) (q : Question)
+/-- Observations forced by a request return, in the generated work types. -/
+structure WorkReads (row : Row) (world : World) (q : Question) (plan : Plan) (hand : Handoff) (saved : Saved) : Prop where
+  key : full.key row = .ok (some q.identity.key)
+  lookups : Prefix world q.identity.key plan hand saved
+  valid : validate row world = .ok (.Ok ())
+  receipt : full.end.SourceWorkRecord.capture_work_end_receipt row = .ok (.Ok (some q.end_receipt))
+  receiptGuard : core.cmp.PartialEq.ne.trait_default
+    sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt
+    saved.end_receipt q.end_receipt = .ok false
+  vmGuard : core.cmp.PartialEq.ne.trait_default
+    (core.option.Option.Insts.CoreCmpPartialEqOption sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId)
+    (some saved.vm) row.work.anchor.native.current_vm = .ok false
+  epoch : q.identity.epoch = plan.epoch
+  generation : q.identity.generation = plan.generation
+  vm : q.identity.vm = saved.vm
+  policy : ∃ record, sandbox_controller_core.model.World.sandbox_record world q.identity.key.sandbox =
+    .ok (some record) ∧ sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone record.policy =
+      .ok q.network_policy ∧ q.file_policy = record.file_policy
+
+theorem returned_reads (row : Row) (world : World) (q : Question)
     (done : work row world = .ok (.Ok (some q))) :
-    full.key row = .ok (some q.identity.key) ∧
-    ∃ record, sandbox_controller_core.model.World.sandbox_record world q.identity.key.sandbox =
-      .ok (some record) ∧
-      sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone record.policy =
-        .ok q.network_policy ∧ q.file_policy = record.file_policy := by
+    ∃ plan hand saved, WorkReads row world q plan hand saved := by
   unfold work full.continuation.work at done
   obtain ⟨_ | key, readKey, done⟩ := bind_success done
   · simp at done
-  obtain ⟨_ | plan, _, done⟩ := bind_success done
+  obtain ⟨_ | plan, readPlan, done⟩ := bind_success done
   · reduceRead at done
   reduceRead at done
-  obtain ⟨_ | saved, _, done⟩ := bind_success done
+  obtain ⟨_ | saved, readSaved, done⟩ := bind_success done
   · simp at done
-  obtain ⟨valid, _, done⟩ := bind_success done
+  obtain ⟨valid, readValid, done⟩ := bind_success done
   cases valid <;> reduceRead at done
-  obtain ⟨readReceipt, _, done⟩ := bind_success done
+  obtain ⟨readReceipt, gotReceipt, done⟩ := bind_success done
   rcases readReceipt with (_ | receipt) | err <;> reduceRead at done
-  obtain ⟨badReceipt, _, done⟩ := bind_success done
+  obtain ⟨badReceipt, receiptGuard, done⟩ := bind_success done
   cases badReceipt <;> simp at done
-  obtain ⟨badVm, _, done⟩ := bind_success done
+  obtain ⟨badVm, vmGuard, done⟩ := bind_success done
   cases badVm <;> simp at done
   obtain ⟨_ | record, readSandbox, done⟩ := bind_success done
   · reduceRead at done
@@ -57,7 +70,26 @@ theorem returned_policy (row : Row) (world : World) (q : Question)
   obtain ⟨network, cloned, done⟩ := bind_success done
   simp [capture.continuation.OriginalContinueWorkRequest.from_ended_source] at done
   subst q
-  exact ⟨readKey, record, readSandbox, cloned, rfl⟩
+  cases handEq : plan.capture with
+  | none => simp [SandproofJointRow.core.option.Option.and_then, handEq] at readSaved
+  | some hand =>
+    have picked : sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation hand = .ok (some saved) := by
+      simpa [SandproofJointRow.core.option.Option.and_then, handEq,
+        P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once] using readSaved
+    exact ⟨plan, hand, saved, readKey, ⟨readPlan, handEq, picked⟩, readValid, gotReceipt, receiptGuard, vmGuard,
+      rfl, rfl, rfl, record, readSandbox, cloned, rfl⟩
+
+/-- Invert only the real parent's successful request return. Even when clones
+    can fail or return different values, the exact policy clone call is exposed. -/
+theorem returned_policy (row : Row) (world : World) (q : Question)
+    (done : work row world = .ok (.Ok (some q))) :
+    full.key row = .ok (some q.identity.key) ∧
+    ∃ record, sandbox_controller_core.model.World.sandbox_record world q.identity.key.sandbox =
+      .ok (some record) ∧
+      sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone record.policy =
+        .ok q.network_policy ∧ q.file_policy = record.file_policy := by
+  obtain ⟨_, _, _, reads⟩ := returned_reads row world q done
+  exact ⟨reads.key, reads.policy⟩
 
 end
 
@@ -115,5 +147,6 @@ theorem refound_request_policies (ops : @SandproofUnloadBaseSnapshot.Operations 
 
 end SandboxModel.Stage1Protocol.RefoundRequestPolicy
 
+#audit_controller_proof SandboxModel.Stage1Protocol.RefoundRequestPolicy.returned_reads
 #audit_controller_proof SandboxModel.Stage1Protocol.RefoundRequestPolicy.returned_policy
 #audit_controller_proof SandboxModel.Stage1Protocol.RefoundRequestPolicy.refound_request_policies
