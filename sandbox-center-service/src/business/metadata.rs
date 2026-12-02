@@ -11,7 +11,7 @@ use sandproof_controller_service::{
     template_registry::{
         MAX_VALIDATION_CERTIFICATE_BYTES, Publication, RegistryConfig, state::RegistryState,
     },
-    templates::TemplateCatalog,
+    templates::{TemplateBinding, TemplateCatalog},
 };
 use sandproof_internal::lifecycle::REQUEST_BODY_BYTES;
 use sandproof_protocol::lifecycle::{
@@ -52,6 +52,43 @@ impl MetadataBudget {
 pub struct TemplateRegistration {
     pub revision: ResourceId,
     pub template_id: String,
+}
+
+impl TemplateRegistration {
+    pub(crate) fn binding<'a>(&self, catalog: &'a TemplateCatalog) -> Option<&'a TemplateBinding> {
+        let mut family = catalog
+            .templates
+            .iter()
+            .filter(|row| row.template_id == self.template_id);
+        let first = family.next()?;
+        let Some(second) = family.next() else {
+            return Some(first);
+        };
+        [first, second]
+            .into_iter()
+            .chain(family)
+            .find(|row| self.revision.as_str() == format!("{}-{}", row.template_id, row.revision))
+    }
+}
+
+pub(crate) fn validate_static_catalog(catalog: &TemplateCatalog) -> bool {
+    let mut versions = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeMap::new();
+    if catalog.templates.len() > 256
+        || catalog.templates.iter().any(|row| {
+            let owner = names.entry(&row.template_id).or_insert(row.owner);
+            *owner != row.owner
+                || !versions.insert((&row.template_id, &row.revision))
+                || !row.is_valid()
+        })
+    {
+        return false;
+    }
+    let mut representatives = catalog.clone();
+    representatives
+        .templates
+        .retain(|row| names.remove(&row.template_id).is_some());
+    representatives.validate().is_ok()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -95,6 +132,57 @@ impl RegistryMetadata {
                 .map(CheckpointLedger::protected_configuration),
         ))
     }
+
+    // Construct the only permitted delta from the live metadata. In
+    // particular, none of the desired provisioning's empty histories is used.
+    pub(crate) fn append_whole_root_registration(
+        &self,
+        desired: &Self,
+        previous_writer: &ResourceId,
+        added: &ResourceId,
+    ) -> Result<Self, PortError> {
+        if self.registrations.iter().any(|row| &row.revision == added) {
+            return Err(PortError::Conflict);
+        }
+        let old = self
+            .registrations
+            .iter()
+            .find(|row| &row.revision == previous_writer)
+            .ok_or(PortError::Conflict)?;
+        let row = desired
+            .registrations
+            .iter()
+            .find(|row| &row.revision == added && row.template_id == old.template_id)
+            .ok_or(PortError::Conflict)?;
+        let binding = row.binding(&desired.catalog).ok_or(PortError::Conflict)?;
+        if old
+            .binding(&self.catalog)
+            .and_then(|previous| previous.owner)
+            != binding.owner
+            || binding.owner.is_none()
+        {
+            return Err(PortError::Conflict);
+        }
+        let mut next = self.clone();
+        next.catalog.templates.push(binding.clone());
+        next.registrations.push(row.clone());
+        next.branch_batches
+            .as_mut()
+            .ok_or(PortError::Conflict)?
+            .append_template(added.clone());
+        next.checkpoints
+            .as_mut()
+            .ok_or(PortError::Conflict)?
+            .append_whole_root_from(
+                desired.checkpoints.as_ref().ok_or(PortError::Conflict)?,
+                added,
+            )
+            .map_err(|_| PortError::Conflict)?;
+        if !next.registration_matches(desired) {
+            return Err(PortError::Conflict);
+        }
+        Ok(next)
+    }
     /// Internal validation remains hidden even after its active pin settles.
     /// This projection is taken from the SAME envelope as the public state.
     #[must_use]
@@ -114,6 +202,17 @@ impl RegistryMetadata {
                         .original_create
                         .request
                         .binding
+                        .session
+                        .as_protocol_id()
+                        .clone()
+                })
+            }))
+            .chain(self.checkpoints.iter().flat_map(|ledger| {
+                ledger.managed_parents().map(|history| {
+                    history
+                        .batch
+                        .placement()
+                        .execution
                         .session
                         .as_protocol_id()
                         .clone()
@@ -144,11 +243,26 @@ impl RegistryMetadata {
         }
         Ok(value)
     }
+    pub(crate) fn repeated_static_revisions(&self) -> Vec<(ResourceId, String)> {
+        let mut counts = std::collections::BTreeMap::new();
+        for row in &self.catalog.templates {
+            *counts.entry(&row.template_id).or_insert(0usize) += 1;
+        }
+        self.registrations
+            .iter()
+            .filter(|entry| {
+                counts
+                    .get(&entry.template_id)
+                    .is_some_and(|count| *count > 1)
+            })
+            .map(|entry| (entry.revision.clone(), entry.template_id.clone()))
+            .collect()
+    }
+
     pub(super) fn has_branch_key(&self, key: &sandproof_protocol::lifecycle::OperationKey) -> bool {
         self.branch_batches
             .as_ref()
-            .and_then(|ledger| ledger.find(key))
-            .is_some()
+            .is_some_and(|ledger| ledger.find(key).is_some() || ledger.has_close_key(key))
     }
 
     pub(super) fn checkpoint_blocks_session(
@@ -211,6 +325,68 @@ impl RegistryMetadata {
                 .map_err(|_| PortError::Invalid)?,
         );
         Ok(self)
+    }
+
+    /// Register one standard whole-root writer in the original protected ledger.
+    ///
+    /// # Errors
+    /// Rejects an unverified descriptor, kernel, base image or material identity.
+    pub fn with_standard_whole_root_checkpoints(
+        self,
+        limits: CheckpointLimits,
+        revision: ResourceId,
+        material: sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
+    ) -> Result<Self, PortError> {
+        self.with_registered_checkpoint_versions(
+            limits,
+            vec![revision.clone()],
+            vec![(revision, material)],
+            Vec::new(),
+        )
+    }
+
+    pub(crate) fn with_registered_checkpoint_versions(
+        self,
+        limits: CheckpointLimits,
+        templates: Vec<ResourceId>,
+        registrations: Vec<(
+            ResourceId,
+            sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
+        )>,
+        owner_retention: Vec<CheckpointOwnerRetention>,
+    ) -> Result<Self, PortError> {
+        const MEMCG_KERNEL: &str =
+            "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e";
+        const MEMCG_KERNEL_BYTES: u64 = 45_435_440;
+        for (revision, material) in &registrations {
+            let descriptor = self.artifact_binding(revision, material.template.as_bytes())?;
+            if !templates.contains(revision)
+                || !material.valid()
+                || descriptor.kernel.sha256 != MEMCG_KERNEL
+                || descriptor.kernel.size_bytes != MEMCG_KERNEL_BYTES
+                || descriptor
+                    .rootfs
+                    .sha256
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .zip(material.base.as_bytes())
+                    .any(|(pair, byte)| {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        pair != [HEX[usize::from(*byte >> 4)], HEX[usize::from(*byte & 15)]]
+                    })
+            {
+                return Err(PortError::Invalid);
+            }
+        }
+        let mut metadata =
+            self.with_checkpoint_owner_retention(limits, templates, owner_retention)?;
+        metadata
+            .checkpoints
+            .as_mut()
+            .ok_or(PortError::Conflict)?
+            .register_whole_roots(registrations)
+            .map_err(|_| PortError::Invalid)?;
+        Ok(metadata)
     }
 
     /// Explicitly provision bounded training metadata with the original center state.
@@ -351,7 +527,7 @@ impl RegistryMetadata {
                 .is_ok_and(|tenant| tenant == binding.key.owner)
     }
     fn structurally_valid(&self) -> bool {
-        if self.catalog.validate().is_err()
+        if !validate_static_catalog(&self.catalog)
             || !self.budget.is_valid()
             || !self.registry.is_valid()
             || self.registrations.len() != self.catalog.templates.len()
@@ -367,15 +543,24 @@ impl RegistryMetadata {
             return false;
         }
         for (index, registration) in self.registrations.iter().enumerate() {
-            if self.registrations[..index].iter().any(|old| {
-                old.revision == registration.revision || old.template_id == registration.template_id
-            }) || !self.catalog.templates.iter().any(|template| {
-                template.template_id == registration.template_id
-                    && PublicTemplate::from_binding(template.clone(), registration.revision.clone())
+            if self.registrations[..index]
+                .iter()
+                .any(|old| old.revision == registration.revision)
+                || !registration.binding(&self.catalog).is_some_and(|template| {
+                    PublicTemplate::from_binding(template.clone(), registration.revision.clone())
                         .is_ok()
-            }) {
+                })
+            {
                 return false;
             }
+        }
+        if self.catalog.templates.iter().any(|binding| {
+            !self
+                .registrations
+                .iter()
+                .any(|row| row.binding(&self.catalog) == Some(binding))
+        }) {
+            return false;
         }
         for (index, entry) in self.registry.records().iter().enumerate() {
             if self.registry.records()[..index]
@@ -445,6 +630,11 @@ impl BusinessMetadata for RegistryMetadata {
         let mut next = self.clone();
         if let Some(batches) = &mut next.branch_batches {
             batches.retire_cleaned_parents(center);
+            if let Some(checkpoints) = &mut next.checkpoints {
+                for batch in batches.batches() {
+                    checkpoints.reconcile_historical_executions(batch);
+                }
+            }
         }
         next.private_builds = self
             .private_builds
@@ -459,11 +649,23 @@ impl BusinessMetadata for RegistryMetadata {
         if self.checkpoints.as_ref().is_some_and(|ledger| {
             !ledger.valid_for(center)
                 || self.branch_batches.as_ref().is_some_and(|batches| {
-                    batches
-                        .batches()
-                        .iter()
-                        .any(|batch| ledger.has_key(batch.recorded_plan().0))
+                    batches.batches().iter().any(|batch| {
+                        ledger.has_key(batch.recorded_plan().0)
+                            && !ledger.shares_historical_batch(batch)
+                    })
                 })
+        }) {
+            return false;
+        }
+        if self.branch_batches.as_ref().is_some_and(|batches| {
+            batches.close_keys().any(|key| {
+                &key.deployment != center.deployment()
+                    || center.has_lifecycle_key(&key)
+                    || self
+                        .checkpoints
+                        .as_ref()
+                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
+            })
         }) {
             return false;
         }
@@ -472,6 +674,14 @@ impl BusinessMetadata for RegistryMetadata {
                 self.artifact_binding(&available.revision, &available.digest)
                     .is_err()
             })
+        }) {
+            return false;
+        }
+        if self.catalog.templates.iter().any(|binding| {
+            !self
+                .registrations
+                .iter()
+                .any(|row| row.binding(&self.catalog) == Some(binding))
         }) {
             return false;
         }

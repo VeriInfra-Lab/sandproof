@@ -16,7 +16,9 @@ use axum::{
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use sandproof_api::admission::{RequestAdmission, RequestClass, RequestLease};
-use sandproof_controller_service::application::branching::BranchAccessIdentity;
+use sandproof_controller_service::application::branching::{
+    BranchAccessIdentity, HostBranchAuthorizationError, HostBranchObservation,
+};
 use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
 use sandproof_controller_service::application::{
     ApplicationError as PortError, ControllerApplication, ControllerHost, DataAccessPort,
@@ -31,6 +33,7 @@ use tokio::{
 mod admission;
 mod drain;
 mod gate_wait;
+mod pre_dispatch;
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub(crate) use drain::test_unload_busy;
 #[cfg(target_os = "linux")]
@@ -38,7 +41,7 @@ mod relay_stdio;
 pub use admission::Gateway;
 #[cfg(test)]
 use gate_wait::launch_data_route;
-use gate_wait::{GateWait, authorize_data, launch_authorized};
+use gate_wait::{Authorization, GateWait, authorize_data, launch_authorized};
 use sandproof_data_transport::{
     BodyWorkOwner, WriteIdle, access_token, control_request, forward_request, hold_response,
     prepare_body, request_kind, response, until_revoked,
@@ -114,10 +117,11 @@ pub async fn handle<P: DataAccessPort>(
         gateway,
         request,
         (kind, file_request),
-        move |kind| {
+        move |kind, _| {
             authorization_port
                 .data_permit(&token, kind)
                 .map(|permit| (permit, None))
+                .map_err(Into::into)
         },
     )
     .await
@@ -161,7 +165,7 @@ pub async fn handle_internal<H: ControllerHost + Send + 'static>(
         Some(gateway),
         request,
         selection,
-        move |kind| port.data_permit(kind),
+        move |kind, _| port.data_permit(kind).map_err(Into::into),
     )
     .await
 }
@@ -187,9 +191,11 @@ pub(crate) async fn handle_internal_branch<H: ControllerHost + Send + 'static>(
         Some(gateway),
         request,
         selection,
-        move |kind| {
+        move |kind, original| {
             authorization
-                .lifecycle_branch_data_authorization(&identity, &context, kind)
+                .lifecycle_branch_data_authorization_after_observe(
+                    &identity, &context, kind, original,
+                )
                 .map(|(permit, token)| (permit, Some(token)))
         },
     )
@@ -201,7 +207,10 @@ async fn handle_prepared<P: DataAuthorization>(
     gateway: Option<Arc<Gateway>>,
     mut request: Request<Body>,
     (kind, file_request): (DataKind, bool),
-    authorize: impl Fn(DataKind) -> Result<(P, Option<String>), PortError> + Send + Sync + 'static,
+    authorize: impl Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
+    + Send
+    + Sync
+    + 'static,
 ) -> Response<Body> {
     let control = control_request(&request);
     let request_lease = match admit_request(gateway.as_deref(), control) {
@@ -216,6 +225,7 @@ async fn handle_prepared<P: DataAuthorization>(
         kind,
         &authorize,
         &mut GateWait::new(gate_idle),
+        true,
     )
     .await
     {
@@ -411,4 +421,47 @@ fn fixture_limits() -> TransferLimits {
         file_idle_seconds: 10,
         write_idle_seconds: 5,
     }
+}
+
+#[cfg(unix)]
+pub(crate) struct RestoredRequest {
+    pub root: std::path::PathBuf,
+    pub identity: LifecycleAccessIdentity,
+    pub route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+    pub context: AuthenticatedCenterContext,
+}
+
+#[cfg(unix)]
+pub(crate) async fn handle_internal_restored<H: ControllerHost + Send + 'static>(
+    application: Arc<ControllerApplication<H>>,
+    gateway: Arc<Gateway>,
+    RestoredRequest {
+        root,
+        identity,
+        route,
+        context,
+    }: RestoredRequest,
+    request: Request<Body>,
+    verify: crate::facade::RestoreCarrierCheck<H>,
+) -> Response<Body> {
+    let selection = match request_kind(&request) {
+        Ok(kind) => kind,
+        Err(status) => return response(status),
+    };
+    let authorization = Arc::clone(&application);
+    handle_prepared(
+        move |permit, control| application.spawn_restored_data_relay(permit, control, verify),
+        Some(gateway),
+        request,
+        selection,
+        move |kind, _| {
+            authorization
+                .lifecycle_restored_data_authorization(
+                    &root, &identity, &route, &context, kind, verify,
+                )
+                .map(|(permit, token)| (permit, Some(token)))
+                .map_err(Into::into)
+        },
+    )
+    .await
 }

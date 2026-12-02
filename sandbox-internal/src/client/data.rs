@@ -10,6 +10,7 @@ use sandproof_controller_service::application::branching::{
     BranchAccessSelector,
 };
 use sandproof_data_transport::WriteIdle;
+use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
 use sandproof_protocol::internal::{DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX};
 use sandproof_protocol::lifecycle::LifecycleAccessIdentity;
 use std::{
@@ -20,6 +21,26 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, Sleep, sleep_until, timeout_at};
+
+enum DataSelection<'a> {
+    Original,
+    Branch(&'a BranchAccessSelector),
+    Restored(&'a RestoreRouteIdentity),
+}
+
+impl DataSelection<'_> {
+    fn prefix_and_selector(&self) -> Result<(&'static str, Option<Vec<u8>>), TransportError> {
+        let (prefix, encoded) = match self {
+            Self::Original => return Ok((DATA_PATH_PREFIX, None)),
+            Self::Branch(route) => (BRANCH_DATA_PATH_PREFIX, serde_json::to_vec(route)),
+            Self::Restored(route) => (
+                crate::checkpoint_restore::RESTORED_DATA_PATH,
+                serde_json::to_vec(route),
+            ),
+        };
+        Ok((prefix, Some(encoded.map_err(|_| TransportError::Rejected)?)))
+    }
+}
 
 /// Body and connection independently retain capacity. Dropping the response
 /// signals cancellation; the socket task retains capacity until the actual
@@ -79,8 +100,14 @@ impl InternalClient {
         route_lease: Arc<dyn Send + Sync>,
         max_deadline: Instant,
     ) -> Result<hyper::Response<Body>, TransportError> {
-        self.stream_data_using(identity, None, request, route_lease, max_deadline)
-            .await
+        self.stream_data_using(
+            identity,
+            DataSelection::Original,
+            request,
+            route_lease,
+            max_deadline,
+        )
+        .await
     }
 
     /// Forward an already center-authorized branch stream over the same pinned
@@ -99,7 +126,30 @@ impl InternalClient {
         }
         self.stream_data_using(
             &identity.parent,
-            Some(&identity.selector),
+            DataSelection::Branch(&identity.selector),
+            request,
+            route_lease,
+            max_deadline,
+        )
+        .await
+    }
+
+    /// # Errors
+    /// Refuses a route for a different carrier or unverified transport.
+    pub async fn stream_restored_data(
+        &self,
+        parent: &LifecycleAccessIdentity,
+        route: &RestoreRouteIdentity,
+        request: Request<Body>,
+        route_lease: Arc<dyn Send + Sync>,
+        max_deadline: Instant,
+    ) -> Result<hyper::Response<Body>, TransportError> {
+        if !route.matches_parent(parent) {
+            return Err(TransportError::Rejected);
+        }
+        self.stream_data_using(
+            parent,
+            DataSelection::Restored(route),
             request,
             route_lease,
             max_deadline,
@@ -110,7 +160,7 @@ impl InternalClient {
     async fn stream_data_using(
         &self,
         identity: &LifecycleAccessIdentity,
-        branch: Option<&BranchAccessSelector>,
+        selection: DataSelection<'_>,
         mut request: Request<Body>,
         route_lease: Arc<dyn Send + Sync>,
         max_deadline: Instant,
@@ -135,11 +185,7 @@ impl InternalClient {
         if !path.starts_with('/') || path.len() > 4096 {
             return Err(TransportError::Rejected);
         }
-        let prefix = if branch.is_some() {
-            BRANCH_DATA_PATH_PREFIX
-        } else {
-            DATA_PATH_PREFIX
-        };
+        let (prefix, selector) = selection.prefix_and_selector()?;
         *request.uri_mut() = format!("{prefix}{path}")
             .parse()
             .map_err(|_| TransportError::Rejected)?;
@@ -148,12 +194,11 @@ impl InternalClient {
             identity.try_into().map_err(|_| TransportError::Rejected)?,
         );
         request.headers_mut().remove(BRANCH_DATA_SELECTOR_HEADER);
-        if let Some(branch) = branch {
+        if let Some(encoded) = selector {
             // The authenticated branch selector already fixes the sandbox and
             // port. Public SDK routing hints are irrelevant to this hop.
             request.headers_mut().remove("e2b-sandbox-id");
             request.headers_mut().remove("e2b-sandbox-port");
-            let encoded = serde_json::to_vec(branch).map_err(|_| TransportError::Rejected)?;
             if encoded.len() > DATA_IDENTITY_BYTES {
                 return Err(TransportError::Rejected);
             }

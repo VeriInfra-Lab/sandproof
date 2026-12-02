@@ -24,6 +24,8 @@ use sandproof_protocol::{ResourceId, SandboxId, TenantId, internal::NodeIdentity
 use std::sync::{Arc, Mutex};
 mod branching;
 mod checkpoint;
+mod historical_fork;
+pub use historical_fork::{HistoricalForkObservation, HistoricalForkProvision};
 mod lifecycle;
 
 type Envelope = BusinessEnvelope<RegistryMetadata>;
@@ -163,10 +165,7 @@ impl SharedBusinessAuthority {
         terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
         now_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, PortError> {
-        self.0
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .begin_close(terminal, now_ms)
+        self.begin_business_close(terminal, now_ms)
             .map_err(authority_error)
     }
     /// Apply authenticated exact close evidence to the SAME business envelope.
@@ -177,11 +176,34 @@ impl SharedBusinessAuthority {
         acknowledgement: &sandproof_protocol::lifecycle::ClosedLifecycleWindow,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        self.0
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .apply_close_ack(acknowledgement, now_ms)
+        self.apply_business_close_ack(acknowledgement, now_ms)
             .map_err(authority_error)
+    }
+
+    fn begin_business_close(
+        &self,
+        terminal: &TerminalLifecycleObservation,
+        now_ms: u64,
+    ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, AuthorityError> {
+        let mut authority = self
+            .0
+            .lock()
+            .map_err(|_| AuthorityError::RecoveryRequired)?;
+        require_reconciled_save_source(&mut authority, terminal, now_ms)?;
+        authority.begin_close(terminal, now_ms)
+    }
+
+    fn apply_business_close_ack(
+        &self,
+        acknowledgement: &sandproof_protocol::lifecycle::ClosedLifecycleWindow,
+        now_ms: u64,
+    ) -> Result<(), AuthorityError> {
+        let mut authority = self
+            .0
+            .lock()
+            .map_err(|_| AuthorityError::RecoveryRequired)?;
+        require_reconciled_save_source(&mut authority, &acknowledgement.terminal, now_ms)?;
+        authority.apply_close_ack(acknowledgement, now_ms)
     }
     /// Accept already checked protected metadata before sealing artifacts.
     /// # Errors
@@ -583,11 +605,24 @@ impl AuthorityPort for SharedBusinessAuthority {
         result: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        self.0
+        let mut authority = self
+            .0
             .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .accept_lifecycle_terminal_observation(result, now_ms)
+            .map_err(|_| AuthorityError::RecoveryRequired)?;
+        let current = authority.snapshot_envelope()?;
+        let center = current
+            .center
+            .accept_lifecycle_terminal_observation(result, now_ms)?;
+        let mut metadata = current.metadata.with_center(&center);
+        let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
+            ledger.settle_restore_carrier_exit(&center, result, now_ms)
+        })?;
+        if !settled && center == current.center {
+            return Ok(());
+        }
+        authority.decide(|_| Ok((Envelope { center, metadata }, ())))
     }
+
     fn renew_current(
         &mut self,
         owner: &TenantId,
@@ -667,6 +702,11 @@ impl AuthorityPort for SharedBusinessAuthority {
                 .checkpoints
                 .as_ref()
                 .map_or_else(Vec::new, crate::checkpoint::CheckpointLedger::route_fences),
+            restored_routes: value
+                .metadata
+                .checkpoints
+                .as_ref()
+                .map_or_else(Vec::new, |ledger| ledger.restored_routes(&value.center)),
             state: value.center,
             hidden_sandboxes,
             templates,
@@ -692,10 +732,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
         now_ms: u64,
     ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .begin_close(terminal, now_ms)
+        self.begin_business_close(terminal, now_ms)
     }
     fn close_batch(
         &mut self,
@@ -711,10 +748,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         ack: &sandproof_protocol::lifecycle::ClosedLifecycleWindow,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .apply_close_ack(ack, now_ms)
+        self.apply_business_close_ack(ack, now_ms)
     }
     fn recover(&mut self) -> Result<(), AuthorityError> {
         self.0
@@ -722,4 +756,24 @@ impl AuthorityPort for SharedBusinessAuthority {
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .recover()
     }
+}
+
+fn require_reconciled_save_source(
+    authority: &mut Authority,
+    terminal: &TerminalLifecycleObservation,
+    now_ms: u64,
+) -> Result<(), AuthorityError> {
+    let binding = &terminal.request.request.binding;
+    // The original parent row supplies the authenticated Save Observe route.
+    // Terminal cleanup continues independently from this history pin.
+    if authority
+        .snapshot_envelope()?
+        .metadata
+        .checkpoints
+        .as_ref()
+        .is_some_and(|ledger| ledger.pins_save_source(&binding.key.owner, &binding.session, now_ms))
+    {
+        return Err(DecisionError::Conflict.into());
+    }
+    Ok(())
 }

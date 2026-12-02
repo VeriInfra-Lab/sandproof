@@ -13,6 +13,24 @@ use sandproof_protocol::{
 use std::{io::Read, path::Path};
 
 impl<H: ControllerHost> ControllerApplication<H> {
+    /// Retire terminal replay rows after the registered center closes its
+    /// public request windows and explicitly releases the exact listed keys.
+    ///
+    /// # Errors
+    /// Rejects another node, owner, regressing window, or inconsistent store.
+    pub fn retire_checkpoint_history(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        retirement: &crate::application::CheckpointHistoryRetirement,
+    ) -> Result<usize, ApplicationError> {
+        self.with_checkpoint_journal(context, &retirement.node, |journal| {
+            journal
+                .retire_checkpoint_history(root, retirement)
+                .map_err(map_journal)
+        })
+    }
+
     fn with_checkpoint_journal<T>(
         &self,
         context: &AuthenticatedCenterContext,
@@ -123,6 +141,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
         })
     }
 
+    /// Check the original Create template associated with a private fork carrier.
+    ///
+    /// # Errors
+    /// Foreign, changed or unregistered carriers cannot run checkpoint work.
+    pub fn require_checkpoint_fork_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        if claim.node != claim.destination.node {
+            return Err(ApplicationError::Conflict);
+        }
+        self.require_checkpoint_preparation_carrier(
+            context,
+            &claim.destination,
+            &claim.template_revision,
+            descriptor,
+        )
+    }
+
+    /// Resolve only the current carrier and its original committed template descriptor.
+    ///
+    /// # Errors
+    /// Missing or changed authority, execution and template bindings fail closed.
+    pub fn require_checkpoint_preparation_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        destination: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.with_checkpoint_journal(context, &destination.node, |journal| {
+            let carrier = journal
+                .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
+                .map_err(map_journal)?;
+            if !journal
+                .checkpoint_validation_template_matches(destination, revision, &descriptor)
+                .map_err(map_journal)?
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            Ok(carrier)
+        })
+    }
+
     /// Stream the exact saved graph under the original restore/fork operation.
     ///
     /// # Errors
@@ -135,6 +199,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
+            if let Some(destination) = &work.destination {
+                journal
+                    .require_checkpoint_reader_destination(
+                        destination,
+                        context,
+                        self.clock.now_ms()?,
+                    )
+                    .map_err(map_journal)?;
+            }
             journal
                 .with_checkpoint_reader(root, work, transfer)
                 .map_err(map_journal)
@@ -175,4 +248,438 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map_err(map_journal)
         })
     }
+}
+
+use sandproof_protocol::checkpoint::host::{SaveCleanup, SaveDispatch, SaveGuestCleanup};
+
+/// Retains the native VMM gate through capture and all independent readers.
+pub struct CheckpointCaptureGate<B> {
+    pub driver: B,
+    _gate: std::fs::File,
+}
+
+/// Original staging driver, with independent process evidence for exit checks.
+pub struct CheckpointStagingGate<B> {
+    pub capture: CheckpointCaptureGate<B>,
+    pub source: Option<crate::capture::SourceProcessIdentity>,
+}
+
+impl<H: ControllerHost> ControllerApplication<H> {
+    /// Reopen only the original Save's management gate for staging retirement.
+    ///
+    /// # Errors
+    /// Changed identity, an unconfirmed exit or an unavailable gate leaves the
+    /// original obligation pending. No capture admission occurs here.
+    pub fn prepare_checkpoint_staging_retirement<B>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        adoption: &HostCheckpointAdoption,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
+        prepare: impl FnOnce(&H, &crate::application::HostBranchParent) -> Result<B, ApplicationError>,
+    ) -> Result<Option<CheckpointStagingGate<B>>, ApplicationError> {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if !inner
+            .journal
+            .checkpoint_material_node_is_current(&dispatch.intent.node)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let plan = inner
+            .journal
+            .checkpoint_capture_plan(root, &dispatch.intent)
+            .map_err(map_journal)?
+            .ok_or(ApplicationError::Conflict)?;
+        adoption
+            .for_save(&dispatch.intent, &plan)
+            .map_err(map_journal)?;
+        let status = inner
+            .journal
+            .checkpoint_material_status(root, &plan)
+            .map_err(map_journal)?;
+        if !matches!(status, Some(HostCheckpointMaterialStatus::Adopted(original)) if *original == *adoption)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        let Some(route) = inner
+            .journal
+            .checkpoint_staging_route(&dispatch.parent, context)
+            .map_err(map_journal)?
+        else {
+            return Ok(None);
+        };
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
+        let native = inner
+            .journal
+            .current_branch_parent(&route, context, self.clock.now_ms()?)
+            .map_err(map_journal)?;
+        let gate = inner
+            .host
+            .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let driver = prepare(&inner.host, &native)?;
+        let source = inner
+            .journal
+            .source_for_capture::<H::Evidence>(native.sandbox())
+            .ok();
+        Ok(Some(CheckpointStagingGate {
+            capture: CheckpointCaptureGate {
+                driver,
+                _gate: gate,
+            },
+            source,
+        }))
+    }
+
+    /// Validate and reserve the original key and worst-case bytes before capture.
+    ///
+    /// # Errors
+    /// Refuses a foreign parent, unavailable gate or an unapproved driver.
+    pub fn prepare_checkpoint_capture<B>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        observe: bool,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
+        prepare: impl FnOnce(
+            &H,
+            &crate::application::HostBranchParent,
+        )
+            -> Result<(B, crate::CheckpointMaterialVersionKey), ApplicationError>,
+    ) -> Result<Option<CheckpointCaptureGate<B>>, ApplicationError> {
+        if !dispatch.valid() {
+            return Err(ApplicationError::Conflict);
+        }
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let native = inner
+            .journal
+            .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
+            .map_err(map_journal)?;
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
+        if observe
+            && !inner
+                .journal
+                .checkpoint_capture_started(root, &dispatch.intent)
+                .map_err(map_journal)?
+        {
+            return Ok(None);
+        }
+        let gate = inner
+            .host
+            .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let (driver, version) = prepare(&inner.host, &native)?;
+        let eligible = observe
+            || inner
+                .journal
+                .admit_checkpoint_capture(root, &dispatch.intent, Some(&version))
+                .map_err(map_journal)?;
+        Ok(eligible.then_some(CheckpointCaptureGate {
+            driver,
+            _gate: gate,
+        }))
+    }
+
+    /// Read a material plan reserved for this exact original capture.
+    ///
+    /// # Errors
+    /// Refuses foreign authority or a changed capture.
+    pub fn checkpoint_capture_plan(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+    ) -> Result<Option<HostCheckpointMaterialPlan>, ApplicationError> {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .checkpoint_capture_plan(root, &dispatch.intent)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Read the exact durable host release, even after the original carrier
+    /// is unavailable. This fact alone does not settle the guest capture.
+    ///
+    /// # Errors
+    /// Refuses foreign authority, changed input and an inconsistent store.
+    pub fn checkpoint_capture_cleanup(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+    ) -> Result<Option<SaveCleanup>, ApplicationError> {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .checkpoint_capture_cleanup(root, &dispatch.intent)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Reacquire the original execution and gate for an already fenced capture.
+    ///
+    /// # Errors
+    /// A changed or no longer available carrier cannot retire the capture.
+    pub fn prepare_checkpoint_capture_cleanup<B>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        validation_template: sandproof_protocol::lifecycle::ContentDigest,
+        prepare: impl FnOnce(&H, &crate::application::HostBranchParent) -> Result<B, ApplicationError>,
+    ) -> Result<(CheckpointCaptureGate<B>, Vec<u8>), ApplicationError> {
+        if !dispatch.valid() {
+            return Err(ApplicationError::Conflict);
+        }
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let native = inner
+            .journal
+            .current_branch_parent(&dispatch.parent, context, self.clock.now_ms()?)
+            .map_err(map_journal)?;
+        require_validation_template(&inner.journal, dispatch, validation_template)?;
+        let Some(cleanup) = inner
+            .journal
+            .checkpoint_capture_cleanup(root, &dispatch.intent)
+            .map_err(map_journal)?
+        else {
+            return Err(ApplicationError::Conflict);
+        };
+        if cleanup.guest.is_some() {
+            return Err(ApplicationError::Conflict);
+        }
+        let manifest = inner
+            .journal
+            .checkpoint_capture_failed_manifest(root, &cleanup)
+            .map_err(map_journal)?
+            .ok_or(ApplicationError::OutcomeUnknown)?;
+        let gate = inner
+            .host
+            .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
+            .ok_or(ApplicationError::Busy)?;
+        let driver = prepare(&inner.host, &native)?;
+        Ok((
+            CheckpointCaptureGate {
+                driver,
+                _gate: gate,
+            },
+            manifest,
+        ))
+    }
+
+    /// Persist a verified original guest release while the caller retains the
+    /// original native gate.
+    ///
+    /// # Errors
+    /// Refuses any changed binding, manifest or release evidence.
+    pub fn confirm_checkpoint_capture_release(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        cleanup: &SaveCleanup,
+        evidence: SaveGuestCleanup,
+    ) -> Result<SaveCleanup, ApplicationError> {
+        if !dispatch.valid()
+            || dispatch.parent.validate(context).is_err()
+            || cleanup.intent != dispatch.intent
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .confirm_checkpoint_capture_release(root, cleanup, evidence)
+                .map_err(map_journal)
+        })
+    }
+}
+
+fn require_validation_template(
+    journal: &ControllerJournal,
+    dispatch: &SaveDispatch,
+    digest: sandproof_protocol::lifecycle::ContentDigest,
+) -> Result<(), ApplicationError> {
+    if !journal
+        .checkpoint_validation_template_matches(
+            &dispatch.parent,
+            &dispatch.intent.template_revision,
+            &digest,
+        )
+        .map_err(map_journal)?
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(())
+}
+
+impl<H: ControllerHost> ControllerApplication<H> {
+    /// Read the original scope from the exact adopted manifest for this reader.
+    ///
+    /// # Errors
+    /// Refuses a different owner, adoption, revision or registered node.
+    pub fn checkpoint_material_scope(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+        revision: &sandproof_protocol::ResourceId,
+    ) -> Result<sandproof_protocol::ResourceId, ApplicationError> {
+        self.with_checkpoint_journal(context, &work.node, |journal| {
+            journal
+                .checkpoint_material_scope(root, work, revision)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Attach the provisioned whole-root version to a verified original guest capture.
+    /// The caller holds the live capture gate and has checked the full guest receipt.
+    ///
+    /// # Errors
+    /// Refuses a foreign or unadmitted capture and an unregistered material version.
+    pub fn bind_captured_whole_root_version(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+        plan: &mut HostCheckpointMaterialPlan,
+        template: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<(), ApplicationError> {
+        if !dispatch.valid() || plan.operation != dispatch.intent.operation {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .require_checkpoint_capture_parent(
+                    plan,
+                    &dispatch.parent,
+                    context,
+                    self.clock.now_ms()?,
+                )
+                .map_err(map_journal)?;
+            require_validation_template(journal, dispatch, template)?;
+            if !journal
+                .checkpoint_capture_started(root, &dispatch.intent)
+                .map_err(map_journal)?
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            journal
+                .bind_captured_whole_root_version(root, plan, template)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Record a locally provisioned material version and any verified readers.
+    ///
+    /// # Errors
+    /// Refuses changed or retired dependencies and unavailable storage.
+    pub fn register_checkpoint_material_version(
+        &self,
+        root: &Path,
+        descriptor: &crate::CheckpointMaterialVersion,
+    ) -> Result<(), ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .register_checkpoint_material_version(root, descriptor)
+            .map_err(map_journal)
+    }
+
+    /// Read the exact saved material using the runtime pinned for this operation.
+    ///
+    /// # Errors
+    /// Refuses unverified runtimes, unknown provenance and mismatched replays.
+    pub fn with_versioned_checkpoint_reader<T>(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+        available: &[sandproof_protocol::lifecycle::ContentDigest],
+        transfer: impl FnOnce(
+            &crate::CheckpointMaterialReadVersion,
+            &mut [CheckpointReadMaterial],
+        ) -> Result<T, JournalError>,
+    ) -> Result<T, ApplicationError> {
+        self.with_checkpoint_journal(context, &work.node, |journal| {
+            if let Some(destination) = &work.destination {
+                journal
+                    .require_checkpoint_reader_destination(
+                        destination,
+                        context,
+                        self.clock.now_ms()?,
+                    )
+                    .map_err(map_journal)?;
+            }
+            journal
+                .with_versioned_checkpoint_reader(root, work, available, transfer)
+                .map_err(map_journal)
+        })
+    }
+
+    /// Close a material version after its last local material retirement.
+    ///
+    /// # Errors
+    /// Refuses outstanding or unverifiable references.
+    pub fn retire_checkpoint_material_version(
+        &self,
+        root: &Path,
+        key: &crate::CheckpointMaterialVersionKey,
+    ) -> Result<(), ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .retire_checkpoint_material_version(root, key)
+            .map_err(map_journal)
+    }
+
+    /// Record the durable cutoff that authorizes exact local dependency removal.
+    ///
+    /// # Errors
+    /// Refuses unresolved material, active versions and unknown dependencies.
+    pub fn claim_checkpoint_material_dependency_retirement(
+        &self,
+        root: &Path,
+        dependency: &sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<(), ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .claim_checkpoint_material_dependency_retirement(root, dependency)
+            .map_err(map_journal)
+    }
+}
+
+pub(super) fn verified_checkpoint_carrier_reader(
+    journal: &ControllerJournal,
+    destination: &LifecycleAccessIdentity,
+    readers: &[crate::CheckpointCarrierReader],
+) -> Result<Option<sandproof_protocol::lifecycle::ContentDigest>, ApplicationError> {
+    for reader in readers {
+        if journal
+            .checkpoint_validation_template_matches(
+                destination,
+                &reader.revision,
+                &reader.descriptor,
+            )
+            .map_err(map_journal)?
+        {
+            return Ok(Some(reader.runtime));
+        }
+    }
+    if readers.is_empty() {
+        return Ok(None);
+    }
+    Err(ApplicationError::Conflict)
 }

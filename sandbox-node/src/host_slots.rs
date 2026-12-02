@@ -8,7 +8,7 @@ use super::{
 use sandbox_controller_core::maintenance::slots::{
     HostBinding, HostSlotId, HostSlotPhase, HostSlotRecord, SlotInput, reduce_slot,
 };
-use sandbox_runtime::RetirementManifest;
+use sandbox_runtime::{RetirementManifest, RuntimeRouteSnapshot, RuntimeRouteState};
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -395,7 +395,14 @@ fn maximum_runtime_config(
     position: HostSlotId,
     gate: &sandbox_runtime::RuntimeHelperGate,
 ) -> RuntimeConfig {
+    let checkpoint_bootstrap = config
+        .hot_fanout_template
+        .as_ref()
+        .is_some_and(|pin| pin.checkpoint_bootstrap);
     RuntimeConfig {
+        workcheckpoint_legacy_mmio: checkpoint_bootstrap,
+        workcheckpoint_kernel: checkpoint_bootstrap
+            .then_some(sandbox_runtime::WorkcheckpointKernel::MemcgStableV1),
         guest_instance_id: format!("sb-{}-{}", config.namespace, u64::MAX),
         console_policy: bounded.console_policy.map(|policy| match policy {
             sandproof_controller_service::ConsolePolicy::Discard => {
@@ -1282,6 +1289,8 @@ impl LinuxWorker {
                     .join(self.vm_name(binding.vm)),
             )?;
             RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: format!("sb-{}-{}", self.config.namespace, binding.sandbox.0),
                 console_policy: self.config.bounded_host.console_policy.map(
                     |policy| match policy {
@@ -1343,6 +1352,25 @@ impl LinuxWorker {
         vm: core::VmId,
         generation: core::Generation,
     ) -> NodeResult<File> {
+        self.acquire_original_gate(sandbox, vm, generation, false)
+    }
+
+    pub(crate) fn acquire_checkpoint_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> NodeResult<File> {
+        self.acquire_original_gate(sandbox, vm, generation, true)
+    }
+
+    fn acquire_original_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        exclusive: bool,
+    ) -> NodeResult<File> {
         let rows = self.read_host_positions()?;
         let row = rows
             .iter()
@@ -1353,7 +1381,11 @@ impl LinuxWorker {
         }
         row.require_occupied(row.context.binding)?;
         let context = self.runtime_host_slot(row.context.position, vm)?;
-        let guard = context.helper_gate.try_acquire_shared(Some(&context))?;
+        let guard = if exclusive {
+            context.helper_gate.try_acquire(Some(&context))?
+        } else {
+            context.helper_gate.try_acquire_shared(Some(&context))?
+        };
         Ok(guard.into_file())
     }
 
@@ -1503,6 +1535,27 @@ impl LinuxWorker {
             .branch_route_drained(&context, port.nonzero())?)
     }
 
+    /// Read the durable TCP relay census for the original carrier listener.
+    /// Known sibling routes have a branch port; a staged cell without exact
+    /// classification cannot establish drain.
+    /// # Errors
+    /// Refuses foreign or unsafe physical route registration.
+    pub fn restore_original_data_drained(&self, context: &HostSlotContext) -> NodeResult<bool> {
+        let rows = self.read_host_positions()?;
+        let row = rows
+            .iter()
+            .find(|row| row.context.position == context.position)
+            .ok_or("restore data drain host position missing")?;
+        if row.context != *context {
+            return Err("restore data drain incarnation mismatch".into());
+        }
+        row.require_occupied(context.binding)?;
+        let slot = self.runtime_host_slot(context.position, context.binding.vm)?;
+        Ok(original_routes_drained(
+            &slot.helper_gate.route_snapshot(Some(&slot))?,
+        ))
+    }
+
     /// Observe the durable gate only after local routes have drained. This
     /// does not replace physical resource/namespace-holder retirement checks.
     /// # Errors
@@ -1607,6 +1660,13 @@ impl LinuxWorker {
     ) -> NodeResult<()> {
         check_occupied_action(&self.read_host_positions()?, action)
     }
+}
+
+fn original_routes_drained(routes: &[RuntimeRouteSnapshot]) -> bool {
+    routes.iter().all(|route| {
+        route.state == RuntimeRouteState::Idle
+            || (route.control.is_some() && route.branch_port.is_some())
+    })
 }
 
 // Original read_host_positions already checks all position cells and VM
@@ -1747,6 +1807,45 @@ fn check_occupied_action(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_original_routes_ignore_only_classified_siblings() {
+        use std::num::NonZeroU16;
+
+        let live = RuntimeRouteSnapshot {
+            index: 0,
+            control: Some(false),
+            branch_port: None,
+            state: RuntimeRouteState::Live,
+        };
+        let sibling = RuntimeRouteSnapshot {
+            index: 1,
+            branch_port: NonZeroU16::new(7001),
+            ..live.clone()
+        };
+        assert!(super::original_routes_drained(std::slice::from_ref(
+            &sibling
+        )));
+        assert!(!super::original_routes_drained(&[
+            sibling.clone(),
+            live.clone()
+        ]));
+        assert!(!super::original_routes_drained(&[
+            sibling.clone(),
+            RuntimeRouteSnapshot {
+                control: None,
+                state: RuntimeRouteState::Unknown,
+                ..live.clone()
+            }
+        ]));
+        assert!(super::original_routes_drained(&[
+            sibling,
+            RuntimeRouteSnapshot {
+                state: RuntimeRouteState::Idle,
+                ..live
+            }
+        ]));
+    }
+
     use super::*;
     use sandbox_controller_core::maintenance::{MaintenanceLimits, windows::WindowLimits};
     use sandproof_protocol::{

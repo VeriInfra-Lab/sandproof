@@ -199,22 +199,59 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .is_none_or(|logical| logical.origin != core::EffectOrigin::Operation(key))
                     || world.effect_status(effect) == Some(core::EffectStatus::Committed)
             });
-            (options, registered, unclaimed, record.generation)
+            let workspace = inner
+                .journal
+                .initial_workspace_target(key)
+                .map_err(map_journal)?;
+            (
+                options,
+                registered,
+                unclaimed,
+                record.generation,
+                key,
+                workspace,
+            )
         };
-        let (options, registered, unclaimed, generation) = initial;
+        let (options, registered, unclaimed, generation, key, workspace) = initial;
         if registered.is_none() && !unclaimed {
             return Err(ApplicationError::OutcomeUnknown);
         }
-        if !host.has_bound_launch_config(sandbox, generation, &options)? {
+        if !host.has_lifecycle_launch_config(sandbox, generation, &options, workspace.as_ref())? {
             if registered.is_some() || !unclaimed {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            host.put_bound_launch_config(sandbox, generation, &token()?, &options)?;
+            host.put_lifecycle_launch_config(
+                sandbox,
+                generation,
+                &token()?,
+                &options,
+                workspace.as_ref(),
+            )?;
         }
         let secret = host.token_for(sandbox, generation)?;
         let digest = data_credentials::digest(&secret)?;
+        self.register_prepared_credential(
+            key,
+            generation,
+            &options,
+            workspace.as_ref(),
+            digest,
+            unclaimed,
+        )
+    }
+
+    fn register_prepared_credential(
+        &self,
+        key: core::OperationKey,
+        generation: core::Generation,
+        options: &crate::CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        digest: [u8; 32],
+        unclaimed: bool,
+    ) -> Result<(), ApplicationError> {
+        let sandbox = key.sandbox;
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        if inner
+        if &inner
             .journal
             .create_options(sandbox)
             .map_err(map_admission)?
@@ -223,9 +260,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::OutcomeUnknown);
         }
         let world = inner.journal.world().map_err(map_journal)?;
-        if world
-            .sandbox_record(sandbox)
-            .is_none_or(|record| record.generation != generation)
+        if world.sandbox_record(sandbox).is_none_or(|record| {
+            record.generation != generation
+                || record
+                    .current_operation
+                    .is_none_or(|operation| operation.id != key.operation)
+        }) || inner
+            .journal
+            .initial_workspace_target(key)
+            .map_err(map_journal)?
+            .as_ref()
+            != workspace
         {
             return Err(ApplicationError::OutcomeUnknown);
         }
@@ -535,7 +580,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .confirm_host_slot_release(context, &mut NeverCrash)
             .map_err(map_journal)?;
         inner.data_revocations.remove(&sandbox.0);
+        inner.restored_data_revocations.remove(&sandbox.0);
         inner.data_drains.remove(&sandbox.0);
+        inner.original_data_drains.remove(&sandbox.0);
         Ok(true)
     }
 }

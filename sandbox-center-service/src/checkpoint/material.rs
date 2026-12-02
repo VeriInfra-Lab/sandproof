@@ -7,6 +7,7 @@ pub use sandproof_controller_service::{
     CheckpointMaterialRetired as MaterialRetirementReceipt,
     CheckpointMaterialRetirement as MaterialRetirement,
 };
+pub use sandproof_protocol::checkpoint::host::{MaterialKind, MaterialParent};
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::CheckpointId,
@@ -14,23 +15,6 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, OperationKey},
 };
 use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MaterialKind {
-    ProcessImage,
-    FileLayer,
-}
-
-/// The same three fields as the host's physical edge. A provenance parent
-/// without physical backing is not an edge in this list.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MaterialParent {
-    pub checkpoint: CheckpointId,
-    pub adoption: ContentDigest,
-    pub kind: MaterialKind,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

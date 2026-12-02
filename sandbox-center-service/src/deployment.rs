@@ -21,6 +21,7 @@ use sandproof_internal::{
     check_protected_directory, read_protected,
 };
 use sandproof_protocol::DeploymentId;
+use sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
 use sandproof_protocol::lifecycle::{CenterId, CenterIdentity, RequestWindowId};
 use serde::Deserialize;
 use std::{
@@ -35,8 +36,10 @@ const CONFIG_BYTES: usize = 1024 * 1024;
 const TLS_FILE_BYTES: usize = 64 * 1024;
 mod artifacts;
 mod builds;
+mod carrier_append;
 pub use artifacts::{ArtifactAssembly, ArtifactPeer};
 pub use builds::PrivateBuildBoundary;
+pub use carrier_append::CarrierAppendReceipt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssemblyError {
@@ -114,6 +117,36 @@ struct BranchingFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CheckpointSaveFile {
+    limits: crate::checkpoint::CheckpointLimits,
+    #[serde(default)]
+    owner_retention: Vec<crate::checkpoint::CheckpointOwnerRetention>,
+    revision: sandproof_protocol::ResourceId,
+    scope: sandproof_protocol::ResourceId,
+    storage_bytes: std::num::NonZeroU64,
+    isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
+    #[serde(default)]
+    whole_root_material: Option<sandproof_protocol::checkpoint::host::WholeRootSaveMaterial>,
+    historical_fork: Option<crate::CheckpointHistoricalForkPolicy>,
+    #[serde(default)]
+    allow_restore: bool,
+    #[serde(default)]
+    allow_conditional_close: bool,
+    #[serde(default)]
+    registered_whole_root: Option<RegisteredWholeRoot>,
+    #[serde(default)]
+    registered_whole_roots: Vec<RegisteredWholeRoot>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisteredWholeRoot {
+    revision: sandproof_protocol::ResourceId,
+    material: sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeploymentFile {
     deployment_id: DeploymentId,
     center_id: CenterId,
@@ -146,6 +179,7 @@ struct DeploymentFile {
     template_registrations: Vec<TemplateRegistration>,
     artifact_service: artifacts::ArtifactFile,
     branching: Option<BranchingFile>,
+    checkpoint_save: Option<CheckpointSaveFile>,
 }
 
 /// Validated ingredients only. No `Debug`/`Serialize` exposes user/Redis keys.
@@ -154,6 +188,7 @@ struct DeploymentFile {
 pub struct CenterAssemblyInputs {
     pub application: CenterConfig,
     pub branching_enabled: bool,
+    pub checkpoint_save: Option<crate::CheckpointSavePolicy>,
     pub bind: SocketAddr,
     pub credentials: Vec<ApiCredential>,
     pub admission: Arc<RequestAdmission>,
@@ -299,27 +334,17 @@ fn validate_templates(
     nodes: &[NodeFile],
     max_templates: usize,
 ) -> Result<(), AssemblyError> {
-    catalog
-        .validate()
-        .map_err(|_| AssemblyError::IncompleteTemplateRegistration)?;
-    if entries.len() != catalog.templates.len()
+    if !crate::business::validate_static_catalog(catalog)
+        || entries.len() != catalog.templates.len()
         || entries.len() > max_templates
-        || entries
-            .iter()
-            .map(|t| &t.template_id)
-            .collect::<BTreeSet<_>>()
-            .len()
-            != entries.len()
     {
         return Err(AssemblyError::IncompleteTemplateRegistration);
     }
     let templates: Vec<_> = entries
         .iter()
         .map(|t| {
-            let binding = catalog
-                .templates
-                .iter()
-                .find(|binding| binding.template_id == t.template_id)
+            let binding = t
+                .binding(catalog)
                 .ok_or(sandproof_api::PortError::Invalid)?;
             PublicTemplate::from_binding(binding.clone(), t.revision.clone())
         })
@@ -425,6 +450,7 @@ impl CenterAssemblyInputs {
         }
         file.data_transfer.validate().map_err(|_| invalid())?;
         let admission = RequestAdmission::new(file.request_admission).map_err(|_| invalid())?;
+        validate_checkpoint_isolation(&file)?;
         let credentials = credentials(file.credentials, &file.tenants)?;
         let token_key = data_token_key(&file.data_token_key, owner)?;
         let registration = lifecycle_registration(
@@ -461,6 +487,7 @@ impl CenterAssemblyInputs {
             file.branching,
             &file.nodes,
         )?;
+        let (metadata, checkpoint_save) = checkpoint_registration(metadata, file.checkpoint_save)?;
         let provisioning = BusinessEnvelope {
             center: registration,
             metadata,
@@ -476,6 +503,7 @@ impl CenterAssemblyInputs {
         Ok(Self {
             application,
             branching_enabled,
+            checkpoint_save,
             bind: file.bind,
             credentials,
             admission,
@@ -492,6 +520,159 @@ impl CenterAssemblyInputs {
             private_build_boundary,
         })
     }
+}
+
+fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyError> {
+    if let Some(saved) = &file.checkpoint_save {
+        let grant = &saved.isolated_validation;
+        let tenant = grant.tenant.to_string();
+        if grant.deployment != file.deployment_id
+            || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
+            || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
+            || !file.bind.ip().is_loopback()
+            || (saved.allow_conditional_close && file.branching.is_none())
+            || saved.historical_fork.as_ref().is_some_and(|history| {
+                file.branching.as_ref().is_none_or(|branching| {
+                    std::iter::once(&history.cold_create)
+                        .chain(&history.retained_cold_creates)
+                        .any(|carrier| {
+                            !branching
+                                .template_revisions
+                                .contains(&carrier.template_revision)
+                        })
+                })
+            })
+        {
+            return Err(AssemblyError::InvalidConfiguration);
+        }
+    }
+    Ok(())
+}
+
+fn invalid_historical_carriers(saved: &CheckpointSaveFile, metadata: &RegistryMetadata) -> bool {
+    let grant = &saved.isolated_validation;
+    saved.historical_fork.as_ref().is_some_and(|profile| {
+        let mut revisions = std::collections::HashSet::new();
+        let mut carriers =
+            std::iter::once(&profile.cold_create).chain(&profile.retained_cold_creates);
+        profile.retained_cold_creates.len() > 31
+            || !carriers.clone().any(|carrier| {
+                carrier.template_revision == saved.revision
+                    && &carrier.template_digest == grant.descriptor_digest.as_bytes()
+            })
+            || carriers.any(|carrier| {
+                !revisions.insert(&carrier.template_revision)
+                    || carrier.startup_timeout_ms == 0
+                    || carrier.timeout_ms == 0
+                    || carrier.timeout_ms > carrier.max_lifetime_ms
+                    || !metadata
+                        .artifact_binding(&carrier.template_revision, &carrier.template_digest)
+                        .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
+            })
+    })
+}
+
+fn checkpoint_registration(
+    metadata: RegistryMetadata,
+    checkpoint: Option<CheckpointSaveFile>,
+) -> Result<(RegistryMetadata, Option<crate::CheckpointSavePolicy>), AssemblyError> {
+    let duplicates = metadata.repeated_static_revisions();
+    let Some(saved) = checkpoint else {
+        return if duplicates.is_empty() {
+            Ok((metadata, None))
+        } else {
+            Err(AssemblyError::InvalidConfiguration)
+        };
+    };
+    let grant = &saved.isolated_validation;
+    let descriptor = metadata
+        .artifact_binding(&saved.revision, grant.descriptor_digest.as_bytes())
+        .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    if saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
+        || descriptor.owner != Some(grant.tenant.get())
+        || invalid_historical_carriers(&saved, &metadata)
+    {
+        return Err(AssemblyError::InvalidConfiguration);
+    }
+    let mut templates = saved.historical_fork.as_ref().map_or_else(
+        || vec![saved.revision.clone()],
+        |profile| {
+            std::iter::once(&profile.cold_create)
+                .chain(&profile.retained_cold_creates)
+                .map(|carrier| carrier.template_revision.clone())
+                .collect()
+        },
+    );
+    templates.sort_unstable_by(|lhs, rhs| lhs.as_str().cmp(rhs.as_str()));
+    let invalid = || AssemblyError::InvalidConfiguration;
+    let mut registered = saved.registered_whole_roots;
+    if let Some(single) = saved.registered_whole_root {
+        if !registered.is_empty() {
+            return Err(invalid());
+        }
+        registered.push(single);
+    }
+    match (saved.scope.as_str(), saved.whole_root_material) {
+        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == grant.descriptor_digest => {
+            if registered.is_empty() {
+                registered.push(RegisteredWholeRoot {
+                    revision: saved.revision.clone(),
+                    material,
+                });
+            } else if !registered
+                .iter()
+                .any(|entry| entry.revision == saved.revision && entry.material == material)
+            {
+                return Err(invalid());
+            }
+        }
+        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {}
+        _ => return Err(invalid()),
+    }
+    // Repeated public IDs are reserved for one isolated whole-root family.
+    if !duplicates.is_empty()
+        && (saved.scope.as_str() != WHOLE_ROOT_SCOPE
+            || !duplicates
+                .iter()
+                .any(|(revision, _)| revision == &saved.revision)
+            || duplicates.iter().any(|(revision, template_id)| {
+                template_id != &descriptor.template_id
+                    || !registered.iter().any(|entry| &entry.revision == revision)
+            }))
+    {
+        return Err(invalid());
+    }
+    let registrations = registered
+        .into_iter()
+        .map(|entry| {
+            if !metadata
+                .artifact_binding(&entry.revision, entry.material.template.as_bytes())
+                .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
+            {
+                return Err(invalid());
+            }
+            Ok((entry.revision, entry.material))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let metadata = metadata
+        .with_registered_checkpoint_versions(
+            saved.limits,
+            templates,
+            registrations,
+            saved.owner_retention,
+        )
+        .map_err(|_| invalid())?;
+    Ok((
+        metadata,
+        Some(crate::CheckpointSavePolicy {
+            writer_revision: Some(saved.revision),
+            scope: saved.scope,
+            storage_bytes: saved.storage_bytes,
+            historical_fork: saved.historical_fork,
+            allow_restore: saved.allow_restore,
+            allow_conditional_close: saved.allow_conditional_close,
+        }),
+    ))
 }
 
 fn registry_metadata(

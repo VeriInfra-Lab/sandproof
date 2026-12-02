@@ -38,6 +38,15 @@ fn facade(
         sandproof_controller_service::application::ControllerApplication<local::TestHost>,
     >,
 ) -> HostFacade<local::TestHost> {
+    facade_with_request_idle(application, 5)
+}
+
+fn facade_with_request_idle(
+    application: Arc<
+        sandproof_controller_service::application::ControllerApplication<local::TestHost>,
+    >,
+    request_idle_seconds: u64,
+) -> HostFacade<local::TestHost> {
     HostFacade::new(
         application,
         TransferLimits {
@@ -49,7 +58,7 @@ fn facade(
             max_transfers: 3,
             max_transfers_per_vm: 2,
             control_reserve: 1,
-            request_idle_seconds: 5,
+            request_idle_seconds,
             file_idle_seconds: 5,
             write_idle_seconds: 5,
         },

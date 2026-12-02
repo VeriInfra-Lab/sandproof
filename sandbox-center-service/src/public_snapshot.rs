@@ -7,7 +7,7 @@ use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, Sandbox};
 use sandproof_protocol::{
     ResourceId, SandboxId, TenantId,
-    checkpoint::{TargetExecution, TargetId},
+    checkpoint::{TargetExecution, TargetId, restore::RestoreRouteIdentity},
     lifecycle::LifecycleAccessIdentity,
 };
 
@@ -15,6 +15,7 @@ use sandproof_protocol::{
 pub struct PublicSnapshot {
     pub state: CenterState,
     pub checkpoint_fences: Vec<(TenantId, TargetExecution)>,
+    pub restored_routes: Vec<RestoreRouteIdentity>,
     pub hidden_sandboxes: Vec<SandboxId>,
     pub branch_routes:
         Vec<sandproof_controller_service::application::branching::BranchAccessSelector>,
@@ -23,6 +24,15 @@ pub struct PublicSnapshot {
     pub templates: Vec<PublicTemplate>,
 }
 impl PublicSnapshot {
+    pub(crate) fn restored_fenced(&self, route: &RestoreRouteIdentity) -> bool {
+        self.checkpoint_fences.iter().any(|(owner, source)| {
+            *owner == route.operation.owner
+                && source.session == route.execution.session
+                && source.incarnation == route.execution.incarnation
+                && source.target == route.execution.target
+                && source.generation >= route.execution.generation
+        })
+    }
     pub(crate) fn checkpoint_fenced(
         &self,
         identity: &LifecycleAccessIdentity,

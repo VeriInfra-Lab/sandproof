@@ -1,8 +1,10 @@
 //! Only definite helper-gate contention before relay launch permits a retry.
 #[cfg(test)]
 use super::DataAccessPort;
+use super::pre_dispatch::{Completion, Decision, decide};
 use super::{
-    DataAuthorization, DataKind, PortError, RequestLease, TrackedRelayChild, drain, until_revoked,
+    DataAuthorization, DataKind, HostBranchAuthorizationError, HostBranchObservation, PortError,
+    RequestLease, TrackedRelayChild, drain, until_revoked,
 };
 use axum::http::StatusCode;
 use std::{sync::Arc, time::Duration};
@@ -43,33 +45,69 @@ impl GateWait {
 }
 
 type Grant<P> = (P, Option<String>);
+pub(super) type Authorization<P> = Result<Grant<P>, HostBranchAuthorizationError>;
 
 pub(super) async fn authorize_data<P, F>(
     lease: &Arc<RequestLease>,
     kind: DataKind,
     authorize: &Arc<F>,
     wait: &mut GateWait,
+    initial: bool,
 ) -> Result<Grant<P>, StatusCode>
 where
     P: DataAuthorization,
-    F: Fn(DataKind) -> Result<Grant<P>, PortError> + Send + Sync + 'static,
+    F: Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
+        + Send
+        + Sync
+        + 'static,
 {
+    use HostBranchAuthorizationError::{Application, ObservationPending};
+
+    let mut pending = None;
     loop {
         let authorize = Arc::clone(authorize);
         let lease = Arc::clone(lease);
-        let result = tokio::task::spawn_blocking(move || {
+        let original = pending.clone();
+        let check = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            authorize(kind)
-        })
-        .await;
-        let error = match result {
-            Ok(Ok(grant)) if !wait.expired() => return Ok(grant),
-            Ok(Ok(_)) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            Ok(Err(PortError::NotFound | PortError::Invalid)) => {
+            authorize(kind, original.as_ref())
+        });
+        // Only the new observation wait adds a deadline to blocking
+        // authorization itself. An abandoned check still owns the admission
+        // lease until it exits and cannot dispatch anything.
+        let result = match wait.deadline.filter(|_| pending.is_some()) {
+            Some(deadline) => tokio::time::timeout_at(deadline, check)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            None => check.await,
+        };
+        let (completion, same_observation) = match result {
+            Ok(Ok(grant)) => (Completion::Granted(grant), false),
+            Ok(Err(Application(error))) => (Completion::Application(error), false),
+            Ok(Err(ObservationPending(observation))) => {
+                let same = pending
+                    .as_ref()
+                    .is_none_or(|original| Arc::ptr_eq(original, &observation));
+                (Completion::ObservationPending(observation), same)
+            }
+            Err(_) => (Completion::JoinFailed, false),
+        };
+        let error = match decide(completion, initial, wait.expired(), same_observation) {
+            Decision::Grant(grant) => return Ok(grant),
+            Decision::RejectLate => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Decision::Application(PortError::NotFound | PortError::Invalid) => {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-            Ok(Err(error)) => error,
-            Err(_) => {
+            Decision::Application(error) => error,
+            Decision::WaitForObservation(original) => {
+                pending = Some(original);
+                if wait.retry().await {
+                    continue;
+                }
+                PortError::Busy
+            }
+            Decision::RejectObservation => PortError::Busy,
+            Decision::JoinFailed => {
                 log(super::FaultStage::Join, PortError::Busy);
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -91,7 +129,10 @@ pub(super) async fn launch_authorized<P, F, L>(
 ) -> Result<(P, drain::RelayProcess), StatusCode>
 where
     P: DataAuthorization,
-    F: Fn(DataKind) -> Result<Grant<P>, PortError> + Send + Sync + 'static,
+    F: Fn(DataKind, Option<&Arc<HostBranchObservation>>) -> Authorization<P>
+        + Send
+        + Sync
+        + 'static,
     L: Fn(&P, bool) -> Result<TrackedRelayChild, PortError> + Send + Sync + 'static,
 {
     let destination = permit.target();
@@ -117,7 +158,7 @@ where
                 log(super::FaultStage::Relay, PortError::DataGateBusy);
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            authorize_data(lease, kind, authorize, &mut wait).await
+            authorize_data(lease, kind, authorize, &mut wait, false).await
         })
         .await
         .ok_or(StatusCode::UNAUTHORIZED)??;

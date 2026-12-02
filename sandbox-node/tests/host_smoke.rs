@@ -51,6 +51,7 @@ fn test_config() -> NodeConfig {
         enable_memory_diff: false,
         file_policy_digest: core::PolicyDigest(1),
         hot_fanout_template: None,
+        retained_hot_fanout_templates: Vec::new(),
     }
 }
 

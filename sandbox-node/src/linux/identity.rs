@@ -7,7 +7,7 @@ use super::{
 
 impl LinuxWorker {
     pub(super) fn vm_name(&self, vm: core::VmId) -> String {
-        format!("vm-{}-{}", self.config.namespace, vm.0)
+        super::super::NodeHost::checkpoint_runtime_id(&self.config.namespace, vm)
     }
 
     pub(super) fn slot_path(&self, slot: core::NetSlotId) -> PathBuf {
@@ -35,7 +35,14 @@ impl LinuxWorker {
     ) -> NodeResult<RuntimeConfig> {
         let secret = self.secret_for_vm(sandbox, vm)?;
         let observed = self.observation_config(sandbox, vm, secret.template.as_ref())?;
+        let (workcheckpoint_legacy_mmio, workcheckpoint_kernel) =
+            super::credentials::workcheckpoint_boot(
+                secret.hot_fanout.as_ref(),
+                secret.template.as_ref(),
+            )?;
         Ok(RuntimeConfig {
+            workcheckpoint_legacy_mmio,
+            workcheckpoint_kernel,
             guest_instance_id: observed.guest_instance_id,
             console_policy: observed.console_policy,
             jailer: observed.jailer,

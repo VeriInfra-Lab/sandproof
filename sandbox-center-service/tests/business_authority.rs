@@ -29,6 +29,8 @@ mod registration;
 mod reply_loss;
 #[path = "business_authority/workflow.rs"]
 mod templates;
+#[path = "../../sandbox-internal/tests/support/tls.rs"]
+mod tls;
 #[path = "../../sandbox-protocol/tests/support/lifecycle.rs"]
 mod wire;
 

@@ -2,8 +2,10 @@
 //! Values passed to host adapters are data. Only the authority can publish a
 //! result, and only an authenticated original host can supply durable evidence.
 
+mod activation;
 mod evidence;
 mod material;
+mod save_cleanup;
 pub(crate) use evidence::ReaderRelease;
 pub use evidence::{
     CandidateEvidence, CheckpointWork, ForkPlacement, ForkRouteRegistration, RestoreSourceRelease,
@@ -15,12 +17,14 @@ pub use material::{
     MaterialRetirementProgress, MaterialRetirementReceipt, MaterialRetirementStatus,
 };
 
+use crate::historical_fork::HistoricalForkPlan;
 use sandproof_center_core::{CenterState, DecisionError};
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{
         Action, Checkpoint, CheckpointId, Completion, Failure, ForkSource, OperationView, Outcome,
         Request, TargetExecution, TargetId, TargetPrecondition,
+        host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial},
     },
     internal::NodeIdentity,
     lifecycle::{ContentDigest, OperationKey, SessionId},
@@ -28,11 +32,24 @@ use sandproof_protocol::{
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
+mod restore;
+pub(crate) use restore::restore_dispatch_in;
+pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost};
+
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
 const MAX_RECORD_BYTES: usize = 96 * 1024;
 const MAX_FANOUT: usize =
     sandproof_controller_service::application::branching::MAX_HOT_FANOUT_BRANCHES as usize;
+
+// These inputs predate the material-version receipt. Their public scope is
+// always read from the original Save, independently of the current default.
+pub(super) fn legacy_workspace_scope(scope: &ResourceId) -> bool {
+    matches!(
+        scope.as_str(),
+        "workspace" | "training-workspace" | "training-workspace-v1"
+    )
+}
 
 fn matches_save_operation(checkpoint: &CheckpointId, operation: &OperationKey) -> bool {
     checkpoint.as_str()
@@ -130,6 +147,18 @@ pub struct CheckpointPlan {
     pub checkpoint_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub physical_parents: Vec<MaterialParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical: Option<HistoricalAllocation>,
+}
+
+/// The batch and its original carrier ownership reserved in the same envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalAllocation {
+    pub batch: HistoricalForkPlan,
+    pub captured: TargetExecution,
+    pub scope: ResourceId,
+    pub managed_create: Option<OperationKey>,
 }
 
 /// A trusted receiver must report committed `SQLite` facts. Unknown transport
@@ -190,6 +219,9 @@ enum Progress {
     CleaningUp {
         evidence: ContentDigest,
     },
+    SaveCleaningUp {
+        evidence: ContentDigest,
+    },
     Finished {
         disposition: HostDisposition,
         result_expires_at_ms: u64,
@@ -202,13 +234,21 @@ pub(crate) struct Record {
     plan: CheckpointPlan,
     progress: Progress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_whole_root: Option<WholeRootSaveMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adopted_whole_root: Option<WholeRootSaveMaterial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     deletion: Option<Deletion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reader_release: Option<ReaderRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_release: Option<RestoreSourceRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_executions: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<MaterialRetirementStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_activation: Option<activation::Activation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,7 +293,32 @@ pub(crate) struct CheckpointLedger {
     templates: Vec<ResourceId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owner_retention: Vec<CheckpointOwnerRetention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whole_root: Option<WholeRootRegistrations>,
     records: Vec<Record>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WholeRootRegistration {
+    revision: ResourceId,
+    material: WholeRootSaveMaterial,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WholeRootRegistrations {
+    Single(WholeRootRegistration),
+    Multiple(Vec<WholeRootRegistration>),
+}
+
+impl WholeRootRegistrations {
+    fn entries(&self) -> &[WholeRootRegistration] {
+        match self {
+            Self::Single(entry) => std::slice::from_ref(entry),
+            Self::Multiple(entries) => entries,
+        }
+    }
 }
 
 pub(crate) fn target(action: &Action) -> Option<&TargetPrecondition> {
@@ -282,6 +347,38 @@ pub(crate) fn source(action: &Action) -> Option<&CheckpointId> {
 
 impl CheckpointPlan {
     pub(super) fn valid(&self) -> bool {
+        if let Some(history) = &self.historical {
+            let plan = &history.batch;
+            let placement = plan.placement();
+            let source = plan.source();
+            if plan.operation() != &self.operation
+                || placement.execution.environment.node != self.host
+                || source.environment.template_revision != self.template_revision
+                || history.captured.session != source.original_session
+                || self.input_manifest != Some(source.material_digest)
+                || self
+                    .input_adoption
+                    .is_none_or(|digest| *digest.as_bytes() == [0; 32])
+                || plan.managed_parent() != history.managed_create.is_some()
+                || history.managed_create.as_ref().is_some_and(|create| {
+                    create == &self.operation
+                        || create.owner != self.operation.owner
+                        || create.deployment != self.operation.deployment
+                })
+                || !matches!(&self.request.action, Action::Fork {
+                    source: ForkSource::Checkpoint { checkpoint }, ..
+                } if checkpoint.as_str() == source.checkpoint.as_str())
+                || !matches!(&self.allocation, Allocation::Fork { placement: original } if
+                    original.batch == plan.batch_identity() && original.targets == placement.targets
+                        && original.branches.len() == placement.targets.len()
+                        && original.branches.iter().zip(&placement.targets).all(|(branch, target)|
+                            branch.session == placement.execution.session
+                                && branch.incarnation == placement.execution.incarnation
+                                && matches!(&branch.target, TargetId::Branch { branch } if branch == &target.sandbox)))
+            {
+                return false;
+            }
+        }
         if self.operation.deployment != self.host.deployment_id
             || self.operation.window != self.request.window
             || self.operation.sequence != self.request.sequence
@@ -433,11 +530,42 @@ impl Record {
         ))
     }
 
+    fn published_save(&self) -> Option<(Checkpoint, ContentDigest, ContentDigest)> {
+        let saved = self.saved()?;
+        self.accepts_save_material(self.adopted_whole_root)
+            .then_some(saved)
+    }
+
+    pub(crate) fn can_claim(&self) -> bool {
+        match &self.plan.allocation {
+            Allocation::Save { scope, .. } => {
+                legacy_workspace_scope(scope) || self.expected_whole_root.is_some()
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn accepts_save_material(&self, material: Option<WholeRootSaveMaterial>) -> bool {
+        match &self.plan.allocation {
+            Allocation::Save { scope, .. } if legacy_workspace_scope(scope) => material.is_none(),
+            Allocation::Save { scope, .. } if scope.as_str() == WHOLE_ROOT_SCOPE => {
+                material.is_some() && self.expected_whole_root == material
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn observe_save_material(&mut self, material: WholeRootSaveMaterial) {
+        self.adopted_whole_root = Some(material);
+    }
+
     pub(crate) fn view(&self, now_ms: u64) -> Option<OperationView> {
         let (outcome, result_expires_at_ms) = match &self.progress {
             Progress::Queued {} => (Outcome::Pending {}, None),
             Progress::Claimed {} | Progress::Decided { .. } => (Outcome::Reconciling {}, None),
-            Progress::CleaningUp { .. } => (Outcome::CleaningUp {}, None),
+            Progress::CleaningUp { .. } | Progress::SaveCleaningUp { .. } => {
+                (Outcome::CleaningUp {}, None)
+            }
             Progress::Finished {
                 disposition,
                 result_expires_at_ms,
@@ -446,11 +574,12 @@ impl Record {
                     return None;
                 }
                 let outcome = match disposition {
-                    HostDisposition::Adopted { .. } => Outcome::Ready {
-                        completion: Completion::Saved {
-                            checkpoint: self.saved()?.0,
+                    HostDisposition::Adopted { .. } => self.published_save().map_or(
+                        Outcome::Reconciling {},
+                        |(checkpoint, _, _)| Outcome::Ready {
+                            completion: Completion::Saved { checkpoint },
                         },
-                    },
+                    ),
                     HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. } => {
                         Outcome::Ready {
                             completion: match &self.plan.allocation {
@@ -518,7 +647,9 @@ impl Record {
     }
 
     fn reader_held(&self) -> bool {
-        self.plan.input_adoption.is_some() && !self.cleaned() && self.reader_release.is_none()
+        self.plan.input_adoption.is_some()
+            && (!self.cleaned() || self.restore_carrier_exited())
+            && self.reader_release.is_none()
     }
 
     pub(crate) fn work(&self) -> CheckpointWork {
@@ -530,9 +661,11 @@ impl Record {
                 Progress::Decided { candidates } => WorkPosition::Selected {
                     candidates: candidates.clone(),
                 },
-                Progress::CleaningUp { evidence } => WorkPosition::CleaningUp {
-                    evidence: *evidence,
-                },
+                Progress::CleaningUp { evidence } | Progress::SaveCleaningUp { evidence } => {
+                    WorkPosition::CleaningUp {
+                        evidence: *evidence,
+                    }
+                }
                 Progress::Finished { disposition, .. } => WorkPosition::Completed {
                     disposition: disposition.clone(),
                 },
@@ -545,7 +678,7 @@ impl Record {
     }
 
     fn valid_reader_release(&self, release: &ReaderRelease) -> bool {
-        self.activated()
+        (self.activated() || self.restore_carrier_exited())
             && self.plan.operation == release.operation
             && source(&self.plan.request.action) == Some(&release.checkpoint)
             && self.plan.input_adoption == Some(release.adoption)
@@ -611,7 +744,10 @@ impl Record {
     pub(crate) fn reconciling(&self) -> bool {
         matches!(
             self.progress,
-            Progress::Claimed {} | Progress::Decided { .. } | Progress::CleaningUp { .. }
+            Progress::Claimed {}
+                | Progress::Decided { .. }
+                | Progress::CleaningUp { .. }
+                | Progress::SaveCleaningUp { .. }
         )
     }
 
@@ -639,7 +775,7 @@ impl Record {
                 disposition: HostDisposition::Cleaned { .. },
                 ..
             } => RecoverySelection::KeepSource,
-            Progress::Finished { .. } => return None,
+            Progress::Finished { .. } | Progress::SaveCleaningUp { .. } => return None,
         })
     }
 
@@ -662,7 +798,17 @@ impl Record {
     }
 
     fn reclaimable(&self, center: &CenterState, now_ms: u64) -> bool {
+        let carrier_still_owned = self.plan.historical.as_ref().is_some_and(|history| {
+            history.managed_create.is_some()
+                && center
+                    .lifecycle_session(
+                        &self.plan.operation.owner,
+                        &history.batch.placement().execution.session,
+                    )
+                    .is_some_and(|record| !record.released())
+        });
         let finished_without_material = self.cleaned()
+            && !carrier_still_owned
             && (self.recovery_selection() != Some(RecoverySelection::TargetEnded)
                 || !target(&self.plan.request.action).is_some_and(|target| {
                     center
@@ -690,8 +836,13 @@ impl Record {
         if receipt.plan != self.plan || !self.plan.accepts(&receipt.disposition) {
             return Err(DecisionError::Conflict);
         }
+        if self.restore_activation.is_some()
+            && matches!(receipt.disposition, HostDisposition::Activated { .. })
+        {
+            return Err(DecisionError::Conflict);
+        }
         match &self.progress {
-            Progress::Queued {} => Err(DecisionError::Conflict),
+            Progress::Queued {} | Progress::SaveCleaningUp { .. } => Err(DecisionError::Conflict),
             Progress::Finished {
                 disposition: HostDisposition::Activated { candidates, .. },
                 ..
@@ -718,6 +869,7 @@ impl Record {
                 _ => Err(DecisionError::Conflict),
             },
             Progress::Decided { candidates } => match &receipt.disposition {
+                HostDisposition::CleaningUp { .. } if self.plan.historical.is_some() => Ok(false),
                 HostDisposition::Prepared {
                     candidates: original,
                 } if original == candidates => Ok(true),
@@ -775,6 +927,7 @@ impl CheckpointLedger {
             limits,
             templates,
             owner_retention,
+            whole_root: None,
             records: Vec::new(),
         };
         if !ledger.config_valid() {
@@ -783,8 +936,71 @@ impl CheckpointLedger {
         Ok(ledger)
     }
 
+    pub(crate) fn register_whole_roots(
+        &mut self,
+        registrations: Vec<(ResourceId, WholeRootSaveMaterial)>,
+    ) -> Result<(), DecisionError> {
+        let mut entries: Vec<_> = registrations
+            .into_iter()
+            .map(|(revision, material)| WholeRootRegistration { revision, material })
+            .collect();
+        entries.sort_unstable_by(|left, right| left.revision.as_str().cmp(right.revision.as_str()));
+        self.whole_root = match entries.len() {
+            0 => None,
+            1 => entries.pop().map(WholeRootRegistrations::Single),
+            _ => Some(WholeRootRegistrations::Multiple(entries)),
+        };
+        self.config_valid()
+            .then_some(())
+            .ok_or(DecisionError::Invalid)
+    }
+
+    fn whole_root_material(&self, revision: &ResourceId) -> Option<WholeRootSaveMaterial> {
+        self.whole_root
+            .as_ref()?
+            .entries()
+            .iter()
+            .find(|binding| &binding.revision == revision)
+            .map(|binding| binding.material)
+    }
+
+    pub(crate) fn append_whole_root_from(
+        &mut self,
+        expected: &Self,
+        revision: &ResourceId,
+    ) -> Result<(), DecisionError> {
+        let prior = self.whole_root.as_ref().ok_or(DecisionError::Conflict)?;
+        let material = expected
+            .whole_root_material(revision)
+            .ok_or(DecisionError::Invalid)?;
+        if self.templates.contains(revision) {
+            return Err(DecisionError::Conflict);
+        }
+        let mut registrations: Vec<_> = prior
+            .entries()
+            .iter()
+            .map(|entry| (entry.revision.clone(), entry.material))
+            .collect();
+        registrations.push((revision.clone(), material));
+        self.templates.push(revision.clone());
+        self.templates
+            .sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+        self.register_whole_roots(registrations)
+    }
+
     fn config_valid(&self) -> bool {
         self.limits.valid()
+            && self.whole_root.as_ref().is_none_or(|registration| {
+                let entries = registration.entries();
+                (matches!(registration, WholeRootRegistrations::Single(_))
+                    || (2..=32).contains(&entries.len()))
+                    && entries
+                        .windows(2)
+                        .all(|pair| pair[0].revision.as_str() < pair[1].revision.as_str())
+                    && entries.iter().all(|entry| {
+                        self.templates.contains(&entry.revision) && entry.material.valid()
+                    })
+            })
             && !self.templates.is_empty()
             && self
                 .templates
@@ -802,6 +1018,10 @@ impl CheckpointLedger {
                 .all(|pair| pair[0].owner.as_str() < pair[1].owner.as_str())
     }
 
+    pub(crate) fn supports_template(&self, revision: &ResourceId) -> bool {
+        self.templates.contains(revision)
+    }
+
     pub(crate) const fn limits(&self) -> CheckpointLimits {
         self.limits
     }
@@ -816,8 +1036,21 @@ impl CheckpointLedger {
                 &'a [ResourceId],
                 &'a [CheckpointOwnerRetention],
             ),
+            WholeRoot(
+                CheckpointLimits,
+                &'a [ResourceId],
+                &'a [CheckpointOwnerRetention],
+                &'a WholeRootRegistrations,
+            ),
         }
-        if self.owner_retention.is_empty() {
+        if let Some(whole_root) = &self.whole_root {
+            Configuration::WholeRoot(
+                self.limits,
+                &self.templates,
+                &self.owner_retention,
+                whole_root,
+            )
+        } else if self.owner_retention.is_empty() {
             Configuration::Deployment(self.limits, &self.templates)
         } else {
             Configuration::Owners(self.limits, &self.templates, &self.owner_retention)
@@ -918,7 +1151,7 @@ impl CheckpointLedger {
                     && row.retirement.is_none()
             })
             .filter_map(|row| {
-                row.saved()
+                row.published_save()
                     .map(|(saved, manifest, adoption)| (saved, manifest, adoption, &row.plan.host))
             })
             .find(|(checkpoint, _, _, _)| {
@@ -941,7 +1174,7 @@ impl CheckpointLedger {
                     && row.deletion.is_none()
                     && row.retirement.is_none()
             })
-            .filter_map(Record::saved)
+            .filter_map(Record::published_save)
             .map(|(saved, _, _)| saved)
             .filter(|saved| {
                 now_ms < saved.checkpoint_expires_at_ms
@@ -967,6 +1200,58 @@ impl CheckpointLedger {
             })
             .map(|row| row.plan.operation.clone())
             .collect()
+    }
+
+    pub(crate) fn unfinished_historical_keys(&self) -> Vec<OperationKey> {
+        self.records
+            .iter()
+            .filter(|row| !row.settled() && row.plan.historical.is_some())
+            .map(|row| row.plan.operation.clone())
+            .collect()
+    }
+
+    pub(crate) fn unfinished_save_keys(&self) -> Vec<OperationKey> {
+        self.records
+            .iter()
+            .filter(|row| !row.settled() && matches!(row.plan.allocation, Allocation::Save { .. }))
+            .map(|row| row.plan.operation.clone())
+            .collect()
+    }
+
+    pub(crate) fn pending_restore_preparations(&self) -> Vec<(OperationKey, NodeIdentity)> {
+        self.records
+            .iter()
+            .filter(|row| {
+                !row.settled()
+                    && matches!(
+                        row.recovery_selection(),
+                        Some(
+                            RecoverySelection::Undecided
+                                | RecoverySelection::UseReplacement
+                                | RecoverySelection::KeepSource
+                        )
+                    )
+            })
+            .map(|row| (row.plan.operation.clone(), row.plan.host.clone()))
+            .collect()
+    }
+
+    pub(crate) fn pins_save_source(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        now_ms: u64,
+    ) -> bool {
+        self.records.iter().any(|row| {
+            row.reconciling()
+                && row.plan.operation.owner == *owner
+                && row
+                    .plan
+                    .checkpoint_expires_at_ms
+                    .is_some_and(|at| now_ms < at)
+                && matches!(&row.plan.request.action, Action::Checkpoint { expected, .. }
+                    if expected.execution.session == *session)
+        })
     }
 
     pub(crate) fn find_checkpoint_reader(&self, owner: &TenantId, id: &CheckpointId) -> bool {
@@ -997,6 +1282,58 @@ impl CheckpointLedger {
             .unwrap_or(1)
     }
 
+    pub(crate) fn retains_historical_batch(&self, operation: &OperationKey) -> bool {
+        self.find(operation)
+            .is_some_and(|row| row.plan.historical.is_some() && !row.settled())
+    }
+
+    pub(crate) fn shares_historical_batch(
+        &self,
+        batch: &crate::branch_batch::BranchBatchRecord,
+    ) -> bool {
+        let (operation, identity, targets) = batch.recorded_plan();
+        self.find(operation).is_some_and(|record| {
+            record.plan.historical.as_ref().is_some_and(|history| {
+                history.batch.batch_identity() == *identity
+                    && history.batch.placement().targets == targets
+            })
+        })
+    }
+
+    pub(crate) fn reconcile_historical_executions(
+        &mut self,
+        batch: &crate::branch_batch::BranchBatchRecord,
+    ) {
+        if !self.shares_historical_batch(batch) {
+            return;
+        }
+        if let Some(row) = self.find_mut(batch.recorded_plan().0)
+            && matches!(
+                &row.progress,
+                Progress::Finished {
+                    disposition: HostDisposition::ForkRouted { .. },
+                    ..
+                }
+            )
+        {
+            row.historical_executions = u16::try_from(batch.reserved()).ok();
+        }
+    }
+
+    pub(crate) fn queued_historical_plans(&self) -> impl Iterator<Item = &CheckpointPlan> {
+        self.records.iter().filter_map(|row| {
+            (matches!(row.progress, Progress::Queued {}) && row.plan.historical.is_some())
+                .then_some(&row.plan)
+        })
+    }
+
+    pub(crate) fn managed_parents(&self) -> impl Iterator<Item = &HistoricalAllocation> {
+        self.records
+            .iter()
+            .filter_map(|row| row.plan.historical.as_ref())
+            .filter(|history| history.managed_create.is_some())
+    }
+
     pub(crate) fn blocks_session(&self, owner: &TenantId, session: &SessionId) -> bool {
         self.records.iter().any(|row| {
             row.plan.operation.owner == *owner
@@ -1006,8 +1343,11 @@ impl CheckpointLedger {
                     || (row.source_retirement_pending()
                         && target(&row.plan.request.action)
                             .is_some_and(|exec| exec.execution.session == *session))
-                    || (!row.cleaned()
-                        && matches!(&row.plan.allocation, Allocation::Fork { placement }
+                    || ((if row.plan.historical.is_some() {
+                        !row.settled()
+                    } else {
+                        !row.cleaned()
+                    }) && matches!(&row.plan.allocation, Allocation::Fork { placement }
                         if placement.batch.parent == *session)))
         })
     }
@@ -1038,11 +1378,12 @@ impl CheckpointLedger {
 
     pub(crate) fn holds_branch_port(&self, parent: &SessionId, port: std::num::NonZeroU16) -> bool {
         self.records.iter().any(|row| {
-            !row.cleaned()
-                && matches!(&row.plan.allocation,
+            row.holds_restore_port(parent, port)
+                || (row.plan.historical.is_none()
+                    && !row.cleaned()
+                    && matches!(&row.plan.allocation,
                     Allocation::Fork { placement } if placement.batch.parent == *parent
-                        && placement.targets.iter().any(|endpoint| endpoint.port == port)
-                )
+                        && placement.targets.iter().any(|endpoint| endpoint.port == port)))
         })
     }
 
@@ -1060,7 +1401,7 @@ impl CheckpointLedger {
                 let additional_executions = if row.source_release.is_some() {
                     0
                 } else {
-                    additional_executions
+                    row.historical_executions.unwrap_or(additional_executions)
                 };
                 Some((
                     bytes.checked_add(additional_bytes)?,
@@ -1092,7 +1433,7 @@ impl CheckpointLedger {
         plan: CheckpointPlan,
         now_ms: u64,
     ) -> Result<(), DecisionError> {
-        if !plan.valid() || !self.templates.contains(&plan.template_revision) {
+        if !plan.valid() || !self.supports_template(&plan.template_revision) {
             return Err(DecisionError::Invalid);
         }
         if let Allocation::Save { checkpoint, .. } = &plan.allocation
@@ -1101,12 +1442,26 @@ impl CheckpointLedger {
         {
             return Err(DecisionError::Conflict);
         }
+        let expected_whole_root = match &plan.allocation {
+            Allocation::Save { scope, .. } if !legacy_workspace_scope(scope) => {
+                if scope.as_str() != WHOLE_ROOT_SCOPE || !plan.physical_parents.is_empty() {
+                    return Err(DecisionError::Conflict);
+                }
+                Some(
+                    self.whole_root_material(&plan.template_revision)
+                        .ok_or(DecisionError::Conflict)?,
+                )
+            }
+            _ => None,
+        };
         self.records.retain(|row| !row.reclaimable(center, now_ms));
         if self.records.len() >= usize::from(self.limits.max_operations) || !self.has_room(&plan) {
             return Err(DecisionError::Capacity);
         }
         if self.records.iter().any(|row| {
             conflicting_records(&row.plan, &plan)
+                || matches!(&plan.allocation, Allocation::Fork { placement } if placement.targets.iter()
+                    .any(|endpoint| row.holds_restore_port(&placement.batch.parent, endpoint.port)))
                 || (!row.settled()
                     && row.plan.operation.owner == plan.operation.owner
                     && target(&row.plan.request.action)
@@ -1118,10 +1473,14 @@ impl CheckpointLedger {
         self.records.push(Record {
             plan,
             progress: Progress::Queued {},
+            expected_whole_root,
+            adopted_whole_root: None,
             deletion: None,
             reader_release: None,
             source_release: None,
+            historical_executions: None,
             retirement: None,
+            restore_activation: None,
         });
         Ok(())
     }
@@ -1136,12 +1495,30 @@ impl CheckpointLedger {
                     return false;
                 };
                 plan.valid()
-                    && self.templates.contains(&plan.template_revision)
+                    && self.supports_template(&plan.template_revision)
+                    && row.expected_whole_root.is_none_or(|material| {
+                        (self.whole_root_material(&plan.template_revision) == Some(material)) && matches!(&plan.allocation, Allocation::Save { scope, .. }
+                            if scope.as_str() == WHOLE_ROOT_SCOPE && plan.physical_parents.is_empty())
+                    })
+                    && row.adopted_whole_root.is_none_or(|material| {
+                        row.expected_whole_root == Some(material)
+                            && matches!(row.progress, Progress::Finished {
+                                disposition: HostDisposition::Adopted { .. }, ..
+                            })
+                    })
                     && &plan.operation.deployment == center.deployment()
                     && !center.has_lifecycle_key(&plan.operation)
                     && row.reader_release.as_ref().is_none_or(|release| row.valid_reader_release(release))
                     && row.source_release.as_ref().is_none_or(|release| row.valid_source_release(release))
                     && row.valid_retirement()
+                    && row.valid_restore_activation()
+                    && row.historical_executions.is_none_or(|count| {
+                        plan.historical.is_some()
+                            && count <= plan.charges().1
+                            && matches!(&row.progress, Progress::Finished {
+                                disposition: HostDisposition::ForkRouted { .. }, ..
+                            })
+                    })
                     && (!row.reader_held() || self.records[..index].iter().any(|parent| {
                         parent.plan.host == plan.host && parent.plan.operation.owner == plan.operation.owner
                             && parent.retirement.is_none()
@@ -1198,6 +1575,9 @@ impl CheckpointLedger {
                         }
                         Progress::Decided { candidates } => matches_candidates(&plan.allocation, candidates),
                         Progress::CleaningUp { evidence } => nonzero(*evidence),
+                        Progress::SaveCleaningUp { evidence } => {
+                            matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
+                        }
                         _ => true,
                     }
                     && serde_json::to_vec(row).is_ok_and(|value| value.len() <= MAX_RECORD_BYTES)
@@ -1218,11 +1598,16 @@ fn conflicting_records(left: &CheckpointPlan, right: &CheckpointPlan) -> bool {
                 a == b
             }
             (Allocation::Fork { placement: a }, Allocation::Fork { placement: b }) => {
+                // Historical pairs already use the original BranchBatchLedger to
+                // fence each live port and allow reuse after its exact release.
+                let compare_ports = left.historical.is_none() || right.historical.is_none();
                 a.batch.batch == b.batch.batch
                     || a.targets.iter().any(|x| {
                         b.targets.iter().any(|y| {
                             x.sandbox == y.sandbox
-                                || (a.batch.parent == b.batch.parent && x.port == y.port)
+                                || (compare_ports
+                                    && a.batch.parent == b.batch.parent
+                                    && x.port == y.port)
                         })
                     })
             }

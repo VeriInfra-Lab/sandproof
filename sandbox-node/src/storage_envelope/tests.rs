@@ -40,6 +40,7 @@ fn config() -> NodeConfig {
         enable_memory_diff: false,
         file_policy_digest: PolicyDigest(1),
         hot_fanout_template: None,
+        retained_hot_fanout_templates: Vec::new(),
     }
 }
 
@@ -248,6 +249,7 @@ fn admitted_options_bound_secret_startup_and_request_payloads() {
         env_vars: options.env_vars.clone(),
         template: options.template.clone(),
         hot_fanout: None,
+        workspace: None,
     };
     let startup = crate::startup::StartupRecord {
         sandbox: u64::MAX,

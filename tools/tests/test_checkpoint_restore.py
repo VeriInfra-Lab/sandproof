@@ -1,0 +1,369 @@
+"""Original guest restore phases with real pidfds and controlled registrations."""
+
+from contextlib import ExitStack
+from dataclasses import asdict
+import hashlib
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, PreparationToolFailed, Target
+from tools.hot_fanout.checkpoint_linux import Process, _state, _wait
+from tools.hot_fanout.checkpoint_restore import LinuxRestoreEffects, RestoreGuest, _signal_exact
+
+
+_WORKER = """
+import sys
+with open(sys.argv[1], 'rb') as data:
+    value = int(sys.argv[2])
+    data.seek(value)
+    print('ready', flush=True)
+    for command in sys.stdin:
+        value += 1
+        data.read(1)
+        print(f'{value}:{data.tell()}', flush=True)
+"""
+
+
+class KernelWitnesses(LinuxRestoreEffects):
+    """Substitute protected discovery, while effects and observations use Linux."""
+
+    def __init__(self, source, candidate, directory):
+        self.source = source
+        self.source_lookup = lambda _: SimpleNamespace(worker=source)
+        self.candidate = candidate
+        info = directory.stat()
+        self.identity = {
+            "cgroup": {"device": info.st_dev, "inode": info.st_ino},
+            "workspace": {"device": info.st_dev, "inode": info.st_ino},
+        }
+        self.signals = []
+
+    def source_binding(self, target, worker):
+        if worker != self.source:
+            raise ValueError("wrong original worker")
+        return None, self.identity
+
+    def source_state(self, target, worker, identity):
+        self.source_binding(target, worker)
+        if identity != self.identity:
+            return None
+        return _state(worker.pid) if worker.current() else "exited"
+
+    def candidate_state(self, plan, receipt):
+        if self.candidate is None or receipt["process"] != asdict(self.candidate):
+            return None
+        return _state(self.candidate.pid) if self.candidate.current() else None
+
+    def source_signal(self, target, worker, identity, event, allowed):
+        super().source_signal(target, worker, identity, event, allowed)
+        self.signals.append((worker, event))
+
+    def candidate_signal(self, plan, receipt):
+        super().candidate_signal(plan, receipt)
+        self.signals.append((self.candidate, signal.SIGCONT))
+
+
+class PreparedBackend:
+    def __init__(self, effects, prepared):
+        self.effects = effects
+        self.prepared = prepared
+
+    def observe(self, plan):
+        if self.prepared and self.effects.candidate_state(plan, self.prepared) == "T":
+            return self.prepared
+        return None
+
+    def discard(self, plan):
+        return self.effects.candidate is None
+
+
+class CheckpointRestoreTest(unittest.TestCase):
+    def setUp(self):
+        if sys.platform != "linux" or not hasattr(os, "pidfd_open"):
+            self.skipTest("requires the Linux pidfd API")
+        self.resources = ExitStack()
+        self.addCleanup(self.resources.close)
+        self.root = Path(self.resources.enter_context(tempfile.TemporaryDirectory()))
+        self.source = self.worker(20)
+        self.source_target = Target("session", "session", "session", 4)
+        self.plan = Plan("prepare", "restore", "runtime", 2, "save-b",
+                         Target("session", "session", "session", 5),
+                         "workspace", 1024, "candidate", "a" * 64)
+        self.effects = KernelWitnesses(Process.read(self.source.pid), None, self.root)
+        self.prepared = None
+        self.open_owner()
+
+    def worker(self, value):
+        marker = self.root / f"worker-{value}"
+        marker.write_bytes(b"x" * 80)
+        worker = subprocess.Popen(
+            [sys.executable, "-I", "-c", _WORKER, str(marker), str(value)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+        def stop():
+            if worker.poll() is None:
+                worker.kill()
+            worker.communicate(timeout=3)
+
+        self.resources.callback(stop)
+        self.assertEqual(self.read(worker), "ready")
+        return worker
+
+    @staticmethod
+    def read(worker):
+        ready = select.poll()
+        ready.register(worker.stdout, select.POLLIN)
+        if not ready.poll(3000):
+            raise TimeoutError("worker response unavailable")
+        return worker.stdout.readline().strip()
+
+    def advance(self, worker):
+        worker.stdin.write("advance\n")
+        worker.stdin.flush()
+        return self.read(worker)
+
+    def open_owner(self):
+        if hasattr(self, "owner"):
+            self.owner.close()
+        backend = PreparedBackend(self.effects, self.prepared)
+        self.owner = self.resources.enter_context(
+            CheckpointGuest(self.root / "journal", "runtime", 2, backend, max_plans=8)
+        )
+        self.restore = RestoreGuest(self.owner, lambda _: None, lambda _: None)
+        self.restore.effects = self.effects
+
+    def request(self, operation, **extra):
+        return self.restore.dispatch({
+            "operation": "checkpoint_" + operation, "version": 1, "plan": self.plan.wire(),
+            "source": asdict(self.source_target), "process": asdict(self.effects.source), **extra,
+        })
+
+    def discard(self):
+        return self.restore.dispatch({"operation": "checkpoint_discard", "version": 1,
+                                      "plan": self.plan.wire()})
+
+    def prepare(self):
+        child = self.worker(12)
+        self.effects.candidate = Process.read(child.pid)
+        _signal_exact(self.effects.candidate, signal.SIGSTOP, lambda: True)
+        _wait(lambda: _state(child.pid) == "T")
+        # The original candidate backend normally records this after real CRIU
+        # restoration. Only preparation and protected discovery are controlled.
+        self.prepared = {"process": asdict(self.effects.candidate)}
+        self.owner.backend.prepared = self.prepared
+        self.owner._write(self.owner.state / "restore.json", {"plan": self.plan.wire(), "phase": "started"})
+        return child
+
+    def test_lost_freeze_receipt_reopens_original_c_and_preserves_fd_offset(self):
+        real_store = self.restore._store
+
+        def fail_terminal(plan, row):
+            if row["phase"] == "source_frozen":
+                raise OSError("lost final freeze receipt")
+            real_store(plan, row)
+
+        with patch.object(self.restore, "_store", side_effect=fail_terminal):
+            self.assertEqual(self.request("freeze_source")["status"], "unknown")
+        self.assertEqual(_state(self.source.pid), "T")
+        self.open_owner()
+        self.assertEqual(self.request("restore_observe")["status"], "source_frozen")
+        with self.assertRaises(ValueError):
+            self.request("continue_source")
+        self.assertEqual(self.discard()["status"], "discarded")
+        self.assertEqual(self.request("continue_source")["status"], "source_continuing")
+        self.assertEqual(self.advance(self.source), "21:21")
+        self.assertTrue(self.effects.source.current())
+        self.assertEqual([event for _, event in self.effects.signals], [signal.SIGSTOP, signal.SIGCONT])
+
+    def test_private_b_activation_and_old_writer_exit_are_real_and_replayed(self):
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        child = self.prepare()
+        active = self.request("activate_candidate", prepared=self.prepared)
+        self.assertEqual(active["status"], "candidate_active")
+        self.assertEqual(active["receipt"]["prepared"], self.prepared)
+        self.open_owner()
+        self.assertEqual(self.request("restore_observe")["status"], "candidate_active")
+        with self.assertRaises(ValueError):
+            self.discard()
+        with self.assertRaises(ValueError):
+            self.request("continue_source")
+        self.assertEqual(_state(self.source.pid), "T")
+        self.assertEqual(self.advance(child), "13:13")
+        self.assertEqual(self.request("retire_source")["status"], "source_exited")
+        self.assertEqual(self.source.wait(timeout=3), -signal.SIGKILL)
+        self.open_owner()
+        self.assertEqual(self.request("restore_observe")["status"], "source_exited")
+        self.assertEqual(self.request("retire_source")["status"], "source_exited")
+        self.assertEqual(self.advance(child), "14:14")
+        self.assertEqual([event for _, event in self.effects.signals],
+                         [signal.SIGSTOP, signal.SIGCONT, signal.SIGKILL])
+
+    def test_source_probe_uses_registered_process_and_rejects_changed_runtime(self):
+        request = {
+            "operation": "checkpoint_restore_probe_source", "version": 1,
+            "plan": self.plan.wire(), "source": asdict(self.source_target),
+        }
+        reply = self.restore.dispatch(request)
+        self.assertEqual(reply["status"], "source_observed")
+        self.assertEqual(reply["process"], asdict(Process.read(self.source.pid)))
+        self.assertEqual(self.effects.signals, [])
+        request["plan"]["generation"] += 1
+        with self.assertRaises(ValueError):
+            self.restore.dispatch(request)
+
+    def test_observe_does_not_dispatch_and_stale_process_is_not_signaled(self):
+        self.assertEqual(self.request("restore_observe")["status"], "unknown")
+        stale = Process(self.source.pid, self.effects.source.start_ticks + 1,
+                        self.effects.source.pid_namespace)
+        with self.assertRaises(ProcessLookupError):
+            _signal_exact(stale, signal.SIGSTOP, lambda: True)
+        self.assertEqual(self.advance(self.source), "21:21")
+        self.assertEqual(self.effects.signals, [])
+
+    def test_discard_fences_activation_even_while_discard_is_unknown(self):
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        child = self.prepare()
+        with patch.object(self.owner.backend, "discard", wraps=self.owner.backend.discard) as clean:
+            self.assertEqual(self.discard()["status"], "unknown")
+            read = {"operation": "checkpoint_restore_observe_discarded", "version": 1,
+                    "plan": self.plan.wire()}
+            self.assertEqual(self.restore.dispatch(read)["status"], "unknown")
+            clean.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.request("activate_candidate", prepared=self.prepared)
+        self.assertEqual(_state(child.pid), "T")
+        self.assertEqual(_state(self.source.pid), "T")
+
+    def test_refused_prepare_and_lost_discard_ack_keep_original_worker_and_fd(self):
+        first = {"version": 1, "plan": self.plan.wire(), "operation": "checkpoint_prepare"}
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        self.owner._write(self.owner.state / "restore.json", {"plan": self.plan.wire(), "phase": "imported"})
+        with (patch.object(self.owner.backend, "available", return_value=False, create=True),
+              patch.object(self.owner.backend, "execute", create=True) as execute):
+            # Simulate loss after writing the guest result. The next call is Observe.
+            self.restore.dispatch(first)
+            execute.assert_not_called()
+        self.open_owner()
+        self.assertEqual(self.restore.dispatch(dict(first, operation="checkpoint_observe"))["status"], "unavailable")
+        self.assertEqual(self.request("restore_observe")["status"], "source_frozen")
+        with self.assertRaises(ValueError):
+            self.request("continue_source")
+        observe_discard = dict(first, operation="checkpoint_restore_observe_discarded")
+        self.discard()  # Lose the successful discard response.
+        with patch.object(self.owner.backend, "discard", side_effect=AssertionError("observer retried discard")):
+            self.assertEqual(self.restore.dispatch(observe_discard)["status"], "discarded")
+        self.assertEqual(_state(self.source.pid), "T")
+        self.request("continue_source")  # Lose the successful response.
+        self.assertEqual(self.request("restore_observe")["status"], "source_continuing")
+        self.assertEqual(self.restore.dispatch(observe_discard)["status"], "discarded")
+        self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP),
+                                                (self.effects.source, signal.SIGCONT)])
+        self.assertEqual(Process.read(self.source.pid), self.effects.source)
+        self.assertEqual(self.advance(self.source), "21:21")
+
+    def test_reaped_prepare_tool_failure_is_distinct_from_ambiguous_exit(self):
+        from tools.hot_fanout.checkpoint_linux import ToolExitUnknown
+
+        def reply(operation):
+            return self.restore.dispatch({"version": 1, "plan": self.plan.wire(), "operation": operation})
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        journal = self.owner.state / "restore.json"
+        for failure, status in ((ToolExitUnknown("tool group remains"), "unknown"),
+                                (PreparationToolFailed("launcher exited"), "unavailable")):
+            self.owner._write(journal, {"plan": self.plan.wire(), "phase": "imported"})
+            with (patch.object(self.owner.backend, "available", return_value=True, create=True),
+                  patch.object(self.owner.backend, "execute", side_effect=failure, create=True)):
+                self.assertEqual(reply("checkpoint_prepare")["status"], status)
+            self.assertEqual(reply("checkpoint_observe")["status"], status)
+            self.assertEqual(_state(self.source.pid), "T")
+        self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP)])
+
+    def test_ingress_stays_closed_on_observe_and_reopens_only_on_continue(self):
+        class Ingress:
+            held_now = False
+
+            def fence(self, *_):
+                self.held_now = True
+
+            def fenced(self, *_):
+                return self.held_now
+
+            def held(self, *_):
+                return self.held_now
+
+            def release_if_held(self, *_):
+                self.held_now = False
+
+        self.restore.ingress = ingress = Ingress()
+        self.assertEqual(self.request("restore_observe")["status"], "unknown")
+        self.assertFalse(ingress.held_now)
+        self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
+        self.assertTrue(ingress.held_now)
+        self.assertEqual(self.discard()["status"], "discarded")
+        signals = list(self.effects.signals)
+        self.assertEqual(self.request("restore_observe")["status"], "source_frozen")
+        self.assertEqual(self.effects.signals, signals)
+        self.assertTrue(ingress.held_now)
+        self.assertEqual(self.request("continue_source")["status"], "source_continuing")
+        self.assertFalse(ingress.held_now)
+        self.assertEqual(self.advance(self.source), "21:21")
+
+    def test_checkpoint_and_historical_selectors_share_the_original_listener(self):
+        from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest
+        from tools.hot_fanout.service import _dispatch
+
+        self.restore.owner = historical = HistoricalForkGuest(self.restore.owner, None)
+        request = {"operation": "observe", "batch_id": "legacy"}
+        with patch.object(historical, "branch_control", return_value={"status": "historical"}) as select_branch:
+            self.assertEqual(_dispatch(None, request, self.restore), {"status": "historical"})
+            select_branch.assert_called_once_with(request)
+            reply = _dispatch(None, {"operation": "checkpoint_restore_probe_source", "version": 1,
+                                    "plan": self.plan.wire(), "source": asdict(self.source_target)}, self.restore)
+            self.assertEqual(reply["status"], "source_observed")
+            select_branch.assert_called_once_with(request)
+        self.assertEqual(self.effects.signals, [])
+
+
+@unittest.skipUnless(sys.platform == "linux", "guest payload uses Linux memfd")
+class CompositionPayload(unittest.TestCase):
+    def test_archive_keeps_product_entry_and_both_checkpoint_handlers(self):
+        from zipfile import ZipFile
+        from tools.build_workspace_checkpoint_guest import _payload
+
+        with tempfile.TemporaryDirectory() as work:
+            first = Path(work) / "first"
+            second = Path(work) / "second"
+            _payload(first, entrypoint=b"# protected entry\n")
+            _payload(second, entrypoint=b"# protected entry\n")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            with ZipFile(first) as archive:
+                self.assertEqual(archive.read("__main__.py"), b"# protected entry\n")
+                for module in ("checkpoint_restore", "checkpoint_fork", "workspace_registry",
+                               "workspace_startup", "whole_vm", "service"):
+                    self.assertIn(f"tools/hot_fanout/{module}.py", archive.namelist())
+
+    def test_envd_memfd_uses_the_configured_product_digest(self):
+        from tools.hot_fanout.linux import pin_envd
+
+        image = b"isolated executable fixture"
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "envd"
+            path.write_bytes(image)
+            fd = pin_envd(path, hashlib.sha256(image).hexdigest())
+            try:
+                self.assertEqual(os.pread(fd, len(image), 0), image)
+                with self.assertRaises(OSError):
+                    os.write(fd, b"wrong")
+            finally:
+                os.close(fd)
+            with self.assertRaisesRegex(ValueError, "pinned build"):
+                pin_envd(path)

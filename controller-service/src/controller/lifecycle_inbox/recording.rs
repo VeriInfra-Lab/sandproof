@@ -18,6 +18,9 @@ use sandproof_protocol::lifecycle::{
 #[path = "branching_tests.rs"]
 mod branching_tests;
 
+#[path = "unload_guards.rs"]
+mod unload_guards;
+
 pub(super) enum RecordOutcome {
     Replay(LifecycleWorkState),
     Recorded(LifecycleWorkState),
@@ -285,9 +288,14 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
         // The original write is still tentative under the same world transaction.
         // Rejection drops the transaction before any new intent can be observed.
         match unload_branch_scope(intent) {
-            Some((binding, source)) => {
-                super::super::branching::check_parent_unload(&self.tx, binding, source)
-            }
+            Some((binding, source)) => unload_guards::branch_then_material(
+                || super::super::branching::check_parent_unload(&self.tx, binding, source),
+                || {
+                    super::super::checkpoint_material::check_parent_unload(
+                        &self.tx, binding, source,
+                    )
+                },
+            ),
             None => Ok(()),
         }
     }
