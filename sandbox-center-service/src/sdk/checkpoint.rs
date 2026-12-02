@@ -60,8 +60,7 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         request: Request,
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
-        if (matches!(&request.action, Action::Close { .. })
-            && !self.policy.allow_conditional_close)
+        if (matches!(&request.action, Action::Close { .. }) && !self.policy.allow_conditional_close)
             || (matches!(&request.action, Action::Restore { .. }) && !self.policy.allow_restore)
         {
             return self
