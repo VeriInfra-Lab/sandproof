@@ -46,7 +46,13 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
     .map_err(|_| "protected artifact service rejected")?;
     let background_candidates = prepared.candidates.clone();
     let templates = BusinessTemplates::new(authority.clone(), prepared.candidates, hosts.clone())
-        .map_err(|_| "template authority assembly rejected")?;
+        .map_err(|_| "template authority assembly rejected")?
+        .with_checkpoint_writer(
+            inputs
+                .checkpoint_save
+                .as_ref()
+                .and_then(|policy| policy.writer_revision.clone()),
+        );
     let background_templates = templates.clone();
     let observation = ObservationWork {
         authority: authority.clone(),

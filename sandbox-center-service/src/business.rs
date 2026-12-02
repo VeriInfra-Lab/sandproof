@@ -9,6 +9,7 @@
 mod authority;
 mod evidence_port;
 mod metadata;
+pub(crate) use metadata::validate_static_catalog;
 mod ports;
 mod private_builds;
 mod publication;

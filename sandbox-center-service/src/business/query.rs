@@ -39,10 +39,8 @@ impl RegistryMetadata {
         self.registrations
             .iter()
             .map(|known| {
-                self.catalog
-                    .templates
-                    .iter()
-                    .find(|binding| binding.template_id == known.template_id)
+                known
+                    .binding(&self.catalog)
                     .map(|binding| (known.revision.clone(), binding.clone()))
                     .ok_or(PortError::OutcomeUnknown)
             })
@@ -62,12 +60,7 @@ impl RegistryMetadata {
             .registrations
             .iter()
             .find(|known| &known.revision == revision)
-            .and_then(|known| {
-                self.catalog
-                    .templates
-                    .iter()
-                    .find(|binding| binding.template_id == known.template_id)
-            });
+            .and_then(|known| known.binding(&self.catalog));
         let accepted = self
             .registry
             .records()
@@ -111,7 +104,12 @@ impl RegistryMetadata {
         aliases.sort();
         aliases
     }
-    pub(super) fn resolve(&self, owner: u64, name: &str) -> Result<PublicTemplate, PortError> {
+    pub(crate) fn resolve(
+        &self,
+        owner: u64,
+        name: &str,
+        writer: Option<&ResourceId>,
+    ) -> Result<PublicTemplate, PortError> {
         if let Some(record) = self.registered(owner, name) {
             return PublicTemplate::from_binding(
                 record.value().binding.clone(),
@@ -122,20 +120,31 @@ impl RegistryMetadata {
         if name.starts_with("tpl-") {
             return Err(PortError::NotFound);
         }
-        let binding = self
-            .catalog
-            .resolve(owner, name)
-            .map_err(|_| PortError::NotFound)?;
-        let revision = &self
+        let id = self.catalog.aliases.get(name).map_or(name, String::as_str);
+        let mut candidates = self
             .registrations
             .iter()
-            .find(|registration| registration.template_id == binding.template_id)
-            .ok_or(PortError::OutcomeUnknown)?
-            .revision;
-        if self.builder_revision() == Some(revision) {
+            .filter(|entry| entry.template_id == id);
+        let first = candidates.next().ok_or(PortError::NotFound)?;
+        let selected = if let Some(second) = candidates.next() {
+            [first, second]
+                .into_iter()
+                .chain(candidates)
+                .find(|entry| writer == Some(&entry.revision))
+                .ok_or(PortError::NotFound)?
+        } else {
+            first
+        };
+        let binding = selected
+            .binding(&self.catalog)
+            .ok_or(PortError::OutcomeUnknown)?;
+        if owner == 0
+            || binding.owner.is_some_and(|expected| expected != owner)
+            || self.builder_revision() == Some(&selected.revision)
+        {
             return Err(PortError::NotFound);
         }
-        PublicTemplate::from_binding(binding, revision.clone())
+        PublicTemplate::from_binding(binding.clone(), selected.revision.clone())
     }
     pub(crate) fn bound(
         &self,
@@ -154,12 +163,7 @@ impl RegistryMetadata {
             .registrations
             .iter()
             .find(|registration| &registration.revision == revision)
-            .and_then(|registration| {
-                self.catalog
-                    .templates
-                    .iter()
-                    .find(|binding| binding.template_id == registration.template_id)
-            });
+            .and_then(|registration| registration.binding(&self.catalog));
         let binding = registered.or(original).ok_or(PortError::NotFound)?;
         let public = PublicTemplate::from_binding(binding.clone(), revision.clone())?;
         if public.digest() != *digest {

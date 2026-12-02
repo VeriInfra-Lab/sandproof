@@ -10,6 +10,7 @@ pub struct BusinessTemplates<C: CandidatePort, E: ValidationEvidencePort> {
     pub(super) authority: SharedBusinessAuthority,
     pub(super) candidates: C,
     pub(super) evidence: E,
+    default_checkpoint_revision: Option<ResourceId>,
 }
 impl<C: CandidatePort, E: ValidationEvidencePort> BusinessTemplates<C, E> {
     /// # Errors
@@ -24,8 +25,16 @@ impl<C: CandidatePort, E: ValidationEvidencePort> BusinessTemplates<C, E> {
             authority,
             candidates,
             evidence,
+            default_checkpoint_revision: None,
         })
     }
+    /// Select the current protected writer for ambiguous static template names.
+    #[must_use]
+    pub fn with_checkpoint_writer(mut self, revision: Option<ResourceId>) -> Self {
+        self.default_checkpoint_revision = revision;
+        self
+    }
+
     pub(super) fn owner(tenant: &str) -> Result<u64, PortError> {
         crate::application::tenant_id(tenant)?
             .as_str()
@@ -42,10 +51,11 @@ impl<C: CandidatePort, E: ValidationEvidencePort> BusinessTemplates<C, E> {
 }
 impl<C: CandidatePort, E: ValidationEvidencePort> TemplateProvider for BusinessTemplates<C, E> {
     fn resolve(&self, tenant: &TenantId, name: &str) -> Result<PublicTemplate, PortError> {
-        self.authority
-            .snapshot()?
-            .metadata
-            .resolve(Self::owner(tenant.as_str())?, name)
+        self.authority.snapshot()?.metadata.resolve(
+            Self::owner(tenant.as_str())?,
+            name,
+            self.default_checkpoint_revision.as_ref(),
+        )
     }
     fn bound(&self, revision: &ResourceId, digest: &[u8; 32]) -> Result<PublicTemplate, PortError> {
         self.authority.snapshot()?.metadata.bound(revision, digest)

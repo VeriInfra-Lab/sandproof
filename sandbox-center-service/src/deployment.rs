@@ -130,6 +130,8 @@ struct CheckpointSaveFile {
     allow_conditional_close: bool,
     #[serde(default)]
     registered_whole_root: Option<RegisteredWholeRoot>,
+    #[serde(default)]
+    registered_whole_roots: Vec<RegisteredWholeRoot>,
 }
 
 #[derive(Deserialize)]
@@ -328,27 +330,17 @@ fn validate_templates(
     nodes: &[NodeFile],
     max_templates: usize,
 ) -> Result<(), AssemblyError> {
-    catalog
-        .validate()
-        .map_err(|_| AssemblyError::IncompleteTemplateRegistration)?;
-    if entries.len() != catalog.templates.len()
+    if !crate::business::validate_static_catalog(catalog)
+        || entries.len() != catalog.templates.len()
         || entries.len() > max_templates
-        || entries
-            .iter()
-            .map(|t| &t.template_id)
-            .collect::<BTreeSet<_>>()
-            .len()
-            != entries.len()
     {
         return Err(AssemblyError::IncompleteTemplateRegistration);
     }
     let templates: Vec<_> = entries
         .iter()
         .map(|t| {
-            let binding = catalog
-                .templates
-                .iter()
-                .find(|binding| binding.template_id == t.template_id)
+            let binding = t
+                .binding(catalog)
                 .ok_or(sandproof_api::PortError::Invalid)?;
             PublicTemplate::from_binding(binding.clone(), t.revision.clone())
         })
@@ -557,8 +549,13 @@ fn checkpoint_registration(
     metadata: RegistryMetadata,
     checkpoint: Option<CheckpointSaveFile>,
 ) -> Result<(RegistryMetadata, Option<crate::CheckpointSavePolicy>), AssemblyError> {
+    let duplicates = metadata.repeated_static_revisions();
     let Some(saved) = checkpoint else {
-        return Ok((metadata, None));
+        return if duplicates.is_empty() {
+            Ok((metadata, None))
+        } else {
+            Err(AssemblyError::InvalidConfiguration)
+        };
     };
     let grant = &saved.isolated_validation;
     let descriptor = metadata
@@ -598,50 +595,59 @@ fn checkpoint_registration(
         },
     );
     templates.sort_unstable_by(|lhs, rhs| lhs.as_str().cmp(rhs.as_str()));
-    let registered = match (
-        saved.scope.as_str(),
-        saved.whole_root_material,
-        saved.registered_whole_root,
-    ) {
-        (WHOLE_ROOT_SCOPE, Some(material), registered)
-            if material.template == grant.descriptor_digest =>
-        {
-            if registered
-                .as_ref()
-                .is_some_and(|entry| entry.revision != saved.revision || entry.material != material)
-            {
-                return Err(AssemblyError::InvalidConfiguration);
-            }
-            Some(RegisteredWholeRoot {
-                revision: saved.revision.clone(),
-                material,
-            })
+    let invalid = || AssemblyError::InvalidConfiguration;
+    let mut registered = saved.registered_whole_roots;
+    if let Some(single) = saved.registered_whole_root {
+        if !registered.is_empty() {
+            return Err(invalid());
         }
-        (_, None, registered) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {
-            registered
-        }
-        _ => return Err(AssemblyError::InvalidConfiguration),
-    };
-    let metadata = if let Some(registered) = registered {
-        if !metadata
-            .artifact_binding(
-                &registered.revision,
-                registered.material.template.as_bytes(),
-            )
-            .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
-        {
-            return Err(AssemblyError::InvalidConfiguration);
-        }
-        metadata.with_registered_checkpoint_versions(
-            saved.limits,
-            templates,
-            registered.revision,
-            registered.material,
-        )
-    } else {
-        metadata.with_checkpoints(saved.limits, templates)
+        registered.push(single);
     }
-    .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    match (saved.scope.as_str(), saved.whole_root_material) {
+        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == grant.descriptor_digest => {
+            if registered.is_empty() {
+                registered.push(RegisteredWholeRoot {
+                    revision: saved.revision.clone(),
+                    material,
+                });
+            } else if !registered
+                .iter()
+                .any(|entry| entry.revision == saved.revision && entry.material == material)
+            {
+                return Err(invalid());
+            }
+        }
+        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {}
+        _ => return Err(invalid()),
+    }
+    // Repeated public IDs are reserved for one isolated whole-root family.
+    if !duplicates.is_empty()
+        && (saved.scope.as_str() != WHOLE_ROOT_SCOPE
+            || !duplicates
+                .iter()
+                .any(|(revision, _)| revision == &saved.revision)
+            || duplicates.iter().any(|(revision, template_id)| {
+                template_id != &descriptor.template_id
+                    || !registered.iter().any(|entry| &entry.revision == revision)
+            }))
+    {
+        return Err(invalid());
+    }
+    let registrations = registered
+        .into_iter()
+        .map(|entry| {
+            if !metadata
+                .artifact_binding(&entry.revision, entry.material.template.as_bytes())
+                .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
+            {
+                return Err(invalid());
+            }
+            Ok((entry.revision, entry.material))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let metadata = metadata
+        .with_registered_checkpoint_versions(saved.limits, templates, registrations)
+        .map_err(|_| invalid())?;
     Ok((
         metadata,
         Some(crate::CheckpointSavePolicy {

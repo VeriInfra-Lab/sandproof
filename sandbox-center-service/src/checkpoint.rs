@@ -294,7 +294,7 @@ pub(crate) struct CheckpointLedger {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owner_retention: Vec<CheckpointOwnerRetention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    whole_root: Option<WholeRootRegistration>,
+    whole_root: Option<WholeRootRegistrations>,
     records: Vec<Record>,
 }
 
@@ -303,6 +303,22 @@ pub(crate) struct CheckpointLedger {
 struct WholeRootRegistration {
     revision: ResourceId,
     material: WholeRootSaveMaterial,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WholeRootRegistrations {
+    Single(WholeRootRegistration),
+    Multiple(Vec<WholeRootRegistration>),
+}
+
+impl WholeRootRegistrations {
+    fn entries(&self) -> &[WholeRootRegistration] {
+        match self {
+            Self::Single(entry) => std::slice::from_ref(entry),
+            Self::Multiple(entries) => entries,
+        }
+    }
 }
 
 pub(crate) fn target(action: &Action) -> Option<&TargetPrecondition> {
@@ -920,18 +936,46 @@ impl CheckpointLedger {
         Ok(ledger)
     }
 
-    pub(crate) fn register_whole_root(
+    pub(crate) fn register_whole_roots(
         &mut self,
-        revision: ResourceId,
-        material: WholeRootSaveMaterial,
-    ) {
-        self.whole_root = Some(WholeRootRegistration { revision, material });
+        registrations: Vec<(ResourceId, WholeRootSaveMaterial)>,
+    ) -> Result<(), DecisionError> {
+        let mut entries: Vec<_> = registrations
+            .into_iter()
+            .map(|(revision, material)| WholeRootRegistration { revision, material })
+            .collect();
+        entries.sort_unstable_by(|left, right| left.revision.as_str().cmp(right.revision.as_str()));
+        self.whole_root = match entries.len() {
+            0 => None,
+            1 => entries.pop().map(WholeRootRegistrations::Single),
+            _ => Some(WholeRootRegistrations::Multiple(entries)),
+        };
+        self.config_valid()
+            .then_some(())
+            .ok_or(DecisionError::Invalid)
+    }
+
+    fn whole_root_material(&self, revision: &ResourceId) -> Option<WholeRootSaveMaterial> {
+        self.whole_root
+            .as_ref()?
+            .entries()
+            .iter()
+            .find(|binding| &binding.revision == revision)
+            .map(|binding| binding.material)
     }
 
     fn config_valid(&self) -> bool {
         self.limits.valid()
             && self.whole_root.as_ref().is_none_or(|registration| {
-                self.templates.contains(&registration.revision) && registration.material.valid()
+                let entries = registration.entries();
+                (matches!(registration, WholeRootRegistrations::Single(_))
+                    || (2..=32).contains(&entries.len()))
+                    && entries
+                        .windows(2)
+                        .all(|pair| pair[0].revision.as_str() < pair[1].revision.as_str())
+                    && entries.iter().all(|entry| {
+                        self.templates.contains(&entry.revision) && entry.material.valid()
+                    })
             })
             && !self.templates.is_empty()
             && self
@@ -972,7 +1016,7 @@ impl CheckpointLedger {
                 CheckpointLimits,
                 &'a [ResourceId],
                 &'a [CheckpointOwnerRetention],
-                &'a WholeRootRegistration,
+                &'a WholeRootRegistrations,
             ),
         }
         if let Some(whole_root) = &self.whole_root {
@@ -1380,11 +1424,8 @@ impl CheckpointLedger {
                     return Err(DecisionError::Conflict);
                 }
                 Some(
-                    self.whole_root
-                        .as_ref()
-                        .filter(|binding| binding.revision == plan.template_revision)
-                        .ok_or(DecisionError::Conflict)?
-                        .material,
+                    self.whole_root_material(&plan.template_revision)
+                        .ok_or(DecisionError::Conflict)?,
                 )
             }
             _ => None,
@@ -1432,9 +1473,7 @@ impl CheckpointLedger {
                 plan.valid()
                     && self.supports_template(&plan.template_revision)
                     && row.expected_whole_root.is_none_or(|material| {
-                        self.whole_root.as_ref().is_some_and(|binding| {
-                            binding.revision == plan.template_revision && binding.material == material
-                        }) && matches!(&plan.allocation, Allocation::Save { scope, .. }
+                        (self.whole_root_material(&plan.template_revision) == Some(material)) && matches!(&plan.allocation, Allocation::Save { scope, .. }
                             if scope.as_str() == WHOLE_ROOT_SCOPE && plan.physical_parents.is_empty())
                     })
                     && row.adopted_whole_root.is_none_or(|material| {
