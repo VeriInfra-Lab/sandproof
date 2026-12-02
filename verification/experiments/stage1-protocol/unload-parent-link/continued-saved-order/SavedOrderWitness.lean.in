@@ -1,0 +1,39 @@
+import SavedOrderProof
+
+open Aeneas Aeneas.Std SandproofJointRow
+namespace SandboxModel.Stage1Protocol.SavedOrder.Witness
+open RecoveredRowValidation
+
+/-- In this decoded example only the plan lookup and the stored handoff field are needed. -/
+local instance types : Representations := by constructor <;> exact Unit
+
+-- Supply the unused fields of the generated structures with values of their declared types.
+local macro "fillFields" : tactic =>
+  `(tactic| repeat' first | exact () | exact none | exact default | constructor)
+
+private def seed : Row := by
+  repeat' first | exact .Destroy | exact () | exact none | exact default | constructor
+private def captured : Capture := by fillFields
+def record : Row := destroyRow seed captured
+private def hand : Handoff := by fillFields
+private def planFields : Plan := by fillFields
+private def retained : Plan :=
+  { planFields with key := rowKey record captured, capture := some {hand with original_continuation := none} }
+
+private abbrev unreached : Calls := by constructor <;> intros <;> exact .fail .panic
+local instance calls : Calls := { unreached with
+  sandbox_controller_core_model_World_operation_plan := fun _ _ => .ok (some retained)
+  sandbox_controller_core_capture_CaptureHandoff_impl_original_continuation := fun h => .ok h.original_continuation }
+
+/-- The same two parents, without assuming a validation result or a missing-saved premise. -/
+theorem counterexample :
+    validate record () = .ok (.Err .CorruptStore) ∧
+    work record () = .ok (.Ok none) ∧ early record () = .ok (.Err .CorruptStore) ∧ ¬ Contract early := by
+  have absent : Missing retained := Or.inr ⟨_, rfl, rfl⟩
+  have invalid := original_validator seed captured ()
+  have pair := first_results record captured () retained rfl rfl absent invalid
+  exact ⟨invalid, pair.1, pair.2, rejects seed captured () retained rfl absent⟩
+
+end SandboxModel.Stage1Protocol.SavedOrder.Witness
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.Witness.counterexample
