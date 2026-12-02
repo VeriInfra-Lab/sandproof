@@ -14,7 +14,7 @@ from threading import Lock
 
 from .checkpoint import CaptureFailure
 from .control import private_directory, sync_directory
-from .linux import OVERLAY_PATH, _decode
+from .linux import OVERLAY_PATH, WHOLE_ROOT_SCOPE, _decode
 
 MAX_FILES = 32
 MAX_HOST_PLAN_BYTES = 32_768
@@ -31,14 +31,18 @@ def _record(index, length, digest):
             "bytes": length, "sha256": list(digest)}
 
 
+def _digest_bytes(value):
+    return (type(value) is list and len(value) == 32
+            and all(type(byte) is int and 0 <= byte <= 255 for byte in value))
+
+
 def _size(records, budget):
     if type(records) is not list or not 2 <= len(records) <= MAX_FILES:
         raise ValueError("material requires a process volume and ordered file layers")
     used = 0
     for index, row in enumerate(records):
         digest = row.get("sha256") if type(row) is dict else None
-        if (type(digest) is not list or len(digest) != 32
-                or any(type(value) is not int or not 0 <= value <= 255 for value in digest)):
+        if not _digest_bytes(digest):
             raise ValueError("invalid material digest")
         length = row.get("bytes")
         if (type(length) is not int or length <= 0
@@ -147,10 +151,21 @@ def capture_failure_manifest(plan, raw, digest):
             or hashlib.sha256(encoded).hexdigest() != digest):
         raise ValueError("failed capture manifest digest mismatch")
     manifest = _decode(encoded)
-    if type(manifest) is not dict or manifest.keys() != {
-            "operation", "accepted_request", "checkpoint", "source", "template_revision", "template",
-            "scope", "tool", "logical_parent", "physical_parents", "files"}:
+    fields = {"operation", "accepted_request", "checkpoint", "source", "template_revision",
+              "template", "scope", "tool", "logical_parent", "physical_parents", "files"}
+    if plan.scope == WHOLE_ROOT_SCOPE:
+        fields.add("whole_root_material")
+    if type(manifest) is not dict or manifest.keys() != fields:
         raise ValueError("invalid complete host capture manifest")
+    if plan.scope == WHOLE_ROOT_SCOPE:
+        material = manifest["whole_root_material"]
+        if (type(material) is not dict
+                or material.keys() != {"template", "base", "tool", "writer_runtime", "mount_rules", "capture_policy"}
+                or not all(_digest_bytes(value) and any(value) for value in material.values())
+                or not _same_json(material["template"], manifest["template"])
+                or not _same_json(material["tool"], manifest["tool"])
+                or type(manifest["files"]) is not list or len(manifest["files"]) != 2):
+            raise ValueError("invalid captured whole-root material version")
     try:
         operation = manifest["operation"]
         if type(operation) is not dict or operation.keys() != {"deployment", "owner", "window", "sequence"}:

@@ -21,6 +21,7 @@ from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout import checkpoint_candidate, checkpoint_linux as linux
 from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
+from tools.hot_fanout.linux import WHOLE_ROOT_SCOPE
 from tools.hot_fanout.service import _read_frame, _reply, _write_frame, import_trailer
 from tools.hot_fanout.whole_vm import WholeVmGuest
 from tools.tests.test_checkpoint_guest import SAMPLES
@@ -217,10 +218,18 @@ class MaterialTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
     def test_failed_save_cleanup_is_bound_to_full_manifest_and_original_running_source(self):
+        self.check_failed_save_cleanup(whole_root=False)
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
+    def test_whole_root_failed_save_cleanup_preserves_the_original_material_version(self):
+        self.check_failed_save_cleanup(whole_root=True)
+
+    def check_failed_save_cleanup(self, *, whole_root):
         operation = dict(OP, owner="1")
         name = "cp-1-0000000000000001-0000000000000002"
-        plan = Plan.parse(dict(self.capture.wire(), operation_id=name, checkpoint_id=name))
-        record = self.materials.capture(plan, BLOBS)
+        scope = WHOLE_ROOT_SCOPE if whole_root else self.capture.scope
+        plan = Plan.parse(dict(self.capture.wire(), operation_id=name, checkpoint_id=name, scope=scope))
+        record = self.materials.capture(plan, BLOBS[:2] if whole_root else BLOBS)
         worker = linux.Process.read(os.getpid())
         source = linux.Source(worker, worker, self.root, self.root, (), self.root)
         approved = Mock(return_value=False)
@@ -251,6 +260,13 @@ class MaterialTests(unittest.TestCase):
                     "template_revision": "original", "template": [0] * 32, "scope": plan.scope,
                     "tool": [1] * 32, "logical_parent": None, "physical_parents": [], "files": record}
 
+        if whole_root:
+            manifest["template"] = [2] * 32
+            manifest["whole_root_material"] = {
+                "template": manifest["template"], "base": [3] * 32, "tool": manifest["tool"],
+                "writer_runtime": [4] * 32, "mount_rules": [5] * 32, "capture_policy": [6] * 32,
+            }
+
         def cleanup_request(data):
             raw = json.dumps(data, separators=(",", ":"))
             return {"operation": "checkpoint_capture_failure_cleanup", "version": 1, "plan": plan.wire(),
@@ -272,7 +288,7 @@ class MaterialTests(unittest.TestCase):
         cleanup = cleanup_request(manifest)
         observe = dict(cleanup, operation="checkpoint_capture_failure_observe")
         journal = self.root / "journal"
-        with (CheckpointGuest(journal, plan.runtime_id, plan.generation, backend, max_plans=8) as owner,
+        with (CheckpointGuest(journal, plan.runtime_id, plan.generation, backend, max_plans=8, scope=scope) as owner,
               patch.object(linux, "source_matches", return_value=True),
               patch.object(linux, "_state", return_value="S"),
               patch.object(linux.signal, "pidfd_send_signal") as signal_worker):
@@ -284,6 +300,17 @@ class MaterialTests(unittest.TestCase):
                           cleanup_request(dict(manifest, files=list(reversed(record))))):
                 with self.assertRaises(ValueError):
                     owner.dispatch(wrong)
+            if whole_root:
+                material = manifest["whole_root_material"]
+                missing = dict(manifest)
+                del missing["whole_root_material"]
+                for invalid in (missing, dict(manifest, extra=True),
+                                dict(manifest, whole_root_material=dict(material, extra=[1] * 32)),
+                                dict(manifest, whole_root_material=dict(material, template=[10] * 32)),
+                                dict(manifest, whole_root_material=dict(material, base=[0] * 32)),
+                                dict(manifest, whole_root_material=dict(material, tool=[True] * 32))):
+                    with self.assertRaises(ValueError):
+                        owner.dispatch(cleanup_request(invalid))
             self.assertEqual(owner.dispatch(cleanup)["status"], "unknown")
             self.assertTrue(slot.is_dir())
             approved.return_value = True
@@ -315,7 +342,7 @@ class MaterialTests(unittest.TestCase):
             self.assertEqual(reply["operation"], operation)
             self.assertEqual(running_work.read_bytes(), b"unchanged original C")
             signal_worker.assert_not_called()
-        with CheckpointGuest(journal, plan.runtime_id, plan.generation, backend, max_plans=8) as owner:
+        with CheckpointGuest(journal, plan.runtime_id, plan.generation, backend, max_plans=8, scope=scope) as owner:
             self.assertEqual(owner.dispatch(observe), reply)
             self.assertEqual(owner.dispatch(cleanup), reply)
             with self.assertRaises(ValueError):
