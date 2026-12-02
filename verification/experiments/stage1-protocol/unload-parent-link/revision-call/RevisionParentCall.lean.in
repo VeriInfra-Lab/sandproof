@@ -1,6 +1,7 @@
 import RevisionReadyTransport
 import RevisionReadErrors
 import RevisionReadSuccess
+import NativeSandboxOrigin
 import RevisionParentPrefix
 
 open Aeneas Aeneas.Std Result
@@ -161,6 +162,49 @@ theorem actual_base_without_native_stops_parent (calls : ParentCalls) :
       reads.context candidate result
   · simp only [converted, fromBaseReady, missing, Option.map_none]
 
+/-- Invert the installed parent read, including the field transport back to
+    the parent representation. The lookup key is the returned binding's key. -/
+theorem returned_parent_native_has_record (calls : ParentCalls)
+    (tx : rusqlite.transaction.Transaction) (ns : Str) (world : sandbox_controller_core.model.World)
+    (intent : Intent) (context : sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext)
+    (output : PReady) (native : PNative)
+    (hit : (install Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord
+      LifecycleReadyObservation ops readiness calls).readBaseSnapshot tx ns world intent context = .ok (.Ok output))
+    (present : output.view.native = some native) :
+    letI : SandproofUnloadBaseSnapshot.Representations :=
+      baseRepresentations Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation
+    ∃ (binding : BLocalBinding Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation)
+      (record : SandboxRecord) (raw : BNative Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation),
+      output.view.«local» = some (fromBaseLocal Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation binding) ∧
+      ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
+      ops.nativeSnapshot tx ns world binding record = .ok (.Ok raw) ∧
+      fromBaseNative Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation raw = native := by
+  letI : SandproofUnloadBaseSnapshot.Representations := baseRepresentations Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation
+  letI : SandproofUnloadBaseSnapshot.Operations := ops
+  change readActual Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord
+    LifecycleReadyObservation ops readiness tx ns world intent context = _ at hit
+  unfold readActual at hit
+  cases result : SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+      tx ns world (toBaseIntent Row Statement ToSqlOutput ValueRef FromSqlError SandboxRecord LifecycleReadyObservation intent) context with
+  | div => simp only [result, bind_tc_div, div_not_ok] at hit
+  | vis e k => simp only [result, bind_tc_vis, vis_not_ok] at hit
+  | ret value =>
+    rw [result, bind_tc_ok] at hit
+    cases value with
+    | Err err => cases Result.ok_injective hit
+    | Ok candidate =>
+      have converted := core.result.Result.Ok.inj (Result.ok_injective hit)
+      subst output
+      change candidate.view.native.map _ = some native at present
+      cases rawEq : candidate.view.native with
+      | none => simp [rawEq] at present
+      | some raw =>
+        obtain ⟨binding, record, bound, lookup, called⟩ :=
+          NativeSandboxOrigin.returned_native_has_record tx ns world _ context candidate raw result rawEq
+        refine ⟨binding, record, raw, ?_, lookup, called, ?_⟩
+        · simp only [fromBaseReady, bound, Option.map_some]
+        · simpa only [rawEq, Option.map_some, Option.some.injEq] using present
+
 end RevisionParentCall
 
 #audit_controller_proof RevisionParentCall.shares_transaction_connection
@@ -169,3 +213,4 @@ end RevisionParentCall
 #audit_controller_proof RevisionParentCall.actual_negative_revision_stops_parent
 #audit_controller_proof RevisionParentCall.actual_revision_success_at_parent_call
 #audit_controller_proof RevisionParentCall.actual_base_without_native_stops_parent
+#audit_controller_proof RevisionParentCall.returned_parent_native_has_record

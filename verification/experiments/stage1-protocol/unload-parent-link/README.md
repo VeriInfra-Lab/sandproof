@@ -190,6 +190,16 @@ bash scripts/python-entry.sh "$package/prepare_revision_call.py" \
 固定后端的 `__bind_in` 名称保留原 rusqlite 拼写及命名警告。整套封口还需修正驱动的
 独立重抽配对、ning 原生回执及完整登记审计。
 
+### 从返回的 native 快照反查沙箱
+
+`NativeSandboxOrigin.returned_native_has_record` 从真实 `base_snapshot` 的成功返回值出发。返回 `Some(native)` 时，候选携带 `Some(binding)`，同一 World 按 `binding.sandbox` 读到一条记录，且 `native_snapshot(tx, namespace, world, binding, record)` 成功返回该 native 值。证明量化全部入口参数和逐符号调用字典，覆盖 Create、Resume 及其余操作的拒绝分支。它逐步反演生成函数的成功路径，无需预设查询成功或 revision 非负。[基函数定理](revision-call/NativeSandboxOrigin.lean.in)
+
+`missing_record_returns_no_native` 给出空查询的推论。给定一次成功返回及其绑定，若该次 World 查询为空，则返回的 native 也是空。`RevisionParentCall.returned_parent_native_has_record` 将反查接到已安装真实读者的父调用，保留同一事务、命名空间和 World，以及父视图里经过字段转换的绑定和 native 值。[父调用定理](revision-call/RevisionParentCall.lean.in)
+
+#1213 直接调用 `work` 的缺沙箱见证仍有独立的适用范围。这里反查的是执行来源对应的 base 绑定。要用于另一条收件行的键，还需证明两键一致。持久恢复能否同时留下计划并缺失沙箱，需由 World/checkpoint 提供者证明。
+
+ning 可复用本提交 `continued-work-control/native.py` 的原生对照。恢复的 Resume 来源在同一 SQLite 事务中提供实际沙箱记录，测试直接调用 `native_snapshot` 比较完整结果，再向同一 `base_snapshot` 传入初始 World，检查收件绑定仍在、native 为空。这个空 World 是测试给定的参数。形式入口复用已有 `base-revision` 和 `parent` 两份捕获，以及 `RevisionParentCall` 根。主控在 #1213 登记后应用本批增量，将新页面和三个审计加入既有 `revision` 验收。[原生输入](continued-work-control/prefix.rs.in) · [登记增量](revision-call/native-origin-registration.patch)
+
 ### 首次登记的外层抽取入口
 
 `prepare-transaction` 在精确 integration `f26fc26a3fb6987a18ad69015c56bb99c0748e12`

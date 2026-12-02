@@ -1,3 +1,23 @@
+    // Readiness rereads the execution origin from this SQLite transaction.
+    let returned_binding = view.local.unwrap();
+    assert_eq!(returned_binding, local);
+    let returned_record = world.sandbox_record(returned_binding.sandbox).unwrap();
+    let direct = super::super::readiness::snapshot::native_snapshot(
+        &tx, &journal.namespace, &world, returned_binding, returned_record,
+    )
+    .unwrap();
+    assert_eq!(native, direct);
+
+    // Keep the transaction and its inbox intact while changing the supplied World.
+    let empty_world = core::initial_world();
+    assert!(empty_world.sandbox_record(returned_binding.sandbox).is_none());
+    let without_record = super::super::readiness::snapshot::base_snapshot(
+        &tx, &journal.namespace, &empty_world, origin, &inbox.config.context(),
+    )
+    .unwrap();
+    assert_eq!(without_record.view.local, Some(returned_binding));
+    assert!(without_record.view.native.is_none());
+
     let classify = |result: Result<Option<crate::capture::OriginalContinueWorkRequest>, JournalError>| {
         match result {
             Ok(None) => "none",

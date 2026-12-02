@@ -8,7 +8,7 @@ from prepare_revision_transport import BASE, PARENT, BASE_PROOF, PARENT_PROOF, m
 
 
 PACKAGE = HERE / 'revision-call'
-PROOFS = ('RevisionReadErrors', 'RevisionReadSuccess', 'RevisionParentPrefix', 'RevisionParentCall')
+PROOFS = ('RevisionReadErrors', 'RevisionReadSuccess', 'NativeSandboxOrigin', 'RevisionParentPrefix', 'RevisionParentCall')
 
 
 def before_and_after(text, first, last):
@@ -84,7 +84,7 @@ def prepare_call(base, parent, packages, lean_mcp, output, *, identity=None):
     files['RevisionParentPrefix.lean'] = parent_prefix(
         original(PARENT_PROOF / 'ParentSuccess.lean.in'), original(HERE / 'ParentErrors.lean.in'),
     ).encode()
-    for name in ('RevisionReadErrors', 'RevisionReadSuccess', 'RevisionParentCall'):
+    for name in ('RevisionReadErrors', 'RevisionReadSuccess', 'NativeSandboxOrigin', 'RevisionParentCall'):
         files[f'{name}.lean'] = (PACKAGE / f'{name}.lean.in').read_bytes()
 
     proofs = PROOFS
