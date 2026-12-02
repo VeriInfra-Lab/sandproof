@@ -412,7 +412,7 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
 fn registered_restore_fixture(
     progress: &RecoveryProgress,
     work: &CheckpointMaterialWork,
-    parent: sandproof_controller_service::application::HostBranchParent,
+    parent: LifecycleAccessIdentity,
     guest: &RestoreGuestIdentity,
 ) -> RegisteredRestorePlan {
     let recovery = progress.plan();
