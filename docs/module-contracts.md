@@ -97,6 +97,17 @@ vsock，派生分支数由当前账本给出。创建原始受管目标时派生
 保留原 B 和当前 C，未知结果在原键对账。当前中心保存草稿的旧工作区路径继续识别原值，
 整根值须等整根镜像及其挂载登记实际验证后才可启用。
 
+历史冷派生的部署配置在 `checkpoint_save.historical_fork` 登记默认载体 `cold_create`
+和保留的 `retained_cold_creates`。运行时按 B 保存的模板修订找唯一载体，宿主再核对
+原范围、描述符和实际镜像。更换默认写入版本时须保留仍有 B 引用的读取配置和物理资产。
+操作员先登记两套资产，再切换默认版本；如配置不足以匹配旧档，调用方仍可按原键查询，
+原档按其保存期限继续保留。原版 SDK 在整批准入后按各分支凭据连接。
+
+历史 Fork 与原 SDK 关支沿用原接口。独立试验部署通过 `checkpoint_save.allow_restore`
+和 `checkpoint_save.allow_conditional_close` 分别启用原地恢复和带版本条件的关闭。
+两项缺省关闭。关闭新准入后，同键同参重试返回已持久受理的记录，同键异参冲突。
+来宾默认提供保存和历史 Fork，整机控制指令仅对显式启用的独立来宾配置开放。
+
 [整根与旧工作区 v1 样例](../sandbox-protocol/tests/checkpoint_scope_examples.json)覆盖成功和失败发布。
 冷分支使用 Ready 回包的 `execution.target.branch` 调用原版 `Sandbox.connect`。在同一已授权
 SDK 会话中，普通用户可调用 `commands.run("jq --version")` 和 `files.read("/etc/…")`。

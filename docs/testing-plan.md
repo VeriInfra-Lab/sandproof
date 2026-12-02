@@ -134,6 +134,13 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 分支的整机恢复、旧快照与删除或到期竞争，以及 Redis 和 SQLite 各自的提交前后四个独立故障。
 宿主异常重启在部署承诺该恢复能力时另行验收。
 
+历史 Fork 的换版验收在同一次部署先登记新旧两套载体，保存 B，确认原父 VMM 退出，
+再更换默认写入版本。从 B 发起 Fork 后，核对实际启动的 VMM、来宾摘要和宿主持久读者
+均属于 B 原登记，再经原版 SDK 读出原进程的内存、文件内容和偏移。回退默认版本时
+对新 B 做反向检查。错配材料须拒绝产生可连接分支，并保留原 B 和可查询的操作结果。
+第 k 支启动失败的试次须见到先前子项实际启动、整批始终未公开、同键结果和退出后的额度结清。
+
+
 ```sh
 bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch B --plan
 bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch C --plan
