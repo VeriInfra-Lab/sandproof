@@ -26,10 +26,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         owner: &TenantId,
         session: &SessionId,
     ) -> Result<bool, PortError> {
-        let Some(scope) = &self.whole_machine_branch_lifecycle else {
-            return Ok(false);
-        };
-        if owner.as_str().parse::<u64>().ok() != Some(scope.tenant.get()) {
+        if !self
+            .whole_machine_branch_lifecycle
+            .iter()
+            .any(|scope| owner.as_str().parse::<u64>().ok() == Some(scope.tenant.get()))
+        {
             return Ok(false);
         }
         let state = self.snapshot()?;
@@ -38,7 +39,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .and_then(|record| record.operations().first())
             .ok_or(PortError::NotFound)?
             .intent();
-        Ok(matches_frozen_create(scope, owner, original))
+        Ok(self
+            .whole_machine_branch_lifecycle
+            .iter()
+            .any(|scope| matches_frozen_create(scope, owner, original)))
     }
 
     /// None selects ordinary work. A pending protected operation never falls back.

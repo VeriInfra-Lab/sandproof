@@ -652,14 +652,18 @@ fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template()
 }
 
 #[test]
-fn frozen_branch_lifecycle_requires_the_dedicated_whole_root_revision() {
+fn frozen_branch_lifecycle_requires_the_original_registered_material() {
     use sandproof_protocol::checkpoint::host::WholeRootSaveMaterial;
     use sandproof_protocol::lifecycle::ContentDigest;
 
     let fixture = Fixture::new();
-    for (revision, admitted) in [
-        ("stable-memcg-gate-c-v1", true),
-        ("stable-memcg-b-only-v7", false),
+    for (revision, pinned_tool, admitted) in [
+        ("stable-memcg-gate-c-v1", None, false),
+        ("stable-memcg-gate-c-v1", Some(9), false),
+        ("stable-memcg-gate-c-v1", Some(3), true),
+        ("stable-memcg-alternate", Some(3), true),
+        ("stable-memcg-b-only-v7", None, false),
+        ("stable-memcg-capture-diag-v6", None, false),
     ] {
         let mut config = fixture.with_checkpoint_save();
         let mut binding: TemplateBinding =
@@ -684,7 +688,7 @@ fn frozen_branch_lifecycle_requires_the_dedicated_whole_root_revision() {
         save["revision"] = json!(registered_revision);
         save["scope"] = json!(WHOLE_ROOT_SCOPE);
         save["isolated_validation"]["descriptor_digest"] = json!(template);
-        save["whole_root_material"] = json!(WholeRootSaveMaterial {
+        let material = json!(WholeRootSaveMaterial {
             template: ContentDigest::from_sha256(template),
             base: digest(0x22),
             tool: digest(3),
@@ -692,24 +696,32 @@ fn frozen_branch_lifecycle_requires_the_dedicated_whole_root_revision() {
             mount_rules: digest(5),
             capture_policy: digest(6),
         });
+        save["whole_root_material"] = material.clone();
+        save["registered_whole_roots"] = json!([{
+            "revision":registered_revision, "material":material,
+            "whole_machine_tool":pinned_tool.map(digest)
+        }]);
         save["historical_fork"] = json!({"trust_domain":"test-cold", "cold_create":{
             "template_revision":registered_revision, "template_digest":template,
             "resources":{"instances":1,"cpu":1,"memory_bytes":129*1024*1024,"disk_bytes":1024*1024*1024},
             "options":[], "startup_timeout_ms":1000,"timeout_ms":1000,"max_lifetime_ms":2000
         }});
 
-        assert!(
-            fixture
-                .load(&config)
-                .unwrap()
-                .whole_machine_branch_lifecycle
-                .is_none()
-        );
+        if pinned_tool != Some(9) {
+            assert!(
+                fixture
+                    .load(&config)
+                    .unwrap()
+                    .whole_machine_branch_lifecycle
+                    .is_empty()
+            );
+        }
         config["whole_machine_branch_lifecycle"] = json!(true);
         let result = fixture.load(&config);
         if admitted {
-            let grant = result.unwrap().whole_machine_branch_lifecycle.unwrap();
-            assert_eq!(grant.descriptor_digest.as_bytes(), &template);
+            let grants = result.unwrap().whole_machine_branch_lifecycle;
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].descriptor_digest.as_bytes(), &template);
         } else {
             assert!(matches!(result, Err(AssemblyError::InvalidConfiguration)));
         }

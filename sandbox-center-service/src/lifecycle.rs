@@ -88,7 +88,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 &owner,
                 session,
                 request,
-                self.whole_machine_branch_lifecycle.as_ref(),
+                &self.whole_machine_branch_lifecycle,
             )?
         {
             return Ok(acceptance(intent));
@@ -111,7 +111,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                             &owner,
                             session,
                             request,
-                            self.whole_machine_branch_lifecycle.as_ref(),
+                            &self.whole_machine_branch_lifecycle,
                         )?;
                     if let Some(intent) = replay {
                         return Ok(acceptance(intent));

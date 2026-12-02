@@ -394,7 +394,7 @@ impl SharedBusinessAuthority {
         session: &SessionId,
         request: &PublicUnloadRequest,
     ) -> Result<Option<AcceptedLifecycleIntent>, PortError> {
-        self.replay_public_unload_in_scope(owner, session, request, None)
+        self.replay_public_unload_in_scope(owner, session, request, &[])
     }
 
     pub(crate) fn replay_public_unload_in_scope(
@@ -402,7 +402,7 @@ impl SharedBusinessAuthority {
         owner: &TenantId,
         session: &SessionId,
         request: &PublicUnloadRequest,
-        scope: Option<&IsolatedSaveValidation>,
+        scope: &[IsolatedSaveValidation],
     ) -> Result<Option<AcceptedLifecycleIntent>, PortError> {
         check_public_window(request.window)?;
         let current = self.snapshot()?;
@@ -427,7 +427,7 @@ impl SharedBusinessAuthority {
         if replay.is_some() {
             return Ok(replay);
         }
-        let freeze_branches = scope.is_some_and(|scope| {
+        let freeze_branches = scope.iter().any(|scope| {
             current
                 .center
                 .lifecycle_session(owner, session)

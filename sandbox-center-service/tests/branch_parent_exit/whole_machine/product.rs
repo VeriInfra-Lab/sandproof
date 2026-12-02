@@ -296,13 +296,28 @@ fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart
     );
     drop(wrong_descriptor);
     drop(disabled);
-    let app = application(&authority, host.clone(), clock.clone(), Some(scope));
+    let app = application(&authority, host.clone(), clock.clone(), Some(scope.clone()));
     let accepted = app.unload_lifecycle("8", session, &unload).unwrap();
     assert_eq!(
         app.unload_lifecycle("8", session, &unload).unwrap(),
         accepted
     );
     assert_eq!(app.reconcile_once().unwrap(), 0);
+    drop(app);
+    // A different current writer cannot redirect the already recorded Unload.
+    let app = application(
+        &authority,
+        host.clone(),
+        clock.clone(),
+        Some(IsolatedSaveValidation {
+            descriptor_digest: digest(24),
+            ..scope
+        }),
+    );
+    assert_eq!(
+        app.unload_lifecycle("8", session, &unload).unwrap(),
+        accepted
+    );
     assert!(
         authority
             .public_snapshot()
