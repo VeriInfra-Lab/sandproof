@@ -241,6 +241,8 @@ pub(crate) struct SaveExitAnchor {
     pub(crate) parent: sandproof_protocol::lifecycle::LifecycleAccessIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destroy: Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<save_cleanup::SaveBranchExit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

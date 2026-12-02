@@ -1,17 +1,43 @@
 //! Redis transition for the original Save failure and its independent guest closure.
 
 use super::{CheckpointLedger, CheckpointPlan, HostDisposition, Progress, Record, SaveExitAnchor};
-use sandproof_center_core::{CenterState, DecisionError};
+use sandproof_center_core::{CenterState, DecisionError, SessionPhase};
+use sandproof_controller_service::application::branching::{
+    BranchBatchIdentity, BranchControlAction, BranchControlRequest, BranchTarget,
+};
 use sandproof_protocol::{
     checkpoint::{
         Action, Failure, TargetId,
         host::{SaveCleanup, SaveDispatch, SaveExitCleanup},
     },
     internal::NodeIdentity,
-    lifecycle::{ContentDigest, LifecycleOperation, TerminalLifecycleObservation, TerminalStatus},
+    lifecycle::{
+        ContentDigest, LifecycleAccessIdentity, LifecycleOperation, OperationKey,
+        TerminalLifecycleObservation, TerminalStatus,
+    },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SaveBranchExit {
+    operation: OperationKey,
+    batch: BranchBatchIdentity,
+    target: BranchTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    released_on: Option<LifecycleAccessIdentity>,
+}
+
+impl SaveBranchExit {
+    fn matches_release(&self, request: &BranchControlRequest) -> bool {
+        self.operation == request.operation
+            && self.batch == request.batch
+            && request.targets.contains(&self.target)
+            && matches!(&request.action, BranchControlAction::Release { branch: Some(branch) }
+                if branch == &self.target.sandbox)
+    }
+}
 
 fn digest(evidence: impl Serialize) -> Result<ContentDigest, DecisionError> {
     let bytes = serde_json::to_vec(&evidence).map_err(|_| DecisionError::Invalid)?;
@@ -51,7 +77,7 @@ impl Record {
         match &self.progress {
             Progress::Claimed {
                 exit_anchor: Some(anchor),
-            } if anchor.parent == receipt.parent && anchor.destroy.is_some() => {
+            } if anchor.parent == receipt.parent && anchor.confirmed_exit() => {
                 // A lost first reply can be recovered from the authenticated
                 // old host. Preserve its host-only fact before terminal CAS.
                 return self.with_save_cleanup(host, prior, now_ms, result_retention_ms);
@@ -61,7 +87,7 @@ impl Record {
                 exit_anchor: Some(anchor),
             } if host_cleanup_digest(prior)? == *evidence
                 && anchor.parent == receipt.parent
-                && anchor.destroy.is_some() => {}
+                && anchor.confirmed_exit() => {}
             Progress::Finished {
                 disposition: previous,
                 ..
@@ -137,20 +163,57 @@ impl Record {
 }
 
 impl SaveExitAnchor {
+    fn confirmed_exit(&self) -> bool {
+        self.destroy.is_some()
+            || self
+                .branch
+                .as_ref()
+                .is_some_and(|branch| branch.released_on.is_some())
+    }
+
+    fn same_execution_route(&self, route: &LifecycleAccessIdentity) -> bool {
+        route.protocol_version == self.parent.protocol_version
+            && route.center == self.parent.center
+            && route.node == self.parent.node
+            && route.operation.owner == self.parent.operation.owner
+            && route.operation.deployment == self.parent.operation.deployment
+            && route.session == self.parent.session
+            && route.incarnation == self.parent.incarnation
+            && route.accepted_version >= self.parent.accepted_version
+    }
+
     pub(super) fn valid_for(&self, plan: &CheckpointPlan) -> bool {
         let Ok(intent) = crate::checkpoint_dispatch::save_intent(plan) else {
             return false;
+        };
+        let Action::Checkpoint { expected, .. } = &intent.request.action else {
+            return false;
+        };
+        let correct_target = match (&expected.execution.target, &self.branch) {
+            (TargetId::Original { session }, None) => session == &self.parent.session,
+            (TargetId::Branch { branch }, Some(actual)) => {
+                actual.target.sandbox == *branch
+                    && actual.batch.parent == self.parent.session
+                    && actual.batch.incarnation == self.parent.incarnation
+                    && actual.operation.owner == self.parent.operation.owner
+                    && actual.operation.deployment == self.parent.operation.deployment
+                    && actual.released_on.as_ref().is_none_or(|route| {
+                        expected.execution.generation.get() == 1 && self.same_execution_route(route)
+                    })
+            }
+            _ => false,
         };
         let dispatch = SaveDispatch {
             intent,
             parent: self.parent.clone(),
         };
-        dispatch.valid()
+        correct_target
+            && dispatch.valid()
             && self.destroy.as_ref().is_none_or(|destroy| {
                 let request = &destroy.request;
                 let binding = &request.request.binding;
                 destroy.status == TerminalStatus::Cleaned
-                    && matches!(request.request.operation, LifecycleOperation::Destroy {})
+                    && destroy.matches_request(request)
                     && request.accepted_version > self.parent.accepted_version
                     && request.center == self.parent.center
                     && binding.node == self.parent.node
@@ -164,7 +227,9 @@ impl SaveExitAnchor {
 impl Record {
     pub(crate) fn save_exit_observe_dispatch(&self) -> Option<SaveDispatch> {
         let anchor = self.save_exit_anchor()?;
-        anchor.destroy.as_ref()?;
+        if !anchor.confirmed_exit() {
+            return None;
+        }
         Some(SaveDispatch {
             intent: crate::checkpoint_dispatch::save_intent(&self.plan).ok()?,
             parent: anchor.parent.clone(),
@@ -193,18 +258,75 @@ impl Record {
 impl CheckpointLedger {
     pub(crate) fn new_save_exit_anchor(
         center: &CenterState,
+        batches: Option<&crate::branch_batch::BranchBatchLedger>,
         plan: &CheckpointPlan,
     ) -> Option<Box<SaveExitAnchor>> {
-        if !matches!(&plan.request.action, Action::Checkpoint { expected, .. }
-            if matches!(expected.execution.target, TargetId::Original { .. }))
-        {
+        let Action::Checkpoint { expected, .. } = &plan.request.action else {
             return None;
-        }
+        };
         let dispatch = crate::checkpoint_dispatch::save_dispatch(center, plan).ok()?;
+        let branch = match &expected.execution.target {
+            TargetId::Original { session } if session == &dispatch.parent.session => None,
+            TargetId::Original { .. } => return None,
+            TargetId::Branch { branch } => {
+                let mut matches = batches?.batches().iter().filter_map(|row| {
+                    let (operation, batch, _) = row.recorded_plan();
+                    if operation.owner != plan.operation.owner
+                        || batch.parent != dispatch.parent.session
+                        || batch.incarnation != dispatch.parent.incarnation
+                    {
+                        return None;
+                    }
+                    Some((operation, batch, row.target(branch)?))
+                });
+                let (operation, batch, target) = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                Some(SaveBranchExit {
+                    operation: operation.clone(),
+                    batch: batch.clone(),
+                    target: target.clone(),
+                    released_on: None,
+                })
+            }
+        };
         Some(Box::new(SaveExitAnchor {
             parent: dispatch.parent,
             destroy: None,
+            branch,
         }))
+    }
+
+    pub(crate) fn retain_save_branch_release(&mut self, request: &BranchControlRequest) {
+        for index in 0..self.records.len() {
+            let row = &self.records[index];
+            let Some(anchor) = row.save_exit_anchor() else {
+                continue;
+            };
+            let Action::Checkpoint { expected, .. } = &row.plan.request.action else {
+                continue;
+            };
+            // A branch release RPC identifies the original member in the
+            // batch. It carries no independent logical Restore generation.
+            if anchor.confirmed_exit()
+                || expected.execution.generation.get() != 1
+                || self.execution_generation(&row.plan.operation.owner, &expected.execution) != 1
+                || !anchor.same_execution_route(&request.parent)
+                || !anchor
+                    .branch
+                    .as_ref()
+                    .is_some_and(|branch| branch.matches_release(request))
+            {
+                continue;
+            }
+            if let Some(branch) = self.records[index]
+                .save_exit_anchor_mut()
+                .and_then(|anchor| anchor.branch.as_mut())
+            {
+                branch.released_on = Some(request.parent.clone());
+            }
+        }
     }
 
     pub(crate) fn retain_save_source_exit(
@@ -226,7 +348,7 @@ impl CheckpointLedger {
             let Some(anchor) = row.save_exit_anchor() else {
                 continue;
             };
-            if anchor.destroy.is_some()
+            if anchor.confirmed_exit()
                 || anchor.parent.session != result.request.request.binding.session
                 || original_save_source_ended(center, self, &row.plan, &anchor.parent).ok()
                     != Some(result)
@@ -243,47 +365,47 @@ impl CheckpointLedger {
 }
 
 fn original_save_source_ended<'a>(
-    center: &'a sandproof_center_core::CenterState,
+    center: &'a CenterState,
     ledger: &CheckpointLedger,
     plan: &CheckpointPlan,
-    parent: &sandproof_protocol::lifecycle::LifecycleAccessIdentity,
+    parent: &LifecycleAccessIdentity,
 ) -> Result<&'a TerminalLifecycleObservation, DecisionError> {
     let Action::Checkpoint { expected, .. } = &plan.request.action else {
         return Err(DecisionError::Conflict);
     };
-    let TargetId::Original { session: target } = &expected.execution.target else {
-        return Err(DecisionError::Conflict);
-    };
     let owner = &plan.operation.owner;
-    if target != &expected.execution.session
+    if parent.session != expected.execution.session
         || ledger.execution_generation(owner, &expected.execution)
             != expected.execution.generation.get()
-        || crate::checkpoint_dispatch::save_dispatch(center, plan)
-            .map_err(|_| DecisionError::Conflict)?
-            .parent
-            != *parent
     {
         return Err(DecisionError::Conflict);
     }
     let session = center
-        .lifecycle_session(owner, target)
+        .lifecycle_session(owner, &parent.session)
         .ok_or(DecisionError::Conflict)?;
     let (last, before) = session
         .operations()
         .split_last()
         .ok_or(DecisionError::Conflict)?;
-    let (first, renewals) = before.split_first().ok_or(DecisionError::Conflict)?;
-    // This narrow path covers the original carrier and exact same-incarnation
-    // renewals. Unload or Resume requires its own physical lineage receipt.
+    // The Save claim already bound the exact operation at its accepted
+    // version. Renewal compaction may have removed that operation by now.
+    let origin = session
+        .current_execution_origin()
+        .ok_or(DecisionError::Conflict)?;
+    let mut current_execution = before.iter().skip_while(|entry| entry.intent() != origin);
+    let first = current_execution.next().ok_or(DecisionError::Conflict)?;
     let matches_binding = |entry: &sandproof_center_core::LifecycleOperationRecord| {
         let intent = entry.intent();
         intent.center == parent.center && intent.request.binding.node == parent.node
     };
     if !matches_binding(first)
         || first.running().is_none()
-        || !matches!(&first.intent().request.operation,
-            LifecycleOperation::Create { target_incarnation, .. } if *target_incarnation == parent.incarnation)
-        || !renewals.iter().all(|entry| {
+        || origin.accepted_version > parent.accepted_version
+        || !matches!(&origin.request.operation,
+            LifecycleOperation::Create { target_incarnation, .. }
+                | LifecycleOperation::Resume { target_incarnation, .. }
+                if *target_incarnation == parent.incarnation)
+        || !current_execution.all(|entry| {
             matches_binding(entry)
                 && matches!(&entry.intent().request.operation,
             LifecycleOperation::Renew { incarnation, .. } if *incarnation == parent.incarnation)
@@ -297,7 +419,7 @@ fn original_save_source_ended<'a>(
         || !last.terminal().is_some_and(|result| {
             result.status == TerminalStatus::Cleaned && &result.request == last.intent()
         })
-        || session.phase() != sandproof_center_core::SessionPhase::Cleaned
+        || session.phase() != SessionPhase::Cleaned
     {
         return Err(DecisionError::Conflict);
     }

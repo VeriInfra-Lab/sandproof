@@ -645,6 +645,7 @@ impl SharedBusinessAuthority {
                 }
                 let anchor = crate::checkpoint::CheckpointLedger::new_save_exit_anchor(
                     &current.center,
+                    current.metadata.branch_batches.as_ref(),
                     record.plan(),
                 );
                 let plan = record.claim(anchor)?;

@@ -544,3 +544,233 @@ fn assert_ended_save_after_parent_history_retires(first_cleanup_confirmed: bool)
         Err(PortError::NotFound)
     );
 }
+
+#[test]
+fn ended_branch_save_requires_the_original_member_release() {
+    use sandproof_controller_service::application::branching::{
+        BranchControlAction, BranchControlReply, BranchControlStatus, PublicBranchBatchRequest,
+    };
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, mut expected) = running_with_fanout(&fixture, &proxy, 3);
+    let batch = authority
+        .reserve_branch_batch(
+            &owner,
+            expected.execution.session.clone(),
+            PublicBranchBatchRequest {
+                window: 1.try_into().unwrap(),
+                sequence: 1.try_into().unwrap(),
+                expected_version: expected.version,
+                checkpoint: "save-fork-source".try_into().unwrap(),
+                count: 3.try_into().unwrap(),
+            },
+            "failed-branch-save".try_into().unwrap(),
+            NOW,
+        )
+        .unwrap();
+    let start = authority.pending_branch_work(NOW).unwrap().remove(0);
+    authority
+        .publish_branch_batch(&batch.operation, &start.batch, &start.targets, NOW)
+        .unwrap();
+    let branch = &start.targets[0].sandbox;
+    expected.execution.target = TargetId::Branch {
+        branch: branch.clone(),
+    };
+    let (request, allocation, _) = save(&expected, 2, "failed-branch-member");
+    let operation = authority
+        .accept_checkpoint_operation(&owner, &request, allocation, NOW)
+        .unwrap()
+        .operation;
+    let (_, app, _) = templates::application(&authority, false);
+    let app = app.with_clock(Arc::new(FixedClock));
+    let host = CleanupHost::default();
+    assert_eq!(
+        app.drive_checkpoint_save(&operation, &host),
+        Err(PortError::OutcomeUnknown)
+    );
+    app.drive_checkpoint_save(&operation, &host).unwrap();
+    let mut receipt = host.exit_receipt();
+    let close = |member: &sandproof_protocol::SandboxId| {
+        authority.revoke_branch(&owner, member).unwrap();
+        let request = authority.pending_branch_work(NOW).unwrap().into_iter().find(|work| {
+            matches!(&work.action, BranchControlAction::Release { branch: Some(id) } if id == member)
+        }).unwrap();
+        let reply = BranchControlReply {
+            original: request.clone(),
+            status: BranchControlStatus::Released {},
+        };
+        authority
+            .observe_branch_work(&request, &reply, NOW)
+            .unwrap();
+    };
+    close(&start.targets[1].sandbox);
+    assert_eq!(
+        authority.observe_checkpoint_save_exit_cleanup(&receipt.intent.node, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    close(branch);
+    let original_incarnation = receipt.parent.incarnation;
+    receipt.parent.incarnation = (original_incarnation.get() + 1).try_into().unwrap();
+    assert_eq!(
+        authority.observe_checkpoint_save_exit_cleanup(&receipt.intent.node, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    host.source_exited.set(true);
+    app.drive_checkpoint_save(&operation, &host).unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+            .unwrap()
+            .outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        authority
+            .authorized_branch_target(
+                &batch.operation,
+                &start.batch,
+                &start.targets[2].sandbox,
+                NOW
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exact Create, Unload, Resume, failed Save and Destroy share one Redis history"
+)]
+fn ended_resumed_save_requires_destroy_of_the_resumed_incarnation() {
+    use sandproof_protocol::lifecycle::{
+        CurrentCreateReadiness, CurrentResumeReadiness, PublicDestroyRequest, PublicResumeRequest,
+        PublicUnloadRequest, ResumeObservation, UnloadObservation, UnloadOutcome, UnloadedFacts,
+    };
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _, owner, mut expected) = running(&fixture, &proxy);
+    let session = expected.execution.session.clone();
+    let binding = authority.snapshot().unwrap();
+    let record = binding.center.lifecycle_session(&owner, &session).unwrap();
+    let create = record.current_execution_origin().unwrap();
+    let observed = observed_ready(create);
+    let unload = authority
+        .accept_public_unload(
+            &owner,
+            &session,
+            &PublicUnloadRequest {
+                window: 1.try_into().unwrap(),
+                sequence: 2.try_into().unwrap(),
+                expected_version: expected.version,
+            },
+            &observed,
+            NOW,
+        )
+        .unwrap();
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = unload.request.operation.clone()
+    else {
+        unreachable!()
+    };
+    let CurrentCreateReadiness::Observed { mut facts } = observed.readiness else {
+        unreachable!()
+    };
+    authority
+        .accept_lifecycle_unload_observation(
+            &UnloadObservation {
+                request: unload,
+                outcome: UnloadOutcome::Unloaded {
+                    facts: UnloadedFacts {
+                        source_incarnation,
+                        capture,
+                        manifest_digest: digest(13),
+                        material_bytes: 7,
+                        started_at_ms: facts.started_at_ms,
+                        end_at_ms: facts.end_at_ms,
+                        max_end_at_ms: facts.max_end_at_ms,
+                        startup_deadline_ms: facts.startup_deadline_ms,
+                    },
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+    let resume = authority
+        .accept_public_resume(
+            &owner,
+            &session,
+            &PublicResumeRequest {
+                window: 1.try_into().unwrap(),
+                sequence: 3.try_into().unwrap(),
+                expected_version: 2,
+            },
+            || Ok(NOW),
+        )
+        .unwrap();
+    let LifecycleOperation::Resume {
+        target_incarnation, ..
+    } = resume.request.operation
+    else {
+        unreachable!()
+    };
+    expected.version = resume.accepted_version;
+    expected.execution.incarnation = target_incarnation;
+    facts.observed_at_ms = NOW;
+    authority
+        .accept_lifecycle_resume_observation(&ResumeObservation {
+            request: resume.clone(),
+            current_request: resume,
+            readiness: CurrentResumeReadiness::Observed { facts },
+        })
+        .unwrap();
+    let (request, allocation, _) = save(&expected, 4, "failed-resumed-save");
+    let operation = authority
+        .accept_checkpoint_operation(&owner, &request, allocation, NOW)
+        .unwrap()
+        .operation;
+    let (_, app, _) = templates::application(&authority, false);
+    let app = app.with_clock(Arc::new(FixedClock));
+    let host = CleanupHost::default();
+    assert_eq!(
+        app.drive_checkpoint_save(&operation, &host),
+        Err(PortError::OutcomeUnknown)
+    );
+    app.drive_checkpoint_save(&operation, &host).unwrap();
+    let destroy = authority
+        .accept_public_destroy(
+            &owner,
+            session,
+            &PublicDestroyRequest {
+                window: request.window,
+                sequence: 5.try_into().unwrap(),
+                expected_version: expected.version,
+            },
+        )
+        .unwrap();
+    authority
+        .accept_lifecycle_terminal_observation(&cleaned_observation(&destroy), NOW)
+        .unwrap();
+    let mut old = host.exit_receipt();
+    old.parent.incarnation = source_incarnation;
+    assert_eq!(
+        authority.observe_checkpoint_save_exit_cleanup(&old.intent.node, &old, NOW),
+        Err(PortError::Conflict)
+    );
+    host.source_exited.set(true);
+    app.drive_checkpoint_save(&operation, &host).unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+            .unwrap()
+            .outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+}
