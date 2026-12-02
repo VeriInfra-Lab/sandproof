@@ -736,6 +736,85 @@ fn native_unload_preserves_original_errors_and_replay_with_damaged_branch_ledger
 }
 
 #[test]
+fn first_unload_preserves_branch_guard_then_exact_material_sql_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let (mut journal, parent, context) = running(&path);
+    journal.configure_host_branching(LIMITS).unwrap();
+    material_root(directory.path(), &mut journal);
+    let branch = key(&parent, "batch-a", 10);
+    journal
+        .reserve_host_branch_batch(&parent, &context, &branch, &[target("a", 31_000)], NOW)
+        .unwrap();
+
+    let unload = unload_parent(&parent);
+    let observer =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let before = crate::controller::tests_support::unload_watch::read_inbox(&observer);
+    let set_config = |journal: &ControllerJournal, missing| {
+        let change = if missing {
+            "DELETE FROM host_checkpoint_material_config"
+        } else {
+            "INSERT INTO host_checkpoint_material_config SELECT * FROM original_material_config"
+        };
+        journal.journal.connection.execute_batch(change).unwrap();
+    };
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "CREATE TEMP TABLE original_material_config AS
+             SELECT * FROM host_checkpoint_material_config",
+        )
+        .unwrap();
+
+    set_config(&journal, true);
+    let result = journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash);
+    assert!(
+        matches!(result, Err(JournalError::Conflict)),
+        "old branch rejection must precede the material SQL error: {result:?}",
+    );
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+
+    set_config(&journal, false);
+    for action in [
+        HostBranchClose::Begin(None),
+        HostBranchClose::ConfirmGone(None),
+    ] {
+        journal
+            .change_host_branch_close(&parent, &context, &branch, NOW, action)
+            .unwrap();
+    }
+    set_config(&journal, true);
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+
+    set_config(&journal, false);
+    let accepted = journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    set_config(&journal, true);
+    assert_eq!(
+        journal
+            .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+            .unwrap(),
+        accepted,
+    );
+}
+
+#[test]
 fn unknown_branch_reservation_commit_reconciles_only_the_original_plan() {
     for commit_did_persist in [false, true] {
         let directory = tempfile::tempdir().unwrap();

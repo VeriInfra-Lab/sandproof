@@ -94,6 +94,28 @@ SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`�
 鉴权顺序错误版和恢复版，原生来源行组件的九项断言通过。
 完整 V3 事务来源包仍要求同候选普通功能及原生组件回执。该包、分支持久化与产品系统验收分别记录。
 
+## 首次 Unload 的分支和材料检查顺序
+
+#1201 在原收件事务暂存之后、提交之前追加材料检查。
+`StandardRecord::check_before_commit` 将同一 `WorldTransaction`、原 binding 和原
+source incarnation 交给两条现有检查。`unload_guards::branch_then_material`
+保留原分支检查的首错，分支通过后原样返回材料检查结果。已经受理的同键全文重放仍先于两条检查。
+
+[首次 Unload 检查顺序](../verification/experiments/unload-material-guard/README.md)
+的实际源码及两个生成视图绑定 `860d4897057f809ce8ffa26b56a4a313e23b244c`
+与树 `802fe1b3bf831ba1550f8365084e5d2a8ea9fc77`。ning 正常和恢复版真实 SQLite
+用例均通过。只交换两条原调用的错误版成功编译，在同一断言观察到
+`QueryReturnedNoRows` 盖过原 `Conflict`。正反版原目录
+`/data2/sandproof/runs/pr-scope-1201-material-order-luqn5fbg`。
+同源生成体的内核和注册 Lean 服务在 `/data2/sandproof/runs/pr1201-material-order-lean.nTvWrD3E`
+通过，审计三条定理，每条仅使用三个标准逻辑依赖。后继仅调整调用括号和测试格式，
+独立顺序函数保留原字节。
+
+旧 SQLite 缓存根、首次 Unload 来源读回和已证公开 BEGIN 保留各自原条件。
+新结论只确认效果调用顺序、错误传递和调序反例。材料表扫描及 reader/retirement 的
+实际返回语义、整笔 SQL 回滚到 Lean 的连接、公开撤销和完整 Stage1Protocol
+仍需同候选的对应和原原生封口。历史冻结记录未变更。
+
 ## 历史 Unload 重放与当前连接的授权撤销
 
 Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。
