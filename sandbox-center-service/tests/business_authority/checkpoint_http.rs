@@ -33,6 +33,8 @@ async fn changing_cold_writer_rejects_new_saves_for_retained_templates_but_repla
                     scope: "workspace".try_into().unwrap(),
                     storage_bytes: 100.try_into().unwrap(),
                     historical_fork: None,
+                    allow_restore: false,
+                    allow_conditional_close: false,
                 },
             )),
             public_credentials(),
