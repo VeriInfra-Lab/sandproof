@@ -951,8 +951,8 @@
     },
     "SandproofActualRecord.Types": {
       "path": "verification/aeneas/actual-record/SandproofActualRecord/Types.lean",
-      "sha256": "9337104b6809b423b01f16c795a13fdab7baea02be82e1bfa56a17745361aaa4",
-      "source": "verification/experiments/create-transaction-link/current/proof-inputs/SandproofActualRecord/Types.lean.in"
+      "sha256": "7150f5d8c572b3b62c5eae6bacb4398ef765fce30a517643d842efb727041596",
+      "source": "verification/experiments/create-transaction-link/current/proof-inputs/SandproofActualRecord/CurrentTypes.lean.in"
     },
     "SandproofActualRecord.TypesExternal": {
       "path": "verification/aeneas/actual-record/SandproofActualRecord/TypesExternal.lean",

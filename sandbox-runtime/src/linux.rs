@@ -1464,6 +1464,31 @@ impl Runtime {
         self.connect_hot_fanout_before(id, expected, deadline)
     }
 
+    /// Start a raw checkpoint exchange on the original verified VMM socket.
+    /// The caller holds its original host gate and validates the guest reply.
+    ///
+    /// # Errors
+    /// Unknown identity, deadline expiry or invalid framing refuses the exchange.
+    pub fn open_hot_fanout_material(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<crate::HotFanoutMaterialStream, RuntimeError> {
+        crate::hot_fanout_wire::request_length(request)?;
+        let deadline =
+            Instant::now()
+                .checked_add(timeout)
+                .ok_or(RuntimeError::InvalidConfiguration(
+                    "hot fan-out deadline overflow",
+                ))?;
+        let stream = self.connect_hot_fanout_before(id, expected, deadline)?;
+        Ok(crate::HotFanoutMaterialStream::start(
+            stream, request, deadline,
+        )?)
+    }
+
     fn connect_hot_fanout_before(
         &self,
         id: &str,
