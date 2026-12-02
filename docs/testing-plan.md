@@ -236,7 +236,43 @@ Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包
 内存见证和文件偏移后，驱动先保留原 Save 请求及键，再检查 202、原操作 ready、公开 B 查询、
 宿主 SQLite 接管和逐卷 seal/摘要。重启中心并保留同一 Redis 后重查原键和 B，再核对精确重放。
 原运行资源退出和结算后，保留已发布 B 与原部署租约，供主控执行原文件系统收尾。
-本入口的签收范围是 Save，公开恢复、分叉及完整 B/C 各由原场景签收。
+保存完成后，[独立核验入口](../tests/system/training_checkpoint_saved_b_verify.py)可读取受保护
+证据包、原 Save intent、宿主 SQLite 与逐件归档材料。证据包保存原 SDK PID/start ticks、RAM nonce、
+FD 偏移、marker、原 Redis 键和原 SQLite manifest 字节。包、数据库和材料均须保留在私有目录。
+
+门 A 驱动通过受保护回环连接只读核对原 Redis 业务键。主控可让输入渲染器和门 A 驱动同时使用
+`--cold-fork`。该片保留两个顺序会话的额度，物理部署仍只有一个位置。
+原运行物理退出后，由公开历史 Fork 在原登记宿主上创建一个新私有承载 VM。其只读 reader、
+准备摘要、真实 VMM 身份和原 B 摘要与 Redis 相符，固定 SDK 见证原 RAM nonce、marker 及 FD
+12→13，再用 SDK 撤销唯一分支，核对承载 VM 退出和原 B 仍可读。需使用已含正式历史
+Fork 接收器和对应来宾 hook 的精确组合。门 B 的并存、分支独立和故障片仍独立签收。
+
+### 门 B 的公开 Restore 与历史 Fork
+
+[门 B 驱动](../tests/system/training_checkpoint_gate_b.py)在主控已启动的真实隔离部署上
+对同一原键发出公开操作。每片使用单独的原 Create 与请求窗口，先用固定 SDK 观察 B/12、
+公开 Save 并核对 SQLite 接管，随后把同一原进程推进到 C/20。驱动从原 Redis 业务包络和原
+SQLite 只读事务观察同一键、同一材料和有序准备摘要。实机及故障发行由主控持原租约执行。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --plan --case historical-fork-2
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --case "$CASE" \
+  --profile "$PRIVATE_DEPLOYMENT_PROFILE" --profile-sha256 "$APPROVED_PROFILE_SHA256" \
+  --output "$PRIVATE_RECEIPTS"
+```
+
+成功的 Restore 核对同一逻辑目标、新执行代、原 C 宿主退役回执、旧 SDK 凭据拒绝以及
+新执行从 B/12 到 13。Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读互不影响，
+原 C 继续到 21。逐路用固定 SDK 的 `kill` 关闭原分支，检查路由 404、旧数据凭据 401、
+兄弟仍可访问及原 Redis 执行额度归零。
+读回复后以原键复查；原样重放保持原结果，同键修改须返回 409。
+
+`fork-client-cancel` 发原请求一次后主动关闭 HTTP 连接，随后只查原键。该片验证客户取消
+接收时的原业务连续性。失败片可选择 `selection-abort`、`selection-reply-loss`、
+`coexistence-budget` 或 `fork-partial-start`，传 `--fault-directory` 接原故障生产者。并存不足
+须真实返回 429、原键查询 404、原 Redis 和 SQLite 无原工作，C 继续。部分派生在原屏障
+停住时实际枚举未发布的路由，最终核对原逐路清理和 C 继续。该驱动保持准备、发布和真实
+资源收尾分开取证。完整物理与租约收据由主控归档。
 
 ### 首个 B 的来宾能力试次
 
