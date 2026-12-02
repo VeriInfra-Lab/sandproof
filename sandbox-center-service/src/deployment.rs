@@ -124,6 +124,10 @@ struct CheckpointSaveFile {
     #[serde(default)]
     whole_root_material: Option<sandproof_protocol::checkpoint::host::WholeRootSaveMaterial>,
     historical_fork: Option<crate::CheckpointHistoricalForkPolicy>,
+    #[serde(default)]
+    allow_restore: bool,
+    #[serde(default)]
+    allow_conditional_close: bool,
 }
 
 #[derive(Deserialize)]
@@ -521,7 +525,8 @@ fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyEr
             || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
             || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
             || !file.bind.ip().is_loopback()
-            || (saved.historical_fork.is_some() && file.branching.is_none())
+            || ((saved.historical_fork.is_some() || saved.allow_conditional_close)
+                && file.branching.is_none())
         {
             return Err(AssemblyError::InvalidConfiguration);
         }
@@ -568,6 +573,8 @@ fn checkpoint_registration(
             scope: saved.scope,
             storage_bytes: saved.storage_bytes,
             historical_fork: saved.historical_fork,
+            allow_restore: saved.allow_restore,
+            allow_conditional_close: saved.allow_conditional_close,
         }),
     ))
 }

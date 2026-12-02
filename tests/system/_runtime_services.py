@@ -330,6 +330,7 @@ class RuntimeServices:
             if checkpoint_save is None or checkpoint_cold is not None:
                 raise ValueError('exact original Save and separate Restore preparation required')
             protected_checkpoint_preparation(host_configs, material=center['checkpoint_save'].get('whole_root_material'))
+            center['checkpoint_save']['allow_restore'] = True
         if checkpoint_cold is not None:
             from _hot_fanout_config import protected_checkpoint_cold
             protected_checkpoint_cold(center,host_configs,checkpoint_cold)

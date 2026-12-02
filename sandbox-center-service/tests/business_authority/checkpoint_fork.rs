@@ -876,6 +876,19 @@ async fn public_checkpoint_close_replays_the_original_revocation_after_lost_repl
     let input = serde_json::to_value(close).unwrap();
     let endpoint = "/sandproof/lifecycle/checkpoint-operations";
     let read = "/sandproof/lifecycle/operations/1/3";
+    let default_router = super::http::checkpoint_router(&authority, false, false);
+    assert_eq!(
+        send_public(&default_router, "POST", endpoint, OWNER_KEY, Some(&input))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send_public(&default_router, "GET", read, OWNER_KEY, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     let mut wrong = input.clone();
     wrong["action"]["expected"]["version"] = (placement.version + 1).into();
     let mut wrong_generation = input.clone();

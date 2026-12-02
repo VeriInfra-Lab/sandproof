@@ -259,6 +259,8 @@ async fn public_standard_whole_root_requires_original_versioned_host_adoption() 
                 scope: WHOLE_ROOT_SCOPE.try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,
+                allow_restore: false,
+                allow_conditional_close: false,
             },
         )),
         public_credentials(),

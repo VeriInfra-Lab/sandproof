@@ -34,6 +34,8 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
             scope: "workspace".try_into().unwrap(),
             storage_bytes: 100.try_into().unwrap(),
             historical_fork: None,
+            allow_restore: false,
+            allow_conditional_close: false,
         },
     ));
     let router = router_with_admission(
@@ -168,6 +170,8 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,
+                allow_restore: false,
+                allow_conditional_close: false,
             },
         )),
         public_credentials(),
@@ -227,6 +231,14 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
 }
 
 pub(super) fn recovery_router(authority: &SharedBusinessAuthority) -> axum::Router {
+    checkpoint_router(authority, true, true)
+}
+
+pub(super) fn checkpoint_router(
+    authority: &SharedBusinessAuthority,
+    allow_restore: bool,
+    allow_conditional_close: bool,
+) -> axum::Router {
     let (_, application, _) = templates::application(authority, false);
     router_with_admission(
         Arc::new(CenterCheckpointPort::new(
@@ -238,6 +250,8 @@ pub(super) fn recovery_router(authority: &SharedBusinessAuthority) -> axum::Rout
                     trust_domain: "training".try_into().unwrap(),
                     cold_create: cached_base_parameters(authority),
                 }),
+                allow_restore,
+                allow_conditional_close,
             },
         )),
         public_credentials(),
@@ -307,8 +321,24 @@ async fn durable_checkpoint_restore_http_reaches_the_original_restore_plan() {
         },
         ..input
     };
-    let router = recovery_router(&authority);
     let key = operation(&owner, &request);
+    let default_router = checkpoint_router(&authority, false, false);
+    let body = serde_json::to_value(&request).unwrap();
+    let response = send_public(
+        &default_router,
+        "POST",
+        "/sandproof/lifecycle/checkpoint-operations",
+        OWNER_KEY,
+        Some(&body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        authority.query_checkpoint_operation(&owner, request.window, request.sequence, NOW),
+        Err(PortError::NotFound)
+    );
+
+    let router = recovery_router(&authority);
     observe_original_recovery(
         &router,
         &mut authority,
@@ -343,7 +373,7 @@ async fn durable_checkpoint_fork_http_reaches_the_original_historical_plan() {
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, _, owner, expected) = running(&fixture, &proxy);
     let request = super::fork::adopt(&authority, &owner, &expected);
-    let router = recovery_router(&authority);
+    let router = checkpoint_router(&authority, false, false);
     let path = "/sandproof/lifecycle/checkpoints/history-b/branch-batches";
     let body = serde_json::to_value(&request).unwrap();
     let mismatch = send_public(

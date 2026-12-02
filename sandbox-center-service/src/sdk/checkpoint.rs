@@ -18,6 +18,8 @@ pub struct CheckpointSavePolicy {
     pub scope: ResourceId,
     pub storage_bytes: NonZeroU64,
     pub historical_fork: Option<CheckpointHistoricalForkPolicy>,
+    pub allow_restore: bool,
+    pub allow_conditional_close: bool,
 }
 
 /// Protected, single-tenant history integration parameters.
@@ -55,6 +57,9 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
         if matches!(&request.action, Action::Close { .. }) {
+            if !self.policy.allow_conditional_close {
+                return Err(PortError::Conflict);
+            }
             return self
                 .application
                 .authority
@@ -71,6 +76,9 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
                 .logically_delete_checkpoint(&owner, &request, self.application.now()?);
         }
         if matches!(&request.action, Action::Restore { .. }) {
+            if !self.policy.allow_restore {
+                return Err(PortError::Conflict);
+            }
             return self
                 .application
                 .authority

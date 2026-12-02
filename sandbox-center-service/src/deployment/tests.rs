@@ -456,7 +456,8 @@ fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
             .is_none()
     );
     let config = fixture.with_checkpoint_save();
-    assert!(fixture.load(&config).unwrap().checkpoint_save.is_some());
+    let default = fixture.load(&config).unwrap().checkpoint_save.unwrap();
+    assert!(!default.allow_restore && !default.allow_conditional_close);
     for (path, replacement) in [
         ("/bind", json!("0.0.0.0:3000")),
         ("/templates/templates/0/owner", Value::Null),
@@ -477,6 +478,27 @@ fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
             Err(AssemblyError::InvalidConfiguration)
         ));
     }
+}
+
+#[test]
+fn checkpoint_recovery_is_opt_in_for_isolated_deployments() {
+    let fixture = Fixture::new();
+    let mut config = fixture.with_checkpoint_save();
+    config["checkpoint_save"]["allow_restore"] = json!(true);
+    let restore = fixture.load(&config).unwrap().checkpoint_save.unwrap();
+    assert!(restore.allow_restore);
+    assert!(!restore.allow_conditional_close);
+    config["checkpoint_save"]["allow_conditional_close"] = json!(true);
+    assert!(matches!(
+        fixture.load(&config),
+        Err(AssemblyError::InvalidConfiguration)
+    ));
+    config["checkpoint_save"]["allow_conditional_close"] = json!(false);
+    config["bind"] = json!("0.0.0.0:3000");
+    assert!(matches!(
+        fixture.load(&config),
+        Err(AssemblyError::InvalidConfiguration)
+    ));
 }
 
 #[test]
