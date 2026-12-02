@@ -8,6 +8,7 @@ open RecoveredRowValidation ReceiptVmInput
 
 private abbrev origins : Representations := by constructor <;> exact Unit
 local instance types : Representations := { origins with
+  sandbox_controller_core_model_World := Bool
   sandbox_controller_core_ids_OperationId := U64
   sandbox_controller_core_ids_SandboxId := U64
   sandproof_protocol_lifecycle_digest_ContentDigest := Array U8 32#usize
@@ -60,8 +61,8 @@ local instance calls : Calls := { unused with
   sandbox_controller_core_ids_VmId_Insts_CoreCmpPartialEqVmId_eq := fun a b => .ok (numberEq a b)
   sandbox_controller_core_model_World_operation_plan := fun _ k =>
     .ok (if numberEq k.sandbox sandbox && numberEq k.operation operation then some retained else none)
-  sandbox_controller_core_model_World_sandbox_record := fun _ id =>
-    .ok (if numberEq id sandbox then some sb else none)
+  sandbox_controller_core_model_World_sandbox_record := fun hasSandbox id =>
+    .ok (if hasSandbox && numberEq id sandbox then some sb else none)
   sandbox_controller_core_capture_CaptureHandoff_impl_original_continuation := fun h => .ok h.original_continuation
   sandbox_controller_core_capture_CaptureHandoff_impl_eligibility := fun h => .ok h.eligibility
   sandbox_controller_core_capture_RestoreEligibility_Insts_CoreCmpPartialEqRestoreEligibility_eq :=
@@ -115,10 +116,10 @@ private theorem bound (vm : Option Vm) :
     core.cmp.PartialEq.ne.default,
     eqOperationBinding, eqIncarnationId, eqCaptureId, sameDigest, eqNodeIdentity, eqResourceRef, eqSourceProcessIdentity]
 
-private theorem validated (vm : Option Vm) : validate (row vm) () = .ok (.Ok ()) := by
+private theorem validated (vm : Option Vm) (w : World) : validate (row vm) w = .ok (.Ok ()) := by
   have present : (row vm).capture = some cap := rfl
   have key := key_present (row vm) cap present
-  have found : sandbox_controller_core.model.World.operation_plan () (rowKey (row vm) cap) = .ok (some retained) := rfl
+  have found : sandbox_controller_core.model.World.operation_plan w (rowKey (row vm) cap) = .ok (some retained) := rfl
   have sameKey : sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq retained.key
       (rowKey (row vm) cap) = .ok true := rfl
   have reservedFull : full.reservation cap.full = .ok (.Ok reserved) := rfl
@@ -148,35 +149,50 @@ private theorem validated (vm : Option Vm) : validate (row vm) () = .ok (.Ok ())
     gen, someHand, amount, noBytes, noWorker, noAction, noComplete, ended,
     reservedFull, size, limit, checked, handoff, revoked, small]
 
-private theorem prior (vm : Option Vm) : EqualReceipt (row vm) cap () retained hand saved := by
+private theorem prior (vm : Option Vm) (w : World) : EqualReceipt (row vm) cap w retained hand saved := by
   refine ⟨rfl, ⟨rfl, rfl, rfl⟩, ?_, rfl, ?_⟩
-  · exact validated vm
+  · exact validated vm w
   · change Result.ok (completeEq receipt receipt) = _
     simp [completeEq]
 
-private theorem tail (vm : Option Vm) : Tail (row vm) cap () sb := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+private theorem tail (vm : Option Vm) : Tail (row vm) cap true sb := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 private def expected := question (row none) cap retained saved sb
 
 /-- One plan and complete output, even for an absent VM or a present distinct VM. -/
 theorem counterexamples :
-    work (row none) () = .ok (.Err .CorruptStore) ∧ wrong (row none) () = .ok (.Ok (some expected)) ∧
-    work (row (some otherVm)) () = .ok (.Err .CorruptStore) ∧
-    wrong (row (some otherVm)) () = .ok (.Ok (some expected)) ∧ expected.identity.vm = savedVm := by
-  exact ⟨missing _ _ _ _ _ _ (prior _) rfl, constructs _ _ _ _ _ _ _ (prior _) (tail _),
-    different _ _ _ _ _ _ otherVm (prior _) rfl (by rfl), constructs _ _ _ _ _ _ _ (prior _) (tail _), rfl⟩
+    work (row none) true = .ok (.Err .CorruptStore) ∧ wrong (row none) true = .ok (.Ok (some expected)) ∧
+    work (row (some otherVm)) true = .ok (.Err .CorruptStore) ∧
+    wrong (row (some otherVm)) true = .ok (.Ok (some expected)) ∧ expected.identity.vm = savedVm := by
+  exact ⟨missing _ _ _ _ _ _ (prior _ true) rfl, constructs _ _ _ _ _ _ _ (prior _ true) (tail _),
+    different _ _ _ _ _ _ otherVm (prior _ true) rfl (by rfl), constructs _ _ _ _ _ _ _ (prior _ true) (tail _), rfl⟩
 
-theorem positive : work (row (some saved.vm)) () = .ok (.Ok (some expected)) ∧
-    wrong (row (some saved.vm)) () = .ok (.Ok (some expected)) :=
-  ⟨matching _ _ _ _ _ _ _ (prior _) (tail _) (by rfl), constructs _ _ _ _ _ _ _ (prior _) (tail _)⟩
+theorem positive : work (row (some saved.vm)) true = .ok (.Ok (some expected)) ∧
+    wrong (row (some saved.vm)) true = .ok (.Ok (some expected)) :=
+  ⟨matching _ _ _ _ _ _ _ (prior _ true) (tail _) (by rfl), constructs _ _ _ _ _ _ _ (prior _ true) (tail _)⟩
 
 theorem rejects : ¬ Contract wrong := by
   intro valid
-  have refused := valid _ _ _ _ _ _ (prior none) (by rfl)
+  have refused := valid _ _ _ _ _ _ (prior none true) (by rfl)
   rw [counterexamples.2.1] at refused
   cases Result.ok_injective refused
+
+/-- With the retained plan still present, removing only the sandbox lookup result
+    masks the return-value difference for every current VM. -/
+theorem absent_sandbox (current : Option Vm) :
+    work (row current) false = .ok (.Err .CorruptStore) ∧
+    wrong (row current) false = .ok (.Err .CorruptStore) := by
+  have prior := prior current false
+  have refused := missing_sandbox _ _ _ _ _ _ prior (by rfl)
+  letI : DecidableEq Vm := inferInstanceAs (DecidableEq U64)
+  have same : work (row current) false = wrong (row current) false := by
+    by_contra diff
+    exact ((value_difference_iff _ _ _ _ _ _ prior (fun _ => rfl)).mp diff).2 refused
+  exact ⟨same.trans refused, refused⟩
 
 end SandboxModel.Stage1Protocol.ReceiptVm.Witness
 
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.counterexamples
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.positive
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.rejects
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.absent_sandbox

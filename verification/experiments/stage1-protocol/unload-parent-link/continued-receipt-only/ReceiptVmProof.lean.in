@@ -89,17 +89,64 @@ theorem constructs (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) 
   have key := key_present r c present
   reduceParent
 
-theorem matching (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved) (sb : Sandbox)
-    (prior : EqualReceipt r c w p h s) (tail : Tail r c w sb)
+/-- Matching the VM yields the exact same result, for any downstream calls. -/
+theorem same_result (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (prior : EqualReceipt r c w p h s)
     (same : vmEq (some s.vm) r.work.anchor.native.current_vm = .ok true) :
-    work r w = .ok (.Ok (some (question r c p s sb))) := by
+    work r w = wrong r w := by
   obtain ⟨present, ⟨plan, hand, saved⟩, valid, read, equal⟩ := prior
-  obtain ⟨sandbox, fullRequest, copyFull, source, copySource, copyPolicy⟩ := tail
   change full.validate.validate_record r w = _ at valid
   dsimp only [vmEq] at same
   dsimp only [receiptEq] at equal
   have key := key_present r c present
   reduceParent
+  rfl
+
+theorem matching (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved) (sb : Sandbox)
+    (prior : EqualReceipt r c w p h s) (tail : Tail r c w sb)
+    (same : vmEq (some s.vm) r.work.anchor.native.current_vm = .ok true) :
+    work r w = .ok (.Ok (some (question r c p s sb))) :=
+  (same_result r c w p h s prior same).trans (constructs r c w p h s sb prior tail)
+
+/-- Precise difference in returned values, even when the suffix fails or diverges. -/
+theorem different_results_iff (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff)
+    (s : Saved) (matchesVm : Bool) (prior : EqualReceipt r c w p h s)
+    (compared : vmEq (some s.vm) r.work.anchor.native.current_vm = .ok matchesVm) :
+    work r w ≠ wrong r w ↔ matchesVm = false ∧ wrong r w ≠ .ok (.Err .CorruptStore) := by
+  cases matchesVm with
+  | true => simp [same_result r c w p h s prior compared]
+  | false =>
+    rw [original r c w p h s prior compared]
+    simp [ne_comm]
+
+/-- The only identifier contract needed to express the difference in terms of VM values. -/
+theorem value_difference_iff [DecidableEq Vm] (r : Row) (c : Capture) (w : World)
+    (p : Plan) (h : Handoff) (s : Saved) (prior : EqualReceipt r c w p h s)
+    (compareId : ∀ v, sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq s.vm v =
+      .ok (decide (s.vm = v))) :
+    work r w ≠ wrong r w ↔ some s.vm ≠ r.work.anchor.native.current_vm ∧
+      wrong r w ≠ .ok (.Err .CorruptStore) := by
+  have compared : vmEq (some s.vm) r.work.anchor.native.current_vm =
+      .ok (decide (some s.vm = r.work.anchor.native.current_vm)) := by
+    cases cur : r.work.anchor.native.current_vm with
+    | none => rfl
+    | some v =>
+      change sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq s.vm v = _
+      rw [compareId v]
+      by_cases eq : s.vm = v <;> simp [eq]
+  simpa using different_results_iff r c w p h s _ prior compared
+
+/-- A missing sandbox makes the shortened parent return the same corruption error as the VM check. -/
+theorem missing_sandbox (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (prior : EqualReceipt r c w p h s)
+    (absent : sandbox_controller_core.model.World.sandbox_record w (rowKey r c).sandbox = .ok none) :
+    wrong r w = .ok (.Err .CorruptStore) := by
+  obtain ⟨present, ⟨plan, hand, saved⟩, valid, read, equal⟩ := prior
+  change full.validate.validate_record r w = _ at valid
+  dsimp only [receiptEq] at equal
+  have key := key_present r c present
+  reduceParent
+  simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
 
 end SandboxModel.Stage1Protocol.ReceiptVm
 
@@ -109,3 +156,9 @@ end SandboxModel.Stage1Protocol.ReceiptVm
 
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.missing
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.different
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.same_result
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.different_results_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.missing_sandbox
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.value_difference_iff

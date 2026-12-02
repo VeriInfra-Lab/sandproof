@@ -1,0 +1,52 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -394,7 +394,7 @@
+ NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
+     'stage1-protocol-'+name for name in CRATE_CASES)
+ AUDIT_TEMPLATE_COUNT = 783
+-AUDIT_DECLARATION_COUNT = 3240
++AUDIT_DECLARATION_COUNT = 3245
+
+
+ def native_labels(profile='full'):
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -861,7 +861,7 @@
+ 71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+ 1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
+-2a246b48c8aaf2a3ce79d0b491846eef441b3f0793c2db6e8aa1b1b838d88ca7  verification/experiments/stage1-protocol/registered.py
++ac48733a082e04214819cf00bdd6af4e8505cecff4bc06ededea8d13aa6d8b10  verification/experiments/stage1-protocol/registered.py
+ 397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
+ a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
+ fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
+@@ -1741,8 +1741,8 @@
+ 73826558425c1a9e9ae5da82aa488427a4bbe90c95ecc1a72e50ec030bbc9a89  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/check_order.py
+ c95f4c1b33762748b61643d02d8cba87fb20fa34c5760b9b270713aeff1bfc85  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/generated-inputs.json
+ 053cd37f963365ef3d4ca789a91e30d9a8dd6d4d18cda607f7b882edc86f40bd  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/test_order.py
+-e76aabe025b78a26a45e3887c96dd78a8f34b69e0f15d357b74d742a1fd0c29a  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/ReceiptVmProof.lean.in
+-cc4e9d59a03b2e7ec80ad279e370dc113a0379c411fa89ec2d15349b61b874a3  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/ReceiptVmWitness.lean.in
++9565374b1602700e8842c3ff9e9388d171c0ad5a524a8c074f635a6232d548a6  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/ReceiptVmProof.lean.in
++293f24159837632e054a527bb2e6ff8332c9ba7060c58dce1d6aff35caebfe4c  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/ReceiptVmWitness.lean.in
+ 27fc5fb6115261c1e8e97df0daf3894bccaea81d0209ec4fe683af2fe088dd31  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/check_receipt.py
+ 5a4fb8c011a8e34941f4c24ff36e7d0f1967043317dafc308e2e9ee5f3884e27  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/generated-inputs.json
+ cdc2c6389b765c721493761cc31d317c81523cc8e7e62d85dc6055db2699afb1  verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/native_values.py
+--- a/verification/v3-transaction-source-inputs.sha256
++++ b/verification/v3-transaction-source-inputs.sha256
+@@ -342,7 +342,7 @@
+ 0750324493f8f67e15ef16b22f40ec7b766f8713b07cb2ad0cd7e8d814fe757c  verification/experiments/stage1-protocol/protocol-record/standard-read/TypesExternal.lean.in
+ c57b890e1f5eee5827316279b76e4cf8d7f8f16b34c6f5bf01015eb6f993a472  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Funs.lean
+ c3d0a193cba91a5aa663cb257ce7902162f2f4128afe49f0fa3eddff674f6e2f  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Types.lean
+-2a246b48c8aaf2a3ce79d0b491846eef441b3f0793c2db6e8aa1b1b838d88ca7  verification/experiments/stage1-protocol/registered.py
++ac48733a082e04214819cf00bdd6af4e8505cecff4bc06ededea8d13aa6d8b10  verification/experiments/stage1-protocol/registered.py
+ 178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1  verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in
+ b1f5519d7696c27e1b5779234d5bbfaefdd04a29471ab923f26291a19bebcc1d  verification/experiments/stage1-protocol/retention-lane/LaneModel.lean.in
+ 3f8771a4d4f4ac647bcc0c44ca6e30f2ea919f7f20e51fa4a12304480e055343  verification/experiments/stage1-protocol/retention-lane/LaneProofs.lean.in
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2871,3 +2871,5 @@
+ ### #635 · 恢复 Unload 时核对当前 VM
+
+ 无 seal 的完整结束回执相等，且来源行校验通过时，正常 work 对缺失和不匹配的 VM 均返回 CorruptStore；仅比较回执的真实 Rust 错误版在两条记录上均构造携带 saved VM 的完整请求。同 VM 的正常见证及两种父调用使用相同的类型、World、行校验器和构造器。定理、原生对照及已解码输入边界见[组件说明](../verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/README.md)。
++
++同一段的差异定理进一步覆盖任意后续调用结果。校验成功且完整回执相等时，正常版与 receipt-only 返回不同结果，当且仅当当前 VM 与 saved 不匹配且错误版后续未返回 CorruptStore。VM 匹配时两版后续结果完全相同。带保存计划但沙箱查询为空的解码值见证对任意当前 VM 都返回同一个 CorruptStore。该见证的 World 查询边界和原生覆盖范围见[组件说明](../verification/experiments/stage1-protocol/unload-parent-link/continued-receipt-only/README.md)。
