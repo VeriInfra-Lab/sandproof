@@ -23,27 +23,32 @@ FUNS = row.LIB + '/Funs.lean'
 SYMBOL = 'controller.lifecycle_inbox.source_work.full.continuation.work'
 
 
-def wrong_parent(original, early):
+def project_parent(original, wrong, namespace, retained_prefix):
     marker = ('/-- [' + row.work.ROOT_FN + ']:').encode()
     ending = ('\nend ' + row.LIB + '\n').encode()
     bodies = []
-    for data in (original, early):
+    for data in (original, wrong):
         if data.count(marker) != 1 or not data.endswith(ending):
             raise ValueError('expected the last complete work declaration in both generated files')
         prefix, declaration = data.removesuffix(ending).split(marker)
         if declaration.count(b'\ndef ') != 1 or ('\ndef ' + SYMBOL + '\n').encode() not in declaration:
             raise ValueError('unexpected declaration in the generated work suffix')
         bodies.append((prefix, marker + declaration))
-    if bodies[0][0] != bodies[1][0] or bodies[0][1] == bodies[1][1]:
+    if retained_prefix(bodies[0][0]) != bodies[1][0] or bodies[0][1] == bodies[1][1]:
         raise ValueError('expected only the work declaration to change')
     # Put the complete second declaration in a nested namespace. Its original calls
     # resolve in SandproofJointRow; both parents use one validator and one set of types.
     return (b'import SandproofJointRow.Funs\n\nopen Aeneas Aeneas.Std Result ControlFlow Error\n'
-            b'namespace SandproofJointRow.SavedOrderEarly\nvariable [Representations] [Calls]\n\n'
-            + bodies[1][1] + b'\nend SandproofJointRow.SavedOrderEarly\n')
+            + f'namespace SandproofJointRow.{namespace}\nvariable [Representations] [Calls]\n\n'.encode()
+            + bodies[1][1] + f'\nend SandproofJointRow.{namespace}\n'.encode())
 
 
-def capture(original, correct, original_ir, compiled, tools, folder):
+def wrong_parent(original, early):
+    return project_parent(original, early, 'SavedOrderEarly', lambda prefix: prefix)
+
+
+def capture(original, correct, original_ir, compiled, tools, folder, *, variant=EARLY,
+            component=HERE, project_parent=wrong_parent, changed_interfaces=()):
     folder.mkdir()
     src = folder / 'source'
     src.mkdir()
@@ -52,13 +57,13 @@ def capture(original, correct, original_ir, compiled, tools, folder):
         bundle.extractall(src, filter='data')
     parent = src / row.PARENT
     previous = parent.read_bytes()
-    moved = work_source(previous, EARLY)
+    moved = work_source(previous, variant)
     if (compiled['cases']['original']['rust'] != hashlib.sha256(previous).hexdigest()
-            or compiled['cases'][EARLY]['rust'] != hashlib.sha256(moved).hexdigest()):
+            or compiled['cases'][variant]['rust'] != hashlib.sha256(moved).hexdigest()):
         raise ValueError('the two SQLite readers must compile the same selected parents')
     parent.write_bytes(moved)
     (folder / 'generated').mkdir()
-    rec = dict(complete=False, variant=EARLY, commands=[], source=correct['source'],
+    rec = dict(complete=False, variant=variant, commands=[], source=correct['source'],
                archive=correct['archive'], parent=selection.digest(parent), profile=row.profile())
     try:
         env = dict(os.environ, CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true', CARGO_TARGET_DIR=str(folder / 'target'))
@@ -74,7 +79,7 @@ def capture(original, correct, original_ir, compiled, tools, folder):
         if (data['has_errors'] or any(opts[k] != value for k, value in rec['profile']['charon_options'].items())
                 or any(opts[k] for k in ('exclude', 'start_from_if_exists', 'no_typecheck', 'skip_borrowck', 'ullbc'))
                 or [v['key'] for v in view['target_information']] != [target]):
-            raise ValueError('unexpected early-validation LLBC options or target')
+            raise ValueError('unexpected work mutation LLBC options or target')
         def local_sources(translated):
             rows = [(f['name']['Local'], f['contents']) for f in translated['files']
                     if f and 'Local' in f['name'] and not Path(f['name']['Local']).is_absolute()]
@@ -91,15 +96,15 @@ def capture(original, correct, original_ir, compiled, tools, folder):
                         or wrong[name] != (expected.decode() if content is not None else None)):
                     raise ValueError('unexpected compiler input: ' + name)
         generated = selection.generated_files(folder / 'generated')
-        expected = json.loads((HERE / 'generated-inputs.json').read_bytes())
+        expected = json.loads((component / 'generated-inputs.json').read_bytes())
         if generated != expected or any(generated[n] != correct['generated'][n] for n in generated
-                                        if n not in (FUNS, 'translation.json')):
+                                        if n not in (FUNS, 'translation.json', *changed_interfaces)):
             raise ValueError('unexpected generated declaration, type or external interface')
         mapping = json.loads((folder / 'generated/translation.json').read_bytes())['functions']
         for symbol, source in ((row.work.ROOT_FN, row.PARENT), (row.VALIDATE, row.VALIDATOR),
                                (row.BINDING, row.VALIDATOR), (row.work.WORK + '::full::key', row.FULL)):
             selection.check_function_mapping(view['fun_decls'], mapping, symbol, row.LIB, str(source))
-        actual = wrong_parent((original / 'generated' / FUNS).read_bytes(), (folder / 'generated' / FUNS).read_bytes())
+        actual = project_parent((original / 'generated' / FUNS).read_bytes(), (folder / 'generated' / FUNS).read_bytes())
         if selection.digest(archive) != correct['archive']:
             raise ValueError('the shared source archive changed')
         rec.update(complete=True, ir=selection.digest(ir), generated=generated, local_sources=sorted(normal))
