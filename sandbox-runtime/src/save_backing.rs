@@ -1,6 +1,8 @@
 //! Identity of the single private writable disk used by a whole-root Save.
 use super::jail::{self, DirectoryIdentity};
-use super::{Runtime, RuntimeError, RuntimeProcessIdentity, path_present, read_trusted_record};
+use super::{
+    ProcessRecord, Runtime, RuntimeError, RuntimeProcessIdentity, path_present, read_trusted_record,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io, os::unix::fs::MetadataExt, path::PathBuf};
@@ -157,16 +159,20 @@ impl Runtime {
     pub(super) fn retired_save_backing(
         &self,
         id: &str,
-        source: &RuntimeProcessIdentity,
-    ) -> Option<[u8; 32]> {
-        let original: SaveBacking =
-            read_trusted_record(&self.save_backing_record(id, REGISTERED)).ok()?;
-        let removed: SaveBacking =
-            read_trusted_record(&self.save_backing_record(id, REMOVED)).ok()?;
-        if original != removed || &original.source != source {
-            return None;
+        process: &ProcessRecord,
+    ) -> Result<Option<[u8; 32]>, RuntimeError> {
+        let removed_path = self.save_backing_record(id, REMOVED);
+        if !path_present(&removed_path)? {
+            return Ok(None);
         }
-        original.digest().ok()
+        let original: SaveBacking = read_trusted_record(&self.save_backing_record(id, REGISTERED))?;
+        let removed: SaveBacking = read_trusted_record(&removed_path)?;
+        if original != removed || original.source != process.source_identity()? {
+            return Err(RuntimeError::IdentityMismatch(
+                "retired Save backing differs",
+            ));
+        }
+        Ok(Some(original.digest()?))
     }
 }
 

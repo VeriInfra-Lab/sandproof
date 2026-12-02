@@ -811,12 +811,15 @@ impl HostSlots for NodeHost {
         &self,
         context: &HostSlotContext,
     ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
-        self.release_host_slot(context)?;
-        Ok(self
-            .worker
-            .observe_released_save_backing(context)
-            .ok()
-            .flatten())
+        self.worker
+            .release_host_slot_with_save_backing(context)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::ReleaseSlot,
+                    FaultContext::slot(context),
+                )
+            })
     }
 
     fn release_lifecycle_host_slot(

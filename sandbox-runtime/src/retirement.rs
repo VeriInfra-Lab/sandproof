@@ -246,10 +246,7 @@ impl Runtime {
             }
             if manifest.files.contains_key("record.json") {
                 let process = self.read_record(id)?;
-                manifest.save_backing = process
-                    .source_identity()
-                    .ok()
-                    .and_then(|source| self.retired_save_backing(id, &source));
+                manifest.save_backing = self.retired_save_backing(id, &process)?;
                 manifest.process = Some(process);
             } else if !self.was_reclaimed_unlaunched(id)? {
                 return Err(RuntimeError::MissingRecord);
@@ -323,7 +320,7 @@ impl Runtime {
         self.observe_retired_locked(id, manifest)
     }
 
-    /// Finish a freshly observed unload on a single exclusive slot lock. Install the
+    /// Finish physical retirement on a single exclusive slot lock. Install the
     /// original Releasing record before destructive work; the node publishes Free
     /// under this same lock only after the final physical and node observations.
     /// An interruption leaves only the durable manifest for the ordinary recovery path.
@@ -331,19 +328,19 @@ impl Runtime {
     /// # Errors
     /// Gate, identity, observation, cleanup and publication errors propagate to
     /// the caller, including an uncertain write of either durable slot record.
-    pub fn with_fresh_unload_retirement<E: From<RuntimeError>>(
+    pub fn with_slot_retirement<T, E: From<RuntimeError>>(
         &self,
         id: &str,
         manifest: &RetirementManifest,
         install_releasing: impl FnOnce() -> Result<(), E>,
         remove_node_files: impl FnOnce() -> Result<(), E>,
-        publish_free: impl FnOnce() -> Result<(), E>,
-    ) -> Result<(), E> {
+        publish_free: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         self.validate_retirement_manifest(id, manifest)?;
         let gate = self
             .acquire_helper_gate()?
             .ok_or(RuntimeError::InvalidConfiguration(
-                "unload retirement requires an exclusive physical slot",
+                "retirement requires an exclusive physical slot",
             ))?;
         install_releasing()?;
         self.retire_claim_locked(id, manifest, Some(&gate))?;
@@ -402,13 +399,24 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
+        self.with_released_slot(id, manifest, || Ok(()))
+    }
+
+    /// Recheck the original Free cell and consume the immutable result while
+    /// the exact slot gate still excludes reuse.
+    /// # Errors
+    /// Propagates original physical and caller-side observations.
+    pub fn with_released_slot<T, E: From<RuntimeError>>(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+        observe: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         self.validate_retirement_manifest(id, manifest)?;
         let _gate = self.acquire_helper_gate()?;
         self.verify_retirement_locations(id, manifest)?;
-        if path_present(&self.config.chroot_base.join(".claims").join(id))? {
-            return Err(RuntimeError::IdentityMismatch("retired claim still exists"));
-        }
-        self.require_retired_conntrack_absent(id)
+        self.verify_retired_claim_and_flows(id)?;
+        observe()
     }
 
     fn observe_retired_locked(
