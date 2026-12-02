@@ -20,7 +20,9 @@ from unittest.mock import Mock, patch
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout import checkpoint_candidate, checkpoint_linux as linux
 from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
+from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.service import _read_frame, _reply, _write_frame, import_trailer
+from tools.hot_fanout.whole_vm import WholeVmGuest
 from tools.tests.test_checkpoint_guest import SAMPLES
 
 OP = {"deployment": "demo", "owner": "owner", "window": 1, "sequence": 2}
@@ -254,6 +256,19 @@ class MaterialTests(unittest.TestCase):
             return {"operation": "checkpoint_capture_failure_cleanup", "version": 1, "plan": plan.wire(),
                     "manifest": raw, "manifest_sha256": hashlib.sha256(raw.encode()).hexdigest()}
 
+        # A whole-VM pause reads the same journal after failed Save cleanup.
+        legacy = self.root / "fanout"
+        cgroups = self.root / "fanout-cgroups"
+        data = self.root / "fanout-data"
+        for directory in (legacy, cgroups, data):
+            directory.mkdir()
+        fanout = SimpleNamespace(state=legacy, backend=SimpleNamespace(cgroups=cgroups, data=data))
+        freeze = {"version": 1, "operation": "checkpoint_freeze_whole_vm_branches",
+                  "freeze": {"source_runtime_id": plan.runtime_id, "source_generation": plan.generation,
+                             "capture": {"original": "whole-vm-capture"}, "source_work_sha256": "a" * 64,
+                             "full_work_sha256": "b" * 64, "roster_sha256": "c" * 64, "members": []}}
+        observe_freeze = dict(freeze, operation="checkpoint_observe_whole_vm_branches")
+
         cleanup = cleanup_request(manifest)
         observe = dict(cleanup, operation="checkpoint_capture_failure_observe")
         journal = self.root / "journal"
@@ -283,6 +298,9 @@ class MaterialTests(unittest.TestCase):
             self.assertEqual(owner.dispatch(observe)["status"], "unknown")
             self.assertFalse(slot.exists())
             self.assertFalse((self.materials.root / name).exists())
+            whole = WholeVmGuest(RestoreGuest(owner, None, None), fanout)
+            self.assertEqual(whole.dispatch(freeze)["fault"]["code"], "workspace-has-pending-effects")
+            self.assertEqual(whole.dispatch(observe_freeze)["fault"]["code"], "original-roster-not-recorded")
             client, server = socket.socketpair()
             with client, server:
                 client.settimeout(2)
@@ -304,6 +322,10 @@ class MaterialTests(unittest.TestCase):
                 owner.dispatch(cleanup_request(dict(manifest, tool=[2] * 32)))
             self.assertEqual(owner.dispatch({"operation": "checkpoint_observe", "version": 1,
                                              "plan": plan.wire()})["status"], "capture_failed")
+            whole = WholeVmGuest(RestoreGuest(owner, None, None), fanout)
+            expected = {"version": 1, "status": "frozen", "freeze": freeze["freeze"]}
+            self.assertEqual(whole.dispatch(freeze), expected)
+            self.assertEqual(whole.dispatch(observe_freeze), expected)
 
     @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
     def test_pidfd_closed_when_poll_registration_fails(self):
