@@ -16,8 +16,16 @@ for file in lean-toolchain lake-manifest.json tools/lean_session.py scripts/lean
     cp "$root/$file" "$file"
 done
 mkdir -p BranchObservationGuardProof verification/aeneas/{branch-observation-good,branch-observation-wrong}
-cp "$root/$d/"{Guard,Waiting,Audit}.lean BranchObservationGuardProof/
+cp "$root/$d/"{Guard,Waiting,Transition,Audit}.lean BranchObservationGuardProof/
 cp "$root/$d/lakefile.toml" .
 cp -R "$root/$d/generated/correct/BranchObservationGood" verification/aeneas/branch-observation-good/
 cp -R "$root/$d/generated/wrong/BranchObservationWrong" verification/aeneas/branch-observation-wrong/
+variants=(Correct LostDeadline ReplacedObservation)
+locations=(correct lost-deadline replaced-observation)
+for ix in "${!variants[@]}"; do
+    variant="${variants[$ix]}"
+    target="verification/aeneas/branch-wait-${locations[$ix]}"
+    mkdir -p "$target"
+    cp -R "$root/$d/generated/transition/$variant/BranchWait$variant" "$target/"
+done
 bash "$d/run-lean.sh"

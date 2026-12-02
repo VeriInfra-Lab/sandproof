@@ -1,9 +1,9 @@
-"""Admit the three real non-stale service responses from one work directory."""
+"""Admit the real non-stale service responses from one work directory."""
 import json
 from pathlib import Path
 import sys
 
-expected = ("Guard", "Waiting", "Audit")
+expected = ("Guard", "Waiting", "Transition", "Audit")
 records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 if len(records) != len(expected):
     raise ValueError("incomplete Lean service results")

@@ -18,7 +18,7 @@ lake env lean -DwarningAsError=true BranchObservationGuardProof/Audit.lean > ker
 /usr/bin/python3.12 -B - <<'PY' > service-input.jsonl
 import hashlib,json
 from pathlib import Path
-paths=('Guard','Waiting','Audit')
+paths=('Guard','Waiting','Transition','Audit')
 for name in paths:
     p=Path(f'BranchObservationGuardProof/{name}.lean')
     print(json.dumps(dict(tool='lean_diagnostic_messages',arguments={'file_path':str(p)},

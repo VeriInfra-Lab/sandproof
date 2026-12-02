@@ -8,6 +8,8 @@ root = Path(sys.argv[1])
 branch = "controller-service/src/application/coordinator/branching.rs"
 gateway = "sandbox-host-service/src/data_gateway.rs"
 wait = "sandbox-host-service/src/data_gateway/gate_wait.rs"
+decision = "sandbox-host-service/src/data_gateway/pre_dispatch.rs"
+admission = "sandbox-api/src/admission.rs"
 drain = "controller-service/src/application/data_drain.rs"
 revocation = "sandbox-data-transport/src/revocation.rs"
 
@@ -44,8 +46,13 @@ ordered(dispatch, ["self.inner.lock()", ".host_branch_data_route(", "*permit.rev
 loop = section(wait, "pub(super) async fn authorize_data", "pub(super) async fn launch_authorized")
 ordered(loop, ["let original = pending.clone()", "spawn_blocking", "let _lease = lease;",
                "authorize(kind, original.as_ref())", "timeout_at(deadline, check)",
-               "Ok(Ok(grant)) if !wait.expired()", "ObservationPending(original))) if initial",
-               "pending = Some(original)", "wait.retry().await", "PortError::DataGateBusy"])
+               ".map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?", "Ok(Ok(grant))",
+               "Completion::Granted(grant)", "Arc::ptr_eq(original, &observation)",
+               "Completion::ObservationPending(observation)",
+               "decide(completion, initial, wait.expired(), same_observation)",
+               "Decision::Grant(grant) => return Ok(grant)", "Decision::RejectLate",
+               "Decision::WaitForObservation(original)", "pending = Some(original)",
+               "wait.retry().await", "PortError::DataGateBusy"])
 for forbidden in ("try_launch(", "forward_via_relay(", "spawn_host_branch_data_relay(", "prepare_body("):
     if forbidden in loop:
         raise ValueError(f"dispatch or body operation in authorization loop: {forbidden}")
@@ -57,5 +64,12 @@ assert handler.count("forward_via_relay(") == 1
 retry = section(wait, "pub(super) async fn launch_authorized", "enum LaunchFailure")
 ordered(retry, ["try_launch(", "Ok(launched) => return Ok(launched)",
                 "Err(LaunchFailure::GateBusy)", "until_revoked(", "false).await", "same_channel("])
-for name in (branch, gateway, wait, drain, revocation):
+launch = section(wait, "async fn try_launch", "#[cfg(test)]")
+ordered(launch, ["spawn_blocking", "let _lease = request_lease", "Instant::now() >= deadline",
+                 "launch(&permit, control)", "Ok(child) => Ok((permit, drain::RelayProcess::new(child)))",
+                 "Err(PortError::DataGateBusy) => Err(LaunchFailure::GateBusy)"])
+assert launch.count("launch(&permit, control)") == 1
+ordered(source(admission), ["pub struct RequestLease", "OwnedSemaphorePermit"])
+assert source(wait).count("pre_dispatch::{Completion, Decision, decide}") == 1
+for name in (branch, gateway, wait, decision, admission, drain, revocation):
     print(hashlib.sha256((root / name).read_bytes()).hexdigest(), name)
