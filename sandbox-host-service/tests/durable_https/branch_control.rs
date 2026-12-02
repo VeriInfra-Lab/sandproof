@@ -1268,6 +1268,7 @@ mod checkpoint_save {
         lifecycle::ContentDigest,
     };
     use std::{
+        fmt::Write as _,
         fs::DirBuilder,
         io::Write,
         os::unix::{fs::DirBuilderExt, net::UnixStream},
@@ -1313,7 +1314,7 @@ mod checkpoint_save {
             assert_eq!(request["plan"]["max_material_bytes"], 128);
             assert_eq!(request["plan"]["generation"], 1);
             if request["operation"] == "checkpoint_capture_retire" {
-                return self.retire(request, call);
+                return self.retire(&request, call);
             }
             if call == 0 {
                 assert_eq!(request["operation"], "checkpoint_capture");
@@ -1349,7 +1350,7 @@ mod checkpoint_save {
     }
 
     impl Guest {
-        fn retire(&self, request: Value, call: usize) -> Result<Vec<u8>, ApplicationError> {
+        fn retire(&self, request: &Value, call: usize) -> Result<Vec<u8>, ApplicationError> {
             let plan = self
                 .app
                 .checkpoint_capture_plan(&self.context, &self.dispatch, &self.root)
@@ -1363,15 +1364,13 @@ mod checkpoint_save {
                 panic!("retirement preceded durable adoption");
             };
             assert_eq!(request["adoption"]["files"], json!([file(0), file(1)]));
-            let manifest: String = adopted
-                .manifest_sha256
-                .as_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let mut manifest = String::with_capacity(64);
+            for byte in adopted.manifest_sha256.as_bytes() {
+                write!(manifest, "{byte:02x}").unwrap();
+            }
             assert_eq!(request["adoption"]["manifest_sha256"], manifest);
             let mut original = self.retirement.lock().unwrap();
-            assert_eq!(original.get_or_insert_with(|| request.clone()), &request);
+            assert_eq!(original.get_or_insert_with(|| request.clone()), request);
             let mut reply = json!({"version":1, "status":"retired", "plan":request["plan"],
                 "adoption":request["adoption"]});
             match call {

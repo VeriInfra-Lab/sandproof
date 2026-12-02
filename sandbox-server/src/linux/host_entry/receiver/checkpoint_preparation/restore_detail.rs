@@ -281,20 +281,11 @@ fn valid_safe_summary(summary: &str, line_sha256: &str, location: &str, file_mod
         });
     }
     let predicate = match summary.split_once(" (") {
-        Some((predicate, errno))
-            if matches!(
-                errno,
-                "ENOENT=2)"
-                    | "EPERM=1)"
-                    | "EACCES=13)"
-                    | "EINVAL=22)"
-                    | "ENOSPC=28)"
-                    | "ENOMEM=12)"
-                    | "EIO=5)"
-            ) =>
-        {
-            predicate
-        }
+        Some((
+            predicate,
+            "ENOENT=2)" | "EPERM=1)" | "EACCES=13)" | "EINVAL=22)" | "ENOSPC=28)" | "ENOMEM=12)"
+            | "EIO=5)",
+        )) => predicate,
         Some(_) => return false,
         None => summary,
     };

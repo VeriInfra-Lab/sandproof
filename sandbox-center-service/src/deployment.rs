@@ -545,6 +545,29 @@ fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyEr
     Ok(())
 }
 
+fn invalid_historical_carriers(saved: &CheckpointSaveFile, metadata: &RegistryMetadata) -> bool {
+    let grant = &saved.isolated_validation;
+    saved.historical_fork.as_ref().is_some_and(|profile| {
+        let mut revisions = std::collections::HashSet::new();
+        let mut carriers =
+            std::iter::once(&profile.cold_create).chain(&profile.retained_cold_creates);
+        profile.retained_cold_creates.len() > 31
+            || !carriers.clone().any(|carrier| {
+                carrier.template_revision == saved.revision
+                    && &carrier.template_digest == grant.descriptor_digest.as_bytes()
+            })
+            || carriers.any(|carrier| {
+                !revisions.insert(&carrier.template_revision)
+                    || carrier.startup_timeout_ms == 0
+                    || carrier.timeout_ms == 0
+                    || carrier.timeout_ms > carrier.max_lifetime_ms
+                    || !metadata
+                        .artifact_binding(&carrier.template_revision, &carrier.template_digest)
+                        .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
+            })
+    })
+}
+
 fn checkpoint_registration(
     metadata: RegistryMetadata,
     checkpoint: Option<CheckpointSaveFile>,
@@ -563,25 +586,7 @@ fn checkpoint_registration(
         .map_err(|_| AssemblyError::InvalidConfiguration)?;
     if saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
         || descriptor.owner != Some(grant.tenant.get())
-        || saved.historical_fork.as_ref().is_some_and(|profile| {
-            let mut revisions = std::collections::HashSet::new();
-            let carriers =
-                std::iter::once(&profile.cold_create).chain(&profile.retained_cold_creates);
-            profile.retained_cold_creates.len() > 31
-                || !carriers.clone().any(|carrier| {
-                    carrier.template_revision == saved.revision
-                        && &carrier.template_digest == grant.descriptor_digest.as_bytes()
-                })
-                || carriers.into_iter().any(|carrier| {
-                    !revisions.insert(&carrier.template_revision)
-                        || carrier.startup_timeout_ms == 0
-                        || carrier.timeout_ms == 0
-                        || carrier.timeout_ms > carrier.max_lifetime_ms
-                        || !metadata
-                            .artifact_binding(&carrier.template_revision, &carrier.template_digest)
-                            .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
-                })
-        })
+        || invalid_historical_carriers(&saved, &metadata)
     {
         return Err(AssemblyError::InvalidConfiguration);
     }

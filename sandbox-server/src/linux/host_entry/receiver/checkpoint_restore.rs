@@ -85,7 +85,7 @@ impl RegisteredHost {
             .await
             .map_err(restore_receive_error)?
             .ok_or(ReceiveError::Unavailable)?;
-        let close = confirmed_position(progress, RecoveryAction::VerifyAndReserve)?;
+        let close = confirmed_position(&progress, RecoveryAction::VerifyAndReserve)?;
         let initial = action == CheckpointPreparationAction::Prepare;
         if initial {
             self.checkpoint_restore_close_ingress(
@@ -102,7 +102,7 @@ impl RegisteredHost {
         // Observations never establish the first fence or send Freeze. The
         // drained ingress guard independently checks the exact durable host
         // reservation, gate, and relay census on both paths.
-        let freeze = confirmed_position(close, RecoveryAction::CloseRoutes)?;
+        let freeze = confirmed_position(&close, RecoveryAction::CloseRoutes)?;
         let frozen = self
             .checkpoint_restore_effect(
                 context.clone(),
@@ -117,23 +117,16 @@ impl RegisteredHost {
         if !frozen.is_some_and(|evidence| evidence.effect == RestoreGuestEffect::SourceFrozen) {
             return Err(ReceiveError::Unavailable);
         }
-        let prepare = confirmed_position(freeze, RecoveryAction::DrainAndFreezeSource)?;
+        let prepare = confirmed_position(&freeze, RecoveryAction::DrainAndFreezeSource)?;
         self.checkpoint_restore_prepare(context, root, original, prepare, action)
             .await
             .map_err(restore_receive_error)
     }
 
-    async fn registered_restore_plan(
+    fn restore_registration(
         &self,
-        call: &RestorePreparationCall,
-        context: &AuthenticatedCenterContext,
-    ) -> Result<(PathBuf, RegisteredRestorePlan, RecoveryProgress), ReceiveError> {
-        use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
-        use sandproof_node::branch_recovery::RecoveryPlan;
-        use sandproof_protocol::checkpoint::Action;
-        use std::num::NonZeroU64;
-
-        let dispatch = &call.dispatch;
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+    ) -> Result<(PathBuf, ContentDigest, std::num::NonZeroU64), ReceiveError> {
         let config = self
             .checkpoint_save
             .as_ref()
@@ -158,6 +151,21 @@ impl RegisteredHost {
                     .then_some(config.isolated_validation.descriptor_digest)
             })
             .ok_or(ReceiveError::Unavailable)?;
+        Ok((root, descriptor, config.max_bytes))
+    }
+
+    async fn registered_restore_plan(
+        &self,
+        call: &RestorePreparationCall,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<(PathBuf, RegisteredRestorePlan, RecoveryProgress), ReceiveError> {
+        use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
+        use sandproof_node::branch_recovery::RecoveryPlan;
+        use sandproof_protocol::checkpoint::Action;
+        use std::num::NonZeroU64;
+
+        let dispatch = &call.dispatch;
+        let (root, descriptor, max_bytes) = self.restore_registration(dispatch)?;
         let Action::Restore {
             expected,
             checkpoint,
@@ -231,7 +239,7 @@ impl RegisteredHost {
                 runtime_generation: NonZeroU64::new(carrier.generation())
                     .ok_or(ReceiveError::Conflict)?,
                 scope,
-                material_budget: config.max_bytes,
+                material_budget: max_bytes,
             },
         )
         .map_err(|_| ReceiveError::Conflict)?;
@@ -277,7 +285,7 @@ impl RegisteredHost {
                     }
                     let proof = observe_registered_selection(
                         plan.guest(),
-                        progress,
+                        &progress,
                         assignment,
                         prepared,
                         apply,
@@ -344,7 +352,7 @@ impl RegisteredHost {
                         }
                         retire_registered_source(
                             plan.guest(),
-                            progress,
+                            &progress,
                             assignment,
                             prepared,
                             listener,
@@ -395,7 +403,7 @@ impl RegisteredHost {
         else {
             return Ok(None);
         };
-        let resume = confirmed_position(discard, RecoveryAction::DiscardCandidate)?;
+        let resume = confirmed_position(&discard, RecoveryAction::DiscardCandidate)?;
         let resume_position = resume.clone();
         let continued = self
             .restore_control(
@@ -412,7 +420,7 @@ impl RegisteredHost {
         if !continued {
             return Ok(None);
         }
-        let ready = confirmed_position(resume.clone(), RecoveryAction::ContinueSource)?;
+        let ready = confirmed_position(&resume, RecoveryAction::ContinueSource)?;
         let listener = self
             .restore_control(
                 context.clone(),
@@ -461,7 +469,7 @@ fn restore_receive_error(error: ApplicationError) -> sandproof_internal::Receive
 }
 
 fn confirmed_position(
-    progress: RecoveryProgress,
+    progress: &RecoveryProgress,
     action: RecoveryAction,
 ) -> Result<RecoveryProgress, sandproof_internal::ReceiveError> {
     recovery_position(progress, action, ActionOutcome::Confirmed)
@@ -469,7 +477,7 @@ fn confirmed_position(
 }
 
 fn recovery_position(
-    progress: RecoveryProgress,
+    progress: &RecoveryProgress,
     action: RecoveryAction,
     outcome: ActionOutcome,
 ) -> Result<RecoveryProgress, JournalError> {
@@ -491,17 +499,17 @@ fn selected_position(mut progress: RecoveryProgress) -> Result<RecoveryProgress,
         RecoveryAction::DrainAndFreezeSource,
         RecoveryAction::PrepareCandidate,
     ] {
-        progress = confirmed_position(progress, action)?;
+        progress = confirmed_position(&progress, action)?;
     }
     let progress = recovery_position(
-        progress,
+        &progress,
         RecoveryAction::ResolveSelection {
             prefer: Selection::Candidate,
         },
         ActionOutcome::Decided(Selection::Candidate),
     )
     .map_err(|_| ReceiveError::Conflict)?;
-    confirmed_position(progress, RecoveryAction::FenceSource)
+    confirmed_position(&progress, RecoveryAction::FenceSource)
 }
 
 fn keep_source_position(mut progress: RecoveryProgress) -> Result<RecoveryProgress, ReceiveError> {
@@ -510,16 +518,16 @@ fn keep_source_position(mut progress: RecoveryProgress) -> Result<RecoveryProgre
         RecoveryAction::CloseRoutes,
         RecoveryAction::DrainAndFreezeSource,
     ] {
-        progress = confirmed_position(progress, action)?;
+        progress = confirmed_position(&progress, action)?;
     }
     let failed = recovery_position(
-        progress,
+        &progress,
         RecoveryAction::PrepareCandidate,
         ActionOutcome::PreparationFailed,
     )
     .map_err(|_| ReceiveError::Conflict)?;
     recovery_position(
-        failed,
+        &failed,
         RecoveryAction::ResolveSelection {
             prefer: Selection::Source,
         },
@@ -549,7 +557,7 @@ struct RegisteredActivation {
 
 fn observe_registered_selection(
     plan: &sandproof_host_service::checkpoint_material::restore::RestoreGuestPlan,
-    progress: RecoveryProgress,
+    progress: &RecoveryProgress,
     assignment: &RestoreSdkAssignment,
     prepared: ContentDigest,
     apply: bool,
@@ -559,7 +567,7 @@ fn observe_registered_selection(
         return Ok(None);
     };
     let mut active = plan.drive_registered_effect(
-        &progress,
+        progress,
         source,
         Some(prepared),
         Some(assignment),
@@ -568,7 +576,7 @@ fn observe_registered_selection(
     )?;
     if active.is_none() && apply {
         active = plan.drive_registered_effect(
-            &progress,
+            progress,
             source,
             Some(prepared),
             Some(assignment),
@@ -606,7 +614,7 @@ fn observe_registered_selection(
 
 fn retire_registered_source(
     plan: &sandproof_host_service::checkpoint_material::restore::RestoreGuestPlan,
-    progress: RecoveryProgress,
+    progress: &RecoveryProgress,
     assignment: &RestoreSdkAssignment,
     prepared: ContentDigest,
     listener: ContentDigest,
@@ -628,7 +636,7 @@ fn retire_registered_source(
         return Err(JournalError::ConflictingReceipt);
     }
     let published = recovery_position(
-        ready.clone(),
+        &ready,
         RecoveryAction::PublishCandidate,
         ActionOutcome::Confirmed,
     )?;
@@ -772,7 +780,7 @@ impl RegisteredHost {
             ingress,
             move |plan, mut guest, _, _, _, _| {
                 plan.guest().drive_registered_effect(
-                    &progress,
+                    progress,
                     source,
                     None,
                     None,

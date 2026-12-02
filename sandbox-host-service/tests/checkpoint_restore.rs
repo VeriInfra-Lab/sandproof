@@ -319,7 +319,7 @@ impl RestoreGuestTransport for CredentialGuest {
             request["operation"],
             "checkpoint_restore_bind_source_credential"
         );
-        assert!(request["access_token"] == "opaque-host-only-test-secret");
+        assert_eq!(request["access_token"], "opaque-host-only-test-secret");
         let mut reply = self.reply.clone();
         reply["version"] = request["version"].clone();
         reply["runtime"] = request["runtime"].clone();
@@ -397,36 +397,7 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
         prepared,
         workspace: "/work",
     };
-    let credential = "opaque-host-only-test-secret";
-    assert!(
-        bound()
-            .bind_source_credential(
-                credential,
-                &mut CredentialGuest {
-                    reply: json!({"status": "bound"}),
-                }
-            )
-            .unwrap()
-    );
-    assert!(
-        !bound()
-            .bind_source_credential(
-                credential,
-                &mut CredentialGuest {
-                    reply: json!({"status": "unknown"}),
-                }
-            )
-            .unwrap()
-    );
-    assert!(matches!(
-        bound().bind_source_credential(
-            credential,
-            &mut CredentialGuest {
-                reply: json!({"status": "bound", "access_token": credential}),
-            }
-        ),
-        Err(JournalError::InvalidHostEvidence)
-    ));
+    assert_restore_source_credential(&bound());
     check_freeze_exchange(&frozen_action, &bound(), fake(false, false));
     let adapter = original.clone();
     let position = progress.clone();
@@ -450,29 +421,80 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
         .await
         .is_err()
     );
+    assert_restore_prepare_once(&original, &progress, &mut fake(false, false), &history);
+
+    host.finish_checkpoint_reader(context.clone(), material_root.clone(), work.clone())
+        .await
+        .unwrap();
+    assert!(
+        host.with_checkpoint_reader::<()>(context, material_root, work, |_| panic!(
+            "finished reader reopened"
+        ))
+        .await
+        .is_err()
+    );
+}
+
+fn assert_restore_source_credential(plan: &RestoreGuestPlan) {
+    let credential = "opaque-host-only-test-secret";
+    assert!(
+        plan.bind_source_credential(
+            credential,
+            &mut CredentialGuest {
+                reply: json!({"status": "bound"}),
+            }
+        )
+        .unwrap()
+    );
+    assert!(
+        !plan
+            .bind_source_credential(
+                credential,
+                &mut CredentialGuest {
+                    reply: json!({"status": "unknown"}),
+                }
+            )
+            .unwrap()
+    );
+    assert!(matches!(
+        plan.bind_source_credential(
+            credential,
+            &mut CredentialGuest {
+                reply: json!({"status": "bound", "access_token": credential}),
+            }
+        ),
+        Err(JournalError::InvalidHostEvidence)
+    ));
+}
+
+fn assert_restore_prepare_once(
+    original: &RegisteredRestorePlan,
+    progress: &RecoveryProgress,
+    receiver: &mut FakeGuest,
+    history: &Mutex<Vec<String>>,
+) {
     let mut sent = false;
     let mut permit = |ordinal: usize, plan: &ContentDigest| {
         assert_eq!(ordinal, 0);
         assert_eq!(*plan, original.preparation().candidate_plans[0]);
         Ok(!std::mem::replace(&mut sent, true))
     };
-    let mut receiver = fake(false, false);
     let first = original
         .prepare_io(
-            &progress,
+            progress,
             9,
             CheckpointPreparationIo::Observe(&[None], &mut permit),
-            &mut receiver,
+            receiver,
         )
         .unwrap();
     assert!(matches!(&first, std::ops::ControlFlow::Continue(evidence) if evidence[0].is_some()));
     assert_eq!(
         original
             .prepare_io(
-                &progress,
+                progress,
                 9,
                 CheckpointPreparationIo::Observe(&[None], &mut permit),
-                &mut receiver
+                receiver
             )
             .unwrap(),
         first,
@@ -488,17 +510,6 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
             "checkpoint_material_observe",
             "checkpoint_observe"
         ]
-    );
-
-    host.finish_checkpoint_reader(context.clone(), material_root.clone(), work.clone())
-        .await
-        .unwrap();
-    assert!(
-        host.with_checkpoint_reader::<()>(context, material_root, work, |_| panic!(
-            "finished reader reopened"
-        ))
-        .await
-        .is_err()
     );
 }
 
