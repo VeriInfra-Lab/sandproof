@@ -121,7 +121,9 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             .await?
         {
             Some(SaveOutcome::Adopted(adoption)) => Ok(Some(adoption)),
-            Some(SaveOutcome::Cleanup(_)) => Err(ApplicationError::Failed),
+            Some(SaveOutcome::Cleanup(_) | SaveOutcome::SourceExited(_)) => {
+                Err(ApplicationError::Failed)
+            }
             None => Ok(None),
         }
     }

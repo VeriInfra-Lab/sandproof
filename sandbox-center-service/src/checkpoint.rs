@@ -221,11 +221,23 @@ enum Progress {
     },
     SaveCleaningUp {
         evidence: ContentDigest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_anchor: Option<Box<SaveExitAnchor>>,
     },
     Finished {
         disposition: HostDisposition,
         result_expires_at_ms: u64,
     },
+}
+
+/// Bounded original authority retained with one unresolved Save. It grants no
+/// physical evidence and is dropped when the original operation settles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SaveExitAnchor {
+    pub(crate) parent: sandproof_protocol::lifecycle::LifecycleAccessIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destroy: Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -661,7 +673,7 @@ impl Record {
                 Progress::Decided { candidates } => WorkPosition::Selected {
                     candidates: candidates.clone(),
                 },
-                Progress::CleaningUp { evidence } | Progress::SaveCleaningUp { evidence } => {
+                Progress::CleaningUp { evidence } | Progress::SaveCleaningUp { evidence, .. } => {
                     WorkPosition::CleaningUp {
                         evidence: *evidence,
                     }
@@ -1575,8 +1587,9 @@ impl CheckpointLedger {
                         }
                         Progress::Decided { candidates } => matches_candidates(&plan.allocation, candidates),
                         Progress::CleaningUp { evidence } => nonzero(*evidence),
-                        Progress::SaveCleaningUp { evidence } => {
+                        Progress::SaveCleaningUp { evidence, exit_anchor } => {
                             matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
+                                && exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))
                         }
                         _ => true,
                     }
