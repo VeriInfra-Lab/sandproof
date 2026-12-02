@@ -67,7 +67,32 @@ impl SharedBusinessAuthority {
         parents: Vec<MaterialParent>,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
-        self.accept_checkpoint_with_allocation(owner, request, || Ok(allocation), parents, now_ms)
+        self.accept_checkpoint_with_allocation(
+            owner,
+            request,
+            || Ok(allocation),
+            parents,
+            None,
+            now_ms,
+        )
+    }
+
+    pub(crate) fn accept_checkpoint_save_for_writer(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        allocation: Allocation,
+        writer_revision: Option<&ResourceId>,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        self.accept_checkpoint_with_allocation(
+            owner,
+            request,
+            || Ok(allocation),
+            Vec::new(),
+            writer_revision,
+            now_ms,
+        )
     }
 
     /// Admit a public restore using the successor of the original execution.
@@ -96,6 +121,7 @@ impl SharedBusinessAuthority {
                 Ok(Allocation::Restore { execution })
             },
             Vec::new(),
+            None,
             now_ms,
         )
     }
@@ -106,6 +132,7 @@ impl SharedBusinessAuthority {
         request: &Request,
         allocation: impl FnOnce() -> Result<Allocation, PortError>,
         parents: Vec<MaterialParent>,
+        writer_revision: Option<&ResourceId>,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
@@ -152,6 +179,9 @@ impl SharedBusinessAuthority {
             parents,
             now_ms,
         )?;
+        if writer_revision.is_some_and(|revision| revision != &plan.template_revision) {
+            return Err(PortError::Conflict);
+        }
         authority
             .decide(|confirmed| {
                 let mut next = confirmed.clone();

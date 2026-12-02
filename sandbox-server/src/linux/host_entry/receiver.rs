@@ -158,16 +158,27 @@ impl LifecycleReceiver for RegisteredHost {
             }
         }
         let count = call.branches.targets.len();
+        let scope = call.material.scope.clone();
+        let preparation_has_readers = !preparation.readers.is_empty();
         self.facade
             .lifecycle()
             .prepare_historical_fork(context, call, config.root, binding, move |host, parent| {
-                let native = host.prepare_branch_control(
-                    parent.sandbox(),
-                    parent.vm(),
-                    parent.generation(),
-                    &config.native_pin,
-                    count,
-                )?;
+                let native = if preparation_has_readers {
+                    host.prepare_historical_branch_control(
+                        parent,
+                        &config.native_pin,
+                        &scope,
+                        count,
+                    )?
+                } else {
+                    host.prepare_branch_control(
+                        parent.sandbox(),
+                        parent.vm(),
+                        parent.generation(),
+                        &config.native_pin,
+                        count,
+                    )?
+                };
                 Ok(native.map(|driver| {
                     NativeSaveGuest(
                         driver,

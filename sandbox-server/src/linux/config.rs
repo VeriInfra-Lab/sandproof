@@ -80,6 +80,8 @@ pub(super) struct NativeSettings {
 #[serde(deny_unknown_fields)]
 pub(super) struct HotFanoutSettings {
     template: HotFanoutTemplate,
+    #[serde(default)]
+    retained_templates: Vec<HotFanoutTemplate>,
     max_batches: u16,
     max_branches_per_vm: u16,
 }
@@ -188,6 +190,10 @@ pub(super) fn node_configuration(
         host_resources: config.host_resources.clone(),
         file_policy_digest: core::PolicyDigest(config.file_policy_digest),
         hot_fanout_template: config.hot_fanout.as_ref().map(|hot| hot.template.clone()),
+        retained_hot_fanout_templates: config
+            .hot_fanout
+            .as_ref()
+            .map_or_else(Vec::new, |hot| hot.retained_templates.clone()),
     }
 }
 

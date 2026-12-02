@@ -128,6 +128,15 @@ struct CheckpointSaveFile {
     allow_restore: bool,
     #[serde(default)]
     allow_conditional_close: bool,
+    #[serde(default)]
+    registered_whole_root: Option<RegisteredWholeRoot>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisteredWholeRoot {
+    revision: sandproof_protocol::ResourceId,
+    material: sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
 }
 
 #[derive(Deserialize)]
@@ -525,8 +534,18 @@ fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyEr
             || !matches!(file.credentials.as_slice(), [credential] if credential.tenant == grant.tenant.get())
             || !matches!(file.tenants.as_slice(), [budget] if budget.tenant.as_str() == tenant)
             || !file.bind.ip().is_loopback()
-            || ((saved.historical_fork.is_some() || saved.allow_conditional_close)
-                && file.branching.is_none())
+            || (saved.allow_conditional_close && file.branching.is_none())
+            || saved.historical_fork.as_ref().is_some_and(|history| {
+                file.branching.as_ref().is_none_or(|branching| {
+                    std::iter::once(&history.cold_create)
+                        .chain(&history.retained_cold_creates)
+                        .any(|carrier| {
+                            !branching
+                                .template_revisions
+                                .contains(&carrier.template_revision)
+                        })
+                })
+            })
         {
             return Err(AssemblyError::InvalidConfiguration);
         }
@@ -548,28 +567,85 @@ fn checkpoint_registration(
     if saved.storage_bytes.get() > saved.limits.max_storage_bytes_per_owner
         || descriptor.owner != Some(grant.tenant.get())
         || saved.historical_fork.as_ref().is_some_and(|profile| {
-            profile.cold_create.template_revision != saved.revision
-                || &profile.cold_create.template_digest != grant.descriptor_digest.as_bytes()
-                || profile.cold_create.startup_timeout_ms == 0
-                || profile.cold_create.timeout_ms == 0
-                || profile.cold_create.timeout_ms > profile.cold_create.max_lifetime_ms
+            let mut revisions = std::collections::HashSet::new();
+            let carriers =
+                std::iter::once(&profile.cold_create).chain(&profile.retained_cold_creates);
+            profile.retained_cold_creates.len() > 31
+                || !carriers.clone().any(|carrier| {
+                    carrier.template_revision == saved.revision
+                        && &carrier.template_digest == grant.descriptor_digest.as_bytes()
+                })
+                || carriers.into_iter().any(|carrier| {
+                    !revisions.insert(&carrier.template_revision)
+                        || carrier.startup_timeout_ms == 0
+                        || carrier.timeout_ms == 0
+                        || carrier.timeout_ms > carrier.max_lifetime_ms
+                        || !metadata
+                            .artifact_binding(&carrier.template_revision, &carrier.template_digest)
+                            .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
+                })
         })
     {
         return Err(AssemblyError::InvalidConfiguration);
     }
-    let metadata = match (saved.scope.as_str(), saved.whole_root_material) {
-        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == grant.descriptor_digest => {
-            metadata.with_standard_whole_root_checkpoints(saved.limits, saved.revision, material)
+    let mut templates = saved.historical_fork.as_ref().map_or_else(
+        || vec![saved.revision.clone()],
+        |profile| {
+            std::iter::once(&profile.cold_create)
+                .chain(&profile.retained_cold_creates)
+                .map(|carrier| carrier.template_revision.clone())
+                .collect()
+        },
+    );
+    templates.sort_unstable_by(|lhs, rhs| lhs.as_str().cmp(rhs.as_str()));
+    let registered = match (
+        saved.scope.as_str(),
+        saved.whole_root_material,
+        saved.registered_whole_root,
+    ) {
+        (WHOLE_ROOT_SCOPE, Some(material), registered)
+            if material.template == grant.descriptor_digest =>
+        {
+            if registered
+                .as_ref()
+                .is_some_and(|entry| entry.revision != saved.revision || entry.material != material)
+            {
+                return Err(AssemblyError::InvalidConfiguration);
+            }
+            Some(RegisteredWholeRoot {
+                revision: saved.revision.clone(),
+                material,
+            })
         }
-        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {
-            metadata.with_checkpoints(saved.limits, vec![saved.revision])
+        (_, None, registered) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {
+            registered
         }
         _ => return Err(AssemblyError::InvalidConfiguration),
+    };
+    let metadata = if let Some(registered) = registered {
+        if !metadata
+            .artifact_binding(
+                &registered.revision,
+                registered.material.template.as_bytes(),
+            )
+            .is_ok_and(|binding| binding.owner == Some(grant.tenant.get()))
+        {
+            return Err(AssemblyError::InvalidConfiguration);
+        }
+        metadata.with_registered_checkpoint_versions(
+            saved.limits,
+            templates,
+            registered.revision,
+            registered.material,
+        )
+    } else {
+        metadata.with_checkpoints(saved.limits, templates)
     }
     .map_err(|_| AssemblyError::InvalidConfiguration)?;
     Ok((
         metadata,
         Some(crate::CheckpointSavePolicy {
+            writer_revision: Some(saved.revision),
             scope: saved.scope,
             storage_bytes: saved.storage_bytes,
             historical_fork: saved.historical_fork,

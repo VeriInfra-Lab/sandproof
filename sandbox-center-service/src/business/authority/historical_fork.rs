@@ -37,6 +37,7 @@ pub struct HistoricalForkProvision {
     pub batch: ResourceId,
     pub trust_domain: ResourceId,
     pub cold_create: Option<CreateParameters>,
+    pub retained_cold_creates: Vec<CreateParameters>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,12 +177,24 @@ impl SharedBusinessAuthority {
                 phase @ (Some(SessionPhase::Unloaded | SessionPhase::Cleaned) | None) => {
                     // Session IDs are allocated monotonically and never reused.
                     // A published B proves a retired capture session once existed.
-                    let parameters = provision.cold_create.as_ref().ok_or(DecisionError::Unavailable)?;
-                    if parameters.template_revision != saved.template_revision {
+                    let mut carriers = provision.cold_create.iter()
+                        .chain(&provision.retained_cold_creates);
+                    let parameters = carriers.by_ref()
+                        .find(|candidate| candidate.template_revision == saved.template_revision)
+                        .ok_or(if provision.cold_create.is_none() && provision.retained_cold_creates.is_empty() {
+                            DecisionError::Unavailable
+                        } else {
+                            DecisionError::Conflict
+                        })?;
+                    if carriers.any(|candidate| candidate.template_revision == saved.template_revision) {
                         return Err(DecisionError::Conflict.into());
                     }
-                    current.metadata.artifact_binding(&parameters.template_revision, &parameters.template_digest)
+                    let artifact = current.metadata.artifact_binding(&parameters.template_revision, &parameters.template_digest)
                         .map_err(to_authority)?;
+                    let tenant = owner.as_str().parse::<u64>().map_err(|_| DecisionError::Invalid)?;
+                    if artifact.owner.is_some_and(|registered| registered != tenant) {
+                        return Err(DecisionError::Conflict.into());
+                    }
                     let create_key = current.center.next_sdk_operation_key(owner)?;
                     let submission = LifecycleSubmission::Create { key: create_key.clone(), parameters: parameters.clone() };
                     let (center, accepted) = current.center.accept_lifecycle_on_node(owner, &submission, node, now_ms)?;

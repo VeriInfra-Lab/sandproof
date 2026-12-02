@@ -256,6 +256,7 @@ async fn public_standard_whole_root_requires_original_versioned_host_adoption() 
         Arc::new(CenterCheckpointPort::new(
             Arc::clone(&application),
             CheckpointSavePolicy {
+                writer_revision: None,
                 scope: WHOLE_ROOT_SCOPE.try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,

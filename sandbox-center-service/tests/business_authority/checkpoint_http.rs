@@ -18,6 +18,55 @@ impl Clock for FixedClock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_cold_writer_rejects_new_saves_for_retained_templates_but_replays() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, _, expected) = running(&fixture, &proxy);
+    let (_, application, _) = templates::application(&authority, false);
+    let application = Arc::new(application.with_clock(Arc::new(FixedClock)));
+    let router = |revision: &str| {
+        router_with_admission(
+            Arc::new(CenterCheckpointPort::new(
+                Arc::clone(&application),
+                CheckpointSavePolicy {
+                    writer_revision: Some(revision.try_into().unwrap()),
+                    scope: "workspace".try_into().unwrap(),
+                    storage_bytes: 100.try_into().unwrap(),
+                    historical_fork: None,
+                },
+            )),
+            public_credentials(),
+            Arc::new(RequestAdmission::default()),
+        )
+        .unwrap()
+    };
+    let old = router("base-r1");
+    let new = router("replacement-r2");
+    let path = "/sandproof/lifecycle/checkpoint-operations";
+    let (request, _, _) = save(&expected, 1, "unused");
+    let original = serde_json::to_value(request).unwrap();
+    let before = serde_json::to_vec(&authority.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        send_public(&new, "POST", path, OWNER_KEY, Some(&original))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        serde_json::to_vec(&authority.snapshot().unwrap()).unwrap(),
+        before
+    );
+    let accepted = send_public(&old, "POST", path, OWNER_KEY, Some(&original)).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let replay = send_public(&new, "POST", path, OWNER_KEY, Some(&original)).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        read_public::<Acceptance>(accepted).await,
+        read_public::<Acceptance>(replay).await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::too_many_lines,
     reason = "one original HTTP operation is observed through Redis acceptance and adoption"
@@ -31,6 +80,7 @@ async fn durable_checkpoint_http_reads_the_original_redis_acceptance_and_adoptio
     let port = Arc::new(CenterCheckpointPort::new(
         Arc::clone(&application),
         CheckpointSavePolicy {
+            writer_revision: None,
             scope: "workspace".try_into().unwrap(),
             storage_bytes: 100.try_into().unwrap(),
             historical_fork: None,
@@ -167,6 +217,7 @@ async fn public_delete_replays_the_redis_cutoff_and_retains_the_storage_charge()
         Arc::new(CenterCheckpointPort::new(
             Arc::new(application.with_clock(Arc::new(FixedClock))),
             CheckpointSavePolicy {
+                writer_revision: None,
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: None,
@@ -244,11 +295,13 @@ pub(super) fn checkpoint_router(
         Arc::new(CenterCheckpointPort::new(
             Arc::new(application.with_clock(Arc::new(FixedClock))),
             CheckpointSavePolicy {
+                writer_revision: None,
                 scope: "workspace".try_into().unwrap(),
                 storage_bytes: 100.try_into().unwrap(),
                 historical_fork: Some(sandproof_center_service::CheckpointHistoricalForkPolicy {
                     trust_domain: "training".try_into().unwrap(),
                     cold_create: cached_base_parameters(authority),
+                    retained_cold_creates: Vec::new(),
                 }),
                 allow_restore,
                 allow_conditional_close,

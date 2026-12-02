@@ -136,6 +136,9 @@ pub struct NodeConfig {
     /// Operator approval of one local immutable template descriptor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_fanout_template: Option<HotFanoutTemplate>,
+    /// Independently sealed historical carriers using the same host budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_hot_fanout_templates: Vec<HotFanoutTemplate>,
     /// Opt in to dirty tracking for new snapshot restores. Cold boots and
     /// restores without this setting continue to use Full.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -149,6 +152,23 @@ impl NodeConfig {
             .hot_fanout_template
             .as_ref()
             .is_some_and(|pin| !pin.is_valid())
+            || self.retained_hot_fanout_templates.len() > 31
+            || (!self.retained_hot_fanout_templates.is_empty()
+                && self.hot_fanout_template.as_ref().is_none_or(|primary| {
+                    !primary.checkpoint_bootstrap
+                        || self.retained_hot_fanout_templates.iter().enumerate().any(
+                            |(index, pin)| {
+                                !pin.is_valid()
+                                    || !pin.checkpoint_bootstrap
+                                    || pin.checkpoint_id != primary.checkpoint_id
+                                    || pin.max_branches != primary.max_branches
+                                    || pin.descriptor_digest == primary.descriptor_digest
+                                    || self.retained_hot_fanout_templates[..index].iter().any(
+                                        |other| other.descriptor_digest == pin.descriptor_digest,
+                                    )
+                            },
+                        )
+                }))
         {
             return Err("invalid protected hot fan-out template pin".into());
         }

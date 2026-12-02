@@ -108,6 +108,7 @@ fn provision() -> HistoricalForkProvision {
         batch: "historical-b".try_into().unwrap(),
         trust_domain: "training".try_into().unwrap(),
         cold_create: None,
+        retained_cold_creates: Vec::new(),
     }
 }
 
@@ -493,8 +494,42 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
     authority
         .accept_lifecycle_terminal_observation(&cleaned_observation(&destroy), NOW)
         .unwrap();
+    let retained = cached_base_parameters(&authority);
+    let mut default = retained.clone();
+    default.template_revision = "new-default".try_into().unwrap();
+    let mismatch = HistoricalForkProvision {
+        cold_create: Some(default.clone()),
+        ..provision()
+    };
+    let before = serde_json::to_vec(&authority.snapshot().unwrap()).unwrap();
+    assert_eq!(
+        authority.accept_historical_fork(&owner, &request, &mismatch, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        serde_json::to_vec(&authority.snapshot().unwrap()).unwrap(),
+        before
+    );
+
+    let mut foreign = retained.clone();
+    foreign.template_digest[0] ^= 1;
+    let unregistered = HistoricalForkProvision {
+        cold_create: Some(default.clone()),
+        retained_cold_creates: vec![foreign],
+        ..provision()
+    };
+    assert_eq!(
+        authority.accept_historical_fork(&owner, &request, &unregistered, NOW),
+        Err(PortError::NotFound)
+    );
+    assert_eq!(
+        serde_json::to_vec(&authority.snapshot().unwrap()).unwrap(),
+        before
+    );
+
     let provisioning = HistoricalForkProvision {
-        cold_create: Some(cached_base_parameters(&authority)),
+        cold_create: Some(default),
+        retained_cold_creates: vec![retained.clone()],
         ..provision()
     };
     let accepted = authority
@@ -520,6 +555,10 @@ fn offline_fork_replays_one_carrier_and_failure_holds_capacity_until_cleaned() {
         .unwrap()
         .operations()[0]
         .intent();
+    assert!(matches!(
+        &carrier.request.operation,
+        sandproof_protocol::lifecycle::LifecycleOperation::Create { create, .. } if retained.binding_at(NOW).as_ref() == Some(create)
+    ));
     authority
         .accept_lifecycle_create_observation(&observed_ready(carrier))
         .unwrap();

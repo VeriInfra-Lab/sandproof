@@ -65,7 +65,27 @@ impl NodeHost {
         count: usize,
     ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
         self.worker
-            .prepare_branch_control(sandbox, vm, generation, checkpoint, count)
+            .prepare_branch_control(sandbox, vm, generation, checkpoint, count, None)
+    }
+
+    /// Bind a historical read to both the approved local pin and B's original scope.
+    /// # Errors
+    /// An unavailable or mismatched original carrier refuses all branch preparation.
+    pub fn prepare_historical_branch_control(
+        &self,
+        parent: &sandproof_controller_service::application::HostBranchParent,
+        checkpoint: &ResourceId,
+        scope: &ResourceId,
+        count: usize,
+    ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
+        self.worker.prepare_branch_control(
+            parent.sandbox(),
+            parent.vm(),
+            parent.generation(),
+            checkpoint,
+            count,
+            Some(scope),
+        )
     }
 
     /// Format the protected VM name shared with the guest boot configuration.

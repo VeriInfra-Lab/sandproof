@@ -140,6 +140,23 @@ fn approved_hot_template<'a>(
     Ok(Some(pin))
 }
 
+fn approved_deployment_template<'a>(
+    primary: Option<&'a HotFanoutTemplate>,
+    retained: &'a [HotFanoutTemplate],
+    template: Option<&TemplateBinding>,
+) -> NodeResult<Option<&'a HotFanoutTemplate>> {
+    let mut approved = primary;
+    if let Some(template) = template.filter(|_| !retained.is_empty()) {
+        let digest = template
+            .canonical_digest()
+            .map_err(|_| "invalid protected template descriptor")?;
+        if let Some(pin) = retained.iter().find(|pin| pin.descriptor_digest == digest) {
+            approved = Some(pin);
+        }
+    }
+    approved_hot_template(approved, template)
+}
+
 pub(super) fn workcheckpoint_boot(
     pin: Option<&HotFanoutTemplate>,
     template: Option<&TemplateBinding>,
@@ -284,8 +301,9 @@ impl LinuxWorker {
             return Err("invalid guest initialization variable".into());
         }
         let sha512 = hash_token(token);
-        let hot_fanout = approved_hot_template(
+        let hot_fanout = approved_deployment_template(
             self.config.hot_fanout_template.as_ref(),
+            &self.config.retained_hot_fanout_templates,
             options.template.as_ref(),
         )?;
         let workspace = initial_workspace(hot_fanout, workspace)?;
@@ -451,8 +469,9 @@ impl LinuxWorker {
         let Some(accepted) = secret.hot_fanout.as_ref() else {
             return Ok(None);
         };
-        let current = approved_hot_template(
+        let current = approved_deployment_template(
             self.config.hot_fanout_template.as_ref(),
+            &self.config.retained_hot_fanout_templates,
             secret.template.as_ref(),
         )?;
         if current != Some(accepted) {
@@ -743,6 +762,54 @@ mod hot_fanout_tests {
             workcheckpoint_boot(selected, Some(&template)).unwrap(),
             (false, None)
         );
+    }
+
+    #[test]
+    fn retained_boot_pin_selects_the_exact_original_descriptor() {
+        let mut original = descriptor();
+        original.template_id = "workcheckpoint".into();
+        original.revision = MEMCG_STABLE_REVISION.into();
+        let (sha, bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+        original.kernel.sha256 = sha.into();
+        original.kernel.size_bytes = bytes;
+        original.rootfs.sha256 = MEMCG_STABLE_ROOTFS_SHA256.into();
+        original.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        original.resources = ResourceShape {
+            cpu_count: 2,
+            memory_mib: 2048,
+            disk_bytes: MEMCG_STABLE_ROOTFS_BYTES,
+            host_memory_bytes: 3072 * 1024 * 1024,
+        };
+        let old = HotFanoutTemplate {
+            descriptor_digest: original.canonical_digest().unwrap(),
+            checkpoint_id: "startup".into(),
+            max_branches: 2,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let mut next = original.clone();
+        next.revision = MEMCG_PREPARE_OBSERVE_REVISION.into();
+        next.rootfs.sha256 = MEMCG_PREPARE_OBSERVE_ROOTFS_SHA256.into();
+        let new = HotFanoutTemplate {
+            descriptor_digest: next.canonical_digest().unwrap(),
+            ..old.clone()
+        };
+        assert_eq!(
+            approved_deployment_template(Some(&new), std::slice::from_ref(&old), Some(&original))
+                .unwrap(),
+            Some(&old)
+        );
+        assert_eq!(
+            approved_deployment_template(Some(&new), std::slice::from_ref(&old), Some(&next))
+                .unwrap(),
+            Some(&new)
+        );
+        assert_eq!(
+            approved_deployment_template(Some(&old), std::slice::from_ref(&new), Some(&next))
+                .unwrap(),
+            Some(&new)
+        );
+        assert!(approved_deployment_template(Some(&old), &[], Some(&next)).is_err());
     }
 
     #[test]

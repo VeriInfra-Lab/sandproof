@@ -123,11 +123,19 @@ impl LinuxWorker {
         generation: core::Generation,
         checkpoint: &ResourceId,
         count: usize,
+        checkpoint_scope: Option<&ResourceId>,
     ) -> Result<Option<NativeBranchControl>, ApplicationError> {
         let template = self
             .hot_fanout_template_for_generation(sandbox, generation)
             .map_err(|_| ApplicationError::OutcomeUnknown)?;
-        let Some(template) = template.filter(|pin| pin.checkpoint_id == checkpoint.as_str()) else {
+        let Some(template) = template.filter(|pin| {
+            pin.checkpoint_id == checkpoint.as_str()
+                && checkpoint_scope.is_none_or(|scope| {
+                    pin.checkpoint_scope
+                        .as_ref()
+                        .is_some_and(|value| value == scope)
+                })
+        }) else {
             return Ok(None);
         };
         if count > usize::from(template.max_branches) {

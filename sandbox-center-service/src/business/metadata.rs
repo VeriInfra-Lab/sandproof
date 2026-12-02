@@ -233,11 +233,22 @@ impl RegistryMetadata {
         revision: ResourceId,
         material: sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
     ) -> Result<Self, PortError> {
+        self.with_registered_checkpoint_versions(limits, vec![revision.clone()], revision, material)
+    }
+
+    pub(crate) fn with_registered_checkpoint_versions(
+        self,
+        limits: CheckpointLimits,
+        templates: Vec<ResourceId>,
+        revision: ResourceId,
+        material: sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
+    ) -> Result<Self, PortError> {
         const MEMCG_KERNEL: &str =
             "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e";
         const MEMCG_KERNEL_BYTES: u64 = 45_435_440;
         let descriptor = self.artifact_binding(&revision, material.template.as_bytes())?;
-        if !material.valid()
+        if !templates.contains(&revision)
+            || !material.valid()
             || descriptor.kernel.sha256 != MEMCG_KERNEL
             || descriptor.kernel.size_bytes != MEMCG_KERNEL_BYTES
             || descriptor
@@ -253,7 +264,7 @@ impl RegistryMetadata {
         {
             return Err(PortError::Invalid);
         }
-        let mut metadata = self.with_checkpoints(limits, vec![revision.clone()])?;
+        let mut metadata = self.with_checkpoints(limits, templates)?;
         metadata
             .checkpoints
             .as_mut()

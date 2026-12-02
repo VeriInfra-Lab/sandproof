@@ -502,6 +502,97 @@ fn checkpoint_recovery_is_opt_in_for_isolated_deployments() {
 }
 
 #[test]
+fn protected_cold_carriers_keep_the_same_registration_across_writer_switches() {
+    use sandproof_protocol::checkpoint::host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial};
+    use sandproof_protocol::lifecycle::ContentDigest;
+
+    let fixture = Fixture::new();
+    let mut config = fixture.with_checkpoint_save();
+    let old = config["checkpoint_save"]["isolated_validation"]["descriptor_digest"].clone();
+    let mut next = config["templates"]["templates"][0].clone();
+    next["template_id"] = json!("whole");
+    next["revision"] = json!("r2");
+    next["kernel"]["sha256"] =
+        json!("389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e");
+    next["kernel"]["size_bytes"] = json!(45_435_440);
+    next["rootfs"]["sha256"] = json!("22".repeat(32));
+    let checked: TemplateBinding = serde_json::from_value(next.clone()).unwrap();
+    let digest = |byte| ContentDigest::from_sha256([byte; 32]);
+    let whole = WholeRootSaveMaterial {
+        template: ContentDigest::from_sha256(checked.canonical_digest().unwrap()),
+        base: digest(0x22),
+        tool: digest(3),
+        writer_runtime: digest(4),
+        mount_rules: digest(5),
+        capture_policy: digest(6),
+    };
+    config["templates"]["templates"]
+        .as_array_mut()
+        .unwrap()
+        .push(next);
+    config["template_registrations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"revision":"whole-r2","template_id":"whole"}));
+    config["branching"] = json!({
+        "limits":{"max_batches":4,"max_branches_per_vm":2,"first_port":31000},
+        "template_revisions":["base-r1","whole-r2"]
+    });
+    let carrier = |revision: &str, descriptor: Value| {
+        json!({"template_revision":revision,"template_digest":descriptor,
+            "resources":{"instances":1,"cpu":1,"memory_bytes":129*1024*1024,"disk_bytes":1024*1024*1024},
+            "options": [], "startup_timeout_ms":1000,"timeout_ms":1000,"max_lifetime_ms":2000})
+    };
+    let old_carrier = carrier("base-r1", old);
+    let whole_carrier = carrier("whole-r2", json!(whole.template));
+    config["checkpoint_save"]["registered_whole_root"] =
+        json!({"revision":"whole-r2","material":whole});
+    config["checkpoint_save"]["historical_fork"] = json!({
+        "trust_domain":"test-cold", "cold_create":old_carrier, "retained_cold_creates":[whole_carrier]
+    });
+
+    let original = fixture.load(&config).unwrap();
+    let mut upgraded = config.clone();
+    let save = &mut upgraded["checkpoint_save"];
+    save["revision"] = json!("whole-r2");
+    save["scope"] = json!(WHOLE_ROOT_SCOPE);
+    save["whole_root_material"] = json!(whole);
+    save["isolated_validation"]["descriptor_digest"] = json!(whole.template);
+    save["historical_fork"]["cold_create"] = whole_carrier;
+    save["historical_fork"]["retained_cold_creates"] = json!([old_carrier]);
+    let new = fixture.load(&upgraded).unwrap();
+    assert!(
+        original
+            .provisioning
+            .metadata
+            .registration_matches(&new.provisioning.metadata)
+    );
+    assert!(
+        new.provisioning
+            .metadata
+            .registration_matches(&original.provisioning.metadata)
+    );
+
+    let mut missing = upgraded.clone();
+    missing["checkpoint_save"]["historical_fork"]["retained_cold_creates"] = json!([]);
+    assert!(
+        !fixture
+            .load(&missing)
+            .unwrap()
+            .provisioning
+            .metadata
+            .registration_matches(&original.provisioning.metadata)
+    );
+    let mut wrong = upgraded;
+    wrong["checkpoint_save"]["historical_fork"]["retained_cold_creates"][0]["template_digest"] =
+        json!(digest(9));
+    assert!(matches!(
+        fixture.load(&wrong),
+        Err(AssemblyError::InvalidConfiguration)
+    ));
+}
+
+#[test]
 fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template() {
     use sandproof_protocol::{
         checkpoint::host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial},

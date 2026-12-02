@@ -15,6 +15,7 @@ use std::{num::NonZeroU64, sync::Arc};
 /// Protected save plan defaults for the deployment's validated workspace
 /// scope. The byte reservation must cover the whole worst-case capture.
 pub struct CheckpointSavePolicy {
+    pub writer_revision: Option<ResourceId>,
     pub scope: ResourceId,
     pub storage_bytes: NonZeroU64,
     pub historical_fork: Option<CheckpointHistoricalForkPolicy>,
@@ -28,6 +29,9 @@ pub struct CheckpointSavePolicy {
 pub struct CheckpointHistoricalForkPolicy {
     pub trust_domain: ResourceId,
     pub cold_create: sandproof_protocol::lifecycle::CreateParameters,
+    /// Other immutable carrier revisions retained for already-published checkpoints.
+    #[serde(default)]
+    pub retained_cold_creates: Vec<sandproof_protocol::lifecycle::CreateParameters>,
 }
 
 /// Mounted with the original checkpoint ledger and the matching capture driver.
@@ -112,6 +116,7 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
                 batch: batch.as_str().try_into().map_err(|_| PortError::Invalid)?,
                 trust_domain: policy.trust_domain.clone(),
                 cold_create: Some(policy.cold_create.clone()),
+                retained_cold_creates: policy.retained_cold_creates.clone(),
             };
             return self
                 .application
@@ -144,7 +149,13 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_checkpoint_operation(&owner, &request, allocation, self.application.now()?)
+            .accept_checkpoint_save_for_writer(
+                &owner,
+                &request,
+                allocation,
+                self.policy.writer_revision.as_ref(),
+                self.application.now()?,
+            )
     }
 
     fn checkpoint_operation(
