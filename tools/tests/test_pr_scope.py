@@ -1,14 +1,76 @@
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
+from tools import ci_pr_scope
 from tools import pr_scope_jobs as jobs
 from tools.check_pr_policy import validate
 from tools.pr_scope import checklist
 from tools.tests.test_pr_policy import event
+
+
+class NingStorageAdmissionTests(unittest.TestCase):
+    GIB = 1024**3
+    ROOT = '/data2/sandproof'
+    EVIDENCE = ROOT + '/validation/evidence'
+    DU = ['/usr/bin/du', '-sx', '-B1', '--']
+    SUDO = ['/usr/bin/sudo', '-n', '--']
+
+    def setUp(self):
+        self.enterContext(patch.object(Path, 'is_mount', return_value=True))
+        self.enterContext(patch.object(Path, 'read_text', return_value='2048\n'))
+        self.disk = self.enterContext(patch.object(ci_pr_scope.shutil, 'disk_usage'))
+        self.du = self.enterContext(patch.object(ci_pr_scope.subprocess, 'check_output'))
+
+    def test_device_fast_path_still_checks_hot_evidence(self):
+        self.disk.return_value = SimpleNamespace(used=2048*self.GIB - 1, free=48*self.GIB)
+        self.du.return_value = f'{20*self.GIB - 1}\t{self.EVIDENCE}\n'
+        ci_pr_scope.admit_space()
+        self.du.assert_called_once_with([*self.DU, self.EVIDENCE], text=True)
+
+    def test_managed_allocation_counts_private_paths_via_fixed_system_reader(self):
+        self.disk.return_value = SimpleNamespace(used=2049*self.GIB, free=48*self.GIB)
+        self.du.side_effect = [f'{2048*self.GIB - 1}\t{self.ROOT}\n', f'4096\t{self.EVIDENCE}\n']
+        ci_pr_scope.admit_space()
+        self.assertEqual(self.du.call_args_list, [
+            call([*self.SUDO, *self.DU, self.ROOT], text=True),
+            call([*self.DU, self.EVIDENCE], text=True),
+        ])
+
+    def test_all_three_budget_edges_remain_independent(self):
+        readings = (
+            (2047*self.GIB, 48*self.GIB - 1, [], 0),
+            (2048*self.GIB, 48*self.GIB, [f'{2048*self.GIB}\t{self.ROOT}\n'], 1),
+            (2047*self.GIB, 48*self.GIB, [f'{20*self.GIB}\t{self.EVIDENCE}\n'], 1),
+        )
+        for used, free, outputs, count in readings:
+            with self.subTest(used=used, free=free):
+                self.disk.return_value = SimpleNamespace(used=used, free=free)
+                self.du.reset_mock()
+                self.du.side_effect = outputs
+                with self.assertRaisesRegex(ValueError, 'ning admission budget reached'):
+                    ci_pr_scope.admit_space()
+                self.assertEqual(self.du.call_count, count)
+
+    def test_partial_or_malformed_workspace_readback_refuses_admission(self):
+        self.disk.return_value = SimpleNamespace(used=2048*self.GIB, free=48*self.GIB)
+        command = [*self.SUDO, *self.DU, self.ROOT]
+        for result, error in (
+            (subprocess.CalledProcessError(1, command, output=f'1\t{self.ROOT}\n'), 'unreadable'),
+            (f'1\t{self.EVIDENCE}\n', 'invalid'),
+            (f'-1\t{self.ROOT}\n', 'invalid'),
+        ):
+            with self.subTest(error=error, result=result):
+                self.du.reset_mock()
+                self.du.side_effect = [result]
+                with self.assertRaisesRegex(ValueError, error):
+                    ci_pr_scope.admit_space()
+                self.du.assert_called_once_with(command, text=True)
 
 
 def scope():
