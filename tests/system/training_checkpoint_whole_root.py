@@ -28,6 +28,7 @@ LEGACY_SCOPES = {'workspace', 'training-workspace', 'training-workspace-v1'}
 PACKAGE_HOME = '/opt/sandproof-acceptance/apt'
 MARKER = '/etc/sandproof-whole-root-acceptance'
 PROBE = '/tmp/sandproof-whole-root-sdk'
+HOME_MARKER = '.sandproof-whole-root-acceptance'
 TIMEOUT = 20
 
 
@@ -216,7 +217,16 @@ def check_initial_root(sandbox, checks, *, require_defaults=False):
     return defaults
 
 
-def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False):
+def home_view(sandbox, content):
+    """Read the same ordinary-user home bytes through both SDK interfaces."""
+    path = WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/' + HOME_MARKER
+    require(run_command(sandbox, f'cat -- {HOME_MARKER}') == content
+            and sandbox.files.read(path, request_timeout=TIMEOUT) == content,
+            'saved home content differs between the default command and Files')
+    return path
+
+
+def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False, home_content=None):
     defaults = check_initial_root(sandbox, initial_checks, require_defaults=require_defaults)
     install(sandbox, plan, 'jq')
     set_marker(sandbox, 'twelve', initial=True)
@@ -224,6 +234,14 @@ def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False
                   system=system_view(sandbox, plan, tree=False, marker='twelve'))
     if defaults is not None:
         result['sdk_defaults'] = defaults
+    if home_content is not None:
+        require(defaults is not None and re.fullmatch(r'(v6|v7)-[a-f0-9]{32}', home_content),
+                'matrix home witness requires a distinct ordinary-user payload')
+        path = WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/' + HOME_MARKER
+        require(not sandbox.files.exists(path, request_timeout=TIMEOUT), 'home witness already exists')
+        sandbox.files.write(path, home_content, request_timeout=TIMEOUT)
+        home_view(sandbox, home_content)
+        result['home_content'] = home_content
     return result
 
 
@@ -259,7 +277,8 @@ def restored_b(sandbox, plan, workload, before_save, *, require_defaults=False):
     return result
 
 
-def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrier, whole_root_scope):
+def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrier, whole_root_scope,
+                         count=2, home_content=None):
     """Run once after product Ready and native evidence on the exact carrier."""
     require(whole_root_scope==WHOLE_ROOT_SCOPE
             and bundle['adoption']['plan']['scope']==whole_root_scope,
@@ -268,32 +287,57 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
     outcome = view['outcome']
     require(outcome['state']=='ready' and outcome['completion']['kind']=='forked', 'public Fork is not Ready')
     branches = [item['execution'] for item in outcome['completion']['branches']]
-    require(len(branches)==2 and all(x['target']['kind']=='branch'
+    require(count in (1, 2, 4) and len(branches)==count and all(x['target']['kind']=='branch'
             and x['session']!=bundle['source']['execution']['session'] for x in branches),
-            'two branches on a different session required')
+            'exact ordered branches on a different session required')
     for branch in branches:
         prove_new_carrier(carrier, bundle['source']['physical'], branch, slots=2)
     ids = [branch['target']['branch'] for branch in branches]
-    require(len(set(ids))==2, 'duplicate public branch')
-    first, sibling = (connect(client, ident) for ident in ids)
-    for ordinal,sandbox in enumerate((first,sibling)):
-        write_once(output/f'branch-{ordinal}.json', restored_b(sandbox, plan, workload, bundle['source']['sdk'],
-                   require_defaults=uses_sdk_defaults(bundle['adoption']['plan']['template_revision'])))
+    require(len(set(ids))==count, 'duplicate public branch')
+    sandboxes = tuple(connect(client, ident) for ident in ids)
+    first, *siblings = sandboxes
+    for ordinal, sandbox in enumerate(sandboxes):
+        witness = restored_b(sandbox, plan, workload, bundle['source']['sdk'],
+                             require_defaults=(home_content is not None or
+                                               uses_sdk_defaults(bundle['adoption']['plan']['template_revision'])))
+        if home_content is not None:
+            witness['home_path'] = home_view(sandbox, home_content)
+            witness['home_content'] = home_content
+        write_once(output/f'branch-{ordinal}.json', witness)
     run_command(first, f'mv -- {MARKER} {MARKER}.moved; rm -- {MARKER}.link', root=True)
     require(not first.files.exists(MARKER,request_timeout=TIMEOUT)
             and not first.files.exists(MARKER+'.link',request_timeout=TIMEOUT)
             and first.files.read(MARKER+'.moved',request_timeout=TIMEOUT)=='twelve',
             'mutating branch did not observe its own rename and unlink')
-    readback = system_view(sibling,plan,tree=False,marker='twelve')
-    require(not sibling.files.exists(MARKER+'.moved',request_timeout=TIMEOUT),
-            'rename leaked across the sibling roots')
+    if home_content is not None:
+        path = WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/' + HOME_MARKER
+        run_command(first, f'mv -- {HOME_MARKER} {HOME_MARKER}.moved')
+        require(not first.files.exists(path, request_timeout=TIMEOUT)
+                and first.files.read(path+'.moved', request_timeout=TIMEOUT) == home_content,
+                'ordinary-user rename did not affect the first branch home')
+    readbacks = []
+    for sibling in siblings:
+        readback = system_view(sibling,plan,tree=False,marker='twelve')
+        require(not sibling.files.exists(MARKER+'.moved',request_timeout=TIMEOUT),
+                'rename leaked across the sibling roots')
+        if home_content is not None:
+            path = home_view(sibling, home_content)
+            require(not sibling.files.exists(path+'.moved', request_timeout=TIMEOUT),
+                    'ordinary-user rename leaked across sibling homes')
+            readback['home_content'] = home_content
+        readbacks.append(readback)
     saved = bundle['save']['result']['outcome']['completion']['checkpoint']
     require(client.read_json('GET', PREFIX+'/checkpoints/'+path_id(saved['checkpoint']),
                              key=client.owner_key)==saved, 'branch mutation changed the public B')
     verify_files(bundle, Path(bundle['adoption']['protected_path']), original=True)
-    write_once(output/'isolation.json',dict(operation=view['operation'],branches=ids,sibling=readback,
-                                           saved_manifest_sha256=bundle['adoption']['manifest_sha256']))
-    return first,sibling
+    evidence = dict(operation=view['operation'], branches=ids,
+                    saved_manifest_sha256=bundle['adoption']['manifest_sha256'])
+    if count == 2:
+        evidence['sibling'] = readbacks[0]
+    else:
+        evidence['siblings'] = readbacks
+    write_once(output/'isolation.json', evidence)
+    return sandboxes
 
 
 def close_cold_branches(client, workload, view, sandboxes, output):
@@ -302,7 +346,7 @@ def close_cold_branches(client, workload, view, sandboxes, output):
     import httpx
 
     executions = [item['execution'] for item in view['outcome']['completion']['branches']]
-    require(len(executions)==len(sandboxes) and len(sandboxes) in (1,2),
+    require(len(executions)==len(sandboxes) and len(sandboxes) in (1, 2, 4),
             'exact cold Fork branch set required')
     for ordinal, (execution, sandbox) in enumerate(zip(executions, sandboxes, strict=True)):
         ident = execution['target']['branch']
@@ -320,10 +364,10 @@ def close_cold_branches(client, workload, view, sandboxes, output):
             status = http.get('/files',params={'path':str(workload.root/'marker')},
                               headers={'X-Access-Token':sandbox._envd_access_token}).status_code
         require(status==401, 'original closed branch credential still authorizes data')
-        if ordinal==0 and len(sandboxes)==2:
-            sibling = sandboxes[1]
-            require(connect(client, sibling.sandbox_id).files.read(MARKER,request_timeout=TIMEOUT)=='twelve',
-                    'closing one branch changed sibling access or content')
+        if ordinal == 0:
+            for sibling in sandboxes[1:]:
+                require(connect(client, sibling.sandbox_id).files.read(MARKER, request_timeout=TIMEOUT)=='twelve',
+                        'closing one branch changed sibling access or content')
         write_once(output/f'close-{ordinal}-readback.json', intent | dict(reconnect=404, old_token=401))
 
 

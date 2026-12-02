@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -255,36 +256,27 @@ def adoption(conn, root, key, request, checkpoint, profile, *, export_plan=False
     return evidence
 
 
-def exercise(runtime, deadline, report):
-    report['phase'] = 'readiness'
-    runtime.start(deadline)
-    report['identity'] = runtime.measurement_identity()
-    report['identity']['workload'] = 'original registered B via E2B SDK'
-    report['identity']['gate_a_profile_sha256'] = runtime.args.save_profile_sha256
-    report['identity']['hot_receipt_sha256'] = runtime.args.hot_receipt_sha256
-    report['template_registration'] = runtime.template_registration
-    client = PublicUnloadScenario(runtime.services.sdk_url, runtime.owner_key, runtime.foreign_key,
-                                  runtime.services.center_config['deployment_id'], deadline)
+def save_parent(runtime, client, parameters, output, deadline, report, *, sequence=1, home_content=None):
+    """Run one original public Create and Save in an already initialized deployment."""
     processes = runtime.services.processes
-    write_once(runtime.root / 'gate-a-ready-processes.json', processes.observe())
+    write_once(output / 'gate-a-ready-processes.json', processes.observe())
     ready_log = ready_host_log(processes.logs)
-    write_once(runtime.root / 'gate-a-ready-host-log.json', ready_log)
+    write_once(output / 'gate-a-ready-host-log.json', ready_log)
     report['phase'] = 'create'
-    parameters = runtime.create_parameters()
     if runtime.args.cold_fork:
         need(runtime.services.center_config['checkpoint_save']['historical_fork']['cold_create'] == parameters,
              'cold carrier Create parameters differ from the original authenticated catalog')
-    accepted = client.create(parameters)
+    accepted = client.create(parameters, sequence=sequence)
     report['create'] = accepted
-    write_once(runtime.root / 'gate-a-original-create.json',
+    write_once(output / 'gate-a-original-create.json',
                dict(acceptance=accepted, request=client.create_request))
     report['phase'] = 'create-startup'
     try:
-        running = wait_running(client, runtime.root, accepted)
+        running = wait_running(client, output, accepted)
     except CreateStartupFailure as error:
         report['create_startup'] = dict(reason=error.reason)
         try:
-            report['create_startup'].update(failure_logs(runtime.root, processes.logs,
+            report['create_startup'].update(failure_logs(output, processes.logs,
                 runtime.services.host_configs[0]['native']['bounded_host'].get('console_policy'), ready=ready_log))
         except (OSError, ValueError) as diagnostic_error:
             report['create_startup']['diagnostic_error'] = type(diagnostic_error).__name__
@@ -303,17 +295,18 @@ def exercise(runtime, deadline, report):
     if runtime.whole_root_packages is None:
         b = workload_witness(workload.observe(source_sdk), 12)
     else:
-        from training_checkpoint_whole_root import connect, prepare_b, uses_sdk_defaults
+        from training_checkpoint_whole_root import connect, home_view, prepare_b, uses_sdk_defaults
         source_sdk = connect(client, client.session)
         need(source_sdk._envd_access_token == client.data_token,
              'original SDK Connect returned a different source credential')
         report['sdk_connected_running'] = original_running(client, after_sdk_connect=True)
         report['initial_sdk_checks'] = []
         root_b = prepare_b(source_sdk, runtime.whole_root_packages, workload, report['initial_sdk_checks'],
-                           require_defaults=uses_sdk_defaults(runtime.material_binding['revision']))
+                           require_defaults=(home_content is not None or uses_sdk_defaults(runtime.material_binding['revision'])),
+                           home_content=home_content)
         b = root_b['worker']
-        write_once(runtime.root/'whole-root-b.json', root_b)
-    write_once(runtime.root / 'gate-a-source-before.json', b)
+        write_once(output/'whole-root-b.json', root_b)
+    write_once(output / 'gate-a-source-before.json', b)
     report['source_before'] = {name: b[name] for name in ('counter', 'offset', 'file', 'pid', 'start_ticks')}
     routes = CheckpointRoutes(client)
     report['phase'] = 'save-source-readback'
@@ -327,9 +320,9 @@ def exercise(runtime, deadline, report):
     client.sequence += 1
     request = routes.request(client.sequence, dict(kind='checkpoint', expected=expected, retention_ms=None))
     key = routes.key(request)
-    write_once(runtime.root / 'gate-a-intent.json', dict(operation=key, request=request))
+    write_once(output / 'gate-a-intent.json', dict(operation=key, request=request))
     report['save_key'] = key
-    save_diagnostic = SaveDiagnostic(runtime, key, request)
+    save_diagnostic = SaveDiagnostic(runtime, key, request, output=output)
     def first_reconciling(view):
         try:
             report['first_save_reconciling'] = save_diagnostic.snapshot('first-reconciling', view)
@@ -392,11 +385,14 @@ def exercise(runtime, deadline, report):
         redis=redis_observation, adoption=adopted)
     if runtime.whole_root_packages is not None:
         material = runtime.services.center_config['checkpoint_save']['whole_root_material']
+        if home_content is not None:
+            home_view(source_sdk, root_b['home_content'])
+            bundle['source']['home_content'] = root_b['home_content']
         bundle['whole_root_material'] = material
         bundle['whole_root_version'] = store.host(
             lambda conn: verify_material_version(conn,adopted['plan'],material))
     match_saved_b(bundle, key, expected['execution'], node)
-    saved_b = runtime.root / 'gate-a-saved-b.json'
+    saved_b = output / 'gate-a-saved-b.json'
     write_once(saved_b, bundle)
     pin = bytes(checked_file(saved_b, 2 * 1024**2)['sha256']).hex()
     report['saved_b_sha256'] = pin
@@ -404,6 +400,34 @@ def exercise(runtime, deadline, report):
     # Exercise idempotency only after the original accepted Save was verified.
     need(routes.submit(request) == report['acceptance'] and routes.wait(request) == view,
          'original exact Save replay differs')
+    return SimpleNamespace(client=client, routes=routes, store=store, bundle=bundle, workload=workload,
+                           source_sdk=source_sdk, b=b, root_b=None if runtime.whole_root_packages is None else root_b,
+                           checkpoint=checkpoint, expected=expected, adopted=adopted,
+                           physical=physical, saved_b=saved_b, pin=pin, key=key)
+
+
+def retire_parent(runtime, saved, deadline, report):
+    report['phase'] = 'destroy'
+    client = saved.client
+    client.destroy(original_running(client))
+    client.wait_cleaned()
+    report['destroy'] = runtime.destroy_evidence(client.session, deadline)
+
+
+def exercise(runtime, deadline, report):
+    report['phase'] = 'readiness'
+    runtime.start(deadline)
+    report['identity'] = runtime.measurement_identity()
+    report['identity']['workload'] = 'original registered B via E2B SDK'
+    report['identity']['gate_a_profile_sha256'] = runtime.args.save_profile_sha256
+    report['identity']['hot_receipt_sha256'] = runtime.args.hot_receipt_sha256
+    report['template_registration'] = runtime.template_registration
+    client = PublicUnloadScenario(runtime.services.sdk_url, runtime.owner_key, runtime.foreign_key,
+                                  runtime.services.center_config['deployment_id'], deadline)
+    saved = save_parent(runtime, client, runtime.create_parameters(), runtime.root, deadline, report)
+    workload, store, routes, b, checkpoint, adopted, physical = (
+        saved.workload, saved.store, saved.routes, saved.b, saved.checkpoint, saved.adopted, saved.physical)
+    expected, bundle, source_sdk, root_b = saved.expected, saved.bundle, saved.source_sdk, saved.root_b
     if runtime.args.gate_b_live_restore:
         from training_checkpoint_gate_b import restore_saved_session
         report['phase'] = 'session-restore'
@@ -425,10 +449,7 @@ def exercise(runtime, deadline, report):
                 evidence='gate-b-live-restore/whole-root-restore-result.json')
         report['same_vmm_after_restore'] = runtime.confirm_running(client.session, physical, deadline)
         write_once(runtime.root/'gate-b-live-carrier.json', report['same_vmm_after_restore'])
-    report['phase'] = 'destroy'
-    client.destroy(original_running(client))
-    client.wait_cleaned()
-    report['destroy'] = runtime.destroy_evidence(client.session, deadline)
+    retire_parent(runtime, saved, deadline, report)
     whole_root_cold = runtime.args.cold_fork and runtime.whole_root_packages is not None
     if runtime.args.cold_fork:
         report['phase'] = 'cold-public-fork'
@@ -441,7 +462,7 @@ def exercise(runtime, deadline, report):
             report['cold'] = dict(scope=WHOLE_ROOT_SCOPE, branch_count=2,
                                   evidence='gate-b-whole-root-cold')
         else:
-            report['cold'] = consume(runtime, client, routes, workload, saved_b, pin, key, expected['execution'],
+            report['cold'] = consume(runtime, client, routes, workload, saved.saved_b, saved.pin, saved.key, expected['execution'],
                                      physical, store, deadline)
     if not whole_root_cold:
         report['settlement'] = runtime.settlement_evidence(deadline)

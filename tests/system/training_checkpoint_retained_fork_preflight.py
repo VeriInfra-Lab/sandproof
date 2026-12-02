@@ -9,8 +9,9 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from _gate_a_guest_assets import SEALED, WORK_MODE_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
-from _retained_fork_acceptance import carrier_map, selection_plan, wrong_retained_descriptor
+from _gate_a_guest_assets import WHOLE_ROOT_CAPTURE_DIAG_V6_SOURCE
+from _hot_fanout_config import WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+from _retained_fork_acceptance import REVISIONS, carrier_map, matrix_plan, wrong_retained_descriptor
 from lifecycle_unload_runtime import original_json
 from tools.check_kvm_host import trusted_path
 from tools.system_acceptance import private_path, unique_keys
@@ -48,15 +49,16 @@ def original_sealed_assets():
     # These fingerprints identify original media receipts. The deployment
     # verifier handles the separate v6 descriptor projection with SDK startup.
     pins = {
-        WORK_MODE_REVISION: (
-            '4f5c36f478379c48147573c03898a64089a557a72fe113b848ce97a790e0b747',
-            '08248c1d5aed770e827fc497642ffbe75cda353ba509bad3ff80af53e9ddd697'),
         WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION: (
+            WHOLE_ROOT_CAPTURE_DIAG_V6_SOURCE,
             '059083d43f472baf6c7353aee0aa33d4f240205cc4b9c0773cd5532c780c49a6',
             'a7471369fb5f617505b84d206fa1c6c2bac43997befbe97aec877cd37a05268c'),
+        WHOLE_ROOT_B_ONLY_V7_REVISION: (
+            Path('/var/lib/sandproof-retention/ning/payloads/27414595da2541588e04bdb62e2bc933/product'),
+            '34f07becf2df40abf305896d7585fee0aa509ad28438cf42db29ecd397da3559',
+            '12cb596b0c165aa11277dbd821d55811df10d380a529737e15b5b278d929dff1'),
     }
-    for revision, (receipt_pin, tool_pin) in pins.items():
-        root = SEALED[revision][0]
+    for revision, (root, receipt_pin, tool_pin) in pins.items():
         receipt = observe_seal(root/'receipt.json', 65536, expected=receipt_pin, decode=True)
         tools = observe_seal(root/'tools-manifest.json', 65536, expected=tool_pin, decode=True)
         binding = receipt['binding']
@@ -74,21 +76,26 @@ def original_sealed_assets():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sealed-assets', action='store_true', help='rehash the fixed original Ning donors')
-    for stage in ('original', 'upgraded'):
-        parser.add_argument('--' + stage, type=Path)
-        parser.add_argument('--' + stage + '-sha256')
+    roles = ('original', 'original-host', 'upgraded', 'upgraded-host')
+    for role in roles:
+        parser.add_argument('--' + role, type=Path)
+        parser.add_argument('--' + role + '-sha256')
     args = parser.parse_args(argv)
-    config_args = (args.original, args.original_sha256, args.upgraded, args.upgraded_sha256)
+    configs = [getattr(args, role.replace('-', '_')) for role in roles]
+    pins = [getattr(args, role.replace('-', '_') + '_sha256') for role in roles]
     if args.sealed_assets:
-        if any(config_args):
+        if any(configs + pins):
             parser.error('sealed donors and projected role inputs are distinct observations')
         print(json.dumps(dict(phase='original-sealed-assets', artifacts=original_sealed_assets()), sort_keys=True))
         return 0
-    if not all(config_args):
-        parser.error('two independently pinned staged center configurations required')
-    original, upgraded = (original_json(private_path(path), 1024**2, expected_sha256=pin) for path, pin in
-                          ((args.original,args.original_sha256), (args.upgraded,args.upgraded_sha256)))
-    retained = selection_plan(original, upgraded)
+    if not all(configs + pins):
+        parser.error('independently pinned staged center and host configurations required for both revisions')
+    original, original_host, upgraded, upgraded_host = (
+        original_json(private_path(path), 1024**2, expected_sha256=pin)
+        for path, pin in zip(configs, pins, strict=True)
+    )
+    carriers = matrix_plan(original, original_host, upgraded, upgraded_host)
+    retained = carriers[REVISIONS[0]]
     artifacts = {}
     for item in original['templates']['templates']:
         revision = f"{item['template_id']}-{item['revision']}"

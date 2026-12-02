@@ -11,15 +11,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/system'))
 
 from _hot_fanout_config import descriptor_digest, WHOLE_ROOT_SDK_DEFAULTS
 from _retained_fork_acceptance import (
-    carrier_map, require_unpublished, selected_create, selection_plan, wrong_retained_descriptor,
+    REVISIONS, carrier_map, matrix_plan, require_unpublished, selected_create, selection_plan,
+    wrong_retained_descriptor,
 )
 
 
-def phase():
+def phase(*, matrix=False):
     bindings = []
     profiles = []
-    for template, version in (('workcheckpoint', 'work-mode'), ('wholecheckpoint', 'stable-memcg-capture-diag-v6')):
-        asset = dict(path='/protected/artifact', sha256='b'*64, size_bytes=20)
+    revisions = (tuple(('wholecheckpoint', revision.removeprefix('wholecheckpoint-')) for revision in REVISIONS)
+                 if matrix else (('workcheckpoint', 'work-mode'),
+                                 ('wholecheckpoint', 'stable-memcg-capture-diag-v6')))
+    for ordinal, (template, version) in enumerate(revisions):
+        asset = dict(path=f'/protected/artifact-{ordinal}', sha256=str(ordinal+1)*64, size_bytes=20)
         shape = dict(cpu_count=2, memory_mib=2048, disk_bytes=20, host_memory_bytes=4096)
         binding = dict(template_id=template, revision=version, owner=1, kernel=asset, rootfs=asset,
                        resources=shape, envd_version='0.1.0')
@@ -43,6 +47,41 @@ def phase():
             historical_fork=dict(cold_create=primary, retained_cold_creates=[other], trust_domain='original'))
         configurations.append(deepcopy(configuration))
     return configurations
+
+
+def whole_matrix():
+    centers = phase(matrix=True)
+    versions, readers, materials, pins = [], [], [], []
+    for ordinal, binding in enumerate(centers[0]['templates']['templates']):
+        revision = REVISIONS[ordinal]
+        digest = descriptor_digest(binding)
+        material = dict(template=list(digest), base=list(bytes.fromhex(binding['rootfs']['sha256'])),
+                        tool=[ordinal+1]*32, writer_runtime=[ordinal+2]*32, mount_rules=[3]*32, capture_policy=[4]*32)
+        materials.append(dict(revision=revision, material=material))
+        key = dict(template_revision=revision, scope='training-whole-root-v1',
+                   template=material['template'], tool=material['tool'])
+        versions.append(dict(key=key, format='whole_root_v1', verified_readers=[],
+                             **{name:material[name] for name in ('base','writer_runtime','mount_rules','capture_policy')}))
+        readers.append(dict(revision=revision, descriptor=key['template'], runtime=material['writer_runtime']))
+        local = deepcopy(binding)
+        cache = Path('/cache/artifacts')/hashlib.sha256(revision.encode() + b'\0' + digest).hexdigest()
+        local['kernel']['path'], local['rootfs']['path'] = str(cache/'kernel'), str(cache/'rootfs.ext4')
+        pins.append(dict(descriptor_digest=list(descriptor_digest(local)), checkpoint_bootstrap=True,
+                         checkpoint_scope=key['scope'], max_branches=4, checkpoint_id='workspace-start'))
+    result = []
+    for ordinal, center in enumerate(centers):
+        key, material = versions[ordinal]['key'], materials[ordinal]['material']
+        center['checkpoint_save'].update(scope=key['scope'], whole_root_material=material,
+                                         registered_whole_roots=materials, limits=dict(max_executions_per_owner=4))
+        host_save = dict(revision=REVISIONS[ordinal], template=key['template'], scope=key['scope'],
+                         tool=key['tool'], local_descriptor_digest=pins[ordinal]['descriptor_digest'],
+                         native_pin='workspace-start', root='/material')
+        host = dict(native=dict(hot_fanout=dict(template=pins[ordinal], retained_templates=[pins[1-ordinal]],
+                                                max_branches_per_vm=4)),
+                    checkpoint_save=host_save, template_cache=dict(root='/cache'),
+                    checkpoint_preparation=dict(root='/material', readers=readers, material_versions=versions))
+        result.extend([deepcopy(center), deepcopy(host)])
+    return result
 
 
 class RetainedFork(unittest.TestCase):
@@ -91,3 +130,22 @@ class RetainedFork(unittest.TestCase):
             with patch('_retained_fork_acceptance.connect', return_value=object()):
                 with self.assertRaisesRegex(ValueError, 'SDK Connect could reach'):
                     require_unpublished(client, ['branch-1'])
+
+    def test_same_name_whole_root_phases_preserve_both_readers_and_pin_order(self):
+        configs = whole_matrix()
+        self.assertEqual(set(matrix_plan(*configs)), set(REVISIONS))
+        v6_center, v6_host, v7_center, v7_host = configs
+        v7_host['native']['hot_fanout']['retained_templates'][0]['descriptor_digest'][0] ^= 1
+        with self.assertRaisesRegex(ValueError, 'cached descriptor'):
+            matrix_plan(v6_center, v6_host, v7_center, v7_host)
+
+    def test_reject_changed_reader_and_insufficient_branch_budget(self):
+        configs = whole_matrix()
+        configs[3]['checkpoint_preparation']['readers'][0]['runtime'] = [7]*32
+        with self.assertRaises(ValueError):
+            matrix_plan(*configs)
+        configs = whole_matrix()
+        for center in configs[::2]:
+            center['checkpoint_save']['limits']['max_executions_per_owner'] = 3
+        with self.assertRaisesRegex(ValueError, 'admit N=4'):
+            matrix_plan(*configs)

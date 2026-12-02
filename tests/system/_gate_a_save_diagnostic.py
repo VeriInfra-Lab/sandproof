@@ -68,8 +68,8 @@ def host_rows(path, operation, request):
 
 
 class SaveDiagnostic:
-    def __init__(self, runtime, operation, request):
-        self.root = runtime.root
+    def __init__(self, runtime, operation, request, *, output=None):
+        self.root = runtime.root if output is None else output
         self.logs = runtime.services.processes.logs
         self.database = runtime.services.native_pools[0]['database']
         self.operation = operation
