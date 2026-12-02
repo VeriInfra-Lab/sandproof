@@ -73,12 +73,6 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     let Ok(context) = registration.context_for_verified_peer(peer) else {
         return response(StatusCode::UNAUTHORIZED, Bytes::new());
     };
-    if request.uri().query().is_some() {
-        return response(StatusCode::NOT_FOUND, Bytes::new());
-    }
-    if request.method() != Method::POST {
-        return response(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
-    }
     let body = match read_command(request, call.body_limit()).await {
         Ok(body) => body,
         Err(status) => return response(status, Bytes::new()),
@@ -173,6 +167,12 @@ async fn read_command(
     request: Request<Incoming>,
     limit: usize,
 ) -> Result<Collected<Bytes>, StatusCode> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if request.method() != Method::POST {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
     if request
         .headers()
         .get(hyper::header::CONTENT_TYPE)

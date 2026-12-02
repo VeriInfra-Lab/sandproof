@@ -370,11 +370,11 @@ impl LifecycleReceiver for RegisteredHost {
             FrozenLifecycleCall::Unload(roster) => lifecycle
                 .drive_frozen_branch_unload(roster, context)
                 .await
-                .map(FrozenLifecycleReply::Unload),
+                .map(|receipt| FrozenLifecycleReply::Unload(receipt.map(Box::new))),
             FrozenLifecycleCall::Resume(permit) => lifecycle
                 .drive_frozen_branch_resume(permit, context, self.compute)
                 .await
-                .map(FrozenLifecycleReply::Resume),
+                .map(|receipt| FrozenLifecycleReply::Resume(receipt.map(Box::new))),
         }
         .map_err(|error| match error {
             sandproof_controller_service::application::ApplicationError::Conflict => {

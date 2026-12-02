@@ -422,14 +422,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
         request: Request<Incoming>,
         streaming: watch::Sender<bool>,
     ) -> Result<Response<Body>, Infallible> {
-        let data_prefix = [
-            DATA_PATH_PREFIX,
-            BRANCH_DATA_PATH_PREFIX,
-            crate::checkpoint_restore::RESTORED_DATA_PATH,
-        ]
-        .into_iter()
-        .find(|prefix| request.uri().path().starts_with(prefix));
-        if let Some(prefix) = data_prefix {
+        if let Some(prefix) = data_path_prefix(request.uri().path()) {
             let Some(registration) = self.lifecycle.as_ref() else {
                 return Ok(sandproof_data_transport::response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -539,6 +532,16 @@ async fn route<
         .await
         .unwrap_or_else(|_| response(StatusCode::REQUEST_TIMEOUT, Bytes::new()))
         .map(Body::new))
+}
+
+fn data_path_prefix(path: &str) -> Option<&'static str> {
+    [
+        DATA_PATH_PREFIX,
+        BRANCH_DATA_PATH_PREFIX,
+        crate::checkpoint_restore::RESTORED_DATA_PATH,
+    ]
+    .into_iter()
+    .find(|prefix| path.starts_with(prefix))
 }
 
 async fn receive_data<H: DataReceiver>(

@@ -84,7 +84,9 @@ impl Host {
     ) -> Result<FrozenLifecycleReply, PortError> {
         if let Some((original, receipt)) = &trace.capture {
             assert_eq!(original, roster);
-            return Ok(FrozenLifecycleReply::Unload(Some(receipt.clone())));
+            return Ok(FrozenLifecycleReply::Unload(Some(Box::new(
+                receipt.clone(),
+            ))));
         }
         let LifecycleOperation::Unload {
             source_incarnation,
@@ -131,7 +133,7 @@ impl Host {
                     .retained_receipts
                     .retain(|proof| proof.member != closed.cleanup.member);
             }
-            return Ok(FrozenLifecycleReply::Resume(Some(receipt)));
+            return Ok(FrozenLifecycleReply::Resume(Some(Box::new(receipt))));
         }
         let (_, captured) = trace.capture.as_ref().unwrap();
         assert_eq!(permit.frozen_members, captured.frozen_members);

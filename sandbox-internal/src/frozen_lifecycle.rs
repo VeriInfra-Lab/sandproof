@@ -48,8 +48,8 @@ impl FrozenLifecycleCall {
     deny_unknown_fields
 )]
 pub enum FrozenLifecycleReply {
-    Unload(Option<BranchFreezeReceipt>),
-    Resume(Option<BranchResumeReceipt>),
+    Unload(Option<Box<BranchFreezeReceipt>>),
+    Resume(Option<Box<BranchResumeReceipt>>),
 }
 
 impl FrozenLifecycleReply {
