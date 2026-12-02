@@ -26,6 +26,13 @@ bash scripts/ning-pr-checks.sh closeout /data2/sandproof/runs/pr-scope-EXAMPLE
 
 宿主安装一次只读观察器。从已审查的提交用 `sudo install -d -o root -g root -m 0755 /opt/sandproof-pr-scope` 创建目录，将 `tools/native_observer.py` 以 0644、`scripts/ning-pr-observe.sh` 以 0755 分别安装为该目录下的 `native_observer.py`、`observe`，均由 root 所有。PR 检出与缓存由普通账号操作；观察器固定检查 `/data2/sandproof/runs`。晋升沿用本页原有 msra 完整入口。
 
+宁上的磁盘准入保留三个独立边界。文件系统可用空间至少为 48 GiB；同设备整盘已用量达到
+2048 GiB 的工作区配置值时，以 `sudo -n -- /usr/bin/du -sx -B1 -- /data2/sandproof`
+核对受管树的实际分配量，计入 root 私有的保全目录；热证据另在普通账号下核对 20 GiB
+上限。全盘读数低于工作区配置值时，仍使用快速上界路径。精确扫描使用宁上已授权的
+固定系统程序，只读取分配元数据，跨设备目录按原同设备统计规则处理。命令失败或读回
+格式不符时拒绝准入。继续使用已部署的观察器和现有保全目录权限。
+
 ## 晋升前的完整验收
 
 普通任务 PR 进入 `integration` 前保留四项 GitHub CI，并按[开发规则](../CONTRIBUTING.md#3-测试规则)运行受影响检查。准备就绪的改动按主题汇集后，用预计实际合到 `main` 的源提交、目标基线和 GitHub 合并代码树登记一轮完整验收。不要为同一候选重复启动 Rust、Stage1 或 E2E。
