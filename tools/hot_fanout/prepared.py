@@ -169,7 +169,8 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                               candidate_absent=candidates.absent,
                               capture_source=None if registry is None else lambda plan: registry.source_for(plan.target),
                               capture_scratch=capture_scratch,
-                              capture_capability_failure=capture_capability_failure)
+                              capture_capability_failure=capture_capability_failure,
+                              cleanup_continuity=None if registry is None else registry.prove_cleanup_continuity)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id,
                          max_capture_history=max_capture_history) as owner:
