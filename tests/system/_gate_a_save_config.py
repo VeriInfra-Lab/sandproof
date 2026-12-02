@@ -3,7 +3,8 @@ from pathlib import Path
 import re
 
 from _gate_a_guest_assets import MEMCG_REVISION, MEMCG_SDK_REVISION, WORKLOAD
-from _hot_fanout_config import WHOLE_ROOT_REVISIONS, WHOLE_ROOT_SCOPE, WHOLE_ROOT_TEMPLATE_ID
+from _hot_fanout_config import (WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_REVISIONS,
+                                WHOLE_ROOT_SCOPE, WHOLE_ROOT_TEMPLATE_ID)
 
 
 WORKSPACE_SCOPE = 'training-workspace'
@@ -20,7 +21,14 @@ def value_or_error(condition, message):
         raise ValueError(message)
 
 
-def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None):
+def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None, gate_c=False):
+    if gate_c:
+        value_or_error(not (gate_b or cold_fork or live_restore)
+                       and revision in (None, WHOLE_ROOT_GATE_C_REVISION),
+                       'Gate C requires its dedicated isolated whole-root donor')
+        return
+    value_or_error(revision != WHOLE_ROOT_GATE_C_REVISION,
+                   'the Gate C donor requires explicit Gate C selection')
     value_or_error(live_restore == (gate_b and not cold_fork),
                    'select exactly one Gate B live Restore or cold Fork slice')
     if gate_b and revision is not None:

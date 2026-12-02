@@ -5,6 +5,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import secrets
 from pathlib import Path
 import socket
 import stat
@@ -41,6 +42,7 @@ class GateARuntime(UnloadRuntime):
     def _prepare(self):
         args, root = self.args, self.root
         matrix = getattr(args, 'whole_root_matrix_configure', None)
+        gate_c = bool(getattr(args, 'gate_c', None))
         if matrix is not None:
             from _retained_fork_acceptance import REVISIONS
         native, catalog = self.inputs['native'], self.inputs['catalog']
@@ -53,8 +55,10 @@ class GateARuntime(UnloadRuntime):
             from training_checkpoint_fork_fault_config import REVISION
             need(receipt['binding']['revision'] == REVISION, 'exact fault-only whole-root registration required')
         validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork,
-                                live_restore=args.gate_b_live_restore, revision=receipt['binding']['revision'])
-        verify_assets(receipt, tools, projected_root=root.parents[2] / 'donor', gate_b=args.gate_b)
+                                live_restore=args.gate_b_live_restore, revision=receipt['binding']['revision'],
+                                gate_c=gate_c)
+        verify_assets(receipt, tools, projected_root=root.parents[2] / 'donor',
+                      gate_b=args.gate_b, gate_c=gate_c)
         scope, save_bytes, store_bytes = checkpoint_geometry(receipt)
         policy = validate_profile(self.scope_profile, expected_scope=scope)
         need(scope != WHOLE_ROOT_SCOPE or (policy['storage_bytes'], policy['max_bytes']) == (save_bytes, store_bytes),
@@ -64,7 +68,7 @@ class GateARuntime(UnloadRuntime):
         self.whole_root_packages = None
         if scope == WHOLE_ROOT_SCOPE:
             from training_checkpoint_whole_root import read_package_assets
-            need(args.gate_b and all(package_inputs), 'whole-root Gate B requires the pinned offline payload')
+            need((args.gate_b or gate_c) and all(package_inputs), 'whole-root trial requires the pinned offline payload')
             self.whole_root_packages = read_package_assets(*package_inputs)
         else:
             need(not any(package_inputs), 'offline whole-root payload requires the registered whole-root donor')
@@ -87,11 +91,11 @@ class GateARuntime(UnloadRuntime):
              and shape['memory_mib'] == 2048 and shape['disk_bytes'] == 10 * 1024**3,
              'one approved, non-faulting 2 GiB/10 GiB template required')
         # Two public parents and three managed carriers can retain distinct histories.
-        count = 5 if matrix is not None else (2 if args.cold_fork or args.gate_b_live_restore else 1)
+        count = 5 if matrix is not None else (2 if args.cold_fork or args.gate_b_live_restore or gate_c else 1)
         cold = ({field: self.inputs[field] for field in ('startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms')}
-                if args.cold_fork else None)
+                if args.cold_fork or gate_c else None)
         slots = 2 if args.gate_b else 1
-        execution_limit = 4 if matrix is not None or fault_directory is not None else (3 if args.gate_b else 1)
+        execution_limit = 4 if matrix is not None or fault_directory is not None else (3 if args.gate_b or gate_c else 1)
         need(native['bounded_host']['maintenance']['max_host_slots'] == native['max_active_global']
              == native['max_active_per_tenant'] == slots
              and self.scope_profile['limits']['max_executions_per_owner'] == execution_limit,
@@ -127,6 +131,10 @@ class GateARuntime(UnloadRuntime):
             checkpoint_restore=args.gate_b_live_restore,
             checkpoint_tools=tools if matrix is None and scope == WHOLE_ROOT_SCOPE else None,
             checkpoint_matrix=matrix)
+        if gate_c:
+            need(matrix is None, 'Gate C requires its own new isolated deployment')
+            self.services.center_config['whole_machine_branch_lifecycle'] = True
+            self.services.seal_fresh_center_config()
         self.material_binding = self.services.host_configs[0]['checkpoint_save']
         self.template_registration = descriptor_facts(self.services, receipt)
         self.configs = self.role_configuration_facts()
@@ -179,7 +187,7 @@ def descriptor_facts(services, receipt):
                 staged_sha256=global_digest.hex(), host_local_sha256=local_digest.hex())
 
 
-def same_vmm_probes(runtime, physical, create_key, deadline):
+def same_vmm_probes(runtime, physical, create_key, deadline, *, initial_boot=True):
     from tools.hot_fanout.service import _firecracker_exchange
 
     native = runtime.services.native_pools[0]
@@ -212,6 +220,8 @@ def same_vmm_probes(runtime, physical, create_key, deadline):
         (dict(operation='checkpoint_probe', version=1, runtime=binding),
          dict(version=1, status='available', runtime=binding)),
     )
+    if not initial_boot:
+        checks = checks[-1:]
     for request, expected in checks:
         end = time.monotonic() + min(remaining(deadline), 10)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -459,10 +469,16 @@ def exercise(runtime, deadline, report):
     report['template_registration'] = runtime.template_registration
     client = PublicUnloadScenario(runtime.services.sdk_url, runtime.owner_key, runtime.foreign_key,
                                   runtime.services.center_config['deployment_id'], deadline)
-    saved = save_parent(runtime, client, runtime.create_parameters(), runtime.root, deadline, report)
+    gate_c = getattr(runtime.args, 'gate_c', None)
+    saved = save_parent(runtime, client, runtime.create_parameters(), runtime.root, deadline, report,
+                        home_content=f'gate-c-{secrets.token_hex(16)}' if gate_c else None)
     workload, store, routes, b, checkpoint, adopted, physical = (
         saved.workload, saved.store, saved.routes, saved.b, saved.checkpoint, saved.adopted, saved.physical)
     expected, bundle, source_sdk, root_b = saved.expected, saved.bundle, saved.source_sdk, saved.root_b
+    if gate_c:
+        from training_checkpoint_gate_c import exercise_gate_c
+        report['phase'] = 'whole-machine-' + gate_c
+        report['gate_c'] = exercise_gate_c(runtime, saved, gate_c, deadline, same_vmm_probes)
     if runtime.args.gate_b_live_restore:
         from training_checkpoint_gate_b import restore_saved_session
         report['phase'] = 'session-restore'
@@ -522,6 +538,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--tools-manifest', type=Path, required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
+    parser.add_argument('--gate-c', choices=('idle', 'retain-both', 'revoke-one'))
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
     parser.add_argument('--gate-b-live-restore', action='store_true', help='Restore the same saved B over the live C')
     parser.add_argument('--gate-b-prepare-failure-directory', type=Path,
@@ -543,9 +560,11 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     args.whole_root_matrix_fault_directory = matrix_fault_directory
     package_inputs = (args.whole_root_packages_manifest, args.whole_root_packages_sha256,
                       args.whole_root_packages_source)
-    need(not any(package_inputs) or args.gate_b and all(package_inputs),
-         'whole-root package flags form one Gate B input set')
-    validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork, live_restore=args.gate_b_live_restore)
+    need(not any(package_inputs) or (args.gate_b or args.gate_c) and all(package_inputs),
+         'whole-root package flags form one complete input set')
+    validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork, live_restore=args.gate_b_live_restore,
+                            gate_c=bool(args.gate_c))
+    need(not args.gate_c or matrix_configure is None, 'Gate C is independent of the B matrix')
     fault = (args.whole_root_fork_fault_directory, args.whole_root_fork_fault_seal,
              args.whole_root_fork_fault_seal_sha256)
     need(not any(fault) or all(fault) and args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None,
@@ -569,6 +588,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     report = dict(kind=f'production-gate-b-{scenario}' if scenario else 'production-gate-a-save',
                   scope=f'same-deployment-{scenario}' if scenario else 'isolated-single-save', sdk_commit=SDK_COMMIT,
                   complete=False, phase='admission')
+    if args.gate_c:
+        report.update(kind='production-gate-c', scope=WHOLE_ROOT_SCOPE, mode=args.gate_c)
     runtime = None
     try:
         with admission:
@@ -585,7 +606,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
         finally:
             if runtime is not None:
                 os.close(runtime.lock)
-            write_once(root / 'gate-a-save-result.json', report)
+            write_once(root / ('gate-c-result.json' if args.gate_c else 'gate-a-save-result.json'), report)
     return 0 if report['complete'] else 1
 
 

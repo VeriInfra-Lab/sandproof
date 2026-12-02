@@ -235,7 +235,7 @@ def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False
     if defaults is not None:
         result['sdk_defaults'] = defaults
     if home_content is not None:
-        require(defaults is not None and re.fullmatch(r'(v6|v7)-[a-f0-9]{32}', home_content),
+        require(defaults is not None and re.fullmatch(r'(v6|v7|gate-c)-[a-f0-9]{32}', home_content),
                 'matrix home witness requires a distinct ordinary-user payload')
         path = WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/' + HOME_MARKER
         require(not sandbox.files.exists(path, request_timeout=TIMEOUT), 'home witness already exists')

@@ -64,9 +64,9 @@ def retained_artifact_length(artifact):
         return info.st_size
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False):
     validate_gate_selection(gate_b=gate_b, cold_fork=cold_fork, live_restore=live_restore,
-                            revision=donor['binding']['revision'])
+                            revision=donor['binding']['revision'], gate_c=gate_c)
     if fork_fault:
         from training_checkpoint_fork_fault_config import REVISION
         need(gate_b and cold_fork and matrix_peer is None and donor['binding']['revision'] == REVISION,
@@ -80,7 +80,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
     request = seed['request']
     binding = donor['binding']
     scope, save_bytes, store_bytes = checkpoint_geometry(donor)
-    need(scope != WHOLE_ROOT_SCOPE or gate_b, 'whole-root donor requires its isolated two-slot profile')
+    need(scope != WHOLE_ROOT_SCOPE or gate_b or gate_c, 'whole-root donor requires its isolated profile')
     shape = binding['resources']
     kernel, disk = (binding[key] for key in ('kernel', 'rootfs'))
     need(donor.get('workspace_profile_installed') is True and binding['owner'] == 1
@@ -135,7 +135,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
     for field in ('firecracker', 'jailer'):
         trusted_path(Path(native[field]))
     catalog['templates'] = bindings
-    retained = 5 if matrix_peer is not None else (2 if cold_fork or live_restore else 1)
+    retained = 5 if matrix_peer is not None else (2 if cold_fork or live_restore or gate_c else 1)
     native = complete_runtime(native, slots=slots, inbox_sessions=retained)
     native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
     captures = [instantiate_copy_limits(capture, native, catalog)
@@ -152,7 +152,8 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
     peaks = service_declarations(layout, ids, binary_paths, asset_bytes, redis, None, captures)
     profile = profile_declaration([native], [catalog], layout, registry=registry, service_peaks=peaks,
                                   activation_ceiling_bytes=seed['activation_ceiling_bytes'],
-                                  physical_inodes=None if gate_b else 8192, derive_physical_inodes=gate_b)
+                                  physical_inodes=None if gate_b or gate_c else 8192,
+                                  derive_physical_inodes=gate_b or gate_c)
     project = original_project(profile, captures, data)
     need(project['hard_bytes'] >= project_floor, 'project does not cover the original overlap plus the Save store')
     fixture = dict(native=native, catalog=catalog, registry=registry,
@@ -163,7 +164,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                 max_bytes=store_bytes, stream_timeout_ms=90000,
                 limits=dict(max_operations=10 if matrix_peer is not None else 4,
                             max_storage_bytes_per_owner=store_bytes,
-                            max_executions_per_owner=4 if matrix_peer is not None or fork_fault else (3 if gate_b else 1),
+                            max_executions_per_owner=4 if matrix_peer is not None or fork_fault else (3 if gate_b or gate_c else 1),
                             default_retention_ms=1200000 if matrix_peer is not None else 600000,
                             max_retention_ms=1200000,
                             result_retention_ms=1200000 if matrix_peer is not None else 600000))
@@ -202,6 +203,7 @@ def main():
     parser.add_argument('--cold-fork', action='store_true', help='budget two retained sessions on one physical slot')
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
     parser.add_argument('--gate-b-live-restore', action='store_true', help='use the registered MEMCG SDK Restore donor')
+    parser.add_argument('--gate-c', action='store_true', help='budget original whole-machine Gate C')
     parser.add_argument('--matrix-peer', type=Path, help='independently reviewed projected B-only v7 binding')
     parser.add_argument('--matrix-peer-sha256')
     parser.add_argument('--whole-root-fork-fault-seal', type=Path)
@@ -226,15 +228,16 @@ def main():
     receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
     with admission:
         validate_gate_selection(gate_b=a.gate_b, cold_fork=a.cold_fork, live_restore=a.gate_b_live_restore,
-                                revision=receipt['binding']['revision'])
+                                revision=receipt['binding']['revision'], gate_c=a.gate_c)
         storage = deployment_directory(a.storage_parent)
         verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']),
-                      projected_root=storage.parent / 'donor', gate_b=a.gate_b)
+                      projected_root=storage.parent / 'donor', gate_b=a.gate_b, gate_c=a.gate_c)
         results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt, storage,
                          dict(center=trusted_path(a.center), host=trusted_path(a.host)),
                          check_material(a.redis_material, protected=True),
                          (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork,
-                         gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer, fork_fault=all(fault))
+                         gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer, fork_fault=all(fault),
+                         gate_c=a.gate_c)
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from _hot_fanout_config import (
-    WHOLE_ROOT_B_ONLY_V7_REVISION,
+    WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_GATE_C_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_REVISIONS,
     WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
@@ -132,14 +132,23 @@ def verify_sealed(receipt, manifest, projected_root):
         raise ValueError(f'sealed {label} tool manifest differs')
 
 
-def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False):
+def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False, gate_c=False):
     entries = manifest.get('files')
     pin = receipt['native_hot_fanout']['template']
     binding = receipt['binding']
     isolated = (receipt.get('isolated_bc') is True and receipt.get('isolated_gate_a') is False
-                if gate_b else receipt.get('isolated_gate_a') is True)
+                if gate_b or gate_c else receipt.get('isolated_gate_a') is True)
+    if gate_c:
+        if (gate_b or receipt.get('isolated_whole_vm') is not True
+                or binding['revision'] != WHOLE_ROOT_GATE_C_REVISION
+                or binding['revision'] not in SEALED):
+            raise ValueError('unregistered exact whole-root Gate C donor')
+    elif binding['revision'] == WHOLE_ROOT_GATE_C_REVISION:
+        raise ValueError('Gate C media cannot substitute for Gate A/B assets')
     revisions = (MEMCG_REVISION, PREPARE_OBSERVE_REVISION, RESTORE_DETAIL_REVISION,
                  MEMCG_SDK_REVISION, WORK_MODE_REVISION, *WHOLE_ROOT_REVISIONS) if gate_b else ('gate-a-v1', RECYCLE_REVISION)
+    if gate_c:
+        revisions = (WHOLE_ROOT_GATE_C_REVISION,)
     whole_root = binding['revision'] in WHOLE_ROOT_REVISIONS
     if (receipt.get('workspace_profile_installed') is not True or not isolated
             or binding['template_id'] != (WHOLE_ROOT_TEMPLATE_ID if whole_root else 'workcheckpoint')
