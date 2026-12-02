@@ -17,6 +17,8 @@ const NOW: u64 = 20;
 
 #[path = "checkpoint/history_retirement.rs"]
 mod history_retirement;
+#[path = "checkpoint/scope_authority.rs"]
+mod scope_authority;
 
 fn digest(value: u8) -> ContentDigest {
     ContentDigest::from_sha256([value; 32])

@@ -8,7 +8,7 @@ use crate::{
         Allocation, CheckpointPlan, CheckpointReceipt, CheckpointRetirementHost, CheckpointWork,
         ForkPlacement, ForkRouteRegistration, HostDisposition, MaterialParent, MaterialRetirement,
         MaterialRetirementProgress, MaterialRetirementReceipt, RecoverySelection,
-        RestoreSourceRelease, source, target,
+        RestoreSourceRelease, legacy_workspace_scope, source, target,
     },
 };
 use sandproof_api::PortError;
@@ -254,13 +254,18 @@ impl SharedBusinessAuthority {
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let plan = next
+                let record = next
                     .metadata
                     .checkpoints
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(operation))
-                    .ok_or(DecisionError::NotFound)?
-                    .claim()?;
+                    .ok_or(DecisionError::NotFound)?;
+                if let Allocation::Save { scope, .. } = &record.plan().allocation
+                    && !legacy_workspace_scope(scope)
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let plan = record.claim()?;
                 Ok((next, plan))
             })
             .map_err(authority_error)
@@ -572,6 +577,14 @@ impl SharedBusinessAuthority {
         let record = ledger
             .find(&receipt.plan.operation)
             .ok_or(PortError::NotFound)?;
+        if let Allocation::Save { scope, .. } = &record.plan().allocation
+            && matches!(receipt.disposition, HostDisposition::Adopted { .. })
+            && !legacy_workspace_scope(scope)
+        {
+            // The legacy receipt contains only the requested scope and opaque
+            // digests. It cannot establish a whole-root material format.
+            return Err(PortError::Conflict);
+        }
         if record
             .is_duplicate(receipt)
             .map_err(|error| authority_error(error.into()))?
@@ -681,14 +694,21 @@ fn build_plan(
         .as_ref()
         .ok_or(PortError::NotFound)?;
     let owner = &operation.owner;
+    if let Allocation::Save { scope, .. } = &allocation
+        && !legacy_workspace_scope(scope)
+    {
+        return Err(PortError::Conflict);
+    }
     let target_live = target(&request.action)
         .map(|execution| live_target(current, owner, execution, now_ms))
         .transpose()?;
     let captured = source(&request.action)
         .map(|id| {
-            ledger
+            let captured = ledger
                 .checkpoint(owner, id, now_ms)
-                .ok_or(PortError::NotFound)
+                .ok_or(PortError::NotFound)?;
+            require_legacy_source_template(current, owner, &captured.0)?;
+            Ok::<_, PortError>(captured)
         })
         .transpose()?;
     let (host, template_revision) = match (&target_live, &captured) {
@@ -755,6 +775,38 @@ fn build_plan(
         check_fork_admission(current, &plan, placement, expected, now_ms)?;
     }
     Ok(plan)
+}
+
+fn require_legacy_source_template(
+    current: &Envelope,
+    owner: &TenantId,
+    saved: &Checkpoint,
+) -> Result<(), PortError> {
+    // A cold reader can outlive the original session. Resolve the immutable
+    // revision retained in B without consulting the deployment's current alias.
+    let Some(source) = current
+        .center
+        .lifecycle_session(owner, &saved.captured.session)
+    else {
+        return current
+            .metadata
+            .projection_templates()?
+            .into_iter()
+            .any(|template| template.revision() == &saved.template_revision)
+            .then_some(())
+            .ok_or(PortError::NotFound);
+    };
+    let original = source.operations().first().ok_or(PortError::Conflict)?;
+    let LifecycleOperation::Create { create, .. } = &original.intent().request.operation else {
+        return Err(PortError::Conflict);
+    };
+    if create.template_revision != saved.template_revision {
+        return Err(PortError::Conflict);
+    }
+    current
+        .metadata
+        .artifact_binding(&create.template_revision, &create.template_digest)?;
+    Ok(())
 }
 
 fn check_fork_admission(
@@ -883,6 +935,9 @@ fn live_target(
     let LifecycleOperation::Create { create, .. } = &first.intent().request.operation else {
         return Err(PortError::Conflict);
     };
+    current
+        .metadata
+        .artifact_binding(&create.template_revision, &create.template_digest)?;
     let version = record.current_version().ok_or(PortError::Conflict)?;
     if version.checked_add(execution.generation.get() - 1) != Some(expected.version) {
         return Err(PortError::Conflict);

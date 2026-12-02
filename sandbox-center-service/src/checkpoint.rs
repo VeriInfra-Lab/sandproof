@@ -33,6 +33,15 @@ const MAX_RECORD_BYTES: usize = 96 * 1024;
 const MAX_FANOUT: usize =
     sandproof_controller_service::application::branching::MAX_HOT_FANOUT_BRANCHES as usize;
 
+// These inputs predate the material-version receipt. Their public scope is
+// always read from the original Save, independently of the current default.
+pub(super) fn legacy_workspace_scope(scope: &ResourceId) -> bool {
+    matches!(
+        scope.as_str(),
+        "workspace" | "training-workspace" | "training-workspace-v1"
+    )
+}
+
 fn matches_save_operation(checkpoint: &CheckpointId, operation: &OperationKey) -> bool {
     checkpoint.as_str()
         == format!(
@@ -421,6 +430,11 @@ impl Record {
         ))
     }
 
+    fn published_save(&self) -> Option<(Checkpoint, ContentDigest, ContentDigest)> {
+        let saved = self.saved()?;
+        legacy_workspace_scope(&saved.0.scope).then_some(saved)
+    }
+
     pub(crate) fn view(&self, now_ms: u64) -> Option<OperationView> {
         let (outcome, result_expires_at_ms) = match &self.progress {
             Progress::Queued {} => (Outcome::Pending {}, None),
@@ -434,11 +448,12 @@ impl Record {
                     return None;
                 }
                 let outcome = match disposition {
-                    HostDisposition::Adopted { .. } => Outcome::Ready {
-                        completion: Completion::Saved {
-                            checkpoint: self.saved()?.0,
+                    HostDisposition::Adopted { .. } => self.published_save().map_or(
+                        Outcome::Reconciling {},
+                        |(checkpoint, _, _)| Outcome::Ready {
+                            completion: Completion::Saved { checkpoint },
                         },
-                    },
+                    ),
                     HostDisposition::Activated { .. } | HostDisposition::ForkRouted { .. } => {
                         Outcome::Ready {
                             completion: match &self.plan.allocation {
@@ -856,7 +871,7 @@ impl CheckpointLedger {
                     && row.retirement.is_none()
             })
             .filter_map(|row| {
-                row.saved()
+                row.published_save()
                     .map(|(saved, manifest, adoption)| (saved, manifest, adoption, &row.plan.host))
             })
             .find(|(checkpoint, _, _, _)| {
@@ -879,7 +894,7 @@ impl CheckpointLedger {
                     && row.deletion.is_none()
                     && row.retirement.is_none()
             })
-            .filter_map(Record::saved)
+            .filter_map(Record::published_save)
             .map(|(saved, _, _)| saved)
             .filter(|saved| {
                 now_ms < saved.checkpoint_expires_at_ms
