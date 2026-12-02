@@ -62,6 +62,7 @@ pub type SourceProbe = Box<
 pub struct State {
     pub live_branch_relay: Option<u16>,
     pub branch_data_secrets: BTreeMap<u16, String>,
+    pub branch_data_launches: Vec<u16>,
     pub material_plan: Option<Vec<u8>>,
     pub material_observation:
         Option<sandproof_controller_service::capture::MaterialRetirementObservation>,
@@ -413,14 +414,16 @@ impl DataRelay for TestHost {
     ) -> Result<std::process::Child, ApplicationError> {
         use std::process::{Command, Stdio};
 
-        let token = self
-            .0
-            .lock()
-            .unwrap()
-            .branch_data_secrets
-            .get(&port.get())
-            .cloned()
-            .ok_or(ApplicationError::NotFound)?;
+        let token = {
+            let mut state = self.0.lock().unwrap();
+            let token = state
+                .branch_data_secrets
+                .get(&port.get())
+                .cloned()
+                .ok_or(ApplicationError::NotFound)?;
+            state.branch_data_launches.push(port.get());
+            token
+        };
         let script = r#"
             cr=$(printf '\r')
             ok=no

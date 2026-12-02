@@ -5,6 +5,7 @@ use super::{
 };
 use crate::application::branching::{
     BranchAccessIdentity, BranchAccessSelector, BranchControlRequest, BranchTarget,
+    HostBranchAuthorizationError, HostBranchObservation,
 };
 use crate::application::{
     HostBranchBatchKey, HostBranchBatchPhase, HostBranchClose, HostBranchLimits, HostBranchParent,
@@ -15,6 +16,7 @@ use sandproof_protocol::lifecycle::{
     AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity,
 };
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 impl<H: ControllerHost> super::Inner<H> {
     pub(super) fn restore_branch_pin(
@@ -392,29 +394,65 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         kind: DataKind,
     ) -> Result<(HostBranchPermit, String), ApplicationError> {
+        self.lifecycle_branch_data_authorization_after_observe(identity, context, kind, None)
+            .map_err(|error| match error {
+                HostBranchAuthorizationError::Application(error) => error,
+                HostBranchAuthorizationError::ObservationPending(_) => ApplicationError::Busy,
+            })
+    }
+
+    /// Recheck branch dispatch authorization, optionally against the original
+    /// durable route captured while waiting for a trusted listener observation.
+    /// # Errors
+    /// Only a matched and unfenced route with no local pin can await observation.
+    pub fn lifecycle_branch_data_authorization_after_observe(
+        &self,
+        identity: &BranchAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        kind: DataKind,
+        original: Option<&Arc<HostBranchObservation>>,
+    ) -> Result<(HostBranchPermit, String), HostBranchAuthorizationError> {
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         if inner
             .journal
             .checkpoint_restore_branch_ingress_closed(&identity.selector)
             .map_err(route_error)?
         {
-            return Err(ApplicationError::Busy);
+            return Err(ApplicationError::Busy.into());
         }
         let route = inner
             .journal
             .host_branch_data_route(identity, context, kind, self.clock.now_ms()?)
             .map_err(route_error)?;
+        if let Some(original) = original
+            && (original.identity != *identity
+                || original.context != *context
+                || original.kind != kind
+                || original.route.parent() != route.parent()
+                || original.route.port() != route.port()
+                || !same_secret(original.route.token().as_bytes(), route.token().as_bytes()))
+        {
+            return Err(ApplicationError::NotFound.into());
+        }
         let parent = route.parent().sandbox().0;
         let parent_drain = inner.data_drains.entry(parent).or_default().clone();
-        // The durable route has already matched. After a management restart
-        // it stays unavailable until the original guest listener is observed.
-        let pins = inner
+        let Some(pins) = inner
             .branch_data_pins
             .get(&parent)
             .and_then(|handles| handles.get(identity.selector.branch.as_str()))
-            .ok_or(ApplicationError::Busy)?;
+        else {
+            let original = original.cloned().unwrap_or_else(|| {
+                Arc::new(HostBranchObservation {
+                    identity: identity.clone(),
+                    context: context.clone(),
+                    kind,
+                    route,
+                })
+            });
+            return Err(HostBranchAuthorizationError::ObservationPending(original));
+        };
         if pins.selector != identity.selector || *pins.revoked.borrow() {
-            return Err(ApplicationError::NotFound);
+            return Err(ApplicationError::NotFound.into());
         }
         let gate = inner
             .host

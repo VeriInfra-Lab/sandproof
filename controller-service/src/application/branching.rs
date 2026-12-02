@@ -1,6 +1,11 @@
 //! Wire types for same-VM training fan-out.
 pub mod historical;
 
+#[cfg(feature = "durable")]
+mod authorization;
+#[cfg(feature = "durable")]
+pub use authorization::{HostBranchAuthorizationError, HostBranchObservation};
+
 use sandproof_protocol::{
     ResourceId, SandboxId,
     internal::NodeIdentity,
