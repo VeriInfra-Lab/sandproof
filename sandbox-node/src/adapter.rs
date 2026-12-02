@@ -105,8 +105,12 @@ impl NodeHost {
         carrier: &sandproof_controller_service::application::HostBranchParent,
         source: &sandproof_controller_service::capture::SourceProcessIdentity,
     ) -> Result<crate::NativeBranchControl, ApplicationError> {
-        self.worker
-            .checkpoint_candidate_control(carrier.sandbox(), carrier.vm(), source)
+        self.worker.checkpoint_candidate_control(
+            carrier.sandbox(),
+            carrier.vm(),
+            carrier.generation(),
+            source,
+        )
     }
 
     /// Pause only the source of an already committed and claimed `FreezeVm`.
@@ -371,6 +375,58 @@ impl WorkEvidence for NodeHost {
     type Evidence = HostObservation;
 }
 impl WorkExecution for NodeHost {
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        work: &sandproof_controller_service::capture::BranchCleanupWork,
+    ) -> Result<
+        sandproof_controller_service::application::branching::BranchResumeMemberReceipt,
+        ApplicationError,
+    > {
+        self.worker
+            .reconfirm_restore_branch_cleanup(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                self.capture_profile
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                work,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::action(work.action()),
+                )
+            })
+    }
+
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        slot: &HostSlotContext,
+        request: &sandproof_controller_service::capture::BranchFreezeRequest,
+        source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        observe_only: bool,
+    ) -> Result<sandproof_controller_service::capture::BranchFreezeReceipt, ApplicationError> {
+        self.worker
+            .lifecycle_branch_freeze(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                slot,
+                request,
+                source,
+                observe_only,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::slot(slot),
+                )
+            })
+    }
+
     fn retire_lifecycle_material(
         &self,
         request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,

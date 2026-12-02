@@ -5,8 +5,8 @@ use super::{
     transaction::WorldTransaction,
 };
 use crate::application::branching::{
-    BranchAccessIdentity, BranchAccessSelector, BranchBatchIdentity, BranchRelayPort, BranchTarget,
-    valid_ready_targets,
+    BranchAccessIdentity, BranchAccessSelector, BranchBatchIdentity, BranchRelayPort,
+    BranchSnapshot, BranchSnapshotMember, BranchTarget, valid_ready_targets,
 };
 use crate::{InternalLocalBinding, JournalError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,7 +16,7 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, AuthenticatedCenterContext, ContentDigest, IncarnationId,
-        LifecycleAccessIdentity, OperationBinding, OperationKey,
+        LifecycleAccessIdentity, LifecycleOperation, OperationBinding, OperationKey,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -298,7 +298,7 @@ fn valid_token(token: &str) -> bool {
             .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value))
 }
 
-fn mint_token() -> Result<String, JournalError> {
+pub(super) fn mint_token() -> Result<String, JournalError> {
     let mut random = [0_u8; 32];
     getrandom::fill(&mut random).map_err(|_| JournalError::OperationFailed)?;
     let mut secret = String::with_capacity(64);
@@ -483,6 +483,149 @@ pub(super) fn host_branch_port_held(
         }))
 }
 
+pub(super) fn install_restored_branches(
+    tx: &WorldTransaction<'_>,
+    plan: &crate::capture::BranchInstallPlan,
+    old_vm: core::VmId,
+    (sandbox, owner, generation, vm): (
+        core::SandboxId,
+        core::TenantId,
+        core::Generation,
+        core::VmId,
+    ),
+) -> Result<(), JournalError> {
+    if plan.targets().next().is_none() {
+        return Ok(());
+    }
+    let limits = read_limits(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    let permit = plan.permit();
+    let mut batches: Vec<BatchRecord> = Vec::new();
+    for target in plan.targets() {
+        let member = target.member;
+        let i = if let Some(i) = batches
+            .iter()
+            .position(|row| row.key.operation == member.selector.operation)
+        {
+            i
+        } else {
+            batches.push(
+                read_record(tx, &member.selector.operation, limits)?
+                    .ok_or(JournalError::Conflict)?,
+            );
+            batches.len() - 1
+        };
+        let row = &mut batches[i];
+        if row.key.batch != member.selector.batch
+            || row.parent.node != permit.resume.request.binding.node
+            || row.parent.sandbox != sandbox
+            || row.parent.owner != owner
+            || row.parent.generation.checked_add(1) != Some(generation)
+            || row.parent.vm != old_vm
+            || row.parent.vm == vm
+        {
+            return Err(JournalError::Conflict);
+        }
+        let i = row.branch_index(&member.selector.branch)?;
+        if row.targets[i] != member.target {
+            return Err(JournalError::Conflict);
+        }
+        let entry = &mut row.credentials[i];
+        if let Some(token) = target.token {
+            if row.phase != HostBranchBatchPhase::Ready
+                || entry.phase != BranchPhase::Active
+                || token == entry.token
+            {
+                return Err(JournalError::Conflict);
+            }
+            token.clone_into(&mut entry.token);
+        } else {
+            entry.phase = BranchPhase::Released;
+        }
+    }
+    for mut row in batches {
+        if row
+            .targets
+            .iter()
+            .zip(&row.credentials)
+            .any(|(target, entry)| {
+                entry.phase != BranchPhase::Released
+                    && !permit.selection.retained.iter().any(|member| {
+                        member.selector.operation == row.key.operation && member.target == *target
+                    })
+            })
+        {
+            return Err(JournalError::Conflict);
+        }
+        let old_parent = digest(&row.parent)?;
+        let old_execution = execution_digest(&row)?;
+        if row.holds_any() {
+            row.parent.vm = vm;
+            row.parent.generation = generation;
+            row.key.batch.incarnation = permit.selection.target_incarnation;
+            row.phase = HostBranchBatchPhase::Ready;
+        } else {
+            row.phase = HostBranchBatchPhase::Released;
+        }
+        let new_parent = digest(&row.parent)?;
+        let new_execution = execution_digest(&row)?;
+        if tx.execute(
+            "UPDATE controller_host_branch_batches SET parent=?1,execution=?2 WHERE operation=?3 AND parent=?4 AND execution=?5",
+            params![new_parent.as_slice(), new_execution.as_slice(), digest(&row.key.operation)?.as_slice(),
+                old_parent.as_slice(), old_execution.as_slice()],
+        )? != 1 {
+            return Err(JournalError::Conflict);
+        }
+        save(tx, &row, limits, false)?;
+    }
+    Ok(())
+}
+
+pub(super) fn close_restored_members(
+    tx: &WorldTransaction<'_>,
+    members: &[BranchSnapshotMember],
+    node: &NodeIdentity,
+    (sandbox, owner, generation, vm): (
+        core::SandboxId,
+        core::TenantId,
+        core::Generation,
+        core::VmId,
+    ),
+    incarnation: IncarnationId,
+    confirm: bool,
+) -> Result<(), JournalError> {
+    if members.is_empty() {
+        return Ok(());
+    }
+    let limits = read_limits(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    for member in members {
+        let mut row =
+            read_record(tx, &member.selector.operation, limits)?.ok_or(JournalError::Conflict)?;
+        let mut expected = member.selector.batch.clone();
+        expected.incarnation = incarnation;
+        let parent = HostBranchParent {
+            node: node.clone(),
+            sandbox,
+            owner,
+            vm,
+            generation,
+        };
+        if row.parent != parent
+            || row.key.batch != expected
+            || row.targets[row.branch_index(&member.selector.branch)?] != member.target
+        {
+            return Err(JournalError::Conflict);
+        }
+        let scope = Some(&member.selector.branch);
+        row.close(if confirm {
+            HostBranchClose::ConfirmGone(scope)
+        } else {
+            HostBranchClose::Begin(scope)
+        })?;
+        save(tx, &row, limits, false)?;
+    }
+    Ok(())
+}
+
 fn check_room(
     connection: &Connection,
     parent: &HostBranchParent,
@@ -597,12 +740,13 @@ pub(super) fn retire_closed_parent(
     Ok(())
 }
 
-pub(super) fn check_parent_unload(
-    tx: &WorldTransaction<'_>,
+fn visit_parent_branches(
+    connection: &Connection,
     binding: &OperationBinding,
     source_incarnation: IncarnationId,
+    mut visit: impl FnMut(BatchRecord) -> Result<(), JournalError>,
 ) -> Result<(), JournalError> {
-    let Some(limits) = read_limits(tx)? else {
+    let Some(limits) = read_limits(connection)? else {
         return Ok(());
     };
     let execution = digest(&(
@@ -611,7 +755,7 @@ pub(super) fn check_parent_unload(
         source_incarnation,
         &binding.key.owner,
     ))?;
-    let mut statement = tx.prepare(
+    let mut statement = connection.prepare(
         "SELECT operation,parent,execution,record,sha256 FROM controller_host_branch_batches WHERE execution=?1 LIMIT ?2",
     )?;
     let rows = statement.query_map(
@@ -638,11 +782,71 @@ pub(super) fn check_parent_unload(
         {
             return Err(JournalError::CorruptStore);
         }
-        if original.holds_any() {
-            return Err(JournalError::Conflict);
-        }
+        visit(original)?;
     }
     Ok(())
+}
+
+pub(super) fn check_parent_unload(
+    tx: &WorldTransaction<'_>,
+    binding: &OperationBinding,
+    source_incarnation: IncarnationId,
+) -> Result<(), JournalError> {
+    visit_parent_branches(tx, binding, source_incarnation, |record| {
+        if record.holds_any() {
+            return Err(JournalError::Conflict);
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn observe_branch_snapshot(
+    connection: &Connection,
+    unload: &AcceptedLifecycleIntent,
+    sandbox: core::SandboxId,
+    vm: core::VmId,
+    generation: core::Generation,
+) -> Result<BranchSnapshot, JournalError> {
+    let LifecycleOperation::Unload {
+        source_incarnation, ..
+    } = unload.request.operation
+    else {
+        return Err(JournalError::Conflict);
+    };
+    let mut members = Vec::new();
+    visit_parent_branches(
+        connection,
+        &unload.request.binding,
+        source_incarnation,
+        |record| {
+            if !record.holds_any() {
+                return Ok(());
+            }
+            if record.parent.sandbox != sandbox
+                || record.parent.vm != vm
+                || record.parent.generation != generation
+                || record.phase != HostBranchBatchPhase::Ready
+            {
+                return Err(JournalError::Conflict);
+            }
+            for (target, credential) in record.targets.into_iter().zip(record.credentials) {
+                match credential.phase {
+                    BranchPhase::Released => (),
+                    BranchPhase::Closing => return Err(JournalError::Conflict),
+                    BranchPhase::Active => members.push(BranchSnapshotMember {
+                        selector: BranchAccessSelector {
+                            batch: record.key.batch.clone(),
+                            operation: record.key.operation.clone(),
+                            branch: target.sandbox.clone(),
+                        },
+                        target,
+                    }),
+                }
+            }
+            Ok(())
+        },
+    )?;
+    BranchSnapshot::from_observation(unload, members).ok_or(JournalError::CorruptStore)
 }
 
 impl ControllerJournal {

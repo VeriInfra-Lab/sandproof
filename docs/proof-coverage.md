@@ -808,6 +808,22 @@ capture-caller、pause-publication、pause-stop 原模块分别为 278.988、328
 这里维护跨文档唯一的实现/验收状态摘要。目标和优先级见蓝图，接口规则见模块合同，
 故障矩阵与验收入口见测试清单；这些页面链接本节，不重复维护阶段状态表。
 
+#1187 的中心整机发布候选把原 Unload 冻结名单、宿主捕获回执和原 Resume 发布写进
+已有 Redis 包络。[整机发布事务](../sandbox-center-service/src/business/authority/branch_restore.rs)
+在同一 CAS 重查寿命、原捕获和活动分支，同时提交目标代、撤销成员的退额与新路由。
+普通观察走同一围栏。原 Unload/Resume 部分合同和历史冻结范围继续按登记版本使用。
+原批次名单表示、Redis/宿主分布式对应与新 VMM 的实际回执生产者仍需联验；
+中心定向回归使用真实 Redis 与受控的宿主回执。
+无活分支时原名册仍按原 Unload 持久化；空名册使用同一捕获摘要、目标身份及持久 Resume 许可。
+该回归的宿主回执由夹具提供，实际空名册的来宾就绪另走实机验收。
+[WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+在确认名单槽位的假设下建模撤销、到期与原选择重查。该局部条件不提供 Rust、Redis 或宿主实现对应。
+
+后继中心候选持久保留首次安装许可，并以原 Resume 和分支关闭选择器记录追加清理。
+局部模型另外区分追加撤销的路由和额度。初始宿主安装回执只能发布现行保留成员，
+已经追加的清理仍要求目标代对精确成员给出消除回执。真实宿主增量 770 和 Redis
+持久模型与实现的对应仍待联合验收。
+
 ## 单机模板缓存与评测容量：实现变更的证明边界（#775）
 
 `PhysicalTemplateCache::peak_bytes` 和 Python 安装预算按同一公式计算：宿主模板缓存的

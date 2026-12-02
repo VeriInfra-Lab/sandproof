@@ -592,6 +592,13 @@ impl BusinessMetadata for RegistryMetadata {
         if !self.structurally_valid() || !self.private_valid_for(center) {
             return false;
         }
+        if self
+            .branch_batches
+            .as_ref()
+            .is_some_and(|batches| !batches.valid_frozen_for(center))
+        {
+            return false;
+        }
         if self.checkpoints.as_ref().is_some_and(|ledger| {
             !ledger.valid_for(center)
                 || self.branch_batches.as_ref().is_some_and(|batches| {

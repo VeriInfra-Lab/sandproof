@@ -35,6 +35,21 @@ const RESOURCES: Resources = Resources {
 pub(super) fn authority(
     fixture: &engine::Engine,
 ) -> (SharedBusinessAuthority, PublicCreateRequest) {
+    authority_at(fixture, fixture.address)
+}
+
+pub(super) fn authority_at(
+    fixture: &engine::Engine,
+    address: std::net::SocketAddrV4,
+) -> (SharedBusinessAuthority, PublicCreateRequest) {
+    let (authority, request, _) = authority_at_with_limit(fixture, address);
+    (authority, request)
+}
+
+pub(super) fn authority_at_with_limit(
+    fixture: &engine::Engine,
+    address: std::net::SocketAddrV4,
+) -> (SharedBusinessAuthority, PublicCreateRequest, usize) {
     let node = NodeIdentity {
         deployment_id: engine::deployment(),
         node_id: "host-a".try_into().unwrap(),
@@ -83,9 +98,11 @@ pub(super) fn authority(
         .unwrap(),
         metadata: branch_registry(descriptor.clone(), revision.clone()),
     };
+    // Allow one additional frozen roster in these fixture deployments.
+    let limit = state.required_block_bytes() + 16 * 1024;
     let (ledger, _) = RedisLedger::initialize(
-        engine::endpoint(fixture.address),
-        engine::Engine::config(state.required_block_bytes()),
+        engine::endpoint(address),
+        engine::Engine::config(limit),
         fixture.lease(),
         &state,
     )
@@ -127,7 +144,21 @@ pub(super) fn authority(
             max_lifetime_ms: 5000,
         },
     };
-    (authority, request)
+    (authority, request, limit)
+}
+
+pub(super) fn reopen_at(
+    fixture: &engine::Engine,
+    address: std::net::SocketAddrV4,
+    limit: usize,
+) -> SharedBusinessAuthority {
+    let (ledger, _) = RedisLedger::open(
+        engine::endpoint(address),
+        engine::Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap())
 }
 
 fn template_binding() -> TemplateBinding {
