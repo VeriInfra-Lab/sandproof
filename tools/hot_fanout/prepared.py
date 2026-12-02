@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 from threading import Event, Thread
 
-from .checkpoint import CaptureFailure
 from .control import identifier
 from .linux import ENVD_SHA256, LinuxGuest, _write_control
 from .service import serve_from_checkpoint
@@ -55,6 +54,8 @@ def _configure_restore(restore, candidates, limits, native, envd):
 
 
 def _workspace_capability(scratch, probe):
+    from .checkpoint import CaptureFailure
+
     ready = Event()
     failure = None
 
