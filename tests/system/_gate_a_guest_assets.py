@@ -5,7 +5,11 @@ import json
 from pathlib import Path
 import re
 
-from _hot_fanout_config import descriptor_digest
+from _hot_fanout_config import (
+    WHOLE_ROOT_CAPTURE_DIAG_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION,
+    WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_REVISIONS,
+    WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
+)
 
 WORKLOAD = 'b' * 32
 WORKER = Path(__file__).with_name('_training_checkpoint_worker.py')
@@ -54,7 +58,32 @@ WHOLE_ROOT_SOURCE = Path('/var/lib/sandproof-retention/ning/payloads/b2353b008ee
 WHOLE_ROOT_RECEIPT = '1c247498e52bc0891104ff7a58ea18fb1b8def81cd7599ab873d202aa49dbb9d'
 WHOLE_ROOT_TOOLS = 'b369a63f0c359bfd5cbeba44e2578064927c1dc8a0d0254fc6f79f5a678e28eb'
 
+WHOLE_ROOT_BOOT_REVISION = 'stable-memcg-boot-v2'
+WHOLE_ROOT_BOOT_SOURCE = Path('/var/lib/sandproof-retention/ning/payloads/6849a1b503ee466ca8a7383522a9f7e7/product')
+WHOLE_ROOT_BOOT_RECEIPT = '3b748d8ab023e786439b59f41cbe9ddb1798b85165e799dfa7d6e2a23bb7f42e'
+WHOLE_ROOT_BOOT_TOOLS = '0734ebf8d7e14e3b83d180bb933cbd84a750c09f90a580f809a1e9ca577b79b7'
+
+WHOLE_ROOT_DEFAULTS_RECEIPT = 'dd3e2d10c43741233a5ac42a59854bc15808cac3804388a79da7fcc4173ab870'
+
+WHOLE_ROOT_CAPTURE_DIAG_SOURCE = Path('/var/lib/sandproof-retention/ning/payloads/a4a9a1143d81480a8d681d72774e34e1/product')
+WHOLE_ROOT_CAPTURE_DIAG_RECEIPT = '592aa60fe7a3117a3220fbc1c3ff5293a0666c3e8d87580bba1f7cbb206b5c19'
+WHOLE_ROOT_CAPTURE_DIAG_TOOLS = '03c4ac6b6c688842eac29a3414fe442966c82a521beac03ae659d2f022e97030'
+
+WHOLE_ROOT_CAPTURE_DIAG_V5_SOURCE = Path('/var/lib/sandproof-retention/ning/payloads/3b25cc3a4b9c435fb5a70a5b3699e960/product')
+WHOLE_ROOT_CAPTURE_DIAG_V5_RECEIPT = 'e2ecc21b75501f369db9a299836ffcefc2db92edd8199d2f9fc35f937ed64ed6'
+WHOLE_ROOT_CAPTURE_DIAG_V5_TOOLS = '02c962fa068883ccaffc863c988b6da2ca2b6dd6d9e79605cfa3a700bce0018e'
+
+WHOLE_ROOT_CAPTURE_DIAG_V6_SOURCE = Path('/var/lib/sandproof-retention/ning/payloads/7b25029dd0bd4c728759473c549f5fe2/product')
+WHOLE_ROOT_CAPTURE_DIAG_V6_RECEIPT = '5c7d38c40ab6e13b22f24b7c6bdf3765a5043eb96876f4b31e8b4bfc77ebf2bc'
+WHOLE_ROOT_CAPTURE_DIAG_V6_TOOLS = 'c415cee17e45285feeaa00abdda24e927010f0c3b1f7e968ed2bc9b9b0ff7d7b'
+
 SEALED = {
+    WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION: (WHOLE_ROOT_CAPTURE_DIAG_V6_SOURCE, WHOLE_ROOT_CAPTURE_DIAG_V6_RECEIPT,
+                                          WHOLE_ROOT_CAPTURE_DIAG_V6_TOOLS, 'Gate B whole root Save diagnosis v6'),
+    WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION: (WHOLE_ROOT_CAPTURE_DIAG_V5_SOURCE, WHOLE_ROOT_CAPTURE_DIAG_V5_RECEIPT,
+                                          WHOLE_ROOT_CAPTURE_DIAG_V5_TOOLS, 'Gate B whole root Save diagnosis v5'),
+    WHOLE_ROOT_CAPTURE_DIAG_REVISION: (WHOLE_ROOT_CAPTURE_DIAG_SOURCE, WHOLE_ROOT_CAPTURE_DIAG_RECEIPT,
+                                       WHOLE_ROOT_CAPTURE_DIAG_TOOLS, 'Gate B whole root Save diagnosis'),
     RECYCLE_REVISION: (RECYCLE_SOURCE, RECYCLE_RECEIPT, RECYCLE_TOOLS, 'Gate A recycle'),
     MEMCG_REVISION: (MEMCG_SOURCE, MEMCG_RECEIPT, MEMCG_TOOLS, 'Gate B memcg'),
     PREPARE_OBSERVE_REVISION: (PREPARE_OBSERVE_SOURCE, PREPARE_OBSERVE_RECEIPT,
@@ -63,6 +92,10 @@ SEALED = {
                               RESTORE_DETAIL_TOOLS, 'Gate B Restore detail'),
     WORK_MODE_REVISION: (WORK_MODE_SOURCE, WORK_MODE_RECEIPT, WORK_MODE_TOOLS, 'Gate B work mode'),
     WHOLE_ROOT_REVISION: (WHOLE_ROOT_SOURCE, WHOLE_ROOT_RECEIPT, WHOLE_ROOT_TOOLS, 'Gate B whole root'),
+    WHOLE_ROOT_BOOT_REVISION: (WHOLE_ROOT_BOOT_SOURCE, WHOLE_ROOT_BOOT_RECEIPT, WHOLE_ROOT_BOOT_TOOLS,
+                               'Gate B whole root boot repair'),
+    WHOLE_ROOT_DEFAULTS_REVISION: (WHOLE_ROOT_BOOT_SOURCE, WHOLE_ROOT_DEFAULTS_RECEIPT, WHOLE_ROOT_BOOT_TOOLS,
+                                   'Gate B whole root SDK defaults'),
     MEMCG_SDK_REVISION: (MEMCG_SDK_SOURCE, MEMCG_SDK_RECEIPT, MEMCG_SDK_TOOLS, 'Gate B live Restore'),
 }
 
@@ -101,10 +134,12 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False):
     binding = receipt['binding']
     isolated = (receipt.get('isolated_bc') is True and receipt.get('isolated_gate_a') is False
                 if gate_b else receipt.get('isolated_gate_a') is True)
-    revisions = (MEMCG_REVISION, PREPARE_OBSERVE_REVISION, RESTORE_DETAIL_REVISION, MEMCG_SDK_REVISION, WORK_MODE_REVISION, WHOLE_ROOT_REVISION) if gate_b else ('gate-a-v1', RECYCLE_REVISION)
+    revisions = (MEMCG_REVISION, PREPARE_OBSERVE_REVISION, RESTORE_DETAIL_REVISION,
+                 MEMCG_SDK_REVISION, WORK_MODE_REVISION, *WHOLE_ROOT_REVISIONS) if gate_b else ('gate-a-v1', RECYCLE_REVISION)
+    whole_root = binding['revision'] in WHOLE_ROOT_REVISIONS
     if (receipt.get('workspace_profile_installed') is not True or not isolated
-            or binding['template_id'] != ('wholecheckpoint' if binding['revision'] == WHOLE_ROOT_REVISION else 'workcheckpoint')
-            or (binding['revision'] == WHOLE_ROOT_REVISION
+            or binding['template_id'] != (WHOLE_ROOT_TEMPLATE_ID if whole_root else 'workcheckpoint')
+            or (whole_root
                 and receipt.get('whole_root', {}).get('scope') != WHOLE_ROOT_SCOPE)
             or binding['owner'] != 1
             or binding['revision'] not in revisions
@@ -123,5 +158,5 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False):
         raise ValueError('sealed image worker differs from the original bundled workload')
     if binding['revision'] in SEALED:
         verify_sealed(receipt, manifest, projected_root)
-    elif canonical_sha256(manifest) in (RECYCLE_TOOLS, MEMCG_TOOLS, PREPARE_OBSERVE_TOOLS, RESTORE_DETAIL_TOOLS, MEMCG_SDK_TOOLS, WORK_MODE_TOOLS, WHOLE_ROOT_TOOLS):
+    elif canonical_sha256(manifest) in {record[2] for record in SEALED.values()}:
         raise ValueError('sealed tool manifest requires its approved Gate A revision')

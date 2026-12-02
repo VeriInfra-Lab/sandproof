@@ -3,11 +3,10 @@ from pathlib import Path
 import re
 
 from _gate_a_guest_assets import MEMCG_REVISION, MEMCG_SDK_REVISION, WORKLOAD
+from _hot_fanout_config import WHOLE_ROOT_REVISIONS, WHOLE_ROOT_SCOPE, WHOLE_ROOT_TEMPLATE_ID
 
 
 WORKSPACE_SCOPE = 'training-workspace'
-WHOLE_ROOT_SCOPE = 'training-whole-root-v1'
-WHOLE_ROOT_TEMPLATE = ('wholecheckpoint', 'stable-memcg-v1')
 
 
 POLICY_FIELDS = {'scope', 'storage_bytes', 'limits', 'root', 'tool_sha256',
@@ -26,7 +25,7 @@ def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None):
                    'select exactly one Gate B live Restore or cold Fork slice')
     if gate_b and revision is not None:
         approved = MEMCG_SDK_REVISION if live_restore else MEMCG_REVISION
-        value_or_error(revision in (approved, WHOLE_ROOT_TEMPLATE[1]), 'registered donor belongs to a different Gate B scenario')
+        value_or_error(revision in (approved, *WHOLE_ROOT_REVISIONS), 'registered donor belongs to a different Gate B scenario')
 
 
 def positive(value, upper=2**63 - 1):
@@ -36,10 +35,12 @@ def positive(value, upper=2**63 - 1):
 def checkpoint_geometry(receipt):
     """Read the protected donor's scope and exact full-copy material sizes."""
     binding = receipt['binding']
-    identity = (binding['template_id'], binding['revision'])
-    if identity != WHOLE_ROOT_TEMPLATE:
-        value_or_error(identity[1] != WHOLE_ROOT_TEMPLATE[1] and 'whole_root' not in receipt, 'whole-root scope requires its exact registered donor')
+    template, revision = binding['template_id'], binding['revision']
+    if template != WHOLE_ROOT_TEMPLATE_ID:
+        value_or_error(revision not in WHOLE_ROOT_REVISIONS and 'whole_root' not in receipt,
+                       'whole-root scope requires its exact registered donor')
         return WORKSPACE_SCOPE, 128 * 1024**2, 256 * 1024**2
+    value_or_error(revision in WHOLE_ROOT_REVISIONS, 'unregistered whole-root template revision')
     whole = receipt.get('whole_root')
     value_or_error(type(whole) is dict, 'exact whole-root material geometry required')
     layer, process = whole.get('file_layer_bytes'), whole.get('process_bytes')

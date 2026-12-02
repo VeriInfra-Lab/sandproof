@@ -523,6 +523,14 @@ impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
         Ok(reply)
     }
 
+    fn capture_diagnostic(
+        &self,
+        request: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::application::ApplicationError> {
+        self.0
+            .exchange_checkpoint(request, std::time::Duration::from_secs(1))
+    }
+
     fn open_material(
         &self,
         request: &[u8],

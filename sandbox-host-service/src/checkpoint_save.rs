@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
-    io::Read,
+    io::{Read, Write},
     num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
 };
@@ -44,6 +44,13 @@ pub trait CheckpointGuestPort: Send + 'static {
     /// # Errors
     /// Unknown guest control results leave the original capture charged.
     fn capture(&self, request: &[u8]) -> Result<Vec<u8>, ApplicationError>;
+
+    /// Bounded read-only diagnostic on the same original management connection.
+    /// # Errors
+    /// A missing diagnostic can never establish capture success or failure.
+    fn capture_diagnostic(&self, _request: &[u8]) -> Result<Vec<u8>, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
 
     /// # Errors
     /// An invalid header, connection or deadline cannot supply artifact bytes.
@@ -68,6 +75,8 @@ pub trait CheckpointGuestPort: Send + 'static {
         Err(ApplicationError::OutcomeUnknown)
     }
 }
+
+mod capture_diagnostic;
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     /// Adopt through the original capture API.
@@ -129,8 +138,12 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         if !dispatch.intent.physical_parents.is_empty() {
             return Err(ApplicationError::Conflict);
         }
-        let permit = self.work_permit(observe)?;
-        self.execute_blocking(permit, move |app| {
+        let permit = self.work_permit(observe);
+        if permit.is_err() {
+            capture_diagnostic::Diagnostic::new(&dispatch, observe)
+                .result("host-work-permit", &permit);
+        }
+        self.execute_blocking(permit?, move |app| {
             if let Some(cleanup) = app.checkpoint_capture_cleanup(&context, &dispatch, &root)? {
                 if !observe || cleanup.guest.is_some() {
                     return Ok(Some(SaveOutcome::Cleanup(cleanup)));
@@ -191,7 +204,9 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                         .is_some_and(|source| guest.original_process_exited(source));
                 return Ok(retired.then_some(SaveOutcome::Adopted(receipt)));
             }
-            let Some(gate) = app.prepare_checkpoint_capture(
+            let mut diagnostic = capture_diagnostic::Diagnostic::new(&dispatch, observe);
+            diagnostic.note("host-gate", "started", None);
+            let gate = app.prepare_checkpoint_capture(
                 &context,
                 &dispatch,
                 &root,
@@ -208,33 +223,56 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     };
                     Ok((driver, identity))
                 },
-            )?
-            else {
+            );
+            diagnostic.result("host-gate", &gate);
+            let Some(gate) = gate? else {
+                diagnostic.note("host-gate", "unavailable", None);
                 return Ok(None);
             };
             let (guest, binding) = &gate.driver;
-            let capture = guest_capture_plan(&dispatch, binding)?;
+            let capture = guest_capture_plan(&dispatch, binding);
+            match &capture {
+                Ok(plan) => diagnostic.record_plan(plan),
+                Err(_) => diagnostic.result("capture-plan", &capture),
+            }
+            let capture = capture?;
             let request = serde_json::to_vec(&json!({
                 "operation": if observe { "checkpoint_observe" } else { "checkpoint_capture" },
                 "version": 1, "plan": capture,
             }))
             .map_err(|_| ApplicationError::Invalid)?;
-            let reply = guest.capture(&request)?;
-            let mut plan = material_plan(&dispatch, binding, &capture, &reply)?;
+            diagnostic.note("guest-exchange", "started", None);
+            let reply = guest.capture(&request);
+            diagnostic.result("guest-exchange", &reply);
+            if observe && reply.is_err() {
+                diagnostic.observe_guest(guest, &capture, None);
+            }
+            let reply = reply?;
+            let plan = material_plan(&dispatch, binding, &capture, &reply);
+            diagnostic.result("guest-receipt", &plan);
+            if plan.is_err() {
+                diagnostic.observe_guest(guest, &capture, Some(&reply));
+            }
+            let mut plan = plan?;
             if plan.scope.as_str() == WHOLE_ROOT_SCOPE {
-                app.bind_captured_whole_root_version(
+                let bound = app.bind_captured_whole_root_version(
                     &context,
                     &dispatch,
                     &root,
                     &mut plan,
                     validation_template,
-                )?;
+                );
+                diagnostic.result("host-version-bind", &bound);
+                bound?;
             }
-            if app.reserve_checkpoint_materials(&context, &dispatch.parent, &root, &plan)?
-                != HostCheckpointMaterialReservation::Accepted
-            {
+            let reserved =
+                app.reserve_checkpoint_materials(&context, &dispatch.parent, &root, &plan);
+            diagnostic.result("host-material-reservation", &reserved);
+            if reserved? != HostCheckpointMaterialReservation::Accepted {
+                diagnostic.note("host-material-reservation", "unavailable", None);
                 return Ok(None);
             }
+            diagnostic.note("material-stream", "started", None);
             let result = app.receive_checkpoint_materials(
                 &context,
                 &dispatch.parent,
@@ -242,6 +280,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 &plan,
                 |ordinal, file| material_stream(guest, &plan, &capture, ordinal, file),
             );
+            diagnostic.result("material-stream", &result);
             let receipt = match result {
                 Ok(receipt) => receipt,
                 Err(error) => {

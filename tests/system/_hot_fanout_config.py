@@ -16,13 +16,25 @@ from pathlib import Path
 import re
 
 WHOLE_ROOT_SCOPE = "training-whole-root-v1"
+WHOLE_ROOT_TEMPLATE_ID = "wholecheckpoint"
+WHOLE_ROOT_DEFAULTS_REVISION = "stable-memcg-defaults-v3"
+WHOLE_ROOT_CAPTURE_DIAG_REVISION = "stable-memcg-capture-diag-v4"
+WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION = "stable-memcg-capture-diag-v5"
+WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION = "stable-memcg-capture-diag-v6"
+WHOLE_ROOT_DEFAULTS_REVISIONS = (WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_CAPTURE_DIAG_REVISION,
+                                 WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION)
+WHOLE_ROOT_REVISIONS = ("stable-memcg-v1", "stable-memcg-boot-v2", *WHOLE_ROOT_DEFAULTS_REVISIONS)
+WHOLE_ROOT_SDK_DEFAULTS = dict(env_vars={}, user="ubuntu", workdir="/home/ubuntu", argv=[])
 
 
 def descriptor_digest(binding):
     """Exact TemplateBinding serialization for this fixed Go fixture."""
     fields = ("template_id", "revision", "owner", "kernel", "rootfs", "resources", "envd_version")
-    if set(binding) != set(fields):
-        raise ValueError("expected fixed Go binding with no optional metadata")
+    defaults = (binding.get("template_id") == WHOLE_ROOT_TEMPLATE_ID
+                and binding.get("revision") in WHOLE_ROOT_DEFAULTS_REVISIONS)
+    expected = set(fields) | ({"startup"} if defaults else set())
+    if set(binding) != expected:
+        raise ValueError("fixed Go binding does not match its registered descriptor shape")
     ordered = {key: binding[key] for key in fields}
     for key, names in (
         ("kernel", ("path", "sha256", "size_bytes")),
@@ -32,6 +44,10 @@ def descriptor_digest(binding):
         if set(binding[key]) != set(names):
             raise ValueError("unexpected fixture binding shape")
         ordered[key] = {name: binding[key][name] for name in names}
+    if defaults:
+        if binding["startup"] != WHOLE_ROOT_SDK_DEFAULTS:
+            raise ValueError("whole-root startup defaults differ from the sealed branch profile")
+        ordered["startup"] = {name: binding["startup"][name] for name in WHOLE_ROOT_SDK_DEFAULTS}
     return hashlib.sha256(json.dumps(ordered, separators=(",", ":"), ensure_ascii=False).encode()).digest()
 
 
@@ -93,7 +109,8 @@ def protected_configs(center, hosts, receipt):
 
 def whole_root_material(staged, tool_sha256, tools):
     """Identify the exact installed runtime and the code/config behind its policy."""
-    if (staged["template_id"], staged["revision"]) != ("wholecheckpoint", "stable-memcg-v1"):
+    if (staged["template_id"] != WHOLE_ROOT_TEMPLATE_ID
+            or staged["revision"] not in WHOLE_ROOT_REVISIONS):
         raise ValueError("whole-root material requires the registered standard template")
     if (not isinstance(tools, dict) or tools.get("schema") != 1
             or not isinstance(tools.get("files"), dict)):

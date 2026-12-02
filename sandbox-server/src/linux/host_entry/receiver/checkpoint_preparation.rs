@@ -164,9 +164,13 @@ impl RegisteredHost {
             .checkpoint_save
             .as_ref()
             .filter(|save| {
-                matches!(
+                permits_historical_restore_detail(
                     save.revision.as_str(),
-                    "workcheckpoint-memcg-restore-detail-v1" | "workcheckpoint-memcg-work-mode-v1"
+                    call.material.template_revision.as_str(),
+                    call.material.scope.as_str(),
+                    save.root == root
+                        && save.scope == call.material.scope
+                        && binding.descriptor == save.isolated_validation.descriptor_digest,
                 )
             })
             .and_then(|_| root.parent())
@@ -251,6 +255,24 @@ impl RegisteredHost {
                 guest,
             )
             .await
+    }
+}
+
+fn permits_historical_restore_detail(
+    registered_revision: &str,
+    claim_revision: &str,
+    claim_scope: &str,
+    exact_reader: bool,
+) -> bool {
+    match registered_revision {
+        "workcheckpoint-memcg-restore-detail-v1" | "workcheckpoint-memcg-work-mode-v1" => true,
+        "wholecheckpoint-stable-memcg-capture-diag-v5"
+        | "wholecheckpoint-stable-memcg-capture-diag-v6" => {
+            exact_reader
+                && claim_revision == registered_revision
+                && claim_scope == sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+        }
+        _ => false,
     }
 }
 
@@ -540,6 +562,42 @@ fn verify_candidate_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_restore_diagnostics_require_the_exact_whole_root_reader() {
+        let v5 = "wholecheckpoint-stable-memcg-capture-diag-v5";
+        let v6 = "wholecheckpoint-stable-memcg-capture-diag-v6";
+        let v4 = "wholecheckpoint-stable-memcg-capture-diag-v4";
+        let scope = sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
+        assert!(permits_historical_restore_detail(v5, v5, scope, true));
+        assert!(permits_historical_restore_detail(v6, v6, scope, true));
+        assert!(!permits_historical_restore_detail(v6, v5, scope, true));
+        assert!(!permits_historical_restore_detail(v5, v6, scope, true));
+        assert!(!permits_historical_restore_detail(v6, v6, scope, false));
+        assert!(!permits_historical_restore_detail(v5, v4, scope, true));
+        assert!(!permits_historical_restore_detail(v4, v5, scope, true));
+        assert!(!permits_historical_restore_detail(
+            v5,
+            v5,
+            "training-workspace",
+            true
+        ));
+        assert!(!permits_historical_restore_detail(v5, v5, scope, false));
+        assert!(!permits_historical_restore_detail(
+            "ordinary", v5, scope, true
+        ));
+        for old in [
+            "workcheckpoint-memcg-restore-detail-v1",
+            "workcheckpoint-memcg-work-mode-v1",
+        ] {
+            assert!(permits_historical_restore_detail(
+                old,
+                old,
+                "training-workspace",
+                true
+            ));
+        }
+    }
 
     #[test]
     fn fork_prepare_failure_observation_is_exact_and_bounded() {

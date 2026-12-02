@@ -16,6 +16,26 @@ def path_id(value):
     return quote(value, safe='')
 
 
+def original_running(client, *, after_sdk_connect=False):
+    """Refresh the same lifecycle session without allocating an explicit key."""
+    previous = client.current_acceptance
+    view = client.query()
+    require(view['session'] == previous['session'] == client.session and view['phase'] == 'running'
+            and view['unload_outcome'] is None, 'original checkpoint source is no longer Running')
+    observed = dict(session=view['session'], key=view['operation'], accepted_version=view['current_version'])
+    if observed != previous:
+        key, old = observed['key'], previous['key']
+        # Only the just-completed stock session Connect may advance the
+        # lifecycle version. SDK keys occupy reserved window 2.
+        require(after_sdk_connect and observed['accepted_version'] == previous['accepted_version'] + 1
+                and key == dict(old, window=2, sequence=key['sequence'])
+                and client.window != 2 and type(key['sequence']) is int
+                and key['sequence'] > old['sequence'], 'unexpected original checkpoint lifecycle change')
+    client.check_view(view, observed)
+    client.current_acceptance = observed
+    return view
+
+
 class CheckpointRoutes:
     """Reuse the original lifecycle window, owner credentials, and HTTP client."""
 
@@ -68,7 +88,7 @@ class CheckpointRoutes:
         key = self.key(request)
         return f"{PREFIX}/operations/{key['window']}/{key['sequence']}"
 
-    def wait(self, request, *, awaiting_acceptance=False):
+    def wait(self, request, *, awaiting_acceptance=False, first_reconciling=None):
         key = self.key(request)
         while True:
             try:
@@ -86,6 +106,9 @@ class CheckpointRoutes:
                 if state in ('ready', 'failed'):
                     return value
                 require(state in ('pending', 'reconciling', 'cleaning_up'), 'unknown operation state')
+                if state == 'reconciling' and first_reconciling is not None:
+                    first_reconciling(value)
+                    first_reconciling = None
             time.sleep(min(0.05, self.lifecycle.remaining()))
 
     def completion(self, request, expected_kind):

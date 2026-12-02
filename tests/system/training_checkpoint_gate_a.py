@@ -16,12 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from _center_host_services import role_facts
 from _gate_a_guest_assets import verify_assets
+from _gate_a_save_diagnostic import SaveDiagnostic
 from _gate_a_saved_b import consume, match_saved_b, verify_material_version, workload_witness
 from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, ready_host_log, wait_running
 from _gate_a_save_config import WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_gate_selection, validate_profile, value_or_error as need
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
-from _training_checkpoint_routes import CheckpointRoutes, path_id
+from _training_checkpoint_routes import CheckpointRoutes, original_running, path_id
 from _training_checkpoint_stores import Stores
 from _training_checkpoint_workload import CheckpointWorkload
 from hot_fanout_host import SDK_COMMIT
@@ -302,31 +303,53 @@ def exercise(runtime, deadline, report):
     if runtime.whole_root_packages is None:
         b = workload_witness(workload.observe(source_sdk), 12)
     else:
-        from training_checkpoint_whole_root import connect, prepare_b
+        from training_checkpoint_whole_root import connect, prepare_b, uses_sdk_defaults
         source_sdk = connect(client, client.session)
         need(source_sdk._envd_access_token == client.data_token,
              'original SDK Connect returned a different source credential')
-        root_b = prepare_b(source_sdk, runtime.whole_root_packages, workload)
+        report['sdk_connected_running'] = original_running(client, after_sdk_connect=True)
+        report['initial_sdk_checks'] = []
+        root_b = prepare_b(source_sdk, runtime.whole_root_packages, workload, report['initial_sdk_checks'],
+                           require_defaults=uses_sdk_defaults(runtime.material_binding['revision']))
         b = root_b['worker']
         write_once(runtime.root/'whole-root-b.json', root_b)
     write_once(runtime.root / 'gate-a-source-before.json', b)
     report['source_before'] = {name: b[name] for name in ('counter', 'offset', 'file', 'pid', 'start_ticks')}
     routes = CheckpointRoutes(client)
+    report['phase'] = 'save-source-readback'
+    current = original_running(client)
+    report['save_source_running'] = current
+    # This is the original Create's first checkpoint generation. The public
+    # lifecycle view supplies its version; the earlier audit supplies incarnation.
     expected = dict(execution=dict(target=dict(kind='original', session=client.session),
                                    session=client.session, incarnation=incarnation, generation=1),
-                    version=running['current_version'])
+                    version=current['current_version'])
     client.sequence += 1
     request = routes.request(client.sequence, dict(kind='checkpoint', expected=expected, retention_ms=None))
     key = routes.key(request)
     write_once(runtime.root / 'gate-a-intent.json', dict(operation=key, request=request))
     report['save_key'] = key
+    save_diagnostic = SaveDiagnostic(runtime, key, request)
+    def first_reconciling(view):
+        try:
+            report['first_save_reconciling'] = save_diagnostic.snapshot('first-reconciling', view)
+        except OSError as error:
+            report['first_save_reconciling'] = dict(unavailable=type(error).__name__)
+
     report['phase'] = 'save-accept'
-    report['acceptance'] = routes.submit(request)
-    report['phase'] = 'redis-visible'
-    view = routes.wait(request)
-    outcome = view['outcome']
-    need(outcome['state'] == 'ready' and outcome['completion']['kind'] == 'saved',
-         'original Save did not reach ready/saved')
+    try:
+        report['acceptance'] = routes.submit(request)
+        report['phase'] = 'redis-visible'
+        view = routes.wait(request, first_reconciling=first_reconciling)
+        outcome = view['outcome']
+        need(outcome['state'] == 'ready' and outcome['completion']['kind'] == 'saved',
+             'original Save did not reach ready/saved')
+    except Exception:
+        try:
+            report['save_failure_diagnostic'] = save_diagnostic.snapshot('failure-diagnostic')
+        except OSError:
+            pass
+        raise
     checkpoint = outcome['completion']['checkpoint']
     cid = checkpoint['checkpoint']
     need(checkpoint['captured'] == expected['execution'] and checkpoint['save_method'] == 'physical'
@@ -378,6 +401,7 @@ def exercise(runtime, deadline, report):
     pin = bytes(checked_file(saved_b, 2 * 1024**2)['sha256']).hex()
     report['saved_b_sha256'] = pin
     report['phase'] = 'replay'
+    # Exercise idempotency only after the original accepted Save was verified.
     need(routes.submit(request) == report['acceptance'] and routes.wait(request) == view,
          'original exact Save replay differs')
     if runtime.args.gate_b_live_restore:
@@ -402,7 +426,7 @@ def exercise(runtime, deadline, report):
         report['same_vmm_after_restore'] = runtime.confirm_running(client.session, physical, deadline)
         write_once(runtime.root/'gate-b-live-carrier.json', report['same_vmm_after_restore'])
     report['phase'] = 'destroy'
-    client.destroy(client.query())
+    client.destroy(original_running(client))
     client.wait_cleaned()
     report['destroy'] = runtime.destroy_evidence(client.session, deadline)
     whole_root_cold = runtime.args.cold_fork and runtime.whole_root_packages is not None

@@ -9,7 +9,9 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/system'))
@@ -18,10 +20,100 @@ from _gate_a_save_config import validate_gate_selection
 from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
 from training_checkpoint_gate_b import Stores, prove_restore_route, verify_prepare_failure, verify_reopened_restore_fence
-from training_checkpoint_whole_root import read_package_assets
+from training_checkpoint_whole_root import check_initial_root, install, read_package_assets
 
 
 class GateBTests(unittest.TestCase):
+    def test_whole_root_apt_uses_only_checked_local_files_in_each_stage(self):
+        sandbox = Mock()
+        sandbox.commands.run.return_value = SimpleNamespace(stdout='', exit_code=0)
+        plan = {
+            'jq': [dict(package=name, file=f'{name}.deb', version='1', sha256='a' * 64)
+                   for name in ('libonig5', 'libjq1', 'jq')],
+            'tree': [dict(package='tree', file='tree.deb', version='2', sha256='b' * 64)],
+        }
+        for group in plan:
+            install(sandbox, plan, group)
+        for group, call in zip(plan, sandbox.commands.run.call_args_list, strict=True):
+            command, = call.args
+            self.assertEqual(call.kwargs, dict(user='root', timeout=120, request_timeout=120))
+            self.assertIn('touch -- "$apt_local/sources.list"', command)
+            self.assertIn('Dir::Etc::sourcelist="$apt_local/sources.list"', command)
+            self.assertIn('Dir::Etc::sourceparts="$apt_local/sources"', command)
+            self.assertIn('Dir::State::lists="$apt_local/lists"', command)
+            self.assertIn('Dir::Bin::Methods="$apt_local/methods"', command)
+            self.assertIn('for method in file copy store;', command)
+            self.assertNotIn('--no-download', command)
+            preflight, request = command.split(' apt-get ', 1)
+            paths = [f'/opt/sandproof-acceptance/apt/{row["file"]}' for row in plan[group]]
+            self.assertEqual(request.split(' install ')[1].split(), paths)
+            for row, path in zip(plan[group], paths, strict=True):
+                self.assertIn(f'{row["sha256"]}  {path}', preflight)
+                self.assertIn(f'dpkg-deb -f {path} Package', preflight)
+                self.assertIn(f'dpkg-deb -f {path} Version', preflight)
+
+    def test_initial_whole_root_v3_retains_the_sealed_sdk_defaults(self):
+        sandbox = Mock()
+        sandbox.commands.run.side_effect = [
+            SimpleNamespace(stdout='1000\nubuntu\n/home/ubuntu\n', exit_code=0),
+            SimpleNamespace(stdout='', exit_code=0),
+            SimpleNamespace(stdout='', exit_code=0),
+        ]
+        checks = []
+        actual = check_initial_root(sandbox, checks, require_defaults=True)
+        self.assertEqual(actual, dict(uid=1000, user='ubuntu', workdir='/home/ubuntu'))
+        self.assertEqual(checks[0], dict(step='default-user', exit_code=0, **actual))
+        self.assertEqual(sandbox.commands.run.call_count, 3)
+
+        sandbox.commands.run.reset_mock()
+        sandbox.commands.run.side_effect = [SimpleNamespace(stdout='1000\nubuntu\n/work\n', exit_code=0)]
+        with self.assertRaisesRegex(ValueError, 'working directory differs'):
+            check_initial_root(sandbox, [], require_defaults=True)
+        self.assertEqual(sandbox.commands.run.call_count, 1)
+
+    def test_initial_whole_root_uses_default_sdk_user_and_checks_packages_separately(self):
+        sandbox = Mock()
+        sandbox.commands.run.side_effect = [
+            SimpleNamespace(stdout='1000\n', exit_code=0),
+            SimpleNamespace(stdout='', exit_code=0),
+            SimpleNamespace(stdout='', exit_code=0),
+        ]
+        checks = []
+        check_initial_root(sandbox, checks)
+        self.assertEqual(checks, [dict(step='default-user', exit_code=0, uid=1000),
+                                  dict(step='jq-absent', exit_code=0),
+                                  dict(step='tree-absent', exit_code=0)])
+        uid, jq, tree = sandbox.commands.run.call_args_list
+        self.assertEqual(uid.args, ('id -u',))
+        for call, package in ((jq, 'jq'), (tree, 'tree')):
+            self.assertIn(f'test ! -e /usr/bin/{package}', call.args[0])
+            self.assertIn(f'dpkg-query -s {package}', call.args[0])
+        for call in (uid, jq, tree):
+            self.assertNotIn('user', call.kwargs)
+
+    def test_initial_whole_root_reports_root_and_stops(self):
+        sandbox = Mock()
+        sandbox.commands.run.return_value = SimpleNamespace(stdout='0\n', exit_code=0)
+        checks = []
+        with self.assertRaisesRegex(ValueError, 'default-user is root'):
+            check_initial_root(sandbox, checks)
+        self.assertEqual(checks, [dict(step='default-user', exit_code=0, uid=0)])
+        self.assertEqual(sandbox.commands.run.call_count, 1)
+
+    def test_initial_whole_root_names_failed_package_without_sdk_output(self):
+        sandbox = Mock()
+        error = RuntimeError('untrusted output')
+        error.exit_code = 4
+        sandbox.commands.run.side_effect = [
+            SimpleNamespace(stdout='1000\n', exit_code=0),
+            SimpleNamespace(stdout='', exit_code=0),
+            error,
+        ]
+        checks = []
+        with self.assertRaisesRegex(ValueError, r'^initial whole-root SDK tree-absent failed$'):
+            check_initial_root(sandbox, checks)
+        self.assertEqual(checks[-1], dict(step='tree-absent', exit_code=4, error='RuntimeError'))
+
     def test_pinned_offline_package_inventory_rejects_changed_bytes(self):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()

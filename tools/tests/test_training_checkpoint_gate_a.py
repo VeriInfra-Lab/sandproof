@@ -7,14 +7,20 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/system'))
 
+from _gate_a_save_diagnostic import host_events, host_rows
+from _gate_a_startup_evidence import ready_host_log
 from _gate_a_save_config import LIMIT_FIELDS, WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_profile
 from _hot_fanout_config import protected_checkpoint_save
+from _training_checkpoint_routes import CheckpointRoutes, original_running
+from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch, PublicUnloadScenario
 import training_checkpoint_gate_a as gate
 
 
@@ -26,6 +32,108 @@ def profile(root):
 
 
 class GateATests(unittest.TestCase):
+    def test_first_save_reconciling_observes_only_the_original_read(self):
+        client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
+                                      time.monotonic() + 10)
+        client.window = 1
+        routes = CheckpointRoutes(client)
+        request = routes.request(2, dict(kind='checkpoint'))
+        key = routes.key(request)
+        states = [dict(operation=key, outcome=dict(state=state))
+                  for state in ('pending', 'reconciling', 'reconciling', 'ready')]
+        seen = []
+        with patch.object(client, 'read_json', side_effect=states) as read:
+            self.assertEqual(routes.wait(request, first_reconciling=seen.append), states[-1])
+        self.assertEqual(seen, [states[1]])
+        self.assertEqual([call.args for call in read.call_args_list], [('GET', routes.query_path(request))] * 4)
+
+    def test_save_diagnostic_correlates_original_log_inode_and_capture_request(self):
+        key = dict(deployment='deployment', owner='owner', window=1, sequence=2)
+        request = dict(protocol_version=1, window=1, sequence=2, action=dict(kind='checkpoint'))
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            log = root/'host-0.log'
+            log.write_text('before Save\n')
+            start = ready_host_log(root)
+            event = dict(operation=key, stage='host-version-bind', status='error')
+            with log.open('a') as output:
+                output.write('checkpoint_save_diagnostic '+json.dumps(event)+'\n')
+                output.write('checkpoint_save_diagnostic '+json.dumps(dict(event, operation=dict(key, sequence=9)))+'\n')
+            self.assertEqual(host_events(log, start, key)['events'], [event])
+            log.rename(root/'old.log')
+            log.write_text('another process\n')
+            self.assertEqual(host_events(log, start, key), dict(unavailable='original_log_replaced'))
+
+            db = root/'controller.db'
+            with sqlite3.connect(db) as conn:
+                conn.executescript("""
+                    CREATE TABLE host_checkpoint_capture (operation BLOB PRIMARY KEY,intent BLOB,budget INTEGER);
+                    CREATE TABLE host_checkpoint_material (operation BLOB PRIMARY KEY,checkpoint TEXT,digest BLOB,
+                                                          reserved_bytes INTEGER,phase INTEGER);
+                    CREATE TABLE host_checkpoint_material_failed (operation BLOB PRIMARY KEY,checkpoint TEXT,digest BLOB);
+                    CREATE TABLE host_checkpoint_capture_release (operation BLOB PRIMARY KEY);
+                """)
+                conn.execute('INSERT INTO host_checkpoint_capture VALUES (?,?,?)',
+                             (json.dumps(key, separators=(',', ':')).encode(),
+                              json.dumps(dict(operation=key, request=request)).encode(), 2048))
+            db.chmod(0o600)
+            rows = host_rows(db, key, request)
+            self.assertEqual(rows['capture']['budget'], 2048)
+            self.assertNotIn('material', rows)
+            self.assertFalse(rows['released'])
+            with self.assertRaisesRegex(ValueError, 'different Save'):
+                host_rows(db, key, dict(request, sequence=3))
+
+    def test_stock_renewal_updates_save_and_destroy_without_consuming_public_sequence(self):
+        client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
+                                      time.monotonic() + 30)
+        client.session, client.window, client.sequence = 'sandbox-1', 1, 1
+        client.create_acceptance = dict(session=client.session, key=client.key(1), accepted_version=1)
+        client.current_acceptance = client.create_acceptance
+        view = dict(session=client.session, operation=dict(client.key(2), window=2), current_version=2,
+                    phase='running', unload_outcome=None, create_refusal=None)
+        accept_destroy = dict(session=client.session, key=client.key(3), accepted_version=3)
+        with patch.object(client, 'read_json', side_effect=[view, view, accept_destroy]) as read:
+            original_running(client, after_sdk_connect=True)
+            current = original_running(client)
+            routes = CheckpointRoutes(client)
+            client.sequence += 1
+            save = routes.request(client.sequence, dict(kind='checkpoint', expected=dict(
+                execution=dict(session=client.session, generation=1), version=current['current_version'])))
+            self.assertEqual(routes.key(save), client.key(2))
+            self.assertEqual(save['action']['expected']['version'], 2)
+            self.assertEqual(client.destroy(current), accept_destroy)
+        self.assertEqual(client.create_acceptance['accepted_version'], 1)
+        self.assertEqual(client.destroy_request, dict(window=1, sequence=3, expected_version=2))
+        self.assertEqual(routes.request(client.sequence + 1, dict(kind='fork'))['sequence'], 4)
+        self.assertEqual([call.args[:2] for call in read.call_args_list], [
+            ('GET', client.path()), ('GET', client.path()), ('POST', client.path() + '/destroy')])
+        for refusal in (PublicStatusMismatch(409, 202), PublicStatusMismatch(500, 202), URLError('lost reply')):
+            with self.subTest(refusal=refusal):
+                with patch.object(client, 'read_json', side_effect=refusal) as reject:
+                    with self.assertRaises(type(refusal)):
+                        routes.submit(save)
+                    reject.assert_called_once_with('POST', PREFIX + '/checkpoint-operations', key='owner',
+                                                   body=save, status=202)
+
+    def test_pre_save_readback_refuses_unexpected_renewal_or_source_change(self):
+        client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
+                                      time.monotonic() + 30)
+        client.session, client.window, client.sequence = 'sandbox-1', 1, 1
+        original = client.current_acceptance = dict(session=client.session, key=client.key(1), accepted_version=1)
+        view = dict(session=client.session, operation=dict(client.key(2), window=2), current_version=2,
+                    phase='running', unload_outcome=None, create_refusal=None)
+        for changed, allow in ((view, False), (dict(view, current_version=3), True),
+                               (dict(view, operation=client.key(2)), True),
+                               (dict(view, operation=dict(view['operation'], owner='foreign')), True),
+                               (dict(view, session='other'), True), (dict(view, phase='renewing'), True)):
+            with self.subTest(changed=changed, allow=allow):
+                with patch.object(client, 'query', return_value=changed):
+                    with self.assertRaises(ValueError):
+                        original_running(client, after_sdk_connect=allow)
+                self.assertEqual(client.current_acceptance, original)
+                self.assertEqual((client.window, client.sequence), (1, 1))
+
     def test_one_original_registration_preserves_distinct_descriptor_digests(self):
         descriptor = dict(template_id='training', revision='b', owner=1)
         center = dict(bind='127.0.0.1:1234', deployment_id='deployment',

@@ -44,6 +44,26 @@ class HotFanoutProductConfigTests(unittest.TestCase):
             '"host_memory_bytes":3221225472},"envd_version":"0.9.0"}')
         self.assertEqual(descriptor_digest(self.staged), hashlib.sha256(raw.encode()).digest())
 
+    def test_defaults_revision_hashes_the_exact_startup_in_rust_field_order(self):
+        binding = dict(self.staged, template_id="wholecheckpoint", revision="stable-memcg-defaults-v3")
+        with self.assertRaises(ValueError):
+            descriptor_digest(binding)
+        binding["startup"] = dict(argv=[], workdir="/home/ubuntu", user="ubuntu", env_vars={})
+        ordered = (
+            '{"template_id":"wholecheckpoint","revision":"stable-memcg-defaults-v3","owner":1,'
+            f'"kernel":{{"path":"/center/asset-0","sha256":"{"a"*64}","size_bytes":2}},'
+            f'"rootfs":{{"path":"/center/asset-1","sha256":"{"b"*64}","size_bytes":3}},'
+            '"resources":{"cpu_count":4,"memory_mib":2048,"disk_bytes":3,"host_memory_bytes":3221225472},'
+            '"envd_version":"0.9.0","startup":{"env_vars":{},"user":"ubuntu","workdir":"/home/ubuntu","argv":[]}}'
+        )
+        self.assertEqual(descriptor_digest(binding), hashlib.sha256(ordered.encode()).digest())
+        binding["startup"]["user"] = "root"
+        with self.assertRaises(ValueError):
+            descriptor_digest(binding)
+        binding["revision"] = "stable-memcg-boot-v2"
+        with self.assertRaises(ValueError):
+            descriptor_digest(binding)
+
     def test_set_pin_to_host_local_cache_projection(self):
         approved = deepcopy(self.receipt)
         protected_configs(self.center, [self.host], self.receipt)

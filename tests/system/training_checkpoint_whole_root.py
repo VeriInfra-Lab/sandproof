@@ -11,8 +11,9 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from _hot_fanout_config import WHOLE_ROOT_DEFAULTS_REVISIONS, WHOLE_ROOT_SDK_DEFAULTS, WHOLE_ROOT_TEMPLATE_ID
 from _gate_a_saved_b import match_saved_b, prove_new_carrier, verify_files, workload_witness
-from _training_checkpoint_routes import path_id
+from _training_checkpoint_routes import original_running, path_id
 from lifecycle_unload_runtime import original_json, original_process, remaining
 from lifecycle_unload_scenario import PREFIX
 from training_checkpoint_gate_b import (
@@ -105,9 +106,22 @@ def install(sandbox, plan, target):
                        f"test \"$(dpkg-deb -f {path_arg} Package)\" = {shlex.quote(row['package'])}",
                        f"test \"$(dpkg-deb -f {path_arg} Version)\" = {shlex.quote(row['version'])}"))
     args = ' '.join(packages)
-    apt = ('DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends '
-           '-o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- install ')
-    run_command(sandbox, 'set -eu; ' + '; '.join(checks + [apt+args]), root=True, timeout=120)
+    # apt must acquire the local files even with no package repositories. Offer
+    # only its local methods and a clean lists directory for this invocation.
+    local_apt = [
+        'apt_local=$(mktemp -d /tmp/sandproof-apt.XXXXXXXX)',
+        """trap 'rm -rf -- "$apt_local"' EXIT""",
+        'chmod 0755 "$apt_local"',
+        'mkdir -m 0755 -- "$apt_local/methods" "$apt_local/lists" "$apt_local/sources"',
+        'touch -- "$apt_local/sources.list"',
+        'for method in file copy store; do '
+        'ln -s -- "/usr/lib/apt/methods/$method" "$apt_local/methods/$method"; done',
+    ]
+    apt = ('DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends '
+           '-o Dir::Etc::sourcelist="$apt_local/sources.list" -o Dir::Etc::sourceparts="$apt_local/sources" '
+           '-o Dir::State::lists="$apt_local/lists" -o Dir::Bin::Methods="$apt_local/methods" install ')
+    run_command(sandbox, 'set -eu; ' + '; '.join(checks + local_apt + [apt+args]),
+                root=True, timeout=120)
 
 
 def system_view(sandbox, plan, *, tree, marker):
@@ -150,13 +164,67 @@ def set_marker(sandbox, value, *, initial=False):
     run_command(sandbox, 'set -eu; '+command, root=True)
 
 
-def prepare_b(sandbox, plan, workload):
-    run_command(sandbox, 'set -eu; test "$(id -u)" -ne 0; test ! -e /usr/bin/jq && test ! -e /usr/bin/tree '
-                '&& ! dpkg-query -s jq >/dev/null 2>&1 && ! dpkg-query -s tree >/dev/null 2>&1')
+SDK_DEFAULTS_COMMAND = 'set -eu; id -u; id -un; pwd'
+
+
+def parse_sdk_defaults(fields):
+    require(len(fields) == 3 and fields[0].isdigit() and int(fields[0]) > 0
+            and fields[1:] == [WHOLE_ROOT_SDK_DEFAULTS['user'], WHOLE_ROOT_SDK_DEFAULTS['workdir']],
+            'stock SDK default user or working directory differs from the sealed whole-root descriptor')
+    return dict(uid=int(fields[0]), user=fields[1], workdir=fields[2])
+
+
+def sdk_defaults(sandbox):
+    return parse_sdk_defaults(run_command(sandbox, SDK_DEFAULTS_COMMAND).splitlines())
+
+
+def uses_sdk_defaults(template_revision):
+    return template_revision in {f'{WHOLE_ROOT_TEMPLATE_ID}-{revision}' for revision in WHOLE_ROOT_DEFAULTS_REVISIONS}
+
+
+def check_initial_root(sandbox, checks, *, require_defaults=False):
+    """Report which default-user baseline check failed without echoing SDK output."""
+    def probe(step, command):
+        receipt = dict(step=step)
+        checks.append(receipt)
+        try:
+            result = sandbox.commands.run(command, timeout=TIMEOUT, request_timeout=TIMEOUT)
+        except Exception as error:
+            exit_code = getattr(error, 'exit_code', None)
+            receipt.update(exit_code=exit_code if type(exit_code) is int else None,
+                           error=type(error).__name__)
+            raise ValueError(f'initial whole-root SDK {step} failed') from None
+        receipt['exit_code'] = result.exit_code
+        require(result.exit_code == 0, f'initial whole-root SDK {step} failed (exit={result.exit_code})')
+        return result.stdout.strip()
+
+    command = SDK_DEFAULTS_COMMAND if require_defaults else 'id -u'
+    fields = probe('default-user', command).splitlines()
+    uid = fields[0] if fields else ''
+    require(re.fullmatch(r'[0-9]{1,10}', uid) is not None, 'invalid initial whole-root SDK uid')
+    identity = checks[-1]
+    identity['uid'] = int(uid)
+    require(identity['uid'] > 0, 'initial whole-root SDK default-user is root (uid=0)')
+    defaults = parse_sdk_defaults(fields) if require_defaults else None
+    if defaults is not None:
+        identity.update(defaults)
+    for package in ('jq', 'tree'):
+        # 3: binary present. 4: dpkg record present. 5: unexpected dpkg failure.
+        probe(f'{package}-absent', f'test ! -e /usr/bin/{package} || exit 3; '
+              f'dpkg-query -s {package} >/dev/null 2>&1; '
+              'case "$?" in 1) exit 0;; 0) exit 4;; *) exit 5;; esac')
+    return defaults
+
+
+def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False):
+    defaults = check_initial_root(sandbox, initial_checks, require_defaults=require_defaults)
     install(sandbox, plan, 'jq')
     set_marker(sandbox, 'twelve', initial=True)
-    return dict(worker=workload_witness(workload.observe(sandbox),12),
-                system=system_view(sandbox, plan, tree=False, marker='twelve'))
+    result = dict(worker=workload_witness(workload.observe(sandbox),12),
+                  system=system_view(sandbox, plan, tree=False, marker='twelve'))
+    if defaults is not None:
+        result['sdk_defaults'] = defaults
+    return result
 
 
 def prepare_c(sandbox, plan, workload, b):
@@ -177,14 +245,18 @@ def preserved_c(sandbox, plan, workload, c):
     return dict(worker=worker, system=system_view(sandbox, plan, tree=True, marker='twenty'))
 
 
-def restored_b(sandbox, plan, workload, before_save):
+def restored_b(sandbox, plan, workload, before_save, *, require_defaults=False):
+    defaults = sdk_defaults(sandbox) if require_defaults else None
     system = system_view(sandbox, plan, tree=False, marker='twelve')
     before = workload_witness(workload.observe(sandbox), 12)
     after = workload_witness(workload.observe(sandbox, 1), 13)
     require(before['pid']==after['pid']==before_save['pid']
             and before['nonce']==after['nonce']==before_save['nonce']
             and before['start_ticks']==after['start_ticks'], 'original B worker PID, memory or FD differs')
-    return dict(before=before, after=after, system=system)
+    result = dict(before=before, after=after, system=system)
+    if defaults is not None:
+        result['sdk_defaults'] = defaults
+    return result
 
 
 def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrier, whole_root_scope):
@@ -205,7 +277,8 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
     require(len(set(ids))==2, 'duplicate public branch')
     first, sibling = (connect(client, ident) for ident in ids)
     for ordinal,sandbox in enumerate((first,sibling)):
-        write_once(output/f'branch-{ordinal}.json', restored_b(sandbox,plan,workload,bundle['source']['sdk']))
+        write_once(output/f'branch-{ordinal}.json', restored_b(sandbox, plan, workload, bundle['source']['sdk'],
+                   require_defaults=uses_sdk_defaults(bundle['adoption']['plan']['template_revision'])))
     run_command(first, f'mv -- {MARKER} {MARKER}.moved; rm -- {MARKER}.link', root=True)
     require(not first.files.exists(MARKER,request_timeout=TIMEOUT)
             and not first.files.exists(MARKER+'.link',request_timeout=TIMEOUT)
@@ -295,8 +368,10 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
         require(replacement._envd_access_token!=original_token,'Restore reused the original credential')
         client.sdk()
         require(client.data_token==replacement._envd_access_token,'replacement credential changed during readback')
+        report['replacement_connect_running'] = original_running(client, after_sdk_connect=True)
         client.assert_previous_tokens_closed()
-        report['restored'] = restored_b(replacement,plan,workload,bundle['source']['sdk'])
+        report['restored'] = restored_b(replacement, plan, workload, bundle['source']['sdk'],
+                                        require_defaults=uses_sdk_defaults(saved['template_revision']))
     replay(routes,client,request,view)
     require(client.read_json('GET',PREFIX+'/checkpoints/'+path_id(checkpoint),key=client.owner_key)==saved,
             'Restore changed original public B')

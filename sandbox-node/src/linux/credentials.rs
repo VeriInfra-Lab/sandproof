@@ -33,6 +33,36 @@ const MEMCG_WHOLE_ROOT_REVISION: &str = "stable-memcg-v1";
 const MEMCG_WHOLE_ROOT_ROOTFS_SHA256: &str =
     "bdaad5b6362f7a58347110ab762bc3531c4989a4dfe00d096b5805f2e749cb4a";
 
+const MEMCG_WHOLE_ROOT_BOOT_REVISION: &str = "stable-memcg-boot-v2";
+const MEMCG_WHOLE_ROOT_BOOT_ROOTFS_SHA256: &str =
+    "e076f8333cf5e1bda7ad2ca2eada82627dba663f68824942bf53def4626026d5";
+
+const MEMCG_WHOLE_ROOT_DEFAULTS_REVISION: &str = "stable-memcg-defaults-v3";
+
+const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION: &str = "stable-memcg-capture-diag-v4";
+const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_ROOTFS_SHA256: &str =
+    "855e05eb7c37377e31fa5676da560d744cac8e81364f2195827fc38315c76c79";
+
+const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION: &str = "stable-memcg-capture-diag-v5";
+const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_ROOTFS_SHA256: &str =
+    "1f217ee77c67a56174ffc67c14bf41236ef5c7ab2a6171248f69ca8fa0f74592";
+
+const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION: &str = "stable-memcg-capture-diag-v6";
+const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_ROOTFS_SHA256: &str =
+    "d562cfeb400cf3dc7161ca604a7cf4568de0cf0a9fbc7c363d15d4f9cf40f9c1";
+
+fn is_whole_root_revision(revision: &str) -> bool {
+    matches!(
+        revision,
+        MEMCG_WHOLE_ROOT_REVISION
+            | MEMCG_WHOLE_ROOT_BOOT_REVISION
+            | MEMCG_WHOLE_ROOT_DEFAULTS_REVISION
+            | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION
+            | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
+            | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+    )
+}
+
 fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
         MEMCG_STABLE_REVISION => Some(MEMCG_STABLE_ROOTFS_SHA256),
@@ -40,6 +70,16 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
         MEMCG_RESTORE_DETAIL_REVISION => Some(MEMCG_RESTORE_DETAIL_ROOTFS_SHA256),
         MEMCG_WORK_MODE_REVISION => Some(MEMCG_WORK_MODE_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_REVISION => Some(MEMCG_WHOLE_ROOT_ROOTFS_SHA256),
+        MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION => Some(MEMCG_WHOLE_ROOT_CAPTURE_DIAG_ROOTFS_SHA256),
+        MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION => {
+            Some(MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_ROOTFS_SHA256)
+        }
+        MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION => {
+            Some(MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_ROOTFS_SHA256)
+        }
+        MEMCG_WHOLE_ROOT_BOOT_REVISION | MEMCG_WHOLE_ROOT_DEFAULTS_REVISION => {
+            Some(MEMCG_WHOLE_ROOT_BOOT_ROOTFS_SHA256)
+        }
         MEMCG_SDK_REVISION => Some(MEMCG_SDK_ROOTFS_SHA256),
         _ => None,
     }
@@ -113,15 +153,29 @@ pub(super) fn workcheckpoint_boot(
         return Ok((false, None));
     };
     if (template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE)
-        != (template.revision == MEMCG_WHOLE_ROOT_REVISION)
+        != (is_whole_root_revision(&template.revision))
     {
         return Err("whole-root template and revision require their exact pair".into());
+    }
+    if matches!(
+        template.revision.as_str(),
+        MEMCG_WHOLE_ROOT_DEFAULTS_REVISION
+            | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION
+            | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
+            | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+    ) && !template.startup.as_ref().is_some_and(|startup| {
+        startup.user == "ubuntu"
+            && startup.workdir == "/home/ubuntu"
+            && startup.env_vars.is_empty()
+            && startup.argv.is_empty()
+    }) {
+        return Err("whole-root descriptor requires the sealed SDK defaults".into());
     }
     let kernel = if let Some(rootfs_sha256) = memcg_rootfs(&template.revision) {
         let pin = pin
             .filter(|pin| pin.checkpoint_bootstrap && pin.is_valid())
             .ok_or("workcheckpoint MEMCG requires a protected template registration")?;
-        if (template.revision == MEMCG_WHOLE_ROOT_REVISION
+        if (is_whole_root_revision(&template.revision)
             && pin
                 .checkpoint_scope
                 .as_ref()
@@ -786,6 +840,77 @@ mod hot_fanout_tests {
             ..old_scope
         };
         assert!(approved_hot_template(Some(&precise_scope), Some(&changed)).is_ok());
+        let prior = changed.clone();
+        changed.revision = MEMCG_WHOLE_ROOT_BOOT_REVISION.into();
+        let fixed_pin = |descriptor: &TemplateBinding| HotFanoutTemplate {
+            descriptor_digest: descriptor.canonical_digest().unwrap(),
+            ..precise_scope.clone()
+        };
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
+        changed.rootfs.sha256 = MEMCG_WHOLE_ROOT_BOOT_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_ok());
+        let mut swapped = prior.clone();
+        swapped.rootfs.sha256 = changed.rootfs.sha256.clone();
+        assert!(approved_hot_template(Some(&fixed_pin(&swapped)), Some(&swapped)).is_err());
+        swapped = changed.clone();
+        swapped.template_id = "workcheckpoint".into();
+        assert!(approved_hot_template(Some(&fixed_pin(&swapped)), Some(&swapped)).is_err());
+        changed.revision = MEMCG_WHOLE_ROOT_DEFAULTS_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
+        changed.startup = Some(sandproof_controller_service::templates::TemplateStartup {
+            env_vars: Default::default(),
+            user: "ubuntu".into(),
+            workdir: "/home/ubuntu".into(),
+            argv: Vec::new(),
+        });
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_ok());
+        let startup = changed.startup.as_ref().unwrap();
+        let payload = crate::startup::init_payload("fixture", &Default::default(), Some(startup));
+        assert_eq!(payload["defaultUser"], "ubuntu");
+        assert_eq!(payload["defaultWorkdir"], "/home/ubuntu");
+        let mut wrong = changed.clone();
+        wrong.startup.as_mut().unwrap().user = "root".into();
+        assert!(approved_hot_template(Some(&fixed_pin(&wrong)), Some(&wrong)).is_err());
+        wrong.startup = changed.startup.clone();
+        wrong.startup.as_mut().unwrap().workdir = "/work".into();
+        assert!(approved_hot_template(Some(&fixed_pin(&wrong)), Some(&wrong)).is_err());
+        let defaults_v3 = changed.clone();
+        changed.revision = MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
+        changed.rootfs.sha256 = MEMCG_WHOLE_ROOT_CAPTURE_DIAG_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_ok());
+        wrong = defaults_v3;
+        wrong.rootfs.sha256.clone_from(&changed.rootfs.sha256);
+        assert!(approved_hot_template(Some(&fixed_pin(&wrong)), Some(&wrong)).is_err());
+        let diag_v4 = changed.clone();
+        changed.revision = MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
+        changed.rootfs.sha256 = MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_ok());
+        let mut diag_v4_wrong = diag_v4;
+        diag_v4_wrong
+            .rootfs
+            .sha256
+            .clone_from(&changed.rootfs.sha256);
+        assert!(
+            approved_hot_template(Some(&fixed_pin(&diag_v4_wrong)), Some(&diag_v4_wrong)).is_err()
+        );
+        let diag_v5 = changed.clone();
+        changed.revision = MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
+        changed.rootfs.sha256 = MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_ok());
+        let mut diag_v5_wrong = diag_v5;
+        diag_v5_wrong
+            .rootfs
+            .sha256
+            .clone_from(&changed.rootfs.sha256);
+        assert!(
+            approved_hot_template(Some(&fixed_pin(&diag_v5_wrong)), Some(&diag_v5_wrong)).is_err()
+        );
+        changed.startup = None;
+        assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
+        changed = prior;
         for scope in ["whole-root", "whole-root-v1"] {
             let alias = HotFanoutTemplate {
                 checkpoint_scope: Some(scope.try_into().unwrap()),
