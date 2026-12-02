@@ -264,13 +264,19 @@ fn permits_historical_restore_detail(
     claim_scope: &str,
     exact_reader: bool,
 ) -> bool {
+    if !exact_reader || claim_revision != registered_revision {
+        return false;
+    }
     match registered_revision {
-        "workcheckpoint-memcg-restore-detail-v1" | "workcheckpoint-memcg-work-mode-v1" => true,
+        "workcheckpoint-memcg-restore-detail-v1" | "workcheckpoint-memcg-work-mode-v1" => {
+            matches!(
+                claim_scope,
+                "workspace" | "training-workspace" | "training-workspace-v1"
+            )
+        }
         "wholecheckpoint-stable-memcg-capture-diag-v5"
         | "wholecheckpoint-stable-memcg-capture-diag-v6" => {
-            exact_reader
-                && claim_revision == registered_revision
-                && claim_scope == sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+            claim_scope == sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
         }
         _ => false,
     }
@@ -586,14 +592,31 @@ mod tests {
         assert!(!permits_historical_restore_detail(
             "ordinary", v5, scope, true
         ));
-        for old in [
-            "workcheckpoint-memcg-restore-detail-v1",
-            "workcheckpoint-memcg-work-mode-v1",
-        ] {
-            assert!(permits_historical_restore_detail(
-                old,
-                old,
-                "training-workspace",
+    }
+
+    #[test]
+    fn fork_restore_diagnostics_require_the_exact_legacy_reader() {
+        let detail = "workcheckpoint-memcg-restore-detail-v1";
+        let work_mode = "workcheckpoint-memcg-work-mode-v1";
+        for (revision, other_revision) in [(detail, work_mode), (work_mode, detail)] {
+            for scope in ["workspace", "training-workspace", "training-workspace-v1"] {
+                assert!(permits_historical_restore_detail(
+                    revision, revision, scope, true
+                ));
+                assert!(!permits_historical_restore_detail(
+                    revision, revision, scope, false
+                ));
+                assert!(!permits_historical_restore_detail(
+                    revision,
+                    other_revision,
+                    scope,
+                    true
+                ));
+            }
+            assert!(!permits_historical_restore_detail(
+                revision,
+                revision,
+                sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE,
                 true
             ));
         }
