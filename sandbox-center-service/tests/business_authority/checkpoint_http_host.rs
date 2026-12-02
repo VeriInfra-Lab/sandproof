@@ -155,6 +155,7 @@ fn material_plan(intent: &SaveIntent) -> HostCheckpointMaterialPlan {
         template: ContentDigest::from_sha256([1; 32]),
         scope: intent.scope.clone(),
         tool: ContentDigest::from_sha256([2; 32]),
+        whole_root_material: None,
         logical_parent: None,
         physical_parents: Vec::new(),
         files: vec![

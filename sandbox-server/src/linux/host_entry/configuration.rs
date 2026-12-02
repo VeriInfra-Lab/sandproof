@@ -32,7 +32,6 @@ pub(super) struct CheckpointSaveFile {
     pub scope: sandproof_protocol::ResourceId,
     pub template: sandproof_protocol::lifecycle::ContentDigest,
     pub tool: sandproof_protocol::lifecycle::ContentDigest,
-    pub runtime: sandproof_protocol::ResourceId,
     pub native_pin: sandproof_protocol::ResourceId,
     pub local_descriptor_digest: sandproof_protocol::lifecycle::ContentDigest,
     pub max_checkpoints: std::num::NonZeroU32,
@@ -48,6 +47,32 @@ pub(super) struct CheckpointSaveFile {
 pub(super) struct CheckpointPreparationFile {
     pub(super) root: PathBuf,
     pub(super) stream_timeout_ms: std::num::NonZeroU64,
+    #[serde(default)]
+    pub(super) readers: Vec<sandproof_controller_service::CheckpointCarrierReader>,
+    #[serde(default)]
+    pub(super) material_versions: Vec<sandproof_controller_service::CheckpointMaterialVersion>,
+}
+
+impl CheckpointPreparationFile {
+    fn matches_whole_root_writer(&self, saved: &CheckpointSaveFile) -> bool {
+        use sandproof_controller_service::CheckpointMaterialFormat;
+
+        let descriptor = saved.isolated_validation.descriptor_digest;
+        self.root == saved.root
+            && saved.template == descriptor
+            && self.material_versions.iter().any(|version| {
+                version.format == CheckpointMaterialFormat::WholeRootV1
+                    && version.key.template_revision == saved.revision
+                    && version.key.template == descriptor
+                    && version.key.scope == saved.scope
+                    && version.key.tool == saved.tool
+                    && self.readers.iter().any(|reader| {
+                        reader.revision == saved.revision
+                            && reader.descriptor == descriptor
+                            && reader.runtime == version.writer_runtime
+                    })
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,12 +183,18 @@ impl HostConfig {
                     let pin = configured.template();
                     pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
                         || pin.checkpoint_id != saved.native_pin.as_str()
+                        || pin.checkpoint_scope.as_ref() != Some(&saved.scope)
                 })
                 || (saved.historical_fork
                     && self
                         .checkpoint_preparation
                         .as_ref()
                         .is_none_or(|preparation| preparation.root != saved.root))
+                || (saved.scope.as_str() == sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+                    && self
+                        .checkpoint_preparation
+                        .as_ref()
+                        .is_none_or(|preparation| !preparation.matches_whole_root_writer(saved)))
                 || !saved.root.is_absolute()
                 || saved.stream_timeout_ms.get() > 86_400_000
         }) {
@@ -177,6 +208,14 @@ impl HostConfig {
             })
         {
             return Err("invalid protected checkpoint preparation configuration".into());
+        }
+        if let (Some(save), Some(preparation)) =
+            (&self.checkpoint_save, &self.checkpoint_preparation)
+            && save.root != preparation.root
+        {
+            return Err(
+                "checkpoint save and preparation must use the original material root".into(),
+            );
         }
         let contract = DeploymentContract::validate(&self.native)?;
         self.template_cache.validate()?;

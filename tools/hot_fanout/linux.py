@@ -34,7 +34,6 @@ SYS_CLONE3 = 435  # Linux x86_64 and aarch64.
 MS_NOSUID = 2
 MS_NODEV = 4
 MS_NOEXEC = 8
-MS_BIND = 4096
 MS_REC = 16384
 MS_PRIVATE = 1 << 18
 PR_SET_NO_NEW_PRIVS = 38
@@ -352,16 +351,18 @@ def pin_envd(path, expected_sha256=ENVD_SHA256):
         os.close(envd)
         raise
 
-
 class LinuxGuest:
     """Bind one pre-prepared live donor and frozen root layers to the guest gate."""
 
     def __init__(self, data, cgroups, lowers, envd, *, startup_timeout=10, cleanup_timeout=5,
-                 default_user="user", default_workdir="/home/user"):
+                 default_user="user", default_workdir="/home/user", envd_sha256=ENVD_SHA256):
         self.data = Path(data)
         self.cgroups = Path(cgroups)
         self.lowers = tuple(Path(lower) for lower in lowers)
         self.envd = Path(envd)
+        if not isinstance(envd_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", envd_sha256):
+            raise ValueError("fan-out requires a sealed envd digest")
+        self.envd_sha256 = envd_sha256
         self.startup_timeout = startup_timeout
         self.cleanup_timeout = cleanup_timeout
         self.default_user = default_user
@@ -396,7 +397,7 @@ class LinuxGuest:
             if int(fd.name) > 2 and int(fd.name) not in manager_fds:
                 raise ValueError("fan-out checkpoint requires closed nonstandard descriptors")
 
-        envd = pin_envd(self.envd)
+        envd = pin_envd(self.envd, self.envd_sha256)
         try:
             manager, donor = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             try:

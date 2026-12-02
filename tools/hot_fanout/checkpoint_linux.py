@@ -22,7 +22,7 @@ import tempfile
 import time
 
 from .control import private_directory, sync_directory
-from .linux import OVERLAY_PATH, _checked, _mount
+from .linux import MS_NODEV, MS_NOEXEC, MS_NOSUID, OVERLAY_PATH, _checked, _mount
 
 CRIU = "/usr/lib/sandproof-checkpoint/criu"
 NSENTER = "/usr/bin/nsenter"
@@ -214,24 +214,48 @@ def _check_workload_files(process):
                 raise ValueError("shared writable mappings are outside the checkpoint profile")
 
 
-def _run_tool(argv, *, fds=(), timeout=30):
+class ToolExitUnknown(OSError):
+    """The original tool group can still own namespace and scratch resources."""
+
+
+
+class _ToolFailed(OSError):
+    """The original tool launcher was reaped with an unsuccessful status."""
+
+def _run_tool(argv, *, fds=(), timeout=30, require_group_exit=False):
     child = subprocess.Popen(
         argv, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, pass_fds=fds, start_new_session=True,
     )
     try:
-        if child.wait(timeout) != 0:
-            raise OSError("checkpoint tool exited unsuccessfully")
+        status = child.wait(timeout)
     except subprocess.TimeoutExpired as error:
         try:
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except OSError as signal_error:
+            raise ToolExitUnknown("checkpoint tool group termination is unconfirmed") from signal_error
         try:
             child.wait(timeout=DEADLINE)
-        except subprocess.TimeoutExpired:
-            pass
+            _require_tool_group_exit(child.pid)
+        except subprocess.TimeoutExpired as wait_error:
+            raise ToolExitUnknown("checkpoint tool group termination is unconfirmed") from wait_error
         raise OSError("checkpoint tool timed out") from error
+    if require_group_exit:
+        _require_tool_group_exit(child.pid)
+    if status != 0:
+        raise _ToolFailed("checkpoint tool exited unsuccessfully")
+
+
+def _require_tool_group_exit(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return
+    except OSError as error:
+        raise ToolExitUnknown("checkpoint tool group exit is unconfirmed") from error
+    raise ToolExitUnknown("checkpoint tool group still exists")
 
 
 def _criu(init, action, images, work, *options, scope=None):
@@ -262,7 +286,7 @@ def _criu(init, action, images, work, *options, scope=None):
                     "import os,sys; os.write(int(sys.argv[1]), b'0'); "
                     "os.close(int(sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])",
                     str(membership), *argv]
-        _run_tool(argv, fds=fds)
+        _run_tool(argv, fds=fds, require_group_exit=action == "dump")
     finally:
         for fd in fds:
             os.close(fd)
@@ -307,7 +331,8 @@ class LinuxCheckpoint:
 
     def __init__(self, paths, *, capability, capture_boundary, materials, material_mounts,
                  candidate_scope, candidate_lookup, candidate_retire, prove_continuity=None,
-                 capture_mode="stable"):
+                 capture_mode="stable", candidate_absent=None, capture_source=None,
+                 capture_scratch=None):
         self.paths = Path(paths)
         private_directory(self.paths)
         self.capability = capability
@@ -317,6 +342,9 @@ class LinuxCheckpoint:
         self.candidate_scope = candidate_scope
         self.candidate_lookup = candidate_lookup
         self.candidate_retire = candidate_retire
+        self.candidate_absent = candidate_absent
+        self.capture_source = capture_source
+        self.capture_scratch = capture_scratch
         if capture_mode not in ("stable", "delta"):
             raise ValueError("invalid protected capture mode")
         self.capture_mode = capture_mode
@@ -324,6 +352,19 @@ class LinuxCheckpoint:
 
     def available(self):
         return self.materials is not None and self.material_mounts is not None and bool(self.capability())
+
+    def capture_available(self, plan):
+        if not self.available():
+            return False
+        if self.capture_scratch is not None and (self.paths / ".scratch").exists():
+            return False
+        if self.capture_mode == "stable" and self.capture_source is not None:
+            try:
+                source = self.capture_source(plan)
+                self.materials.require_capacity(plan, (self.paths / plan.operation_id / "images", source.merged))
+            except (OSError, ValueError):
+                return False
+        return True
 
     def execute(self, plan):
         if plan.kind == "capture":
@@ -336,9 +377,43 @@ class LinuxCheckpoint:
         # reconciled by the protected template before another capture.
         if self.capture_mode == "delta" and any((slot / "upper").is_dir() for slot in self.paths.iterdir()):
             raise ValueError("checkpoint source upper requires reconciliation")
-        self._capture_once(plan)
+        with self._capture_scratch() as scratch:
+            receipt = self._capture_once(plan, scratch)
+        _write_receipt(self.paths / plan.operation_id, receipt)
 
-    def _capture_once(self, plan):
+    @contextmanager
+    def _capture_scratch(self):
+        if self.capture_scratch is None:
+            yield None
+            return
+        path = self.paths / ".scratch"
+        path.mkdir(mode=0o700)
+        libc = ctypes.CDLL(None, use_errno=True)
+        size, inodes = self.capture_scratch
+        try:
+            _mount(libc, "tmpfs", path, "tmpfs", flags=MS_NODEV | MS_NOEXEC | MS_NOSUID,
+                   options=f"mode=0700,size={size},nr_inodes={inodes}")
+        except OSError:
+            path.rmdir()
+            raise
+        try:
+            yield path
+        except ToolExitUnknown:
+            # Preserve the bounded mount and stop new captures until original
+            # runtime teardown can prove the tool and mount are both gone.
+            raise
+        except BaseException:
+            self._unmount_capture_scratch(libc, path)
+            raise
+        else:
+            self._unmount_capture_scratch(libc, path)
+
+    @staticmethod
+    def _unmount_capture_scratch(libc, path):
+        _checked(libc.umount2(os.fsencode(path), 0), "unmount capture scratch")
+        path.rmdir()
+
+    def _capture_once(self, plan, scratch):
         slot = self.paths / plan.operation_id
         with self.capture_boundary(plan) as source:
             worker = source.worker
@@ -352,12 +427,22 @@ class LinuxCheckpoint:
             slot.mkdir(mode=0o700)
             # Upper/work must share a filesystem with the old upper. The
             # protected template configures paths on the workspace backing disk.
-            names = ("images", "logs", "upper", "work") if self.capture_mode == "delta" else ("images", "logs")
-            for name in names:
-                (slot / name).mkdir(mode=0o700)
+            scratch = slot if scratch is None else scratch
+            if scratch != slot and not os.path.samefile(scratch, process / "root" / scratch.relative_to("/")):
+                raise ValueError("original source cannot see bounded capture scratch")
+            images, logs = scratch / "images", scratch / "logs"
+            images.mkdir(mode=0o700)
+            logs.mkdir(mode=0o700)
+            if self.capture_mode == "delta":
+                for name in ("upper", "work"):
+                    (slot / name).mkdir(mode=0o700)
             fd = os.pidfd_open(worker.pid)
-            poll = select.poll()
-            poll.register(fd, select.POLLIN)
+            try:
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+            except BaseException:
+                os.close(fd)
+                raise
             observations = {}
             phase = "stop"
             try:
@@ -376,23 +461,23 @@ class LinuxCheckpoint:
                     values = next(row.split()[1:] for row in (process / "status").read_text().splitlines()
                                   if row.startswith("NSpid:"))
                     phase = "criu-dump"
-                    _criu(source.init, "dump", slot / "images", slot / "logs",
+                    _criu(source.init, "dump", images, logs,
                           "-t", int(values[-1]), "--leave-stopped")
                     observations["after_dump"] = _worker_observation(source, poll)
-                    _sync_filesystem(slot / "images")
+                    _sync_filesystem(images)
                     if self.capture_mode == "delta":
                         phase = "delta-switch"
                         _delta_checkpoint(source.merged, source.lowers, slot / "upper", slot / "work")
                         _sync_filesystem(source.upper)
-                        roots = (slot / "images", source.upper, *source.lowers)
+                        roots = (images, source.upper, *source.lowers)
                     else:
                         phase = "seal-stable-workspace"
                         _require_workspace_tree(source)
-                        roots = (slot / "images", source.merged)
+                        roots = (images, source.merged)
                         records = self.materials.capture(plan, roots)
                         observations["after_seal"] = _worker_observation(source, poll)
                 finally:
-                    if not poll.poll(0):
+                    if not isinstance(sys.exc_info()[1], ToolExitUnknown) and not poll.poll(0):
                         signal.pidfd_send_signal(fd, signal.SIGCONT)
 
                 if self.capture_mode == "delta":
@@ -421,21 +506,33 @@ class LinuxCheckpoint:
                 try:
                     observations["after_resume"] = _worker_observation(source, poll)
                     _write_receipt(slot, observations, name="source-observation")
+                except (OSError, ValueError, RuntimeError):
+                    if "failure" not in observations:
+                        raise
                 finally:
                     os.close(fd)
         observed = observations["after_resume"]
         if (observed["current"] is not True or observed["exclusive_cgroup"] is not True
                 or observed["pidfd_exit_ready"] or observed["state"] not in ("R", "S")):
             raise OSError("checkpoint source continuation is no longer confirmed")
-        receipt = {"workspace": WORKSPACE, "process": asdict(worker),
-                   "checkpoint_id": plan.checkpoint_id, "files": records,
-                   "source_observation": observed}
-        _write_receipt(slot, receipt)
+        return {"workspace": WORKSPACE, "process": asdict(worker),
+                "checkpoint_id": plan.checkpoint_id, "files": records,
+                "source_observation": observed}
 
     def export_materials(self, plan):
         if self.observe(plan) is None:
             raise ValueError("capture has no completion receipt")
         return self.materials.export(plan)
+
+    def retire_capture(self, plan):
+        if plan.kind != "capture" or self.capture_mode != "stable":
+            return False
+        self.materials.retire_capture(plan)
+        slot = self.paths / plan.operation_id
+        if slot.exists():
+            shutil.rmtree(slot)
+        sync_directory(self.paths)
+        return True
 
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         self.materials.import_adopted(plan, host_manifest, original_operation, original_source, readers)
@@ -453,8 +550,14 @@ class LinuxCheckpoint:
             raise ValueError("candidate workspace mismatch")
         slot = self.paths / plan.operation_id
         slot.mkdir(mode=0o700)
-        _criu(candidate.init, "restore", material.images, slot, "--restore-detached",
-              "--leave-stopped", scope=candidate.scope)
+        try:
+            _criu(candidate.init, "restore", material.images, slot, "--restore-detached",
+                  "--leave-stopped", scope=candidate.scope)
+        except _ToolFailed as error:
+            from .checkpoint import PreparationToolFailed
+            # A failed launcher can leave partial B under its private cgroup.
+            # It still needs an independent discard before opening C.
+            raise PreparationToolFailed("private restore command failed") from error
         occupancy = self.material_mounts.occupancy(imported)
         if occupancy != material.occupancy:
             raise OSError("checkpoint material occupancy changed while preparing")
@@ -512,7 +615,7 @@ class LinuxCheckpoint:
         return True
 
 
-def probe_workspace_tools(scratch):
+def probe_workspace_tools(scratch, *, require_deltafs=True):
     """Run once at protected startup on the actual checkpoint backing filesystem."""
     if os.uname().machine != "x86_64" or not hasattr(os, "pidfd_open"):
         raise ValueError("unsupported checkpoint guest tools")
@@ -531,14 +634,20 @@ def probe_workspace_tools(scratch):
         path.mkdir(mode=0o700)
     options = (f"lowerdir={base},upperdir={upper},workdir={work},"
                "index=off,metacopy=off,redirect_dir=off")
+    if not require_deltafs:
+        (base / "marker").write_bytes(b"before")
     _mount(libc, "overlay", root, "overlay", options=options)
     try:
         marker = root / "marker"
-        marker.write_bytes(b"before")
-        _delta_checkpoint(root, (base,), next_upper, next_work)
+        if require_deltafs:
+            marker.write_bytes(b"before")
+            _delta_checkpoint(root, (base,), next_upper, next_work)
+        elif marker.read_bytes() != b"before":
+            raise ValueError("stable overlay cannot read the original lower")
         marker.write_bytes(b"after")
-        if (upper / "marker").read_bytes() != b"before" or marker.read_bytes() != b"after":
-            raise ValueError("DeltaFS did not preserve the previous file layer")
+        original = upper if require_deltafs else base
+        if (original / "marker").read_bytes() != b"before" or marker.read_bytes() != b"after":
+            raise ValueError("overlay did not preserve the previous file layer")
     finally:
         _checked(libc.umount2(os.fsencode(root), 0), "unmount DeltaFS probe")
         # Only these scratch directories belong to this probe.

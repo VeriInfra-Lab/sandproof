@@ -274,6 +274,20 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         application
             .upgrade_checkpoint_preparations(&preparation.root)
             .map_err(|_| "failed to upgrade the registered checkpoint material root")?;
+        let mut revisions = std::collections::HashSet::new();
+        if (!preparation.material_versions.is_empty() && preparation.readers.is_empty())
+            || preparation.readers.len() > 32
+            || preparation.readers.iter().any(|reader| {
+                *reader.runtime.as_bytes() == [0; 32] || !revisions.insert(&reader.revision)
+            })
+        {
+            return Err("invalid trusted checkpoint carrier reader registration".into());
+        }
+        for version in &preparation.material_versions {
+            application
+                .register_checkpoint_material_version(&preparation.root, version)
+                .map_err(|_| "failed to register a protected checkpoint material version")?;
+        }
     }
     // Register due termination/revocation in short transactions only. Slow
     // recovery belongs to the bounded per-session driver after assembly; one

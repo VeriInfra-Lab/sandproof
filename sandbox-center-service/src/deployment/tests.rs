@@ -139,6 +139,22 @@ impl Fixture {
         write_private(&path, &serde_json::to_vec(config).unwrap());
         CenterAssemblyInputs::load(&path, self.owner)
     }
+    fn with_checkpoint_save(&self) -> Value {
+        let mut config = self.config.clone();
+        let descriptor = &mut config["templates"]["templates"][0];
+        descriptor["owner"] = json!(1);
+        let descriptor: TemplateBinding = serde_json::from_value(descriptor.clone()).unwrap();
+        config["checkpoint_save"] = json!({
+            "revision": "base-r1", "scope": "workspace", "storage_bytes": 100,
+            "limits": {"max_operations": 8, "max_storage_bytes_per_owner": 100,
+                "max_executions_per_owner": 1, "default_retention_ms": 3000,
+                "max_retention_ms": 4000, "result_retention_ms": 2000},
+            "isolated_validation": {"deployment": "assembly-fixture", "tenant": 1,
+                "descriptor_digest": descriptor.canonical_digest().unwrap()},
+        });
+        config
+    }
+
     fn with_private_builds(&self) -> Value {
         let mut config = self.config.clone();
         let mut builder = config["templates"]["templates"][0].clone();
@@ -432,20 +448,14 @@ fn unknown_host_fields_missing_budgets_and_invalid_defaults_fail_before_serving(
 #[test]
 fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
     let fixture = Fixture::new();
-    let mut config = fixture.config.clone();
-    assert!(fixture.load(&config).unwrap().checkpoint_save.is_none());
-    let descriptor = &mut config["templates"]["templates"][0];
-    descriptor["owner"] = json!(1);
-    let descriptor: sandproof_controller_service::templates::TemplateBinding =
-        serde_json::from_value(descriptor.clone()).unwrap();
-    config["checkpoint_save"] = json!({
-        "revision": "base-r1", "scope": "workspace", "storage_bytes": 100,
-        "limits": {"max_operations": 8, "max_storage_bytes_per_owner": 100,
-            "max_executions_per_owner": 1, "default_retention_ms": 3000,
-            "max_retention_ms": 4000, "result_retention_ms": 2000},
-        "isolated_validation": {"deployment": "assembly-fixture", "tenant": 1,
-            "descriptor_digest": descriptor.canonical_digest().unwrap()},
-    });
+    assert!(
+        fixture
+            .load(&fixture.config)
+            .unwrap()
+            .checkpoint_save
+            .is_none()
+    );
+    let config = fixture.with_checkpoint_save();
     assert!(fixture.load(&config).unwrap().checkpoint_save.is_some());
     for (path, replacement) in [
         ("/bind", json!("0.0.0.0:3000")),
@@ -459,6 +469,65 @@ fn checkpoint_validation_requires_a_private_exact_descriptor_and_loopback() {
             json!("other"),
         ),
         ("/checkpoint_save/isolated_validation/tenant", json!(2)),
+    ] {
+        let mut changed = config.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        assert!(matches!(
+            fixture.load(&changed),
+            Err(AssemblyError::InvalidConfiguration)
+        ));
+    }
+}
+
+#[test]
+fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template() {
+    use sandproof_protocol::{
+        checkpoint::host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial},
+        lifecycle::ContentDigest,
+    };
+
+    let fixture = Fixture::new();
+    let mut config = fixture.with_checkpoint_save();
+    config["checkpoint_save"]["scope"] = json!(WHOLE_ROOT_SCOPE);
+    assert!(matches!(
+        fixture.load(&config),
+        Err(AssemblyError::InvalidConfiguration)
+    ));
+
+    let descriptor = &mut config["templates"]["templates"][0];
+    descriptor["kernel"]["sha256"] =
+        json!("389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e");
+    descriptor["kernel"]["size_bytes"] = json!(45_435_440);
+    descriptor["rootfs"]["sha256"] = json!("22".repeat(32));
+    let descriptor: TemplateBinding = serde_json::from_value(descriptor.clone()).unwrap();
+    let template = descriptor.canonical_digest().unwrap();
+    config["checkpoint_save"]["isolated_validation"]["descriptor_digest"] = json!(template);
+    let digest = |byte| ContentDigest::from_sha256([byte; 32]);
+    let material = WholeRootSaveMaterial {
+        template: ContentDigest::from_sha256(template),
+        base: digest(0x22),
+        tool: digest(3),
+        writer_runtime: digest(4),
+        mount_rules: digest(5),
+        capture_policy: digest(6),
+    };
+    config["checkpoint_save"]["whole_root_material"] = serde_json::to_value(material).unwrap();
+    let assembly = fixture.load(&config).unwrap();
+    assert_eq!(
+        assembly.checkpoint_save.unwrap().scope.as_str(),
+        WHOLE_ROOT_SCOPE
+    );
+    for (path, replacement) in [
+        ("/checkpoint_save/scope", json!("whole-root-v1")),
+        ("/checkpoint_save/scope", json!("whole-root")),
+        (
+            "/checkpoint_save/whole_root_material/tool",
+            json!(digest(0)),
+        ),
+        (
+            "/checkpoint_save/whole_root_material/base",
+            json!(digest(9)),
+        ),
     ] {
         let mut changed = config.clone();
         *changed.pointer_mut(path).unwrap() = replacement;

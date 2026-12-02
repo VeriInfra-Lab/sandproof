@@ -24,6 +24,8 @@ use sandproof_protocol::{
 use serde_json::{Value, json};
 use std::{fmt::Write, num::NonZeroU64, path::PathBuf};
 
+const WHOLE_ROOT_CHECKPOINT_SCOPE: &str = "training-whole-root-v1";
+
 #[derive(Clone)]
 pub struct HistoricalPrepareBinding {
     pub runtime: ResourceId,
@@ -303,6 +305,14 @@ fn drive_preparation(
 }
 
 fn exact_prepared(receipt: &Value, plan: &Value) -> bool {
+    let Some(scope) = plan["scope"].as_str() else {
+        return false;
+    };
+    let workspace = if scope == WHOLE_ROOT_CHECKPOINT_SCOPE {
+        "/"
+    } else {
+        "/work"
+    };
     let process = &receipt["process"];
     let keeper = &receipt["keeper"];
     let valid_process = |record: &Value| {
@@ -311,7 +321,7 @@ fn exact_prepared(receipt: &Value, plan: &Value) -> bool {
             .all(|field| record[field].as_u64().is_some_and(|value| value > 0))
     };
     receipt["material_sha256"] == plan["material_sha256"]
-        && receipt["workspace"] == "/work"
+        && receipt["workspace"] == workspace
         && valid_process(process)
         && valid_process(keeper)
         && process["pid"] != keeper["pid"]
@@ -421,4 +431,36 @@ fn activate_preparation(
         return Ok(HistoricalPrepareResult::Pending {});
     }
     Ok(HistoricalPrepareResult::Prepared { receipts })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WHOLE_ROOT_CHECKPOINT_SCOPE, exact_prepared, json};
+
+    #[test]
+    fn historical_prepare_requires_the_view_from_the_original_scope() {
+        let digest = "9a".repeat(32);
+        let mut plan = json!({"scope": "training-workspace", "material_sha256": digest});
+        let mut receipt = json!({
+            "workspace": "/work",
+            "process": {"pid": 2, "start_ticks": 3, "pid_namespace": 4},
+            "keeper": {"pid": 1, "start_ticks": 1, "pid_namespace": 4},
+            "scope": {"device": 5, "inode": 6},
+            "material_sha256": digest,
+            "material_occupancy": [],
+        });
+        assert!(exact_prepared(&receipt, &plan));
+        assert!(!exact_prepared(
+            &receipt,
+            &json!({"material_sha256": digest})
+        ));
+        plan["scope"] = json!(WHOLE_ROOT_CHECKPOINT_SCOPE);
+        assert!(!exact_prepared(&receipt, &plan));
+        receipt["workspace"] = json!("/");
+        assert!(exact_prepared(&receipt, &plan));
+        plan["scope"] = json!("whole-root-v1");
+        assert!(!exact_prepared(&receipt, &plan));
+        plan["scope"] = json!("training-workspace");
+        assert!(!exact_prepared(&receipt, &plan));
+    }
 }

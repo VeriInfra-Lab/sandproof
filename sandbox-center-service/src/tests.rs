@@ -340,6 +340,7 @@ impl AuthorityPort for MemoryAuthority {
         Ok(PublicSnapshot {
             branch_routes: Vec::new(),
             checkpoint_fences: Vec::new(),
+            restored_routes: Vec::new(),
             state: self.snapshot()?,
             hidden_sandboxes: self.hidden_sandboxes.clone(),
             templates: self.query_templates.clone(),

@@ -180,12 +180,18 @@ class RuntimeServices:
     @classmethod
     def prepare(cls,args,root,native_pools,registered_catalogs,key,public_address,record,
                 retained_sessions,private_builds=None,registry_config=None,extra_credentials=None,
-                activation_ceiling_bytes=None,hot_fanout=None):
+                activation_ceiling_bytes=None,hot_fanout=None,checkpoint_save=None,checkpoint_cold=None,
+                checkpoint_restore=False,checkpoint_tools=None):
         redis_operation_timeout_ms=validate_redis_operation_timeout_ms(args.redis_operation_timeout_ms)
         if os.geteuid()!=0 or not 1<=len(native_pools)<=2 or len(native_pools)!=len(registered_catalogs):
             raise ValueError('explicit isolated root host cohort required')
         if registry_config is None or any(RETIRED_NATIVE_FIELDS & native.keys() for native in native_pools):
             raise ValueError('new native inputs and explicit registry declaration required')
+        if checkpoint_save is not None and (hot_fanout is None or len(native_pools) != 1 or extra_credentials):
+            raise ValueError('checkpoint validation needs one protected startup template and one tenant')
+        if checkpoint_tools is not None and (
+                checkpoint_save is None or not (checkpoint_restore or checkpoint_cold is not None)):
+            raise ValueError('whole-root tools need protected Save and registered preparation')
         if type(retained_sessions) is not int or not 1<=retained_sessions<=2**16-1:
             raise ValueError('explicit finite retained-session count required')
         test_credentials(key,extra_credentials)
@@ -316,6 +322,17 @@ class RuntimeServices:
         if hot_fanout is not None:
             from _hot_fanout_config import protected_configs
             protected_configs(center,host_configs,hot_fanout)
+        if checkpoint_save is not None:
+            from _hot_fanout_config import protected_checkpoint_save
+            protected_checkpoint_save(center,host_configs,checkpoint_save,tools=checkpoint_tools)
+        if checkpoint_restore:
+            from _hot_fanout_config import protected_checkpoint_preparation
+            if checkpoint_save is None or checkpoint_cold is not None:
+                raise ValueError('exact original Save and separate Restore preparation required')
+            protected_checkpoint_preparation(host_configs, material=center['checkpoint_save'].get('whole_root_material'))
+        if checkpoint_cold is not None:
+            from _hot_fanout_config import protected_checkpoint_cold
+            protected_checkpoint_cold(center,host_configs,checkpoint_cold)
         center['redis']['writer_root']=str(layout['writer'])
         write_role(layout['center_control']/'token.key',secrets.token_bytes(32),uid=ids['center'][0],gid=ids['center'][1])
         center_path=layout['center_control']/'center.json'

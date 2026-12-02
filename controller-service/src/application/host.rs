@@ -395,6 +395,17 @@ pub trait DataRelay {
         Ok(false)
     }
 
+    /// Check the durable route cells for the carrier's own listener after
+    /// ingress is closed. Independently authorized sibling routes may stay live.
+    /// # Errors
+    /// A changed context or unknown unclassified route prevents drain.
+    fn restore_original_data_drained(
+        &self,
+        _context: &HostSlotContext,
+    ) -> Result<bool, ApplicationError> {
+        Ok(false)
+    }
+
     /// Resolve an earlier unknown relay exit after every local pin has dropped.
     /// # Errors
     /// Refuses changed identity; false leaves the position unavailable.
@@ -561,6 +572,32 @@ pub trait LaunchConfiguration {
             return Err(ApplicationError::Invalid);
         }
         self.has_launch_config(sandbox, generation, &options.env_vars)
+    }
+
+    /// Store the exact trusted Create target with the native launch credential.
+    /// # Errors
+    /// Refuses an invalid or conflicting original launch configuration.
+    fn put_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        token: &str,
+        options: &CreateOptions,
+        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<(), ApplicationError> {
+        self.put_bound_launch_config(sandbox, generation, token, options)
+    }
+
+    /// # Errors
+    /// Refuses a changed original launch configuration.
+    fn has_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<bool, ApplicationError> {
+        self.has_bound_launch_config(sandbox, generation, options)
     }
 }
 

@@ -5,18 +5,28 @@ use crate::checkpoint_material::{export_guest_request, verify_guest_export};
 use sandproof_controller_service::{
     CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialSource,
     CheckpointMaterialTarget, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus, application::HostBranchParent,
+    HostCheckpointMaterialStatus, application::HostBranchParent, capture::SourceProcessIdentity,
 };
 use sandproof_protocol::{
     ResourceId,
     checkpoint::{
         Action, TargetId,
-        host::{SaveAdoption, SaveDispatch},
+        host::{
+            SaveAdoption, SaveCleanup, SaveDispatch, SaveGuestCleanup, SaveOutcome,
+            WHOLE_ROOT_SCOPE,
+        },
     },
-    lifecycle::{AuthenticatedCenterContext, ContentDigest, IncarnationId},
+    lifecycle::{AuthenticatedCenterContext, ContentDigest},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io::Read, path::PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write as _,
+    io::Read,
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+};
 
 /// Supplied only by trusted host template registration and boot identity.
 pub struct CheckpointGuestBinding {
@@ -25,7 +35,7 @@ pub struct CheckpointGuestBinding {
     pub template: ContentDigest,
     pub tool: ContentDigest,
     pub runtime: ResourceId,
-    pub generation: IncarnationId,
+    pub generation: NonZeroU64,
 }
 
 pub trait CheckpointGuestPort: Send + 'static {
@@ -38,14 +48,32 @@ pub trait CheckpointGuestPort: Send + 'static {
     /// # Errors
     /// An invalid header, connection or deadline cannot supply artifact bytes.
     fn open_material(&self, request: &[u8]) -> Result<(Vec<u8>, Self::Stream), JournalError>;
+
+    /// A transport failure does not establish that the original VM exited.
+    /// Compare independently recorded process identity for this exact VM.
+    fn original_process_exited(&self, _source: &SourceProcessIdentity) -> bool {
+        false
+    }
+
+    /// One original failed-capture cleanup control exchange including its
+    /// already durable byte-for-byte host manifest.
+    ///
+    /// # Errors
+    /// Unsupported guests and ambiguous replies retain the original capture.
+    fn capture_failure_cleanup(
+        &self,
+        _request: &[u8],
+        _manifest: &[u8],
+    ) -> Result<Vec<u8>, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
 }
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
-    /// Admit, capture and receive lazily opened, independently bounded streams
-    /// while retaining the original VMM gate and host work permit.
+    /// Adopt through the original capture API.
     ///
     /// # Errors
-    /// A mismatch or ambiguous crash retains the original durable charge.
+    /// A known failed adoption returns Failed. Use the outcome API for cleanup.
     pub async fn drive_checkpoint_capture<G: CheckpointGuestPort>(
         &self,
         context: AuthenticatedCenterContext,
@@ -60,6 +88,42 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         + Send
         + 'static,
     ) -> Result<Option<SaveAdoption>, ApplicationError> {
+        match self
+            .drive_checkpoint_save_outcome(
+                context,
+                dispatch,
+                root,
+                observe,
+                validation_template,
+                prepare,
+            )
+            .await?
+        {
+            Some(SaveOutcome::Adopted(adoption)) => Ok(Some(adoption)),
+            Some(SaveOutcome::Cleanup(_)) => Err(ApplicationError::Failed),
+            None => Ok(None),
+        }
+    }
+
+    /// Admit, capture and receive lazily opened, independently bounded streams
+    /// while retaining the original VMM gate and host work permit.
+    ///
+    /// # Errors
+    /// A mismatch or ambiguous crash retains the original durable charge.
+    pub async fn drive_checkpoint_save_outcome<G: CheckpointGuestPort>(
+        &self,
+        context: AuthenticatedCenterContext,
+        dispatch: SaveDispatch,
+        root: PathBuf,
+        observe: bool,
+        validation_template: ContentDigest,
+        prepare: impl FnOnce(
+            &H,
+            &HostBranchParent,
+        ) -> Result<(G, CheckpointGuestBinding), ApplicationError>
+        + Send
+        + 'static,
+    ) -> Result<Option<SaveOutcome>, ApplicationError> {
         // This guest revision exports complete image and layer artifacts. It
         // has no protocol for referencing parent artifacts on the host.
         if !dispatch.intent.physical_parents.is_empty() {
@@ -67,18 +131,65 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         }
         let permit = self.work_permit(observe)?;
         self.execute_blocking(permit, move |app| {
+            if let Some(cleanup) = app.checkpoint_capture_cleanup(&context, &dispatch, &root)? {
+                if !observe || cleanup.guest.is_some() {
+                    return Ok(Some(SaveOutcome::Cleanup(cleanup)));
+                }
+                let released = app
+                    .prepare_checkpoint_capture_cleanup(
+                        &context,
+                        &dispatch,
+                        &root,
+                        validation_template,
+                        prepare,
+                    )
+                    .and_then(|(gate, manifest)| {
+                        let (guest, binding) = &gate.driver;
+                        let evidence =
+                            retire_guest_capture(guest, &dispatch, binding, &cleanup, &manifest)?;
+                        app.confirm_checkpoint_capture_release(
+                            &context, &dispatch, &root, &cleanup, evidence,
+                        )
+                    });
+                // The committed local release stays queryable while guest or
+                // journal completion is ambiguous.
+                return Ok(Some(SaveOutcome::Cleanup(released.unwrap_or(cleanup))));
+            }
             // A sealed original plan may be reconciled after its source retires.
             if observe
                 && let Some(plan) = app.checkpoint_capture_plan(&context, &dispatch, &root)?
             {
-                let status = app.reconcile_checkpoint_materials(&context, &root, &plan)?;
-                return match status {
-                    Some(HostCheckpointMaterialStatus::Adopted(receipt)) => receipt
-                        .for_save(&dispatch.intent, &plan)
-                        .map(Some)
-                        .map_err(|_| ApplicationError::OutcomeUnknown),
-                    _ => Ok(None),
+                let Some(HostCheckpointMaterialStatus::Adopted(adoption)) =
+                    app.reconcile_checkpoint_materials(&context, &root, &plan)?
+                else {
+                    return Ok(None);
                 };
+                let receipt = adoption
+                    .for_save(&dispatch.intent, &plan)
+                    .map_err(|_| ApplicationError::OutcomeUnknown)?;
+                let Some(gate) = app.prepare_checkpoint_staging_retirement(
+                    &context,
+                    &dispatch,
+                    &root,
+                    &adoption,
+                    validation_template,
+                    prepare,
+                )?
+                else {
+                    // The original lifecycle release is already confirmed.
+                    return Ok(Some(SaveOutcome::Adopted(receipt)));
+                };
+                let (guest, binding) = &gate.capture.driver;
+                if binding.template != plan.template || binding.tool != plan.tool {
+                    return Err(ApplicationError::Conflict);
+                }
+                let capture = guest_capture_plan(&dispatch, binding)?;
+                let retired = retire_guest_staging(guest, &receipt, &plan, &capture)?
+                    || gate
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| guest.original_process_exited(source));
+                return Ok(retired.then_some(SaveOutcome::Adopted(receipt)));
             }
             let Some(gate) = app.prepare_checkpoint_capture(
                 &context,
@@ -86,7 +197,17 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 &root,
                 observe,
                 validation_template,
-                prepare,
+                |host, parent| {
+                    let driver = prepare(host, parent)?;
+                    let binding = &driver.1;
+                    let identity = sandproof_controller_service::CheckpointMaterialVersionKey {
+                        template_revision: binding.revision.clone(),
+                        template: binding.template,
+                        scope: binding.scope.clone(),
+                        tool: binding.tool,
+                    };
+                    Ok((driver, identity))
+                },
             )?
             else {
                 return Ok(None);
@@ -99,26 +220,143 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             }))
             .map_err(|_| ApplicationError::Invalid)?;
             let reply = guest.capture(&request)?;
-            let plan = material_plan(&dispatch, binding, &capture, &reply)?;
+            let mut plan = material_plan(&dispatch, binding, &capture, &reply)?;
+            if plan.scope.as_str() == WHOLE_ROOT_SCOPE {
+                app.bind_captured_whole_root_version(
+                    &context,
+                    &dispatch,
+                    &root,
+                    &mut plan,
+                    validation_template,
+                )?;
+            }
             if app.reserve_checkpoint_materials(&context, &dispatch.parent, &root, &plan)?
                 != HostCheckpointMaterialReservation::Accepted
             {
                 return Ok(None);
             }
-            let receipt = app.receive_checkpoint_materials(
+            let result = app.receive_checkpoint_materials(
                 &context,
                 &dispatch.parent,
                 &root,
                 &plan,
                 |ordinal, file| material_stream(guest, &plan, &capture, ordinal, file),
-            )?;
-            receipt
+            );
+            let receipt = match result {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    if let Some(cleanup) =
+                        app.checkpoint_capture_cleanup(&context, &dispatch, &root)?
+                    {
+                        return Ok(Some(SaveOutcome::Cleanup(cleanup)));
+                    }
+                    return Err(error);
+                }
+            };
+            let receipt = receipt
                 .for_save(&dispatch.intent, &plan)
-                .map(Some)
-                .map_err(|_| ApplicationError::OutcomeUnknown)
+                .map_err(|_| ApplicationError::OutcomeUnknown)?;
+            let retired = retire_guest_staging(guest, &receipt, &plan, &capture)?;
+            Ok(retired.then_some(SaveOutcome::Adopted(receipt)))
         })
         .await
     }
+}
+
+fn retire_guest_staging<G: CheckpointGuestPort>(
+    guest: &G,
+    receipt: &SaveAdoption,
+    plan: &HostCheckpointMaterialPlan,
+    capture: &Value,
+) -> Result<bool, ApplicationError> {
+    let mut manifest = String::with_capacity(64);
+    for byte in receipt.manifest.as_bytes() {
+        write!(manifest, "{byte:02x}").map_err(|_| ApplicationError::Invalid)?;
+    }
+    let adoption = json!({"manifest_sha256": manifest, "files": plan.files});
+    let request = serde_json::to_vec(&json!({
+        "operation": "checkpoint_capture_retire", "version": 1,
+        "plan": capture, "adoption": adoption,
+    }))
+    .map_err(|_| ApplicationError::Invalid)?;
+    let expected = json!({
+        "status": "retired", "version": 1, "plan": capture, "adoption": adoption,
+    });
+    // A lost, unknown or mismatched ack keeps the original dispatch pending.
+    // Its next Observe reads the durable adoption and replays only retirement.
+    Ok(guest.capture(&request).is_ok_and(|reply| {
+        serde_json::from_slice::<Value>(&reply).is_ok_and(|reply| reply == expected)
+    }))
+}
+
+fn retire_guest_capture<G: CheckpointGuestPort>(
+    guest: &G,
+    dispatch: &SaveDispatch,
+    binding: &CheckpointGuestBinding,
+    cleanup: &SaveCleanup,
+    manifest: &[u8],
+) -> Result<SaveGuestCleanup, ApplicationError> {
+    let plan = guest_capture_plan(dispatch, binding)?;
+    let mut digest = String::with_capacity(64);
+    for byte in cleanup.manifest.as_bytes() {
+        write!(digest, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    for command in [
+        "checkpoint_capture_failure_observe",
+        "checkpoint_capture_failure_cleanup",
+    ] {
+        let request = serde_json::to_vec(&json!({
+            "operation": command, "version": 2, "plan": plan, "manifest_sha256": digest,
+        }))
+        .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        let response = guest.capture_failure_cleanup(&request, manifest)?;
+        if let Some(release) = verify_guest_capture_cleanup(&response, cleanup, &plan, &digest)? {
+            return Ok(release);
+        }
+    }
+    Err(ApplicationError::OutcomeUnknown)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureReleaseSource {
+    #[serde(rename = "pid")]
+    _pid: NonZeroU32,
+    #[serde(rename = "start_ticks")]
+    _start_ticks: NonZeroU64,
+    #[serde(rename = "pid_namespace")]
+    _pid_namespace: NonZeroU64,
+}
+
+fn verify_guest_capture_cleanup(
+    bytes: &[u8],
+    cleanup: &SaveCleanup,
+    plan: &Value,
+    digest: &str,
+) -> Result<Option<SaveGuestCleanup>, ApplicationError> {
+    let parse = |_| ApplicationError::OutcomeUnknown;
+    let reply: Value = serde_json::from_slice(bytes).map_err(parse)?;
+    let mut expected = json!({
+        "version": 1, "plan": plan, "operation": cleanup.intent.operation,
+        "manifest_sha256": digest, "status": "unknown", "source": null,
+    });
+    if reply == expected {
+        return Ok(None);
+    }
+    let _: CaptureReleaseSource = serde_json::from_value(reply["source"].clone()).map_err(parse)?;
+    expected["source"] = reply["source"].clone();
+    expected["status"] = "cleaned".into();
+    if reply != expected {
+        return Err(ApplicationError::OutcomeUnknown);
+    }
+    let hash = |fact| -> Result<ContentDigest, ApplicationError> {
+        let canonical = serde_json::to_vec(&(fact, cleanup, &expected)).map_err(parse)?;
+        Ok(ContentDigest::from_sha256(Sha256::digest(canonical).into()))
+    };
+    Ok(Some(SaveGuestCleanup {
+        staging_retired: hash("checkpoint-guest-staging-retired-v1")?,
+        source_continues: hash("checkpoint-guest-source-continues-v1")?,
+    }))
 }
 
 fn guest_capture_plan(
@@ -199,6 +437,11 @@ fn material_plan(
     {
         return Err(ApplicationError::Conflict);
     }
+    if binding.scope.as_str() == WHOLE_ROOT_SCOPE
+        && (receipt["workspace"] != "/" || files.len() != 2)
+    {
+        return Err(ApplicationError::OutcomeUnknown);
+    }
     let total = files
         .iter()
         .try_fold(0_u64, |sum, file| sum.checked_add(file.bytes.get()));
@@ -242,6 +485,7 @@ fn material_plan(
         logical_parent: None,
         physical_parents: Vec::new(),
         files,
+        whole_root_material: None,
     })
 }
 

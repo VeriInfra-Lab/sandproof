@@ -116,6 +116,92 @@ fn target(id: &str, port: u16) -> BranchTarget {
 }
 
 #[test]
+fn restore_branch_source_resolves_only_its_original_native_selector_and_sdk_port() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut journal, parent, context) = running(&directory.path().join("db"));
+    let key = key(&parent, "batch-a", 10);
+    let planned = [target("branch-c", 31_001), target("sibling", 31_002)];
+    journal.configure_host_branching(LIMITS).unwrap();
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &planned, NOW)
+        .unwrap();
+    let original = journal
+        .pending_host_branch_guest_plan(&parent, &context, &key, NOW)
+        .unwrap();
+    let carrier = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &planned, NOW)
+        .unwrap();
+    let (selector, route) = journal
+        .resolve_checkpoint_restore_branch(&parent, &context, NOW, &carrier, &planned[0].sandbox)
+        .unwrap();
+    assert_eq!(
+        selector,
+        access(&parent, &key, &planned[0].sandbox).selector
+    );
+    assert_eq!(route.port().nonzero(), planned[0].port);
+    assert!(route.token() == original[0].token());
+    assert!(route.token() != original[1].token());
+    let mut foreign = parent.clone();
+    foreign.session = "foreign-session".try_into().unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &foreign,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &key,
+            NOW,
+            HostBranchClose::Begin(Some(&planned[0].sandbox)),
+        )
+        .unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[1].sandbox,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn host_branch_reservation_replays_exact_private_plan_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
@@ -977,4 +1063,73 @@ fn branch_inbox_row(journal: &ControllerJournal) -> (Vec<u8>, Vec<u8>, i64) {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
+}
+
+#[test]
+fn original_save_claim_and_unload_exclude_each_other_before_any_capture_bytes() {
+    use sandproof_protocol::checkpoint::{
+        Action, Request, TargetExecution, TargetId, TargetPrecondition, host::SaveIntent,
+    };
+    use std::num::NonZeroU64;
+    for capture_first in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("db");
+        let (mut journal, parent, context) = running(&db);
+        let root = material_root(directory.path(), &mut journal);
+        let unload = unload_parent(&parent);
+        let material = material_plan(&parent);
+        let intent = SaveIntent {
+            operation: material.operation.clone(),
+            request: Request {
+                protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+                window: material.operation.window,
+                sequence: material.operation.sequence,
+                action: Action::Checkpoint {
+                    expected: TargetPrecondition {
+                        execution: TargetExecution {
+                            target: TargetId::Original {
+                                session: parent.session.clone(),
+                            },
+                            session: parent.session.clone(),
+                            incarnation: parent.incarnation,
+                            generation: material.source.generation,
+                        },
+                        version: 1,
+                    },
+                    retention_ms: None,
+                },
+            },
+            node: parent.node.clone(),
+            checkpoint: material.checkpoint.as_str().try_into().unwrap(),
+            template_revision: material.template_revision,
+            scope: material.scope,
+            storage_bytes: NonZeroU64::new(1024).unwrap(),
+            lifecycle_version: parent.accepted_version,
+            checkpoint_expires_at_ms: 360_000,
+            physical_parents: vec![],
+        };
+        if capture_first {
+            assert!(
+                journal
+                    .admit_checkpoint_capture(&root, &intent, None)
+                    .unwrap()
+            );
+            drop(journal);
+            let mut journal = fixture::open(&db);
+            assert!(journal.checkpoint_capture_started(&root, &intent).unwrap());
+            assert!(matches!(
+                journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+                Err(JournalError::Conflict)
+            ));
+        } else {
+            journal
+                .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+                .unwrap();
+            assert!(matches!(
+                journal.admit_checkpoint_capture(&root, &intent, None),
+                Err(JournalError::Conflict)
+            ));
+            assert!(!journal.checkpoint_capture_started(&root, &intent).unwrap());
+        }
+    }
 }

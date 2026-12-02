@@ -99,7 +99,7 @@ impl SharedBusinessAuthority {
                     checkpoint: request.checkpoint.clone(),
                     batch,
                 };
-                ledger.retire_closed(|original| branch_window_retired(current, original));
+                ledger.retire_closed(now_ms, |original| branch_window_retired(current, original));
                 let ports = ledger
                     .available_ports(&identity.parent, usize::from(request.count.get()))
                     .map_err(map_error)?;

@@ -412,3 +412,45 @@ fn fixture_limits() -> TransferLimits {
         write_idle_seconds: 5,
     }
 }
+
+#[cfg(unix)]
+pub(crate) struct RestoredRequest {
+    pub root: std::path::PathBuf,
+    pub identity: LifecycleAccessIdentity,
+    pub route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+    pub context: AuthenticatedCenterContext,
+}
+
+#[cfg(unix)]
+pub(crate) async fn handle_internal_restored<H: ControllerHost + Send + 'static>(
+    application: Arc<ControllerApplication<H>>,
+    gateway: Arc<Gateway>,
+    RestoredRequest {
+        root,
+        identity,
+        route,
+        context,
+    }: RestoredRequest,
+    request: Request<Body>,
+    verify: crate::facade::RestoreCarrierCheck<H>,
+) -> Response<Body> {
+    let selection = match request_kind(&request) {
+        Ok(kind) => kind,
+        Err(status) => return response(status),
+    };
+    let authorization = Arc::clone(&application);
+    handle_prepared(
+        move |permit, control| application.spawn_restored_data_relay(permit, control, verify),
+        Some(gateway),
+        request,
+        selection,
+        move |kind| {
+            authorization
+                .lifecycle_restored_data_authorization(
+                    &root, &identity, &route, &context, kind, verify,
+                )
+                .map(|(permit, token)| (permit, Some(token)))
+        },
+    )
+    .await
+}

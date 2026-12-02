@@ -319,7 +319,6 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
         "scope": "workspace",
         "template": vec![1; 32],
         "tool": vec![2; 32],
-        "runtime": "vm-runtime",
         "native_pin": "startup",
         "local_descriptor_digest": vec![9; 32],
         "max_checkpoints": 8,
@@ -332,8 +331,13 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
     });
     assert!(!check(config.clone()));
     config["native"]["hot_fanout"] = json!({
-        "template": {"descriptor_digest": vec![9; 32], "checkpoint_id": "startup", "max_branches": 1},
+        "template": {"descriptor_digest": vec![9; 32], "checkpoint_id": "startup", "max_branches": 1,
+                     "checkpoint_bootstrap": true, "checkpoint_scope": "workspace"},
         "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    assert!(check(config.clone()));
+    config["checkpoint_preparation"] = json!({
+        "root": "/private/checkpoint-materials", "stream_timeout_ms": 2000,
     });
     assert!(check(config.clone()));
     for (path, replacement) in [
@@ -346,9 +350,30 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
             json!("another-deployment"),
         ),
         ("/checkpoint_save/native_pin", json!("replaced-startup")),
+        (
+            "/checkpoint_preparation/root",
+            json!("/private/different-materials"),
+        ),
     ] {
         let mut changed = config.clone();
         *changed.pointer_mut(path).unwrap() = replacement;
         assert!(!check(changed));
     }
+    let scope = sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
+    config["checkpoint_save"]["scope"] = json!(scope);
+    config["native"]["hot_fanout"]["template"]["checkpoint_scope"] = json!(scope);
+    config["checkpoint_save"]["template"] = json!(vec![7; 32]);
+    assert!(!check(config.clone()));
+    config["checkpoint_preparation"]["material_versions"] = json!([{
+        "key": {"template_revision": "unapproved-checkpoint-r1", "template": vec![7; 32],
+                "scope": scope, "tool": vec![2; 32]},
+        "format": "whole_root_v1", "writer_runtime": vec![6; 32], "base": vec![3; 32],
+        "mount_rules": vec![4; 32], "capture_policy": vec![5; 32], "verified_readers": [],
+    }]);
+    config["checkpoint_preparation"]["readers"] = json!([{
+        "revision": "unapproved-checkpoint-r1", "descriptor": vec![7; 32], "runtime": vec![6; 32],
+    }]);
+    assert!(check(config.clone()));
+    config["checkpoint_preparation"]["readers"][0]["runtime"] = json!(vec![8; 32]);
+    assert!(!check(config));
 }

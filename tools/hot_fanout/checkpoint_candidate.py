@@ -25,6 +25,7 @@ class CandidateScopes:
                 or not (self.cgroups / "cgroup.controllers").is_file()):
             raise ValueError("private candidate scopes require canonical cgroup v2 paths")
         self.libc = ctypes.CDLL(None, use_errno=True)
+        self.limit_candidate = None
 
     def _paths(self, plan):
         return self.directory / plan.candidate_id, self.cgroups / plan.candidate_id
@@ -45,6 +46,8 @@ class CandidateScopes:
         for path in (root, upper, work):
             path.mkdir(mode=0o700)
         scope.mkdir()
+        if self.limit_candidate is not None:
+            self.limit_candidate(plan, scope)
         _mount(self.libc, "overlay", root, "overlay", options=options)
 
         def launch():
@@ -108,4 +111,8 @@ class CandidateScopes:
                 if error not in (errno.EINVAL, errno.ENOENT):
                     raise OSError(error, "unmount private checkpoint workspace")
             shutil.rmtree(slot)
+        return not scope.exists() and not slot.exists()
+
+    def absent(self, plan):
+        slot, scope = self._paths(plan)
         return not scope.exists() and not slot.exists()

@@ -18,15 +18,20 @@ use crate::{
 use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
 use sandproof_controller_service::CheckpointMaterialReaderReleased;
+use sandproof_internal::checkpoint_restore::{
+    RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt,
+};
 use sandproof_protocol::{
     ResourceId, TenantId,
     checkpoint::{
         Acceptance, Action, Checkpoint, CheckpointId, OperationView, Request, TargetId,
         TargetPrecondition,
+        host::{SaveAdoption, WholeRootSaveMaterial},
     },
     internal::NodeIdentity,
     lifecycle::{LifecycleOperation, OperationKey, RequestSequence, RequestWindowId, SessionId},
 };
+use sha2::{Digest, Sha256};
 
 impl SharedBusinessAuthority {
     /// Admit into the original Redis envelope, with a protected allocation
@@ -59,6 +64,47 @@ impl SharedBusinessAuthority {
         owner: &TenantId,
         request: &Request,
         allocation: Allocation,
+        parents: Vec<MaterialParent>,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        self.accept_checkpoint_with_allocation(owner, request, || Ok(allocation), parents, now_ms)
+    }
+
+    /// Admit a public restore using the successor of the original execution.
+    ///
+    /// # Errors
+    /// The original checkpoint authority checks the target, source and
+    /// coexistence budget. Overflow forbids a fresh successor.
+    pub fn accept_checkpoint_restore(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let Action::Restore { expected, .. } = &request.action else {
+            return Err(PortError::Invalid);
+        };
+        self.accept_checkpoint_with_allocation(
+            owner,
+            request,
+            || {
+                let mut execution = expected.execution.clone();
+                execution.generation = execution
+                    .generation
+                    .checked_add(1)
+                    .ok_or(PortError::Invalid)?;
+                Ok(Allocation::Restore { execution })
+            },
+            Vec::new(),
+            now_ms,
+        )
+    }
+
+    fn accept_checkpoint_with_allocation(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        allocation: impl FnOnce() -> Result<Allocation, PortError>,
         parents: Vec<MaterialParent>,
         now_ms: u64,
     ) -> Result<Acceptance, PortError> {
@@ -102,7 +148,7 @@ impl SharedBusinessAuthority {
             &current,
             operation.clone(),
             request,
-            allocation,
+            allocation()?,
             parents,
             now_ms,
         )?;
@@ -135,6 +181,13 @@ impl SharedBusinessAuthority {
             .checkpoints
             .as_ref()
             .and_then(|ledger| ledger.operation(&operation, now_ms))
+            .or_else(|| {
+                current
+                    .metadata
+                    .branch_batches
+                    .as_ref()?
+                    .checkpoint_close_view(&operation, now_ms)
+            })
             .ok_or(PortError::NotFound)
     }
 
@@ -203,6 +256,220 @@ impl SharedBusinessAuthority {
             Vec::new,
             crate::checkpoint::CheckpointLedger::unfinished_save_keys,
         ))
+    }
+
+    pub(crate) fn pending_restore_preparations(
+        &self,
+    ) -> Result<Vec<(OperationKey, NodeIdentity)>, PortError> {
+        Ok(self.snapshot()?.metadata.checkpoints.as_ref().map_or_else(
+            Vec::new,
+            crate::checkpoint::CheckpointLedger::pending_restore_preparations,
+        ))
+    }
+
+    /// Bind a public Close to the original branch and revoke its route in one CAS.
+    ///
+    /// # Errors
+    /// Changed replay, wrong owner, a stale execution or an unavailable original
+    /// authority cannot authorize a new Close.
+    pub fn accept_checkpoint_branch_close(
+        &self,
+        owner: &TenantId,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<Acceptance, PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                let operation = key(current, owner, request.window, request.sequence);
+                let batches = current
+                    .metadata
+                    .branch_batches
+                    .as_ref()
+                    .ok_or(DecisionError::NotFound)?;
+                let checkpoints = current
+                    .metadata
+                    .checkpoints
+                    .as_ref()
+                    .ok_or(DecisionError::NotFound)?;
+                if batches.replay_checkpoint_close(&operation, request, now_ms)? {
+                    return Ok((current.clone(), Acceptance { operation }));
+                }
+                if current.center.has_lifecycle_key(&operation)
+                    || current.metadata.has_training_key(&operation)
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                if request.protocol_version != sandproof_protocol::checkpoint::PROTOCOL_VERSION {
+                    return Err(DecisionError::Invalid.into());
+                }
+                let Action::Close { expected } = &request.action else {
+                    return Err(DecisionError::Invalid.into());
+                };
+                let TargetId::Branch { branch } = &expected.execution.target else {
+                    return Err(DecisionError::Invalid.into());
+                };
+                let batch = batches
+                    .find_branch(owner, branch)
+                    .ok_or(DecisionError::NotFound)?;
+                if current.center.public_request_window(owner)? != Some(request.window) {
+                    return Err(DecisionError::Stale.into());
+                }
+                let (_, identity, _) = batch.recorded_plan();
+                if identity.parent != expected.execution.session
+                    || identity.incarnation != expected.execution.incarnation
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let (_, template, _) =
+                    live_target(current, owner, expected, now_ms).map_err(to_authority)?;
+                if !checkpoints.supports_template(&template)
+                    || checkpoints
+                        .route_fences()
+                        .iter()
+                        .any(|(tenant, execution)| {
+                            tenant == owner && execution == &expected.execution
+                        })
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let expires_at_ms = now_ms
+                    .checked_add(checkpoints.limits().result_retention_ms)
+                    .ok_or(DecisionError::Invalid)?;
+                let mut next = current.clone();
+                next.metadata
+                    .branch_batches
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_branch_mut(owner, branch))
+                    .ok_or(DecisionError::NotFound)?
+                    .close_checkpoint_branch(&operation, branch, expected, expires_at_ms)
+                    .map_err(super::branching::map_error)?;
+                Ok((next, Acceptance { operation }))
+            })
+            .map_err(authority_error)
+    }
+
+    /// # Errors
+    /// An unavailable authority or changed original target grants no activation.
+    pub fn checkpoint_restore_activation_dispatch(
+        &self,
+        host: &NodeIdentity,
+        key: &OperationKey,
+        now_ms: u64,
+    ) -> Result<
+        (
+            sandproof_protocol::checkpoint::restore::RestoreActivationPermit,
+            sandproof_protocol::checkpoint::restore::RestorePoll,
+        ),
+        PortError,
+    > {
+        use sandproof_controller_service::application::branching::BranchRelayPort;
+        use sandproof_protocol::checkpoint::restore::{RestoreActivationPermit, RestorePoll};
+
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .ok_or(PortError::NotFound)?;
+        let row = ledger.find(key).ok_or(PortError::NotFound)?;
+        if &row.plan().host != host
+            || row.recovery_selection() != Some(RecoverySelection::UseReplacement)
+        {
+            return Err(PortError::Conflict);
+        }
+        if let Some(permit) = row.activation_permit() {
+            return Ok((permit.clone(), RestorePoll::Observe));
+        }
+        let crate::checkpoint::WorkPosition::Selected { candidates } = row.work().position else {
+            return Err(PortError::Conflict);
+        };
+        let [candidate] = candidates.as_slice() else {
+            return Err(PortError::Conflict);
+        };
+        require_current_restore_target(&current, row.plan(), now_ms)?;
+        let dispatch = crate::checkpoint::restore_dispatch_in(&current.center, row.plan())?;
+        let session = &dispatch.candidate.session;
+        let port = (BranchRelayPort::FIRST..=BranchRelayPort::LAST)
+            .filter_map(BranchRelayPort::new)
+            .find(|port| {
+                !ledger.holds_branch_port(session, port.nonzero())
+                    && !current
+                        .metadata
+                        .branch_batches
+                        .as_ref()
+                        .is_some_and(|batches| batches.holds_port(session, port.get()))
+            })
+            .ok_or(PortError::QuotaExceeded)?
+            .nonzero();
+        let permit = RestoreActivationPermit {
+            dispatch,
+            prepared: candidate.prepared,
+            port,
+        };
+        authority
+            .decide(|confirmed| {
+                let mut next = confirmed.clone();
+                next.metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(key))
+                    .ok_or(DecisionError::NotFound)?
+                    .claim_restore_activation(&permit)?;
+                Ok((next, (permit, RestorePoll::Start)))
+            })
+            .map_err(authority_error)
+    }
+
+    /// # Errors
+    /// Only the original host's exact activation, live listener and old credential denial can publish.
+    pub fn publish_checkpoint_restore_activation(
+        &self,
+        host: &NodeIdentity,
+        receipt: &sandproof_protocol::checkpoint::restore::RestoreActivationReceipt,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .ok_or(PortError::NotFound)?;
+        let key = &receipt.permit.dispatch.operation;
+        let row = ledger.find(key).ok_or(PortError::NotFound)?;
+        if &row.plan().host != host
+            || !row
+                .activation_permit()
+                .is_some_and(|permit| receipt.matches(permit))
+        {
+            return Err(PortError::Conflict);
+        }
+        if let Some(original) = row.published_restore_activation() {
+            return if original == receipt {
+                Ok(())
+            } else {
+                Err(PortError::Conflict)
+            };
+        }
+        require_current_restore_target(&current, row.plan(), now_ms)?;
+        let expires = now_ms
+            .checked_add(ledger.limits().result_retention_ms)
+            .ok_or(PortError::Invalid)?;
+        authority
+            .decide(|confirmed| {
+                let mut next = confirmed.clone();
+                next.metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(key))
+                    .ok_or(DecisionError::NotFound)?
+                    .publish_restore_activation(receipt, expires)?;
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
     }
 
     /// Commit the logical reader cutoff and original public result together.
@@ -307,6 +574,9 @@ impl SharedBusinessAuthority {
                     .ok_or(DecisionError::NotFound)?;
                 if save_only && !matches!(record.plan().allocation, Allocation::Save { .. }) {
                     return Err(DecisionError::Invalid.into());
+                }
+                if !record.can_claim() {
+                    return Err(DecisionError::Conflict.into());
                 }
                 match (&record.plan().historical, now_ms) {
                     (Some(_), Some(now_ms)) => {
@@ -458,6 +728,40 @@ impl SharedBusinessAuthority {
         self.change_checkpoints(|ledger| ledger.begin_retirement(owner, checkpoint, now_ms))
     }
 
+    /// Bounded discovery by the original Save key, including a previously
+    /// committed permit whose host retirement has yet to be confirmed.
+    ///
+    /// # Errors
+    /// An unconfirmed authority view cannot enumerate retirement work.
+    pub fn pending_checkpoint_material_retirements(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<OperationKey>, PortError> {
+        let current = self.snapshot()?;
+        Ok(current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.pending_retirements(now_ms)))
+    }
+
+    /// Persist or resume the retirement permit under the discovered Save key.
+    ///
+    /// # Errors
+    /// A missing original Save, an open cutoff or an outstanding reference
+    /// cannot dispatch retirement.
+    pub fn drive_checkpoint_material_retirement_for_save(
+        &self,
+        saving_operation: &OperationKey,
+        now_ms: u64,
+        host: &impl CheckpointRetirementHost,
+    ) -> Result<MaterialRetirementProgress, PortError> {
+        self.change_checkpoints(|ledger| {
+            ledger.begin_retirement_for_save(saving_operation, now_ms)
+        })?;
+        self.reconcile_checkpoint_material_retirement(saving_operation, host)
+    }
+
     /// # Errors
     /// Only exact committed host retirement of the original permit releases the
     /// physical storage charge and that checkpoint's edges to its parents.
@@ -574,6 +878,110 @@ impl SharedBusinessAuthority {
         row.recovery_selection().ok_or(PortError::Invalid)
     }
 
+    pub(crate) fn checkpoint_restore_keep_source_call(
+        &self,
+        host: &NodeIdentity,
+        plan: &CheckpointPlan,
+        refusal: sandproof_protocol::lifecycle::ContentDigest,
+        now_ms: u64,
+    ) -> Result<RestorePhaseCall, PortError> {
+        let current = self.snapshot()?;
+        let record = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(&plan.operation))
+            .ok_or(PortError::NotFound)?;
+        if record.plan() != plan
+            || &plan.host != host
+            || record.recovery_selection() != Some(RecoverySelection::KeepSource)
+            || record.work().position
+                != (crate::checkpoint::WorkPosition::CleaningUp { evidence: refusal })
+        {
+            return Err(PortError::Conflict);
+        }
+        require_current_restore_target(&current, plan, now_ms)?;
+        Ok(RestorePhaseCall {
+            dispatch: crate::checkpoint::restore_dispatch_in(&current.center, plan)?,
+            action: RestorePhaseAction::KeepSource { refusal },
+        })
+    }
+
+    /// Publish failure and release only the original C fence, after the host
+    /// proves B clean, C live and its authenticated listener reopened, and the
+    /// original host reader durably closed.
+    ///
+    /// # Errors
+    /// A different choice, source, host, lease or receipt leaves the fence.
+    pub fn confirm_checkpoint_restore_keep_source(
+        &self,
+        host: &NodeIdentity,
+        call: &RestorePhaseCall,
+        receipt: &RestorePhaseReceipt,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let RestorePhaseAction::KeepSource { refusal } = call.action else {
+            return Err(PortError::Invalid);
+        };
+        if &call.dispatch.carrier.node != host || !call.accepts(receipt) {
+            return Err(PortError::Conflict);
+        }
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .ok_or(PortError::NotFound)?;
+        let record = ledger
+            .find(&call.dispatch.operation)
+            .ok_or(PortError::NotFound)?;
+        let plan = record.plan();
+        if &plan.host != host
+            || crate::checkpoint::restore_dispatch_in(&current.center, plan)? != call.dispatch
+            || record.recovery_selection() != Some(RecoverySelection::KeepSource)
+        {
+            return Err(PortError::Conflict);
+        }
+        let facts = serde_json::to_vec(receipt).map_err(|_| PortError::Invalid)?;
+        let receipt = CheckpointReceipt {
+            plan: plan.clone(),
+            disposition: HostDisposition::Cleaned {
+                reason: sandproof_protocol::checkpoint::Failure::RestoreFailed,
+                evidence: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                    Sha256::digest(facts).into(),
+                ),
+            },
+        };
+        if record
+            .is_duplicate(&receipt)
+            .map_err(|error| authority_error(error.into()))?
+        {
+            return Ok(());
+        }
+        if record.work().position
+            != (crate::checkpoint::WorkPosition::CleaningUp { evidence: refusal })
+        {
+            return Err(PortError::Conflict);
+        }
+        require_current_restore_target(&current, plan, now_ms)?;
+        let expires = now_ms
+            .checked_add(ledger.limits().result_retention_ms)
+            .ok_or(PortError::Invalid)?;
+        authority
+            .decide(|confirmed| {
+                let mut next = confirmed.clone();
+                next.metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(&call.dispatch.operation))
+                    .ok_or(DecisionError::NotFound)?
+                    .observe(&receipt, expires);
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
+    }
+
     /// Supply a committed host observation from the protected host adapter.
     ///
     /// # Errors
@@ -585,7 +993,56 @@ impl SharedBusinessAuthority {
         receipt: &CheckpointReceipt,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        if authenticated_host != &receipt.plan.host {
+        self.observe_checkpoint_operation_with_material(authenticated_host, receipt, None, now_ms)
+    }
+
+    /// Confirm an exact registered Save outcome, including actual material provenance.
+    ///
+    /// # Errors
+    /// A changed intent, host, material version or evidence conflicts with the original claim.
+    pub fn observe_checkpoint_save_adoption(
+        &self,
+        authenticated_host: &NodeIdentity,
+        plan: CheckpointPlan,
+        adoption: SaveAdoption,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let original = crate::checkpoint_dispatch::save_intent(&plan)?;
+        if adoption.intent != original || adoption.physical_parents != plan.physical_parents {
+            return Err(PortError::Conflict);
+        }
+        self.observe_checkpoint_operation_with_material(
+            authenticated_host,
+            &CheckpointReceipt {
+                plan,
+                disposition: HostDisposition::Adopted {
+                    manifest: adoption.manifest,
+                    adoption: adoption.adoption,
+                    reserved_bytes: adoption.reserved_bytes.get(),
+                    physical_parents: adoption.physical_parents,
+                },
+            },
+            adoption.whole_root_material,
+            now_ms,
+        )
+    }
+
+    fn observe_checkpoint_operation_with_material(
+        &self,
+        authenticated_host: &NodeIdentity,
+        receipt: &CheckpointReceipt,
+        whole_root: Option<WholeRootSaveMaterial>,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        if authenticated_host != &receipt.plan.host
+            || matches!(
+                receipt.disposition,
+                HostDisposition::Cleaned {
+                    reason: sandproof_protocol::checkpoint::Failure::RestoreFailed,
+                    ..
+                }
+            )
+        {
             return Err(PortError::Conflict);
         }
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
@@ -601,6 +1058,11 @@ impl SharedBusinessAuthority {
         if record.plan().historical.is_some() {
             return Err(PortError::Conflict);
         }
+        if matches!(receipt.disposition, HostDisposition::Adopted { .. })
+            && !record.accepts_save_material(whole_root)
+        {
+            return Err(PortError::Conflict);
+        }
         if record
             .is_duplicate(receipt)
             .map_err(|error| authority_error(error.into()))?
@@ -612,7 +1074,6 @@ impl SharedBusinessAuthority {
             HostDisposition::Prepared { .. }
                 | HostDisposition::Activated { .. }
                 | HostDisposition::ForkRouted { .. }
-                | HostDisposition::Adopted { .. }
         ) {
             if let Some(expected) = target(&receipt.plan.request.action) {
                 let (host, _, version) =
@@ -624,26 +1085,73 @@ impl SharedBusinessAuthority {
             if let Allocation::Fork { placement } = &receipt.plan.allocation {
                 require_fork_carrier(&current, &receipt.plan, placement, now_ms)?;
             }
-            if receipt
+        }
+        // A Save adoption proves already copied, immutable host bytes. Its
+        // exact claimed receipt can arrive after the original VM has ended.
+        // That evidence grants no new capture, execution, or route permission.
+        if matches!(receipt.disposition, HostDisposition::Adopted { .. })
+            && receipt
                 .plan
                 .checkpoint_expires_at_ms
                 .is_some_and(|deadline| now_ms >= deadline)
-            {
-                return Err(PortError::Conflict);
-            }
+        {
+            return Err(PortError::Conflict);
         }
         let result_expires_at_ms = now_ms
-            .checked_add(ledger.config().0.result_retention_ms)
+            .checked_add(ledger.limits().result_retention_ms)
             .ok_or(PortError::Invalid)?;
         authority
             .decide(|confirmed| {
                 let mut next = confirmed.clone();
-                next.metadata
+                let record = next
+                    .metadata
                     .checkpoints
                     .as_mut()
                     .and_then(|ledger| ledger.find_mut(&receipt.plan.operation))
-                    .ok_or(DecisionError::NotFound)?
-                    .observe(receipt, result_expires_at_ms);
+                    .ok_or(DecisionError::NotFound)?;
+                record.observe(receipt, result_expires_at_ms);
+                if let Some(material) = whole_root {
+                    record.observe_save_material(material);
+                }
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
+    }
+
+    /// Preserve the host cleanup stage before accepting independently confirmed guest closure.
+    ///
+    /// # Errors
+    /// Unknown commits and foreign or conflicting receipts confer no final decision.
+    pub fn observe_checkpoint_save_cleanup(
+        &self,
+        host: &NodeIdentity,
+        receipt: &sandproof_protocol::checkpoint::host::SaveCleanup,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .ok_or(PortError::NotFound)?;
+        let key = &receipt.intent.operation;
+        let record = ledger.find(key).ok_or(PortError::NotFound)?;
+        let Some(replacement) = record
+            .with_save_cleanup(host, receipt, now_ms, ledger.limits().result_retention_ms)
+            .map_err(|error| authority_error(error.into()))?
+        else {
+            return Ok(());
+        };
+        authority
+            .decide(|confirmed| {
+                let mut next = confirmed.clone();
+                *next
+                    .metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(key))
+                    .ok_or(DecisionError::NotFound)? = replacement;
                 Ok((next, ()))
             })
             .map_err(authority_error)
@@ -715,9 +1223,11 @@ fn build_plan(
         .transpose()?;
     let captured = source(&request.action)
         .map(|id| {
-            ledger
+            let captured = ledger
                 .checkpoint(owner, id, now_ms)
-                .ok_or(PortError::NotFound)
+                .ok_or(PortError::NotFound)?;
+            require_checkpoint_source_template(current, owner, &captured.0)?;
+            Ok::<_, PortError>(captured)
         })
         .transpose()?;
     let (host, template_revision) = match (&target_live, &captured) {
@@ -745,11 +1255,9 @@ fn build_plan(
         return Err(PortError::NotFound);
     }
     let checkpoint_expires_at_ms = if let Action::Checkpoint { retention_ms, .. } = request.action {
-        let limits = ledger.config().0;
-        let duration = retention_ms.map_or(limits.default_retention_ms, std::num::NonZeroU64::get);
-        if duration > limits.max_retention_ms {
-            return Err(PortError::Invalid);
-        }
+        let duration = ledger
+            .material_retention(owner, retention_ms)
+            .ok_or(PortError::Invalid)?;
         Some(now_ms.checked_add(duration).ok_or(PortError::Invalid)?)
     } else {
         None
@@ -785,6 +1293,38 @@ fn build_plan(
         check_fork_admission(current, &plan, placement, expected, now_ms)?;
     }
     Ok(plan)
+}
+
+fn require_checkpoint_source_template(
+    current: &Envelope,
+    owner: &TenantId,
+    saved: &Checkpoint,
+) -> Result<(), PortError> {
+    // A cold reader can outlive the original session. Resolve the immutable
+    // revision retained in B without consulting the deployment's current alias.
+    let Some(source) = current
+        .center
+        .lifecycle_session(owner, &saved.captured.session)
+    else {
+        return current
+            .metadata
+            .projection_templates()?
+            .into_iter()
+            .any(|template| template.revision() == &saved.template_revision)
+            .then_some(())
+            .ok_or(PortError::NotFound);
+    };
+    let original = source.operations().first().ok_or(PortError::Conflict)?;
+    let LifecycleOperation::Create { create, .. } = &original.intent().request.operation else {
+        return Err(PortError::Conflict);
+    };
+    if create.template_revision != saved.template_revision {
+        return Err(PortError::Conflict);
+    }
+    current
+        .metadata
+        .artifact_binding(&create.template_revision, &create.template_digest)?;
+    Ok(())
 }
 
 fn check_fork_admission(
@@ -866,6 +1406,27 @@ pub(super) fn require_fork_carrier(
     Ok(())
 }
 
+fn require_current_restore_target(
+    current: &Envelope,
+    plan: &CheckpointPlan,
+    now_ms: u64,
+) -> Result<(), PortError> {
+    let Action::Restore { expected, .. } = &plan.request.action else {
+        return Err(PortError::Invalid);
+    };
+    let (node, revision, version) = live_target(current, &plan.operation.owner, expected, now_ms)?;
+    if node != plan.host
+        || revision != plan.template_revision
+        || Some(version) != plan.lifecycle_version
+    {
+        return Err(PortError::Conflict);
+    }
+    if !current.center.node_is_reachable(&node, now_ms) {
+        return Err(PortError::Busy);
+    }
+    Ok(())
+}
+
 fn live_target(
     current: &Envelope,
     owner: &TenantId,
@@ -922,6 +1483,9 @@ fn live_target(
     let LifecycleOperation::Create { create, .. } = &first.intent().request.operation else {
         return Err(PortError::Conflict);
     };
+    current
+        .metadata
+        .artifact_binding(&create.template_revision, &create.template_digest)?;
     let version = record.current_version().ok_or(PortError::Conflict)?;
     if version.checked_add(execution.generation.get() - 1) != Some(expected.version) {
         return Err(PortError::Conflict);

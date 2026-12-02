@@ -7,7 +7,7 @@ use crate::{
 };
 use sandproof_protocol::checkpoint::{
     Action, TargetId,
-    host::{MaterialKind, MaterialParent, SaveAdoption, SaveIntent},
+    host::{MaterialKind, MaterialParent, SaveAdoption, SaveIntent, WHOLE_ROOT_SCOPE},
 };
 use std::{io::Read, path::Path};
 
@@ -65,7 +65,7 @@ impl ControllerJournal {
     }
 }
 
-fn verify_save_plan(
+pub(super) fn verify_save_plan(
     intent: &SaveIntent,
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<(), JournalError> {
@@ -105,7 +105,7 @@ fn verify_save_plan(
     Ok(())
 }
 
-fn physical_parents(
+pub(super) fn physical_parents(
     plan: &HostCheckpointMaterialPlan,
 ) -> Result<Vec<MaterialParent>, JournalError> {
     plan.physical_parents
@@ -151,12 +151,16 @@ impl HostCheckpointAdoption {
         if reserved_bytes > intent.storage_bytes {
             return Err(JournalError::InvalidHostEvidence);
         }
+        if intent.scope.as_str() == WHOLE_ROOT_SCOPE && plan.whole_root_material.is_none() {
+            return Err(JournalError::InvalidHostEvidence);
+        }
         Ok(SaveAdoption {
             intent: intent.clone(),
             manifest: self.manifest_sha256,
             adoption: self.digest()?,
             reserved_bytes,
             physical_parents: physical_parents(plan)?,
+            whole_root_material: plan.whole_root_material,
         })
     }
 }

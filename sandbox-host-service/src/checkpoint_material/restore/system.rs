@@ -1,25 +1,24 @@
-use super::{
-    ApplicationError, ControllerHost, HostLifecycle, RestoreGuestIdentity, RestoreGuestPlan,
-    RestoreGuestTransport,
-};
+use super::{RestoreGuestIdentity, RestoreGuestPlan, RestoreGuestTransport};
+use crate::{ApplicationError, ControllerHost, HostLifecycle};
 use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, JournalError,
     application::{
-        CheckpointPreparation, CheckpointPreparationIo, CheckpointPreparationStatus,
-        HostBranchParent,
+        CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationIo,
+        CheckpointPreparationStatus, CheckpointRestoreIngress, HostBranchParent,
+        RestoreSdkAssignment, branching::BranchRelayPort,
     },
     capture::SourceProcessIdentity,
 };
 use sandproof_node::branch_recovery::{RecoveryAction, RecoveryProgress};
 use sandproof_protocol::{
     checkpoint::{
-        Action,
+        Action, TargetId,
         restore::{RestoreDispatch, RestorePreparationReceipt, RestorePreparationStatus},
     },
     lifecycle::{AuthenticatedCenterContext, ContentDigest},
 };
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::{ops::ControlFlow, path::PathBuf};
 
 /// A single original Redis restore projected into the host's preparation claim.
 #[derive(Clone)]
@@ -75,6 +74,11 @@ impl RegisteredRestorePlan {
             guest,
             dispatch: original.clone(),
             preparation: CheckpointPreparation {
+                domain: CheckpointPreparationDomain::Restore,
+                restore_branch: match &expected.execution.target {
+                    TargetId::Original { .. } => None,
+                    TargetId::Branch { branch } => Some(branch.clone()),
+                },
                 reader,
                 original_prepare: original.original_prepare,
                 runtime_id: runtime,
@@ -114,6 +118,12 @@ impl RegisteredRestorePlan {
                 }
                 _ => Err(JournalError::InvalidHostEvidence),
             },
+            CheckpointPreparationStatus::RestoreRefused(evidence) => {
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: self.dispatch.clone(),
+                    status: RestorePreparationStatus::CleaningUp { evidence },
+                }))
+            }
             CheckpointPreparationStatus::Absent | CheckpointPreparationStatus::Unknown(_) => {
                 Ok(None)
             }
@@ -140,28 +150,55 @@ impl RegisteredRestorePlan {
         generation: u64,
         io: CheckpointPreparationIo<'_>,
         guest: &mut impl RestoreGuestTransport,
-    ) -> Result<Vec<Option<ContentDigest>>, JournalError> {
+    ) -> Result<ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>, JournalError> {
         self.guest
             .require(progress, RecoveryAction::PrepareCandidate)?;
         if generation != self.preparation.runtime_generation.get() {
             return Err(JournalError::Conflict);
         }
-        let fact = match io {
-            CheckpointPreparationIo::Prepare(materials) => {
-                self.guest.prepare_from_materials(materials, guest)?
+        let (imported, prior, permit) = match io {
+            CheckpointPreparationIo::Prepare(materials, permit) => {
+                self.guest.import_materials(materials, guest)?;
+                (true, None, permit)
             }
-            CheckpointPreparationIo::Observe([prior]) => {
-                let fact = self.guest.observe(progress, guest)?;
-                if let (Some(expected), Some(actual)) = (prior, &fact)
-                    && *expected != actual.prepared
-                {
-                    return Err(JournalError::ConflictingReceipt);
-                }
-                fact
+            CheckpointPreparationIo::Observe([prior], permit) => {
+                let imported = if prior.is_none() {
+                    guest
+                        .exchange(&self.guest.request("checkpoint_material_observe")?)
+                        .and_then(|response| {
+                            super::verify_guest_import(&response, &self.guest.wire)
+                        })
+                        .is_ok()
+                } else {
+                    false
+                };
+                (imported, *prior, permit)
             }
-            CheckpointPreparationIo::Observe(_) => return Err(JournalError::InvalidHostEvidence),
+            CheckpointPreparationIo::Observe(_, _) => {
+                return Err(JournalError::InvalidHostEvidence);
+            }
         };
-        Ok(vec![fact.map(|fact| fact.prepared)])
+        let operation = if imported && permit(0, &self.preparation.candidate_plans[0])? {
+            "checkpoint_prepare"
+        } else {
+            "checkpoint_observe"
+        };
+        let observation = self
+            .guest
+            .preparation_observation(&guest.exchange(&self.guest.request(operation)?)?)?;
+        let fact = match observation {
+            ControlFlow::Continue(fact) => fact,
+            ControlFlow::Break(refusal) if prior.is_none() => {
+                return Ok(ControlFlow::Break(refusal));
+            }
+            ControlFlow::Break(_) => return Err(JournalError::ConflictingReceipt),
+        };
+        if let (Some(expected), Some(actual)) = (prior, &fact)
+            && expected != actual.prepared
+        {
+            return Err(JournalError::ConflictingReceipt);
+        }
+        Ok(ControlFlow::Continue(vec![fact.map(|fact| fact.prepared)]))
     }
 }
 
@@ -176,14 +213,28 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         context: AuthenticatedCenterContext,
         root: PathBuf,
         plan: CheckpointPreparation,
+        ingress: CheckpointRestoreIngress<B>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>
         + Send
         + 'static,
-        apply: impl FnOnce(&B, CheckpointPreparationStatus) -> Result<T, JournalError> + Send + 'static,
+        apply: impl FnOnce(
+            &B,
+            CheckpointPreparationStatus,
+            Option<&RestoreSdkAssignment>,
+            Option<BranchRelayPort>,
+            bool,
+        ) -> Result<
+            (
+                T,
+                Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
+            ),
+            JournalError,
+        > + Send
+        + 'static,
     ) -> Result<T, ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {
-            app.with_checkpoint_restore_control(&context, &root, &plan, connect, apply)
+            app.with_checkpoint_restore_control(&context, &root, &plan, ingress, connect, apply)
         })
         .await
     }

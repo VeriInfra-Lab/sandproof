@@ -25,20 +25,30 @@ pub(super) enum Call {
     RenewalConfirm,
     BranchControl,
     SaveCheckpoint,
+    RestoreCheckpointPhase,
+    RestoreCheckpoint,
+    ActivateRestore,
     HistoricalPrepare,
+    CheckpointRetirement,
     CheckpointPreparation,
 }
 
 impl Call {
     const fn body_limit(self) -> usize {
         match self {
+            Self::RestoreCheckpointPhase | Self::RestoreCheckpoint | Self::ActivateRestore => {
+                crate::checkpoint_restore::BODY_BYTES
+            }
             Self::SaveCheckpoint => sandproof_protocol::checkpoint::host::SAVE_BODY_BYTES,
             Self::HistoricalPrepare => HISTORICAL_PREPARE_BYTES,
             Self::BranchControl => BRANCH_CONTROL_BODY_BYTES,
+            Self::CheckpointRetirement => crate::checkpoint_retirement::BODY_BYTES,
             Self::CheckpointPreparation => PREPARATION_BODY_BYTES,
             Self::Validation => crate::template::VALIDATION_REQUEST_BODY_BYTES,
             Self::RenewalConfirm => sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_BODY_BYTES,
-            Self::Confirm | Self::Close => sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES,
+            Self::Confirm | Self::Close => {
+                sandproof_protocol::lifecycle::TERMINAL_RESULT_BODY_BYTES
+            }
             _ => REQUEST_BODY_BYTES,
         }
     }
@@ -67,6 +77,15 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Ok(body) => body,
         Err(status) => return response(status, Bytes::new()),
     };
+    if matches!(call, Call::RestoreCheckpointPhase) {
+        return checkpoint_restore_phase(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::RestoreCheckpoint) {
+        return checkpoint_restore(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::ActivateRestore) {
+        return activate_restore(&body.to_bytes(), context, handler).await;
+    }
     if matches!(call, Call::SaveCheckpoint) {
         return checkpoint_command(&body.to_bytes(), context, handler).await;
     }
@@ -75,6 +94,9 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     if matches!(call, Call::BranchControl) {
         return branch_command(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::CheckpointRetirement) {
+        return checkpoint_retirement(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::CheckpointPreparation) {
         return checkpoint_preparation(&body.to_bytes(), context, handler).await;
@@ -178,6 +200,110 @@ async fn historical_prepare<H: LifecycleReceiver>(
     }
     match handler.historical_prepare(command.clone(), context).await {
         Ok(reply) if reply.matches(&command) => json_response(&reply, HISTORICAL_PREPARE_BYTES),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_restore_phase<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::checkpoint_restore::{BODY_BYTES, RestorePhaseCall};
+    let Ok(call) = serde_json::from_slice::<RestorePhaseCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler
+        .checkpoint_restore_phase(call.clone(), context)
+        .await
+    {
+        Ok(reply) if reply.as_ref().is_none_or(|value| call.accepts(value)) => {
+            json_response(&reply, BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_restore<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::checkpoint_restore::{BODY_BYTES, RestorePreparationCall};
+    let Ok(call) = serde_json::from_slice::<RestorePreparationCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.checkpoint_restore(call.clone(), context).await {
+        Ok(reply) if reply.as_ref().is_none_or(|value| call.accepts(value)) => {
+            json_response(&reply, BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn activate_restore<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::checkpoint_restore::{BODY_BYTES, RestoreActivationCall};
+    let Ok(call) = serde_json::from_slice::<RestoreActivationCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.matches_node(context.expected_node())
+        || call.permit.dispatch.carrier.validate(&context).is_err()
+    {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler
+        .checkpoint_restore_activation(call.clone(), context)
+        .await
+    {
+        Ok(reply) if reply.as_ref().is_none_or(|value| call.accepts(value)) => {
+            json_response(&reply, BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        _ => response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new()),
+    }
+}
+
+async fn checkpoint_retirement<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::checkpoint_retirement::{BODY_BYTES, CheckpointMaterialRetirement};
+    let Ok(permit) = serde_json::from_slice::<CheckpointMaterialRetirement>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if &permit.host != context.expected_node()
+        || permit.saving_operation.deployment != permit.host.deployment_id
+    {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.checkpoint_retirement(permit.clone(), context).await {
+        Ok(receipt)
+            if receipt
+                .as_ref()
+                .is_none_or(|value| value.retirement == permit) =>
+        {
+            json_response(&receipt, BODY_BYTES)
+        }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
@@ -356,12 +482,8 @@ async fn checkpoint_command<H: LifecycleReceiver>(
         return response(StatusCode::CONFLICT, Bytes::new());
     }
     let intent = call.dispatch.intent.clone();
-    match handler.checkpoint_save(call, context).await {
-        Ok(reply)
-            if reply
-                .as_ref()
-                .is_none_or(|r| r.intent == intent && r.reserved_bytes <= intent.storage_bytes) =>
-        {
+    match handler.checkpoint_save_outcome(call, context).await {
+        Ok(reply) if reply.as_ref().is_none_or(|r| r.matches(&intent)) => {
             json_response(&reply, SAVE_BODY_BYTES)
         }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),

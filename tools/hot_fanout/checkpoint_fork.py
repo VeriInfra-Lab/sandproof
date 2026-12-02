@@ -9,15 +9,16 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import threading
 import time
 
 from .checkpoint import Plan, VERSION
-from .checkpoint_linux import Process, _pids
-from .checkpoint_restore import LinuxRestoreEffects, _process
+from .checkpoint_linux import Process, _pids, _wait, _workspace_matches
+from .checkpoint_restore import LinuxRestoreEffects, _process, _signal_exact
 from .control import identifier, private_directory, sync_directory
-from .linux import ENVD_SHA256, _owns_tcp_listener, _root, _spawn_member, _status, _wait_exit, pin_envd
+from .linux import _root, _spawn_member, _status, _wait_exit, _write_control, pin_envd
 
 # Same isolated SDK 0.9.0 bytes recorded in the workspace guest asset lock.
 WORKSPACE_ENVD_SHA256 = "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab"
@@ -106,12 +107,50 @@ def _binary_digest(value):
     return list(hashlib.sha256(blob).digest())
 
 
+def _port_rows(pid, port):
+    found = []
+    for table in ("tcp", "tcp6"):
+        path = Path(f"/proc/{pid}/net/{table}")
+        try:
+            rows = path.read_text().splitlines()[1:]
+        except FileNotFoundError:
+            if table == "tcp6":
+                continue
+            raise
+        for row in rows:
+            fields = row.split()
+            if fields[1].endswith(f":{port:04X}"):
+                found.append(fields)
+    return found
+
+
+def _idle_port(pid, port):
+    return all(row[4] == "00000000:00000000" and
+               (row[3] == "0A" or row[3] == "06" and row[9] == "0")
+               for row in _port_rows(pid, port))
+
+
+def _owns_port(process, port):
+    listeners = {f"socket:[{row[9]}]" for row in _port_rows(process.pid, port) if row[3] == "0A"}
+    held = set()
+    for entry in Path(f"/proc/{process.pid}/fd").iterdir():
+        try:
+            held.add(os.readlink(entry))
+        except FileNotFoundError:
+            continue
+    return bool(listeners) and listeners <= held and process.current()
+
+
+def _frozen(scope):
+    return dict(line.split() for line in (scope / "cgroup.events").read_text().splitlines()).get("frozen") == "1"
+
+
 class BranchListeners:
     def __init__(self, checkpoint, native, data, workspace_envd=None):
         self.checkpoint = checkpoint
         self.native = native
         self.envd = native.envd if workspace_envd is None else Path(workspace_envd)
-        self.envd_sha256 = ENVD_SHA256 if workspace_envd is None else WORKSPACE_ENVD_SHA256
+        self.envd_sha256 = native.envd_sha256 if workspace_envd is None else WORKSPACE_ENVD_SHA256
         self.data = Path(data)
         self.effects = LinuxRestoreEffects(None, checkpoint.candidate_lookup)
         private_directory(self.data)
@@ -144,6 +183,8 @@ class BranchListeners:
             (slot / directory).mkdir(mode=0o700)
         native = self.native
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            # The old relay can leave TIME_WAIT sockets after exact shutdown.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind(("0.0.0.0", port))
             listener.listen(16)
             relay = _spawn_member(candidate.scope, lambda: _relay(listener, netns, port))
@@ -164,7 +205,7 @@ class BranchListeners:
                       workspace=candidate.merged)
                 os.execve(envd, ["envd", "-isnotfc", "-no-cgroups", "-port", str(port)], ENV)
 
-            _spawn_member(candidate.scope, launch)
+            launcher = _spawn_member(candidate.scope, launch)
             if not select.select([read], [], [], 2)[0]:
                 raise TimeoutError("branch envd launch unconfirmed")
             envd_pid = int(os.read(read, 32))
@@ -173,6 +214,7 @@ class BranchListeners:
             os.close(write)
             os.close(envd)
         binding = {"envd": asdict(Process.read(envd_pid)), "relay": asdict(Process.read(relay)),
+                   "launcher": asdict(Process.read(launcher)),
                    "image": [pinned_image.st_dev, pinned_image.st_ino]}
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -193,6 +235,7 @@ class BranchListeners:
         self.effects.candidate_signal(plan, receipt)
         while time.monotonic() < deadline + 1:
             if self.ready(plan, receipt, port, token, binding, states={"R", "S"}):
+                binding["members"] = [asdict(Process.read(pid)) for pid in sorted(_pids(candidate.scope))]
                 return binding
             time.sleep(0.02)
         raise TimeoutError("historical process did not resume")
@@ -209,16 +252,99 @@ class BranchListeners:
         work = (process / "root/work").stat()
         return ([image.st_dev, image.st_ino] == binding["image"]
                 and os.path.samestat(work, candidate.merged.stat())
-                and _owns_tcp_listener(candidate.scope, port))
+                and _owns_port(envd, port) and _owns_port(relay, port))
 
     def ready(self, plan, receipt, port, token, binding, *, states=None):
         candidate = self.checkpoint.candidate_lookup(plan)
         if candidate is None:
             return False
-        if states is not None and self.effects.candidate_state(plan, receipt) not in states:
+        if self.effects.candidate_state(plan, receipt) not in ({"R", "S"} if states is None else states):
             return False
         return (self._present(candidate, port, binding)
                 and _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=token) == 200)
+
+    def _scope(self, plan, row):
+        candidate = self.checkpoint.candidate_lookup(plan)
+        receipt = row["prepared"]
+        worker, keeper = (_process(receipt[key]) for key in ("process", "keeper"))
+        if candidate is None or candidate.init != keeper:
+            raise OSError("original branch keeper cannot be verified")
+        scope = candidate.scope.stat()
+        if ({"device": scope.st_dev, "inode": scope.st_ino} != receipt["scope"]
+                or not _workspace_matches(keeper, candidate.merged)
+                or not _workspace_matches(worker, candidate.merged)
+                or worker.pid not in _pids(candidate.scope)):
+            raise OSError("original branch worker or scope cannot be verified")
+        return candidate, keeper, worker
+
+    def evidence(self, plan, row, *, drained=False):
+        candidate, keeper, worker = self._scope(plan, row)
+        binding = row["binding"]
+        envd, relay = (_process(binding[key]) for key in ("envd", "relay"))
+        port = row["original"]["port"]
+        if not self._present(candidate, port, binding):
+            raise OSError("original branch listener cannot be verified")
+        if drained and (not _idle_port(envd.pid, port) or not _idle_port(relay.pid, port)
+                 or [asdict(Process.read(pid)) for pid in sorted(_pids(candidate.scope))] != binding["members"]):
+            raise OSError("original branch ingress has not drained")
+        with Path(f"/proc/{keeper.pid}/mountinfo").open() as info:
+            text = info.read(1024 * 1024 + 1)
+        mounts = [row.split() for row in text.splitlines() if row.split()[4:5] == ["/work"]]
+        if len(text) > 1024 * 1024 or len(mounts) != 1:
+            raise OSError("original branch workspace mount is ambiguous")
+        scope = candidate.scope.stat()
+        return {"kind": "retained", "keeper_pid": keeper.pid, "keeper_start_ticks": keeper.start_ticks,
+                "worker_pid": worker.pid, "worker_start_ticks": worker.start_ticks,
+                "pid_namespace": keeper.pid_namespace, "cgroup_device": scope.st_dev,
+                "cgroup_inode": scope.st_ino, "mount_id": int(mounts[0][0]), "listener_port": port,
+                "listener_pid": envd.pid, "listener_start_ticks": envd.start_ticks,
+                "listener_pid_namespace": envd.pid_namespace, "listener_cgroup_inode": scope.st_ino}
+
+    def freeze(self, plan, row, expected, *, apply):
+        candidate, _, _ = self._scope(plan, row)
+        if self.evidence(plan, row, drained=True) != expected:
+            raise OSError("original branch freeze evidence changed")
+        if apply and not _frozen(candidate.scope):
+            _write_control(candidate.scope / "cgroup.freeze", b"1")
+            _wait(lambda: _frozen(candidate.scope))
+        if not _frozen(candidate.scope) or self.evidence(plan, row, drained=True) != expected:
+            raise OSError("original branch did not remain fenced")
+
+    def replace(self, plan, row, token, expected):
+        if token == row["token"]:
+            raise ValueError("restored branch requires a distinct credential")
+        self.freeze(plan, row, expected, apply=False)
+        candidate, _, worker = self._scope(plan, row)
+        # Queue a stop for the worker before thaw. Both old SDK ingress processes
+        # must have exited while the original cgroup is still fenced.
+        _signal_exact(worker, signal.SIGSTOP, lambda: _frozen(candidate.scope))
+        for name in ("relay", "envd"):
+            process = _process(row["binding"][name])
+            _signal_exact(process, signal.SIGKILL,
+                          lambda: _frozen(candidate.scope) and process.pid in _pids(candidate.scope))
+        launcher = _process(row["binding"]["launcher"])
+        if launcher.current():
+            _signal_exact(launcher, signal.SIGKILL,
+                          lambda: _frozen(candidate.scope) and launcher.pid in _pids(candidate.scope))
+        for child in (_process(row["binding"]["relay"]), launcher):
+            try:
+                os.waitpid(child.pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+        port = row["original"]["port"]
+        if any(fields[3] == "0A" for pid in ("self", worker.pid) for fields in _port_rows(pid, port)):
+            raise OSError("old branch listener is still open")
+        path = self.data / plan.candidate_id
+        shutil.rmtree(path)
+        sync_directory(self.data)
+        _write_control(candidate.scope / "cgroup.freeze", b"0")
+        _wait(lambda: not _frozen(candidate.scope)
+              and self.effects.candidate_state(plan, row["prepared"]) == "T")
+        binding = self.launch(plan, row["prepared"], port, token)
+        old_status = _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=row["token"])
+        if old_status not in (401, 403):
+            raise OSError("old credential revocation is unconfirmed")
+        return binding
 
     @staticmethod
     def exited(binding):
@@ -228,18 +354,26 @@ class BranchListeners:
         # CRIU cleanup kills the entire original cgroup, including relay and
         # envd. Prove its separately mounted root is now gone before removing it.
         path = self.data / plan.candidate_id
-        if self.checkpoint.candidate_lookup(plan) is not None:
+        if self.checkpoint.candidate_absent is None or not self.checkpoint.candidate_absent(plan):
             return False
         if path.exists():
             shutil.rmtree(path)
             sync_directory(self.data)
         return not path.exists()
 
+    def discarded(self, plan):
+        return (self.checkpoint.candidate_absent is not None and self.checkpoint.candidate_absent(plan)
+                and not (self.data / plan.candidate_id).exists()
+                and not (self.checkpoint.material_mounts.directory / plan.operation_id).exists()
+                and not (self.checkpoint.materials.root / plan.operation_id).exists()
+                and not (self.checkpoint.materials.root / (".retire-" + plan.operation_id)).exists())
+
 
 class HistoricalForkGuest:
-    def __init__(self, owner, listeners):
+    def __init__(self, owner, listeners, *, wait_for_tools=None):
         self.owner = owner
         self.listeners = listeners
+        self.wait_for_tools = wait_for_tools
         self.directory = owner.state / "fork"
         private_directory(self.directory)
         sync_directory(owner.state)
@@ -264,14 +398,19 @@ class HistoricalForkGuest:
         with self.owner.requests:
             if not self._historical_plan(plan):
                 return self.owner.import_materials(plan, *args)
+            if self.owner.lock is None:
+                raise OSError("historical preparation owner is closed")
             self.owner._check_plan(plan)
             path = self.owner.state / (plan.operation_id + ".json")
             row = self.owner._row(path, plan)
             if row is not None and row["phase"] == "fork_prepare_failed":
                 raise ValueError("original historical preparation is fenced")
-            if (row is None or row["phase"] == "importing") and not self.owner.backend.available():
-                self._fence_preparation(path, plan, row)
-                raise ValueError("original historical import unavailable")
+            if row is None or row["phase"] == "importing":
+                if self.wait_for_tools is not None and not self.wait_for_tools():
+                    raise TimeoutError("original historical tools probe is still running")
+                if not self.owner.backend.available():
+                    self._fence_preparation(path, plan, row)
+                    raise ValueError("original historical import unavailable")
             try:
                 return self.owner.import_materials(plan, *args)
             except (OSError, ValueError, RuntimeError):
@@ -282,6 +421,8 @@ class HistoricalForkGuest:
 
     def dispatch(self, request):
         with self.owner.requests:
+            if self.owner.lock is None:
+                raise OSError("historical preparation owner is closed")
             action = request.get("operation")
             if action == ROUTE:
                 return self._route(request)
@@ -291,11 +432,11 @@ class HistoricalForkGuest:
                     or type(request["version"]) is not int or request["version"] != VERSION):
                 raise ValueError("invalid historical preparation request")
             plan = Plan.parse(request["plan"])
+            if action == "checkpoint_discard" and plan.target.kind == "branch":
+                return self._discard(request, plan)
             if not self._historical_plan(plan):
                 return self.owner.dispatch(request)
             self.owner._check_plan(plan)
-            if action == "checkpoint_discard":
-                return self._discard(request, plan)
             path = self.owner.state / (plan.operation_id + ".json")
             original = self.owner._row(path, plan)
             if original is not None and original["phase"] == "fork_prepare_failed":
@@ -324,6 +465,9 @@ class HistoricalForkGuest:
     def _discard(self, request, plan):
         path = self._path(plan)
         row = self.owner._row(path, plan)
+        if row is not None and row.get("installed_runtime") == list(self.owner.runtime):
+            return self.retire_frozen(plan)
+        self.owner._check_plan(plan)
         if row is not None and row["phase"] != "released":
             row["phase"] = "closing"
             self._store(path, row)
@@ -336,6 +480,27 @@ class HistoricalForkGuest:
                 row.pop("token", None)
                 self._store(path, row)
         return result
+
+    def retire_frozen(self, plan):
+        """Finish one original candidate under the frozen roster permit."""
+        path = self._path(plan)
+        row = self.owner._row(path, plan)
+        operation = self.owner.state / (plan.operation_id + ".json")
+        record = self.owner._row(operation, plan)
+        reply = {"version": VERSION, "plan": plan.wire(), "status": "unknown"}
+        if row is None or record is None or record["phase"] not in {"started", "discarding", "discarded"}:
+            return reply
+        if row["phase"] != "released":
+            row["phase"] = "closing"
+            row.pop("token", None)
+            self._store(path, row)
+            self.owner._write(operation, {"phase": "discarding", "plan": plan.wire()})
+            if self.owner.backend.discard(plan) is not True or not self.listeners.clean(plan):
+                return reply
+            self.owner._write(operation, {"phase": "discarded", "plan": plan.wire()})
+            row["phase"] = "released"
+            self._store(path, row)
+        return dict(reply, status="discarded")
 
     def _route(self, request):
         fields = {"operation", "version", "original"}
@@ -352,8 +517,7 @@ class HistoricalForkGuest:
             raise ValueError("invalid branch ordinal")
         plan = Plan.parse(original["plan"])
         self.owner._check_plan(plan)
-        if (plan.kind != "prepare" or plan.target.kind != "branch"
-                or plan.target.target_id != plan.candidate_id or plan.target.generation != 1):
+        if not self._historical_plan(plan):
             raise ValueError("invalid exact branch plan")
         path = self._path(plan)
         row = self.owner._row(path, plan)
@@ -364,24 +528,15 @@ class HistoricalForkGuest:
                     or (token is not None and row.get("token") not in (None, token))):
                 raise ValueError("original branch registration changed")
             if row["phase"] == "ready":
-                observed = self._observe_ready(plan, row, reply)
-                if observed["status"] == "routed":
-                    return observed
-                try:
-                    if not self.listeners.exited(row["binding"]):
-                        return observed
-                except OSError:
-                    return observed
-                # The recorded listener cannot be restarted under this receipt.
-                row["phase"] = "failed"
-                self._store(path, row)
-                return dict(reply, status="failed")
+                return self._observe_route(plan, path, row, reply, apply=token is not None)
             if row["phase"] == "launching":
+                if token is None:
+                    return dict(reply, status="unknown")
                 # The original activation may already have started. Fence
                 # further starts and let the host drive exact full cleanup.
                 row["phase"] = "failed"
                 self._store(path, row)
-            return dict(reply, status="failed")
+            return dict(reply, status="failed", fault=row.get("fault", "activation-unconfirmed"))
         if type(token) is not str or not 1 <= len(token) <= 128:
             return dict(reply, status="unknown")
         prepared = self.owner.dispatch({"operation": "checkpoint_observe", "version": VERSION,
@@ -397,13 +552,31 @@ class HistoricalForkGuest:
         self._store(path, row)
         try:
             row["binding"] = self.listeners.launch(plan, row["prepared"], port, token)
-        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
             row["phase"] = "failed"
+            row["fault"] = {"stage": "listener-activation", "class": type(error).__name__,
+                            "errno": getattr(error, "errno", None)}
             self._store(path, row)
-            return dict(reply, status="failed")
+            return dict(reply, status="failed", fault=row["fault"])
         row["phase"] = "ready"
         self._store(path, row)
-        return self._observe_ready(plan, row, reply)
+        return self._observe_route(plan, path, row, reply, apply=True)
+
+    def _observe_route(self, plan, path, row, reply, *, apply):
+        observed = self._observe_ready(plan, row, reply)
+        if observed["status"] == "routed":
+            return observed
+        try:
+            if not self.listeners.exited(row["binding"]):
+                return observed
+        except OSError:
+            return observed
+        fault = {"stage": "listener-observation", "class": "OriginalProcessExited", "errno": None}
+        if apply:
+            row["phase"] = "failed"
+            row["fault"] = fault
+            self._store(path, row)
+        return dict(reply, status="failed", fault=fault)
 
     def _observe_ready(self, plan, row, reply):
         try:

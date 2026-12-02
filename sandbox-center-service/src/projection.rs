@@ -8,6 +8,7 @@ use sandproof_controller_service::{
     CreateOptions,
     application::{InstanceDetail, InstanceInfo, InstancePage, ListSelection, Session},
 };
+use sandproof_protocol::checkpoint::{TargetId, restore::RestoreRouteIdentity};
 use sandproof_protocol::internal::lifecycle::CreateBinding;
 use sandproof_protocol::lifecycle::{
     AcceptedLifecycleIntent, LifecycleAccessIdentity, LifecycleOperation,
@@ -19,6 +20,7 @@ use sandproof_protocol::{SandboxId, TenantId};
 pub struct DataRoute {
     pub identity: LifecycleAccessIdentity,
     pub branch: Option<BranchAccessSelector>,
+    pub restored: Option<RestoreRouteIdentity>,
     pub authorized_at_ms: u64,
     pub max_end_at_ms: u64,
 }
@@ -125,12 +127,21 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Ok(None);
         }
         let template = view.bound_template(&create.template_revision, &create.template_digest)?;
-        let route = route_for_record(&view.state, record, self.now()?)?;
-        if view.checkpoint_fenced(&route.identity, None) {
+        let now = self.now()?;
+        let route = route_for_record(&view.state, record, now)?;
+        let restored = view.restored_routes.iter().find(|restored| {
+            matches!(&restored.execution.target, TargetId::Original { .. })
+                && restored.matches_parent(&route.identity)
+        });
+        if restored.is_none() && view.checkpoint_fenced(&route.identity, None) {
             return Err(PortError::Busy);
         }
-        self.detail_for_record(&view.state, &tenant, record, template)
-            .map(Some)
+        let mut detail = self.detail_for_record(&view.state, &tenant, record, template)?;
+        if let Some(restored) = restored {
+            Self::restored_route(&view, restored, now)?;
+            detail.envd_access_token = self.tokens.issue_restored(restored)?;
+        }
+        Ok(Some(detail))
     }
     pub(crate) fn detail_for_record(
         &self,
@@ -193,6 +204,12 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             }
             let route = route_for_record(&view.state, record, now)?;
             if self.tokens.verify(&route.identity, token) {
+                if view.restored_routes.iter().any(|replacement| {
+                    matches!(&replacement.execution.target, TargetId::Original { .. })
+                        && replacement.matches_parent(&route.identity)
+                }) {
+                    return Err(PortError::NotFound);
+                }
                 if view.checkpoint_fenced(&route.identity, None) {
                     return Err(PortError::Busy);
                 }
@@ -214,12 +231,27 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             if !self.tokens.verify_branch(selector, token) {
                 continue;
             }
+            if view
+                .restored_routes
+                .iter()
+                .any(|route| replaces_branch(route, selector))
+            {
+                return Err(PortError::NotFound);
+            }
             if result.is_some() {
                 return Err(PortError::Busy);
             }
             let mut route = Self::branch_route(&view, selector, now)?;
             route.branch = Some(selector.clone());
             result = Some(route);
+        }
+        for restored in &view.restored_routes {
+            if self.tokens.verify_restored(restored, token) {
+                if result.is_some() {
+                    return Err(PortError::Busy);
+                }
+                result = Some(Self::restored_route(&view, restored, now)?);
+            }
         }
         result.ok_or(PortError::NotFound)
     }
@@ -240,7 +272,18 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         if &selector.operation.owner != tenant {
             return Err(PortError::NotFound);
         }
-        Self::branch_route(&view, selector, self.now()?)?;
+        let now = self.now()?;
+        let restored = view
+            .restored_routes
+            .iter()
+            .find(|route| replaces_branch(route, selector));
+        let token = if let Some(restored) = restored {
+            Self::restored_route(&view, restored, now)?;
+            self.tokens.issue_restored(restored)?
+        } else {
+            Self::branch_route(&view, selector, now)?;
+            self.tokens.issue_branch(selector)?
+        };
         let parent = view
             .state
             .lifecycle_session(tenant, &selector.batch.parent)
@@ -252,7 +295,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             sandbox_id: sandbox.as_str().to_owned(),
             owner: tenant.as_str().parse().map_err(|_| PortError::Busy)?,
             envd_version: template.envd_version.clone(),
-            envd_access_token: self.tokens.issue_branch(selector)?,
+            envd_access_token: token,
             domain: self.config.domain.clone(),
         }))
     }
@@ -280,6 +323,44 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         }
         Ok(route)
     }
+
+    fn restored_route(
+        view: &crate::PublicSnapshot,
+        restored: &RestoreRouteIdentity,
+        now: u64,
+    ) -> Result<DataRoute, PortError> {
+        let execution = &restored.execution;
+        let owner = &restored.operation.owner;
+        let carrier = view
+            .state
+            .lifecycle_session(owner, &execution.session)
+            .ok_or(PortError::NotFound)?;
+        let mut route = route_for_record(&view.state, carrier, now)?;
+        let accessible = match &execution.target {
+            TargetId::Original { .. } => view.visible(carrier),
+            TargetId::Branch { branch } => view.branch_routes.iter().any(|selector| {
+                &selector.branch == branch && selector.matches_parent(&route.identity)
+            }),
+        };
+        if !accessible || !restored.matches_parent(&route.identity) {
+            return Err(PortError::NotFound);
+        }
+        if view.restored_fenced(restored)
+            || !view.state.node_is_reachable(&route.identity.node, now)
+        {
+            return Err(PortError::Busy);
+        }
+        route.restored = Some(restored.clone());
+        Ok(route)
+    }
+}
+
+fn replaces_branch(route: &RestoreRouteIdentity, selector: &BranchAccessSelector) -> bool {
+    route.operation.owner == selector.operation.owner
+        && route.operation.deployment == selector.operation.deployment
+        && route.execution.session == selector.batch.parent
+        && route.execution.incarnation == selector.batch.incarnation
+        && matches!(&route.execution.target, TargetId::Branch { branch } if *branch == selector.branch)
 }
 
 pub(crate) fn route_for_record(
@@ -322,6 +403,7 @@ pub(crate) fn route_for_record(
     };
     Ok(DataRoute {
         branch: None,
+        restored: None,
         identity: LifecycleAccessIdentity {
             protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
             center: current.center.clone(),

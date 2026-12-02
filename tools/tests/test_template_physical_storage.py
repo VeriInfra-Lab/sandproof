@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools import single_host_storage
+from tools.runtime_acceptance_budget import profile_declaration
 from tools.template_physical_storage import activation_budget, publication_headroom, envelope, validate_configuration, PhysicalProfileLease
 
 
@@ -303,6 +304,35 @@ class PhysicalProfileTests(unittest.TestCase):
         self.assertEqual(envelope(dict(profile, service_data=[service])), (fixed_bytes, inodes))
         with self.assertRaises(ValueError):
             envelope(dict(profile, service_data=[dict(service, root='/unexpected')]))
+
+    def test_two_slot_declaration_separates_project_and_full_filesystem_inodes(self):
+        native = self.runtime
+        profile = dict(self.profile, public_build=None, filesystem_overhead_inodes=4096)
+        profile['pools'] = [dict(self.profile['pools'][0], host_metadata_inodes=2048,
+                                 chroot_base=str(self.root/'p/v'))]
+        native['bounded_host']['physical_storage'] = profile
+        catalog = dict(templates=[dict(kernel=dict(size_bytes=45435440),
+                                       rootfs=dict(size_bytes=10*1024**3))])
+        layout = dict(hosts=[self.root], registry=self.root/'registry', center_identity=(0, 0))
+        registry = dict(max_artifact_bytes_global=11*1024**3, max_templates_global=1)
+        material = dict(root=str(self.root/'p/s'), owner_uid=0, peak_bytes=64*1024**3,
+                        inode_budget=8192, on_demand_capture=True)
+        role_names = ('center-control', 'center-assets', 'writer', 'redis', 'logs', 'host-control')
+        role_inodes = (32, 32, 16, 64, 64, 32)
+        services = [dict(root=str(self.root/name), owner_uid=0, peak_bytes=4096, inode_budget=amount)
+                    for name, amount in zip(role_names, role_inodes, strict=True)]
+        services.append(material)
+        with self.assertRaisesRegex(ValueError, 'insufficient inode provision'):
+            profile_declaration([native], [catalog], layout, registry=registry,
+                                service_peaks=copy.deepcopy(services), physical_inodes=8192)
+        declared = profile_declaration([native], [catalog], layout, registry=registry,
+                                       service_peaks=copy.deepcopy(services), derive_physical_inodes=True)
+        self.assertEqual(declared['filesystem_overhead_inodes'], 10539)
+        self.assertEqual(activation_budget(declared)['required_inodes'], 21078)
+        self.assertEqual(declared['service_data'][-2], material)
+        explicit = profile_declaration([native], [catalog], layout, registry=registry,
+                                       service_peaks=services, physical_inodes=10539)
+        self.assertEqual(explicit, declared)
 
     def test_service_data_has_explicit_roots_owners_and_separate_peak_not_hidden_overhead(self):
         baseline, _ = envelope(self.profile)

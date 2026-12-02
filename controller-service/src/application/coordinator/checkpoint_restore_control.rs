@@ -1,14 +1,58 @@
 //! Protected control exchange for restore effects outside material preparation.
 
-use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
-use crate::{
-    JournalError,
-    application::HostBranchParent,
-    capture::SourceProcessIdentity,
-    controller::{CheckpointPreparation, CheckpointPreparationStatus, PreparationBinding},
+use super::{
+    ApplicationError, ControllerApplication, ControllerHost, Inner, core, data_credentials,
+    map_journal, token,
 };
-use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
+use crate::{
+    HostCheckpointMaterialPlan, JournalError,
+    application::{HostBranchParent, HostBranchRoute, branching::BranchRelayPort},
+    capture::SourceProcessIdentity,
+    controller::{
+        CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
+        PreparationBinding, RestoreBranchScope, RestoreFenceStatus, RestoreSdkAssignment,
+    },
+};
+use sandproof_protocol::{
+    checkpoint::restore::RestoreRouteIdentity,
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity},
+};
 use std::path::Path;
+
+type MaterialCheck =
+    Box<dyn FnOnce(&HostCheckpointMaterialPlan) -> Result<(), JournalError> + Send>;
+
+type Admission<B> = Box<
+    dyn FnOnce(&B, &str, Option<BranchRelayPort>) -> Result<Option<ContentDigest>, JournalError>
+        + Send,
+>;
+
+/// Policy for access to the exact original carrier's private control channel.
+pub enum CheckpointRestoreIngress<B> {
+    /// Source or admission observation before affecting ingress.
+    Read,
+    /// Confirm a physical coexistence reservation before first closing C.
+    Close {
+        reader_profiles: Vec<crate::CheckpointCarrierReader>,
+        check_material: MaterialCheck,
+        admit: Admission<B>,
+    },
+    /// Require the original durable fence, drain and never create a fence.
+    Drained,
+    /// Recover only C after confirming the original preparation refusal and
+    /// the matching center KeepSource decision.
+    DiscardCandidate(ContentDigest),
+    /// Continue the same C after confirming discard of B.
+    ContinueSource(ContentDigest),
+    /// Observe C's authenticated listener before reopening local ingress.
+    ReopenSource(ContentDigest),
+    /// Read the original assignment. Only the confirmed original activation
+    /// receives a protected planned port and can create an assignment.
+    SelectedSdk {
+        prepared: ContentDigest,
+        port: Option<BranchRelayPort>,
+    },
+}
 
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Run one bounded private restore control exchange under the original
@@ -21,15 +65,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         root: &Path,
         original: &CheckpointPreparation,
+        ingress: CheckpointRestoreIngress<B>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
-        apply: impl FnOnce(&B, CheckpointPreparationStatus) -> Result<T, JournalError>,
+        apply: impl FnOnce(
+            &B,
+            CheckpointPreparationStatus,
+            Option<&RestoreSdkAssignment>,
+            Option<BranchRelayPort>,
+            bool,
+        ) -> Result<(T, Option<RestoreRouteIdentity>), JournalError>,
     ) -> Result<T, ApplicationError> {
         let work = &original.reader;
         let destination = work
             .destination
             .as_ref()
             .ok_or(ApplicationError::Conflict)?;
-        if destination.node != work.node
+        if original.domain != CheckpointPreparationDomain::Restore
+            || destination.node != work.node
             || destination.operation.owner != work.operation.owner
             || destination.operation.deployment != work.operation.deployment
             || destination.operation == work.operation
@@ -37,7 +89,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::Conflict);
         }
 
-        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         let carrier = inner
             .journal
             .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
@@ -53,18 +105,265 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .source_for_capture::<H::Evidence>(carrier.sandbox())
             .map_err(map_journal)?;
+        let branch = resolve_restore_branch(
+            &inner,
+            destination,
+            context,
+            self.clock.now_ms()?,
+            original,
+            &carrier,
+        )?;
         let binding = PreparationBinding {
+            branch: branch.as_ref().map(|(scope, _)| scope),
             original,
             carrier: &carrier,
             process: &process,
         };
+        let source_port = branch.as_ref().map(|(_, route)| route.port());
         let prior = inner
             .journal
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
         let driver = connect(&inner.host, &carrier, &process)?;
-        let observed = apply(&driver, prior).map_err(map_journal)?;
+        let selected_sdk = match &ingress {
+            CheckpointRestoreIngress::SelectedSdk { prepared, port } => Some((*prepared, *port)),
+            _ => None,
+        };
+        let rollback = match &ingress {
+            CheckpointRestoreIngress::DiscardCandidate(refusal) => Some((*refusal, 1)),
+            CheckpointRestoreIngress::ContinueSource(refusal) => Some((*refusal, 2)),
+            CheckpointRestoreIngress::ReopenSource(refusal) => Some((*refusal, 3)),
+            _ => None,
+        };
+        let reopen_source = rollback.is_some_and(|(_, step)| step == 3);
+        let mut send_rollback = false;
+        if !matches!(ingress, CheckpointRestoreIngress::Read) {
+            let mut fence = inner
+                .journal
+                .bind_checkpoint_restore_fence(root, &binding, None, None)
+                .map_err(map_journal)?;
+            if fence == RestoreFenceStatus::Absent
+                && let CheckpointRestoreIngress::Close {
+                    reader_profiles,
+                    check_material,
+                    admit,
+                } = ingress
+            {
+                let reader = super::checkpoint_material::verified_checkpoint_carrier_reader(
+                    &inner.journal,
+                    destination,
+                    &reader_profiles,
+                )?;
+                let readers = reader.as_ref().map(std::slice::from_ref);
+                inner
+                    .journal
+                    .verify_checkpoint_restore_material(root, work, readers)
+                    .map_err(map_journal)?;
+                let material = inner
+                    .journal
+                    .restore_material_plan(work)
+                    .map_err(map_journal)?;
+                check_material(&material).map_err(map_journal)?;
+                let credential = match &branch {
+                    Some((_, route)) => route.token().to_owned(),
+                    None => data_credentials::verify_target(
+                        &inner,
+                        carrier.sandbox(),
+                        carrier.generation(),
+                    )?,
+                };
+                let Some(reservation) =
+                    admit(&driver, &credential, source_port).map_err(map_journal)?
+                else {
+                    return Err(ApplicationError::OutcomeUnknown);
+                };
+                connect(&inner.host, &carrier, &process)?;
+                let result = inner.journal.bind_checkpoint_restore_fence(
+                    root,
+                    &binding,
+                    Some(reservation),
+                    readers,
+                );
+                if result.is_ok() || matches!(result, Err(JournalError::CommitUncertain(_))) {
+                    revoke_restore_routes(&inner, &carrier, binding.branch);
+                }
+                fence = result.map_err(map_journal)?;
+            }
+            match fence {
+                RestoreFenceStatus::Closed => {
+                    require_restore_drain(&inner, &carrier, binding.branch)?
+                }
+                RestoreFenceStatus::SourceOpen if rollback.is_some() => {}
+                _ => return Err(ApplicationError::OutcomeUnknown),
+            }
+            if let Some((refusal, step)) = rollback {
+                if prior != CheckpointPreparationStatus::RestoreRefused(refusal) {
+                    return Err(ApplicationError::Conflict);
+                }
+                send_rollback = inner
+                    .journal
+                    .permit_checkpoint_restore_rollback(&binding, refusal, step)
+                    .map_err(map_journal)?;
+                if fence == RestoreFenceStatus::SourceOpen {
+                    let (observed, route) =
+                        apply(&driver, prior, None, source_port, false).map_err(map_journal)?;
+                    if route.is_some() {
+                        return Err(ApplicationError::Conflict);
+                    }
+                    connect(&inner.host, &carrier, &process)?;
+                    if reopen_source && let Some(scope) = binding.branch {
+                        inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
+                    }
+                    return Ok(observed);
+                }
+            }
+        }
+        let assignment = if let Some((prepared, port)) = selected_sdk {
+            match &prior {
+                CheckpointPreparationStatus::Prepared(digests)
+                    if digests.as_slice() == [prepared] => {}
+                CheckpointPreparationStatus::Prepared(_) => return Err(ApplicationError::Conflict),
+                _ => return Err(ApplicationError::OutcomeUnknown),
+            }
+            let assignment = inner
+                .journal
+                .checkpoint_restore_sdk(root, &binding, None)
+                .map_err(map_journal)?;
+            match (port, assignment) {
+                (Some(port), Some(assignment)) if port != assignment.port() => {
+                    return Err(ApplicationError::Conflict);
+                }
+                (Some(port), None) => inner
+                    .journal
+                    .checkpoint_restore_sdk(root, &binding, Some((port, token()?)))
+                    .map_err(map_journal)?,
+                (_, assignment) => assignment,
+            }
+        } else {
+            None
+        };
+        let (observed, route) = apply(
+            &driver,
+            prior,
+            assignment.as_ref(),
+            source_port,
+            send_rollback,
+        )
+        .map_err(map_journal)?;
         connect(&inner.host, &carrier, &process)?;
+        if let Some(route) = route {
+            if assignment
+                .as_ref()
+                .is_none_or(|assignment| assignment.port().nonzero() != route.port)
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            inner
+                .journal
+                .confirm_checkpoint_sdk_route(root, &binding, &route)
+                .map_err(map_journal)?;
+        }
+        if reopen_source {
+            inner
+                .journal
+                .reopen_checkpoint_restore_source(&binding)
+                .map_err(map_journal)?;
+        }
+        if reopen_source && let Some(scope) = binding.branch {
+            inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
+        }
         Ok(observed)
+    }
+}
+
+pub(super) fn resolve_restore_branch<H: ControllerHost>(
+    inner: &Inner<H>,
+    destination: &LifecycleAccessIdentity,
+    context: &AuthenticatedCenterContext,
+    now: i64,
+    original: &CheckpointPreparation,
+    carrier: &HostBranchParent,
+) -> Result<Option<(RestoreBranchScope, HostBranchRoute)>, ApplicationError> {
+    let Some(branch) = &original.restore_branch else {
+        return Ok(None);
+    };
+    if original.domain != CheckpointPreparationDomain::Restore {
+        return Err(ApplicationError::Conflict);
+    }
+    let (selector, route) = inner
+        .journal
+        .resolve_checkpoint_restore_branch(destination, context, now, carrier, branch)
+        .map_err(map_journal)?;
+    Ok(Some((
+        RestoreBranchScope {
+            selector,
+            port: route.port().get(),
+        },
+        route,
+    )))
+}
+
+fn revoke_restore_routes<H: ControllerHost>(
+    inner: &Inner<H>,
+    carrier: &HostBranchParent,
+    branch: Option<&RestoreBranchScope>,
+) {
+    if let Some(branch) = branch {
+        if let Some(pins) = inner.restore_branch_pin(carrier.sandbox(), &branch.selector) {
+            pins.revoke();
+        }
+    } else {
+        revoke_original_routes(inner, carrier.sandbox());
+    }
+}
+
+pub(super) fn require_restore_drain<H: ControllerHost>(
+    inner: &Inner<H>,
+    carrier: &HostBranchParent,
+    branch: Option<&RestoreBranchScope>,
+) -> Result<(), ApplicationError> {
+    revoke_restore_routes(inner, carrier, branch);
+    if let Some(branch) = branch {
+        if inner
+            .restore_branch_pin(carrier.sandbox(), &branch.selector)
+            .is_some_and(|pins| !pins.drained())
+            || !inner.host.branch_data_gate_drained(
+                carrier.sandbox(),
+                carrier.vm(),
+                carrier.generation(),
+                BranchRelayPort::new(branch.port).ok_or(ApplicationError::Conflict)?,
+            )?
+        {
+            return Err(ApplicationError::Busy);
+        }
+        return Ok(());
+    }
+    if inner
+        .original_data_drains
+        .get(&carrier.sandbox().0)
+        .is_some_and(|drain| !drain.routes_dropped())
+    {
+        return Err(ApplicationError::Busy);
+    }
+    let slot = inner
+        .journal
+        .host_slot_context(carrier.sandbox())
+        .map_err(map_journal)?
+        .ok_or(ApplicationError::OutcomeUnknown)?;
+    if slot.binding.vm != carrier.vm() || slot.binding.generation != carrier.generation() {
+        return Err(ApplicationError::OutcomeUnknown);
+    }
+    if !inner.host.restore_original_data_drained(&slot)? {
+        return Err(ApplicationError::Busy);
+    }
+    Ok(())
+}
+
+// Restore owns only the source listener; lifecycle stop also revokes branches.
+fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::SandboxId) {
+    if let Some(signals) = inner.data_revocations.get(&sandbox.0) {
+        for signal in signals {
+            signal.send_replace(true);
+        }
     }
 }

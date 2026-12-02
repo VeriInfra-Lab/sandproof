@@ -6,10 +6,55 @@ use sandproof_controller_service::{
     },
     capture::SourceProcessIdentity,
 };
-use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
+use sandproof_protocol::{
+    ResourceId,
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity},
+};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    /// Confirm the original carrier and template over the bounded host work lane.
+    ///
+    /// # Errors
+    /// A changed carrier, unrecognized template, or overload refuses.
+    pub async fn checkpoint_preparation_carrier(
+        &self,
+        context: AuthenticatedCenterContext,
+        destination: LifecycleAccessIdentity,
+        revision: ResourceId,
+        descriptor: ContentDigest,
+    ) -> Result<HostBranchParent, ApplicationError> {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.require_checkpoint_preparation_carrier(
+                &context,
+                &destination,
+                &revision,
+                descriptor,
+            )
+        })
+        .await
+    }
+
+    /// Load the read-only scope of the exact adopted material.
+    ///
+    /// # Errors
+    /// Refuses unavailable or foreign original material.
+    pub async fn checkpoint_material_scope(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        work: sandproof_controller_service::CheckpointMaterialWork,
+        revision: ResourceId,
+    ) -> Result<ResourceId, ApplicationError> {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.checkpoint_material_scope(&context, &root, &work, &revision)
+        })
+        .await
+    }
+
     /// Run original checkpoint candidate work on the bounded blocking worker.
     ///
     /// # Errors
@@ -20,6 +65,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         root: PathBuf,
         original: CheckpointPreparation,
         action: CheckpointPreparationAction,
+        reader_profiles: Vec<sandproof_controller_service::CheckpointCarrierReader>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>
         + Send
         + 'static,
@@ -27,13 +73,23 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             &B,
             u64,
             CheckpointPreparationIo<'_>,
-        ) -> Result<Vec<Option<ContentDigest>>, JournalError>
-        + Send
+        ) -> Result<
+            ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>,
+            JournalError,
+        > + Send
         + 'static,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
-        let permit = self.work_permit(action != CheckpointPreparationAction::Prepare)?;
+        let permit = self.work_permit(action == CheckpointPreparationAction::Read)?;
         self.execute_blocking(permit, move |app| {
-            app.drive_checkpoint_preparation(&context, &root, &original, action, connect, guest)
+            app.drive_checkpoint_preparation(
+                &context,
+                &root,
+                &original,
+                action,
+                &reader_profiles,
+                connect,
+                guest,
+            )
         })
         .await
     }

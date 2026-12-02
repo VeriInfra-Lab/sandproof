@@ -1409,6 +1409,8 @@ mod tests {
         directories.create(root.join(".claims").join(&id)).unwrap();
         let runtime = Runtime {
             config: super::super::RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: Some(context.clone()),

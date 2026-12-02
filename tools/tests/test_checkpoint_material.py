@@ -11,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
 from tools.hot_fanout import checkpoint_linux as linux
@@ -68,6 +70,123 @@ class MaterialTests(unittest.TestCase):
         self.materials.retire_import(self.prepare)
         self.materials.retire_import(self.prepare)
         self.assertFalse(imported.process.exists())
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
+    def test_adoption_releases_guest_volumes_and_preserves_old_capture_replay(self):
+        store = CheckpointMaterials(self.root / "repeat", max_bytes=12,
+                                    volume_sizes=lambda _, roots: [4] * len(roots),
+                                    encode=lambda blob, output, _: output.write_bytes(blob))
+        paths = self.root / "captures"
+
+        class Backend(linux.LinuxCheckpoint):
+            def execute(self, plan):
+                slot = paths / plan.operation_id
+                slot.mkdir()
+                (slot / "criu.scratch").write_bytes(b"temporary log")
+                return linux._write_receipt(slot, {
+                    "files": store.capture(plan, (b"CRIU", b"work")),
+                    "process": asdict(linux.Process.read(os.getpid())), "source_observation": {},
+                })
+
+        backend = Backend(paths, capability=lambda: True, capture_boundary=None, materials=store,
+                          material_mounts=object(), candidate_scope=None, candidate_lookup=None,
+                          candidate_retire=None, capture_source=lambda _: SimpleNamespace(merged=self.root))
+        journal = self.root / "journal"
+        first = SAMPLES[1]["request"]
+        second = {**first, "plan": dict(first["plan"], operation_id="save-next", checkpoint_id="save-next")}
+        third = {**first, "plan": dict(first["plan"], operation_id="save-third", checkpoint_id="save-third")}
+
+        def retire(request, receipt, digest):
+            return {**request, "operation": "checkpoint_capture_retire",
+                    "adoption": {"manifest_sha256": digest, "files": receipt["receipt"]["files"]}}
+
+        with CheckpointGuest(journal, "vm-c", 9, backend, max_plans=2) as owner:
+            original = owner.dispatch(first)
+            self.assertEqual(owner.dispatch(second)["status"], "unavailable")
+            self.assertFalse((paths / "save-next").exists())
+            adoption = retire(first, original, "b" * 64)
+            wrong = {**adoption, "adoption": dict(adoption["adoption"], files=self.records)}
+            with self.assertRaises(ValueError):
+                owner.dispatch(wrong)
+            self.assertTrue((store.root / self.capture.operation_id).exists())
+            cleanup = backend.retire_capture
+
+            def lose_reply(plan):
+                cleanup(plan)
+                raise OSError("interruption after guest reclamation")
+
+            with patch.object(backend, "retire_capture", side_effect=lose_reply):
+                self.assertEqual(owner.dispatch(adoption)["status"], "unknown")
+            self.assertEqual(owner.dispatch({**first, "operation": "checkpoint_observe"}), original)
+            self.assertFalse((store.root / self.capture.operation_id).exists())
+            self.assertFalse((paths / self.capture.operation_id).exists())
+        with CheckpointGuest(journal, "vm-c", 9, backend, max_plans=2) as owner:
+            self.assertEqual(owner.dispatch(adoption)["status"], "retired")
+            self.assertEqual(owner.dispatch(adoption)["status"], "retired")
+            self.assertEqual(owner.dispatch(first), original)
+            with self.assertRaises(ValueError), owner.export_materials(self.capture):
+                self.fail("retired capture cannot export")
+            with self.assertRaises(ValueError):
+                owner.dispatch(retire(first, original, "c" * 64))
+            latest = owner.dispatch(second)
+            self.assertEqual(latest["status"], "captured")
+            self.assertEqual(owner.dispatch(retire(second, latest, "d" * 64))["status"], "retired")
+            with self.assertRaises(ValueError):
+                owner.dispatch(third)
+            self.assertEqual(list(store.root.iterdir()), [])
+            self.assertEqual(list(paths.iterdir()), [])
+
+    def test_tool_group_exit_controls_bounded_scratch_reclamation(self):
+        backend = linux.LinuxCheckpoint(
+            self.root / "scratch-capture", capability=lambda: True, capture_boundary=None,
+            materials=None, material_mounts=None, candidate_scope=None, candidate_lookup=None,
+            candidate_retire=None, capture_scratch=(1024**2, 32))
+        tool = Mock(pid=22)
+        with (patch.object(linux.subprocess, "Popen", return_value=tool),
+              patch.object(linux.os, "killpg") as signal_group,
+              patch.object(linux, "_mount") as mount,
+              patch.object(linux.ctypes, "CDLL") as libc):
+            libc.return_value.umount2.return_value = 0
+            tool.wait.side_effect = [subprocess.TimeoutExpired("criu", 30), 0]
+            signal_group.side_effect = [None, ProcessLookupError()]
+            with self.assertRaisesRegex(OSError, "timed out"), backend._capture_scratch() as scratch:
+                linux._run_tool(["criu"])
+            self.assertFalse(scratch.exists())
+            self.assertIn("size=1048576,nr_inodes=32", mount.call_args.kwargs["options"])
+            libc.return_value.umount2.assert_called_once()
+            tool.wait.side_effect = [subprocess.TimeoutExpired("criu", 30), subprocess.TimeoutExpired("criu", 5)]
+            signal_group.side_effect = None
+            with self.assertRaises(linux.ToolExitUnknown), backend._capture_scratch():
+                linux._run_tool(["criu"])
+            self.assertTrue(scratch.is_dir())
+            libc.return_value.umount2.assert_called_once()
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
+    def test_pidfd_closed_when_poll_registration_fails(self):
+        process = linux.Process.read(os.getpid())
+        source = linux.Source(process, process, self.root, self.root, (), self.root)
+        backend = linux.LinuxCheckpoint(
+            self.root / "pidfd-capture", capability=lambda: True, capture_boundary=lambda _: nullcontext(source),
+            materials=None, material_mounts=None, candidate_scope=None, candidate_lookup=None,
+            candidate_retire=None)
+        with (patch.object(linux, "source_matches", return_value=True),
+              patch.object(linux, "_state", return_value="R"),
+              patch.object(linux.select, "poll") as poll,
+              patch.object(linux.signal, "pidfd_send_signal") as send):
+            fd = os.open("/dev/null", os.O_RDONLY)
+            try:
+                poll.return_value.register.side_effect = OSError("poll registration failed")
+                with patch.object(linux.os, "pidfd_open", return_value=fd):
+                    with self.assertRaisesRegex(OSError, "poll registration failed"):
+                        backend._capture(self.capture)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                send.assert_not_called()
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def test_wrong_manifest_scope_operation_and_reservation(self):
         for manifest, operation, source, change in (

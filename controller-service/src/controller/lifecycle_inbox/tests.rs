@@ -427,6 +427,40 @@ fn export_closed_fixture(path: &std::path::Path) {
 }
 
 #[test]
+fn initial_workspace_deadline_is_bound_to_the_original_accepted_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut journal = initialize(&path);
+    let request = create("alpha", "session-a");
+    let LifecycleOperation::Create { create, .. } = &request.request.operation else {
+        panic!("test requires the accepted Create");
+    };
+    journal
+        .record_lifecycle_intent(&request, &context(), &mut NeverCrash)
+        .unwrap();
+    let local = journal
+        .admit_lifecycle_create(&request, &context(), admission(), &mut NeverCrash)
+        .unwrap()
+        .local
+        .unwrap();
+    drop(journal);
+    let journal = open(&path);
+    let original = journal
+        .initial_workspace_target(sandbox_controller_core::OperationKey {
+            sandbox: local.sandbox,
+            operation: local.operation,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.create, request.request.binding.key);
+    assert_eq!(original.session, request.request.binding.session);
+    assert_eq!(
+        original.startup_deadline_ms.unwrap().get(),
+        create.startup_deadline_ms
+    );
+}
+
+#[test]
 fn v3_original_create_admission_full_replay_and_restart_keep_distinct_roles_and_owners() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

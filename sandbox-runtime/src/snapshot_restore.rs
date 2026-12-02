@@ -191,6 +191,11 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        if self.config.workcheckpoint_legacy_mmio {
+            return Err(invalid(
+                "workcheckpoint is not eligible for whole-VM snapshot restore",
+            ));
+        }
         let SnapshotRestoreOptions {
             timeout,
             track_dirty_pages,

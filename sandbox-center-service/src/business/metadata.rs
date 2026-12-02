@@ -1,7 +1,7 @@
 //! Pure bounded template metadata and lifecycle cross-reference checks.
 use super::private_builds::{PrivateBuildConfig, PrivateBuilds};
 use super::publication::GlobalPublication;
-use crate::checkpoint::{CheckpointLedger, CheckpointLimits};
+use crate::checkpoint::{CheckpointLedger, CheckpointLimits, CheckpointOwnerRetention};
 use crate::{BranchBatchLimits, PublicTemplate, branch_batch::BranchBatchLedger};
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, LanePhase};
@@ -90,7 +90,9 @@ impl RegistryMetadata {
             self.branch_batches
                 .as_ref()
                 .map(|ledger| (ledger.limits(), ledger.templates())),
-            self.checkpoints.as_ref().map(CheckpointLedger::config),
+            self.checkpoints
+                .as_ref()
+                .map(CheckpointLedger::protected_configuration),
         ))
     }
     /// Internal validation remains hidden even after its active pin settles.
@@ -156,8 +158,7 @@ impl RegistryMetadata {
     pub(super) fn has_branch_key(&self, key: &sandproof_protocol::lifecycle::OperationKey) -> bool {
         self.branch_batches
             .as_ref()
-            .and_then(|ledger| ledger.find(key))
-            .is_some()
+            .is_some_and(|ledger| ledger.find(key).is_some() || ledger.has_close_key(key))
     }
 
     pub(super) fn checkpoint_blocks_session(
@@ -186,9 +187,24 @@ impl RegistryMetadata {
     /// # Errors
     /// Unregistered templates, invalid capacity and repeated provisioning are refused.
     pub fn with_checkpoints(
+        self,
+        limits: CheckpointLimits,
+        templates: Vec<ResourceId>,
+    ) -> Result<Self, PortError> {
+        self.with_checkpoint_owner_retention(limits, templates, Vec::new())
+    }
+
+    /// Explicitly provision checkpoint persistence with per-owner material deadlines.
+    /// Owners without an override use the deployment defaults. The owner must
+    /// be registered on the attached center and overrides cannot raise its cap.
+    ///
+    /// # Errors
+    /// Refuses unregistered templates, invalid policies and repeat provisioning.
+    pub fn with_checkpoint_owner_retention(
         mut self,
         limits: CheckpointLimits,
         templates: Vec<ResourceId>,
+        owner_retention: Vec<CheckpointOwnerRetention>,
     ) -> Result<Self, PortError> {
         if self.checkpoints.is_some() {
             return Err(PortError::Conflict);
@@ -200,9 +216,50 @@ impl RegistryMetadata {
         }) {
             return Err(PortError::Invalid);
         }
-        self.checkpoints =
-            Some(CheckpointLedger::new(limits, templates).map_err(|_| PortError::Invalid)?);
+        self.checkpoints = Some(
+            CheckpointLedger::new(limits, templates, owner_retention)
+                .map_err(|_| PortError::Invalid)?,
+        );
         Ok(self)
+    }
+
+    /// Register one standard whole-root writer in the original protected ledger.
+    ///
+    /// # Errors
+    /// Rejects an unverified descriptor, kernel, base image or material identity.
+    pub fn with_standard_whole_root_checkpoints(
+        self,
+        limits: CheckpointLimits,
+        revision: ResourceId,
+        material: sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
+    ) -> Result<Self, PortError> {
+        const MEMCG_KERNEL: &str =
+            "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e";
+        const MEMCG_KERNEL_BYTES: u64 = 45_435_440;
+        let descriptor = self.artifact_binding(&revision, material.template.as_bytes())?;
+        if !material.valid()
+            || descriptor.kernel.sha256 != MEMCG_KERNEL
+            || descriptor.kernel.size_bytes != MEMCG_KERNEL_BYTES
+            || descriptor
+                .rootfs
+                .sha256
+                .as_bytes()
+                .chunks_exact(2)
+                .zip(material.base.as_bytes())
+                .any(|(pair, byte)| {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    pair != [HEX[usize::from(*byte >> 4)], HEX[usize::from(*byte & 15)]]
+                })
+        {
+            return Err(PortError::Invalid);
+        }
+        let mut metadata = self.with_checkpoints(limits, vec![revision.clone()])?;
+        metadata
+            .checkpoints
+            .as_mut()
+            .ok_or(PortError::Conflict)?
+            .register_whole_root(revision, material);
+        Ok(metadata)
     }
 
     /// Explicitly provision bounded training metadata with the original center state.
@@ -461,6 +518,18 @@ impl BusinessMetadata for RegistryMetadata {
                             && !ledger.shares_historical_batch(batch)
                     })
                 })
+        }) {
+            return false;
+        }
+        if self.branch_batches.as_ref().is_some_and(|batches| {
+            batches.close_keys().any(|key| {
+                &key.deployment != center.deployment()
+                    || center.has_lifecycle_key(&key)
+                    || self
+                        .checkpoints
+                        .as_ref()
+                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
+            })
         }) {
             return false;
         }

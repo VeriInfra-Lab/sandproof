@@ -217,8 +217,13 @@ impl Gateway {
             Ok(request) => request,
             Err(rejection) => return rejection,
         };
-        let response_result = match route.branch {
-            Some(selector) => {
+        let response_result = match (route.restored, route.branch) {
+            (Some(restored), _) => {
+                client
+                    .stream_restored_data(&identity, &restored, request, lease, deadline)
+                    .await
+            }
+            (None, Some(selector)) => {
                 let access =
                     sandproof_controller_service::application::branching::BranchAccessIdentity {
                         parent: identity,
@@ -228,7 +233,7 @@ impl Gateway {
                     .stream_branch_data(&access, request, lease, deadline)
                     .await
             }
-            None => {
+            (None, None) => {
                 client
                     .stream_data(&identity, request, lease, deadline)
                     .await

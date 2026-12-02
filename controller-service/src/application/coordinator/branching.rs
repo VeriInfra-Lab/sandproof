@@ -16,6 +16,48 @@ use sandproof_protocol::lifecycle::{
 };
 use sha2::{Digest, Sha256};
 
+impl<H: ControllerHost> super::Inner<H> {
+    pub(super) fn restore_branch_pin(
+        &self,
+        parent: sandbox_controller_core::SandboxId,
+        selector: &BranchAccessSelector,
+    ) -> Option<&BranchPins> {
+        self.branch_data_pins
+            .get(&parent.0)?
+            .get(selector.branch.as_str())
+            .filter(|pin| pin.selector == *selector)
+    }
+
+    pub(super) fn reopen_branch_restore_pin(
+        &mut self,
+        parent: sandbox_controller_core::SandboxId,
+        selector: &BranchAccessSelector,
+    ) -> Result<(), ApplicationError> {
+        let handles = self.branch_data_pins.entry(parent.0).or_default();
+        let id = selector.branch.as_str();
+        if let Some(pin) = handles.get(id) {
+            if pin.selector != *selector {
+                return Err(ApplicationError::Conflict);
+            }
+            if !*pin.revoked.borrow() {
+                return Ok(());
+            }
+            if !pin.drained() {
+                return Err(ApplicationError::Busy);
+            }
+        }
+        handles.insert(
+            id.to_owned(),
+            BranchPins {
+                selector: selector.clone(),
+                revoked: watch::channel(false).0,
+                drain: DataLease::default(),
+            },
+        );
+        Ok(())
+    }
+}
+
 pub(super) struct BranchPins {
     selector: BranchAccessSelector,
     revoked: watch::Sender<bool>,
@@ -135,6 +177,23 @@ impl<H: ControllerHost> ControllerApplication<H> {
             },
             phase,
         )))
+    }
+
+    /// Replay an exact branch release previously committed after physical drain.
+    /// # Errors
+    /// A stale carrier, changed plan or uncertain journal supplies no receipt.
+    pub fn host_branch_release_recorded(
+        &self,
+        request: &BranchControlRequest,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+    ) -> Result<bool, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .host_branch_release_recorded(request, context, key, self.clock.now_ms()?)
+            .map_err(route_error)
     }
 
     /// Read the independent original Prepare/Activate receipts after the
@@ -289,6 +348,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         observed: &BranchTarget,
     ) -> Result<(), ApplicationError> {
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if inner
+            .journal
+            .checkpoint_restore_branch_ingress_closed(&identity.selector)
+            .map_err(route_error)?
+        {
+            return Err(ApplicationError::Busy);
+        }
         let route = inner
             .journal
             .host_branch_data_route(identity, context, DataKind::Exec, self.clock.now_ms()?)
@@ -327,6 +393,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         kind: DataKind,
     ) -> Result<(HostBranchPermit, String), ApplicationError> {
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if inner
+            .journal
+            .checkpoint_restore_branch_ingress_closed(&identity.selector)
+            .map_err(route_error)?
+        {
+            return Err(ApplicationError::Busy);
+        }
         let route = inner
             .journal
             .host_branch_data_route(identity, context, kind, self.clock.now_ms()?)
@@ -377,6 +450,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
         launch: impl FnOnce(&H, &HostBranchRoute) -> Result<T, ApplicationError>,
     ) -> Result<T, ApplicationError> {
         let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if inner
+            .journal
+            .checkpoint_restore_branch_ingress_closed(&permit.identity.selector)
+            .map_err(route_error)?
+        {
+            return Err(ApplicationError::Busy);
+        }
         let current = inner
             .journal
             .host_branch_data_route(

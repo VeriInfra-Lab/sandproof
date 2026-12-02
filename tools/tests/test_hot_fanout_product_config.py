@@ -10,6 +10,8 @@ import unittest
 MODULE = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tests/system/_hot_fanout_config.py"))
 descriptor_digest = MODULE["descriptor_digest"]
 protected_configs = MODULE["protected_configs"]
+protected_checkpoint_save = MODULE["protected_checkpoint_save"]
+protected_checkpoint_preparation = MODULE["protected_checkpoint_preparation"]
 
 
 class HotFanoutProductConfigTests(unittest.TestCase):
@@ -80,3 +82,80 @@ class HotFanoutProductConfigTests(unittest.TestCase):
             protected_configs(self.center, [self.host], self.receipt)
         self.assertNotIn("branching", self.center)
         self.assertNotIn("hot_fanout", self.host["native"])
+
+    def checkpoint_policy(self):
+        self.center.update(deployment_id="gate-a", bind="127.0.0.1:3000",
+                           credentials=[{"tenant": 1}], tenants=[{"tenant": "1"}])
+        self.host["inbox"] = {"node": {"deployment_id": "gate-a"}}
+        protected_configs(self.center, [self.host], self.receipt)
+        return dict(scope="workspace", storage_bytes=100, max_bytes=120,
+                    limits={"max_storage_bytes_per_owner": 200}, root="/private/materials",
+                    tool_sha256="ab" * 32, max_checkpoints=3, stream_timeout_ms=1000)
+
+    def test_save_uses_the_original_global_and_host_local_pins(self):
+        protected_checkpoint_save(self.center, [self.host], self.checkpoint_policy())
+        center = self.center["checkpoint_save"]
+        host = self.host["checkpoint_save"]
+        self.assertEqual(center["isolated_validation"], host["isolated_validation"])
+        self.assertEqual(center["isolated_validation"]["descriptor_digest"], list(descriptor_digest(self.staged)))
+        self.assertEqual(host["local_descriptor_digest"], self.host["native"]["hot_fanout"]["template"]["descriptor_digest"])
+        self.assertNotEqual(host["template"], host["local_descriptor_digest"])
+        self.assertEqual(host["tool"], [0xAB] * 32)
+        self.assertEqual(host["native_pin"], "warm0")
+        self.assertNotIn("runtime", host)
+
+    def test_save_refuses_a_foreign_host_or_non_loopback_listener(self):
+        policy = self.checkpoint_policy()
+        self.host["inbox"]["node"]["deployment_id"] = "foreign"
+        with self.assertRaises(ValueError):
+            protected_checkpoint_save(self.center, [self.host], policy)
+        self.host["inbox"]["node"]["deployment_id"] = "gate-a"
+        self.center["bind"] = "0.0.0.0:3000"
+        with self.assertRaises(ValueError):
+            protected_checkpoint_save(self.center, [self.host], policy)
+        self.assertNotIn("checkpoint_save", self.center)
+        self.assertNotIn("checkpoint_save", self.host)
+
+    def test_standard_whole_root_projects_one_material_and_carrier_identity(self):
+        revision = "wholecheckpoint-stable-memcg-v1"
+        for value in (self.staged, self.receipt["binding"]):
+            value.update(template_id="wholecheckpoint", revision="stable-memcg-v1")
+        self.center["template_registrations"] = [dict(template_id="wholecheckpoint", revision=revision)]
+        self.receipt["native_hot_fanout"]["template"]["descriptor_digest"] = list(
+            descriptor_digest(self.receipt["binding"]))
+        policy = self.checkpoint_policy()
+        policy["scope"] = "training-whole-root-v1"
+        files = {
+            path: dict(bytes=100, sha256=f"{index:02x}" * 32)
+            for index, path in enumerate((
+                "/opt/sandproof-hot-fanout/checkpoint.pyz", "/usr/lib/sandproof-checkpoint/runtime.zip",
+                "/etc/sandproof-checkpoint/workspace.json", "/etc/systemd/system/sandproof-whole-root.service",
+                "/usr/lib/sandproof-checkpoint/criu-real", "/opt/sandproof-hot-fanout/whole-root.ext4"), 1)
+        }
+        tools = dict(schema=1, files=files)
+        with self.assertRaisesRegex(ValueError, "verified installed tool manifest"):
+            protected_checkpoint_save(self.center, [self.host], policy)
+        incomplete = dict(schema=1, files={path: row for path, row in files.items() if "criu-real" not in path})
+        with self.assertRaisesRegex(ValueError, "criu-real"):
+            protected_checkpoint_save(self.center, [self.host], policy, tools=incomplete)
+        self.assertNotIn("checkpoint_save", self.center)
+        self.assertNotIn("checkpoint_save", self.host)
+
+        protected_checkpoint_save(self.center, [self.host], policy, tools=tools)
+        material = self.center["checkpoint_save"]["whole_root_material"]
+        with self.assertRaisesRegex(ValueError, "registered material format"):
+            protected_checkpoint_preparation([self.host])
+        with self.assertRaisesRegex(ValueError, "differs from the registered Save"):
+            protected_checkpoint_preparation([self.host], material=dict(material, tool=[0] * 32))
+        protected_checkpoint_preparation([self.host], material=material)
+        prepared = self.host["checkpoint_preparation"]
+        [version] = prepared["material_versions"]
+        [reader] = prepared["readers"]
+        self.assertEqual(version["key"], dict(template_revision=revision, template=material["template"],
+                                             scope=policy["scope"], tool=material["tool"]))
+        self.assertEqual(reader, dict(revision=revision, descriptor=material["template"],
+                                      runtime=material["writer_runtime"]))
+        self.assertEqual(version["format"], "whole_root_v1")
+        self.assertEqual(version["verified_readers"], [])
+        for name in ("base", "writer_runtime", "mount_rules", "capture_policy"):
+            self.assertEqual(version[name], material[name])

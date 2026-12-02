@@ -99,6 +99,73 @@ impl ControllerJournal {
         tx.commit()?;
         Ok(local)
     }
+
+    /// Resolve the same physical incarnation after an adopted Save. A newer
+    /// access key may select that incarnation, but never a replacement VM.
+    /// A missing/currently inaccessible execution alone is not exit evidence.
+    pub(crate) fn checkpoint_staging_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        use sandproof_protocol::lifecycle::TerminalStatus;
+
+        original
+            .validate(context)
+            .map_err(|_| JournalError::Conflict)?;
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        codec::validate(&tx, &world)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        inbox.verify_context(context)?;
+        let Some(session) = inbox.sessions.iter().find(|session| {
+            session.id == original.session && session.owner == original.operation.owner
+        }) else {
+            if inbox.lanes.iter().any(|lane| {
+                lane.last_retired.as_ref().is_some_and(|last| {
+                    let binding = &last.request.request.binding;
+                    last.status == TerminalStatus::Cleaned
+                        && last.request.center == original.center
+                        && binding.session == original.session
+                        && binding.key.owner == original.operation.owner
+                        && binding.node == original.node
+                        && last.request.accepted_version > original.accepted_version
+                })
+            }) {
+                return Ok(None);
+            }
+            return Err(JournalError::UnresolvedAction);
+        };
+        if !session.entries.iter().any(|entry| {
+            let binding = &entry.intent.request.binding;
+            entry.intent.accepted_version == original.accepted_version
+                && binding.key == original.operation
+                && binding.node == original.node
+        }) {
+            return Err(JournalError::Conflict);
+        }
+        let current = &session
+            .last_entry()
+            .ok_or(JournalError::CorruptStore)?
+            .intent;
+        if session.terminal {
+            return if destroy_cleaned(&tx, &world, &inbox, current, context)? {
+                Ok(None)
+            } else {
+                Err(JournalError::UnresolvedAction)
+            };
+        }
+        if session.incarnation != Some(original.incarnation)
+            || current.request.binding.node != original.node
+        {
+            return Err(JournalError::UnresolvedAction);
+        }
+        let mut route = original.clone();
+        route.operation = current.request.binding.key.clone();
+        route.accepted_version = current.accepted_version;
+        Ok(Some(route))
+    }
 }
 
 // Shared by readonly observation, durable confirmation and retirement. This
@@ -182,5 +249,59 @@ impl ControllerJournal {
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(matches)
+    }
+
+    /// Resolve the current native Create back to its original accepted host inbox entry.
+    pub(crate) fn initial_workspace_target(
+        &self,
+        key: sandbox_controller_core::OperationKey,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>, JournalError>
+    {
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let Some(inbox) = codec::load(&tx)? else {
+            return Ok(None);
+        };
+        codec::validate(&tx, &world)?;
+        let session = inbox.sessions.iter().find(|session| {
+            session.local.is_some_and(|local| {
+                local.sandbox == key.sandbox && local.operation == key.operation
+            })
+        });
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let (entry, startup_deadline_ms) = session
+            .entries
+            .iter()
+            .find_map(|entry| {
+                let LifecycleOperation::Create {
+                    create,
+                    target_incarnation,
+                    ..
+                } = &entry.intent.request.operation
+                else {
+                    return None;
+                };
+                (entry.intent.accepted_version == session.current_version
+                    && entry.local_operation == Some(key.operation)
+                    && session.incarnation == Some(*target_incarnation))
+                .then_some((entry, create.startup_deadline_ms))
+            })
+            .filter(|_| !session.terminal && session.refusal.is_none())
+            .ok_or(JournalError::Conflict)?;
+        let target = sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
+            create: entry.intent.request.binding.key.clone(),
+            session: entry.intent.request.binding.session.clone(),
+            startup_deadline_ms: Some(
+                startup_deadline_ms
+                    .try_into()
+                    .map_err(|_| JournalError::CorruptStore)?,
+            ),
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(Some(target))
     }
 }

@@ -636,12 +636,11 @@ impl WorkRecovery for NodeHost {
         match self.worker.observe_action(action) {
             Ok(receipt) => Some(receipt),
             Err(error) => {
-                project(
+                crate::linux::emit_work_fault(
                     FaultStage::Observe,
                     FaultContext::action(action),
                     error.as_ref(),
-                )
-                .emit();
+                );
                 None
             }
         }
@@ -980,6 +979,21 @@ impl DataRelay for NodeHost {
             })
     }
 
+    fn restore_original_data_drained(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .restore_original_data_drained(context)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::DataGate,
+                    FaultContext::slot(context),
+                )
+            })
+    }
+
     fn data_gate_drained(&self, context: &HostSlotContext) -> Result<bool, ApplicationError> {
         self.worker.data_gate_drained(context).map_err(|error| {
             busy(
@@ -1192,6 +1206,43 @@ impl LaunchConfiguration for NodeHost {
     ) -> Result<bool, ApplicationError> {
         self.worker
             .has_bound_launch_secret(sandbox, generation, options)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::CheckCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn put_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        token: &str,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<(), ApplicationError> {
+        self.worker
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::PutCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn has_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
             .map_err(|error| {
                 busy(
                     error.as_ref(),

@@ -1,4 +1,4 @@
-//! Public save, logical delete and reads backed by the original Redis authority.
+//! Public checkpoint operations backed by the original Redis authority.
 
 use crate::{
     CenterApplication, HostPort, TemplateProvider, application::tenant_id,
@@ -54,6 +54,14 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         request: Request,
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
+        if matches!(&request.action, Action::Close { .. }) {
+            return self
+                .application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_checkpoint_branch_close(&owner, &request, self.application.now()?);
+        }
         if matches!(&request.action, Action::Delete { .. }) {
             return self
                 .application
@@ -61,6 +69,14 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
                 .logically_delete_checkpoint(&owner, &request, self.application.now()?);
+        }
+        if matches!(&request.action, Action::Restore { .. }) {
+            return self
+                .application
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_checkpoint_restore(&owner, &request, self.application.now()?);
         }
         if matches!(
             &request.action,

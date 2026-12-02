@@ -6,6 +6,7 @@ use crate::{
     lifecycle::{ContentDigest, LifecycleAccessIdentity, OperationKey},
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,4 +79,63 @@ pub enum RestorePreparationStatus {
     CleaningUp {
         evidence: ContentDigest,
     },
+}
+
+/// Original selected recovery and its single protected listener assignment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreActivationPermit {
+    pub dispatch: RestoreDispatch,
+    pub prepared: ContentDigest,
+    pub port: NonZeroU16,
+}
+
+impl RestoreActivationPermit {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.dispatch.valid() && *self.prepared.as_bytes() != [0; 32]
+    }
+}
+
+/// Once the original host verifies all effects, this receipt may select the SDK route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreActivationReceipt {
+    pub permit: RestoreActivationPermit,
+    pub activated: ContentDigest,
+    pub listener: ContentDigest,
+    pub source_revoked: ContentDigest,
+}
+
+impl RestoreActivationReceipt {
+    #[must_use]
+    pub fn matches(&self, permit: &RestoreActivationPermit) -> bool {
+        self.permit == *permit
+            && [self.activated, self.listener, self.source_revoked]
+                .iter()
+                .all(|value| *value.as_bytes() != [0; 32])
+    }
+}
+
+/// Protected SDK route identity. The host resolves the credential in its original ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRouteIdentity {
+    pub operation: OperationKey,
+    pub execution: TargetExecution,
+    pub port: NonZeroU16,
+    pub listener: ContentDigest,
+}
+
+impl RestoreRouteIdentity {
+    #[must_use]
+    pub fn matches_parent(&self, parent: &LifecycleAccessIdentity) -> bool {
+        self.operation.owner == parent.operation.owner
+            && self.operation.deployment == parent.operation.deployment
+            && self.operation != parent.operation
+            && self.execution.session == parent.session
+            && self.execution.incarnation == parent.incarnation
+            && *self.listener.as_bytes() != [0; 32]
+            && !matches!(&self.execution.target, TargetId::Original { session } if *session != parent.session)
+    }
 }

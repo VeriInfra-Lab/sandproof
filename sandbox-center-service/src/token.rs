@@ -3,6 +3,7 @@
 use ring::hmac;
 use sandproof_api::PortError;
 use sandproof_controller_service::application::branching::BranchAccessSelector;
+use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
 use sandproof_protocol::lifecycle::LifecycleAccessIdentity;
 
 pub(crate) struct Tokens(hmac::Key);
@@ -60,6 +61,14 @@ impl Tokens {
         self.verify_message(|| branch_message(selector), token)
     }
 
+    pub(crate) fn issue_restored(&self, route: &RestoreRouteIdentity) -> Result<String, PortError> {
+        restored_message(route).map(|message| self.sign(&message))
+    }
+
+    pub(crate) fn verify_restored(&self, route: &RestoreRouteIdentity, token: &str) -> bool {
+        self.verify_message(|| restored_message(route), token)
+    }
+
     fn verify_message(
         &self,
         message: impl FnOnce() -> Result<Vec<u8>, PortError>,
@@ -84,6 +93,11 @@ impl Tokens {
 fn branch_message(selector: &BranchAccessSelector) -> Result<Vec<u8>, PortError> {
     let mut message = b"sandproof/center/branch-token\0".to_vec();
     message.extend(serde_json::to_vec(selector).map_err(|_| PortError::Busy)?);
+    Ok(message)
+}
+fn restored_message(route: &RestoreRouteIdentity) -> Result<Vec<u8>, PortError> {
+    let mut message = b"sandproof/center/restored-data-token\0".to_vec();
+    message.extend(serde_json::to_vec(route).map_err(|_| PortError::Busy)?);
     Ok(message)
 }
 fn digit(byte: u8) -> Option<u8> {

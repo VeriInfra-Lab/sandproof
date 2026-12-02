@@ -34,7 +34,8 @@ pub use linux::{
     RetirementManifest, Runtime, RuntimeConfig, RuntimeError, RuntimeHelperGate,
     RuntimeHelperGuard, RuntimeHostSlot, RuntimeObservationConfig, RuntimePhysicalObserver,
     RuntimeProcessIdentity, RuntimeRouteSnapshot, RuntimeRouteState, SnapshotLayout,
-    SnapshotRestoreOptions, SourceConfigurationLimits, VmState, check_trusted_path,
+    SnapshotRestoreOptions, SourceConfigurationLimits, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+    WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, check_trusted_path,
     check_trusted_path_for_owner,
 };
 

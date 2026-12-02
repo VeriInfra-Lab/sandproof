@@ -99,21 +99,32 @@ impl LifecycleReceiver for RegisteredHost {
             .as_ref()
             .filter(|config| {
                 config.historical_fork
-                    && config.revision == claim.template_revision
-                    && config.scope == claim.scope
                     && config.isolated_validation.tenant.get().to_string()
                         == claim.reader.owner.as_str()
             })
             .cloned()
             .ok_or(ReceiveError::Unavailable)?;
+        let preparation = self
+            .checkpoint_preparation
+            .as_ref()
+            .filter(|preparation| preparation.root == config.root)
+            .ok_or(ReceiveError::Unavailable)?;
+        let descriptor = preparation
+            .readers
+            .iter()
+            .find(|reader| reader.revision == claim.template_revision)
+            .map(|reader| reader.descriptor)
+            .or_else(|| {
+                (preparation.readers.is_empty()
+                    && config.revision == claim.template_revision
+                    && config.scope == claim.scope)
+                    .then_some(config.isolated_validation.descriptor_digest)
+            })
+            .ok_or(ReceiveError::Unavailable)?;
         let carrier = self
             .facade
             .lifecycle()
-            .historical_fork_carrier(
-                context.clone(),
-                call.material.clone(),
-                config.isolated_validation.descriptor_digest,
-            )
+            .historical_fork_carrier(context.clone(), call.material.clone(), descriptor)
             .await?;
         let runtime = NodeHost::checkpoint_runtime_id(&self.native_namespace, carrier.vm());
         let binding = sandproof_host_service::HistoricalPrepareBinding {
@@ -123,7 +134,7 @@ impl LifecycleReceiver for RegisteredHost {
                 .map_err(|_| ReceiveError::Conflict)?,
             runtime_generation: std::num::NonZeroU64::new(carrier.generation())
                 .ok_or(ReceiveError::Conflict)?,
-            descriptor: config.isolated_validation.descriptor_digest,
+            descriptor,
             max_material_bytes: config.max_bytes,
         };
         if !matches!(
@@ -167,11 +178,72 @@ impl LifecycleReceiver for RegisteredHost {
             .await
     }
 
-    async fn checkpoint_save(
+    async fn checkpoint_restore(
+        &self,
+        call: sandproof_internal::checkpoint_restore::RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
+        ReceiveError,
+    > {
+        Box::pin(self.receive_checkpoint_restore(call, context)).await
+    }
+
+    async fn checkpoint_restore_activation(
+        &self,
+        call: sandproof_internal::checkpoint_restore::RestoreActivationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_protocol::checkpoint::restore::RestoreActivationReceipt>,
+        ReceiveError,
+    > {
+        self.receive_checkpoint_restore_activation(call, context)
+            .await
+    }
+
+    async fn checkpoint_restore_phase(
+        &self,
+        call: sandproof_internal::checkpoint_restore::RestorePhaseCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_internal::checkpoint_restore::RestorePhaseReceipt>, ReceiveError>
+    {
+        self.receive_checkpoint_restore_phase(call, context).await
+    }
+
+    async fn checkpoint_retirement(
+        &self,
+        permit: sandproof_internal::checkpoint_retirement::CheckpointMaterialRetirement,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_internal::checkpoint_retirement::CheckpointMaterialRetired>,
+        ReceiveError,
+    > {
+        use sandproof_controller_service::application::ApplicationError;
+        let config = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|config| {
+                permit.saving_operation.owner.as_str()
+                    == config.isolated_validation.tenant.get().to_string()
+            })
+            .ok_or(ReceiveError::Unavailable)?;
+        self.facade
+            .lifecycle()
+            .retire_checkpoint_materials(context, config.root.clone(), permit)
+            .await
+            .map_err(|error| match error {
+                ApplicationError::Conflict
+                | ApplicationError::Invalid
+                | ApplicationError::NotFound => ReceiveError::Conflict,
+                _ => ReceiveError::Unavailable,
+            })
+    }
+
+    async fn checkpoint_save_outcome(
         &self,
         call: sandproof_protocol::checkpoint::host::SaveCall,
         context: AuthenticatedCenterContext,
-    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError> {
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveOutcome>, ReceiveError> {
         let intent = &call.dispatch.intent;
         let config = self
             .checkpoint_save
@@ -185,16 +257,17 @@ impl LifecycleReceiver for RegisteredHost {
             })
             .cloned()
             .ok_or(ReceiveError::Unavailable)?;
-        let generation = call.dispatch.parent.incarnation;
         self.facade
             .lifecycle()
-            .drive_checkpoint_capture(
+            .drive_checkpoint_save_outcome(
                 context,
                 call.dispatch,
                 config.root.clone(),
                 call.observe,
                 config.isolated_validation.descriptor_digest,
                 move |host, parent| {
+                    use sandproof_controller_service::application::ApplicationError;
+
                     let control = host
                         .prepare_branch_control(
                             parent.sandbox(),
@@ -203,15 +276,21 @@ impl LifecycleReceiver for RegisteredHost {
                             &config.native_pin,
                             1,
                         )?
-                        .ok_or(
-                            sandproof_controller_service::application::ApplicationError::Conflict,
-                        )?;
+                        .ok_or(ApplicationError::Conflict)?;
+                    let runtime = control
+                        .runtime_id()
+                        .try_into()
+                        .map_err(|_| ApplicationError::Conflict)?;
+                    let generation = parent
+                        .generation()
+                        .try_into()
+                        .map_err(|_| ApplicationError::Conflict)?;
                     let guest = NativeSaveGuest(
                         control,
                         std::time::Duration::from_millis(config.stream_timeout_ms.get()),
                     );
                     if !call.observe {
-                        guest.require_checkpoint_probe(&config.runtime, generation)?;
+                        guest.require_checkpoint_probe(&runtime, generation)?;
                     }
                     Ok((
                         guest,
@@ -220,7 +299,7 @@ impl LifecycleReceiver for RegisteredHost {
                             scope: config.scope,
                             template: config.template,
                             tool: config.tool,
-                            runtime: config.runtime,
+                            runtime,
                             generation,
                         },
                     ))
@@ -305,6 +384,40 @@ impl LifecycleReceiver for RegisteredHost {
     }
 }
 impl DataReceiver for RegisteredHost {
+    async fn receive_restored_data(
+        &self,
+        identity: LifecycleAccessIdentity,
+        route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        context: AuthenticatedCenterContext,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        let Some(config) = self.checkpoint_save.as_ref().filter(|config| {
+            config.isolated_validation.tenant.get().to_string() == route.operation.owner.as_str()
+        }) else {
+            return sandproof_data_transport::response(axum::http::StatusCode::UNAUTHORIZED);
+        };
+        let Some(preparation) = self
+            .checkpoint_preparation
+            .as_ref()
+            .filter(|preparation| preparation.root == config.root)
+        else {
+            return sandproof_data_transport::response(axum::http::StatusCode::UNAUTHORIZED);
+        };
+        self.facade
+            .receive_restored_data(
+                preparation.root.clone(),
+                identity,
+                route,
+                context,
+                request,
+                |host, carrier, process| {
+                    host.checkpoint_candidate_control(carrier, process)
+                        .map(|_| ())
+                },
+            )
+            .await
+    }
+
     async fn receive_data(
         &self,
         identity: LifecycleAccessIdentity,
@@ -370,7 +483,7 @@ impl NativeSaveGuest {
     fn require_checkpoint_probe(
         &self,
         runtime_id: &sandproof_protocol::ResourceId,
-        generation: sandproof_protocol::lifecycle::IncarnationId,
+        generation: std::num::NonZeroU64,
     ) -> Result<(), sandproof_controller_service::application::ApplicationError> {
         use sandproof_controller_service::application::ApplicationError;
         use sandproof_host_service::CheckpointGuestPort;
@@ -420,6 +533,43 @@ impl sandproof_host_service::CheckpointGuestPort for NativeSaveGuest {
             .map_err(|_| sandproof_controller_service::JournalError::UnresolvedAction)?;
         let header = stream.reply()?;
         Ok((header, stream))
+    }
+
+    fn capture_failure_cleanup(
+        &self,
+        request: &[u8],
+        manifest: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::application::ApplicationError> {
+        use sandproof_controller_service::application::ApplicationError;
+        use std::io::Write as _;
+
+        let len = u32::try_from(manifest.len())
+            .ok()
+            .filter(|len| (1..=32_768).contains(len))
+            .ok_or(ApplicationError::Invalid)?;
+        let mut stream = self.0.open_checkpoint_material(request, self.1)?;
+        stream
+            .write_all(&len.to_be_bytes())
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        stream
+            .write_all(manifest)
+            .map_err(|_| ApplicationError::OutcomeUnknown)?;
+        stream.reply().map_err(|_| ApplicationError::OutcomeUnknown)
+    }
+
+    fn original_process_exited(
+        &self,
+        source: &sandproof_controller_service::capture::SourceProcessIdentity,
+    ) -> bool {
+        use sandproof_controller_service::application::branching::{
+            BranchProviderReply, BranchProviderRequest,
+        };
+
+        matches!(
+            self.0
+                .exchange(BranchProviderRequest::ConfirmParentExit(source)),
+            Ok(BranchProviderReply::ParentExited)
+        )
     }
 }
 

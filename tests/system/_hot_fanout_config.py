@@ -11,8 +11,11 @@ _require_assertions()
 from copy import deepcopy
 import hashlib
 import json
+from ipaddress import ip_address
 from pathlib import Path
 import re
+
+WHOLE_ROOT_SCOPE = "training-whole-root-v1"
 
 
 def descriptor_digest(binding):
@@ -86,3 +89,136 @@ def protected_configs(center, hosts, receipt):
         "limits": {"max_batches": max_batches, "max_branches_per_vm": max_branches, "first_port": 31000},
         "template_revisions": [revision],
     }
+
+
+def whole_root_material(staged, tool_sha256, tools):
+    """Identify the exact installed runtime and the code/config behind its policy."""
+    if (staged["template_id"], staged["revision"]) != ("wholecheckpoint", "stable-memcg-v1"):
+        raise ValueError("whole-root material requires the registered standard template")
+    if (not isinstance(tools, dict) or tools.get("schema") != 1
+            or not isinstance(tools.get("files"), dict)):
+        raise ValueError("whole-root material requires the verified installed tool manifest")
+    entries = tools["files"]
+
+    def installed(path):
+        row = entries.get(path)
+        if (not isinstance(row, dict) or set(row) != {"bytes", "sha256"}
+                or type(row["bytes"]) is not int or row["bytes"] <= 0
+                or not isinstance(row["sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
+            raise ValueError(f"missing exact whole-root tool identity: {path}")
+        return bytes.fromhex(row["sha256"])
+
+    kernel = bytes.fromhex(staged["kernel"]["sha256"])
+    base = bytes.fromhex(staged["rootfs"]["sha256"])
+    tool = bytes.fromhex(tool_sha256)
+    launcher = installed("/opt/sandproof-hot-fanout/checkpoint.pyz")
+    runtime = installed("/usr/lib/sandproof-checkpoint/runtime.zip")
+    profile = installed("/etc/sandproof-checkpoint/workspace.json")
+    root_unit = installed("/etc/systemd/system/sandproof-whole-root.service")
+    criu = installed("/usr/lib/sandproof-checkpoint/criu-real")
+    inner_base = installed("/opt/sandproof-hot-fanout/whole-root.ext4")
+
+    def digest(label, *parts):
+        return list(hashlib.sha256(label + b"\0" + b"".join(parts)).digest())
+
+    return dict(template=list(descriptor_digest(staged)), base=list(base), tool=list(tool),
+                writer_runtime=digest(b"whole-root-runtime-v1", kernel, base, tool),
+                mount_rules=digest(b"whole-root-mount-rules-v1", launcher, runtime, profile, root_unit, inner_base),
+                capture_policy=digest(b"whole-root-freeze-copy-criu-v1", launcher, runtime, profile, criu))
+
+
+def protected_checkpoint_save(center, hosts, policy, *, tools=None):
+    """Project the Gate A grant into the existing protected deployment files."""
+    [host] = hosts
+    [staged] = center["templates"]["templates"]
+    [registration] = center["template_registrations"]
+    [credential] = center["credentials"]
+    [budget] = center["tenants"]
+    deployment = center["deployment_id"]
+    host_node = host["inbox"]["node"]
+    if (staged["owner"] != 1 or credential["tenant"] != 1 or budget["tenant"] != "1"
+            or host_node["deployment_id"] != deployment
+            or not ip_address(center["bind"].rsplit(":", 1)[0].strip("[]")).is_loopback
+            or "checkpoint_save" in center or "checkpoint_save" in host):
+        raise ValueError("checkpoint validation requires one fresh isolated deployment")
+    pin = host["native"]["hot_fanout"]["template"]
+    [revision] = center["branching"]["template_revisions"]
+    if registration["revision"] != revision or registration["template_id"] != staged["template_id"]:
+        raise ValueError("checkpoint template differs from the registered startup template")
+    expected_fields = {"scope", "storage_bytes", "limits", "root", "tool_sha256",
+                       "max_checkpoints", "max_bytes", "stream_timeout_ms"}
+    if (set(policy) != expected_fields
+            or not Path(policy["root"]).is_absolute()
+            or re.fullmatch(r"[0-9a-f]{64}", policy["tool_sha256"]) is None
+            or not 0 < policy["storage_bytes"] <= min(
+                policy["max_bytes"], policy["limits"]["max_storage_bytes_per_owner"])):
+        raise ValueError("invalid protected checkpoint material policy")
+    whole_root = policy["scope"] == WHOLE_ROOT_SCOPE
+    if not whole_root and (tools is not None or policy["scope"] not in (
+            "workspace", "training-workspace", "training-workspace-v1")):
+        raise ValueError("unregistered checkpoint scope or whole-root tools")
+    material = whole_root_material(staged, policy["tool_sha256"], tools) if whole_root else None
+    digest = list(descriptor_digest(staged))
+    pin["checkpoint_bootstrap"] = True
+    pin["checkpoint_scope"] = policy["scope"]
+    validation = dict(deployment=deployment, tenant=1, descriptor_digest=digest)
+    center["checkpoint_save"] = dict(revision=revision, scope=policy["scope"],
+        storage_bytes=policy["storage_bytes"], limits=deepcopy(policy["limits"]),
+        isolated_validation=validation)
+    host["checkpoint_save"] = dict(revision=revision, scope=policy["scope"], root=str(policy["root"]),
+        template=digest, tool=list(bytes.fromhex(policy["tool_sha256"])),
+        native_pin=pin["checkpoint_id"], local_descriptor_digest=pin["descriptor_digest"],
+        max_checkpoints=policy["max_checkpoints"], max_bytes=policy["max_bytes"],
+        stream_timeout_ms=policy["stream_timeout_ms"], isolated_validation=deepcopy(validation))
+    if material is not None:
+        center["checkpoint_save"]["whole_root_material"] = material
+
+
+def protected_checkpoint_preparation(hosts, *, material=None):
+    [host] = hosts
+    accepted = host["checkpoint_save"]
+    if "checkpoint_preparation" in host:
+        raise ValueError("refusing to replace the original checkpoint preparation")
+    scope = accepted.get("scope")
+    whole_root = scope == WHOLE_ROOT_SCOPE
+    if whole_root != (material is not None):
+        raise ValueError("checkpoint preparation must use its exact registered material format")
+    preparation = dict(root=accepted["root"], stream_timeout_ms=accepted["stream_timeout_ms"])
+    if material is not None:
+        revision = accepted["revision"]
+        template, tool = (accepted[name] for name in ("template", "tool"))
+        if (material["template"], material["tool"]) != (template, tool):
+            raise ValueError("checkpoint preparation material differs from the registered Save")
+        preparation["material_versions"] = [dict(
+            key=dict(template_revision=revision, template=template, scope=scope, tool=tool),
+            format="whole_root_v1", writer_runtime=material["writer_runtime"], base=material["base"],
+            mount_rules=material["mount_rules"], capture_policy=material["capture_policy"],
+            verified_readers=[])]
+        preparation["readers"] = [dict(revision=revision, descriptor=template, runtime=material["writer_runtime"])]
+    host["checkpoint_preparation"] = preparation
+
+
+def protected_checkpoint_cold(center, hosts, deadlines):
+    """Enable just the protected historical carrier for the isolated cold Fork slice."""
+    [host] = hosts
+    [staged] = center["templates"]["templates"]
+    saved = center["checkpoint_save"]
+    accepted = host["checkpoint_save"]
+    slots = host["native"]["bounded_host"]["maintenance"]["max_host_slots"]
+    if (center["bounds"]["max_sandboxes"] != 2 or host["inbox"]["max_sessions"] != 2
+            or slots not in (1, 2)
+            or set(deadlines) != {"startup_timeout_ms", "timeout_ms", "max_lifetime_ms"}
+            or not 0 < deadlines["startup_timeout_ms"] <= deadlines["max_lifetime_ms"]
+            or not 0 < deadlines["timeout_ms"] <= deadlines["max_lifetime_ms"]
+            or "checkpoint_preparation" in host or "historical_fork" in saved):
+        raise ValueError("cold proof needs two retained sessions, one or two exact physical slots and fixed deadlines")
+    shape = staged["resources"]
+    cold_create = dict(template_revision=saved["revision"], template_digest=accepted["template"],
+        resources=dict(instances=1, cpu=shape["cpu_count"], memory_bytes=shape["host_memory_bytes"],
+                       disk_bytes=shape["disk_bytes"]),
+        options=list(b'{"env_vars":{},"metadata":{"scenario":"live-unload"},"networking":{"allow_internet_access":false,"network":null}}'),
+        **deadlines)
+    saved["historical_fork"] = dict(trust_domain="gate-b-cold" if slots == 2 else "gate-a-cold", cold_create=cold_create)
+    accepted["historical_fork"] = True
+    protected_checkpoint_preparation(hosts, material=saved.get("whole_root_material"))

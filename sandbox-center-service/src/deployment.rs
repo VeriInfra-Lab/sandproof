@@ -21,6 +21,7 @@ use sandproof_internal::{
     check_protected_directory, read_protected,
 };
 use sandproof_protocol::DeploymentId;
+use sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
 use sandproof_protocol::lifecycle::{CenterId, CenterIdentity, RequestWindowId};
 use serde::Deserialize;
 use std::{
@@ -120,6 +121,8 @@ struct CheckpointSaveFile {
     scope: sandproof_protocol::ResourceId,
     storage_bytes: std::num::NonZeroU64,
     isolated_validation: sandproof_protocol::checkpoint::host::IsolatedSaveValidation,
+    #[serde(default)]
+    whole_root_material: Option<sandproof_protocol::checkpoint::host::WholeRootSaveMaterial>,
     historical_fork: Option<crate::CheckpointHistoricalForkPolicy>,
 }
 
@@ -549,9 +552,16 @@ fn checkpoint_registration(
     {
         return Err(AssemblyError::InvalidConfiguration);
     }
-    let metadata = metadata
-        .with_checkpoints(saved.limits, vec![saved.revision])
-        .map_err(|_| AssemblyError::InvalidConfiguration)?;
+    let metadata = match (saved.scope.as_str(), saved.whole_root_material) {
+        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == grant.descriptor_digest => {
+            metadata.with_standard_whole_root_checkpoints(saved.limits, saved.revision, material)
+        }
+        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {
+            metadata.with_checkpoints(saved.limits, vec![saved.revision])
+        }
+        _ => return Err(AssemblyError::InvalidConfiguration),
+    }
+    .map_err(|_| AssemblyError::InvalidConfiguration)?;
     Ok((
         metadata,
         Some(crate::CheckpointSavePolicy {

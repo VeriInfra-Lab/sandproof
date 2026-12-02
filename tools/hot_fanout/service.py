@@ -22,11 +22,13 @@ def _dispatch(owner, message, checkpoint=None):
     operation = message.get("operation")
     if checkpoint is not None and isinstance(operation, str) and operation.startswith("checkpoint_"):
         return checkpoint.dispatch(message)
-    historical_control = getattr(checkpoint, "branch_control", None)
-    if historical_control is not None and operation in ("observe", "release"):
-        result = historical_control(message)
-        if result is not None:
-            return result
+    if (operation in {"start", "observe", "release"} and checkpoint is not None
+            and getattr(checkpoint, "blocks_fanout", lambda: False)()):
+        raise ValueError("fan-out is held for a whole-VM freeze")
+    if checkpoint is not None and operation in {"observe", "release"}:
+        historical = getattr(checkpoint, "branch_control", lambda _: None)(message)
+        if historical is not None:
+            return historical
     if owner is None:
         raise ValueError("fan-out is disabled for this guest")
     if operation == "probe" and message.keys() == {"operation"}:
@@ -179,11 +181,13 @@ def _write_frame(connection, value):
     connection.sendall(len(payload).to_bytes(4, "big") + payload)
 
 
-def serve_vsock(owner, *, checkpoint=None):
+def serve_vsock(owner, *, checkpoint=None, after_listen=None):
     """Serve host-originated requests only on Firecracker's VM-private channel."""
     with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener:
         listener.bind((socket.VMADDR_CID_ANY, CONTROL_PORT))
         listener.listen(16)
+        if after_listen is not None:
+            after_listen()
         while True:
             connection, peer = listener.accept()
             with connection:
@@ -246,17 +250,23 @@ def serve(owner, endpoint):
 
 
 def serve_from_checkpoint(backend, *, state, checkpoint_id, endpoint=None,
-                          max_branches, max_batches, ports, workload=None, checkpoint=None):
+                          max_branches, max_batches, ports, workload=None, checkpoint=None,
+                          whole_vm=False, after_listen=None):
     """Use at the trusted workload's single-threaded preparation boundary."""
-    if endpoint is not None and checkpoint is not None:
+    if endpoint is not None and (checkpoint is not None or after_listen is not None):
         raise ValueError("workspace checkpoint requires the host-only vsock")
     with GuestFanout(state, checkpoint_id, backend, max_branches=max_branches,
                      max_batches=max_batches, ports=ports) as owner:
         locks = (owner._lock,) if checkpoint is None else (owner._lock, checkpoint.lock)
         backend.attach_prepared_donor(workload, manager_fds=locks)
         try:
+            if whole_vm and checkpoint is not None:
+                from .whole_vm import WholeVmGuest
+                checkpoint = WholeVmGuest(checkpoint, owner)
             if endpoint is None:
-                serve_vsock(owner, checkpoint=checkpoint)
+                # The donor fork must precede the listener and any background
+                # work. Its ready reply is independent of workspace tooling.
+                serve_vsock(owner, checkpoint=checkpoint, after_listen=after_listen)
             else:
                 serve(owner, endpoint)
         finally:

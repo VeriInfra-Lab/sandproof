@@ -1,0 +1,85 @@
+{
+  "files": {
+    "/etc/sandproof-checkpoint/workspace.json": {
+      "bytes": 623,
+      "sha256": "c38682246241fb282b90d9cebcd4269e496ae4a9b7d80225c41af9f59eccf9cd"
+    },
+    "/etc/systemd/system/sandproof-checkpoint-worker.service": {
+      "bytes": 372,
+      "sha256": "388fc1281ca0a53940f18489b74e51620298caad6a88849182166716ed9cf180"
+    },
+    "/etc/systemd/system/sandproof-envd.service.d/checkpoint.conf": {
+      "bytes": 97,
+      "sha256": "4e4ffea10dff75e152e324031eb456df920cfd8c227d1b4868c3c70c1e12503c"
+    },
+    "/etc/systemd/system/sandproof-hot-fanout.service": {
+      "bytes": 228,
+      "sha256": "d2fdc349c7211a90c695fa81eb88a1c8db0f76ca30ae60ec079c4cd99e1fc448"
+    },
+    "/opt/sandproof-hot-fanout/checkpoint.pyz": {
+      "bytes": 251550,
+      "sha256": "33061ca6e4da8bf9f2128f63ef347d7041408df3f4087d379bf44657c4de0034"
+    },
+    "/opt/sandproof-hot-fanout/lower.ext4": {
+      "bytes": 1073741824,
+      "sha256": "83f82ca1925f47c1512199e670babfb128e36d1eee58b93183d804c594e7a7cd"
+    },
+    "/opt/sandproof-hot-fanout/start": {
+      "bytes": 756,
+      "sha256": "fc57e54c1b366ba694712ff495c3ef193c4ae0190a377fc094c96952778230b1"
+    },
+    "/usr/lib/sandproof-checkpoint/criu": {
+      "bytes": 146,
+      "sha256": "46f5f1e12589e07adcbacecbd63a344287b8e4627a681e13e9ed14800dc856c2"
+    },
+    "/usr/lib/sandproof-checkpoint/criu-real": {
+      "bytes": 6397616,
+      "sha256": "a12c690f33791abc302869189e166f6e601b42de1bf6974248e9b5ad3df54a5b"
+    },
+    "/usr/lib/sandproof-checkpoint/gate-a-health": {
+      "bytes": 2379,
+      "sha256": "fe61395435eb6d49d01dde1cd55ff4ac84665ca23500d6f66e3941cbfa933850"
+    },
+    "/usr/lib/sandproof-checkpoint/gate-a-worker.py": {
+      "bytes": 3326,
+      "sha256": "79fa61847f92f9099c1c5b710144ac068b77d64793f9d5a15ff8d01bb479238b"
+    },
+    "/usr/lib/sandproof-checkpoint/lib/libc.so.6": {
+      "bytes": 2129424,
+      "sha256": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a"
+    },
+    "/usr/lib/sandproof-checkpoint/lib/libnet.so.1": {
+      "bytes": 96704,
+      "sha256": "7806190e348a47b80619e53c6cad8e9d156422a6e19d7230fc93f1044c4eff87"
+    },
+    "/usr/lib/sandproof-checkpoint/lib/libnl-3.so.200": {
+      "bytes": 133944,
+      "sha256": "afcb69e2ef0b46c2ce7b7483848332fa9462776d33163f64209acf01f86eddd7"
+    },
+    "/usr/lib/sandproof-checkpoint/lib/libprotobuf-c.so.1": {
+      "bytes": 39016,
+      "sha256": "1b56fcc1ca69d7fd7986c0c326a559ab0db87d3df9a3362b745ba021334dcef1"
+    },
+    "/usr/lib/sandproof-checkpoint/loader": {
+      "bytes": 236616,
+      "sha256": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f"
+    },
+    "/usr/lib/sandproof-checkpoint/runtime.zip": {
+      "bytes": 250321,
+      "sha256": "efd91bff57536c8dac3aaa5035210cd40b109e7f356908fbb39e9693618b18bc"
+    },
+    "/usr/lib/sandproof-checkpoint/vmw_vsock_virtio_transport.ko": {
+      "bytes": 38224,
+      "sha256": "5a8d99fb444bc1573f885e4cc2fccaab25403c5172e75fa7bbac02bab88ae6c4"
+    },
+    "/usr/lib/sandproof-checkpoint/vmw_vsock_virtio_transport_common.ko": {
+      "bytes": 90072,
+      "sha256": "d1da2f91d978cff45ab9431a2d26a8a67fa27fa52d4187e945a748b54d6c95a2"
+    },
+    "/usr/lib/sandproof-checkpoint/vsock.ko": {
+      "bytes": 94264,
+      "sha256": "076032c9992e4ad362f3a0ce0718140e8853cd8f7fac1d97ad5cd64980fa033f"
+    }
+  },
+  "schema": 1
+}

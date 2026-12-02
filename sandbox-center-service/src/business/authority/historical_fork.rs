@@ -364,7 +364,7 @@ impl SharedBusinessAuthority {
                     }
                 }
                 let expires = now_ms
-                    .checked_add(ledger.config().0.result_retention_ms)
+                    .checked_add(ledger.limits().result_retention_ms)
                     .ok_or(DecisionError::Invalid)?;
                 let record = next
                     .metadata
@@ -402,7 +402,7 @@ impl SharedBusinessAuthority {
                     .as_ref()
                     .ok_or(DecisionError::NotFound)?;
                 let expires = now_ms
-                    .checked_add(ledger.config().0.result_retention_ms)
+                    .checked_add(ledger.limits().result_retention_ms)
                     .ok_or(DecisionError::Invalid)?;
                 let receipt = CheckpointReceipt {
                     plan: plan.clone(),

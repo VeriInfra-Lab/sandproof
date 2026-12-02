@@ -1,16 +1,18 @@
-//! Single-step save dispatch through the existing durable center authority.
+//! Background checkpoint dispatch through the existing durable center authority.
 
 use crate::{
     CenterApplication, HostPort, TemplateProvider,
     business::SharedBusinessAuthority,
-    checkpoint::{Allocation, CheckpointPlan, CheckpointReceipt, HostDisposition},
+    checkpoint::{Allocation, CheckpointPlan},
+    checkpoint::{CheckpointRetirementHost, MaterialRetirement, MaterialRetirementReceipt},
 };
 use sandproof_api::PortError;
 use sandproof_protocol::{
     checkpoint::{
         Action,
-        host::{SaveAdoption, SaveDispatch, SaveIntent},
+        host::{SaveAdoption, SaveDispatch, SaveIntent, SaveOutcome},
     },
+    internal::NodeIdentity,
     lifecycle::{LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION},
 };
 
@@ -25,6 +27,21 @@ pub trait CheckpointSaveHost {
     /// Observes only the original operation. Absence and error are both
     /// insufficient to clear responsibility or authorize another send.
     fn observe_save(&self, request: &SaveDispatch) -> Result<Option<SaveAdoption>, PortError>;
+
+    /// # Errors
+    /// An unknown outcome preserves the original claim and storage responsibility.
+    fn save_outcome(
+        &self,
+        request: &SaveDispatch,
+        initial: bool,
+    ) -> Result<Option<SaveOutcome>, PortError> {
+        let result = if initial {
+            self.send_save(request)?
+        } else {
+            self.observe_save(request)?
+        };
+        Ok(result.map(SaveOutcome::Adopted))
+    }
 }
 
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
@@ -80,37 +97,30 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             return Err(PortError::Conflict);
         }
         let intent = &dispatch.intent;
-        let receipt = if initial {
-            host.send_save(&dispatch)?
-        } else {
-            host.observe_save(&dispatch)?
-        };
-        let Some(receipt) = receipt else {
+        let Some(outcome) = host.save_outcome(&dispatch, initial)? else {
             return Ok(());
         };
-        if receipt.intent != *intent
-            || receipt.reserved_bytes > intent.storage_bytes
-            || receipt.physical_parents != plan.physical_parents
-        {
+        if !outcome.matches(intent) {
             return Err(PortError::Conflict);
         }
-        authority.observe_checkpoint_operation(
-            &intent.node,
-            &CheckpointReceipt {
-                plan,
-                disposition: HostDisposition::Adopted {
-                    manifest: receipt.manifest,
-                    adoption: receipt.adoption,
-                    reserved_bytes: receipt.reserved_bytes.get(),
-                    physical_parents: receipt.physical_parents,
-                },
-            },
-            self.now()?,
-        )
+        let receipt = match outcome {
+            SaveOutcome::Adopted(receipt) if receipt.physical_parents == plan.physical_parents => {
+                receipt
+            }
+            SaveOutcome::Adopted(_) => return Err(PortError::Conflict),
+            SaveOutcome::Cleanup(receipt) => {
+                return authority.observe_checkpoint_save_cleanup(
+                    &intent.node,
+                    &receipt,
+                    self.now()?,
+                );
+            }
+        };
+        authority.observe_checkpoint_save_adoption(&intent.node, plan, receipt, self.now()?)
     }
 }
 
-fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
+pub(crate) fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
     let Allocation::Save {
         checkpoint,
         scope,
@@ -140,8 +150,21 @@ fn save_intent(plan: &CheckpointPlan) -> Result<SaveIntent, PortError> {
     }
 }
 
+impl CheckpointRetirementHost for crate::RegisteredHosts {
+    fn retire_material(
+        &self,
+        permit: &MaterialRetirement,
+    ) -> Result<Option<(NodeIdentity, MaterialRetirementReceipt)>, PortError> {
+        let client = self.client(&permit.host)?;
+        self.runtime
+            .block_on(client.checkpoint_retirement(permit))
+            .map(|receipt| receipt.map(|receipt| (client.node_identity().clone(), receipt)))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+}
+
 impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::RegisteredHosts, T> {
-    /// Drive one save or historical fork from the bounded Redis ledger.
+    /// Advance one pending Save, Fork, Restore, or physical retirement.
     ///
     /// # Errors
     /// Unknown work is left in the original ledger for observation.
@@ -166,16 +189,29 @@ impl<T: TemplateProvider> CenterApplication<SharedBusinessAuthority, crate::Regi
                 .clone();
             let saves = authority.unfinished_checkpoint_saves()?;
             let forks = authority.unfinished_historical_forks()?;
-            let count = saves.len() + forks.len();
+            let restores = authority.pending_restore_preparations()?;
+            let now = application.now()?;
+            let retirements = authority.pending_checkpoint_material_retirements(now)?;
+            let count = saves.len() + forks.len() + restores.len() + retirements.len();
             if count == 0 {
                 return Ok(());
             }
             let index = selected % count;
             if let Some(save) = saves.get(index) {
-                application.drive_checkpoint_save(save, &application.hosts)
-            } else {
-                application.drive_historical_fork(&forks[index - saves.len()], &application.hosts)
+                return application.drive_checkpoint_save(save, &application.hosts);
             }
+            let index = index - saves.len();
+            if let Some(fork) = forks.get(index) {
+                return application.drive_historical_fork(fork, &application.hosts);
+            }
+            let index = index - forks.len();
+            if let Some((key, node)) = restores.get(index) {
+                return application.drive_checkpoint_restore(node, key, &application.hosts);
+            }
+            let key = &retirements[index - restores.len()];
+            authority
+                .drive_checkpoint_material_retirement_for_save(key, now, &application.hosts)
+                .map(|_| ())
         })
         .await
         .map_err(|_| PortError::OutcomeUnknown)?

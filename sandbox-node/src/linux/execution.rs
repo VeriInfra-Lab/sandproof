@@ -5,6 +5,113 @@ use super::{
     VmState, WorkAction, WorkOutcome, WorkReceipt, WorkerTransportError, check_trusted_path, core,
     decisions, fence_can_advance, fs, node_staging, thread,
 };
+#[path = "initial_listener.rs"]
+mod initial_listener;
+use initial_listener::InitialBinding;
+use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
+use std::{
+    error::Error,
+    fmt,
+    io::{self, Write},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const DONOR_PROBE: &[u8] = br#"{"operation":"probe"}"#;
+const DONOR_ATTEMPT: Duration = Duration::from_secs(2);
+const DONOR_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationCheck {
+    ActionIdentity,
+    Fence,
+    SlotBinding,
+    RunningVm,
+    GuestCredential,
+    EnvdHealth,
+    EnvdInit,
+    EnvdFileAccess,
+    TemplatePin,
+    DonorProbe,
+    InitialRuntime,
+    WorkspaceRegistration,
+    TemplateStartup,
+    SourceIdentity,
+}
+
+#[derive(Debug)]
+struct ActivationFault {
+    check: ActivationCheck,
+    source: Box<dyn Error>,
+    guest_http_status: Option<u16>,
+}
+
+impl fmt::Display for ActivationFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "guest activation check failed: {:?}", self.check)
+    }
+}
+
+impl Error for ActivationFault {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub(super) trait ActivationResult<T> {
+    fn during(self, check: ActivationCheck) -> NodeResult<T>;
+}
+
+impl<T, E: Into<Box<dyn Error>>> ActivationResult<T> for Result<T, E> {
+    fn during(self, check: ActivationCheck) -> NodeResult<T> {
+        self.map_err(|source| activation_error(check, source.into()))
+    }
+}
+
+pub(super) fn activation_error(check: ActivationCheck, source: Box<dyn Error>) -> Box<dyn Error> {
+    Box::new(ActivationFault {
+        check,
+        source,
+        guest_http_status: None,
+    })
+}
+
+fn guest_status_error(check: ActivationCheck, status: &str) -> Box<dyn Error> {
+    let guest_http_status = status
+        .parse::<u16>()
+        .ok()
+        .filter(|code| status.len() == 3 && (100..=599).contains(code));
+    Box::new(ActivationFault {
+        check,
+        source: "guest HTTP check failed".into(),
+        guest_http_status,
+    })
+}
+
+pub(crate) fn emit_work_fault(
+    stage: FaultStage,
+    context: FaultContext,
+    error: &(dyn Error + 'static),
+) -> FaultRecord {
+    let record = crate::fault::project(stage, context, error);
+    if let Some(activation) = error.downcast_ref::<ActivationFault>() {
+        let _ = write_activation_fault(std::io::stderr().lock(), &record, activation);
+    } else {
+        record.emit();
+    }
+    record
+}
+
+fn write_activation_fault(
+    mut output: impl Write,
+    record: &FaultRecord,
+    activation: &ActivationFault,
+) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "{record} activation_check={:?} guest_http_status={:?}",
+        activation.check, activation.guest_http_status
+    )
+}
 
 /// One execution's receipt and payload-free diagnostic. No shared error slot is
 /// overwritten when independent sandboxes execute concurrently.
@@ -22,12 +129,52 @@ struct HotCheckpointReply {
     max_branches: u8,
 }
 
-fn hot_checkpoint_matches(reply: &[u8], pin: &HotFanoutTemplate) -> bool {
-    serde_json::from_slice::<HotCheckpointReply>(reply).is_ok_and(|checkpoint| {
-        checkpoint.status == "checkpoint_ready"
-            && checkpoint.checkpoint_id == pin.checkpoint_id
-            && checkpoint.max_branches == pin.max_branches
-    })
+fn require_hot_checkpoint(reply: &[u8], pin: &HotFanoutTemplate) -> NodeResult<()> {
+    let checkpoint: HotCheckpointReply = serde_json::from_slice(reply)?;
+    if checkpoint.status != "checkpoint_ready"
+        || checkpoint.checkpoint_id != pin.checkpoint_id
+        || checkpoint.max_branches != pin.max_branches
+    {
+        return Err(RuntimeError::IdentityMismatch("approved hot fan-out checkpoint").into());
+    }
+    Ok(())
+}
+
+fn startup_remaining(deadline: Instant) -> NodeResult<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(RuntimeError::TimedOut("original checkpoint Create deadline").into());
+    }
+    Ok(remaining)
+}
+
+fn wait_for_original_donor(
+    pin: &HotFanoutTemplate,
+    deadline: Instant,
+    mut probe: impl FnMut(Duration) -> NodeResult<Vec<u8>>,
+) -> NodeResult<()> {
+    loop {
+        match probe(startup_remaining(deadline)?.min(DONOR_ATTEMPT)) {
+            Ok(reply) => {
+                startup_remaining(deadline)?;
+                return require_hot_checkpoint(&reply, pin);
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<RuntimeError>(),
+                    Some(RuntimeError::Io(io))
+                        if matches!(io.kind(), io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut)
+                ) =>
+            {
+                thread::sleep(startup_remaining(deadline)?.min(DONOR_POLL));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl LinuxWorker {
@@ -52,12 +199,11 @@ impl LinuxWorker {
         let (outcome, diagnostic) = match self.perform(action) {
             Ok(evidence) => (WorkOutcome::ObservedSuccess(evidence), None),
             Err(error) => {
-                let fault = crate::fault::project(
+                let fault = emit_work_fault(
                     sandproof_controller_service::application::fault::FaultStage::Execute,
                     sandproof_controller_service::application::fault::FaultContext::action(action),
                     error.as_ref(),
                 );
-                fault.emit();
                 (
                     WorkOutcome::Unknown {
                         reason: UnknownReason::ObservationUnavailable,
@@ -84,8 +230,13 @@ impl LinuxWorker {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> NodeResult<HostObservation> {
-        self.validate_action(action)?;
         let command = action.command.command();
+        if matches!(command, core::Command::ActivateVm { .. }) {
+            self.validate_action(action)
+                .during(ActivationCheck::ActionIdentity)?;
+        } else {
+            self.validate_action(action)?;
+        }
         let result = match command {
             core::Command::InstallFence {
                 sandbox,
@@ -237,7 +388,9 @@ impl LinuxWorker {
                 ObservedResult::Activated {
                     pid: after.pid,
                     start_ticks: after.start_time_ticks,
-                    boot_id: self.source_boot_id(*sandbox, *vm, &after)?,
+                    boot_id: self
+                        .source_boot_id(*sandbox, *vm, &after)
+                        .during(ActivationCheck::SourceIdentity)?,
                 }
             }
             core::Command::StopVm {
@@ -284,38 +437,114 @@ impl LinuxWorker {
         generation: core::Generation,
         vm: core::VmId,
     ) -> NodeResult<Observation> {
-        self.require_fence(sandbox, epoch, false)?;
-        if self.vm_for_workspace(sandbox, generation)? != vm {
-            return Err("activation VM binding mismatch".into());
+        self.require_fence(sandbox, epoch, false)
+            .during(ActivationCheck::Fence)?;
+        let binding = self
+            .binding_for_workspace(sandbox, generation)
+            .during(ActivationCheck::SlotBinding)?;
+        if binding.vm != vm {
+            return Err(activation_error(
+                ActivationCheck::SlotBinding,
+                "activation VM binding mismatch".into(),
+            ));
         }
-        let before = self.running(sandbox, vm)?;
-        self.initialize_guest(sandbox, vm)?;
-        self.start_template_once(sandbox, vm, &before)?;
-        let after = self.running(sandbox, vm)?;
+        let before = self
+            .running(sandbox, vm)
+            .during(ActivationCheck::RunningVm)?;
+        self.initialize_guest(&binding, epoch)?;
+        self.start_template_once(sandbox, vm, &before)
+            .during(ActivationCheck::TemplateStartup)?;
+        let after = self
+            .running(sandbox, vm)
+            .during(ActivationCheck::RunningVm)?;
         if !decisions::process_identity_matches(&before, &after) {
-            return Err("VM changed while initializing guest service".into());
+            return Err(activation_error(
+                ActivationCheck::SourceIdentity,
+                "VM changed while initializing guest service".into(),
+            ));
         }
         Ok(after)
     }
 
-    pub(super) fn initialize_guest(
-        &self,
-        sandbox: core::SandboxId,
-        vm: core::VmId,
-    ) -> NodeResult<()> {
-        let name = self.vm_name(vm);
-        let secret = self.secret_for_vm(sandbox, vm)?;
+    fn initialize_guest(&self, binding: &SlotBinding, epoch: core::Epoch) -> NodeResult<()> {
+        let name = self.vm_name(binding.vm);
+        let secret = self
+            .secret_for_vm(binding.sandbox, binding.vm)
+            .during(ActivationCheck::GuestCredential)?;
         self.initialize_guest_authorization(&name, &secret)?;
-        if self.require_hot_fanout_pin(&secret)?.is_some() {
-            let runtime = self.runtime(sandbox, vm)?;
-            let identity = runtime.source_process_identity(&name)?;
-            self.verify_guest_checkpoint_control(&runtime, &name, &identity, &secret)?;
+        if let Some(pin) = self
+            .require_hot_fanout_pin(&secret)
+            .during(ActivationCheck::TemplatePin)?
+        {
+            let runtime = self
+                .runtime(binding.sandbox, binding.vm)
+                .during(ActivationCheck::SourceIdentity)?;
+            let identity = runtime
+                .source_process_identity(&name)
+                .during(ActivationCheck::SourceIdentity)?;
+            if pin.checkpoint_bootstrap {
+                let deadline = Self::checkpoint_startup_deadline(&secret)
+                    .during(ActivationCheck::DonorProbe)?;
+                let exchange = |request: &[u8], timeout: Duration| -> NodeResult<Vec<u8>> {
+                    self.require_fence(binding.sandbox, epoch, false)?;
+                    if self.binding_for_workspace(binding.sandbox, binding.generation)? != *binding
+                        || self.require_hot_fanout_pin(
+                            &self.secret(binding.sandbox, binding.generation)?,
+                        )? != Some(pin)
+                    {
+                        return Err(RuntimeError::IdentityMismatch(
+                            "original checkpoint slot or pin changed",
+                        )
+                        .into());
+                    }
+                    Ok(runtime.exchange_hot_fanout_control(
+                        &name,
+                        &identity,
+                        request,
+                        timeout.min(startup_remaining(deadline)?),
+                    )?)
+                };
+                wait_for_original_donor(pin, deadline, |timeout| exchange(DONOR_PROBE, timeout))
+                    .during(ActivationCheck::DonorProbe)?;
+                let initial = Self::initial_binding(&name, binding.generation, pin)
+                    .during(ActivationCheck::InitialRuntime)?;
+                // The protected registration may start its original unit.
+                let exchange = |request: &[u8]| exchange(request, Duration::from_secs(9));
+                initial
+                    .confirm(true, exchange)
+                    .during(ActivationCheck::InitialRuntime)?;
+                Self::confirm_workspace(&initial, &secret, pin, true, exchange)
+                    .during(ActivationCheck::WorkspaceRegistration)?;
+            } else {
+                let reply = runtime
+                    .exchange_hot_fanout_control(&name, &identity, DONOR_PROBE, DONOR_ATTEMPT)
+                    .during(ActivationCheck::DonorProbe)?;
+                require_hot_checkpoint(&reply, pin).during(ActivationCheck::DonorProbe)?;
+            }
         }
         Ok(())
     }
 
-    // The physical endpoint and the template pin are checked independently.
-    // A probe verifies the pre-existing listener and never starts a template.
+    fn checkpoint_startup_deadline(secret: &super::GuestSecret) -> NodeResult<Instant> {
+        let deadline_ms = secret
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.startup_deadline_ms)
+            .ok_or("original checkpoint Create deadline is missing")?;
+        let monotonic = Instant::now();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let remaining = Duration::from_millis(deadline_ms.get())
+            .checked_sub(now)
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(RuntimeError::TimedOut(
+                "original checkpoint Create deadline",
+            ))?;
+        monotonic
+            .checked_add(remaining)
+            .ok_or_else(|| "original checkpoint Create deadline exceeds clock range".into())
+    }
+
+    // Continuation checks a pre-existing listener without binding a new identity.
     pub(super) fn verify_guest_checkpoint_control(
         &self,
         runtime: &sandbox_runtime::Runtime,
@@ -327,10 +556,82 @@ impl LinuxWorker {
             return Ok(());
         };
         let reply = runtime.observe_checkpoint_control(name, identity)?;
-        if !hot_checkpoint_matches(&reply, pin) {
-            return Err("hot fan-out checkpoint is not ready with its approved identity".into());
+        require_hot_checkpoint(&reply, pin)
+    }
+
+    pub(super) fn observe_initial_guest_binding(
+        &self,
+        binding: &SlotBinding,
+        secret: &super::GuestSecret,
+        before: &Observation,
+    ) -> NodeResult<()> {
+        if let Some(pin) = self
+            .require_hot_fanout_pin(secret)
+            .during(ActivationCheck::TemplatePin)?
+            && pin.checkpoint_bootstrap
+        {
+            let name = self.vm_name(binding.vm);
+            let runtime = self
+                .runtime(binding.sandbox, binding.vm)
+                .during(ActivationCheck::SourceIdentity)?;
+            let identity = runtime
+                .source_process_identity(&name)
+                .during(ActivationCheck::SourceIdentity)?;
+            let initial = Self::initial_binding(&name, binding.generation, pin)
+                .during(ActivationCheck::InitialRuntime)?;
+            let exchange = |request: &[u8]| {
+                runtime
+                    .exchange_hot_fanout_control(&name, &identity, request, Duration::from_secs(2))
+                    .map_err(Into::into)
+            };
+            initial
+                .confirm(false, exchange)
+                .during(ActivationCheck::InitialRuntime)?;
+            Self::confirm_workspace(&initial, secret, pin, false, exchange)
+                .during(ActivationCheck::WorkspaceRegistration)?;
+            let after = self
+                .running(binding.sandbox, binding.vm)
+                .during(ActivationCheck::RunningVm)?;
+            if !decisions::process_identity_matches(before, &after) {
+                return Err(activation_error(
+                    ActivationCheck::SourceIdentity,
+                    "VM changed while observing initial guest runtime".into(),
+                ));
+            }
         }
         Ok(())
+    }
+
+    fn initial_binding<'a>(
+        name: &'a str,
+        generation: core::Generation,
+        pin: &'a HotFanoutTemplate,
+    ) -> NodeResult<InitialBinding<'a>> {
+        Ok(InitialBinding {
+            runtime_id: name,
+            generation: generation.try_into()?,
+            checkpoint_id: &pin.checkpoint_id,
+        })
+    }
+
+    fn confirm_workspace(
+        initial: &InitialBinding<'_>,
+        secret: &super::GuestSecret,
+        pin: &HotFanoutTemplate,
+        may_install: bool,
+        exchange: impl FnMut(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<()> {
+        initial.confirm_workspace(
+            secret
+                .workspace
+                .as_ref()
+                .ok_or("original Create workspace is missing")?,
+            pin.checkpoint_scope
+                .as_ref()
+                .ok_or("protected workspace scope is missing")?,
+            may_install,
+            exchange,
+        )
     }
 
     // Both callers obtain this exact immutable generation record from the
@@ -342,11 +643,14 @@ impl LinuxWorker {
     ) -> NodeResult<()> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if self.guest_status(name, "GET", "/health", None)? == "204" {
+            let status = self
+                .guest_status(name, "GET", "/health", None)
+                .during(ActivationCheck::EnvdHealth)?;
+            if status == "204" {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err("envd health deadline exceeded".into());
+                return Err(guest_status_error(ActivationCheck::EnvdHealth, &status));
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -355,9 +659,12 @@ impl LinuxWorker {
             .as_ref()
             .and_then(|value| value.startup.as_ref());
         let init = crate::startup::init_payload(&secret.token, &secret.env_vars, startup);
-        let body = serde_json::to_vec(&init)?;
-        if self.guest_status(name, "POST", "/init", Some(&body))? != "204" {
-            return Err("envd rejected authenticated initialization".into());
+        let body = serde_json::to_vec(&init).during(ActivationCheck::EnvdInit)?;
+        let status = self
+            .guest_status(name, "POST", "/init", Some(&body))
+            .during(ActivationCheck::EnvdInit)?;
+        if status != "204" {
+            return Err(guest_status_error(ActivationCheck::EnvdInit, &status));
         }
         // A debug-only crash window after envd accepted the request but
         // before the host can record authenticated readiness.
@@ -369,8 +676,15 @@ impl LinuxWorker {
         {
             std::process::exit(88);
         }
-        if self.guest_file_status(name, &secret.token)? != "200" {
-            return Err("envd authenticated file access not ready".into());
+        self.require_guest_file_access(name, &secret.token)
+    }
+
+    pub(super) fn require_guest_file_access(&self, name: &str, token: &str) -> NodeResult<()> {
+        let status = self
+            .guest_file_status(name, token)
+            .during(ActivationCheck::EnvdFileAccess)?;
+        if status != "200" {
+            return Err(guest_status_error(ActivationCheck::EnvdFileAccess, &status));
         }
         Ok(())
     }
@@ -493,6 +807,69 @@ impl LinuxWorker {
 #[cfg(test)]
 mod hot_checkpoint_tests {
     use super::*;
+    use sandproof_controller_service::application::fault::FaultKind;
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        os::unix::net::{UnixListener, UnixStream},
+    };
+
+    #[test]
+    fn activation_fault_retains_the_failed_check_and_only_safe_source_fields() {
+        for (stage, error, kind, code, check, guest_status) in [
+            (
+                FaultStage::Observe,
+                guest_status_error(ActivationCheck::EnvdFileAccess, "401"),
+                FaultKind::HostInvariant,
+                None,
+                ActivationCheck::EnvdFileAccess,
+                Some(401),
+            ),
+            (
+                FaultStage::Execute,
+                activation_error(
+                    ActivationCheck::DonorProbe,
+                    RuntimeError::Io(std::io::Error::from_raw_os_error(111)).into(),
+                ),
+                FaultKind::Io,
+                Some(111),
+                ActivationCheck::DonorProbe,
+                None,
+            ),
+            (
+                FaultStage::Observe,
+                activation_error(
+                    ActivationCheck::InitialRuntime,
+                    "private initial reply".into(),
+                ),
+                FaultKind::HostInvariant,
+                None,
+                ActivationCheck::InitialRuntime,
+                None,
+            ),
+            (
+                FaultStage::Execute,
+                guest_status_error(ActivationCheck::WorkspaceRegistration, "private status"),
+                FaultKind::HostInvariant,
+                None,
+                ActivationCheck::WorkspaceRegistration,
+                None,
+            ),
+        ] {
+            let record = crate::fault::project(stage, FaultContext::default(), error.as_ref());
+            assert_eq!((record.kind, record.code), (kind, code));
+            let activation = error.downcast_ref::<ActivationFault>().unwrap();
+            assert_eq!(activation.check, check);
+            assert_eq!(activation.guest_http_status, guest_status);
+            let mut line = Vec::new();
+            write_activation_fault(&mut line, &record, activation).unwrap();
+            let line = String::from_utf8(line).unwrap();
+            assert!(line.contains(&format!("stage={stage:?}")));
+            assert!(line.contains(&format!("activation_check={check:?}")));
+            assert!(line.contains(&format!("guest_http_status={guest_status:?}")));
+            assert!(!line.contains("private"));
+        }
+    }
 
     #[test]
     fn positive_guest_probe_binds_exact_checkpoint_and_capacity() {
@@ -500,18 +877,180 @@ mod hot_checkpoint_tests {
             descriptor_digest: [1; 32],
             checkpoint_id: "warm-1".into(),
             max_branches: 8,
+            checkpoint_bootstrap: false,
+            checkpoint_scope: None,
         };
-        assert!(hot_checkpoint_matches(
-            br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8}"#,
-            &pin,
-        ));
+        assert!(
+            require_hot_checkpoint(
+                br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8}"#,
+                &pin,
+            )
+            .is_ok()
+        );
         for reply in [
             br#"{"status":"unavailable","checkpoint_id":"warm-1","max_branches":8}"#.as_slice(),
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-0","max_branches":8}"#,
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":7}"#,
             br#"{"status":"checkpoint_ready","checkpoint_id":"warm-1","max_branches":8,"extra":1}"#,
         ] {
-            assert!(!hot_checkpoint_matches(reply, &pin));
+            assert!(require_hot_checkpoint(reply, &pin).is_err());
         }
+    }
+
+    #[test]
+    fn eager_envd_and_delayed_donor_keep_the_original_activate() {
+        let envd = TcpListener::bind("127.0.0.1:0").unwrap();
+        let envd_address = envd.local_addr().unwrap();
+        let ready = thread::spawn(move || {
+            let (mut socket, _) = envd.accept().unwrap();
+            let mut request = [0; b"GET /health HTTP/1.0\r\n\r\n".len()];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"GET /health HTTP/1.0\r\n\r\n");
+            socket
+                .write_all(b"HTTP/1.0 204 No Content\r\n\r\n")
+                .unwrap();
+        });
+        let mut client = TcpStream::connect(envd_address).unwrap();
+        client.write_all(b"GET /health HTTP/1.0\r\n\r\n").unwrap();
+        let mut health = String::new();
+        client.read_to_string(&mut health).unwrap();
+        ready.join().unwrap();
+        assert_eq!(health, "HTTP/1.0 204 No Content\r\n\r\n");
+
+        let pin = HotFanoutTemplate {
+            descriptor_digest: [1; 32],
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor");
+        let listener = UnixListener::bind(&path).unwrap();
+        let binding = InitialBinding {
+            runtime_id: "vm-990a86273577bb04-0",
+            generation: 1.try_into().unwrap(),
+            checkpoint_id: &pin.checkpoint_id,
+        };
+        let expected_binding = serde_json::to_value(&binding).unwrap();
+        let worker = thread::spawn(move || {
+            let mut bound = false;
+            for (index, expected) in [
+                "probe",
+                "probe",
+                "probe",
+                "checkpoint_observe_initial_runtime",
+                "checkpoint_bind_initial_runtime",
+                "checkpoint_observe_initial_runtime",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut connect = [0; 12];
+                socket.read_exact(&mut connect).unwrap();
+                assert_eq!(&connect, b"CONNECT 770\n");
+                if index < 2 {
+                    continue;
+                }
+                socket.write_all(b"OK 1\n").unwrap();
+                let mut len = [0; 4];
+                socket.read_exact(&mut len).unwrap();
+                let mut request = vec![0; u32::from_be_bytes(len) as usize];
+                socket.read_exact(&mut request).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["operation"], expected);
+                let response = if expected == "probe" {
+                    serde_json::json!({
+                        "status": "checkpoint_ready", "checkpoint_id": "workspace-start",
+                        "max_branches": 4
+                    })
+                } else {
+                    assert_eq!(request["binding"], expected_binding);
+                    if expected == "checkpoint_bind_initial_runtime" {
+                        assert!(!bound);
+                        bound = true;
+                    }
+                    serde_json::json!({
+                        "version": 1, "binding": expected_binding,
+                        "status": if bound { "bound" } else { "unbound" }
+                    })
+                };
+                let response = serde_json::to_vec(&response).unwrap();
+                socket
+                    .write_all(&u32::try_from(response.len()).unwrap().to_be_bytes())
+                    .unwrap();
+                socket.write_all(&response).unwrap();
+            }
+        });
+        let exchange = |request: &[u8], timeout| -> NodeResult<Vec<u8>> {
+            let mut socket = UnixStream::connect(&path)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.write_all(b"CONNECT 770\n")?;
+            let mut acknowledgement = [0; 5];
+            socket
+                .read_exact(&mut acknowledgement)
+                .map_err(RuntimeError::Io)?;
+            assert_eq!(&acknowledgement, b"OK 1\n");
+            socket.write_all(&u32::try_from(request.len())?.to_be_bytes())?;
+            socket.write_all(request)?;
+            let mut len = [0; 4];
+            socket.read_exact(&mut len)?;
+            let mut response = vec![0; u32::from_be_bytes(len) as usize];
+            socket.read_exact(&mut response)?;
+            Ok(response)
+        };
+        // The old single exchange reproduces the original VM startup ordering failure.
+        let first = exchange(DONOR_PROBE, DONOR_ATTEMPT).unwrap_err();
+        assert!(
+            matches!(first.downcast_ref::<RuntimeError>(), Some(RuntimeError::Io(err))
+            if err.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        let deadline = Instant::now() + DONOR_ATTEMPT;
+        wait_for_original_donor(&pin, deadline, |timeout| exchange(DONOR_PROBE, timeout)).unwrap();
+        binding
+            .confirm(true, |request| {
+                exchange(request, startup_remaining(deadline)?)
+            })
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn donor_probe_refuses_bad_pin_changed_identity_and_expired_window() {
+        let pin = HotFanoutTemplate {
+            descriptor_digest: [1; 32],
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let deadline = Instant::now() + DONOR_ATTEMPT;
+        let mut attempts = 0;
+        assert!(
+            wait_for_original_donor(&pin, deadline, |_| {
+                attempts += 1;
+                Ok(
+                    br#"{"status":"checkpoint_ready","checkpoint_id":"other","max_branches":4}"#
+                        .to_vec(),
+                )
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+        assert!(
+            wait_for_original_donor(&pin, deadline, |_| {
+                attempts += 1;
+                Err(RuntimeError::IdentityMismatch("test original VM changed").into())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 2);
+        assert!(
+            wait_for_original_donor(&pin, Instant::now(), |_| {
+                panic!("no probe may start after the accepted deadline");
+            })
+            .is_err()
+        );
     }
 }
