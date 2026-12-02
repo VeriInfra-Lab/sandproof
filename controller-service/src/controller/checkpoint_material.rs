@@ -752,27 +752,7 @@ impl ControllerJournal {
             Ok(seal) => seal,
             Err(files::StageError::Unknown(error)) => return Err(error),
             Err(files::StageError::OutputSpace(error)) => {
-                let tx =
-                    WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-                bound_root(&tx, root)?;
-                let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
-                if original.seal.is_some() || original.digest != saved.digest {
-                    return Err(JournalError::Conflict);
-                }
-                let key = plan.key()?;
-                failed::copy_original(&tx, &key)?;
-                tx.execute(
-                    "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
-                    [plan.checkpoint.as_str()],
-                )?;
-                let removed = tx.execute(
-                    "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
-                    [plan.key()?],
-                )?;
-                if removed != 1 {
-                    return Err(JournalError::Conflict);
-                }
-                tx.commit()?;
+                self.finish_material_space_failure(root, plan, saved.digest)?;
                 return Err(error.into());
             }
         };
@@ -789,6 +769,34 @@ impl ControllerJournal {
         }
         tx.commit()?;
         Ok(HostCheckpointMaterialStatus::Sealed)
+    }
+
+    fn finish_material_space_failure(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        staged_digest: ContentDigest,
+    ) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
+        if original.seal.is_some() || original.digest != staged_digest {
+            return Err(JournalError::Conflict);
+        }
+        let key = plan.key()?;
+        failed::copy_original(&tx, &key)?;
+        tx.execute(
+            "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
+            [plan.checkpoint.as_str()],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
+            [key],
+        )?;
+        if removed != 1 {
+            return Err(JournalError::Conflict);
+        }
+        tx.commit()
     }
 
     /// Atomically publish the sealed directory before committing adoption.
