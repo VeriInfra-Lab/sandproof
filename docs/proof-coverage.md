@@ -438,6 +438,48 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 | V7/V8 公开入口与数据 | 正式 create/query/unload/resume/destroy、owner/运行代校验、旧凭据拒绝与恢复重授权已接通；#712 真实在途写入撤销/排空代表已通过 | 完整鉴权/参数/Writer、锁/任务/SQL/relay 到实际调用及业务不变量仍须证明；不覆盖全部 Guest 协议或任意断线交错 |
 | V9 系统组合 | #683 正常两用户/两会话/两轮链，#693/#700 的恢复/继续分支及 #712 有限工程清单均有精确版本证据 | LC-G1–6、LC-P1–14、LC-I1–10 的真实系统组合与条件进展未闭合；完整 E1–E16/论文矩阵、两题发布验收及 test/main 晋升分别后置 |
 
+#1181/#1185 的中心候选继续调用原 `CenterAuthority::decide` 和 Redis 整包络 CAS。
+[CenterPublication](../SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
+其阶段投影来自 [中心记录](../sandbox-center-service/src/checkpoint.rs) 的
+`Record::is_duplicate`、`Record::observe` 和 `Record::view`。
+检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
+读者、物理后继和精确退额的实际 Redis 变更在
+[material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+中心仅在原 Save 和关联 Delete 的结果期限及各自窗口均结束、原宿主物理退役确认后，
+回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
+原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，
+现有局部模型尚未连接这些 Rust 转换、持久窗口前沿和宿主调度。
+模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
+中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
+线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。
+`checkpoint_fork_routes` 再核对原载体和版本，SDK 及实际宿主路由登记需在组合候选验收。
+`finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
+中心 `confirm_checkpoint_reader_release` 绑定这些字段及稳定摘要。
+这两条桥接暂沿用条件模型，未产生 Rust 抽取或 Lean 实现对应。
+实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
+局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
+原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
+当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
+
+#1199 的独立中心栈 `713fa579` 与快进候选 `643f4891` 的 Rust、测试、Cargo 和局部 Lean
+源码逐字节相同。后者只继承 #1197 的 `e321550c` 对 Stage1 总冻结清单的三条摘要调整。
+两条历史模型证据适用于同字节的 `CenterPublication.lean` 与 `MaterialAdoption.lean`。
+以合入 #1197 的 `53a36abf` 为基线，#1199 正式树 `6260c5c9` 的 Capture 与四个普通
+Pause 原抽取根及错误变体仍使用逐字节相同的 `controller-core`。宿主 crate 根重导出和
+两个测试夹具改变了仓库级输入。宁上 `pr-scope-65nekzfx` 对精确 `933a7740` 运行四项
+真实 Redis Rust 回归及 `CenterPublication` 局部检查，构建已回收。未知提交用例覆盖
+真实 Redis noeviction 拒绝及提交后响应中断，均以原键观察原决定。
+
+同树重新抽取了首次 Unload 分类器、事务 caller 和公开 journal。分类器生成文件相同，
+事务与公开 journal 的主生成页差异限于原源码注释坐标。事务原生正确版和恢复版通过，
+单元交换、鉴权前移由各自原断言拒绝。两份 Production JSON 提供方生成的四页与原固定
+页逐字相同。Actual BLOB 七个独立视图经原 Charon/Aeneas 实抽，完整 IR 的变更限于
+宿主源嵌入字节及原注释位置，恢复视图完整值与正确版相同。相关物证、组件内核及
+现行准入仍按各自的实际候选记录。StandardRecord 的两条实际读根和六个外部调用以
+`30823332` 重抽，五份输出只改变私有捕获路径，原证明保持其 #1197 适用范围。
+首次 Unload 的局部证明以当前原分支顺序为条件，未覆盖后续组合新增的材料检查。
+局部模型没有关闭 Redis CAS、SQLite、物理回执或完整 Stage1 的实现对应。
+
 #712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
 与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`
 身份按明确影响核对复用，不称七场都在 b81 重跑。续期组合另有真实 Redis 正反回归。

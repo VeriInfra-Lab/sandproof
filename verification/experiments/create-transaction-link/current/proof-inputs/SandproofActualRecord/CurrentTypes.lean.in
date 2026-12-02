@@ -205,7 +205,7 @@ structure controller.lifecycle_inbox.renewal_confirmation.RenewalEncoding (Self
     (core.result.Result (alloc.vec.Vec Std.U8) serde_json.error.Error)
 
 /-- [sandproof_controller_service::CrashPoint]
-    Source: 'controller-service/src/lib.rs', lines 87:0-94:1
+    Source: 'controller-service/src/lib.rs', lines 91:0-98:1
     Visibility: public -/
 @[discriminant isize]
 inductive CrashPoint where
@@ -217,7 +217,7 @@ inductive CrashPoint where
 | AfterRetirementDelete : CrashPoint
 
 /-- Trait declaration: [sandproof_controller_service::CrashInjector]
-    Source: 'controller-service/src/lib.rs', lines 97:0-101:1
+    Source: 'controller-service/src/lib.rs', lines 101:0-105:1
     Visibility: public -/
 structure CrashInjector (Self : Type) where
   hit : Self → CrashPoint → Result ((core.result.Result Unit JournalError)
