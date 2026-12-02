@@ -279,7 +279,7 @@ impl ControllerJournal {
         self.begin_host_slot_release(context, crashes)?;
         release(&context).map_err(|_| JournalError::UnresolvedAction)?;
         crashes.hit(CrashPoint::AfterWorkerCall)?;
-        self.confirm_host_slot_release(context, crashes)
+        self.confirm_host_slot_release(context, None, crashes)
     }
 
     // Same two original transactions, exposed only inside this crate so the
@@ -292,24 +292,26 @@ impl ControllerJournal {
         if self.host_slot_release_pinned(context.binding.sandbox)? {
             return Err(JournalError::UnresolvedAction);
         }
-        self.transition_host_release(context, false, crashes)
+        self.transition_host_release(context, false, None, crashes)
     }
 
     pub(crate) fn confirm_host_slot_release(
         &mut self,
         context: HostSlotContext,
+        backing: Option<&crate::HostSaveBacking>,
         crashes: &mut impl CrashInjector,
     ) -> Result<(), JournalError> {
         if self.host_slot_release_pinned(context.binding.sandbox)? {
             return Err(JournalError::UnresolvedAction);
         }
-        self.transition_host_release(context, true, crashes)
+        self.transition_host_release(context, true, backing, crashes)
     }
 
     fn transition_host_release(
         &mut self,
         context: HostSlotContext,
         confirmed: bool,
+        backing: Option<&crate::HostSaveBacking>,
         crashes: &mut impl CrashInjector,
     ) -> Result<(), JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
@@ -344,6 +346,9 @@ impl ControllerJournal {
                 context,
                 row.phase != HostSlotPhase::Free,
             )?;
+            if let Some(backing) = backing {
+                super::checkpoint_material::save_exit::confirm(&tx, context, backing)?;
+            }
         }
         crashes.hit(CrashPoint::BeforeCommit)?;
         tx.commit()?;

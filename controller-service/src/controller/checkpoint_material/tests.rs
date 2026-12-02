@@ -531,7 +531,7 @@ fn actual_enospc_releases_exact_child_after_reopen() {
     let (original_manifest, _) = b.encoding().unwrap();
     assert!(
         journal
-            .admit_checkpoint_capture(&fixture.material, &intent, None)
+            .admit_checkpoint_capture(&fixture.material, &intent, None, None)
             .unwrap()
     );
     journal
@@ -1079,7 +1079,7 @@ fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
     material.accepted_request = serde_json::to_vec(&intent).unwrap();
     let (encoded, _) = material.encoding().unwrap();
     journal
-        .admit_checkpoint_capture(&fixture.material, &intent, None)
+        .admit_checkpoint_capture(&fixture.material, &intent, None, None)
         .unwrap();
     assert_eq!(
         journal
@@ -2718,7 +2718,12 @@ fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
     capture_version.base = digest(b"independent capture base");
     let capture = save_intent_for_plan(&active_capture, 128);
     assert!(matches!(
-        journal.admit_checkpoint_capture(&fixture.material, &capture, Some(&capture_version.key)),
+        journal.admit_checkpoint_capture(
+            &fixture.material,
+            &capture,
+            Some(&capture_version.key),
+            None
+        ),
         Err(JournalError::UnsupportedInput)
     ));
     journal
@@ -2726,7 +2731,12 @@ fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
         .unwrap();
     assert!(
         journal
-            .admit_checkpoint_capture(&fixture.material, &capture, Some(&capture_version.key))
+            .admit_checkpoint_capture(
+                &fixture.material,
+                &capture,
+                Some(&capture_version.key),
+                None
+            )
             .unwrap()
     );
     assert!(matches!(
@@ -2821,5 +2831,145 @@ fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
     assert!(matches!(
         journal.register_checkpoint_material_version(&fixture.material, &new),
         Err(JournalError::Conflict)
+    ));
+}
+
+#[test]
+fn save_exit_requires_original_backing_and_reopens_after_unknown_commit() {
+    use crate::{HostSaveBacking, HostSlotContext, capture::SourceProcessIdentity};
+    use sandbox_controller_core::{
+        NetSlotId, SandboxId, TenantId, VmId,
+        maintenance::slots::{HostBinding, HostSlotId},
+    };
+    use sandproof_protocol::checkpoint::host::{SaveDispatch, SaveGuestCleanup};
+    use sandproof_protocol::lifecycle::{CenterIdentity, PROTOCOL_VERSION};
+
+    let (fixture, mut journal) = Fixture::new(2);
+    let mut material = plan("original-exit", 2);
+    material.scope = version::WHOLE_ROOT.try_into().unwrap();
+    material.files[0].name = "process".try_into().unwrap();
+    material.files[1].name = "layer-00".try_into().unwrap();
+    let intent = save_intent_for_plan(&material, 128);
+    let mut parent_key = intent.operation.clone();
+    parent_key.sequence = 1.try_into().unwrap();
+    let dispatch = SaveDispatch {
+        parent: LifecycleAccessIdentity {
+            protocol_version: PROTOCOL_VERSION,
+            center: CenterIdentity {
+                deployment: intent.node.deployment_id.clone(),
+                center: "center".try_into().unwrap(),
+            },
+            node: intent.node.clone(),
+            session: material.source.session.clone(),
+            operation: parent_key,
+            accepted_version: intent.lifecycle_version,
+            incarnation: material.source.incarnation,
+        },
+        intent,
+    };
+    let slot = HostSlotContext {
+        position: HostSlotId(1),
+        expected_previous: None,
+        binding: HostBinding {
+            owner: TenantId(1),
+            sandbox: SandboxId(2),
+            generation: 3,
+            vm: VmId(4),
+            network: NetSlotId(1),
+        },
+    };
+    let backing = HostSaveBacking {
+        slot,
+        source: SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "boot".into(),
+        },
+        backing: digest(b"original private disk"),
+    };
+    let version = material_version(&material, CheckpointMaterialFormat::WholeRootV1, b"runtime");
+    journal
+        .register_checkpoint_material_version(&fixture.material, &version)
+        .unwrap();
+    material.accepted_request = serde_json::to_vec(&dispatch.intent).unwrap();
+    let template = material.template;
+    journal
+        .bind_captured_whole_root_version(&fixture.material, &mut material, template)
+        .unwrap();
+
+    let operation = material.key().unwrap();
+    let (encoded, _) = material.encoding().unwrap();
+    let manifest = digest(&encoded);
+    journal
+        .admit_checkpoint_capture(
+            &fixture.material,
+            &dispatch.intent,
+            Some(&version.key),
+            Some((&dispatch, &backing)),
+        )
+        .unwrap();
+    // The actual ENOSPC writer persists this exact shape after material removal.
+    journal.journal.connection.execute(
+        "INSERT INTO host_checkpoint_material_failed(operation,checkpoint,digest,plan) VALUES(?1,?2,?3,?4)",
+        params![operation, material.checkpoint.as_str(), manifest.as_bytes(), encoded],
+    ).unwrap();
+    let pending = journal
+        .checkpoint_capture_cleanup(&fixture.material, &dispatch.intent)
+        .unwrap()
+        .unwrap();
+    let read =
+        |journal: &ControllerJournal| journal.checkpoint_save_exit(&fixture.material, &dispatch);
+    assert_eq!(read(&journal).unwrap(), None);
+    let mut foreign = backing.clone();
+    foreign.source.start_time_ticks += 1;
+    save_exit::confirm(&journal.journal.connection, slot, &foreign).unwrap();
+    assert_eq!(read(&journal).unwrap(), None);
+    foreign = backing.clone();
+    foreign.slot.binding.generation += 1;
+    assert!(matches!(
+        save_exit::confirm(&journal.journal.connection, slot, &foreign),
+        Err(JournalError::Conflict)
+    ));
+    save_exit::confirm(&journal.journal.connection, foreign.slot, &foreign).unwrap();
+    assert_eq!(read(&journal).unwrap(), None);
+
+    let tx = transaction::WorldTransaction::begin(
+        &mut journal.journal.connection,
+        &journal.committed_world,
+    )
+    .unwrap();
+    save_exit::confirm(&tx, slot, &backing).unwrap();
+    transaction::fail_next_commit(true);
+    assert!(matches!(tx.commit(), Err(JournalError::CommitUncertain(_))));
+    drop(journal);
+    let mut journal = fixture.reopen();
+    let settled = read(&journal).unwrap().unwrap();
+    assert!(settled.matches(&dispatch.intent));
+    assert_eq!(settled.parent, dispatch.parent);
+    assert_eq!(settled.prior_host_cleanup.as_ref(), Some(&pending));
+    assert_ne!(settled.source_exit, settled.staging_retired);
+    assert_ne!(settled.storage_released, settled.staging_retired);
+    save_exit::confirm(&journal.journal.connection, slot, &backing).unwrap();
+    assert_eq!(read(&journal).unwrap(), Some(settled));
+    assert!(matches!(
+        journal.confirm_checkpoint_capture_release(
+            &fixture.material,
+            &pending,
+            SaveGuestCleanup {
+                staging_retired: digest(b"late guest staging"),
+                source_continues: digest(b"late guest source")
+            }
+        ),
+        Err(JournalError::Conflict)
+    ));
+    let mut changed = dispatch.clone();
+    changed.parent.operation.sequence = 3.try_into().unwrap();
+    assert!(matches!(
+        journal.checkpoint_save_exit(&fixture.material, &changed),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.reserve_checkpoint_materials(&fixture.material, &material),
+        Err(JournalError::OperationFailed)
     ));
 }

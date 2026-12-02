@@ -235,7 +235,8 @@ fn capture_may_use(
     let mut query = connection.prepare(
         "SELECT c.operation,c.intent FROM host_checkpoint_capture c
          LEFT JOIN host_checkpoint_capture_release r ON c.operation=r.operation
-         WHERE r.operation IS NULL",
+         LEFT JOIN host_checkpoint_save_exit e ON c.operation=e.operation AND e.released=1
+         WHERE r.operation IS NULL AND e.operation IS NULL",
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {

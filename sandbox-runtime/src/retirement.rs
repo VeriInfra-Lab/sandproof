@@ -32,6 +32,8 @@ pub struct RetirementManifest {
     uplink_intent: bool,
     namespace: Option<NamespaceIdentity>,
     unlaunched_network_absence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_backing: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +129,14 @@ fn record_digest(path: &Path) -> Result<[u8; 32], RuntimeError> {
 }
 
 impl RetirementManifest {
+    /// The exact backing removal recorded before this claim was retired.
+    /// Use only after re-observing the original physical slot release.
+    #[must_use]
+    pub fn released_save_backing(&self) -> Option<(super::RuntimeProcessIdentity, [u8; 32])> {
+        let source = self.process.as_ref()?.source_identity().ok()?;
+        Some((source, self.save_backing?))
+    }
+
     /// Pure serialized upper bound for one future retirement manifest. The
     /// supplied runtime configuration and resource ID must already bound the
     /// caller's configured paths/identity. This returns only a byte count,
@@ -174,6 +184,7 @@ impl RetirementManifest {
                 inode: u64::MAX,
             }),
             unlaunched_network_absence: false,
+            save_backing: Some([u8::MAX; 32]),
         };
         u64::try_from(serde_json::to_vec(&value)?.len())
             .map_err(|_| RuntimeError::InvalidConfiguration("retirement size overflow"))
@@ -205,6 +216,7 @@ impl Runtime {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            save_backing: None,
         };
         if path_present(&claim_path)? {
             check_trusted_path(&claim_path)?;
@@ -233,7 +245,12 @@ impl Runtime {
                 manifest.files.insert(name, file);
             }
             if manifest.files.contains_key("record.json") {
-                manifest.process = Some(self.read_record(id)?);
+                let process = self.read_record(id)?;
+                manifest.save_backing = process
+                    .source_identity()
+                    .ok()
+                    .and_then(|source| self.retired_save_backing(id, &source));
+                manifest.process = Some(process);
             } else if !self.was_reclaimed_unlaunched(id)? {
                 return Err(RuntimeError::MissingRecord);
             }
@@ -430,6 +447,12 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|claim| claim.owner != 0)
             || (manifest.files.contains_key("record.json") != manifest.process.is_some())
+            || manifest.save_backing.is_some_and(|backing| {
+                backing == [0; 32]
+                    || manifest.process.is_none()
+                    || !manifest.files.contains_key(super::save_backing::REGISTERED)
+                    || !manifest.files.contains_key(super::save_backing::REMOVED)
+            })
             || (manifest.files.contains_key("network.json") != manifest.namespace.is_some())
             || (manifest.unlaunched_network_absence
                 && !permits_unlaunched_namespace_absence(manifest))
@@ -752,6 +775,7 @@ mod tests {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            save_backing: None,
         };
         (temp, manifest)
     }

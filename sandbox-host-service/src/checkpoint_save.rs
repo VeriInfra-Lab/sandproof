@@ -158,6 +158,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 .result("host-work-permit", &permit);
         }
         self.execute_blocking(permit?, move |app| {
+            if observe
+                && let Some(receipt) = app.checkpoint_save_exit(&context, &dispatch, &root)?
+            {
+                return Ok(Some(SaveOutcome::SourceExited(Box::new(receipt))));
+            }
             if let Some(cleanup) = app.checkpoint_capture_cleanup(&context, &dispatch, &root)? {
                 if !observe || cleanup.guest.is_some() {
                     return Ok(Some(SaveOutcome::Cleanup(cleanup)));
