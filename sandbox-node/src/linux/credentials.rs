@@ -21,6 +21,7 @@ const MEMCG_RESTORE_DETAIL_ROOTFS_SHA256: &str =
     "32d8c46f646ee81a951cdaddc81389f01ae59346f9a13d95c655ec0f16391129";
 
 const MEMCG_WORK_MODE_REVISION: &str = "memcg-work-mode-v1";
+const MEMCG_FORK_FAULT_REVISION: &str = "stable-memcg-b-only-v7-fork-fault-v1";
 const MEMCG_WORK_MODE_ROOTFS_SHA256: &str =
     "58aa20d6bd5e9d51d85c4d2d4d1302535d0a50091126ea55163093ff0991b6e5";
 
@@ -65,6 +66,7 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
+            | MEMCG_FORK_FAULT_REVISION
     )
 }
 
@@ -75,6 +77,8 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
         MEMCG_PREPARE_OBSERVE_REVISION => Some(MEMCG_PREPARE_OBSERVE_ROOTFS_SHA256),
         MEMCG_RESTORE_DETAIL_REVISION => Some(MEMCG_RESTORE_DETAIL_ROOTFS_SHA256),
         MEMCG_WORK_MODE_REVISION => Some(MEMCG_WORK_MODE_ROOTFS_SHA256),
+        #[cfg(feature = "fork-acceptance-fault")]
+        MEMCG_FORK_FAULT_REVISION => option_env!("SANDPROOF_FORK_FAULT_ROOTFS_SHA256"),
         MEMCG_WHOLE_ROOT_REVISION => Some(MEMCG_WHOLE_ROOT_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION => Some(MEMCG_WHOLE_ROOT_CAPTURE_DIAG_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION => {
@@ -175,6 +179,10 @@ pub(super) fn workcheckpoint_boot(
     }) else {
         return Ok((false, None));
     };
+    if template.revision == MEMCG_FORK_FAULT_REVISION && memcg_rootfs(&template.revision).is_none()
+    {
+        return Err("partial-start requires its separately pinned acceptance runner".into());
+    }
     if (template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE)
         != (is_whole_root_revision(&template.revision))
     {
@@ -187,6 +195,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
+            | MEMCG_FORK_FAULT_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
         startup.user == "ubuntu"
             && startup.workdir == "/home/ubuntu"

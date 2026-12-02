@@ -1,5 +1,6 @@
 """Gate A Save over the original center, Redis, registered host and E2B SDK."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import importlib.metadata
 import json
@@ -47,6 +48,10 @@ class GateARuntime(UnloadRuntime):
                                            expected_sha256=args.save_profile_sha256)
         receipt = original_json(private_path(args.hot_receipt), 65536, expected_sha256=args.hot_receipt_sha256)
         tools = original_json(private_path(args.tools_manifest), 65536, expected_sha256=receipt['tool_sha256'])
+        fault_directory = getattr(args, "whole_root_fork_fault_directory", None)
+        if fault_directory is not None:
+            from training_checkpoint_fork_fault_config import REVISION
+            need(receipt['binding']['revision'] == REVISION, 'exact fault-only whole-root registration required')
         validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork,
                                 live_restore=args.gate_b_live_restore, revision=receipt['binding']['revision'])
         verify_assets(receipt, tools, projected_root=root.parents[2] / 'donor', gate_b=args.gate_b)
@@ -86,10 +91,10 @@ class GateARuntime(UnloadRuntime):
         cold = ({field: self.inputs[field] for field in ('startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms')}
                 if args.cold_fork else None)
         slots = 2 if args.gate_b else 1
+        execution_limit = 4 if matrix is not None or fault_directory is not None else (3 if args.gate_b else 1)
         need(native['bounded_host']['maintenance']['max_host_slots'] == native['max_active_global']
              == native['max_active_per_tenant'] == slots
-             and self.scope_profile['limits']['max_executions_per_owner']
-             == (4 if matrix is not None else (3 if args.gate_b else 1)),
+             and self.scope_profile['limits']['max_executions_per_owner'] == execution_limit,
              'protected checkpoint profile differs from the selected physical slot and execution bounds')
         capture = self.captures[0]
         project = capture['material_project']
@@ -442,6 +447,11 @@ def exercise(runtime, deadline, report):
         report.update(kind='production-whole-root-version-matrix', scope=WHOLE_ROOT_SCOPE)
         return run_combined(runtime, runtime.root, deadline, report, upgraded_center=center, upgraded_host=host,
                             fault_directory=runtime.args.whole_root_matrix_fault_directory)
+    fault_directory = getattr(runtime.args, "whole_root_fork_fault_directory", None)
+    if fault_directory is not None:
+        from training_checkpoint_fork_fault import exercise_whole_root_fault
+        return exercise_whole_root_fault(runtime, runtime.root, deadline, report,
+                                         fault_directory=fault_directory)
     report['identity'] = runtime.measurement_identity()
     report['identity']['workload'] = 'original registered B via E2B SDK'
     report['identity']['gate_a_profile_sha256'] = runtime.args.save_profile_sha256
@@ -516,6 +526,9 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--gate-b-live-restore', action='store_true', help='Restore the same saved B over the live C')
     parser.add_argument('--gate-b-prepare-failure-directory', type=Path,
                         help='original producer barrier and 770 receipts for a definitive failed preparation')
+    parser.add_argument('--whole-root-fork-fault-directory', type=Path)
+    parser.add_argument('--whole-root-fork-fault-seal', type=Path)
+    parser.add_argument('--whole-root-fork-fault-seal-sha256')
     parser.add_argument('--whole-root-packages-manifest', type=Path)
     parser.add_argument('--whole-root-packages-sha256')
     parser.add_argument('--whole-root-packages-source', type=Path)
@@ -533,6 +546,14 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     need(not any(package_inputs) or args.gate_b and all(package_inputs),
          'whole-root package flags form one Gate B input set')
     validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork, live_restore=args.gate_b_live_restore)
+    fault = (args.whole_root_fork_fault_directory, args.whole_root_fork_fault_seal,
+             args.whole_root_fork_fault_seal_sha256)
+    need(not any(fault) or all(fault) and args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None,
+         'fault media is reserved for one explicitly selected whole-root cold trial')
+    admission = nullcontext()
+    if all(fault):
+        from training_checkpoint_fork_fault_config import admit_fault_media
+        admission = admit_fault_media(args.whole_root_fork_fault_seal, args.whole_root_fork_fault_seal_sha256)
     need(args.gate_b_prepare_failure_directory is None or args.gate_b_live_restore,
          'prepare failure is only valid for the Gate B live Restore slice')
     need(0 < args.scenario_timeout <= 3600 and os.access('/dev/kvm', os.R_OK | os.W_OK),
@@ -542,14 +563,16 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
          'fixed original SDK is required')
     original_json(private_path(args.fixture), 1024**2, expected_sha256=args.fixture_sha256)
     root = private_path(args.run_root, directory=True)
-    scenario = ('session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
+    scenario = ('whole-root-fork-partial-start' if all(fault) else
+                'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
                 'session-restore' if args.gate_b_live_restore else 'cold-fork' if args.gate_b else None)
     report = dict(kind=f'production-gate-b-{scenario}' if scenario else 'production-gate-a-save',
                   scope=f'same-deployment-{scenario}' if scenario else 'isolated-single-save', sdk_commit=SDK_COMMIT,
                   complete=False, phase='admission')
     runtime = None
     try:
-        runtime = prepare(args, runtime_factory=GateARuntime)
+        with admission:
+            runtime = prepare(args, runtime_factory=GateARuntime)
         exercise(runtime, time.monotonic() + args.scenario_timeout, report)
     except Exception as error:
         report['failure'] = dict(error=type(error).__name__, **failure_details(error, None, report['phase']))

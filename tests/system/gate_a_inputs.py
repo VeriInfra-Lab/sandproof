@@ -1,5 +1,6 @@
 """Render the single existing #1030 assembly with a dedicated Gate A storage plan."""
 import argparse
+from contextlib import nullcontext
 import copy
 import json
 import os
@@ -63,9 +64,13 @@ def retained_artifact_length(artifact):
         return info.st_size
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False):
     validate_gate_selection(gate_b=gate_b, cold_fork=cold_fork, live_restore=live_restore,
                             revision=donor['binding']['revision'])
+    if fork_fault:
+        from training_checkpoint_fork_fault_config import REVISION
+        need(gate_b and cold_fork and matrix_peer is None and donor['binding']['revision'] == REVISION,
+             'exact independently sealed whole-root Fork fault capacity required')
     slots = 2 if gate_b else 1
     data = directory / 'data'
     run = data / 'r'
@@ -158,7 +163,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                 max_bytes=store_bytes, stream_timeout_ms=90000,
                 limits=dict(max_operations=10 if matrix_peer is not None else 4,
                             max_storage_bytes_per_owner=store_bytes,
-                            max_executions_per_owner=4 if matrix_peer is not None else (3 if gate_b else 1),
+                            max_executions_per_owner=4 if matrix_peer is not None or fork_fault else (3 if gate_b else 1),
                             default_retention_ms=1200000 if matrix_peer is not None else 600000,
                             max_retention_ms=1200000,
                             result_retention_ms=1200000 if matrix_peer is not None else 600000))
@@ -199,7 +204,16 @@ def main():
     parser.add_argument('--gate-b-live-restore', action='store_true', help='use the registered MEMCG SDK Restore donor')
     parser.add_argument('--matrix-peer', type=Path, help='independently reviewed projected B-only v7 binding')
     parser.add_argument('--matrix-peer-sha256')
+    parser.add_argument('--whole-root-fork-fault-seal', type=Path)
+    parser.add_argument('--whole-root-fork-fault-seal-sha256')
     a = parser.parse_args()
+    fault = a.whole_root_fork_fault_seal, a.whole_root_fork_fault_seal_sha256
+    need(not any(fault) or all(fault) and a.gate_b and a.cold_fork and a.matrix_peer is None,
+         'fault seal is only accepted for a standalone whole-root cold Fork')
+    admission = nullcontext()
+    if all(fault):
+        from training_checkpoint_fork_fault_config import admit_fault_media
+        admission = admit_fault_media(*fault)
     need(bool(a.matrix_peer) == bool(a.matrix_peer_sha256), 'matrix peer binding and independent SHA required together')
     matrix_peer = read_original(a.matrix_peer, a.matrix_peer_sha256) if a.matrix_peer else None
     git = ['git', '-C', str(ROOT)]
@@ -210,16 +224,17 @@ def main():
          'root-owned staging for the clean exact reviewed candidate required')
     output = private_path(a.output, directory=True)
     receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
-    validate_gate_selection(gate_b=a.gate_b, cold_fork=a.cold_fork, live_restore=a.gate_b_live_restore,
-                            revision=receipt['binding']['revision'])
-    storage = deployment_directory(a.storage_parent)
-    verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']),
-                  projected_root=storage.parent / 'donor', gate_b=a.gate_b)
-    results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt, storage,
-                     dict(center=trusted_path(a.center), host=trusted_path(a.host)),
-                     check_material(a.redis_material, protected=True),
-                     (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork,
-                     gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer)
+    with admission:
+        validate_gate_selection(gate_b=a.gate_b, cold_fork=a.cold_fork, live_restore=a.gate_b_live_restore,
+                                revision=receipt['binding']['revision'])
+        storage = deployment_directory(a.storage_parent)
+        verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']),
+                      projected_root=storage.parent / 'donor', gate_b=a.gate_b)
+        results = render(read_original(a.seed, a.seed_sha256, 1024**2), receipt, storage,
+                         dict(center=trusted_path(a.center), host=trusted_path(a.host)),
+                         check_material(a.redis_material, protected=True),
+                         (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork,
+                         gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer, fork_fault=all(fault))
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

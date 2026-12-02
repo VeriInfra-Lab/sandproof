@@ -22,6 +22,7 @@ WHOLE_ROOT_CAPTURE_DIAG_REVISION = "stable-memcg-capture-diag-v4"
 WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION = "stable-memcg-capture-diag-v5"
 WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION = "stable-memcg-capture-diag-v6"
 WHOLE_ROOT_B_ONLY_V7_REVISION = "stable-memcg-b-only-v7"
+WHOLE_ROOT_FORK_FAULT_REVISION = "stable-memcg-b-only-v7-fork-fault-v1"
 WHOLE_ROOT_DEFAULTS_REVISIONS = (WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_CAPTURE_DIAG_REVISION,
                                  WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
                                  WHOLE_ROOT_B_ONLY_V7_REVISION)
@@ -238,6 +239,11 @@ def protected_checkpoint_cold(center, hosts, deadlines):
                        disk_bytes=shape["disk_bytes"]),
         options=list(b'{"env_vars":{},"metadata":{"scenario":"live-unload"},"networking":{"allow_internet_access":false,"network":null}}'),
         **deadlines)
-    saved["historical_fork"] = dict(trust_domain="gate-b-cold" if slots == 2 else "gate-a-cold", cold_create=cold_create)
+    trust_domain = "gate-b-cold" if slots == 2 else "gate-a-cold"
+    if staged["revision"] == WHOLE_ROOT_FORK_FAULT_REVISION:
+        if saved["scope"] != WHOLE_ROOT_SCOPE or slots != 2:
+            raise ValueError("whole-root fault fixture requires the original trust domain and two slots")
+        trust_domain = WHOLE_ROOT_SCOPE
+    saved["historical_fork"] = dict(trust_domain=trust_domain, cold_create=cold_create)
     accepted["historical_fork"] = True
     protected_checkpoint_preparation(hosts, material=saved.get("whole_root_material"))

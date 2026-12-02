@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+fork-acceptance-fault = []
+
 [dependencies]
 sandbox-controller-core = { path = "../controller-core", features = ["serde"] }
 sandproof-controller-service = { path = "../controller-service", default-features = false, features = ["host-artifacts"] }

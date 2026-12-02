@@ -11,7 +11,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/system'))
@@ -19,11 +19,37 @@ sys.path.insert(0, str(ROOT / 'tests/system'))
 from _gate_a_save_config import validate_gate_selection
 from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
+from training_checkpoint_fork_fault import verify_training_pause_refused
 from training_checkpoint_gate_b import Stores, prove_restore_route, verify_prepare_failure, verify_reopened_restore_fence
 from training_checkpoint_whole_root import check_initial_root, install, read_package_assets
 
 
 class GateBTests(unittest.TestCase):
+    def test_training_pause_refusal_uses_one_request_and_checks_original_source(self):
+        client = Mock(window=1, sequence=6, owner_key="isolated-owner")
+        client.path.return_value = "/protected/sessions/original"
+        running = {"phase": "running", "current_version": 2}
+        physical = {"pid": 17}
+        for status, after in ((409, running), (202, running), (409, dict(running, phase="unloading"))):
+            with self.subTest(status=status, after=after), TemporaryDirectory() as tmp, patch(
+                    "training_checkpoint_fork_fault.original_process", return_value=True):
+                client.reset_mock()
+                client.sequence = 6
+                client.query.side_effect = [running, after]
+                client.call.return_value = status, None
+                path = Path(tmp) / "pause-refusal.json"
+                if status == 409 and after == running:
+                    self.assertEqual(verify_training_pause_refused(client, physical, path)["status"], 409)
+                    self.assertTrue(path.is_file())
+                else:
+                    with self.assertRaisesRegex(ValueError, "ordinary Unload changed or accepted"):
+                        verify_training_pause_refused(client, physical, path)
+                    self.assertFalse(path.exists())
+                client.call.assert_called_once_with(
+                    "POST", "/protected/sessions/original/unload", key="isolated-owner",
+                    body={"window": 1, "sequence": 7, "expected_version": 2})
+                self.assertEqual(client.sequence, 7)
+
     def test_whole_root_apt_uses_only_checked_local_files_in_each_stage(self):
         sandbox = Mock()
         sandbox.commands.run.return_value = SimpleNamespace(stdout='', exit_code=0)
