@@ -838,8 +838,14 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
             memory_bytes: row.resources.host_memory_bytes,
             disk_bytes: row.resources.disk_bytes,
         },
-        options: serde_json::to_vec(&sandproof_controller_service::CreateOptions::default())
-            .unwrap(),
+        options: serde_json::to_vec(&sandproof_controller_service::CreateOptions {
+            networking: Some(sandproof_controller_service::CreateNetworking {
+                allow_internet_access: Some(false),
+                network: None,
+            }),
+            ..Default::default()
+        })
+        .unwrap(),
         startup_timeout_ms: 1000,
         timeout_ms: 1000,
         max_lifetime_ms: 2000,
@@ -1046,7 +1052,14 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
                 &owner,
                 &request,
                 crate::checkpoint::Allocation::Save {
-                    checkpoint: format!("fixture-b-{sequence}").as_str().try_into().unwrap(),
+                    checkpoint: format!(
+                        "cp-{}-{:016x}-{sequence:016x}",
+                        owner.as_str(),
+                        request.window.get()
+                    )
+                    .as_str()
+                    .try_into()
+                    .unwrap(),
                     scope: policy.scope.clone(),
                     storage_bytes: policy.storage_bytes.get(),
                 },
