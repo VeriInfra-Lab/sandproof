@@ -33,6 +33,7 @@ use tokio::{
 mod admission;
 mod drain;
 mod gate_wait;
+mod pre_dispatch;
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub(crate) use drain::test_unload_busy;
 #[cfg(target_os = "linux")]

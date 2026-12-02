@@ -1,6 +1,7 @@
 //! Only definite helper-gate contention before relay launch permits a retry.
 #[cfg(test)]
 use super::DataAccessPort;
+use super::pre_dispatch::{Completion, Decision, decide};
 use super::{
     DataAuthorization, DataKind, HostBranchAuthorizationError, HostBranchObservation, PortError,
     RequestLease, TrackedRelayChild, drain, until_revoked,
@@ -80,22 +81,33 @@ where
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
             None => check.await,
         };
-        let error = match result {
-            Ok(Ok(grant)) if !wait.expired() => return Ok(grant),
-            Ok(Ok(_)) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            Ok(Err(Application(PortError::NotFound | PortError::Invalid))) => {
+        let (completion, same_observation) = match result {
+            Ok(Ok(grant)) => (Completion::Granted(grant), false),
+            Ok(Err(Application(error))) => (Completion::Application(error), false),
+            Ok(Err(ObservationPending(observation))) => {
+                let same = pending
+                    .as_ref()
+                    .is_none_or(|original| Arc::ptr_eq(original, &observation));
+                (Completion::ObservationPending(observation), same)
+            }
+            Err(_) => (Completion::JoinFailed, false),
+        };
+        let error = match decide(completion, initial, wait.expired(), same_observation) {
+            Decision::Grant(grant) => return Ok(grant),
+            Decision::RejectLate => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Decision::Application(PortError::NotFound | PortError::Invalid) => {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-            Ok(Err(Application(error))) => error,
-            Ok(Err(ObservationPending(original))) if initial => {
+            Decision::Application(error) => error,
+            Decision::WaitForObservation(original) => {
                 pending = Some(original);
                 if wait.retry().await {
                     continue;
                 }
                 PortError::Busy
             }
-            Ok(Err(ObservationPending(_))) => PortError::Busy,
-            Err(_) => {
+            Decision::RejectObservation => PortError::Busy,
+            Decision::JoinFailed => {
                 log(super::FaultStage::Join, PortError::Busy);
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
