@@ -8,7 +8,7 @@ open JointRow
 variable (base : Base)
 local notation "B" => GetterRow.getterBase base
 
-def sharedEnd (other : Ports) (io : SourceEndReceiptModel.Ports) : Ports :=
+abbrev sharedEnd (other : Ports) (io : SourceEndReceiptModel.Ports) : Ports :=
   {other with endCalls := io.validation}
 
 def calls (other : Ports) (late : Later B) (io : SourceEndReceiptModel.Ports) :=
