@@ -1,0 +1,11 @@
+diff --git a/controller-service/src/controller/checkpoint_material/ownership.rs b/controller-service/src/controller/checkpoint_material/ownership.rs
+--- a/controller-service/src/controller/checkpoint_material/ownership.rs
++++ b/controller-service/src/controller/checkpoint_material/ownership.rs
+@@ -623,6 +623,6 @@ impl ControllerJournal {
+             [permit.checkpoint.as_str()], |r| r.get(0),
+         )?;
+-        if held {
++        if held && matches!(&permit.cutoff, CheckpointMaterialCutoff::Expired { .. }) {
+             return Ok(None);
+         }
+         files::remove_published(root, saved.digest, seal)?;
