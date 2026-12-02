@@ -24,7 +24,7 @@ pub(super) const RELEASE_SQL: &str = "CREATE TABLE IF NOT EXISTS host_checkpoint
     source BLOB NOT NULL CHECK(length(source)=32)
 )";
 
-fn key(intent: &SaveIntent) -> Result<Vec<u8>, JournalError> {
+pub(super) fn key(intent: &SaveIntent) -> Result<Vec<u8>, JournalError> {
     Ok(serde_json::to_vec(&intent.operation)?)
 }
 
@@ -181,6 +181,10 @@ impl ControllerJournal {
         root: &Path,
         intent: &SaveIntent,
         version: Option<&super::CheckpointMaterialVersionKey>,
+        exit: Option<(
+            &sandproof_protocol::checkpoint::host::SaveDispatch,
+            &crate::HostSaveBacking,
+        )>,
     ) -> Result<bool, JournalError> {
         let operation = key(intent)?;
         let binding = serde_json::to_vec(intent)?;
@@ -233,6 +237,12 @@ impl ControllerJournal {
             "INSERT INTO host_checkpoint_capture VALUES(?1,?2,?3)",
             params![operation, binding, budget],
         )?;
+        if let Some((dispatch, backing)) = exit {
+            if dispatch.intent != *intent {
+                return Err(JournalError::Conflict);
+            }
+            super::save_exit::register(&tx, &operation, dispatch, backing)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -382,6 +392,9 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        if super::save_exit::released(&tx, &key(&cleanup.intent)?)? {
+            return Err(JournalError::Conflict);
+        }
         tx.execute(
             "INSERT INTO host_checkpoint_capture_release VALUES(?1,?2,?3)",
             params![

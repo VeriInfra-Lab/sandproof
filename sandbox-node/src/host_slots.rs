@@ -64,6 +64,22 @@ struct FileStamp {
     digest: String,
 }
 
+fn save_backing(
+    context: &HostSlotContext,
+    source: sandbox_runtime::RuntimeProcessIdentity,
+    backing: [u8; 32],
+) -> sandproof_controller_service::HostSaveBacking {
+    sandproof_controller_service::HostSaveBacking {
+        slot: *context,
+        source: sandproof_controller_service::capture::SourceProcessIdentity {
+            pid: source.pid,
+            start_time_ticks: source.start_time_ticks,
+            boot_id: source.boot_id,
+        },
+        backing: sandproof_protocol::lifecycle::ContentDigest::from_sha256(backing),
+    }
+}
+
 impl NodeRetirement {
     fn remove_original_files(&self) -> NodeResult<()> {
         // A fresh run must still own every original. Only replay may
@@ -1332,6 +1348,42 @@ impl LinuxWorker {
             manifest,
             files,
         })
+    }
+
+    pub(crate) fn register_checkpoint_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> NodeResult<sandproof_controller_service::HostSaveBacking> {
+        let binding = context.binding;
+        let row = self
+            .read_host_positions()?
+            .into_iter()
+            .find(|row| row.context == *context)
+            .ok_or("missing original Save host position")?;
+        row.require_occupied(binding)?;
+        let runtime = self.runtime(binding.sandbox, binding.vm)?;
+        let (source, backing) = runtime.register_save_backing(&self.vm_name(binding.vm))?;
+        Ok(save_backing(context, source, backing))
+    }
+
+    pub(crate) fn observe_released_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> NodeResult<Option<sandproof_controller_service::HostSaveBacking>> {
+        let row = self
+            .read_host_positions()?
+            .into_iter()
+            .find(|row| row.context == *context)
+            .ok_or("original Save release position changed")?;
+        let Some((source, backing)) = row
+            .retirement
+            .as_ref()
+            .and_then(|retired| retired.manifest.released_save_backing())
+        else {
+            return Ok(None);
+        };
+        self.observe_position_free(&row)?;
+        Ok(Some(save_backing(context, source, backing)))
     }
 
     pub(super) fn credential_context(
