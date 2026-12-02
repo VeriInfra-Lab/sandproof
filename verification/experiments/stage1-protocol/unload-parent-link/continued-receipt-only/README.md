@@ -14,6 +14,17 @@
 
 [见证输入](native_values.py)从两版原生读者都使用的已保存 SQLite 镜像中提取 `PrepareOriginalContinue` 及唯一在用来源行。它核对键、代、VM、无 seal 结束值及两份绑定，向 Lean 传入数字和定长字节数组。两条负例只改已读行的当前 VM。其余抽象字段共用同一表示。World 查找、逐字段比较、Full 合法性、字节预留、结束行校验和 getter 在联合视图中是具名接口。一般定理显式量化这些调用；见证为其提供固定输入，#1167 的真实 SQLite 读者另行执行这些生产实现并计数。此切片覆盖直接调用的已解码值，外层可达性、持久接受、文件或 VM 的实机事实仍由各提供者验收。
 
+## 两版何时返回不同结果
+
+`value_difference_iff` 量化任意当前 VM，以及沙箱查询、Full 读取和克隆等全部后续调用的结果。前提是两版对同一行和 World 均取到 saved、通过行校验，且 getter 返回完整的 saved 回执并通过比较，且原 VM 比较器按编号判等。此时，两版的返回值不同 **当且仅当** 同时满足以下两项。
+
+- 当前 VM 缺失，或编号与 saved 不同。
+- 错误版的后续结果有别于 `Err(CorruptStore)`。
+
+VM 匹配时，`same_result` 直接给出两版整个调用结果相等，后续失败也在等式内。`different_results_iff` 提供使用实际比较布尔值的版本，`missing_sandbox` 给出缩短版在沙箱查询为空时的首错。
+
+`Witness.absent_sandbox` 沿用上表的 SQLite 来源行参数和计划，只在解码值见证里把沙箱查询结果切换为 `None`。任意当前 VM 下，两版均返回 `Err(CorruptStore)`。VM 缺失或不匹配时，正常版在 VM 检查处返回，错误版走到沙箱查询才返回。此见证描述父调用在给定查询结果下的行为；原生对照继续使用存有沙箱的 SQLite 镜像。持久状态能否产生缺沙箱而留计划的组合由恢复路径验收。
+
 ## 复验
 
 ning 在候选提交的源码归档上运行 #1167 的原生入口。若同批已运行，复用两套 SQLite 镜像、全部日志及回执目录。
@@ -34,4 +45,4 @@ flock "$proof_lock" python3 "$parent/continued-receipt-only/check_receipt.py" \
   --packages "$lake_packages" --lean-mcp "$lean_mcp" --output "$run/receipt-only"
 ```
 
-[检查器](check_receipt.py)复读两版编译输入、原生回执和镜像，重抽错误父调用，构建 `ReceiptVmWitness` 并检查全部物理文件及定理依赖。[公共登记候选](registration.patch)接在 #1211 的登记之后，由主控协调统一入口。普通及整套验收交 ning。
+[检查器](check_receipt.py)复读两版编译输入、原生回执和镜像，重抽错误父调用，构建 `ReceiptVmWitness` 并检查全部物理文件及定理依赖。[公共登记候选](registration.patch)接在 #1211 的登记之后，[差异定理的登记增量](difference-registration.patch)接在 #1212 登记之后，复用同一物理检查根和原生对照。由主控协调统一入口，普通及整套验收交 ning。
