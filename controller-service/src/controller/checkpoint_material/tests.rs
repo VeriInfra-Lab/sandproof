@@ -920,11 +920,25 @@ fn existing_material_registration_installs_failure_accounting_without_rebinding(
     journal
         .journal
         .connection
-        .execute_batch("DROP TABLE host_checkpoint_material_failed")
+        .execute_batch(
+            "DROP TABLE host_checkpoint_material_failed; DROP TABLE host_checkpoint_capture;",
+        )
         .unwrap();
     drop(journal);
 
     let mut journal = fixture.reopen();
+    let checkpoint_tables = |journal: &ControllerJournal| {
+        journal
+            .journal
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('host_checkpoint_material_failed', 'host_checkpoint_capture')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
     let limits = HostCheckpointMaterialLimits {
         max_checkpoints: 2,
         max_bytes: 1_048_576,
@@ -944,9 +958,11 @@ fn existing_material_registration_installs_failure_accounting_without_rebinding(
         ),
         Err(JournalError::Conflict)
     ));
+    assert_eq!(checkpoint_tables(&journal), 0);
     journal
         .configure_checkpoint_materials(&fixture.material, limits)
         .unwrap();
+    assert_eq!(checkpoint_tables(&journal), 2);
     assert_eq!(
         journal
             .checkpoint_material_status(&fixture.material, &original)

@@ -290,6 +290,7 @@ impl RegistryMetadata {
             limits,
             vec![revision.clone()],
             vec![(revision, material)],
+            Vec::new(),
         )
     }
 
@@ -301,6 +302,7 @@ impl RegistryMetadata {
             ResourceId,
             sandproof_protocol::checkpoint::host::WholeRootSaveMaterial,
         )>,
+        owner_retention: Vec<CheckpointOwnerRetention>,
     ) -> Result<Self, PortError> {
         const MEMCG_KERNEL: &str =
             "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e";
@@ -325,7 +327,8 @@ impl RegistryMetadata {
                 return Err(PortError::Invalid);
             }
         }
-        let mut metadata = self.with_checkpoints(limits, templates)?;
+        let mut metadata =
+            self.with_checkpoint_owner_retention(limits, templates, owner_retention)?;
         metadata
             .checkpoints
             .as_mut()

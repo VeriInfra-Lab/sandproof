@@ -652,6 +652,53 @@ fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template()
 }
 
 #[test]
+fn checkpoint_owner_retention_preserves_legacy_provisioning_and_applies_overrides() {
+    let fixture = Fixture::new();
+    let mut config = fixture.with_checkpoint_save();
+    let legacy = fixture.load(&config).unwrap().provisioning;
+    config["checkpoint_save"]["owner_retention"] = json!([]);
+    let empty = fixture.load(&config).unwrap().provisioning;
+    assert_eq!(
+        serde_json::to_vec(&legacy).unwrap(),
+        serde_json::to_vec(&empty).unwrap()
+    );
+    assert!(legacy.metadata.registration_matches(&empty.metadata));
+
+    let override_policy =
+        json!([{"owner":"1", "default_retention_ms":300, "max_retention_ms":500}]);
+    config["checkpoint_save"]["owner_retention"] = override_policy.clone();
+    let configured = fixture.load(&config).unwrap().provisioning;
+    assert!(!legacy.metadata.registration_matches(&configured.metadata));
+    let saved = serde_json::to_value(configured.metadata).unwrap();
+    assert_eq!(saved["checkpoints"]["owner_retention"], override_policy);
+    assert_eq!(
+        saved["checkpoints"]["limits"],
+        config["checkpoint_save"]["limits"]
+    );
+}
+
+#[test]
+fn checkpoint_owner_retention_rejects_invalid_protected_configuration() {
+    let fixture = Fixture::new();
+    let policy = json!({"owner":"1", "default_retention_ms":300, "max_retention_ms":500});
+    for policies in [
+        Value::Null,
+        json!([{"owner":"2", "default_retention_ms":300, "max_retention_ms":500}]),
+        json!([{"owner":"1", "default_retention_ms":0, "max_retention_ms":500}]),
+        json!([{"owner":"1", "default_retention_ms":501, "max_retention_ms":500}]),
+        json!([{"owner":"1", "default_retention_ms":300, "max_retention_ms":4001}]),
+        json!([policy.clone(), policy]),
+    ] {
+        let mut config = fixture.with_checkpoint_save();
+        config["checkpoint_save"]["owner_retention"] = policies;
+        assert!(matches!(
+            fixture.load(&config),
+            Err(AssemblyError::InvalidConfiguration)
+        ));
+    }
+}
+
+#[test]
 fn nodes_require_exact_deployment_original_template_digest_and_tls_role_pins() {
     let fixture = Fixture::new();
     let mut foreign = fixture.config.clone();
