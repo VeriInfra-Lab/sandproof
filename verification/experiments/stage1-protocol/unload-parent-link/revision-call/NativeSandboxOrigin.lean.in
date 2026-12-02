@@ -1,0 +1,153 @@
+import SandproofUnloadBaseSnapshot.Funs
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std Result
+
+namespace NativeSandboxOrigin
+open SandproofUnloadBaseSnapshot
+open controller.lifecycle_inbox.readiness (NativeCreateSnapshot)
+open controller.lifecycle_inbox.readiness.snapshot (ReadyCandidate base_snapshot)
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+open sandbox_controller_core.model (World)
+
+private def OnReturn (m : Result α) (p : α → Prop) : Prop :=
+  ∀ x, m = .ok x → p x
+
+private theorem onBind {m : Result α} {k : α → Result β} {p : β → Prop}
+    (step : ∀ x, m = .ok x → OnReturn (k x) p) : OnReturn (m >>= k) p := by
+  intro y hit
+  cases m <;> simp_all [OnReturn]
+
+private theorem onTry {r : core.result.Result α ε}
+    {k : core.ops.control_flow.ControlFlow (core.result.Result core.convert.Infallible ε) α → Result β}
+    {p : β → Prop}
+    (success : ∀ x, r = .Ok x → OnReturn (k (.Continue x)) p)
+    (failure : ∀ e, r = .Err e → OnReturn (k (.Break (.Err e))) p) :
+    OnReturn (core.result.Result.Insts.CoreOpsTry.branch r >>= k) p := by
+  cases r <;> simp_all [core.result.Result.Insts.CoreOpsTry.branch]
+
+private theorem onOk {x : α} {p : α → Prop} (h : p x) : OnReturn (.ok x) p := by
+  intro y eq
+  exact Result.ok_injective eq ▸ h
+
+variable [Representations] [ops : Operations]
+
+private def origin (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World) :
+    core.result.Result ReadyCandidate JournalError → Prop
+  | .Err _ => True
+  | .Ok candidate => ∀ native, candidate.view.native = some native →
+      ∃ binding record, candidate.view.«local» = some binding ∧
+        ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
+        ops.nativeSnapshot tx ns world binding record = .ok (.Ok native)
+
+private theorem onResidual {tx ns world} {err : ε} {convert : core.convert.From JournalError ε} :
+    OnReturn (core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
+      ReadyCandidate convert (.Err err)) (origin tx ns world) := by
+  unfold core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
+  apply onBind
+  intro e _
+  exact onOk True.intro
+
+-- Eliminate only successful returns of sequential calls. Each Rust `?` also
+-- discharges its own residual using the generated error conversion.
+local macro "readCall " x:ident h:ident : tactic => `(tactic|
+  (apply onBind; intro $x $h))
+local macro "passTry " x:ident h:ident : tactic => `(tactic|
+  (refine onTry ?_ (fun _ _ => onResidual); intro $x $h; dsimp only))
+
+-- Both revision paths finish by cloning the request and reading the allocator.
+local macro "finishReads" : tactic => `(tactic|
+  (readCall request requestEq
+   readCall high highEq
+   passTry counter counterEq
+   apply onOk))
+local macro "afterNative" : tactic => `(tactic|
+  (readCall mapped mapEq
+   readCall transposed transposeEq
+   passTry historyOption historyEq
+   readCall history flattenEq
+   readCall readiness readyEq
+   readCall filter filterEq
+   cases filter
+   case' some binding =>
+     readCall idResult idEq
+     passTry id gotId
+     readCall key keyEq
+     readCall revisionResult revisionEq
+     passTry revision gotRevision
+     readCall converted convertedEq
+     readCall mappedErr errEq
+     passTry value gotValue
+   all_goals finishReads))
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 3000000 in
+theorem returned_native_has_record (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World)
+    (intent : AcceptedLifecycleIntent) (context : AuthenticatedCenterContext)
+    (candidate : ReadyCandidate) (native : NativeCreateSnapshot)
+    (returned : base_snapshot tx ns world intent context = .ok (.Ok candidate))
+    (present : candidate.view.native = some native) :
+    ∃ binding record, candidate.view.«local» = some binding ∧
+      ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
+      ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) := by
+  suffices h : OnReturn (base_snapshot tx ns world intent context) (origin tx ns world) from
+    h (.Ok candidate) returned native present
+  clear returned present candidate native
+  unfold base_snapshot
+  readCall connection derefEq
+  readCall loaded loadEq
+  passTry inboxOption loadedOk
+  readCall supported supportedEq
+  passTry inbox inboxEq
+  readCall auth authEq
+  passTry authenticated authenticatedEq
+  readCall found findEq
+  passTry indices foundEq
+  readCall entryIndex idxEq
+  passTry index gotIndex
+  split
+  case h_2 | h_4 | h_5 => exact onOk True.intro
+  all_goals
+    readCall session sessionEq
+    readCall entryOption entryEq
+    readCall selected selectedEq
+    passTry entry gotEntry
+    readCall current currentEq
+    cases localEq : session.«local» with
+    | none =>
+      afterNative <;> intro n hn <;> cases hn
+    | some binding =>
+      readCall recordOption lookup
+      cases recordOption with
+      | none =>
+        afterNative <;> intro n hn <;> cases hn
+      | some record =>
+        readCall result callEq
+        passTry native nativeEq
+        afterNative <;> intro n hn
+        all_goals
+          have same : native = n := Option.some.inj hn
+          refine ⟨binding, record, rfl, lookup, ?_⟩
+          simpa only [nativeEq, same] using callEq
+
+/-- The missing lookup is at the binding of this returned candidate. -/
+theorem missing_record_returns_no_native
+    {tx : rusqlite.transaction.Transaction} {ns : Str} {world : World}
+    {intent : AcceptedLifecycleIntent} {context : AuthenticatedCenterContext}
+    {candidate : ReadyCandidate} {binding : controller.internal_inbox.model.InternalLocalBinding}
+    (returned : base_snapshot tx ns world intent context = .ok (.Ok candidate))
+    (bound : candidate.view.«local» = some binding)
+    (missing : ops.sandboxRecord world binding.sandbox = .ok none) :
+    candidate.view.native = none := by
+  cases eq : candidate.view.native with
+  | none => rfl
+  | some native =>
+    obtain ⟨found, record, localEq, lookup, _⟩ :=
+      returned_native_has_record tx ns world intent context candidate native returned eq
+    cases Option.some.inj (bound.symm.trans localEq)
+    cases Result.ok_injective (missing.symm.trans lookup)
+
+end NativeSandboxOrigin
+
+#audit_controller_proof NativeSandboxOrigin.returned_native_has_record
+#audit_controller_proof NativeSandboxOrigin.missing_record_returns_no_native
