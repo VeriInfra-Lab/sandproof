@@ -1,0 +1,29 @@
+#[cfg(test)]
+impl SourceWorkRecord {
+    pub(in crate::controller) fn proof_recovered_row_binding_error(&self, world: &core::World) {
+        assert!(matches!(validate_record(self, world), Ok(())));
+        assert!(matches!(
+            super::continuation::work(self, world),
+            Ok(Some(_))
+        ));
+
+        let mut different = self.clone();
+        different.work.anchor.request.request.operation = LifecycleOperation::Destroy {};
+        let capture = different.capture.as_ref().unwrap();
+        assert!(matches!(
+            full_binding(&different, &capture.full),
+            Err(JournalError::Conflict)
+        ));
+        assert!(
+            matches!(
+                super::continuation::work(&different, world),
+                Err(JournalError::CorruptStore)
+            ),
+            "the recovered work caller must return CorruptStore for an invalid Full binding"
+        );
+        assert!(matches!(
+            validate_record(&different, world),
+            Err(JournalError::CorruptStore)
+        ));
+    }
+}

@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import shutil
 import sys
+from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from action_input import CASES, HERE, SOURCE, WRONG, action_source, tests
+from action_input import HERE, SOURCE, WRONG, action_source, tests
 sys.path.insert(0, str(HERE.parents[1]))
 from unload_audit_driver import command, digest, load
 
@@ -36,25 +37,40 @@ def inputs():
     return source, support, test
 
 
-def read_logs(receipt, folder):
-    source, support, tests_rust = inputs()
-    if (receipt.get('complete') is not True or set(receipt['cases']) != set(CASES)
+class ReaderCase(NamedTuple):
+    source: Path
+    wrong: str
+    inputs: Callable
+    select: Callable
+    check_result: Callable
+
+    @property
+    def cases(self):
+        return ('original', self.wrong, 'restored')
+
+
+ACTION = ReaderCase(SOURCE, WRONG, inputs, action_source, assertion)
+
+
+def read_logs(receipt, folder, fixture=ACTION):
+    source, support, tests_rust = fixture.inputs()
+    if (receipt.get('complete') is not True or set(receipt['cases']) != set(fixture.cases)
             or len(receipt['commands']) != 7 or receipt['tests'] != checksum(tests_rust)
             or not receipt['database'] or prior.inventory(folder / 'saved-journal') != receipt['database']):
-        raise ValueError('incomplete selected action controls or different journal input')
+        raise ValueError('incomplete selected reader controls or different journal input')
     calls = iter(receipt['commands'])
 
     def read(case, label):
         path = folder / case / (label + '.log')
         call = next(calls)
         if Path(call['log']).parts[-2:] != (case, path.name) or digest(path) != call['log_sha256']:
-            raise ValueError('different selected action command log: ' + label)
+            raise ValueError('different selected reader command log: ' + label)
         return call, path.read_text()
 
-    for case in CASES:
-        rust = action_source(source, case)
+    for case in fixture.cases:
+        rust = fixture.select(source, case)
         row = receipt['cases'][case]
-        code = 101 if case == WRONG else 0
+        code = 101 if case == fixture.wrong else 0
         build, log = read(case, 'compile')
         binary = prior.binding.compiled_path(log, Path(build['cwd']))
         if (build['argv'] != prior.binding.COMPILE or build['exit_code'] != 0
@@ -71,18 +87,18 @@ def read_logs(receipt, folder):
         if (run['argv'] != [str(binary), prior.READ, '--exact', '--nocapture']
                 or run['exit_code'] != code or run['cwd'] != build['cwd']):
             raise ValueError('expected the same reader to run from the compiled binary')
-        assertion(log, case)
-    other = receipt['cases'][WRONG]['binary']
+        fixture.check_result(log, case)
+    other = receipt['cases'][fixture.wrong]['binary']
     if any(receipt['cases'][case]['binary'] == other for case in ('original', 'restored')):
         raise ValueError('expected the actual wrong binary to differ from both normal builds')
 
 
-def run(project, out):
-    source, support, test = inputs()
-    module, reader = project / SOURCE, project / prior.TESTS
+def run(project, out, fixture=ACTION):
+    source, support, test = fixture.inputs()
+    module, reader = project / fixture.source, project / prior.TESTS
     base_tests = (prior.ROOT / prior.TESTS).read_bytes()
     if (project / '.git').exists() or module.read_bytes() != source or reader.read_bytes() != base_tests:
-        raise ValueError('expected the original full module and reader in a fresh source archive')
+        raise ValueError('expected the original module and reader in a fresh source archive')
     db, saved, target = out / 'journal-input', out / 'saved-journal', out / 'target'
     db.mkdir()
     env = dict(os.environ, CARGO_NET_OFFLINE='true', CARGO_INCREMENTAL='0', CARGO_TARGET_DIR=str(target),
@@ -90,10 +106,10 @@ def run(project, out):
     receipt = dict(complete=False, cases={}, commands=[], tests=checksum(test))
     try:
         reader.write_bytes(test)
-        for case in CASES:
+        for case in fixture.cases:
             logs = out / case
             logs.mkdir()
-            rust = action_source(source, case)
+            rust = fixture.select(source, case)
             module.write_bytes(rust + support)
             build = command(receipt, env, project, logs, 'compile', prior.binding.COMPILE)
             binary = prior.binding.compiled_path(build, project).resolve(strict=True)
@@ -105,15 +121,15 @@ def run(project, out):
                 receipt['database'] = prior.inventory(db)
                 shutil.copytree(db, saved)
             prior.restore_database(db, saved, receipt['database'], logs)
-            code = 101 if case == WRONG else 0
+            code = 101 if case == fixture.wrong else 0
             log = command(receipt, env, project, logs, 'test', [binary, prior.READ, '--exact', '--nocapture'],
                           expected=code)
-            assertion(log, case)
+            fixture.check_result(log, case)
             if module.read_bytes() != rust + support or reader.read_bytes() != test or digest(binary) != program:
-                raise ValueError('the tested selected action sources or binary changed')
+                raise ValueError('the tested selected reader sources or binary changed')
             receipt['cases'][case] = dict(rust=checksum(rust), compiled_source=digest(module),
                                          binary=program, exit_code=code)
-        read_logs(dict(receipt, complete=True), out)
+        read_logs(dict(receipt, complete=True), out, fixture)
         receipt['complete'] = True
     finally:
         module.write_bytes(source)

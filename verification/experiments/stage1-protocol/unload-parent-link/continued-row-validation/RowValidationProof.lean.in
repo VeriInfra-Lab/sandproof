@@ -1,0 +1,36 @@
+import RowValidationSpec
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.RecoveredRowValidation
+
+open SandproofJointRow controller.lifecycle_inbox.source_work
+variable [Representations] [Calls]
+
+/-- Every binding error is normalized before the remaining row checks. -/
+theorem first_binding_error (r : Row) (c : Capture) (w : World) (e : Error)
+    (present : r.capture = some c) (first : full.validate.full_binding r c.full = .ok (.Err e)) :
+    validate r w = .ok (.Err .CorruptStore) := by
+  simp only [validate, full.validate.validate_record, present, first, bind_tc_ok, core.result.Result.map_err,
+    full.validate.validate_record.closure.Insts.CoreOpsFunctionFnOnceTupleJournalErrorJournalError.call_once,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+theorem original_validator : ValidatorContract validate := fun r c w =>
+  first_binding_error _ c w _ rfl (binding_refusal r c)
+
+theorem original_parent : ParentContract work := fun r c w p h s found =>
+  parent_first_error _ c w p h s _ rfl found (original_validator r c w)
+
+theorem no_question_for_invalid_binding (r : Row) (c : Capture) (w : World) (p : Plan)
+    (h : Handoff) (s : Saved) (found : Prefix w (rowKey r c) p h s) (q : Question) :
+    work (destroyRow r c) w ≠ .ok (.Ok (some q)) := by
+  rw [original_parent r c w p h s found]
+  intro different
+  cases Result.ok_injective different
+
+end SandboxModel.Stage1Protocol.RecoveredRowValidation
+
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.first_binding_error
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.original_validator
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.original_parent
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.no_question_for_invalid_binding

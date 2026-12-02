@@ -1,0 +1,16 @@
+{
+  "original": {
+    "SandproofJointRow/Funs.lean": "fadde7a5f206dd26d9fa5447eda5ea0946142840ff2b5fe35502d15aa3bdcc30",
+    "SandproofJointRow/FunsExternal_Template.lean": "d3fc69c0edc7be2c216b9ef6795468400a8af858ddf78e191ae72bf60948843b",
+    "SandproofJointRow/Types.lean": "45da4565615f807bcbcdf7b6bfae3a178d6d7734e8ce88e4392a1c0bcfe6d184",
+    "SandproofJointRow/TypesExternal_Template.lean": "9a03cd08606a7a0cf43d3fa3a4c8899aa6653b3822bb70dc4971fa5b7564b3d0",
+    "translation.json": "9dd6dfdc03eaaf0e86d247b975fe138dd8c689f8ed70b55621109e6160b3a35a"
+  },
+  "propagate-binding-error": {
+    "SandproofJointRow/Funs.lean": "5dddaee82cfaedc68c071c4287dbfbd470228d0182e4572ff679ecc9d987d1e4",
+    "SandproofJointRow/FunsExternal_Template.lean": "d3fc69c0edc7be2c216b9ef6795468400a8af858ddf78e191ae72bf60948843b",
+    "SandproofJointRow/Types.lean": "58568b97fbc87d84a1b5c8ba49448e18212bdfe2c83fd8c317b890b6efbd1130",
+    "SandproofJointRow/TypesExternal_Template.lean": "9a03cd08606a7a0cf43d3fa3a4c8899aa6653b3822bb70dc4971fa5b7564b3d0",
+    "translation.json": "1a3aafdf2980583aa7aa4ea209cce89cf785fd427852e57e45cdbc76380be7c5"
+  }
+}
