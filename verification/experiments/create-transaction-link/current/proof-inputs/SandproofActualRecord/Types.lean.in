@@ -154,7 +154,7 @@ structure controller.lifecycle_inbox.native_retirement.RetirementEncoding (Self
     Result (core.result.Result (alloc.vec.Vec Std.U8) serde_json.error.Error)
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::RecordOutcome]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 21:0-24:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 24:0-27:1 -/
 @[discriminant isize]
 inductive controller.lifecycle_inbox.recording.RecordOutcome where
 | Replay :
@@ -165,7 +165,7 @@ inductive controller.lifecycle_inbox.recording.RecordOutcome where
   controller.lifecycle_inbox.recording.RecordOutcome
 
 /-- Trait declaration: [sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 26:0-30:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 29:0-33:1 -/
 structure controller.lifecycle_inbox.recording.RecordEffects (Self : Type)
   where
   codecInboxLoadEffectsInst : controller.lifecycle_inbox.codec.InboxLoadEffects
@@ -181,7 +181,7 @@ structure controller.lifecycle_inbox.recording.RecordEffects (Self : Type)
     ((Option sandbox_controller_core.ids.OperationId) × Self)
 
 /-- Trait declaration: [sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 32:0-36:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 35:0-39:1 -/
 structure controller.lifecycle_inbox.recording.RecordTransaction (Self : Type)
   where
   RecordEffectsInst : controller.lifecycle_inbox.recording.RecordEffects Self
@@ -205,7 +205,7 @@ structure controller.lifecycle_inbox.renewal_confirmation.RenewalEncoding (Self
     (core.result.Result (alloc.vec.Vec Std.U8) serde_json.error.Error)
 
 /-- [sandproof_controller_service::CrashPoint]
-    Source: 'controller-service/src/lib.rs', lines 78:0-85:1
+    Source: 'controller-service/src/lib.rs', lines 91:0-98:1
     Visibility: public -/
 @[discriminant isize]
 inductive CrashPoint where
@@ -217,14 +217,14 @@ inductive CrashPoint where
 | AfterRetirementDelete : CrashPoint
 
 /-- Trait declaration: [sandproof_controller_service::CrashInjector]
-    Source: 'controller-service/src/lib.rs', lines 88:0-92:1
+    Source: 'controller-service/src/lib.rs', lines 101:0-105:1
     Visibility: public -/
 structure CrashInjector (Self : Type) where
   hit : Self → CrashPoint → Result ((core.result.Result Unit JournalError)
     × Self)
 
 /-- Trait declaration: [sandproof_controller_service::controller::lifecycle_inbox::recording::RecordCodec]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 128:0-144:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 131:0-147:1 -/
 structure controller.lifecycle_inbox.recording.RecordCodec (Self : Type) where
   decode_maintenance : Self → rusqlite.Connection → Slice Std.U8 → Result
     ((core.result.Result controller.checkpoint.config.MaintenanceConfig
@@ -237,38 +237,54 @@ structure controller.lifecycle_inbox.recording.RecordCodec (Self : Type) where
     (alloc.vec.Vec Std.U8) serde_json.error.Error) × Self)
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 174:0-178:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 177:0-181:1 -/
 structure controller.lifecycle_inbox.recording.StandardRecord (D : Type) where
   tx : controller.transaction.WorldTransaction
   «namespace» : Str
   codec : D
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{closure#1}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 276:17-276:41 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 279:17-279:41 -/
 @[reducible]
 def controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.current_operation.closure_1
   (D : Type) :=
 Unit
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{closure}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 275:22-275:55 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 278:22-278:55 -/
 @[reducible]
 def controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.current_operation.closure
   (D : Type) :=
 Unit
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 261:56-266:9 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 264:56-269:9 -/
 @[reducible]
 def controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure
   (D : Type) :=
   sandbox_controller_core.ids.SandboxId
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{closure}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 262:42-265:13 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 265:42-268:13 -/
 @[reducible]
 def controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.closure
   (D : Type) :=
   sandbox_controller_core.ids.SandboxId
+
+/-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{closure#1}]
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 293:16-297:17 -/
+def controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1
+  (D : Type) :=
+  controller.transaction.WorldTransaction ×
+  sandproof_protocol.lifecycle.identity.OperationBinding ×
+  sandproof_protocol.lifecycle.identity.IncarnationId
+
+/-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{closure}]
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 292:16-292:90 -/
+def controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure
+  (D : Type) :=
+  controller.transaction.WorldTransaction ×
+  sandproof_protocol.lifecycle.identity.OperationBinding ×
+  sandproof_protocol.lifecycle.identity.IncarnationId
 
 end SandproofActualRecordRust
