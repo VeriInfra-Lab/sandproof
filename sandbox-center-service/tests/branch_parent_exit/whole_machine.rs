@@ -239,7 +239,7 @@ fn idle_parent_restores_with_original_durable_permit_and_no_branch_routes() {
     drop(authority);
     engine.stop();
     engine.start();
-    let authority = support::reopen_at(&engine, engine.address, limit);
+    let mut authority = support::reopen_at(&engine, engine.address, limit);
     assert_eq!(
         authority.branch_resume_permit(node, &resume, 30),
         Ok(permit.clone())
