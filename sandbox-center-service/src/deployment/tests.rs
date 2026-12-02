@@ -940,8 +940,12 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
             )
             .map(|(ledger, committed)| (ledger, committed.state().clone()))
         } else {
-            RedisLedger::open(input.redis_endpoint, input.store, lease)
-                .map(|(ledger, observed)| (ledger, observed.state().clone()))
+            RedisLedger::<BusinessEnvelope<RegistryMetadata>>::open(
+                input.redis_endpoint,
+                input.store,
+                lease,
+            )
+            .map(|(ledger, observed)| (ledger, observed.state().clone()))
         }
         .unwrap();
         assert!(
@@ -961,6 +965,17 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     };
     let owner = "1".try_into().unwrap();
     let (mut authority, old_policy) = open(fixture.load(&old_config).unwrap(), true);
+    let mut changed_retained = old_config.clone();
+    changed_retained["checkpoint_save"]["registered_whole_roots"][1]["material"]["writer_runtime"] =
+        json!(old_material.writer_runtime);
+    let different = fixture.load(&changed_retained).unwrap();
+    assert!(
+        !authority
+            .snapshot()
+            .unwrap()
+            .metadata
+            .registration_matches(&different.provisioning.metadata)
+    );
     let node = authority.snapshot().unwrap().center.nodes()[0].clone();
     authority
         .refresh_node(&node.identity, 5000, node.limit)
