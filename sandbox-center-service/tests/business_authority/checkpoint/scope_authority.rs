@@ -148,20 +148,10 @@ fn old_unverified_adoption_is_not_a_whole_root_public_result() {
     );
 }
 
-#[test]
-fn lost_save_confirmation_and_upgrade_keep_the_original_workspace_restore_identity() {
-    use sandproof_protocol::checkpoint::Completion;
-    let mut fixture = Engine::new();
-    let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (authority, limit, owner, expected) = running(&fixture, &proxy);
-    let (request, proposal, checkpoint) = scoped_save(&expected, 1, LEGACY, "workspace-b");
-    let accepted = authority
-        .accept_checkpoint_operation(&owner, &request, proposal, NOW)
-        .unwrap();
-    let plan = authority
-        .claim_checkpoint_dispatch(&accepted.operation)
-        .unwrap();
-    let receipt = adopted(plan);
+fn assert_foreign_save_identity_rejected(
+    authority: &SharedBusinessAuthority,
+    receipt: &CheckpointReceipt,
+) {
     let mut wrong = receipt.clone();
     wrong.plan.template_revision = "other-r2".try_into().unwrap();
     assert_eq!(
@@ -181,6 +171,23 @@ fn lost_save_confirmation_and_upgrade_keep_the_original_workspace_restore_identi
         authority.observe_checkpoint_operation(&wrong.plan.host, &wrong, NOW),
         Err(PortError::Conflict)
     );
+}
+
+#[test]
+fn lost_save_confirmation_and_upgrade_keep_the_original_workspace_restore_identity() {
+    use sandproof_protocol::checkpoint::Completion;
+    let mut fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, limit, owner, expected) = running(&fixture, &proxy);
+    let (request, proposal, checkpoint) = scoped_save(&expected, 1, LEGACY, "workspace-b");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, proposal, NOW)
+        .unwrap();
+    let plan = authority
+        .claim_checkpoint_dispatch(&accepted.operation)
+        .unwrap();
+    let receipt = adopted(plan);
+    assert_foreign_save_identity_rejected(&authority, &receipt);
     proxy.lose_after(1);
     assert_eq!(
         authority.observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW),

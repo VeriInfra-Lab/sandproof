@@ -780,7 +780,7 @@ impl RegisteredHost {
             ingress,
             move |plan, mut guest, _, _, _, _| {
                 plan.guest().drive_registered_effect(
-                    progress,
+                    &progress,
                     source,
                     None,
                     None,

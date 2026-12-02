@@ -362,33 +362,7 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
         material_budget: 1024.try_into().unwrap(),
     };
     let bound = || RestoreGuestPlan::new(&progress, work.clone(), &guest).unwrap();
-    let recovery = progress.plan();
-    let original = RegisteredRestorePlan::new(
-        &RestoreDispatch {
-            operation: recovery.key.clone(),
-            request: Request {
-                protocol_version: PROTOCOL_VERSION,
-                window: recovery.key.window,
-                sequence: recovery.key.sequence,
-                action: Action::Restore {
-                    expected: recovery.source.clone(),
-                    checkpoint: recovery.checkpoint.clone(),
-                },
-            },
-            carrier: parent,
-            candidate: TargetExecution {
-                generation: recovery.candidate_generation,
-                ..recovery.source.execution.clone()
-            },
-            template_revision: "template-r1".try_into().unwrap(),
-            manifest: work.material.manifest,
-            adoption: work.material.adoption,
-            original_prepare: digest(b"original restore prepare"),
-        },
-        &progress,
-        &guest,
-    )
-    .unwrap();
+    let original = registered_restore_fixture(&progress, &work, parent, &guest);
     let history = Arc::new(Mutex::new(Vec::new()));
     let fake = |import_reply_lost, prepared| FakeGuest {
         history: Arc::clone(&history),
@@ -433,6 +407,41 @@ async fn restore_reader_observes_original_import_then_sends_prepare_once() {
         .await
         .is_err()
     );
+}
+
+fn registered_restore_fixture(
+    progress: &RecoveryProgress,
+    work: &CheckpointMaterialWork,
+    parent: sandproof_controller_service::application::HostBranchParent,
+    guest: &RestoreGuestIdentity,
+) -> RegisteredRestorePlan {
+    let recovery = progress.plan();
+    RegisteredRestorePlan::new(
+        &RestoreDispatch {
+            operation: recovery.key.clone(),
+            request: Request {
+                protocol_version: PROTOCOL_VERSION,
+                window: recovery.key.window,
+                sequence: recovery.key.sequence,
+                action: Action::Restore {
+                    expected: recovery.source.clone(),
+                    checkpoint: recovery.checkpoint.clone(),
+                },
+            },
+            carrier: parent,
+            candidate: TargetExecution {
+                generation: recovery.candidate_generation,
+                ..recovery.source.execution.clone()
+            },
+            template_revision: "template-r1".try_into().unwrap(),
+            manifest: work.material.manifest,
+            adoption: work.material.adoption,
+            original_prepare: digest(b"original restore prepare"),
+        },
+        progress,
+        guest,
+    )
+    .unwrap()
 }
 
 fn assert_restore_source_credential(plan: &RestoreGuestPlan) {

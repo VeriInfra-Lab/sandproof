@@ -20,21 +20,12 @@ type Templates = BusinessTemplates<artifacts::ProtectedCandidates, RegisteredHos
 type Application = CenterApplication<SharedBusinessAuthority, RegisteredHosts, Templates>;
 
 pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
-    let lease = WriterLease::acquire(
+    let authority = open_authority(
         &inputs.writer_root,
-        inputs.provisioning.center.deployment().clone(),
-    )
-    .map_err(|_| "center writer lease unavailable")?;
-    let (ledger, original) =
-        RedisLedger::<Envelope>::open(inputs.redis_endpoint, inputs.store, lease)
-            .map_err(|_| "original center authority unavailable")?;
-    if !registration_matches(original.state(), &inputs.provisioning) {
-        return Err("original center registration does not match protected configuration");
-    }
-    let authority = SharedBusinessAuthority::new(
-        CenterAuthority::attach(ledger)
-            .map_err(|_| "original center authority could not be durably confirmed")?,
-    );
+        inputs.redis_endpoint,
+        inputs.store,
+        &inputs.provisioning,
+    )?;
     let hosts = RegisteredHosts::new(inputs.hosts, tokio::runtime::Handle::current())
         .map_err(|_| "registered host transport rejected")?;
     let prepared = artifacts::assemble(
@@ -124,6 +115,25 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         &shutdown,
     );
     supervise(tasks, shutdown).await
+}
+
+fn open_authority(
+    writer_root: &std::path::Path,
+    endpoint: sandproof_center_store::RedisEndpoint,
+    store: sandproof_center_store::StoreConfig,
+    provisioning: &Envelope,
+) -> Result<SharedBusinessAuthority, &'static str> {
+    let lease = WriterLease::acquire(writer_root, provisioning.center.deployment().clone())
+        .map_err(|_| "center writer lease unavailable")?;
+    let (ledger, original) = RedisLedger::<Envelope>::open(endpoint, store, lease)
+        .map_err(|_| "original center authority unavailable")?;
+    if !registration_matches(original.state(), provisioning) {
+        return Err("original center registration does not match protected configuration");
+    }
+    Ok(SharedBusinessAuthority::new(
+        CenterAuthority::attach(ledger)
+            .map_err(|_| "original center authority could not be durably confirmed")?,
+    ))
 }
 
 struct BackgroundWork {

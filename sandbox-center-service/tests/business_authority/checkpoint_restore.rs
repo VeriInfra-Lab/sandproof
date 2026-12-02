@@ -434,11 +434,25 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
         authority.observe_checkpoint_operation(&host, &receipt, NOW),
         Err(PortError::Conflict)
     );
+    assert_keep_source_after_lost_resume(&fixture, &proxy, &mut authority, &receipt);
+}
+
+fn assert_keep_source_after_lost_resume(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    authority: &mut SharedBusinessAuthority,
+    receipt: &CheckpointReceipt,
+) {
     use sandproof_internal::checkpoint_restore::{
         RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt, RestorePhaseStatus,
     };
+    let host = &receipt.plan.host;
+    let owner = &receipt.plan.operation.owner;
+    let Action::Restore { checkpoint, .. } = &receipt.plan.request.action else {
+        panic!("expected Restore");
+    };
     let (dispatch, _) = authority
-        .checkpoint_restore_dispatch(&host, &receipt.plan.operation)
+        .checkpoint_restore_dispatch(host, &receipt.plan.operation)
         .unwrap();
     let call = RestorePhaseCall {
         dispatch: dispatch.clone(),
@@ -464,7 +478,7 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
     let mut foreign = reader.clone();
     foreign.operation.sequence = 99.try_into().unwrap();
     assert_eq!(
-        authority.confirm_checkpoint_restore_keep_source(&host, &call, &resumed(foreign), NOW),
+        authority.confirm_checkpoint_restore_keep_source(host, &call, &resumed(foreign), NOW),
         Err(PortError::Conflict)
     );
     let reply = resumed(reader);
@@ -473,7 +487,7 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
     let mut stale_reply = reply.clone();
     stale_reply.dispatch = stale.dispatch.clone();
     assert_eq!(
-        authority.confirm_checkpoint_restore_keep_source(&host, &stale, &stale_reply, NOW),
+        authority.confirm_checkpoint_restore_keep_source(host, &stale, &stale_reply, NOW),
         Err(PortError::Conflict)
     );
     assert_eq!(
@@ -484,14 +498,14 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
     // Let the reaffirmation through and lose only the terminal CAS reply.
     proxy.lose_after(1);
     assert_eq!(
-        authority.confirm_checkpoint_restore_keep_source(&host, &call, &reply, NOW),
+        authority.confirm_checkpoint_restore_keep_source(host, &call, &reply, NOW),
         Err(PortError::OutcomeUnknown)
     );
     assert!(authority.public_snapshot().is_err());
     assert_ne!(fixture.durable_block().1, before_resume);
     authority.recover().unwrap();
     authority
-        .confirm_checkpoint_restore_keep_source(&host, &call, &reply, NOW)
+        .confirm_checkpoint_restore_keep_source(host, &call, &reply, NOW)
         .unwrap();
     assert!(
         !authority
