@@ -43,7 +43,7 @@ impl CenterAssemblyInputs {
     /// delta. An unknown write must be reconciled by repeating the exact inputs.
     pub fn append_checkpoint_carrier(
         self,
-        desired: Self,
+        desired: &Self,
     ) -> Result<CarrierAppendReceipt, StoreError> {
         let (writer, added) = self
             .checkpoint_save

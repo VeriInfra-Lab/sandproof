@@ -1304,7 +1304,7 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         fixture
             .load(&single_config)
             .unwrap()
-            .append_checkpoint_carrier(proposed),
+            .append_checkpoint_carrier(&proposed),
         Err(sandproof_center_store::StoreError::WriterUnavailable)
     ));
     let previous = serde_json::to_value(previous).unwrap();
@@ -1313,7 +1313,7 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         fixture
             .load(&single_config)
             .unwrap()
-            .append_checkpoint_carrier(fixture.load(desired).unwrap())
+            .append_checkpoint_carrier(&fixture.load(desired).unwrap())
     };
     let mut changed_original = old_config.clone();
     let save_policy = &mut changed_original["checkpoint_save"];
