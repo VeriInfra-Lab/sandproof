@@ -87,3 +87,31 @@ class FaultConfigTests(unittest.TestCase):
             (material / "existing").touch()
             with self.assertRaisesRegex(ValueError, "new host authority"):
                 configure(center, host, descriptor, tools, assets)
+
+    def test_only_exact_fault_receipts_can_finish_the_trial(self):
+        from errno import ECANCELED
+        from training_checkpoint_fork_fault import verify_producer_receipts
+
+        key = dict(deployment='isolated', owner='1', window=1, sequence=4)
+        sha = 'a' * 64
+        during = dict(key=key, checkpoint='original-b', branches=['b1', 'b2', 'b3', 'b4'])
+        cleanup = dict(during, started=1, cleaned=1)
+        hit = dict(key=key, raw_sha256=sha)
+        first = dict(original=dict(ordinal=0, batch_id='batch', count=4, port=31000, plan=['one']),
+                     listener=dict(pid=9, start_ticks=7, pid_namespace=3), reply_sha256=sha)
+        failed = dict(first['original'], ordinal=1, port=31001, plan=['two'])
+        producer = dict(during=during, first=first, native_errno=ECANCELED, failed_ordinal=1,
+                        failed_original=failed, failed_reply_sha256=sha)
+        records = {'hit': hit, 'during': during, 'cleanup': cleanup, 'first-listener': first, 'producer': producer}
+        for index, plan in enumerate(('one', 'two', 'three', 'four')):
+            records[f'discard-{index}'] = dict(plan=[plan], reply_sha256=sha)
+        partial = dict(operation=key, cleanup=cleanup, hit=hit)
+        with patch('training_checkpoint_fork_fault.checked_file', return_value={'sha256':bytes.fromhex(sha)}), \
+                patch('training_checkpoint_fork_fault.original_json',
+                      side_effect=lambda path, *_args, **_kwargs: records[path.stem]):
+            out = verify_producer_receipts(Path('/unused'), partial)
+            self.assertEqual(out['failed']['ordinal'], 1)
+            self.assertEqual(len(out['discards']), 4)
+            records['discard-1']['plan'] = ['wrong-batch']
+            with self.assertRaisesRegex(ValueError, 'four original candidate'):
+                verify_producer_receipts(Path('/unused'), partial)

@@ -1,6 +1,8 @@
 """Arm one exact historical Fork fault for its owning acceptance supervisor."""
 
 import argparse
+import errno
+import re
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from lifecycle_unload_runtime import original_json, original_process, remaining
+from lifecycle_unload_runtime import checked_file, original_json, original_process, remaining
 from tools.system_acceptance import private_path, write_once
 from training_checkpoint_acceptance import CASES, operation_key, require
 from training_checkpoint_gate_b import lease
@@ -88,6 +90,44 @@ def run_whole_root_fault(runtime, client, routes, store, bundle, output, deadlin
     return result
 
 
+def verify_producer_receipts(directory, partial):
+    """Read the host's original listener, failure and four Discard receipts."""
+    def receipt(name):
+        return original_json(directory/f'{name}.json', 65536)
+
+    hit, during, cleanup = receipt('hit'), receipt('during'), receipt('cleanup')
+    first = receipt('first-listener')
+    raw = bytes(checked_file(directory/'producer.json', 65536)['sha256']).hex()
+    producer = original_json(directory/'producer.json', 65536, expected_sha256=raw)
+    require(hit == partial['hit'] and cleanup == partial['cleanup']
+            and hit['raw_sha256'] == raw and producer['during'] == during
+            and producer['first'] == first and producer['failed_ordinal'] == 1
+            and producer['native_errno'] == errno.ECANCELED
+            and hit['key'] == during['key'] == cleanup['key'] == partial['operation']
+            and cleanup['checkpoint'] == during['checkpoint']
+            and cleanup['branches'] == during['branches']
+            and len(set(during['branches'])) == 4 and cleanup['started'] == cleanup['cleaned'] == 1,
+            'original host producer names another operation, ordinal or cleanup')
+    started, failed = first['original'], producer['failed_original']
+    require(started['ordinal'] == 0 and failed['ordinal'] == 1
+            and started['count'] == failed['count'] == 4
+            and started['batch_id'] == failed['batch_id'] and started['port'] != failed['port']
+            and all(type(first['listener'][key]) is int and first['listener'][key] > 0
+                    for key in ('pid', 'start_ticks', 'pid_namespace')),
+            'first native listener or attempted second candidate missing')
+    discards = [receipt(f'discard-{ordinal}') for ordinal in range(4)]
+    plans = [row['plan'] for row in discards]
+    require(plans[:2] == [started['plan'], failed['plan']]
+            and all(plan not in plans[:index] for index, plan in enumerate(plans))
+            and all(re.fullmatch(r'[a-f0-9]{64}', checksum) for checksum in
+                    [first['reply_sha256'], producer['failed_reply_sha256'],
+                     *(item['reply_sha256'] for item in discards)]),
+            'guest replies did not settle all four original candidate plans')
+    return dict(operation=partial['operation'], checkpoint=during['checkpoint'],
+                producer_sha256=raw, first=first, failed=dict(ordinal=1, errno=errno.ECANCELED,
+                reply_sha256=producer['failed_reply_sha256']), discards=discards)
+
+
 def exercise_whole_root_fault(runtime, output, deadline, report, *, fault_directory):
     """Run the separate physical fault case in an already initialized fault deployment."""
     from lifecycle_unload_scenario import PublicUnloadScenario
@@ -114,6 +154,10 @@ def exercise_whole_root_fault(runtime, output, deadline, report, *, fault_direct
     report["phase"] = "partial-fork"
     report["settlement"] = run_whole_root_fault(
         runtime, client, saved.routes, saved.store, saved.bundle, output, deadline, fault_directory)
+    partial = original_json(output/'partial-result.json', 65536)
+    witness = verify_producer_receipts(fault_directory, partial)
+    write_once(output/'physical-fault-witness.json', witness)
+    report['physical_fault_witness'] = 'physical-fault-witness.json'
     runtime.physical_complete = True
     report.update(saved_material_retained=True, phase="complete", complete=True)
 
