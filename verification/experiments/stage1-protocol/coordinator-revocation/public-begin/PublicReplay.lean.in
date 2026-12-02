@@ -175,9 +175,11 @@ theorem fresh_unload_material_refusal (afterSave : StandardRecord Unit) (value :
       .ok (.Ok ()))
     (error : JournalError)
     (material : afterSave.tx.checkMaterialUnload afterSave.tx.parent intent.request.binding source =
-      .ok (.Err error)) (certain : ∀ cause, toRequest error ≠ .CommitUncertain cause) :
+      .ok (.Err error)) :
     journalDecision journal intent context =
-      .ok ((.Err error, {journal with journal := ⟨after.base⟩}, ()), .None) := by
+      .ok ((.Err error, {journal with journal := ⟨after.base⟩}, ()), match toRequest error with
+        | .CommitUncertain _ => if CoordinatorRevocation.endsAccess intent.request.operation then .All else .None
+        | _ => .None) := by
   have refusal : proof_public_journal hook journal intent context () =
       .ok (.Err error, {journal with journal := ⟨after.base⟩}, ()) := by
     apply started_reply hook journal intent context () begun after ns started borrowed
@@ -186,8 +188,7 @@ theorem fresh_unload_material_refusal (afterSave : StandardRecord Unit) (value :
       (CallerBranches.actualEffects codec) hook (holder begun ns) afterSave afterSave intent context ()
       value error recorded (CallerBranches.actual_standard_record_unload_uses_material_after_branch
         codec afterSave intent source captureId operation (.Err error) allowed material)
-  have result := journal_error journal intent context error _ refusal
-  cases h : toRequest error <;> simp_all
+  exact journal_error journal intent context error _ refusal
 
 end
 end SandproofActualRecordRust.PublicReplay
