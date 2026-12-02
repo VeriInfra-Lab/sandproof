@@ -263,6 +263,21 @@ def _kernel_candidate(args):
     return raw, receipt["artifacts"]
 
 
+def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel):
+    if whole_vm and not historical_fork:
+        raise ValueError("whole-VM control requires the isolated B/C product profile")
+    extras = ", historical_fork=True, historical_envd='/usr/local/bin/envd'" if historical_fork else ""
+    if standard_kernel:
+        extras += ", require_deltafs=False"
+    if whole_vm:
+        extras += ", whole_vm=True"
+    return WORKLOAD.replace(
+        "workload=on_branch)",
+        "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
+        f"                          envd_sha256=ENVD_PIN{extras})",
+    )
+
+
 def build(args):
     if sys.platform != "linux":
         raise ValueError("workspace image assembly requires Linux e2fsprogs")
@@ -295,6 +310,11 @@ def build(args):
     kernel_candidate = _kernel_candidate(args)
     if args.isolated_whole_root and kernel_candidate is None:
         raise ValueError("whole-root trial requires the pinned stable MEMCG compatibility candidate")
+    bootstrap = _guest_bootstrap(
+        historical_fork=args.isolated_bc,
+        whole_vm=args.isolated_whole_vm,
+        standard_kernel=kernel_candidate is not None,
+    )
     output = safe_path(args.output)
     if output.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
         raise ValueError("product image belongs outside the checkout")
@@ -318,13 +338,6 @@ def build(args):
                 raise ValueError("product startup path already exists in tool image")
             debugfs(disk, f"mkdir {directory}", writable=True)
         exe, unit, start, gate = (root / name for name in ("checkpoint.pyz", "unit", "start", "gate"))
-        extras = (", historical_fork=True, historical_envd='/usr/local/bin/envd'"
-                  if args.isolated_bc else "")
-        if kernel_candidate is not None:
-            extras += ", require_deltafs=False"
-        bootstrap = WORKLOAD.replace("workload=on_branch)",
-                                      "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
-                                      f"                          envd_sha256=ENVD_PIN, whole_vm=True{extras})")
         prefix = ("import logging\n"
                   "from tools.hot_fanout.workspace_startup import startup_workspace\n"
                   "logging.basicConfig(level=logging.INFO)\n"
@@ -441,6 +454,8 @@ Restart=no
                          "sha256": "30654a5c08c81a93101a3d53cc78d2d4d2b6709d4c365a283af2308ad11f59f2"},
             "capabilities": {"physical": "requires-kvm-probe", "action_policy": False,
                              "async_incremental": False, "lazy_pages": False}}
+    if args.isolated_whole_vm:
+        payload["isolated_whole_vm"] = True
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
     manifest.chmod(0o400)
     receipt.chmod(0o400)
@@ -470,6 +485,8 @@ def main():
     parser.add_argument("--whole-root-offline-manifest", type=Path)
     parser.add_argument("--whole-root-offline-sha256")
     parser.add_argument("--whole-root-offline-debs", type=Path)
+    parser.add_argument("--isolated-whole-vm", action="store_true",
+                        help="enable whole-VM control only for an independent Stage C trial")
     print(build(parser.parse_args()))
 
 

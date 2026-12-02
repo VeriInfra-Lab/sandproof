@@ -20,6 +20,8 @@
 
 在干净的候选 checkout 运行。环境中的路径和摘要取自同一份已核验交接。`SANDPROOF_BUILD_INPUTS` 是按实际位置准备的 `sha256sum` 清单，`SANDPROOF_OUTPUT` 是 checkout 外的新目录。此例使用整根隔离验收的 1,536 MiB 根层和 64 MiB 进程卷。
 
+默认 B-only 启动保留 Save 和历史 B Fork 的来宾处理器。整机冻结与恢复名单只在独立 Stage C 试验中通过 `--isolated-bc --isolated-whole-vm` 启用，并在收据记录 `isolated_whole_vm: true`。宿主的公开 Restore 和条件 Close 则依赖各自的受保护登记。
+
 ```sh
 set -eu
 umask 077
@@ -54,14 +56,15 @@ sha256sum "$SANDPROOF_OUTPUT/kernel" "$SANDPROOF_OUTPUT/rootfs.ext4" \
 
 ## 核对与复用
 
-离线读回实际根盘中的 `checkpoint.pyz`，逐成员核对 Git 内容、MIT 许可和生成的入口。检查内层只读根盘、预置 `.deb`、原版 envd、systemd 依赖及 `workspace.json` 的 scope。独立构建比较 kernel、rootfs 和工具清单的实际摘要。收据中的 kernel/rootfs 放置路径属于部署输入，归一化比较时仅换算这两项路径，再用实际路径重新计算登记描述符。受控启动读取该物理回执及具体宿主配置。
+离线读回实际根盘中的 `checkpoint.pyz`，逐成员核对 Git 内容、MIT 许可和生成的入口，核对 `historical_fork`、`require_deltafs` 和 `whole_vm` 的实际取值。检查内层只读根盘、预置 `.deb`、原版 envd、systemd 依赖及 `workspace.json` 的 scope。独立构建比较 kernel、rootfs 和工具清单的实际摘要。归一化比较收据时换算 kernel/rootfs 的放置路径，并同步重算派生 `descriptor_digest`。登记使用实际放置路径及受保护的 SDK 启动配置。受控启动读取该物理回执及具体宿主配置。
 
 下列定向组件可按精确输入复用。复核四项测试源、其 fixture、传递导入、Python 入口与实际解释器、原命令、原日志和结果清单。镜像读回还须核对组装入口及其模板、工具和材料输入。
 
 ```sh
 bash scripts/python-entry.sh -m unittest -v \
   tools.tests.test_checkpoint_guest tools.tests.test_checkpoint_restore \
-  tools.tests.test_checkpoint_restore_product tools.tests.test_checkpoint_fork
+  tools.tests.test_checkpoint_restore_product tools.tests.test_checkpoint_fork \
+  tools.tests.test_workspace_startup
 ```
 
 实际公开 Save/Fork、宿主 mTLS、材料接管和清退仍由原 [系统验收清单](testing-plan.md) 的同一物理组合签收。

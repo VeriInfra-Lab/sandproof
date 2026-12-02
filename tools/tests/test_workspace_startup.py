@@ -15,13 +15,14 @@ from unittest.mock import MagicMock, Mock, patch
 
 from tools import build_workspace_product_guest as product
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
+from tools.hot_fanout.checkpoint_fork import HistoricalForkGuest
 from tools.hot_fanout.checkpoint_linux import Process, Source, probe_workspace_tools
 from tools.hot_fanout.prepared import _workspace_capability
-from tools.hot_fanout.service import _read_frame, _write_frame, serve_from_checkpoint
+from tools.hot_fanout.service import _dispatch, _read_frame, _write_frame, serve_from_checkpoint
 from tools.hot_fanout.whole_vm import WholeVmGuest
 from tools.hot_fanout import gate_a_health, gate_a_worker
 from tools.hot_fanout.workspace_registry import OBSERVE, REGISTER, Registration, WorkspaceRegistry
-from tools.tests.test_checkpoint_guest import SAMPLES
+from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
@@ -196,6 +197,37 @@ class WorkspaceStartupTests(unittest.TestCase):
                 hooks.PyOS_AfterFork_Child.assert_called_once()
                 callback.assert_called_once()
                 exit_child.assert_called_once_with(1)
+
+    def test_product_bootstrap_enables_whole_vm_only_for_its_isolated_trial(self):
+        cold = product._guest_bootstrap(historical_fork=True, whole_vm=False, standard_kernel=True)
+        self.assertIn("historical_fork=True", cold)
+        self.assertIn("require_deltafs=False", cold)
+        self.assertNotIn("whole_vm=True", cold)
+        trial = product._guest_bootstrap(historical_fork=True, whole_vm=True, standard_kernel=True)
+        self.assertIn("historical_fork=True", trial)
+        self.assertIn("whole_vm=True", trial)
+        with self.assertRaisesRegex(ValueError, "isolated B/C"):
+            product._guest_bootstrap(historical_fork=False, whole_vm=True, standard_kernel=True)
+
+    def test_default_listener_keeps_history_and_refuses_whole_vm_operations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with CheckpointGuest(root / "workspace", "vm-c", 9, Effects(), max_plans=8) as owner:
+                checkpoint = HistoricalForkGuest(owner, Mock())
+                backend = Mock()
+                with patch("tools.hot_fanout.service.serve_vsock") as listener:
+                    serve_from_checkpoint(backend, state=root / "fanout", checkpoint_id="warm0",
+                                          max_branches=4, max_batches=8, ports=range(31000, 31004),
+                                          checkpoint=checkpoint)
+                handler = listener.call_args.kwargs["checkpoint"]
+                self.assertIs(handler, checkpoint)
+                for operation in ("checkpoint_freeze_whole_vm_branches",
+                                  "checkpoint_observe_whole_vm_branches",
+                                  "checkpoint_restore_whole_vm_branch",
+                                  "checkpoint_observe_restored_whole_vm_branch"):
+                    with self.subTest(operation=operation), self.assertRaises(ValueError):
+                        _dispatch(None, {"operation": operation, "version": 1}, handler)
+                self.assertEqual(_dispatch(None, SAMPLES[1]["request"], handler), SAMPLES[1]["reply"])
 
     def test_stable_kernel_receipt_requires_exact_isolated_profile_and_boot_shape(self):
         with tempfile.TemporaryDirectory() as temp:
