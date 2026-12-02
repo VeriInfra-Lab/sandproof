@@ -1,4 +1,4 @@
-"""Check the refound execution binding against the work caller's actual key."""
+"""Check the refound execution binding and the policies of the request returned by work."""
 import argparse
 import json
 import os
@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from comparison import HERE, ROOT, STAGE, source
+from policy_clone import source as clone_source
 
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / 'continued-row-validation')]
 from check_revision_pair import checked_capture, git, source_identity
@@ -13,7 +14,7 @@ from prepare import checked, sha
 from revision_capture import configuration
 from check_row import leaf, common_files, modules, read
 
-PROOF = 'RefoundWorkKey'
+PROOF = 'RefoundRequestPolicy'
 
 
 def check(base, revision, row, tools, packages, mcp, out):
@@ -51,6 +52,14 @@ def check(base, revision, row, tools, packages, mcp, out):
     if sha(comparator) != inventory['comparison']:
         raise ValueError('different materialized source of the binding comparison')
     files['RefoundLocalComparison.lean'] = comparator
+    policy = inventory['policy_clone']
+    cloning = clone_source(checked, policy['inventory'])
+    if sha(cloning) != policy['module']:
+        raise ValueError('different materialized network policy clone or its proof')
+    files['RefoundPolicyClone.lean'] = cloning
+    foundation = 'SandboxModel/Foundations/Cloning.lean'
+    files[foundation] = checked(ROOT, foundation, policy['foundation'])
+    files['RefoundWorkKey.lean'] = (HERE / 'RefoundWorkKey.lean.in').read_bytes()
     files[PROOF + '.lean'] = (HERE / (PROOF + '.lean.in')).read_bytes()
     out.mkdir(mode=0o700)
     project = out / 'project'
