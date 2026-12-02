@@ -1001,8 +1001,8 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     let save = |authority: &mut SharedBusinessAuthority,
                 policy: &crate::CheckpointSavePolicy,
                 create: &CreateParameters,
-                material,
-                sequence| {
+                material: WholeRootSaveMaterial,
+                sequence: u64| {
         let selected = SharedBusinessAuthority::snapshot(authority)
             .unwrap()
             .metadata
