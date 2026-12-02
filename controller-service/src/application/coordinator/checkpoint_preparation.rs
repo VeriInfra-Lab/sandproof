@@ -163,21 +163,27 @@ impl<H: ControllerHost> ControllerApplication<H> {
         // VMM or a recycled PID. The production connector verifies the same
         // process from committed Prepare/Activate both times.
         connect(&inner.host, &carrier, &process)?;
-        match observed {
-            Ok(ControlFlow::Continue(observations)) => inner
+        record_checkpoint_preparation(&mut inner, &binding, observed).map_err(map_journal)
+    }
+}
+
+fn record_checkpoint_preparation<H: ControllerHost>(
+    inner: &mut Inner<H>,
+    binding: &PreparationBinding<'_>,
+    observed: PreparationObservation,
+) -> Result<CheckpointPreparationStatus, JournalError> {
+    match observed? {
+        ControlFlow::Continue(observations) => inner
+            .journal
+            .record_checkpoint_preparation(binding, observations),
+        ControlFlow::Break(evidence)
+            if binding.original.domain == CheckpointPreparationDomain::Restore =>
+        {
+            inner
                 .journal
-                .record_checkpoint_preparation(&binding, observations),
-            Ok(ControlFlow::Break(evidence))
-                if original.domain == CheckpointPreparationDomain::Restore =>
-            {
-                inner
-                    .journal
-                    .record_checkpoint_restore_refusal(&binding, evidence)
-            }
-            Ok(ControlFlow::Break(_)) => Err(JournalError::InvalidHostEvidence),
-            Err(error) => Err(error),
+                .record_checkpoint_restore_refusal(binding, evidence)
         }
-        .map_err(map_journal)
+        ControlFlow::Break(_) => Err(JournalError::InvalidHostEvidence),
     }
 }
 
