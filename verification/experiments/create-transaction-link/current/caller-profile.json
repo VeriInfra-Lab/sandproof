@@ -144,5 +144,10 @@
     "sandbox_controller_core::",
     "sandproof_protocol::"
   ],
-  "kind": "raw headers of exact real StandardRecord construction, concrete dictionaries and recording caller"
+  "kind": "raw headers of exact real StandardRecord construction, concrete dictionaries and recording caller",
+  "generated_external_and_mapping": {
+    "SandproofActualRecord/FunsExternal_Template.lean": "ea2ae94fcb8ac056721fad42725abbb19f650d09c5bf6b0b4e354c075754cbe7",
+    "SandproofActualRecord/TypesExternal_Template.lean": "aa5dd5a4123e516120d084805aae6a8addfdb5d7abda928c37d798dba96ce9ee",
+    "translation.json": "00357139b8444d66ebf75920843096227f1aa46499640ff96ae5518f162ac6c4"
+  }
 }
