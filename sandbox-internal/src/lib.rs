@@ -8,8 +8,8 @@
 //! paths/owners/bounds; a shared protected-file primitive avoids two loaders.
 
 mod artifact_client;
-pub mod cache;
 mod branch_resume_cleanup;
+pub mod cache;
 pub mod checkpoint_preparation;
 pub mod checkpoint_restore;
 pub mod checkpoint_retirement;

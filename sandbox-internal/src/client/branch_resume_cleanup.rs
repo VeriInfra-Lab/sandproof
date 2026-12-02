@@ -28,7 +28,10 @@ impl InternalClient {
                 .await?;
             let reply: Option<BranchResumeCleanupReceipt> =
                 serde_json::from_slice(&output).map_err(|_| TransportError::InvalidResponse)?;
-            if reply.as_ref().is_some_and(|receipt| receipt.cleanup != *work) {
+            if reply
+                .as_ref()
+                .is_some_and(|receipt| receipt.cleanup != *work)
+            {
                 return Err(TransportError::InvalidResponse);
             }
             Ok(reply)
