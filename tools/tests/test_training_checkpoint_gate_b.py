@@ -21,7 +21,8 @@ from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
 from training_checkpoint_fork_fault import verify_training_pause_refused
 from training_checkpoint_gate_b import (
-    Stores, close_branches, prove_restore_route, verify_prepare_failure, verify_reopened_restore_fence,
+    Stores, close_branches, observe_hidden_batch, prove_restore_route, verify_prepare_failure,
+    verify_reopened_restore_fence,
 )
 from training_checkpoint_whole_root import check_initial_root, install, read_package_assets
 
@@ -269,7 +270,7 @@ class GateBTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch(
                 "training_checkpoint_gate_b.require_retired_token") as token:
             output = Path(directory)
-            close_branches(client, workload, [target], output, confirm_connect=True)
+            close_branches(client, workload, [target], output, check_detail=False)
             client.sdk_branch.assert_called_once_with(branch)
             sdk.kill.assert_called_once_with()
             client.confirm_sdk_branch_closed.assert_called_once_with(branch)
@@ -282,8 +283,41 @@ class GateBTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             output = Path(directory)
             with self.assertRaisesRegex(ValueError, 'branch still reachable'):
-                close_branches(client, workload, [target], output, confirm_connect=True)
+                close_branches(client, workload, [target], output, check_detail=False)
             self.assertFalse((output / 'close-0.json').exists())
+
+    def test_default_close_checks_sdk_connect_after_detail_disappears(self):
+        client, workload = Mock(), Mock()
+        ident = 'branch-closed'
+        client.sdk_branch.return_value.kill.return_value = True
+        client.call.return_value = (404, b'')
+        client.confirm_sdk_branch_closed.side_effect = ValueError('Connect succeeded')
+        branch = dict(execution=dict(target=dict(branch=ident)))
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            with self.assertRaisesRegex(ValueError, 'Connect succeeded'):
+                close_branches(client, workload, [branch], output)
+            client.confirm_sdk_branch_closed.assert_called_once_with(ident)
+            self.assertFalse((output / 'close-0.json').exists())
+
+    def test_detail_404_alone_does_not_confirm_an_unpublished_batch(self):
+        client, fault = Mock(), Mock()
+        client.call.return_value = (404, b'')
+        row = dict(key={'sequence': 1}, checkpoint='B', branches=['branch-one', 'branch-two'])
+        fault.read.return_value = row
+        with TemporaryDirectory() as directory:
+            fault.root = Path(directory)
+            receipt = fault.root / 'observed-hidden.json'
+            client.confirm_sdk_branch_closed.side_effect = [None, ValueError('Connect succeeded')]
+            with self.assertRaisesRegex(ValueError, 'Connect succeeded'):
+                observe_hidden_batch(client, fault, 'B', 2, row['key'])
+            self.assertFalse(receipt.exists())
+            self.assertEqual([call.args[0] for call in client.confirm_sdk_branch_closed.call_args_list],
+                             row['branches'])
+
+            client.confirm_sdk_branch_closed.side_effect = None
+            self.assertEqual(observe_hidden_batch(client, fault, 'B', 2, row['key']), row)
+            self.assertEqual(json.loads(receipt.read_bytes()), row)
 
     def test_branch_restore_selects_one_whole_root_deployment(self):
         opts = dict(gate_b=True, cold_fork=False, live_restore=False, branch_restore=True,

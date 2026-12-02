@@ -196,13 +196,18 @@ def require_sdk_closed(client, ident):
             'retired or unpublished branch became reachable')
 
 
+def require_unpublished_branches(client, branches):
+    for ident in branches:
+        require_sdk_closed(client, ident)
+        client.confirm_sdk_branch_closed(ident)
+
+
 def observe_hidden_batch(client, fault, checkpoint, count, key):
     during = fault.read('during.json')
     require(during['key'] == key and during['checkpoint'] == checkpoint
             and len(during['branches']) == count and len(set(during['branches'])) == count,
             'partial barrier names another original batch')
-    for ident in during['branches']:
-        require_sdk_closed(client, ident)
+    require_unpublished_branches(client, during['branches'])
     write_once(fault.root/'observed-hidden.json', during)
     return during
 
@@ -216,18 +221,17 @@ def require_retired_token(client, workload, token):
     require(response.status_code == 401, 'retired branch credential retained data access')
 
 
-def close_branches(client, workload, branches, output, *, confirm_connect=False):
+def close_branches(client, workload, branches, output, *, check_detail=True):
     for ordinal, branch in enumerate(branches):
         ident = branch['execution']['target']['branch']
         sdk = client.sdk_branch(ident)
         require(sdk.kill() is True, 'exact branch SDK revocation was not accepted')
         receipt = dict(branch=ident, old_token=401)
-        if confirm_connect:
-            client.confirm_sdk_branch_closed(ident)
-            receipt['sdk_connect_after_kill'] = 404
-        else:
+        if check_detail:
             require_sdk_closed(client, ident)
             receipt['sdk_hidden'] = 404
+        client.confirm_sdk_branch_closed(ident)
+        receipt['sdk_connect_after_kill'] = 404
         require_retired_token(client, workload, sdk._envd_access_token)
         for remaining_branch in branches[ordinal + 1:]:
             client.sdk_branch(remaining_branch['execution']['target']['branch'])
@@ -324,7 +328,7 @@ def exercise_branch_restore(profile, client, source, routes, stores, workload, p
         system['sibling'] = system_view(other, packages, tree=False, marker='twelve')
         system['parent'] = system_view(source, packages, tree=True, marker='twenty')
     replay(routes, client, request, view)
-    close_branches(client, workload, [current, sibling], output, confirm_connect=True)
+    close_branches(client, workload, [current, sibling], output, check_detail=False)
     settlement = stores.finish_branches(fork_key)
     require(checkpoint_view(client, cid) == parent_b and checkpoint_view(client, saved['checkpoint']) == saved,
             'closing branches changed a retained checkpoint')
@@ -575,8 +579,7 @@ def exercise(profile, case, deadline, output, report, fault_dir):
                     and integer(proof['started'], 1, count - 1)
                     and integer(proof['cleaned'], proof['started'], proof['started']),
                     'original partial launch and exact cleanup were not established')
-            for ident in proof['branches']:
-                require_sdk_closed(client, ident)
+            require_unpublished_branches(client, proof['branches'])
             report['partial'] = proof
         require(original_process(profile['source'])
                 and content(workload.observe(source, 1), 21, 'twenty') == content(c, 20, 'twenty'),
