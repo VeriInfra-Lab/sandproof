@@ -216,16 +216,22 @@ def require_retired_token(client, workload, token):
     require(response.status_code == 401, 'retired branch credential retained data access')
 
 
-def close_branches(client, workload, branches, output):
+def close_branches(client, workload, branches, output, *, confirm_connect=False):
     for ordinal, branch in enumerate(branches):
         ident = branch['execution']['target']['branch']
         sdk = client.sdk_branch(ident)
         require(sdk.kill() is True, 'exact branch SDK revocation was not accepted')
-        require_sdk_closed(client, ident)
+        receipt = dict(branch=ident, old_token=401)
+        if confirm_connect:
+            client.confirm_sdk_branch_closed(ident)
+            receipt['sdk_connect_after_kill'] = 404
+        else:
+            require_sdk_closed(client, ident)
+            receipt['sdk_hidden'] = 404
         require_retired_token(client, workload, sdk._envd_access_token)
         for remaining_branch in branches[ordinal + 1:]:
             client.sdk_branch(remaining_branch['execution']['target']['branch'])
-        write_once(output / f'close-{ordinal}.json', dict(branch=ident, sdk_hidden=404, old_token=401))
+        write_once(output / f'close-{ordinal}.json', receipt)
 
 
 def save_checkpoint(profile, client, routes, stores, expected, output, label):
@@ -318,7 +324,7 @@ def exercise_branch_restore(profile, client, source, routes, stores, workload, p
         system['sibling'] = system_view(other, packages, tree=False, marker='twelve')
         system['parent'] = system_view(source, packages, tree=True, marker='twenty')
     replay(routes, client, request, view)
-    close_branches(client, workload, [current, sibling], output)
+    close_branches(client, workload, [current, sibling], output, confirm_connect=True)
     settlement = stores.finish_branches(fork_key)
     require(checkpoint_view(client, cid) == parent_b and checkpoint_view(client, saved['checkpoint']) == saved,
             'closing branches changed a retained checkpoint')

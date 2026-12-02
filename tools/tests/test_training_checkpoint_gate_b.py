@@ -20,7 +20,9 @@ from _gate_a_save_config import validate_gate_selection
 from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
 from training_checkpoint_fork_fault import verify_training_pause_refused
-from training_checkpoint_gate_b import Stores, prove_restore_route, verify_prepare_failure, verify_reopened_restore_fence
+from training_checkpoint_gate_b import (
+    Stores, close_branches, prove_restore_route, verify_prepare_failure, verify_reopened_restore_fence,
+)
 from training_checkpoint_whole_root import check_initial_root, install, read_package_assets
 
 
@@ -257,6 +259,31 @@ class GateBTests(unittest.TestCase):
                 validate_gate_selection(gate_b=True, cold_fork=cold, live_restore=live, revision=revision)
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             validate_gate_selection(gate_b=True, cold_fork=True, live_restore=True)
+
+    def test_branch_restore_close_rechecks_sdk_connect(self):
+        client, workload, sdk = Mock(), Mock(), Mock()
+        client.sdk_branch.return_value = sdk
+        sdk.kill.return_value = True
+        branch = 'branch-restored'
+        target = dict(execution=dict(target=dict(branch=branch)))
+        with TemporaryDirectory() as directory, patch(
+                "training_checkpoint_gate_b.require_retired_token") as token:
+            output = Path(directory)
+            close_branches(client, workload, [target], output, confirm_connect=True)
+            client.sdk_branch.assert_called_once_with(branch)
+            sdk.kill.assert_called_once_with()
+            client.confirm_sdk_branch_closed.assert_called_once_with(branch)
+            client.call.assert_not_called()
+            token.assert_called_once_with(client, workload, sdk._envd_access_token)
+            self.assertEqual(json.loads((output / 'close-0.json').read_bytes()),
+                             dict(branch=branch, sdk_connect_after_kill=404, old_token=401))
+
+        client.confirm_sdk_branch_closed.side_effect = ValueError('branch still reachable')
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            with self.assertRaisesRegex(ValueError, 'branch still reachable'):
+                close_branches(client, workload, [target], output, confirm_connect=True)
+            self.assertFalse((output / 'close-0.json').exists())
 
     def test_branch_restore_selects_one_whole_root_deployment(self):
         opts = dict(gate_b=True, cold_fork=False, live_restore=False, branch_restore=True,
