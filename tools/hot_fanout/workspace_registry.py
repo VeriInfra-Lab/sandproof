@@ -560,7 +560,7 @@ class WorkspaceRegistry:
             return (entry.source == source and not self.held(target)
                     and source_matches(source) and entry.sdk.current()
                     and _pids(entry.gate) == {entry.sdk.pid}
-                    and _workspace_matches(entry.sdk, source.merged)
+                    and self._sdk_matches(source, entry.sdk)
                     and _owns_tcp_listener(entry.gate, entry.port, observe=True))
 
         return exact() and self._application_health(entry.health, source) and exact()
