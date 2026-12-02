@@ -8,7 +8,7 @@ use sandproof_controller_service::application::{HostBranchBatchKey, HostBranchLi
 use sandproof_protocol::lifecycle::LifecycleOperation;
 use std::sync::{Mutex, mpsc};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 
 const TEST_LIMIT: Duration = Duration::from_secs(10);
 
@@ -29,6 +29,10 @@ async fn original_observe_wait_holds_admission_until_late_check_exits_and_relays
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one request across admission, worker exit, and relay"
+)]
 async fn check_wait(release: Release) {
     use Release::{AfterCancellation, AfterDeadline, BeforeDeadline};
 
@@ -47,9 +51,9 @@ async fn check_wait(release: Release) {
     };
     let gateway = Arc::new(Gateway::with_admission(limits, requests.clone()).unwrap());
     let counts = Arc::new(Counts::default());
-    let launch_counts = counts.clone();
-    let auth_counts = counts.clone();
-    let body_counts = counts.clone();
+    let launch_counts = Arc::clone(&counts);
+    let auth_counts = Arc::clone(&counts);
+    let body_counts = Arc::clone(&counts);
     let body = Full::new(Bytes::from_static(b"original")).map_frame(move |frame| {
         body_counts.body_frames.fetch_add(1, Ordering::SeqCst);
         frame
@@ -63,8 +67,8 @@ async fn check_wait(release: Release) {
     let (unblock, blocked) = mpsc::channel();
     let (returned, late_grant) = oneshot::channel();
     let held = Mutex::new(Some((entered, blocked, returned)));
-    let authorize = app.clone();
-    let launch = app.clone();
+    let authorize = Arc::clone(&app);
+    let launch = Arc::clone(&app);
     let auth_identity = identity.clone();
     let auth_context = context.clone();
     let request = tokio::spawn(handle_prepared(
@@ -167,8 +171,11 @@ fn tracked_child() -> Result<TrackedRelayChild, PortError> {
         .args([
             "-c",
             concat!(
-                "cr=$(printf '\\r'); while IFS= read -r line; do ",
-                "[ \"$line\" = \"$cr\" ] && break; done; ",
+                "cr=$(printf '\\r'); chunked=; while IFS= read -r line; do ",
+                "[ \"$line\" = \"$cr\" ] && break; ",
+                r#"case "$line" in "transfer-encoding: chunked"*) chunked=1;; esac; done; "#,
+                "if [ \"$chunked\" ]; then ",
+                "IFS= read -r size && [ \"$size\" = \"8$cr\" ] || exit 3; fi; ",
                 "payload=$(dd bs=1 count=8 2>/dev/null); ",
                 "[ \"$payload\" = original ] || exit 2; ",
                 "printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 8\\r\\nConnection: close\\r\\n\\r\\n%s' \"$payload\"",
