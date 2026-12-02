@@ -230,8 +230,28 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
         let secret = host.token_for(sandbox, generation)?;
         let digest = data_credentials::digest(&secret)?;
+        self.register_prepared_credential(
+            key,
+            generation,
+            &options,
+            workspace.as_ref(),
+            digest,
+            unclaimed,
+        )
+    }
+
+    fn register_prepared_credential(
+        &self,
+        key: core::OperationKey,
+        generation: core::Generation,
+        options: &crate::CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        digest: [u8; 32],
+        unclaimed: bool,
+    ) -> Result<(), ApplicationError> {
+        let sandbox = key.sandbox;
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        if inner
+        if &inner
             .journal
             .create_options(sandbox)
             .map_err(map_admission)?
@@ -249,6 +269,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .initial_workspace_target(key)
             .map_err(map_journal)?
+            .as_ref()
             != workspace
         {
             return Err(ApplicationError::OutcomeUnknown);
