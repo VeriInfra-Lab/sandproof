@@ -13,12 +13,16 @@ flock -w 900 -E75 9
 mkdir -m 700 .lake .tools
 ln -s "$SANDPROOF_FORMAL_PACKAGES" .lake/packages
 ln -s "$SANDPROOF_BRANCH_WAIT_MCP_ENV" .tools/lean-mcp
-bash scripts/stage1-lean-build-dev.sh BranchObservationGuardProof.Audit > lake.log 2>&1
-lake env lean -DwarningAsError=true BranchObservationGuardProof/Audit.lean > kernel.log 2>&1
+pages=(Audit LostDeadline ReplacedObservation)
+targets=("${pages[@]/#/BranchObservationGuardProof.}")
+bash scripts/stage1-lean-build-dev.sh "${targets[@]}" > lake.log 2>&1
+for page in "${pages[@]}"; do
+    lake env lean -DwarningAsError=true "BranchObservationGuardProof/$page.lean"
+done > kernel.log 2>&1
 /usr/bin/python3.12 -B - <<'PY' > service-input.jsonl
 import hashlib,json
 from pathlib import Path
-paths=('Guard','Waiting','Transition','Audit')
+paths=('Guard','Waiting','Transition','Audit','LostDeadline','ReplacedObservation')
 for name in paths:
     p=Path(f'BranchObservationGuardProof/{name}.lean')
     print(json.dumps(dict(tool='lean_diagnostic_messages',arguments={'file_path':str(p)},

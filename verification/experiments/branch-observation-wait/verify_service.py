@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-expected = ("Guard", "Waiting", "Transition", "Audit")
+expected = ("Guard", "Waiting", "Transition", "Audit", "LostDeadline", "ReplacedObservation")
 records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
 if len(records) != len(expected):
     raise ValueError("incomplete Lean service results")

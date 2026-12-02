@@ -32,7 +32,8 @@ def ordered(text, anchors):
 
 authorization = section(branch, "pub fn lifecycle_branch_data_authorization_after_observe", "pub fn with_host_branch_dispatch")
 ordered(authorization, [
-    "self.inner.lock()", ".host_branch_data_route(", "observation_guard::metadata_matches(",
+    "self.inner.lock()", ".checkpoint_restore_branch_ingress_closed(&identity.selector)",
+    "return Err(ApplicationError::Busy.into())", ".host_branch_data_route(", "observation_guard::metadata_matches((",
     "original.identity == *identity", "original.context == *context", "original.kind == kind",
     "original.route.parent() == route.parent()", "original.route.port() == route.port()",
     "!same_secret(", "return Err(ApplicationError::NotFound.into())", ".branch_data_pins",
@@ -41,7 +42,8 @@ ordered(authorization, [
     "pins.drain.with_parent(&parent_drain)",
 ])
 dispatch = section(branch, "pub fn with_host_branch_dispatch", "pub fn change_host_branch_close")
-ordered(dispatch, ["self.inner.lock()", ".host_branch_data_route(", "*permit.revoked.borrow()",
+ordered(dispatch, ["self.inner.lock()", ".checkpoint_restore_branch_ingress_closed(&permit.identity.selector)",
+                   "return Err(ApplicationError::Busy)", ".host_branch_data_route(", "*permit.revoked.borrow()",
                    "current.parent()", "current.port()", "same_secret(", "launch(&inner.host, &current)"])
 loop = section(wait, "pub(super) async fn authorize_data", "pub(super) async fn launch_authorized")
 ordered(loop, ["let original = pending.clone()", "spawn_blocking", "let _lease = lease;",

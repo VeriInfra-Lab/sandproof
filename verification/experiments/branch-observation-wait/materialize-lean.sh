@@ -16,7 +16,7 @@ for file in lean-toolchain lake-manifest.json tools/lean_session.py scripts/lean
     cp "$root/$file" "$file"
 done
 mkdir -p BranchObservationGuardProof verification/aeneas/{branch-observation-good,branch-observation-wrong}
-cp "$root/$d/"{Guard,Waiting,Transition,Audit}.lean BranchObservationGuardProof/
+cp "$root/$d/"{Guard,Waiting,Transition,Audit,LostDeadline,ReplacedObservation}.lean BranchObservationGuardProof/
 cp "$root/$d/lakefile.toml" .
 cp -R "$root/$d/generated/correct/BranchObservationGood" verification/aeneas/branch-observation-good/
 cp -R "$root/$d/generated/wrong/BranchObservationWrong" verification/aeneas/branch-observation-wrong/
