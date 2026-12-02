@@ -62,6 +62,14 @@ struct DurableEffects {
     cleanup: Option<BranchResumeCleanupReceipt>,
 }
 
+// Use the original host wire format in both directions after a lost acknowledgement.
+fn wire_reply(kind: &str, receipt: &impl serde::Serialize) -> FrozenLifecycleReply {
+    let wire = serde_json::json!({ "kind": kind, "receipt": receipt });
+    let reply: FrozenLifecycleReply = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+    reply
+}
+
 #[derive(Clone)]
 struct Host {
     create: CreateObservation,
@@ -84,9 +92,7 @@ impl Host {
     ) -> Result<FrozenLifecycleReply, PortError> {
         if let Some((original, receipt)) = &trace.capture {
             assert_eq!(original, roster);
-            return Ok(FrozenLifecycleReply::Unload(Some(Box::new(
-                receipt.clone(),
-            ))));
+            return Ok(wire_reply("unload", receipt));
         }
         let LifecycleOperation::Unload {
             source_incarnation,
@@ -133,7 +139,7 @@ impl Host {
                     .retained_receipts
                     .retain(|proof| proof.member != closed.cleanup.member);
             }
-            return Ok(FrozenLifecycleReply::Resume(Some(Box::new(receipt))));
+            return Ok(wire_reply("resume", &receipt));
         }
         let (_, captured) = trace.capture.as_ref().unwrap();
         assert_eq!(permit.frozen_members, captured.frozen_members);
