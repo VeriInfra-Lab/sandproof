@@ -2836,15 +2836,21 @@ fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
 
 #[test]
 fn save_exit_requires_original_backing_and_reopens_after_unknown_commit() {
-    use crate::{HostSaveBacking, HostSlotContext, capture::SourceProcessIdentity};
-    use sandbox_controller_core::{
-        NetSlotId, SandboxId, TenantId, VmId,
-        maintenance::slots::{HostBinding, HostSlotId},
-    };
+    for durable in [false, true] {
+        save_exit_release_commit(durable);
+    }
+}
+
+fn save_exit_release_commit(durable: bool) {
+    use crate::controller::bounded_tests;
+    use crate::{HostSaveBacking, NeverCrash, capture::SourceProcessIdentity};
+    use sandbox_controller_core::{SandboxId, maintenance::slots::HostSlotPhase};
     use sandproof_protocol::checkpoint::host::{SaveDispatch, SaveGuestCleanup};
     use sandproof_protocol::lifecycle::{CenterIdentity, PROTOCOL_VERSION};
 
     let (fixture, mut journal) = Fixture::new(2);
+    bounded_tests::create(&mut journal, 1);
+    let slot = journal.host_slot_context(SandboxId(1)).unwrap().unwrap();
     let mut material = plan("original-exit", 2);
     material.scope = version::WHOLE_ROOT.try_into().unwrap();
     material.files[0].name = "process".try_into().unwrap();
@@ -2866,17 +2872,6 @@ fn save_exit_requires_original_backing_and_reopens_after_unknown_commit() {
             incarnation: material.source.incarnation,
         },
         intent,
-    };
-    let slot = HostSlotContext {
-        position: HostSlotId(1),
-        expected_previous: None,
-        binding: HostBinding {
-            owner: TenantId(1),
-            sandbox: SandboxId(2),
-            generation: 3,
-            vm: VmId(4),
-            network: NetSlotId(1),
-        },
     };
     let backing = HostSaveBacking {
         slot,
@@ -2933,23 +2928,69 @@ fn save_exit_requires_original_backing_and_reopens_after_unknown_commit() {
     save_exit::confirm(&journal.journal.connection, foreign.slot, &foreign).unwrap();
     assert_eq!(read(&journal).unwrap(), None);
 
-    let tx = transaction::WorldTransaction::begin(
-        &mut journal.journal.connection,
-        &journal.committed_world,
-    )
-    .unwrap();
-    save_exit::confirm(&tx, slot, &backing).unwrap();
-    transaction::fail_next_commit(true);
-    assert!(matches!(tx.commit(), Err(JournalError::CommitUncertain(_))));
+    bounded_tests::destroy(&mut journal, 1);
+    journal
+        .begin_host_slot_release(slot, &mut NeverCrash)
+        .unwrap();
+    let witness_count = |journal: &ControllerJournal| -> u32 {
+        journal
+            .journal
+            .connection
+            .query_row("SELECT COUNT(*) FROM controller_release_witnesses", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(witness_count(&journal), 0);
+
+    assert!(matches!(
+        journal.confirm_host_slot_release(slot, Some(&foreign), &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal.host_slot_inventory().unwrap()[0].1,
+        HostSlotPhase::Releasing
+    );
+    assert_eq!(witness_count(&journal), 0);
+    assert_eq!(read(&journal).unwrap(), None);
+
+    transaction::fail_next_commit(durable);
+    assert!(matches!(
+        journal.confirm_host_slot_release(slot, Some(&backing), &mut NeverCrash),
+        Err(JournalError::CommitUncertain(_))
+    ));
     drop(journal);
     let mut journal = fixture.reopen();
+    let expected_phase = if durable {
+        HostSlotPhase::Free
+    } else {
+        HostSlotPhase::Releasing
+    };
+    assert_eq!(journal.host_slot_inventory().unwrap()[0].1, expected_phase);
+    assert_eq!(witness_count(&journal), u32::from(durable));
+    let observed = read(&journal).unwrap();
+    assert_eq!(observed.is_some(), durable);
+    journal
+        .confirm_host_slot_release(slot, Some(&backing), &mut NeverCrash)
+        .unwrap();
+    assert_eq!(
+        journal.host_slot_inventory().unwrap()[0].1,
+        HostSlotPhase::Free
+    );
+    assert_eq!(witness_count(&journal), 1);
     let settled = read(&journal).unwrap().unwrap();
     assert!(settled.matches(&dispatch.intent));
     assert_eq!(settled.parent, dispatch.parent);
     assert_eq!(settled.prior_host_cleanup.as_ref(), Some(&pending));
     assert_ne!(settled.source_exit, settled.staging_retired);
     assert_ne!(settled.storage_released, settled.staging_retired);
-    save_exit::confirm(&journal.journal.connection, slot, &backing).unwrap();
+    if durable {
+        assert_eq!(observed.as_ref(), Some(&settled));
+    }
+    journal
+        .confirm_host_slot_release(slot, Some(&backing), &mut NeverCrash)
+        .unwrap();
+    assert_eq!(witness_count(&journal), 1);
     assert_eq!(read(&journal).unwrap(), Some(settled));
     assert!(matches!(
         journal.confirm_checkpoint_capture_release(
