@@ -367,40 +367,39 @@ pub(super) fn pin_reader(
     let saved = work.material.load(tx, &work.operation, &work.node)?;
     let existing = reader(tx, work)?;
     let selection = select_reader(tx, &saved.plan, existing, available)?;
-    let inserted = match existing {
-        Some(_) => false,
-        None => {
-            super::history::require_open(tx, &work.operation)?;
-            super::super::lifecycle_inbox::require_checkpoint_work_compatible(
-                tx,
-                &work.node,
-                &work.operation.owner,
-                work.destination
-                    .as_ref()
-                    .map(|target| (&target.session, target.incarnation)),
-            )?;
-            if cutoff(tx, &work.material.checkpoint)? {
-                return Err(JournalError::Conflict);
-            }
-            let count: i64 = tx.query_row(
-                "SELECT count(*) FROM host_checkpoint_material_reader WHERE finished=0",
-                [],
-                |r| r.get(0),
-            )?;
-            if count >= i64::from(limits.max_checkpoints) * 16 {
-                return Err(JournalError::MaintenanceCapacity);
-            }
-            let encoded = match &selection {
-                Some(selected) => serde_json::to_vec(&VersionedReader {
-                    work: work.clone(),
-                    runtime: selected.reader_runtime,
-                })?,
-                None => serde_json::to_vec(work)?,
-            };
-            tx.execute("INSERT INTO host_checkpoint_material_reader(operation,checkpoint,binding) VALUES(?1,?2,?3)",
-                params![serde_json::to_vec(&work.operation)?, work.material.checkpoint.as_str(), encoded])?;
-            true
+    let inserted = if existing.is_none() {
+        super::history::require_open(tx, &work.operation)?;
+        super::super::lifecycle_inbox::require_checkpoint_work_compatible(
+            tx,
+            &work.node,
+            &work.operation.owner,
+            work.destination
+                .as_ref()
+                .map(|target| (&target.session, target.incarnation)),
+        )?;
+        if cutoff(tx, &work.material.checkpoint)? {
+            return Err(JournalError::Conflict);
         }
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM host_checkpoint_material_reader WHERE finished=0",
+            [],
+            |r| r.get(0),
+        )?;
+        if count >= i64::from(limits.max_checkpoints) * 16 {
+            return Err(JournalError::MaintenanceCapacity);
+        }
+        let encoded = match &selection {
+            Some(selected) => serde_json::to_vec(&VersionedReader {
+                work: work.clone(),
+                runtime: selected.reader_runtime,
+            })?,
+            None => serde_json::to_vec(work)?,
+        };
+        tx.execute("INSERT INTO host_checkpoint_material_reader(operation,checkpoint,binding) VALUES(?1,?2,?3)",
+            params![serde_json::to_vec(&work.operation)?, work.material.checkpoint.as_str(), encoded])?;
+        true
+    } else {
+        false
     };
     Ok((limits, saved, inserted, selection))
 }

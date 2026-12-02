@@ -70,5 +70,5 @@ pub use crate::controller::{
 };
 #[cfg(all(feature = "durable", unix))]
 pub use coordinator::checkpoint_preparation::{
-    CheckpointPreparationAction, CheckpointPreparationIo,
+    CheckpointPreparationAction, CheckpointPreparationIo, CheckpointPreparationRequest,
 };

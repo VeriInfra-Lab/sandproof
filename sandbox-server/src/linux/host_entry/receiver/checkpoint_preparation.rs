@@ -12,7 +12,7 @@ use sandproof_controller_service::{
     },
 };
 use sandproof_host_service::checkpoint_material::{
-    import_guest_request, verify_guest_import, write_guest_import,
+    CheckpointPreparationJob, import_guest_request, verify_guest_import, write_guest_import,
 };
 use sandproof_internal::{
     ReceiveError,
@@ -240,11 +240,13 @@ impl RegisteredHost {
         self.facade
             .lifecycle()
             .drive_checkpoint_preparation(
-                context,
-                root,
-                plan,
-                action,
-                readers,
+                CheckpointPreparationJob {
+                    context,
+                    root,
+                    original: plan,
+                    action,
+                    reader_profiles: readers,
+                },
                 move |host: &NodeHost, carrier, source| {
                     let driver = host.checkpoint_candidate_control(carrier, source)?;
                     if driver.runtime_id() != runtime.as_str() {

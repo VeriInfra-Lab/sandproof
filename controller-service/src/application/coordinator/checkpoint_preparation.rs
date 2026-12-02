@@ -1,5 +1,5 @@
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost,
+    ApplicationError, ControllerApplication, ControllerHost, Inner,
     checkpoint_restore_control::{require_restore_drain, resolve_restore_branch},
     map_journal,
 };
@@ -24,6 +24,17 @@ pub enum CheckpointPreparationAction {
     Read,
 }
 
+/// Protected request and the configured carrier readers for its preparation.
+pub struct CheckpointPreparationRequest<'a> {
+    pub context: &'a AuthenticatedCenterContext,
+    pub root: &'a Path,
+    pub original: &'a CheckpointPreparation,
+    pub action: CheckpointPreparationAction,
+    pub reader_profiles: &'a [crate::CheckpointCarrierReader],
+}
+
+type PreparationObservation =
+    Result<ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>, JournalError>;
 type PreparePermit<'a> = &'a mut dyn FnMut(usize, &ContentDigest) -> Result<bool, JournalError>;
 
 /// The original guest adapter verifies import before requesting its one-time
@@ -59,21 +70,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// inconclusive or failed I/O.
     pub fn drive_checkpoint_preparation<B>(
         &self,
-        context: &AuthenticatedCenterContext,
-        root: &Path,
-        original: &CheckpointPreparation,
-        action: CheckpointPreparationAction,
-        reader_profiles: &[crate::CheckpointCarrierReader],
+        request: CheckpointPreparationRequest<'_>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
-        guest: impl FnOnce(
-            &B,
-            u64,
-            CheckpointPreparationIo<'_>,
-        ) -> Result<
-            ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>,
-            JournalError,
-        >,
+        guest: impl FnOnce(&B, u64, CheckpointPreparationIo<'_>) -> PreparationObservation,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
+        let CheckpointPreparationRequest {
+            context,
+            root,
+            original,
+            action,
+            reader_profiles,
+        } = request;
         let work = &original.reader;
         let destination = work
             .destination
@@ -116,18 +123,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
-        if !matches!(
-            (&status, action),
+        let evidence = match (&status, action) {
+            (CheckpointPreparationStatus::Absent, CheckpointPreparationAction::Prepare) => None,
             (
-                CheckpointPreparationStatus::Absent,
-                CheckpointPreparationAction::Prepare
-            ) | (
-                CheckpointPreparationStatus::Unknown(_),
-                CheckpointPreparationAction::Observe
-            )
-        ) {
-            return Ok(status);
-        }
+                CheckpointPreparationStatus::Unknown(evidence),
+                CheckpointPreparationAction::Observe,
+            ) => Some(evidence.as_slice()),
+            _ => return Ok(status),
+        };
         let _gate = inner
             .host
             .acquire_data_gate(carrier.sandbox(), carrier.vm(), carrier.generation())?
@@ -151,48 +154,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
             reader_profiles,
         )?;
         let readers = reader.as_ref().map(std::slice::from_ref);
-        let observed = match (&status, action) {
-            (CheckpointPreparationStatus::Absent, CheckpointPreparationAction::Prepare) => {
-                inner
-                    .journal
-                    .claim_checkpoint_preparation(root, &binding, readers)
-                    .map_err(map_journal)?;
-                let (_, mut materials) = inner
-                    .journal
-                    .open_checkpoint_reader(root, work, readers)
-                    .map_err(map_journal)?;
-                let mut permit = |ordinal, plan: &ContentDigest| {
-                    inner
-                        .journal
-                        .permit_checkpoint_prepare(&binding, ordinal, plan)
-                };
-                guest(
-                    &driver,
-                    generation,
-                    CheckpointPreparationIo::Prepare(&mut materials, &mut permit),
-                )
-            }
-            (
-                CheckpointPreparationStatus::Unknown(evidence),
-                CheckpointPreparationAction::Observe,
-            ) => {
-                inner
-                    .journal
-                    .require_checkpoint_preparation_reader(work, readers)
-                    .map_err(map_journal)?;
-                let mut permit = |ordinal, plan: &ContentDigest| {
-                    inner
-                        .journal
-                        .permit_checkpoint_prepare(&binding, ordinal, plan)
-                };
-                guest(
-                    &driver,
-                    generation,
-                    CheckpointPreparationIo::Observe(evidence, &mut permit),
-                )
-            }
-            _ => return Ok(status),
-        };
+        let observed =
+            exchange_checkpoint_preparation(&mut inner, root, &binding, evidence, readers, |io| {
+                guest(&driver, generation, io)
+            })?;
         // Transport completion alone cannot record new evidence for an exited
         // VMM or a recycled PID. The production connector verifies the same
         // process from committed Prepare/Activate both times.
@@ -212,5 +177,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
             Err(error) => Err(error),
         }
         .map_err(map_journal)
+    }
+}
+
+fn exchange_checkpoint_preparation<H: ControllerHost>(
+    inner: &mut Inner<H>,
+    root: &Path,
+    binding: &PreparationBinding<'_>,
+    evidence: Option<&[Option<ContentDigest>]>,
+    readers: Option<&[ContentDigest]>,
+    guest: impl FnOnce(CheckpointPreparationIo<'_>) -> PreparationObservation,
+) -> Result<PreparationObservation, ApplicationError> {
+    let work = &binding.original.reader;
+    match evidence {
+        None => {
+            inner
+                .journal
+                .claim_checkpoint_preparation(root, binding, readers)
+                .map_err(map_journal)?;
+            let (_, mut materials) = inner
+                .journal
+                .open_checkpoint_reader(root, work, readers)
+                .map_err(map_journal)?;
+            let mut permit = |ordinal, plan: &ContentDigest| {
+                inner
+                    .journal
+                    .permit_checkpoint_prepare(binding, ordinal, plan)
+            };
+            Ok(guest(CheckpointPreparationIo::Prepare(
+                &mut materials,
+                &mut permit,
+            )))
+        }
+        Some(evidence) => {
+            inner
+                .journal
+                .require_checkpoint_preparation_reader(work, readers)
+                .map_err(map_journal)?;
+            let mut permit = |ordinal, plan: &ContentDigest| {
+                inner
+                    .journal
+                    .permit_checkpoint_prepare(binding, ordinal, plan)
+            };
+            Ok(guest(CheckpointPreparationIo::Observe(
+                evidence,
+                &mut permit,
+            )))
+        }
     }
 }

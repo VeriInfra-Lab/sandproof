@@ -354,3 +354,4 @@ fn verify_guest_reply(response: &[u8], expected: &Value) -> Result<(), JournalEr
 }
 
 mod preparation;
+pub use preparation::CheckpointPreparationJob;

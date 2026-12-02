@@ -269,9 +269,9 @@ impl ControllerJournal {
         )?;
         if let Some((failure, _)) = rollback(connection, &operation)? {
             if binding.original.domain != CheckpointPreparationDomain::Restore
-                || !evidence
+                || evidence
                     .as_ref()
-                    .is_some_and(|bytes| bytes.as_slice() == [0; 32])
+                    .is_none_or(|bytes| bytes.as_slice() != [0; 32])
             {
                 return Err(JournalError::CorruptStore);
             }

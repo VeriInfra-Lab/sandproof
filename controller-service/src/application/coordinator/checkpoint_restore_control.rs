@@ -40,7 +40,7 @@ pub enum CheckpointRestoreIngress<B> {
     /// Require the original durable fence, drain and never create a fence.
     Drained,
     /// Recover only C after confirming the original preparation refusal and
-    /// the matching center KeepSource decision.
+    /// the matching center `KeepSource` decision.
     DiscardCandidate(ContentDigest),
     /// Continue the same C after confirming discard of B.
     ContinueSource(ContentDigest),
@@ -125,155 +125,226 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
         let driver = connect(&inner.host, &carrier, &process)?;
-        let selected_sdk = match &ingress {
-            CheckpointRestoreIngress::SelectedSdk { prepared, port } => Some((*prepared, *port)),
-            _ => None,
-        };
-        let rollback = match &ingress {
-            CheckpointRestoreIngress::DiscardCandidate(refusal) => Some((*refusal, 1)),
-            CheckpointRestoreIngress::ContinueSource(refusal) => Some((*refusal, 2)),
-            CheckpointRestoreIngress::ReopenSource(refusal) => Some((*refusal, 3)),
-            _ => None,
-        };
-        let reopen_source = rollback.is_some_and(|(_, step)| step == 3);
-        let mut send_rollback = false;
-        if !matches!(ingress, CheckpointRestoreIngress::Read) {
-            let mut fence = inner
-                .journal
-                .bind_checkpoint_restore_fence(root, &binding, None, None)
-                .map_err(map_journal)?;
-            if fence == RestoreFenceStatus::Absent
-                && let CheckpointRestoreIngress::Close {
-                    reader_profiles,
-                    check_material,
-                    admit,
-                } = ingress
-            {
-                let reader = super::checkpoint_material::verified_checkpoint_carrier_reader(
-                    &inner.journal,
-                    destination,
-                    &reader_profiles,
-                )?;
-                let readers = reader.as_ref().map(std::slice::from_ref);
-                inner
-                    .journal
-                    .verify_checkpoint_restore_material(root, work, readers)
-                    .map_err(map_journal)?;
-                let material = inner
-                    .journal
-                    .restore_material_plan(work)
-                    .map_err(map_journal)?;
-                check_material(&material).map_err(map_journal)?;
-                let credential = match &branch {
-                    Some((_, route)) => route.token().to_owned(),
-                    None => data_credentials::verify_target(
-                        &inner,
-                        carrier.sandbox(),
-                        carrier.generation(),
-                    )?,
-                };
-                let Some(reservation) =
-                    admit(&driver, &credential, source_port).map_err(map_journal)?
-                else {
-                    return Err(ApplicationError::OutcomeUnknown);
-                };
-                connect(&inner.host, &carrier, &process)?;
-                let result = inner.journal.bind_checkpoint_restore_fence(
-                    root,
-                    &binding,
-                    Some(reservation),
-                    readers,
-                );
-                if result.is_ok() || matches!(result, Err(JournalError::CommitUncertain(_))) {
-                    revoke_restore_routes(&inner, &carrier, binding.branch);
-                }
-                fence = result.map_err(map_journal)?;
-            }
-            match fence {
-                RestoreFenceStatus::Closed => {
-                    require_restore_drain(&inner, &carrier, binding.branch)?
-                }
-                RestoreFenceStatus::SourceOpen if rollback.is_some() => {}
-                _ => return Err(ApplicationError::OutcomeUnknown),
-            }
-            if let Some((refusal, step)) = rollback {
-                if prior != CheckpointPreparationStatus::RestoreRefused(refusal) {
-                    return Err(ApplicationError::Conflict);
-                }
-                send_rollback = inner
-                    .journal
-                    .permit_checkpoint_restore_rollback(&binding, refusal, step)
-                    .map_err(map_journal)?;
-                if fence == RestoreFenceStatus::SourceOpen {
-                    let (observed, route) =
-                        apply(&driver, prior, None, source_port, false).map_err(map_journal)?;
-                    if route.is_some() {
-                        return Err(ApplicationError::Conflict);
-                    }
-                    connect(&inner.host, &carrier, &process)?;
-                    if reopen_source && let Some(scope) = binding.branch {
-                        inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
-                    }
-                    return Ok(observed);
-                }
-            }
-        }
-        let assignment = if let Some((prepared, port)) = selected_sdk {
-            match &prior {
-                CheckpointPreparationStatus::Prepared(digests)
-                    if digests.as_slice() == [prepared] => {}
-                CheckpointPreparationStatus::Prepared(_) => return Err(ApplicationError::Conflict),
-                _ => return Err(ApplicationError::OutcomeUnknown),
-            }
-            let assignment = inner
-                .journal
-                .checkpoint_restore_sdk(root, &binding, None)
-                .map_err(map_journal)?;
-            match (port, assignment) {
-                (Some(port), Some(assignment)) if port != assignment.port() => {
-                    return Err(ApplicationError::Conflict);
-                }
-                (Some(port), None) => inner
-                    .journal
-                    .checkpoint_restore_sdk(root, &binding, Some((port, token()?)))
-                    .map_err(map_journal)?,
-                (_, assignment) => assignment,
-            }
-        } else {
-            None
-        };
-        let (observed, route) = apply(
-            &driver,
-            prior,
-            assignment.as_ref(),
+        let plan = RestoreControlPlan {
+            root,
+            destination,
+            binding: &binding,
+            route: branch.as_ref().map(|(_, route)| route),
             source_port,
-            send_rollback,
+        };
+        exchange_restore_control(
+            &mut inner,
+            plan,
+            prior,
+            ingress,
+            &driver,
+            |host| connect(host, &carrier, &process).map(drop),
+            apply,
         )
-        .map_err(map_journal)?;
-        connect(&inner.host, &carrier, &process)?;
-        if let Some(route) = route {
-            if assignment
-                .as_ref()
-                .is_none_or(|assignment| assignment.port().nonzero() != route.port)
-            {
+    }
+}
+
+struct RestoreControlPlan<'a> {
+    root: &'a Path,
+    destination: &'a LifecycleAccessIdentity,
+    binding: &'a PreparationBinding<'a>,
+    route: Option<&'a HostBranchRoute>,
+    source_port: Option<BranchRelayPort>,
+}
+
+fn exchange_restore_control<H: ControllerHost, B, T>(
+    inner: &mut Inner<H>,
+    plan: RestoreControlPlan<'_>,
+    prior: CheckpointPreparationStatus,
+    ingress: CheckpointRestoreIngress<B>,
+    driver: &B,
+    recheck: impl Fn(&H) -> Result<(), ApplicationError>,
+    apply: impl FnOnce(
+        &B,
+        CheckpointPreparationStatus,
+        Option<&RestoreSdkAssignment>,
+        Option<BranchRelayPort>,
+        bool,
+    ) -> Result<(T, Option<RestoreRouteIdentity>), JournalError>,
+) -> Result<T, ApplicationError> {
+    let binding = plan.binding;
+    let carrier = binding.carrier;
+    let source_port = plan.source_port;
+    let selected_sdk = match &ingress {
+        CheckpointRestoreIngress::SelectedSdk { prepared, port } => Some((*prepared, *port)),
+        _ => None,
+    };
+    let rollback = match &ingress {
+        CheckpointRestoreIngress::DiscardCandidate(refusal) => Some((*refusal, 1)),
+        CheckpointRestoreIngress::ContinueSource(refusal) => Some((*refusal, 2)),
+        CheckpointRestoreIngress::ReopenSource(refusal) => Some((*refusal, 3)),
+        _ => None,
+    };
+    let reopen_source = rollback.is_some_and(|(_, step)| step == 3);
+    let mut send_rollback = false;
+    if !matches!(ingress, CheckpointRestoreIngress::Read) {
+        let mut fence = inner
+            .journal
+            .bind_checkpoint_restore_fence(plan.root, binding, None, None)
+            .map_err(map_journal)?;
+        if fence == RestoreFenceStatus::Absent
+            && let CheckpointRestoreIngress::Close {
+                reader_profiles,
+                check_material,
+                admit,
+            } = ingress
+        {
+            fence = close_restore_ingress(
+                inner,
+                &plan,
+                driver,
+                (&reader_profiles, check_material, admit),
+                &recheck,
+            )?;
+        }
+        match fence {
+            RestoreFenceStatus::Closed => {
+                require_restore_drain(inner, carrier, binding.branch)?;
+            }
+            RestoreFenceStatus::SourceOpen if rollback.is_some() => {}
+            _ => return Err(ApplicationError::OutcomeUnknown),
+        }
+        if let Some((refusal, step)) = rollback {
+            if prior != CheckpointPreparationStatus::RestoreRefused(refusal) {
                 return Err(ApplicationError::Conflict);
             }
-            inner
+            send_rollback = inner
                 .journal
-                .confirm_checkpoint_sdk_route(root, &binding, &route)
+                .permit_checkpoint_restore_rollback(binding, refusal, step)
                 .map_err(map_journal)?;
+            if fence == RestoreFenceStatus::SourceOpen {
+                let (observed, route) =
+                    apply(driver, prior, None, source_port, false).map_err(map_journal)?;
+                if route.is_some() {
+                    return Err(ApplicationError::Conflict);
+                }
+                recheck(&inner.host)?;
+                if reopen_source && let Some(scope) = binding.branch {
+                    inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
+                }
+                return Ok(observed);
+            }
         }
-        if reopen_source {
-            inner
-                .journal
-                .reopen_checkpoint_restore_source(&binding)
-                .map_err(map_journal)?;
-        }
-        if reopen_source && let Some(scope) = binding.branch {
-            inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
-        }
-        Ok(observed)
     }
+    let assignment = selected_restore_assignment(inner, plan.root, binding, selected_sdk, &prior)?;
+    let (observed, route) = apply(
+        driver,
+        prior,
+        assignment.as_ref(),
+        source_port,
+        send_rollback,
+    )
+    .map_err(map_journal)?;
+    recheck(&inner.host)?;
+    if let Some(route) = route {
+        if assignment
+            .as_ref()
+            .is_none_or(|assignment| assignment.port().nonzero() != route.port)
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        inner
+            .journal
+            .confirm_checkpoint_sdk_route(plan.root, binding, &route)
+            .map_err(map_journal)?;
+    }
+    if reopen_source {
+        inner
+            .journal
+            .reopen_checkpoint_restore_source(binding)
+            .map_err(map_journal)?;
+    }
+    if reopen_source && let Some(scope) = binding.branch {
+        inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
+    }
+    Ok(observed)
+}
+
+fn close_restore_ingress<H: ControllerHost, B>(
+    inner: &mut Inner<H>,
+    plan: &RestoreControlPlan<'_>,
+    driver: &B,
+    close: (
+        &[crate::CheckpointCarrierReader],
+        MaterialCheck,
+        Admission<B>,
+    ),
+    recheck: impl FnOnce(&H) -> Result<(), ApplicationError>,
+) -> Result<RestoreFenceStatus, ApplicationError> {
+    let (reader_profiles, check_material, admit) = close;
+    let binding = plan.binding;
+    let carrier = binding.carrier;
+    let root = plan.root;
+    let destination = plan.destination;
+    let work = &binding.original.reader;
+    let source_port = plan.source_port;
+    let reader = super::checkpoint_material::verified_checkpoint_carrier_reader(
+        &inner.journal,
+        destination,
+        reader_profiles,
+    )?;
+    let readers = reader.as_ref().map(std::slice::from_ref);
+    inner
+        .journal
+        .verify_checkpoint_restore_material(root, work, readers)
+        .map_err(map_journal)?;
+    let material = inner
+        .journal
+        .restore_material_plan(work)
+        .map_err(map_journal)?;
+    check_material(&material).map_err(map_journal)?;
+    let credential = match plan.route {
+        Some(route) => route.token().to_owned(),
+        None => data_credentials::verify_target(inner, carrier.sandbox(), carrier.generation())?,
+    };
+    let Some(reservation) = admit(driver, &credential, source_port).map_err(map_journal)? else {
+        return Err(ApplicationError::OutcomeUnknown);
+    };
+    recheck(&inner.host)?;
+    let result =
+        inner
+            .journal
+            .bind_checkpoint_restore_fence(root, binding, Some(reservation), readers);
+    if result.is_ok() || matches!(result, Err(JournalError::CommitUncertain(_))) {
+        revoke_restore_routes(inner, carrier, binding.branch);
+    }
+    result.map_err(map_journal)
+}
+
+fn selected_restore_assignment<H: ControllerHost>(
+    inner: &mut Inner<H>,
+    root: &Path,
+    binding: &PreparationBinding<'_>,
+    selected_sdk: Option<(ContentDigest, Option<BranchRelayPort>)>,
+    prior: &CheckpointPreparationStatus,
+) -> Result<Option<RestoreSdkAssignment>, ApplicationError> {
+    let Some((prepared, port)) = selected_sdk else {
+        return Ok(None);
+    };
+    match prior {
+        CheckpointPreparationStatus::Prepared(digests) if digests.as_slice() == [prepared] => {}
+        CheckpointPreparationStatus::Prepared(_) => return Err(ApplicationError::Conflict),
+        _ => return Err(ApplicationError::OutcomeUnknown),
+    }
+    let assignment = inner
+        .journal
+        .checkpoint_restore_sdk(root, binding, None)
+        .map_err(map_journal)?;
+    Ok(match (port, assignment) {
+        (Some(port), Some(assignment)) if port != assignment.port() => {
+            return Err(ApplicationError::Conflict);
+        }
+        (Some(port), None) => inner
+            .journal
+            .checkpoint_restore_sdk(root, binding, Some((port, token()?)))
+            .map_err(map_journal)?,
+        (_, assignment) => assignment,
+    })
 }
 
 pub(super) fn resolve_restore_branch<H: ControllerHost>(

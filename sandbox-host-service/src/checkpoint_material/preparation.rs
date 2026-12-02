@@ -2,7 +2,7 @@ use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
 use sandproof_controller_service::{
     application::{
         CheckpointPreparation, CheckpointPreparationAction, CheckpointPreparationIo,
-        CheckpointPreparationStatus, HostBranchParent,
+        CheckpointPreparationRequest, CheckpointPreparationStatus, HostBranchParent,
     },
     capture::SourceProcessIdentity,
 };
@@ -12,6 +12,15 @@ use sandproof_protocol::{
 };
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+
+/// Owned preparation inputs carried together to the protected blocking worker.
+pub struct CheckpointPreparationJob {
+    pub context: AuthenticatedCenterContext,
+    pub root: PathBuf,
+    pub original: CheckpointPreparation,
+    pub action: CheckpointPreparationAction,
+    pub reader_profiles: Vec<sandproof_controller_service::CheckpointCarrierReader>,
+}
 
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     /// Confirm the original carrier and template over the bounded host work lane.
@@ -61,11 +70,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     /// Refuses overload and preserves the original claim on uncertain work.
     pub async fn drive_checkpoint_preparation<B: Send + 'static>(
         &self,
-        context: AuthenticatedCenterContext,
-        root: PathBuf,
-        original: CheckpointPreparation,
-        action: CheckpointPreparationAction,
-        reader_profiles: Vec<sandproof_controller_service::CheckpointCarrierReader>,
+        job: CheckpointPreparationJob,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>
         + Send
         + 'static,
@@ -79,14 +84,16 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         > + Send
         + 'static,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
-        let permit = self.work_permit(action == CheckpointPreparationAction::Read)?;
+        let permit = self.work_permit(job.action == CheckpointPreparationAction::Read)?;
         self.execute_blocking(permit, move |app| {
             app.drive_checkpoint_preparation(
-                &context,
-                &root,
-                &original,
-                action,
-                &reader_profiles,
+                CheckpointPreparationRequest {
+                    context: &job.context,
+                    root: &job.root,
+                    original: &job.original,
+                    action: job.action,
+                    reader_profiles: &job.reader_profiles,
+                },
                 connect,
                 guest,
             )
