@@ -1014,65 +1014,6 @@ fn source_space_error_keeps_original_reservation() {
     );
 }
 
-#[test]
-fn retired_material_and_finished_readers_stop_charging_active_slots() {
-    let (fixture, mut journal) = Fixture::new(1);
-    let mut retired = Vec::new();
-    for cycle in 0..20 {
-        let base = cycle * 3 + 1;
-        let checkpoint = plan(&format!("c{cycle}"), base);
-        let adoption = fixture.save(&mut journal, &checkpoint);
-        let work = material_work(&adoption, base + 1);
-        journal
-            .with_checkpoint_reader(&fixture.material, &work, |_| Ok(()))
-            .unwrap();
-        journal
-            .finish_checkpoint_reader(&fixture.material, &work)
-            .unwrap();
-        let permit = material_retirement(&adoption, base + 2);
-        let receipt = journal
-            .retire_checkpoint_materials(&fixture.material, &permit, 50)
-            .unwrap()
-            .unwrap();
-        retired.push((permit, receipt));
-        drop(journal);
-        journal = fixture.reopen();
-    }
-    assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
-    for (permit, receipt) in retired {
-        assert_eq!(
-            journal
-                .retire_checkpoint_materials(&fixture.material, &permit, 50)
-                .unwrap(),
-            Some(receipt),
-        );
-    }
-}
-
-#[test]
-fn source_space_error_keeps_original_reservation() {
-    let (fixture, mut journal) = Fixture::new(1);
-    let original = plan("a", 1);
-    journal
-        .reserve_checkpoint_materials(&fixture.material, &original)
-        .unwrap();
-    assert!(matches!(
-        journal.stage_checkpoint_material_streams::<&[u8]>(&fixture.material, &original, |_, _| {
-            Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
-        }),
-        Err(JournalError::Io(_))
-    ));
-    assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
-    drop(journal);
-    assert_eq!(
-        fixture
-            .reopen()
-            .checkpoint_material_status(&fixture.material, &original)
-            .unwrap(),
-        Some(HostCheckpointMaterialStatus::Reserved),
-    );
-}
-
 fn save_intent_for_plan(
     source: &HostCheckpointMaterialPlan,
     budget: u64,
