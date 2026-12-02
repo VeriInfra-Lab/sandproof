@@ -20,28 +20,43 @@ SQLite、已验证 listener 观察的来源属于调用者义务。两版实际�
 其它四项都匹配、唯独 native parent 不匹配的输入。Lean 以具体反例否定错误版的同一合同。
 该结论关闭了真实同步的同一原父执行／代次比较子义务。它不推出生成布尔观察来自正确 journal。
 
-## 等待、取消及一次派发边界
+## 实际授权完成决策
 
-`check_call_sites.py` 核对实际原函数、锁内比较和拒绝的前后位置，确认本次等待内只有
-原请求持额的阻塞授权检查，原 relay 或正文消费在授权循环外，取得许可后的旧 gate 重试
-仍要求同一 watch，且不再次开启观察等待。记录的是实际源码接线核对，未将文本检查当成
-一般控制流证明。原 mTLS/SQLite 重开回归在上述生产候选通过，覆盖关支、期限、Observe
-之后一个原端口 relay 和旧身份拒绝。该回归使用空命令正文。
+`gate_wait::authorize_data` 把真实阻塞授权的 join 结果和绝对截止采样传入
+生产 `pre_dispatch::decide`。只有初授权允许等待观察。后续等待须返回原来同一个
+观察对象，比较基于 `Arc::ptr_eq`。返回资格之前，中心在原管理锁内比较该观察记录
+与真实当前持久路由和凭据，且要求当前已观察、未撤销的 pin。同步决策拒绝到期的
+资格，但不改变原应用错误和 JoinError 的分类。此切片承接 `1ec391fb` 的真实中心守卫。
 
-`Waiting.lean` 的步进条件为授权循环内不会派发、只有同一未过时已观察的路线可以产出许可、
-已取消或已发送状态没有后续开始边。由这些条件可推出等待阶段零派发、取消无迟到派发、
-至多一次发送。已取得许可后的 B3 watch 或一次已经移交给原 reaper 的启动仍按原合同负责。
-组合审计导入原 Revocation 的取消等待、后台 Task 仍持额定理。其原实例为已有 B1 池，
-新 RequestLease 与这个输入的历史对应仍需证明。DataDrain 的读体和物理退出合同原样，
-本切片不从计数或 Drop 导出退出许可。
+`extract_transition.rs` 直接加载生产文件。固定 Charon/Aeneas 输出保留真实
+泛型枚举和 `decide`，证明直接针对生成的函数和载荷，不只依据测试包装的数字投影。
+`Transition.lean` 证明及时返回才可取得资格、等待保留原观察、故障无资格，并将
+生成的中心守卫和取得资格接到原条件模型的零派发步。移除截止比较的私有错误版
+可错误接受迟到资格，移除原观察比较的错误版可错误接受替代观察。原生断言和 Lean
+具体输入分别拒绝这两种扩张。`Waiting.lean` 的已取消、已派发及全串至多一个
+转发结论继续依赖真实调用点接线条件。
 
-固定 Charon 从原生产 `sandproof-host-service::data_gateway::gate_wait::authorize_data`
-实际入口探查，拒绝 Rust coroutine 类型和函数体，退出 101。未升级工具、未改用复制的
-异步生产算法。最小后续是提取真实 pre-dispatch 决策边界，由同步判断消费
-实际 join 结果、初授权标志和同一已绑定的绝对截止，区分 wait、refuse、grant。在固定
-工具下对实际 Rust 定义证明转换和错误版，再以 B1/B3 的显式条件及确定性原生故障注入
-连接外层 owner、超时、取消和结果的弃置，确保阻塞任务仍持原额度至真实退出。另需动态证明
-同一真实非空 Process/Start 正文的转发和物理收尾。当前未认领完整 wait/dispatch 对应。
+## 取消、工作退出及一次派发的接线
+
+`check_call_sites.py` 核对实际 join 到同步决定、原管理锁内复核、`RequestLease`
+的闭包所有权、正文准备与唯一的转发入口。已取得资格后，只有明确的 pre-spawn
+`DataGateBusy` 能进入原重试路径，且要求原目标、凭据与同一撤销 watch。`Busy`、
+未知结果和已启动的中继不触发重试。源锚和文件摘要用于人工复核，覆盖 Tokio
+固定登记接口上的这条路径。
+
+新的三臂 Rust 组件从真实 SQLite 分支获得原观察对象，由阻塞 worker 等待明确放行。
+取消和到期两臂中，HTTP 等待已经结束，原普通额度仍被阻塞检查持有。主线程建立真实
+同一观察后，让该 worker 实际取得迟到资格并退出。额度此后可重取，未读取正文或
+启动中继。第三臂在原截止前放行，同一非空 HTTP 正文由受控中继子进程读回一次，
+宿主管理锁下核对原路由。原独立 mTLS/SQLite 重开测试仍负责真实公开接线，
+包括原操作、错代、撤销、期限与 Observe 后单中继，正文为空。
+
+组合审计复用 Task/Revocation 的原取消等待与后台 Task 持额结论。实际请求额度的
+同一 owner 来自 Rust 闭包和原生故障点。DataDrain 的物理收尾条件仍独立。
+固定 Charon 对真实外层 `gate_wait::authorize_data` 报不支持 coroutine
+（原证据 `lane7-branch-wait-call.OeBdF2TF`，退出 101）。本次将真实同步决策
+单独抽取，外层仍以有版本的 Tokio 边界和运行证据接线。未认领一般异步调度、
+实际来宾执行、完整 SDK 或整套发布证明。
 
 ## 独立复现
 
@@ -50,16 +65,17 @@ SQLite、已验证 listener 观察的来源属于调用者义务。两版实际�
 `SANDPROOF_DEV_LAKE_CACHE`、`SANDPROOF_DEV_LAKE_LIMIT_MIB`、`SANDPROOF_FORMAL_PACKAGES`。
 `SANDPROOF_BRANCH_WAIT_MCP_ENV` 指向已经安装的标准客户端环境，
 `SANDPROOF_BRANCH_WAIT_LOCK` 指向已有 scoped 手动锁。保留原 PATH、Rust/Elan 和固定包。
-提供两个尚不存在、独立的私有绝对输出目录。每个命令只使用原手动锁。
+提供尚不存在、各自独立的私有绝对输出目录。每个命令只使用原手动锁。
 
 ```bash
 proof_component=verification/experiments/branch-observation-wait
 bash "$proof_component/run-extract.sh" "$NEW_EXTRACT_OUTPUT"
+bash "$proof_component/run-transition-extract.sh" "$NEW_TRANSITION_OUTPUT"
 bash "$proof_component/materialize-lean.sh" "$NEW_LEAN_OUTPUT"
 /usr/bin/python3.12 -B "$proof_component/check_call_sites.py" .
 ```
 
 原 `lake` 内核和实际标准 Lean 服务分别检查生成体、条件模型和同一错误合同。
-每次输出保留两个真实 LLBC、实际生成物、同一原生正反断言、独立内核审计和标准服务指纹。
+分别保留真实 LLBC、实际生成物、原生正反断言、独立内核审计和标准服务指纹。
 生产实际回归与实际 async Charon 失败由主控交接的原宁上凭据分别绑定。本包不改公共冻结
 输入或 Stage1 晋升清单，不代替完整原生封口或 KVM。
