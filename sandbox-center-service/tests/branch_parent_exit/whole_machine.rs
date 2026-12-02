@@ -4,11 +4,11 @@ use super::*;
 use sandproof_center_core::SessionPhase;
 use sandproof_controller_service::application::branching::{
     BranchFreezeReceipt, BranchResumeCleanupReceipt, BranchResumeMemberReceipt, BranchResumePermit,
-    BranchResumeReceipt,
+    BranchResumeReceipt, BranchResumeSelection,
 };
 use sandproof_protocol::lifecycle::{
-    CurrentResumeReadiness, PublicResumeRequest, PublicUnloadRequest, ResumeObservation,
-    UnloadObservation, UnloadOutcome, UnloadedFacts,
+    CurrentResumeReadiness, PublicResumeRequest, PublicUnloadRequest, RequestSequence,
+    ResumeObservation, UnloadObservation, UnloadOutcome, UnloadedFacts,
 };
 
 fn digest(value: u8) -> ContentDigest {
@@ -19,19 +19,20 @@ fn digest(value: u8) -> ContentDigest {
     clippy::too_many_lines,
     reason = "one original Redis lifecycle history"
 )]
-fn pending_resume(
+fn accept_protected_resume(
     authority: &mut SharedBusinessAuthority,
-    mut create_request: PublicCreateRequest,
-    revoke_before_permit: bool,
-) -> (BranchControlRequest, BranchResumeReceipt) {
-    create_request.parameters.timeout_ms = 1000;
-    let (create, _, original) = start_branches(authority, &create_request);
-    let owner = &original.operation.owner;
-    let session = &original.batch.parent;
-    let node = &original.parent.node;
+    create: CreateObservation,
+    unload_sequence: RequestSequence,
+    resume_sequence: RequestSequence,
+    member_count: usize,
+) -> (ResumeObservation, ContentDigest) {
+    let binding = &create.request.request.binding;
+    let owner = &binding.key.owner;
+    let session = &binding.session;
+    let node = &binding.node;
     let unload = PublicUnloadRequest {
-        window: original.operation.window,
-        sequence: 3.try_into().unwrap(),
+        window: binding.key.window,
+        sequence: unload_sequence,
         expected_version: create.request.accepted_version,
     };
     assert_eq!(
@@ -55,7 +56,7 @@ fn pending_resume(
     let snapshot = authority
         .observe_lifecycle_branch_snapshot(&accepted)
         .unwrap();
-    assert_eq!(snapshot.members().len(), 2);
+    assert_eq!(snapshot.members().len(), member_count);
     let LifecycleOperation::Unload {
         source_incarnation,
         capture,
@@ -125,8 +126,8 @@ fn pending_resume(
             owner,
             session,
             &PublicResumeRequest {
-                window: original.operation.window,
-                sequence: 4.try_into().unwrap(),
+                window: binding.key.window,
+                sequence: resume_sequence,
                 expected_version: capture.observation.request.accepted_version,
             },
             || Ok(27),
@@ -147,15 +148,36 @@ fn pending_resume(
             .accept_lifecycle_resume_observation(&observation)
             .is_err()
     );
+    (observation, capture.frozen_members)
+}
+
+fn pending_resume(
+    authority: &mut SharedBusinessAuthority,
+    mut create_request: PublicCreateRequest,
+    revoke_before_permit: bool,
+) -> (BranchControlRequest, BranchResumeReceipt) {
+    create_request.parameters.timeout_ms = 1000;
+    let (create, _, original) = start_branches(authority, &create_request);
+    let (observation, _) = accept_protected_resume(
+        authority,
+        create,
+        3.try_into().unwrap(),
+        4.try_into().unwrap(),
+        2,
+    );
+    let owner = &original.operation.owner;
+    let node = &original.parent.node;
     if revoke_before_permit {
         authority
             .revoke_branch(owner, &original.targets[0].sandbox)
             .unwrap();
     }
-    let permit = authority.branch_resume_permit(node, &resume, 29).unwrap();
+    let permit = authority
+        .branch_resume_permit(node, &observation.request, 29)
+        .unwrap();
     assert_eq!(
         permit.selection.retained.len(),
-        snapshot.members().len() - usize::from(revoke_before_permit)
+        original.targets.len() - usize::from(revoke_before_permit)
     );
     let receipt = answer(permit, observation);
     (original, receipt)
@@ -174,6 +196,159 @@ fn answer(permit: BranchResumePermit, observation: ResumeObservation) -> BranchR
         permit,
         observation,
     }
+}
+
+fn idle_resume(
+    authority: &mut SharedBusinessAuthority,
+    request: &PublicCreateRequest,
+) -> (ResumeObservation, ContentDigest) {
+    let parent = start_parent(authority, request);
+    accept_protected_resume(
+        authority,
+        parent,
+        2.try_into().unwrap(),
+        3.try_into().unwrap(),
+        0,
+    )
+}
+
+#[test]
+fn idle_parent_restores_with_original_durable_permit_and_no_branch_routes() {
+    let mut engine = engine::Engine::new();
+    let (mut authority, create, limit) = support::authority_at_with_limit(&engine, engine.address);
+    let (observation, frozen_members) = idle_resume(&mut authority, &create);
+    let resume = observation.request.clone();
+    let binding = &resume.request.binding;
+    let node = &binding.node;
+    let permit = authority.branch_resume_permit(node, &resume, 29).unwrap();
+    assert_eq!(permit.resume, resume);
+    assert_eq!(permit.frozen_members, frozen_members);
+    let LifecycleOperation::Resume {
+        source_incarnation,
+        target_incarnation,
+        ..
+    } = resume.request.operation
+    else {
+        panic!("expected original Resume");
+    };
+    assert!(target_incarnation.get() > source_incarnation.get());
+    assert_eq!(permit.selection.target_incarnation, target_incarnation);
+    assert!(permit.selection.retained.is_empty());
+    assert!(permit.selection.discard.is_empty());
+
+    drop(authority);
+    engine.stop();
+    engine.start();
+    let authority = support::reopen_at(&engine, engine.address, limit);
+    assert_eq!(
+        authority.branch_resume_permit(node, &resume, 30),
+        Ok(permit.clone())
+    );
+    assert_eq!(authority.branch_resume_publication(node, &resume), Ok(None));
+    let receipt = answer(permit, observation);
+    authority
+        .confirm_branch_resume(node, &receipt, || Ok(30))
+        .unwrap();
+    let publication = authority
+        .branch_resume_publication(node, &resume)
+        .unwrap()
+        .unwrap();
+    authority
+        .confirm_branch_resume(node, &receipt, || panic!("exact replay needs no new clock"))
+        .unwrap();
+    assert_eq!(
+        authority.branch_resume_publication(node, &resume),
+        Ok(Some(publication))
+    );
+    let view = authority.public_snapshot().unwrap();
+    assert!(view.branch_routes.is_empty());
+    let parent = view
+        .state
+        .lifecycle_session(&binding.key.owner, &binding.session)
+        .unwrap();
+    assert_eq!(parent.phase(), SessionPhase::Running);
+    assert_eq!(parent.current_execution_origin(), Some(&resume));
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "independent rejections against one original idle parent"
+)]
+fn idle_parent_rejects_unissued_wrong_identity_wrong_generation_and_unknown_resume() {
+    let engine = engine::Engine::new();
+    let (mut authority, create) = support::authority(&engine);
+    let (observation, frozen_members) = idle_resume(&mut authority, &create);
+    let resume = observation.request.clone();
+    let binding = &resume.request.binding;
+    let node = &binding.node;
+    let LifecycleOperation::Resume {
+        source_incarnation,
+        target_incarnation,
+        ..
+    } = resume.request.operation
+    else {
+        panic!("expected original Resume");
+    };
+    let unissued = BranchResumePermit {
+        resume: resume.clone(),
+        frozen_members,
+        selection: BranchResumeSelection {
+            target_incarnation,
+            retained: Vec::new(),
+            discard: Vec::new(),
+        },
+    };
+    assert_eq!(
+        authority.confirm_branch_resume(node, &answer(unissued, observation.clone()), || Ok(30)),
+        Err(PortError::Conflict)
+    );
+
+    let mut foreign = node.clone();
+    foreign.node_generation = (node.node_generation.get() + 1).try_into().unwrap();
+    assert_eq!(
+        authority.branch_resume_permit(&foreign, &resume, 29),
+        Err(PortError::Conflict)
+    );
+    let permit = authority.branch_resume_permit(node, &resume, 29).unwrap();
+    let exact = answer(permit, observation);
+    assert_eq!(
+        authority.confirm_branch_resume(&foreign, &exact, || Ok(30)),
+        Err(PortError::Conflict)
+    );
+
+    let mut wrong_target = exact.clone();
+    wrong_target.permit.selection.target_incarnation = source_incarnation;
+    let mut wrong_capture = exact.clone();
+    wrong_capture.permit.frozen_members = digest(99);
+    let mut wrong_operation = exact.clone();
+    wrong_operation
+        .observation
+        .current_request
+        .request
+        .binding
+        .key
+        .sequence = 2.try_into().unwrap();
+    let mut pending = exact.clone();
+    pending.observation.readiness = CurrentResumeReadiness::Pending;
+    for receipt in [wrong_target, wrong_capture, wrong_operation, pending] {
+        assert_eq!(
+            authority.confirm_branch_resume(node, &receipt, || Ok(30)),
+            Err(PortError::Conflict)
+        );
+    }
+    assert_eq!(
+        authority.confirm_branch_resume(node, &exact, || Err(PortError::OutcomeUnknown)),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_eq!(authority.branch_resume_publication(node, &resume), Ok(None));
+    let view = authority.public_snapshot().unwrap();
+    assert!(view.branch_routes.is_empty());
+    let parent = view
+        .state
+        .lifecycle_session(&binding.key.owner, &binding.session)
+        .unwrap();
+    assert_eq!(parent.phase(), SessionPhase::Resuming);
 }
 
 #[test]

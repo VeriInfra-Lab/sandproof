@@ -427,6 +427,8 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 普通观察走同一围栏。原 Unload/Resume 部分合同和历史冻结范围继续按登记版本使用。
 原批次名单表示、Redis/宿主分布式对应与新 VMM 的实际回执生产者仍需联验；
 中心定向回归使用真实 Redis 与受控的宿主回执。
+无活分支时原名册仍按原 Unload 持久化；空名册使用同一捕获摘要、目标身份及持久 Resume 许可。
+该回归的宿主回执由夹具提供，实际空名册的来宾就绪另走实机验收。
 [WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 在确认名单槽位的假设下建模撤销、到期与原选择重查。该局部条件不提供 Rust、Redis 或宿主实现对应。
 

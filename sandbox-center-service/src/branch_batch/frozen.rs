@@ -36,13 +36,9 @@ impl FrozenBranches {
     }
 
     pub(super) fn valid(&self) -> bool {
-        !self.snapshot.members().is_empty()
-            && BranchSnapshot::from_observation(
-                self.snapshot.unload(),
-                self.snapshot.members().to_vec(),
-            )
+        BranchSnapshot::from_observation(self.snapshot.unload(), self.snapshot.members().to_vec())
             .as_ref()
-                == Some(&self.snapshot)
+            == Some(&self.snapshot)
             && self.capture_receipt.is_none_or(nonzero)
             && self.publication_receipt.is_none_or(nonzero)
             && (self.publication_receipt.is_none() || self.capture_receipt.is_some())
@@ -58,10 +54,8 @@ fn nonzero(digest: ContentDigest) -> bool {
 
 impl BranchBatchLedger {
     pub(crate) fn freeze(&mut self, snapshot: BranchSnapshot) -> Result<(), BatchError> {
+        // An idle parent still needs the original protected capture and Resume permit.
         let binding = &snapshot.unload().request.binding;
-        if snapshot.members().is_empty() {
-            return Err(BatchError::WrongPhase);
-        }
         if let Some(row) = self
             .frozen
             .iter_mut()

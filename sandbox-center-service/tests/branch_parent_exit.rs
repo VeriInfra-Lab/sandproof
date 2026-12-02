@@ -28,14 +28,10 @@ use sandproof_protocol::lifecycle::{
     LifecycleOperation, PublicCreateRequest, TerminalLifecycleObservation, TerminalStatus,
 };
 
-fn start_branches(
+fn start_parent(
     authority: &mut SharedBusinessAuthority,
     request: &PublicCreateRequest,
-) -> (
-    CreateObservation,
-    PublicBranchBatchRequest,
-    BranchControlRequest,
-) {
+) -> CreateObservation {
     let owner = "8".try_into().unwrap();
     let create = authority
         .accept_public_create(
@@ -67,6 +63,20 @@ fn start_branches(
     authority
         .accept_lifecycle_create_observation(&ready)
         .unwrap();
+    ready
+}
+
+fn start_branches(
+    authority: &mut SharedBusinessAuthority,
+    request: &PublicCreateRequest,
+) -> (
+    CreateObservation,
+    PublicBranchBatchRequest,
+    BranchControlRequest,
+) {
+    let ready = start_parent(authority, request);
+    let create = &ready.request;
+    let owner = &create.request.binding.key.owner;
     let session = &create.request.binding.session;
     let batch_request = PublicBranchBatchRequest {
         window: create.request.binding.key.window,
@@ -77,7 +87,7 @@ fn start_branches(
     };
     authority
         .reserve_branch_batch(
-            &owner,
+            owner,
             session.clone(),
             batch_request.clone(),
             "old".try_into().unwrap(),
