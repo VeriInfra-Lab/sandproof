@@ -32,17 +32,64 @@ private theorem onOk {x : α} {p : α → Prop} (h : p x) : OnReturn (.ok x) p :
 
 variable [Representations] [ops : Operations]
 
-private def origin (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World) :
+open controller.internal_inbox.model (InternalLocalBinding)
+open controller.lifecycle_inbox.model (Inbox Session)
+
+/-- The dereference, second load and complete intent lookup fix a single
+    session. The entry position may differ from the outer Unload entry. -/
+structure SessionRead (tx : rusqlite.transaction.Transaction) (intent : AcceptedLifecycleIntent)
+    (binding : InternalLocalBinding) where
+  conn : rusqlite.Connection
+  inbox : Inbox
+  position : Usize × Usize
+  session : Session
+  deref : ops.deref tx = .ok conn
+  loaded : ops.loadInbox conn = .ok (.Ok (some inbox))
+  found : ops.findIntent inbox intent = .ok (.Ok (some position))
+  indexed : alloc.vec.Vec.index_usize inbox.sessions position.1 = .ok session
+  bound : session.«local» = some binding
+
+/-- Convert the slot observation supplied by BaseSecondInbox.actual_second_base_load_supplies_local
+    to the generated Vec index used in base_snapshot. -/
+theorem session_read_of_refind {tx intent binding conn inbox s}
+    (deref : ops.deref tx = .ok conn)
+    (refound : ∃ (pos : Usize) (session : Session),
+      ops.loadInbox conn = .ok (.Ok (some inbox)) ∧
+      ops.findIntent inbox intent = .ok (.Ok (some (s, pos))) ∧
+      inbox.sessions.val[s.val]? = some session ∧ session.«local» = some binding) :
+    Nonempty (SessionRead tx intent binding) := by
+  obtain ⟨pos, session, loaded, found, here, bound⟩ := refound
+  obtain ⟨inside, same⟩ := List.getElem?_eq_some_iff.mp here
+  obtain ⟨_, indexed, atIndex⟩ := WP.spec_imp_exists
+    (alloc.vec.Vec.index_usize_spec inbox.sessions s inside)
+  exact ⟨⟨conn, inbox, (s, pos), session, deref, loaded, found, by simpa [atIndex, same] using indexed, bound⟩⟩
+
+private theorem same_binding {tx intent a b} (left : SessionRead tx intent a)
+    (right : SessionRead tx intent b) : a = b := by
+  obtain ⟨lc, li, lp, ls, ld, ll, lf, lx, lb⟩ := left
+  obtain ⟨rc, ri, rp, rs, rd, rl, rf, rx, rb⟩ := right
+  cases Result.ok_injective (ld.symm.trans rd)
+  cases Option.some.inj (core.result.Result.Ok.inj (Result.ok_injective (ll.symm.trans rl)))
+  cases Option.some.inj (core.result.Result.Ok.inj (Result.ok_injective (lf.symm.trans rf)))
+  cases Result.ok_injective (lx.symm.trans rx)
+  exact Option.some.inj (lb.symm.trans rb)
+
+omit [Representations] ops in
+private theorem option_ok {o : Option α} {e : ε} {v : α}
+    (hit : core.option.Option.ok_or o e = .ok (.Ok v)) : o = some v := by
+  cases o <;> simp_all [core.option.Option.ok_or]
+
+private def origin (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World) (intent : AcceptedLifecycleIntent) :
     core.result.Result ReadyCandidate JournalError → Prop
   | .Err _ => True
   | .Ok candidate => ∀ native, candidate.view.native = some native →
       ∃ binding record, candidate.view.«local» = some binding ∧
         ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
-        ops.nativeSnapshot tx ns world binding record = .ok (.Ok native)
+        ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) ∧ Nonempty (SessionRead tx intent binding)
 
-private theorem onResidual {tx ns world} {err : ε} {convert : core.convert.From JournalError ε} :
+private theorem onResidual {tx ns world intent} {err : ε} {convert : core.convert.From JournalError ε} :
     OnReturn (core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
-      ReadyCandidate convert (.Err err)) (origin tx ns world) := by
+      ReadyCandidate convert (.Err err)) (origin tx ns world intent) := by
   unfold core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
   apply onBind
   intro e _
@@ -82,15 +129,15 @@ local macro "afterNative" : tactic => `(tactic|
 
 set_option maxRecDepth 8192 in
 set_option maxHeartbeats 3000000 in
-theorem returned_native_has_record (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World)
+private theorem returned_native_from_session (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World)
     (intent : AcceptedLifecycleIntent) (context : AuthenticatedCenterContext)
     (candidate : ReadyCandidate) (native : NativeCreateSnapshot)
     (returned : base_snapshot tx ns world intent context = .ok (.Ok candidate))
     (present : candidate.view.native = some native) :
     ∃ binding record, candidate.view.«local» = some binding ∧
       ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
-      ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) := by
-  suffices h : OnReturn (base_snapshot tx ns world intent context) (origin tx ns world) from
+      ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) ∧ Nonempty (SessionRead tx intent binding) := by
+  suffices h : OnReturn (base_snapshot tx ns world intent context) (origin tx ns world intent) from
     h (.Ok candidate) returned native present
   clear returned present candidate native
   unfold base_snapshot
@@ -127,8 +174,40 @@ theorem returned_native_has_record (tx : rusqlite.transaction.Transaction) (ns :
         afterNative <;> intro n hn
         all_goals
           have same : native = n := Option.some.inj hn
-          refine ⟨binding, record, rfl, lookup, ?_⟩
-          simpa only [nativeEq, same] using callEq
+          refine ⟨binding, record, rfl, lookup, ?_, ?_⟩
+          · simpa only [nativeEq, same] using callEq
+          · have gotInbox := option_ok (supportedEq.trans (congrArg Result.ok inboxEq))
+            have gotPosition := option_ok (idxEq.trans (congrArg Result.ok gotIndex))
+            refine ⟨⟨connection, inbox, index, session, derefEq, ?_, ?_, ?_, localEq⟩⟩
+            · simpa only [loadedOk, gotInbox] using loadEq
+            · simpa only [foundEq, gotPosition] using findEq
+            · simpa only [alloc.vec.Vec.index_slice_index] using sessionEq
+
+theorem returned_native_has_record (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World)
+    (intent : AcceptedLifecycleIntent) (context : AuthenticatedCenterContext)
+    (candidate : ReadyCandidate) (native : NativeCreateSnapshot)
+    (returned : base_snapshot tx ns world intent context = .ok (.Ok candidate))
+    (present : candidate.view.native = some native) :
+    ∃ binding record, candidate.view.«local» = some binding ∧
+      ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
+      ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) := by
+  obtain ⟨binding, record, bound, lookup, called, _⟩ :=
+    returned_native_from_session tx ns world intent context candidate native returned present
+  exact ⟨binding, record, bound, lookup, called⟩
+
+/-- A second-load witness from the refind provider fixes the binding used by
+    this successful candidate without assuming equality of the returned keys. -/
+theorem refound_native_record {tx ns world intent context candidate native binding}
+    (reads : SessionRead tx intent binding)
+    (returned : base_snapshot tx ns world intent context = .ok (.Ok candidate))
+    (present : candidate.view.native = some native) :
+    candidate.view.«local» = some binding ∧ ∃ record,
+      ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
+      ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) := by
+  obtain ⟨other, record, bound, lookup, called, ⟨observed⟩⟩ :=
+    returned_native_from_session tx ns world intent context candidate native returned present
+  cases same_binding observed reads
+  exact ⟨bound, record, lookup, called⟩
 
 /-- The missing lookup is at the binding of this returned candidate. -/
 theorem missing_record_returns_no_native
@@ -151,3 +230,5 @@ end NativeSandboxOrigin
 
 #audit_controller_proof NativeSandboxOrigin.returned_native_has_record
 #audit_controller_proof NativeSandboxOrigin.missing_record_returns_no_native
+#audit_controller_proof NativeSandboxOrigin.refound_native_record
+#audit_controller_proof NativeSandboxOrigin.session_read_of_refind
