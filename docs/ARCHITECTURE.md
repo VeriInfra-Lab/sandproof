@@ -135,6 +135,15 @@ sudo /var/lib/sandproof-host/control/bin/sandproof-host audit --config /var/lib/
 sudo systemctl start sandproof-host.service sandproof-center.service
 ```
 
+已有整根部署可在中心停服、原 Redis 继续运行时，用同一部署账号追加一个保留冷载体。
+两份配置都必须受保护。新配置保留原 writer、旧登记、信任域及额度，追加同一模板的新修订与保留载体：
+
+```sh
+sudo -u sandproof-center /var/lib/sandproof-services/center/control/bin/sandproof-center append-checkpoint-carrier --config /var/lib/sandproof-services/center/control/center.json --new-config /var/lib/sandproof-services/center/control/center-expanded.json
+```
+
+命令在原写锁下更新原 Redis 包络。提交或输出结果未知时，以原两份配置重试并确认回执。核对新旧宿主载体和既有材料引用后，用包含两套登记的配置切换默认写者。回退也保留两套登记，以便读取升级期间保存的材料。
+
 普通 CI 检查解析、组件与工具，不启动产品 VM。两级晋升采用同一个监督器、同一候选双产物/版本清单和固定两题原解答/评分，SDK 只指向中心。成功、失败、取消均核对原全局→本地映射与真实残留，不能用旧单服务报告满足新链路。DK 与两题范围见[验收清单](testing-plan.md)，部署与离线缓存见[CI 运行环境](ci.md)。
 
 证明和工程验收按实际输入版本分别复用；覆盖范围及未完成连接见[覆盖记录](proof-coverage.md#current-status)。并发义务、锁范围和有限工作槽以模块合同及实际实现为准；相关设计背景见 [#284](https://github.com/VeriInfra-Lab/sandproof/issues/284)，不从历史实现推导当前吞吐保证。
