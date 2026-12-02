@@ -538,22 +538,7 @@ impl RestoreGuestPlan {
             };
         }
         let fact = reply.receipt.ok_or(JournalError::InvalidHostEvidence)?;
-        let candidate = if replacement {
-            let original = fact
-                .prepared
-                .clone()
-                .ok_or(JournalError::InvalidHostEvidence)?;
-            let original = self.prepared_fact(original)?;
-            let process = serde_json::from_value(original.guest_receipt["process"].clone())?;
-            if Some(original.prepared) != prepared_digest || fact.candidate != Some(process) {
-                return Err(JournalError::ConflictingReceipt);
-            }
-            Some(process)
-        } else if fact.prepared.is_none() && fact.candidate.is_none() {
-            None
-        } else {
-            return Err(JournalError::InvalidHostEvidence);
-        };
+        let candidate = self.effect_candidate(&fact, replacement, prepared_digest)?;
         let effect = match expected {
             "source_frozen" if fact.candidate.is_none() => RestoreGuestEffect::SourceFrozen,
             "source_continuing" if fact.candidate.is_none() => RestoreGuestEffect::SourceContinuing,
@@ -575,5 +560,29 @@ impl RestoreGuestPlan {
             effect,
             evidence: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
         }))
+    }
+
+    fn effect_candidate(
+        &self,
+        fact: &EffectReceipt,
+        replacement: bool,
+        prepared_digest: Option<ContentDigest>,
+    ) -> Result<Option<RestoreGuestProcess>, JournalError> {
+        if replacement {
+            let original = fact
+                .prepared
+                .clone()
+                .ok_or(JournalError::InvalidHostEvidence)?;
+            let original = self.prepared_fact(original)?;
+            let process = serde_json::from_value(original.guest_receipt["process"].clone())?;
+            if Some(original.prepared) != prepared_digest || fact.candidate != Some(process) {
+                return Err(JournalError::ConflictingReceipt);
+            }
+            Ok(Some(process))
+        } else if fact.prepared.is_none() && fact.candidate.is_none() {
+            Ok(None)
+        } else {
+            Err(JournalError::InvalidHostEvidence)
+        }
     }
 }

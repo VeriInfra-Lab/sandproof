@@ -1,11 +1,12 @@
 //! The protected guest capture and durable host adoption path.
 
-use super::{ApplicationError, ControllerHost, HostLifecycle, JournalError};
+use super::{ApplicationError, ControllerApplication, ControllerHost, HostLifecycle, JournalError};
 use crate::checkpoint_material::{export_guest_request, verify_guest_export};
 use sandproof_controller_service::{
     CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialSource,
-    CheckpointMaterialTarget, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus, application::HostBranchParent, capture::SourceProcessIdentity,
+    CheckpointMaterialTarget, CheckpointMaterialVersionKey, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus, application::HostBranchParent,
+    capture::SourceProcessIdentity,
 };
 use sandproof_protocol::{
     ResourceId,
@@ -25,7 +26,7 @@ use std::{
     fmt::Write as _,
     io::{Read, Write},
     num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// Supplied only by trusted host template registration and boot identity.
@@ -36,6 +37,17 @@ pub struct CheckpointGuestBinding {
     pub tool: ContentDigest,
     pub runtime: ResourceId,
     pub generation: NonZeroU64,
+}
+
+impl CheckpointGuestBinding {
+    fn material_version(&self) -> CheckpointMaterialVersionKey {
+        CheckpointMaterialVersionKey {
+            template_revision: self.revision.clone(),
+            template: self.template,
+            scope: self.scope.clone(),
+            tool: self.tool,
+        }
+    }
 }
 
 pub trait CheckpointGuestPort: Send + 'static {
@@ -148,61 +160,28 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 if !observe || cleanup.guest.is_some() {
                     return Ok(Some(SaveOutcome::Cleanup(cleanup)));
                 }
-                let released = app
-                    .prepare_checkpoint_capture_cleanup(
-                        &context,
-                        &dispatch,
-                        &root,
-                        validation_template,
-                        prepare,
-                    )
-                    .and_then(|(gate, manifest)| {
-                        let (guest, binding) = &gate.driver;
-                        let evidence =
-                            retire_guest_capture(guest, &dispatch, binding, &cleanup, &manifest)?;
-                        app.confirm_checkpoint_capture_release(
-                            &context, &dispatch, &root, &cleanup, evidence,
-                        )
-                    });
-                // The committed local release stays queryable while guest or
-                // journal completion is ambiguous.
-                return Ok(Some(SaveOutcome::Cleanup(released.unwrap_or(cleanup))));
-            }
-            // A sealed original plan may be reconciled after its source retires.
-            if observe
-                && let Some(plan) = app.checkpoint_capture_plan(&context, &dispatch, &root)?
-            {
-                let Some(HostCheckpointMaterialStatus::Adopted(adoption)) =
-                    app.reconcile_checkpoint_materials(&context, &root, &plan)?
-                else {
-                    return Ok(None);
-                };
-                let receipt = adoption
-                    .for_save(&dispatch.intent, &plan)
-                    .map_err(|_| ApplicationError::OutcomeUnknown)?;
-                let Some(gate) = app.prepare_checkpoint_staging_retirement(
+                return Ok(Some(reconcile_capture_cleanup(
+                    app,
                     &context,
                     &dispatch,
                     &root,
-                    &adoption,
                     validation_template,
+                    cleanup,
                     prepare,
-                )?
-                else {
-                    // The original lifecycle release is already confirmed.
-                    return Ok(Some(SaveOutcome::Adopted(receipt)));
-                };
-                let (guest, binding) = &gate.capture.driver;
-                if binding.template != plan.template || binding.tool != plan.tool {
-                    return Err(ApplicationError::Conflict);
-                }
-                let capture = guest_capture_plan(&dispatch, binding)?;
-                let retired = retire_guest_staging(guest, &receipt, &plan, &capture)?
-                    || gate
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| guest.original_process_exited(source));
-                return Ok(retired.then_some(SaveOutcome::Adopted(receipt)));
+                )));
+            }
+            if observe
+                && let Some(plan) = app.checkpoint_capture_plan(&context, &dispatch, &root)?
+            {
+                return reconcile_capture(
+                    app,
+                    &context,
+                    &dispatch,
+                    &root,
+                    validation_template,
+                    &plan,
+                    prepare,
+                );
             }
             let mut diagnostic = capture_diagnostic::Diagnostic::new(&dispatch, observe);
             diagnostic.note("host-gate", "started", None);
@@ -214,13 +193,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 validation_template,
                 |host, parent| {
                     let driver = prepare(host, parent)?;
-                    let binding = &driver.1;
-                    let identity = sandproof_controller_service::CheckpointMaterialVersionKey {
-                        template_revision: binding.revision.clone(),
-                        template: binding.template,
-                        scope: binding.scope.clone(),
-                        tool: binding.tool,
-                    };
+                    let identity = driver.1.material_version();
                     Ok((driver, identity))
                 },
             );
@@ -230,46 +203,17 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 return Ok(None);
             };
             let (guest, binding) = &gate.driver;
-            let capture = guest_capture_plan(&dispatch, binding);
-            match &capture {
-                Ok(plan) => diagnostic.record_plan(plan),
-                Err(_) => diagnostic.result("capture-plan", &capture),
-            }
-            let capture = capture?;
-            let request = serde_json::to_vec(&json!({
-                "operation": if observe { "checkpoint_observe" } else { "checkpoint_capture" },
-                "version": 1, "plan": capture,
-            }))
-            .map_err(|_| ApplicationError::Invalid)?;
-            diagnostic.note("guest-exchange", "started", None);
-            let reply = guest.capture(&request);
-            diagnostic.result("guest-exchange", &reply);
-            if observe && reply.is_err() {
-                diagnostic.observe_guest(guest, &capture, None);
-            }
-            let reply = reply?;
-            let plan = material_plan(&dispatch, binding, &capture, &reply);
-            diagnostic.result("guest-receipt", &plan);
-            if plan.is_err() {
-                diagnostic.observe_guest(guest, &capture, Some(&reply));
-            }
-            let mut plan = plan?;
-            if plan.scope.as_str() == WHOLE_ROOT_SCOPE {
-                let bound = app.bind_captured_whole_root_version(
-                    &context,
-                    &dispatch,
-                    &root,
-                    &mut plan,
-                    validation_template,
-                );
-                diagnostic.result("host-version-bind", &bound);
-                bound?;
-            }
-            let reserved =
-                app.reserve_checkpoint_materials(&context, &dispatch.parent, &root, &plan);
-            diagnostic.result("host-material-reservation", &reserved);
-            if reserved? != HostCheckpointMaterialReservation::Accepted {
-                diagnostic.note("host-material-reservation", "unavailable", None);
+            let (capture, mut plan) =
+                receive_capture_plan(guest, &dispatch, binding, observe, &mut diagnostic)?;
+            if !reserve_capture_materials(
+                app,
+                &context,
+                &dispatch,
+                &root,
+                &mut plan,
+                validation_template,
+                &diagnostic,
+            )? {
                 return Ok(None);
             }
             diagnostic.note("material-stream", "started", None);
@@ -299,6 +243,133 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             Ok(retired.then_some(SaveOutcome::Adopted(receipt)))
         })
         .await
+    }
+}
+
+fn reconcile_capture_cleanup<H: ControllerHost, G: CheckpointGuestPort>(
+    app: &ControllerApplication<H>,
+    context: &AuthenticatedCenterContext,
+    dispatch: &SaveDispatch,
+    root: &Path,
+    validation_template: ContentDigest,
+    cleanup: SaveCleanup,
+    prepare: impl FnOnce(&H, &HostBranchParent) -> Result<(G, CheckpointGuestBinding), ApplicationError>,
+) -> SaveOutcome {
+    let released = app
+        .prepare_checkpoint_capture_cleanup(context, dispatch, root, validation_template, prepare)
+        .and_then(|(gate, manifest)| {
+            let (guest, binding) = &gate.driver;
+            let evidence = retire_guest_capture(guest, dispatch, binding, &cleanup, &manifest)?;
+            app.confirm_checkpoint_capture_release(context, dispatch, root, &cleanup, evidence)
+        });
+    // The committed local release stays queryable while guest or
+    // journal completion is ambiguous.
+    SaveOutcome::Cleanup(released.unwrap_or(cleanup))
+}
+
+// A sealed original plan may be reconciled after its source retires.
+fn reconcile_capture<H: ControllerHost, G: CheckpointGuestPort>(
+    app: &ControllerApplication<H>,
+    context: &AuthenticatedCenterContext,
+    dispatch: &SaveDispatch,
+    root: &Path,
+    validation_template: ContentDigest,
+    plan: &HostCheckpointMaterialPlan,
+    prepare: impl FnOnce(&H, &HostBranchParent) -> Result<(G, CheckpointGuestBinding), ApplicationError>,
+) -> Result<Option<SaveOutcome>, ApplicationError> {
+    let Some(HostCheckpointMaterialStatus::Adopted(adoption)) =
+        app.reconcile_checkpoint_materials(context, root, plan)?
+    else {
+        return Ok(None);
+    };
+    let receipt = adoption
+        .for_save(&dispatch.intent, plan)
+        .map_err(|_| ApplicationError::OutcomeUnknown)?;
+    let Some(gate) = app.prepare_checkpoint_staging_retirement(
+        context,
+        dispatch,
+        root,
+        &adoption,
+        validation_template,
+        prepare,
+    )?
+    else {
+        // The original lifecycle release is already confirmed.
+        return Ok(Some(SaveOutcome::Adopted(receipt)));
+    };
+    let (guest, binding) = &gate.capture.driver;
+    if binding.template != plan.template || binding.tool != plan.tool {
+        return Err(ApplicationError::Conflict);
+    }
+    let capture = guest_capture_plan(dispatch, binding)?;
+    let retired = retire_guest_staging(guest, &receipt, plan, &capture)?
+        || gate
+            .source
+            .as_ref()
+            .is_some_and(|source| guest.original_process_exited(source));
+    Ok(retired.then_some(SaveOutcome::Adopted(receipt)))
+}
+
+fn receive_capture_plan<G: CheckpointGuestPort>(
+    guest: &G,
+    dispatch: &SaveDispatch,
+    binding: &CheckpointGuestBinding,
+    observe: bool,
+    diagnostic: &mut capture_diagnostic::Diagnostic<'_>,
+) -> Result<(Value, HostCheckpointMaterialPlan), ApplicationError> {
+    let capture = guest_capture_plan(dispatch, binding);
+    match &capture {
+        Ok(plan) => diagnostic.record_plan(plan),
+        Err(_) => diagnostic.result("capture-plan", &capture),
+    }
+    let capture = capture?;
+    let request = serde_json::to_vec(&json!({
+        "operation": if observe { "checkpoint_observe" } else { "checkpoint_capture" },
+        "version": 1, "plan": capture,
+    }))
+    .map_err(|_| ApplicationError::Invalid)?;
+    diagnostic.note("guest-exchange", "started", None);
+    let reply = guest.capture(&request);
+    diagnostic.result("guest-exchange", &reply);
+    if observe && reply.is_err() {
+        diagnostic.observe_guest(guest, &capture, None);
+    }
+    let reply = reply?;
+    let plan = material_plan(dispatch, binding, &capture, &reply);
+    diagnostic.result("guest-receipt", &plan);
+    if plan.is_err() {
+        diagnostic.observe_guest(guest, &capture, Some(&reply));
+    }
+    Ok((capture, plan?))
+}
+
+fn reserve_capture_materials<H: ControllerHost>(
+    app: &ControllerApplication<H>,
+    context: &AuthenticatedCenterContext,
+    dispatch: &SaveDispatch,
+    root: &Path,
+    plan: &mut HostCheckpointMaterialPlan,
+    validation_template: ContentDigest,
+    diagnostic: &capture_diagnostic::Diagnostic<'_>,
+) -> Result<bool, ApplicationError> {
+    if plan.scope.as_str() == WHOLE_ROOT_SCOPE {
+        let bound = app.bind_captured_whole_root_version(
+            context,
+            dispatch,
+            root,
+            plan,
+            validation_template,
+        );
+        diagnostic.result("host-version-bind", &bound);
+        bound?;
+    }
+    let reserved = app.reserve_checkpoint_materials(context, &dispatch.parent, root, plan);
+    diagnostic.result("host-material-reservation", &reserved);
+    if reserved? == HostCheckpointMaterialReservation::Accepted {
+        Ok(true)
+    } else {
+        diagnostic.note("host-material-reservation", "unavailable", None);
+        Ok(false)
     }
 }
 

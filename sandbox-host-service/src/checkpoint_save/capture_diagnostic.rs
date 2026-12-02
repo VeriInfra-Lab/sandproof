@@ -32,7 +32,7 @@ impl<'a> Diagnostic<'a> {
         self.note(
             "capture-plan",
             "ok",
-            Some(json!({
+            Some(&json!({
                 "runtime_id": plan["runtime_id"],
                 "runtime_generation": plan["generation"],
                 "target_generation": plan["target"]["generation"],
@@ -44,11 +44,11 @@ impl<'a> Diagnostic<'a> {
     pub(super) fn result<T>(&self, stage: &str, result: &Result<T, ApplicationError>) {
         match result {
             Ok(_) => self.note(stage, "ok", None),
-            Err(error) => self.note(stage, "error", Some(json!(format!("{error:?}")))),
+            Err(error) => self.note(stage, "error", Some(&json!(format!("{error:?}")))),
         }
     }
 
-    pub(super) fn note(&self, stage: &str, status: &str, detail: Option<Value>) {
+    pub(super) fn note(&self, stage: &str, status: &str, detail: Option<&Value>) {
         static EMITTED: AtomicUsize = AtomicUsize::new(0);
         if self.dispatch.intent.scope.as_str() != super::WHOLE_ROOT_SCOPE
             || !DIAGNOSTIC_REVISIONS.contains(&self.dispatch.intent.template_revision.as_str())
@@ -111,7 +111,7 @@ impl<'a> Diagnostic<'a> {
             return;
         };
         match project(&reply, plan) {
-            Some(detail) => self.note("guest-diagnostic", "observed", Some(detail)),
+            Some(detail) => self.note("guest-diagnostic", "observed", Some(&detail)),
             None => self.note("guest-diagnostic", "rejected", None),
         }
     }
