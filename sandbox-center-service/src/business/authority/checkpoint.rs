@@ -643,7 +643,11 @@ impl SharedBusinessAuthority {
                     (None, None) => {}
                     _ => return Err(DecisionError::Invalid.into()),
                 }
-                let plan = record.claim()?;
+                let anchor = crate::checkpoint::CheckpointLedger::new_save_exit_anchor(
+                    &current.center,
+                    record.plan(),
+                );
+                let plan = record.claim(anchor)?;
                 Ok((next, plan))
             })
             .map_err(authority_error)
@@ -1185,16 +1189,19 @@ impl SharedBusinessAuthority {
         initial: bool,
     ) -> Result<sandproof_protocol::checkpoint::host::SaveDispatch, PortError> {
         let current = self.snapshot()?;
-        if !initial
-            && let Some(dispatch) = current
-                .metadata
-                .checkpoints
-                .as_ref()
-                .and_then(|ledger| ledger.find(&plan.operation))
-                .filter(|record| record.plan() == plan)
-                .and_then(crate::checkpoint::Record::save_exit_observe_dispatch)
+        if let Some(dispatch) = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(&plan.operation))
+            .filter(|record| record.plan() == plan)
+            .and_then(crate::checkpoint::Record::save_exit_observe_dispatch)
         {
-            return Ok(dispatch);
+            return if initial {
+                Err(PortError::Conflict)
+            } else {
+                Ok(dispatch)
+            };
         }
         crate::checkpoint_dispatch::save_dispatch(&current.center, plan)
     }
@@ -1209,15 +1216,8 @@ impl SharedBusinessAuthority {
         receipt: &sandproof_protocol::checkpoint::host::SaveCleanup,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        self.observe_save_failure(&receipt.intent.operation, |current, ledger, record| {
-            let anchor = ledger.new_save_exit_anchor(&current.center, record);
-            record.with_save_cleanup(
-                host,
-                receipt,
-                now_ms,
-                ledger.limits().result_retention_ms,
-                anchor,
-            )
+        self.observe_save_failure(&receipt.intent.operation, |_, ledger, record| {
+            record.with_save_cleanup(host, receipt, now_ms, ledger.limits().result_retention_ms)
         })
     }
 

@@ -420,6 +420,15 @@ fn ended_save_requires_exact_destroy_and_replays_after_lost_cas_reply() {
 
 #[test]
 fn ended_save_observes_original_key_after_parent_history_retires() {
+    assert_ended_save_after_parent_history_retires(true);
+}
+
+#[test]
+fn ended_save_recovers_lost_first_host_cleanup_after_parent_history_retires() {
+    assert_ended_save_after_parent_history_retires(false);
+}
+
+fn assert_ended_save_after_parent_history_retires(first_cleanup_confirmed: bool) {
     use sandproof_protocol::lifecycle::{
         ClosedLifecycleWindow, ConfirmedLifecycleResult, PublicDestroyRequest,
     };
@@ -445,8 +454,10 @@ fn ended_save_observes_original_key_after_parent_history_retires() {
         app.drive_checkpoint_save(&accepted.operation, &host),
         Err(PortError::OutcomeUnknown)
     );
-    app.drive_checkpoint_save(&accepted.operation, &host)
-        .unwrap();
+    if first_cleanup_confirmed {
+        app.drive_checkpoint_save(&accepted.operation, &host)
+            .unwrap();
+    }
     let session = expected.execution.session;
     let destroy = authority
         .accept_public_destroy(
@@ -504,10 +515,20 @@ fn ended_save_observes_original_key_after_parent_history_retires() {
             .query_checkpoint_operation(&owner, request.window, request.sequence, now)
             .unwrap()
     };
-    assert_eq!(query().outcome, Outcome::CleaningUp {});
+    let before = if first_cleanup_confirmed {
+        Outcome::CleaningUp {}
+    } else {
+        Outcome::Reconciling {}
+    };
+    assert_eq!(query().outcome, before);
     host.source_exited.set(true);
     app.drive_checkpoint_save(&accepted.operation, &host)
         .unwrap();
+    if !first_cleanup_confirmed {
+        assert_eq!(query().outcome, Outcome::CleaningUp {});
+        app.drive_checkpoint_save(&accepted.operation, &host)
+            .unwrap();
+    }
     assert_eq!(
         query().outcome,
         Outcome::Failed {
