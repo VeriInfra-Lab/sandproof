@@ -1,0 +1,34 @@
+open SandproofSourceRetentionProviders SandboxModel.Stage1Protocol
+open SandboxModel.Stage1Protocol.UnloadHistory.WorkParent SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+open SourceRetireTypes
+variable [io : Ports]
+local notation "controller.lifecycle_inbox.source_work.SourceWorkRecord" => Record
+local notation "controller.lifecycle_inbox.source_work.full.CaptureWork" => Captured
+local notation "sandbox_controller_core.model.OperationKey" => SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey
+local notation "sandbox_controller_core.model.World" => SourceOrigin.World
+local notation "sandbox_controller_core.capture.CaptureHandoff" => Hand
+local notation "sandbox_controller_core.model.World.operation_plan" => planAt
+local notation "sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq" =>
+  SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq
+local notation "sandbox_controller_core.capture.CaptureHandoff.impl.eligibility" => io.eligibility
+local notation "sandbox_controller_core.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq" =>
+  CaptureCallerRust.sandbox_controller_core.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq
+local notation "sandbox_controller_core.capture.RestoreEligibility.Revoked" =>
+  CaptureCallerRust.sandbox_controller_core.capture.RestoreEligibility.Revoked
+local notation "core.option.Option.as_ref" => SandproofSourceOriginRust.core.option.Option.as_ref
+local notation "core.option.Option.Insts.CoreOpsTry_traitTry.branch" => SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch
+local notation "core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual" => SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual
+local notation "core.option.Option.is_some_and" => SandproofFoundationsRust.core.option.Option.is_some_and
+local notation "capture.launch.CaptureWorkerBinding.valid" => SourceWorkerGuardActual.capture.launch.CaptureWorkerBinding.valid
+local notation "controller.lifecycle_inbox.source_work.full.validate.full_binding" =>
+  SourceFullBindingActual.controller.lifecycle_inbox.source_work.full.validate.full_binding
+local notation "controller.lifecycle_inbox.source_work.full.reservation" =>
+  FullMaterialReservationActual.controller.lifecycle_inbox.source_work.full.reservation
+local notation "controller.lifecycle_inbox.source_work.full.end.reserved_record_bytes" =>
+  SourceEndReservationActual.controller.lifecycle_inbox.source_work.full.end.reserved_record_bytes io.encoded
+local notation "controller.lifecycle_inbox.source_work.full.RECORD_BYTES" => (Result.ok (131072#usize))
+local notation "controller.lifecycle_inbox.source_work.full.end.validate_record" =>
+  SourceEndValidationActual.controller.lifecycle_inbox.source_work.full.end.validate_record io.endCalls
+local notation "controller.lifecycle_inbox.source_work.full.matches_action" => io.matchesAction
+local notation "sandbox_controller_core.model.EffectId.command" => SourceRetireActual.sandbox_controller_core.model.EffectId.command
+local notation "sandbox_controller_core.effect.effect_succeeded_check" => io.succeeded

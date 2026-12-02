@@ -1,0 +1,44 @@
+import ValidationPremises
+import FullMaterialReservationValues
+import SourceEndReservationProof
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate
+open SourceEndReceiptValues
+
+def capture := { noRequestCapture with reserved_material_bytes := 589830#u64, material_bytes := none }
+def source := { noRequestSaved with capture := some capture }
+def plan := { GetterParent.Case.plan with generation := source.work.anchor.native.generation }
+
+theorem full_binding : SourceFullBindingActual.controller.lifecycle_inbox.source_work.full.validate.full_binding
+    source capture.full = .ok (.Ok ()) := by
+  have normal := SourceFullBindingValues.normal
+  rw [SourceFullBindingProof.actual_contract _ _ SourceFullBindingValues.represented] at normal
+  exact (SourceFullBindingProof.actual_contract _ _ SourceFullBindingValues.represented).trans normal
+
+theorem material_cost : FullMaterialReservationActual.controller.lifecycle_inbox.source_work.full.reservation
+    capture.full = .ok (.Ok capture.reserved_material_bytes) := FullMaterialReservationValues.normal_cost
+
+theorem early_fields : plan.key = GetterParent.Case.key ∧ plan.generation = source.work.anchor.native.generation ∧
+    plan.capture.isSome = true ∧ capture.completed.isSome = capture.material_bytes.isSome ∧ capture.material_bytes = none :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem represented : SourceEndReceiptModel.Representable source := by
+  intro actual present
+  cases Option.some.inj present
+  exact SourceFullBindingValues.represented
+
+theorem same_observed : SourceEndReceiptModel.outcome io source = .ok (.Ok (some ReceiptGuard.Case.expected)) := by
+  exact ReceiptGuard.Case.expected_on_row
+
+theorem correct_getter : ReceiptGuard.Original io source = .ok (.Ok (some ReceiptGuard.Case.expected)) :=
+  (SourceEndAccessorProof.getter_actual_contract io source represented).trans same_observed
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.full_binding
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.material_cost
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.early_fields
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.represented
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.same_observed
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.correct_getter

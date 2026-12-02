@@ -1,0 +1,37 @@
+import JointRowParent
+
+open Aeneas Aeneas.Std SandproofValidatedRow
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+open controller.lifecycle_inbox.source_work.full ValidationCandidate
+variable [io : Ports]
+
+theorem encoding_refused (box : RecoveredQuestion.OriginSandbox) (err : SourceEndReservationModel.JsonError)
+    (failed : io.encoded.encode_capture capture = .ok (.Err err)) :
+    check source (world box) = .ok (.Err (.Json err)) := by
+  have selected : source.capture = some capture := rfl
+  have keyRead := captured_key _ _ selected
+  have readPlan : planAt (world box) ⟨source.work.anchor.local.sandbox, capture.operation⟩ = .ok (some pausePlan) :=
+    ValidationCandidate.plan_read box
+  have keyEq : pausePlan.key = ⟨source.work.anchor.local.sandbox, capture.operation⟩ := rfl
+  have generation : pausePlan.generation = source.work.anchor.native.generation := rfl
+  have handoff : pausePlan.capture = some GetterParent.Case.hand := rfl
+  have noBytes : capture.material_bytes = none := rfl
+  have enc := SourceEndReservationProof.actual_encoding_error_first io.encoded capture err failed
+  simp [check, validate.validate_record, selected, ValidationCandidate.full_binding, core.result.Result.map_err,
+    core.result.Result.Insts.CoreOpsTry.branch, keyRead, core.option.Option.ok_or, readPlan,
+    core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, keyEq, SourceOrigin.WitnessSupport.native_key_eq,
+    generation, handoff, material_cost, noBytes, present_fields.2.2.1, SandproofFoundationsRust.core.option.Option.is_some_and,
+    enc, core.option.Option.is_none, core.option.Option.is_some,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+theorem parent_encoding_refused (base : Base) (late : Later (GetterRow.getterBase base))
+    (box : RecoveredQuestion.OriginSandbox) (err : SourceEndReservationModel.JsonError)
+    (failed : io.encoded.encode_capture capture = .ok (.Err err)) :
+    actual (GetterRow.getterBase base) (plugged base late) (ValidationCandidate.selected base) (world box) = .ok (.Err (.Json err)) := by
+  apply first_error base late _ ValidationCandidate.binding snapshot id (sources base) _ _ (recovered box) (first base)
+  simp only [ValidationCandidate.selected, Equiv.apply_symm_apply]
+  exact encoding_refused box err failed
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.encoding_refused
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.parent_encoding_refused

@@ -1,0 +1,49 @@
+import SandproofValidatedRow.Funs
+import ValidationPremises
+
+open Aeneas Aeneas.Std SandproofValidatedRow
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+open controller.lifecycle_inbox.source_work.full
+variable [Ports]
+abbrev check := validate.validate_record
+abbrev binding := SourceFullBindingActual.controller.lifecycle_inbox.source_work.full.validate.full_binding
+
+theorem absent (r : Record) (w : SourceOrigin.World) (missing : r.capture = none) :
+    check r w = .ok (.Ok ()) := by
+  simp only [check, validate.validate_record, missing]
+
+theorem first_binding (r : Record) (w : SourceOrigin.World) (c : Captured) (e : Error)
+    (present : r.capture = some c) (reject : binding r c.full = .ok (.Err e)) :
+    check r w = .ok (.Err .CorruptStore) := by
+  unfold binding at reject
+  simp only [check, validate.validate_record, present, reject, bind_tc_ok, core.result.Result.map_err,
+    validate.validate_record.closure.Insts.CoreOpsFunctionFnOnceTupleJournalErrorJournalError.call_once,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+omit [Ports] in
+theorem captured_key (r : Record) (c : Captured) (present : r.capture = some c) :
+    key r = .ok (some (⟨r.work.anchor.local.sandbox, c.operation⟩ : Key)) := by
+  simp [key, present, SandproofSourceOriginRust.core.option.Option.as_ref,
+    SandproofFoundationsRust.core.option.Option.as_ref, SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch]
+
+theorem generation_error (r : Record) (w : SourceOrigin.World) (c : Captured) (p : Plan)
+    (present : r.capture = some c) (bound : binding r c.full = .ok (.Ok ()))
+    (read : planAt w ⟨r.work.anchor.local.sandbox, c.operation⟩ = .ok (some p))
+    (sameKey : p.key = ⟨r.work.anchor.local.sandbox, c.operation⟩)
+    (different : p.generation ≠ r.work.anchor.native.generation) :
+    check r w = .ok (.Err .CorruptStore) := by
+  unfold binding at bound
+  simp only [check, validate.validate_record, present, bound, bind_tc_ok, core.result.Result.map_err,
+    core.result.Result.Insts.CoreOpsTry.branch, captured_key r c present, core.option.Option.ok_or,
+    read, core.cmp.PartialEq.ne.trait_default, sameKey,
+    core.cmp.PartialEq.ne.default, SourceOrigin.WitnessSupport.native_key_eq, decide_true]
+  simp [different]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.absent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.first_binding
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.captured_key
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.generation_error

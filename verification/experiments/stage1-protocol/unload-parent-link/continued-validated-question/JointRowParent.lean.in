@@ -1,0 +1,41 @@
+import JointRowPrefix
+
+open Aeneas Aeneas.Std SandproofValidatedRow
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+variable [Ports] (base : Base)
+local notation "B" => GetterRow.getterBase base
+
+def plugged (late : Later B) : Later B :=
+  { late with validate := fun row world => check (GetterRow.row base row) world }
+
+theorem first_error (late : Later B) (w : SourceOrigin.World) (b : SourceOrigin.Historical.Binding)
+    (snap : SourceOrigin.Native) (id : SourceOrigin.Identity) (rows : @RecordSelect.Sources (rowReps B))
+    (r : Row B) (e : Error) (recover : SourceOrigin.history w b snap = .ok (some id))
+    (first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id rows r)
+    (rejected : check (GetterRow.row base r) w = .ok (.Err e)) :
+    actual B (plugged base late) r w = .ok (.Err e) :=
+  first_record_validation_error B (plugged base late) w b snap id rows r e recover first rejected
+
+open GetterParent.Case SourceEndReceiptValues
+
+theorem original_sample (box : RecoveredQuestion.OriginSandbox) :
+    check noRequestSaved (world box) = .ok (.Err .CorruptStore) :=
+  generation_error _ _ noRequestCapture plan rfl ValidationPremises.full_binding
+    (plan_read box) rfl ValidationPremises.generation_refuses
+
+theorem original_parent (late : Later B) (box : RecoveredQuestion.OriginSandbox) :
+    actual B (plugged base late) (source base) (world box) = .ok (.Err .CorruptStore) := by
+  have refused : (plugged base late).validate (source base) (world box) = .ok (.Err .CorruptStore) := by
+    simp only [plugged, GetterParent.Case.source, Equiv.apply_symm_apply]
+    exact original_sample box
+  simp [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+    key_read base, plan_read box, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, (plugged base late).onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    refused, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.first_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.original_sample
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.original_parent
