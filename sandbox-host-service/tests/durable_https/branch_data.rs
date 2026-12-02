@@ -274,11 +274,11 @@ async fn native_branch_start_waits_for_original_observe_without_predispatch_or_r
     let server = tokio::spawn(async move { server.serve(listener, shutdown).await });
     let pending = |identity| tokio::spawn(start_command(client.clone(), identity));
 
-    let mut stale = first.clone();
-    stale.parent.incarnation = stale.parent.incarnation.checked_next().unwrap();
-    stale.selector.batch.incarnation = stale.parent.incarnation;
+    let mut stale_identity = first.clone();
+    stale_identity.parent.incarnation = stale_identity.parent.incarnation.checked_next().unwrap();
+    stale_identity.selector.batch.incarnation = stale_identity.parent.incarnation;
     assert_eq!(
-        start_command(client.clone(), stale).await.0,
+        start_command(client.clone(), stale_identity).await.0,
         StatusCode::UNAUTHORIZED
     );
     while checks.try_recv().is_ok() {}
