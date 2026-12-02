@@ -5,7 +5,7 @@ use sandproof_controller_service::application::branching::{
 };
 use sandproof_protocol::{
     SandboxId, TenantId,
-    lifecycle::{AcceptedLifecycleIntent, ContentDigest, OperationKey},
+    lifecycle::{ContentDigest, OperationKey},
 };
 use serde::{Deserialize, Serialize};
 
