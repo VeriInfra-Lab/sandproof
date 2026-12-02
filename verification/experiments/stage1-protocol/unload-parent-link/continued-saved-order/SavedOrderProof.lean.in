@@ -1,0 +1,79 @@
+import RowValidationProof
+import SavedOrderActual
+
+open Aeneas Aeneas.Std SandproofJointRow
+namespace SandboxModel.Stage1Protocol.SavedOrder
+open RecoveredRowValidation
+
+variable [Representations] [Calls]
+
+abbrev early := SavedOrderEarly.controller.lifecycle_inbox.source_work.full.continuation.work
+
+/-- The plan exists but yields no saved continuation, through either Option branch. -/
+def Missing (p : Plan) : Prop := p.capture = none ∨ ∃ h, p.capture = some h ∧
+  sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation h = .ok none
+
+def Contract (call : Row → World → Result (core.result.Result (Option Question) JournalError)) : Prop :=
+  ∀ (r : Row) (c : Capture) (w : World) (p : Plan), r.capture = some c →
+    sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p) →
+    Missing p → call r w = .ok (.Ok none)
+
+theorem original : Contract work := by
+  intro r c w p present plan missing
+  rcases missing with absent | ⟨h, hand, absent⟩
+  · exact missing_plan_capture r c w p present plan absent
+  · exact missing_saved r c w p h present plan hand absent
+
+/-- The real reordered parent propagates the validator's error even before asking for saved. -/
+theorem early_error (r : Row) (c : Capture) (w : World) (p : Plan) (e : JournalError)
+    (present : r.capture = some c)
+    (plan : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p))
+    (invalid : validate r w = .ok (.Err e)) : early r w = .ok (.Err e) := by
+  change controller.lifecycle_inbox.source_work.full.validate.validate_record r w = .ok (.Err e) at invalid
+  simp only [early, SavedOrderEarly.controller.lifecycle_inbox.source_work.full.continuation.work,
+    key_present r c present, plan, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    bind_tc_ok, invalid, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from]
+
+theorem first_results (r : Row) (c : Capture) (w : World) (p : Plan)
+    (present : r.capture = some c)
+    (plan : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p))
+    (missing : Missing p) (invalid : validate r w = .ok (.Err .CorruptStore)) :
+    work r w = .ok (.Ok none) ∧ early r w = .ok (.Err .CorruptStore) :=
+  ⟨original r c w p present plan missing, early_error r c w p _ present plan invalid⟩
+
+/-- On a Destroy row the real Full-binding validator establishes the error itself. -/
+theorem rejects (r : Row) (c : Capture) (w : World) (p : Plan)
+    (plan : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p))
+    (missing : Missing p) : ¬ Contract early := by
+  intro accepted
+  have actual := early_error (destroyRow r c) c w p .CorruptStore rfl plan (original_validator r c w)
+  have required := accepted (destroyRow r c) c w p rfl plan missing
+  rw [actual] at required
+  cases Result.ok_injective required
+
+/-- Both parents on the zero-reservation case, when the preceding actual row checks pass. -/
+theorem zero_reservation (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (amount : U64)
+    (present : r.capture = some c)
+    (plan : sandbox_controller_core.model.World.operation_plan w (rowKey r c) = .ok (some p))
+    (hand : p.capture = some h)
+    (missing : sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation h = .ok none)
+    (binding : controller.lifecycle_inbox.source_work.full.validate.full_binding r c.full = .ok (.Ok ()))
+    (equalKey : sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq
+      p.key (rowKey r c) = .ok true)
+    (reservation : controller.lifecycle_inbox.source_work.full.reservation c.full = .ok (.Ok amount))
+    (zero : c.reserved_material_bytes = 0#u64) (nonzero : amount.val ≠ 0) :
+    work r w = .ok (.Ok none) ∧ early r w = .ok (.Err .CorruptStore) := by
+  apply first_results r c w p present plan (Or.inr ⟨h, hand, missing⟩)
+  simp [validate, controller.lifecycle_inbox.source_work.full.validate.validate_record, present, binding,
+    core.result.Result.map_err, core.result.Result.Insts.CoreOpsTry.branch, key_present r c present, plan,
+    core.option.Option.ok_or, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    equalKey, core.option.Option.is_none, reservation, zero, nonzero]
+
+end SandboxModel.Stage1Protocol.SavedOrder
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.original
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.early_error
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.first_results
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.rejects
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.zero_reservation

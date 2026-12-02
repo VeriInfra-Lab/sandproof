@@ -1,0 +1,141 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -393,8 +393,8 @@
+ CRATE_CASES = ('schema-leaves', 'envelope-schema', 'envelope-bytes', 'json-wire')
+ NATIVE_CASES = tuple(label for label, _, _ in NATIVE_DRIVERS) + tuple(
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 779
+-AUDIT_DECLARATION_COUNT = 3226
++AUDIT_TEMPLATE_COUNT = 781
++AUDIT_DECLARATION_COUNT = 3232
+
+
+ def native_labels(profile='full'):
+--- a/verification/experiments/stage1-protocol/test_registered.py
++++ b/verification/experiments/stage1-protocol/test_registered.py
+@@ -656,7 +656,7 @@
+             'recovered-fields-original', 'recovered-fields-local-key',
+             'recovered-seal-owner-original', 'recovered-seal-owner-local-key',
+             'recovered-action-original', 'recovered-action-ignore-current-attempt',
+-            'recovered-row-original', 'recovered-row-propagate-binding-error'])
++            'recovered-row-original', 'recovered-row-propagate-binding-error', 'recovered-saved-order'])
+
+     def test_full_dispatch_assigns_convergence_children_disjoint_four_cpu_slots(self):
+         with tempfile.TemporaryDirectory() as directory:
+--- a/verification/experiments/stage1-protocol/unload_audits.py
++++ b/verification/experiments/stage1-protocol/unload_audits.py
+@@ -27,7 +27,7 @@
+                 'recovered-fields-original', 'recovered-fields-local-key',
+                 'recovered-seal-owner-original', 'recovered-seal-owner-local-key',
+                 'recovered-action-original', 'recovered-action-ignore-current-attempt',
+-                'recovered-row-original', 'recovered-row-propagate-binding-error')
++                'recovered-row-original', 'recovered-row-propagate-binding-error', 'recovered-saved-order')
+ RECOVERED_RECEIPT = {'continued-work-receipt/' + name for name in (
+     'RecoveredEndEquality', 'RecoveredReceiptGuard', 'RecoveredReceiptFirst', 'RecoveredReceiptCase')}
+ RECOVERED_CASE = {'continued-work-question/' + name for name in ('RecoveredQuestionInputs', 'RecoveredQuestionCase')}
+@@ -117,6 +117,8 @@
+                                                 ('ActionOwnerFields', 'MatchedActionSpec', 'MatchedActionWrong')},
+     'recovered-row-original': {'continued-row-validation/' + page for page in ('RowValidationSpec', 'RowValidationProof')},
+     'recovered-row-propagate-binding-error': {'continued-row-validation/' + page for page in ('RowValidationSpec', 'RowValidationWrong')},
++    'recovered-saved-order': {'continued-row-validation/RowValidationSpec', 'continued-row-validation/RowValidationProof',
++                              'continued-saved-order/SavedOrderProof', 'continued-saved-order/SavedOrderWitness'},
+     'begin': {'started-transaction/UnloadStartedTransaction', 'world-begin/UnloadWorldBegin'},
+     'prefix': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontier'},
+     'prefix-reordered': {'frontier/UnloadFrontierInputs', 'frontier/UnloadFrontierReordered'},
+--- a/verification/experiments/stage1-protocol/unload_parent_transaction.py
++++ b/verification/experiments/stage1-protocol/unload_parent_transaction.py
+@@ -572,6 +572,17 @@
+     result['commands'].extend(row_result['commands'])
+     for variant, case in row_result['cases'].items():
+         result['cases']['recovered-row-' + variant] = case
++    order = PACKAGE/'continued-saved-order'
++    order_out = output/'recovered-saved-order'
++    command(result, env, ROOT, captures, 'recovered-saved-order-tests', [sys.executable, order/'test_order.py'])
++    command(result, env, ROOT, captures, 'recovered-saved-order-check', [sys.executable, order/'check_order.py',
++            '--original', output/'recovered-row-capture-original', '--native', control_native,
++            '--tools', tools, '--packages', packages, '--lean-mcp', mcp, '--output', order_out])
++    order_result = json.loads((order_out/'result.json').read_bytes())
++    if order_result.get('complete') is not True or set(order_result['cases']) != {'validate-before-saved'}:
++        raise ValueError('missing actual parent result for validation before saved')
++    result['commands'].extend(order_result['commands'])
++    result['cases']['recovered-saved-order'] = order_result['cases']['validate-before-saved']
+     check_parent_audits(ROOT, result, output)
+
+
+--- a/docs/proof-coverage.md
++++ b/docs/proof-coverage.md
+@@ -2863,3 +2863,7 @@
+ ### #635 · 恢复 Unload 时的 Full 绑定首错
+
+ 同一解码记录含捕获且前缀取到计划和保存的 continuation 时，真实父调用传播整行校验的首个错误。将恢复记录的请求操作换为 Destroy 时，内层 Full 绑定返回 Conflict，原校验器和父调用返回 CorruptStore，没有请求值。移除错误转换的 Rust 返回 Conflict，违反相同合同。该切片还覆盖缺少捕获、计划或 continuation 的早期返回。完整合法行到成功请求、JSON 字节与运行环境另列。[原生、形式证明与边界](../verification/experiments/stage1-protocol/unload-parent-link/continued-row-validation/README.md)。
++
++### #635 · 恢复 Unload 时先读取保存的 continuation
++
++计划存在而没有 saved 且行校验返回 CorruptStore 时，原 work 返回 Ok(None)，把校验提前的真实 Rust 错误版返回 Err(CorruptStore)。两个父调用共享同一 World、记录、整行校验器与合同。解码值反例、零预留条件、SQLite 构造计数和外部提供者边界见[组件说明](../verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/README.md)。
+--- a/verification/stage1-protocol-inputs.sha256
++++ b/verification/stage1-protocol-inputs.sha256
+@@ -861,7 +861,7 @@
+ 71424a9b885ae1c5bae01fe3b1589f1f4ff7015b9abc51e4bffc30a1dd59ff08  verification/experiments/stage1-protocol/parser-binding/tests.rs
+ 6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
+ 1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
+-7bd5539d84a0365d1f2fed4c3dfdf4201a8dffac70c2e472180c975a3250973f  verification/experiments/stage1-protocol/registered.py
++e39ea48498bca373cec3b18ea6453d10267fb35eba3c2840076721b7b8701a34  verification/experiments/stage1-protocol/registered.py
+ 397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
+ a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
+ fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
+@@ -996,7 +996,7 @@
+ 46e1c1b071aaf03f5834cc3d03dd3e31d381b3d745510d26f8c3eef6e4ca5fa0  verification/experiments/stage1-protocol/terminal-binding/prepare.py
+ 4eb94c981d8bd6ec3cee2ea082195f0674c3310f09e4423e3b2f47c8a5ff0115  verification/experiments/stage1-protocol/terminal-binding/roots.rs.in
+ d17fe50c422ca1b425de04b2b3c5d2c4ece1e709db8c091bc19ad09d3529002b  verification/experiments/stage1-protocol/test_manifest_validation_formal.py
+-89094e289e8a74462e6b69a9794cf3c4fddeb2caeca68b09c491a92a569c1c80  verification/experiments/stage1-protocol/test_registered.py
++913756884b4e599f6fda4e2672973187bbff08a09099bc94e7ccb9f3c8556c12  verification/experiments/stage1-protocol/test_registered.py
+ efd023b98a9b795b4fa2d6a268f314917f376a6b39cd57d1802e81b1993973c9  verification/experiments/stage1-protocol/test_replay_formal.py
+ 63954d49c5951541c853e6bb87d8a280652076484a4e7164363537fe3b607782  verification/experiments/stage1-protocol/test_source_views.py
+ 503754f5a4eba7b399076d00887e51596eacd9c4a32b85e34fe0cf76d0259ff7  verification/experiments/stage1-protocol/unload-current-captures.json
+@@ -1015,7 +1015,7 @@
+ 284f8453a17451f153cae997ed232f6315e8070b0d6caaa93590ec81c072fc40  verification/experiments/stage1-protocol/unload-observation/test_drivers.py
+ 7ebb902f46ac7ba31b82b9496091b1305a97ee096c0dc01ec14c428d18c15448  verification/experiments/stage1-protocol/unload-observation/tests/contract.rs
+ 621b3e78e670107e2b7c88fbc7e1eaca69e50e430b0d99ca524e3e2af3d991cb  verification/experiments/stage1-protocol/unload_audit_driver.py
+-c92921cca19d845148deea3e1db5deeef4f226e3b0bf10b234701ff624fd5815  verification/experiments/stage1-protocol/unload_audits.py
++9f7b67dbb074a208618ad5e1631f96c1171892093fa9916b0bde787cd52131b5  verification/experiments/stage1-protocol/unload_audits.py
+ 81b12c9a303fe4293b00a85271950f6c7c40380847a2bb7a759f47f2d716d835  verification/experiments/stage1-protocol/unload_current_capture.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ bfe39b44a5bbcd38f44ec479443a7456c2c7d2cdf85b8678259f343f25865656  controller-core/Cargo.toml
+@@ -1082,7 +1082,7 @@
+ 2fafbfa1abdabf6bab24e0cb34e738c718bfc1c2ff1817e079fbf757dee30ca6  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/ParentSuccess.lean.in
+ 0ae766305b253556e247543c5555e2d52c5702535bca374aaa12edd1e9fc3b73  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/FunsExternal.lean.in
+ f2c08705c6aa17c04427671ce4c6e0ad2e10bc81465e809b0f51425b0a8bfd60  verification/experiments/stage1-protocol/unload-startup-source/proof-inputs/SandproofUnloadFirstObservation/TypesExternal.lean.in
+-656943f1609cb16fcc8ecda54ab1eff06559f90d4754ab9283c6f79501981613  verification/experiments/stage1-protocol/unload_parent_transaction.py
++321ef7b1c65d7a9d5688126f7b94c3955b4a53cbb5c438d66cf1998782d8c079  verification/experiments/stage1-protocol/unload_parent_transaction.py
+ 506d1b9f1a2b487bfe821ba8075fbf39a69f9f4a472195f177f828fb90b42090  SandboxModel/Foundations/Cloning.lean
+ ef3cfe1fd47e444a87e44fb9aac092954823bca5a19abedff69ddfdf1553b70a  SandboxModel/Lifecycle/Protocol/SourceLive/Core.lean
+ b5e9d71c71c45ace75616eb2948c9f8e6ad9997d6cb0362081d60dfb9740f3e5  SandboxModel/Lifecycle/Protocol/SourceLive/Guard.lean
+@@ -1736,3 +1736,8 @@
+ 40bdee3e79dac047611638519f579039bf706b5d3f64470638a9dd01a9116522  verification/experiments/stage1-protocol/unload-parent-link/continued-row-validation/probe.rs.in
+ e483be0115711e8f185f281c5874c5c1adbf630d0c531b42c0978ade7390c697  verification/experiments/stage1-protocol/unload-parent-link/continued-row-validation/row_input.py
+ da3b87e75a1c4a70992a385fdebea8b20735653e1321585129f34689250e8398  verification/experiments/stage1-protocol/unload-parent-link/continued-row-validation/test_inputs.py
++c10dcd71a1cce302dbea5d02f5680a01b3c5682c1ab520d322cd68bd616dd1b9  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/SavedOrderProof.lean.in
++7adeb795a35744c7a999dd8d76c01a7a0780bd816f3bbec4953bdc642ae7d4b7  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/SavedOrderWitness.lean.in
++14ca40854dc5fe135634804f927033bcf3f271f51d19a513e9ab15d3c522fa8d  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/check_order.py
++c95f4c1b33762748b61643d02d8cba87fb20fa34c5760b9b270713aeff1bfc85  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/generated-inputs.json
++053cd37f963365ef3d4ca789a91e30d9a8dd6d4d18cda607f7b882edc86f40bd  verification/experiments/stage1-protocol/unload-parent-link/continued-saved-order/test_order.py
+--- a/verification/v3-transaction-source-inputs.sha256
++++ b/verification/v3-transaction-source-inputs.sha256
+@@ -342,7 +342,7 @@
+ 0750324493f8f67e15ef16b22f40ec7b766f8713b07cb2ad0cd7e8d814fe757c  verification/experiments/stage1-protocol/protocol-record/standard-read/TypesExternal.lean.in
+ c57b890e1f5eee5827316279b76e4cf8d7f8f16b34c6f5bf01015eb6f993a472  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Funs.lean
+ c3d0a193cba91a5aa663cb257ce7902162f2f4128afe49f0fa3eddff674f6e2f  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Types.lean
+-7bd5539d84a0365d1f2fed4c3dfdf4201a8dffac70c2e472180c975a3250973f  verification/experiments/stage1-protocol/registered.py
++e39ea48498bca373cec3b18ea6453d10267fb35eba3c2840076721b7b8701a34  verification/experiments/stage1-protocol/registered.py
+ 178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1  verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in
+ b1f5519d7696c27e1b5779234d5bbfaefdd04a29471ab923f26291a19bebcc1d  verification/experiments/stage1-protocol/retention-lane/LaneModel.lean.in
+ 3f8771a4d4f4ac647bcc0c44ca6e30f2ea919f7f20e51fa4a12304480e055343  verification/experiments/stage1-protocol/retention-lane/LaneProofs.lean.in
+@@ -359,7 +359,7 @@
+ c58afadae676c43611cb3c2add28d3ab16689edf4fd8f39ae15c65b5dc196a9a  verification/experiments/stage1-protocol/standard-blob/external/TypesExternal.lean.in
+ 6981041caf19b6337b4f8d698f7c89fdc0a07001fc47d2f8d339d33809769a10  verification/experiments/stage1-protocol/terminal-binding/TerminalModel.lean.in
+ 4eab7a6b86efb3a29c0fb238123aa9076d831e6e7687191782f7ba62c38f2678  verification/experiments/stage1-protocol/terminal-binding/TerminalProofs.lean.in
+-c92921cca19d845148deea3e1db5deeef4f226e3b0bf10b234701ff624fd5815  verification/experiments/stage1-protocol/unload_audits.py
++9f7b67dbb074a208618ad5e1631f96c1171892093fa9916b0bde787cd52131b5  verification/experiments/stage1-protocol/unload_audits.py
+ 17c85107a0cd1cfc480053649eb76562b4bf559a81bf9708ad3ab0803193872f  verification/experiments/stage1-protocol/v3-transaction-source.py
+ 0495674b657f5564d45a5fffed0ba4cce3b436728e89681569050e5991a3508c  verification/foundations-environment.json
+ 5dc493724618578053b3a838c39153279ba80fcadd605d909e79040d04c8298b  verification/sqlite-inputs.sha256
