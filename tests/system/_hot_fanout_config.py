@@ -21,8 +21,10 @@ WHOLE_ROOT_DEFAULTS_REVISION = "stable-memcg-defaults-v3"
 WHOLE_ROOT_CAPTURE_DIAG_REVISION = "stable-memcg-capture-diag-v4"
 WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION = "stable-memcg-capture-diag-v5"
 WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION = "stable-memcg-capture-diag-v6"
+WHOLE_ROOT_B_ONLY_V7_REVISION = "stable-memcg-b-only-v7"
 WHOLE_ROOT_DEFAULTS_REVISIONS = (WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_CAPTURE_DIAG_REVISION,
-                                 WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION)
+                                 WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
+                                 WHOLE_ROOT_B_ONLY_V7_REVISION)
 WHOLE_ROOT_REVISIONS = ("stable-memcg-v1", "stable-memcg-boot-v2", *WHOLE_ROOT_DEFAULTS_REVISIONS)
 WHOLE_ROOT_SDK_DEFAULTS = dict(env_vars={}, user="ubuntu", workdir="/home/ubuntu", argv=[])
 

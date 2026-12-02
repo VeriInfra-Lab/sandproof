@@ -51,6 +51,10 @@ const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION: &str = "stable-memcg-capture-di
 const MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_ROOTFS_SHA256: &str =
     "d562cfeb400cf3dc7161ca604a7cf4568de0cf0a9fbc7c363d15d4f9cf40f9c1";
 
+const MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION: &str = "stable-memcg-b-only-v7";
+const MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256: &str =
+    "c9605880ff1734725da2342b8ed6daea7c0dfbc10ffcfb0ca030b753965dfb11";
+
 fn is_whole_root_revision(revision: &str) -> bool {
     matches!(
         revision,
@@ -60,11 +64,13 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+            | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
     )
 }
 
 fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
+        MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION => Some(MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256),
         MEMCG_STABLE_REVISION => Some(MEMCG_STABLE_ROOTFS_SHA256),
         MEMCG_PREPARE_OBSERVE_REVISION => Some(MEMCG_PREPARE_OBSERVE_ROOTFS_SHA256),
         MEMCG_RESTORE_DETAIL_REVISION => Some(MEMCG_RESTORE_DETAIL_ROOTFS_SHA256),
@@ -180,6 +186,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+            | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
         startup.user == "ubuntu"
             && startup.workdir == "/home/ubuntu"
@@ -974,6 +981,23 @@ mod hot_fanout_tests {
             .clone_from(&changed.rootfs.sha256);
         assert!(
             approved_hot_template(Some(&fixed_pin(&diag_v5_wrong)), Some(&diag_v5_wrong)).is_err()
+        );
+        let mut v7 = changed.clone();
+        v7.revision = MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_err());
+        v7.rootfs.sha256 = MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_ok());
+        let mut v6_with_v7_assets = changed.clone();
+        v6_with_v7_assets
+            .rootfs
+            .sha256
+            .clone_from(&v7.rootfs.sha256);
+        assert!(
+            approved_hot_template(
+                Some(&fixed_pin(&v6_with_v7_assets)),
+                Some(&v6_with_v7_assets)
+            )
+            .is_err()
         );
         changed.startup = None;
         assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());

@@ -275,7 +275,8 @@ fn permits_historical_restore_detail(
             )
         }
         "wholecheckpoint-stable-memcg-capture-diag-v5"
-        | "wholecheckpoint-stable-memcg-capture-diag-v6" => {
+        | "wholecheckpoint-stable-memcg-capture-diag-v6"
+        | "wholecheckpoint-stable-memcg-b-only-v7" => {
             claim_scope == sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
         }
         _ => false,
@@ -573,10 +574,15 @@ mod tests {
     fn fork_restore_diagnostics_require_the_exact_whole_root_reader() {
         let v5 = "wholecheckpoint-stable-memcg-capture-diag-v5";
         let v6 = "wholecheckpoint-stable-memcg-capture-diag-v6";
+        let v7 = "wholecheckpoint-stable-memcg-b-only-v7";
         let v4 = "wholecheckpoint-stable-memcg-capture-diag-v4";
         let scope = sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
         assert!(permits_historical_restore_detail(v5, v5, scope, true));
         assert!(permits_historical_restore_detail(v6, v6, scope, true));
+        assert!(permits_historical_restore_detail(v7, v7, scope, true));
+        assert!(!permits_historical_restore_detail(v6, v7, scope, true));
+        assert!(!permits_historical_restore_detail(v7, v6, scope, true));
+        assert!(!permits_historical_restore_detail(v7, v7, scope, false));
         assert!(!permits_historical_restore_detail(v6, v5, scope, true));
         assert!(!permits_historical_restore_detail(v5, v6, scope, true));
         assert!(!permits_historical_restore_detail(v6, v6, scope, false));
