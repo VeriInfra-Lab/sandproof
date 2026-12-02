@@ -8,6 +8,10 @@
 失败终态复制原 SQLite 计划全文。同键原文经完整比较后读回失败，旧摘要行继续围住原键及存档。
 该工程切片未抽取 SQLite、文件系统、失败退额及旧行迁移，材料条件模型保持原范围。
 
+在 `dcc2d979`（树 `655391d9`）按原入口核对了两项下游。生产 JSON 两个提供方的四份生成文件与原登记逐字节一致。原入口复核了 10 份物理文件及 30 项审计，ning 回执 `pr1197-consumer-json-exact.1bG1wwR5`，SHA-256 为 `ca549c8a78f6233e7a3e98007e46db861fd01fe9b3e93d6e3bc315d29dbe2b80`。
+
+StandardRecord 的两条读路径从当前 Rust 重新抽取并核对六个外部调用。11 份 Lean 文件经内核和登记服务检查，9 项审计通过。原作业 `pr1197-consumer-standard-read.DudWEQqo`，结果 SHA-256 为 `6a277731d00715dbb99503cb96faa43d2589ed41421bdbcae62166222c7e780c`。源文件多一个字节时原准入拒绝，恢复原字节后通过。下游清单之前仍引用 `3bb50958d` 的捕获登记，此次按上述实际重抽结果更新相应条目。Stage1 注册仍在基线已有的 access-identity 协议来源差异处停止。SQLite commit、BLOB 及完整 Stage1 单独跟踪。
+
 #1197 的来源比对绑定宿主候选 `05805cd23fc8faf07362b75a829aa887bb267a3c`、
 树 `73d93d39f9466902fa62a3dbed69d909468dc2cb` 和官方基线 `d18303a1`。
 固定工具实际重抽 StandardRecord、首次 Unload 分类器和公开 journal。
