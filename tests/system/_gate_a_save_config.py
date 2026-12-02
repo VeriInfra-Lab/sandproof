@@ -21,7 +21,13 @@ def value_or_error(condition, message):
         raise ValueError(message)
 
 
-def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None, gate_c=False):
+def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None, gate_c=False, branch_restore=False):
+    if branch_restore:
+        value_or_error(gate_b and not (cold_fork or live_restore or gate_c)
+                       and revision != WHOLE_ROOT_GATE_C_REVISION
+                       and (revision is None or revision in WHOLE_ROOT_REVISIONS),
+                       'branch Restore requires a separate Gate B whole-root deployment')
+        return
     if gate_c:
         value_or_error(not (gate_b or cold_fork or live_restore)
                        and revision in (None, WHOLE_ROOT_GATE_C_REVISION),

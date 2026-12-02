@@ -262,7 +262,13 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --case "
 ```
 
 成功的 Restore 核对同一逻辑目标、新执行代、原 C 宿主退役回执、旧 SDK 凭据拒绝以及
-新执行从 B/12 到 13。Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读互不影响，
+新执行从 B/12 到 13。`--case branch-restore` 从同一 B 派生两支，在其中一支写入独有标记并保存。
+该分支推进到 20 后，恢复它自己的检查点；同一分支身份应以新执行代从 12 走到 13。原 SDK 连接
+上的兄弟进程和父进程各自再走一步，关闭两支后检查点仍可查询。此场景使用两个可保留的检查点，
+检查点执行额度至少能容纳两条派生分支和一个恢复候选。由原宿主监督者从零建立试次时，
+为 `gate_a_inputs.py` 和 `training_checkpoint_gate_a.py` 同时选择 `--gate-b --gate-b-branch-restore`，
+并沿用固定整根输入。分支内实际安装的 tree 与 dpkg 记录也须随回滚消失，父机则保留 tree。实际回读写入 `gate-b-branch-restore/branch-restore-result.json`。
+Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读互不影响，
 原 C 继续到 21。逐路用固定 SDK 的 `kill` 关闭原分支，检查路由 404、旧数据凭据 401、
 兄弟仍可访问及原 Redis 执行额度归零。
 读回复后以原键复查；原样重放保持原结果，同键修改须返回 409。

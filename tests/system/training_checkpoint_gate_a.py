@@ -43,6 +43,7 @@ class GateARuntime(UnloadRuntime):
         args, root = self.args, self.root
         matrix = getattr(args, 'whole_root_matrix_configure', None)
         gate_c = bool(getattr(args, 'gate_c', None))
+        branch_restore = getattr(args, 'gate_b_branch_restore', False)
         if matrix is not None:
             from _retained_fork_acceptance import REVISIONS
         native, catalog = self.inputs['native'], self.inputs['catalog']
@@ -56,7 +57,7 @@ class GateARuntime(UnloadRuntime):
             need(receipt['binding']['revision'] == REVISION, 'exact fault-only whole-root registration required')
         validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork,
                                 live_restore=args.gate_b_live_restore, revision=receipt['binding']['revision'],
-                                gate_c=gate_c)
+                                gate_c=gate_c, branch_restore=branch_restore)
         verify_assets(receipt, tools, projected_root=root.parents[2] / 'donor',
                       gate_b=args.gate_b, gate_c=gate_c)
         scope, save_bytes, store_bytes = checkpoint_geometry(receipt)
@@ -91,9 +92,9 @@ class GateARuntime(UnloadRuntime):
              and shape['memory_mib'] == 2048 and shape['disk_bytes'] == 10 * 1024**3,
              'one approved, non-faulting 2 GiB/10 GiB template required')
         # Two public parents and three managed carriers can retain distinct histories.
-        count = 5 if matrix is not None else (2 if args.cold_fork or args.gate_b_live_restore or gate_c else 1)
+        count = 5 if matrix is not None else (2 if args.cold_fork or args.gate_b_live_restore or branch_restore or gate_c else 1)
         cold = ({field: self.inputs[field] for field in ('startup_timeout_ms', 'timeout_ms', 'max_lifetime_ms')}
-                if args.cold_fork or gate_c else None)
+                if args.cold_fork or branch_restore or gate_c else None)
         slots = 2 if args.gate_b else 1
         execution_limit = 4 if matrix is not None or fault_directory is not None else (3 if args.gate_b or gate_c else 1)
         need(native['bounded_host']['maintenance']['max_host_slots'] == native['max_active_global']
@@ -131,6 +132,11 @@ class GateARuntime(UnloadRuntime):
             checkpoint_restore=args.gate_b_live_restore,
             checkpoint_tools=tools if matrix is None and scope == WHOLE_ROOT_SCOPE else None,
             checkpoint_matrix=matrix)
+        if branch_restore:
+            # The cold-fork setup installed the original host preparation role.
+            # Opt the same fresh center into Restore before either role starts.
+            self.services.center_config['checkpoint_save']['allow_restore'] = True
+            self.services.seal_fresh_center_config()
         if gate_c:
             need(matrix is None, 'Gate C requires its own new isolated deployment')
             center = self.services.center_config
@@ -253,6 +259,13 @@ def adoption(conn, root, key, request, checkpoint, profile, *, export_plan=False
     intent = json.loads(bytes(plan['accepted_request']))
     source = plan['source']
     execution = request['action']['expected']['execution']
+    target = execution['target']
+    if target == {'kind': 'original', 'session': execution['session']}:
+        material_target = {'kind': 'root'}
+    else:
+        need(target.keys() == {'kind', 'branch'} and target['kind'] == 'branch',
+             'Save expected an original session or an exact branch')
+        material_target = {'kind': 'branch', 'sandbox': path_id(target['branch'])}
     need(plan['operation'] == intent['operation'] == key and intent['request'] == request
          and plan['checkpoint'] == intent['checkpoint'] == checkpoint['checkpoint']
          and plan['scope'] == intent['scope'] == profile['scope']
@@ -260,7 +273,7 @@ def adoption(conn, root, key, request, checkpoint, profile, *, export_plan=False
          and intent['storage_bytes'] == profile['storage_bytes']
          and plan['template'] == profile['template'] and plan['tool'] == profile['tool']
          and source['node'] == intent['node']
-         and source['target'] == {'kind': 'root'} and source['capture'] == key['sequence']
+         and source['target'] == material_target and source['capture'] == key['sequence']
          and source['writer'] == plan['checkpoint'] and plan['logical_parent'] is None
          and all(source[name] == execution[name] for name in ('session', 'incarnation', 'generation'))
          and plan['physical_parents'] == [],
@@ -486,6 +499,20 @@ def exercise(runtime, deadline, report):
         from training_checkpoint_gate_c import exercise_gate_c
         report['phase'] = 'whole-machine-' + gate_c
         report['gate_c'] = exercise_gate_c(runtime, saved, gate_c, deadline, same_vmm_probes)
+    if getattr(runtime.args, 'gate_b_branch_restore', False):
+        from training_checkpoint_gate_b import exercise_branch_restore
+        from training_checkpoint_whole_root import prepare_c
+        report['phase'] = 'branch-restore'
+        output = runtime.root / 'gate-b-branch-restore'
+        output.mkdir(mode=0o700)
+        c = prepare_c(source_sdk, runtime.whole_root_packages, workload, root_b)
+        write_once(output / 'original-parent-c.json', c)
+        profile = dict(source=physical['source'], material_root=runtime.scope_profile['root'],
+                       material_policy=dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes']))
+        facts = exercise_branch_restore(profile, client, source_sdk, routes, store, workload, checkpoint,
+                                        adopted, c['worker'], output, packages=runtime.whole_root_packages)
+        write_once(output / 'branch-restore-result.json', facts)
+        report['branch_restore'] = dict(complete=True, evidence='gate-b-branch-restore/branch-restore-result.json')
     if runtime.args.gate_b_live_restore:
         from training_checkpoint_gate_b import restore_saved_session
         report['phase'] = 'session-restore'
@@ -547,6 +574,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
     parser.add_argument('--gate-c', choices=('idle', 'retain-both', 'revoke-one'))
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
+    parser.add_argument('--gate-b-branch-restore', action='store_true', help='Save and Restore a published branch beside its sibling')
     parser.add_argument('--gate-b-live-restore', action='store_true', help='Restore the same saved B over the live C')
     parser.add_argument('--gate-b-prepare-failure-directory', type=Path,
                         help='original producer barrier and 770 receipts for a definitive failed preparation')
@@ -570,8 +598,10 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     need(not any(package_inputs) or (args.gate_b or args.gate_c) and all(package_inputs),
          'whole-root package flags form one complete input set')
     validate_gate_selection(gate_b=args.gate_b, cold_fork=args.cold_fork, live_restore=args.gate_b_live_restore,
-                            gate_c=bool(args.gate_c))
+                            gate_c=bool(args.gate_c), branch_restore=args.gate_b_branch_restore)
     need(not args.gate_c or matrix_configure is None, 'Gate C is independent of the B matrix')
+    need(not args.gate_b_branch_restore or (all(package_inputs) and matrix_configure is None),
+         'branch Restore requires its original whole-root package inputs and a single protected deployment')
     fault = (args.whole_root_fork_fault_directory, args.whole_root_fork_fault_seal,
              args.whole_root_fork_fault_seal_sha256)
     need(not any(fault) or all(fault) and args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None,
@@ -591,6 +621,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     root = private_path(args.run_root, directory=True)
     scenario = ('whole-root-fork-partial-start' if all(fault) else
                 'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
+                'branch-restore' if args.gate_b_branch_restore else
                 'session-restore' if args.gate_b_live_restore else 'cold-fork' if args.gate_b else None)
     report = dict(kind=f'production-gate-b-{scenario}' if scenario else 'production-gate-a-save',
                   scope=f'same-deployment-{scenario}' if scenario else 'isolated-single-save', sdk_commit=SDK_COMMIT,

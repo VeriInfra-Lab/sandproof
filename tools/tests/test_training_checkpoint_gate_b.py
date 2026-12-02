@@ -258,6 +258,15 @@ class GateBTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exactly one'):
             validate_gate_selection(gate_b=True, cold_fork=True, live_restore=True)
 
+    def test_branch_restore_selects_one_whole_root_deployment(self):
+        opts = dict(gate_b=True, cold_fork=False, live_restore=False, branch_restore=True,
+                    revision='stable-memcg-v1')
+        validate_gate_selection(**opts)
+        for other in (dict(live_restore=True), dict(cold_fork=True), dict(gate_c=True), dict(gate_b=False),
+                      dict(revision='memcg-stable-v1')):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, 'branch Restore'):
+                validate_gate_selection(**dict(opts, **other))
+
     def test_original_restore_route_must_match_redis_preparation_and_native_carrier(self):
         key = dict(deployment='d', owner='1', window=1, sequence=3)
         node = dict(deployment_id='d', node_id='runtime')

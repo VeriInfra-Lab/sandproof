@@ -64,9 +64,9 @@ def retained_artifact_length(artifact):
         return info.st_size
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False, branch_restore=False):
     validate_gate_selection(gate_b=gate_b, cold_fork=cold_fork, live_restore=live_restore,
-                            revision=donor['binding']['revision'], gate_c=gate_c)
+                            revision=donor['binding']['revision'], gate_c=gate_c, branch_restore=branch_restore)
     if fork_fault:
         from training_checkpoint_fork_fault_config import REVISION
         need(gate_b and cold_fork and matrix_peer is None and donor['binding']['revision'] == REVISION,
@@ -135,7 +135,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
     for field in ('firecracker', 'jailer'):
         trusted_path(Path(native[field]))
     catalog['templates'] = bindings
-    retained = 5 if matrix_peer is not None else (2 if cold_fork or live_restore or gate_c else 1)
+    retained = 5 if matrix_peer is not None else (2 if cold_fork or live_restore or branch_restore or gate_c else 1)
     native = complete_runtime(native, slots=slots, inbox_sessions=retained)
     native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
     captures = [instantiate_copy_limits(capture, native, catalog)
@@ -202,6 +202,7 @@ def main():
         parser.add_argument('--'+field, type=int, required=True)
     parser.add_argument('--cold-fork', action='store_true', help='budget two retained sessions on one physical slot')
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
+    parser.add_argument('--gate-b-branch-restore', action='store_true', help='budget two branches and one Restore candidate')
     parser.add_argument('--gate-b-live-restore', action='store_true', help='use the registered MEMCG SDK Restore donor')
     parser.add_argument('--gate-c', action='store_true', help='budget original whole-machine Gate C')
     parser.add_argument('--matrix-peer', type=Path, help='independently reviewed projected B-only v7 binding')
@@ -228,7 +229,7 @@ def main():
     receipt = read_original(a.hot_receipt, a.hot_receipt_sha256)
     with admission:
         validate_gate_selection(gate_b=a.gate_b, cold_fork=a.cold_fork, live_restore=a.gate_b_live_restore,
-                                revision=receipt['binding']['revision'], gate_c=a.gate_c)
+                                revision=receipt['binding']['revision'], gate_c=a.gate_c, branch_restore=a.gate_b_branch_restore)
         storage = deployment_directory(a.storage_parent)
         verify_assets(receipt, read_original(a.tools_manifest, receipt['tool_sha256']),
                       projected_root=storage.parent / 'donor', gate_b=a.gate_b, gate_c=a.gate_c)
@@ -237,7 +238,7 @@ def main():
                          check_material(a.redis_material, protected=True),
                          (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork,
                          gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer, fork_fault=all(fault),
-                         gate_c=a.gate_c)
+                         gate_c=a.gate_c, branch_restore=a.gate_b_branch_restore)
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

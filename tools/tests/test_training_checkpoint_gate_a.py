@@ -182,11 +182,18 @@ class GateATests(unittest.TestCase):
             validate_profile(whole_profile)
 
     def test_publication_requires_exact_adopted_sql_original_and_sealed_files(self):
+        self.check_publication_target({'kind': 'original', 'session': 'session'}, {'kind': 'root'})
+
+    def test_branch_publication_requires_the_adopted_branch(self):
+        self.check_publication_target({'kind': 'branch', 'branch': 'branch-a'},
+                                      {'kind': 'branch', 'sandbox': 'branch-a'})
+
+    def check_publication_target(self, target, material_target):
         with TemporaryDirectory() as temp, sqlite3.connect(':memory:') as conn:
             root = Path(temp)
             approved = dict(profile(root), template=[1] * 32, tool=[2] * 32)
             key = dict(deployment='deployment', owner='1', window=1, sequence=2)
-            execution = dict(session='session', incarnation=3, generation=1)
+            execution = dict(session='session', incarnation=3, generation=1, target=target)
             request = dict(action=dict(expected=dict(execution=execution)))
             checkpoint = dict(checkpoint='B', template_revision='training-b')
             node = dict(deployment_id='deployment', node_id='runtime')
@@ -199,8 +206,7 @@ class GateATests(unittest.TestCase):
                 files.append(dict(name=name, kind=kind, bytes=len(data),
                                   sha256=list(hashlib.sha256(data).digest())))
             plan = dict(operation=key, accepted_request=list(json.dumps(intent).encode()),
-                        checkpoint='B', source=dict(node=node, capture=2, writer='B',
-                        target={'kind': 'root'}, **execution), template=approved['template'],
+                        checkpoint='B', source=dict(execution, node=node, capture=2, writer='B', target=material_target), template=approved['template'],
                         tool=approved['tool'], scope=approved['scope'],
                         template_revision='training-b', logical_parent=None, physical_parents=[], files=files)
             raw = json.dumps(plan).encode()
@@ -234,6 +240,11 @@ class GateATests(unittest.TestCase):
             with patch.object(gate, 'checked_file', side_effect=[dict(observations[0], inode=0)]):
                 with self.assertRaisesRegex(ValueError, 'original sealed manifest'):
                     gate.adoption(conn, root, key, request, checkpoint, approved)
+            wrong_plan = dict(plan, source=dict(plan['source'], target={'kind': 'branch', 'sandbox': 'branch-other'}))
+            wrong_raw = json.dumps(wrong_plan).encode()
+            conn.execute('UPDATE host_checkpoint_material SET plan=?,digest=?', (wrong_raw, hashlib.sha256(wrong_raw).digest()))
+            with self.assertRaisesRegex(ValueError, 'original Save and source'):
+                gate.adoption(conn, root, key, request, checkpoint, approved)
             conn.execute('UPDATE host_checkpoint_material SET phase=1')
             with self.assertRaisesRegex(ValueError, 'durably adopted'):
                 gate.adoption(conn, root, key, request, checkpoint, approved)
