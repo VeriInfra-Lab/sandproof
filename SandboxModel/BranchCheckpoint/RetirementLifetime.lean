@@ -47,14 +47,14 @@ private theorem held_iff (refs : References) :
 theorem step_preserves_safety {before after : Host}
     (safe : before.safe) (step : Step before after) : after.safe := by
   cases step with
-  | acquire s refs openCutoff =>
+  | acquire refs openCutoff =>
     intro removed
     have impossible := (safe removed).1
     simp [openCutoff] at impossible
-  | drain s refs reader child writer =>
+  | drain refs reader child writer =>
     intro removed
     obtain ⟨closed, clear⟩ := safe removed
-    obtain ⟨noReader, noChild, noWriter⟩ := (held_iff s.refs).mp clear
+    obtain ⟨noReader, noChild, noWriter⟩ := (held_iff before.refs).mp clear
     refine ⟨closed, (held_iff refs).mpr ⟨?_, ?_, ?_⟩⟩
     · cases h : refs.reader with
       | false => rfl
@@ -65,14 +65,14 @@ theorem step_preserves_safety {before after : Host}
     · cases h : refs.writer with
       | false => rfl
       | true => simp [h, noWriter] at writer
-  | publishChild s reserved =>
+  | publishChild reserved =>
     intro removed
-    have noWriter := ((held_iff s.refs).mp (safe removed).2).2.2
+    have noWriter := ((held_iff before.refs).mp (safe removed).2).2.2
     simp [noWriter] at reserved
-  | close s =>
+  | close =>
     intro removed
     exact ⟨rfl, (safe removed).2⟩
-  | remove s closed clear =>
+  | remove closed clear =>
     intro _
     exact ⟨closed, clear⟩
 
@@ -80,15 +80,20 @@ inductive Trace : Host → Host → Prop where
   | refl (s : Host) : Trace s s
   | next {start before after : Host} : Trace start before → Step before after → Trace start after
 
+private theorem trace_preserves_safety {start endState : Host}
+    (run : Trace start endState) (safe : start.safe) : endState.safe := by
+  induction run with
+  | refl => exact safe
+  | next _ step ih => exact step_preserves_safety ih step
+
 theorem no_removal_with_any_reference {start endState : Host}
     (initial : start.removed = false) (run : Trace start endState)
     (removed : endState.removed = true) :
     endState.refs.reader = false ∧ endState.refs.child = false ∧ endState.refs.writer = false := by
-  have safe : endState.safe := by
-    induction run with
-    | refl s => intro contradiction; simp [initial] at contradiction
-    | next _ step ih => exact step_preserves_safety ih step
-  exact (held_iff endState.refs).mp (safe removed).2
+  have initialSafe : start.safe := by
+    intro impossible
+    simp [initial] at impossible
+  exact (held_iff endState.refs).mp (trace_preserves_safety run initialSafe removed).2
 
 /-- The receipt is checked against the original authenticated host, full permit,
 adopted byte count, and the digest already installed by an earlier replay. -/
@@ -100,6 +105,10 @@ structure ReceiptChecks where
 
 def ReceiptChecks.exact (checks : ReceiptChecks) : Bool :=
   checks.host && checks.permit && checks.bytes && checks.replayDigest
+
+private def exactReceipt : Option ReceiptChecks → Bool
+  | some checks => checks.exact
+  | none => false
 
 inductive CommitResult where
   | confirmed
@@ -115,18 +124,18 @@ Redis write had already landed before a lost response. -/
 def promisesRelease (outstanding : Bool) (receipt : Option ReceiptChecks)
     (result : CommitResult) : Bool :=
   CenterPublication.storageReleased outstanding
-    (receipt.isSomeAnd ReceiptChecks.exact) result.confirmedView
+    (exactReceipt receipt) result.confirmedView
 
 theorem release_requires_matching_receipt {outstanding : Bool} {receipt : Option ReceiptChecks}
     {result : CommitResult} (released : promisesRelease outstanding receipt result = true) :
     ∃ checks, receipt = some checks ∧ checks.host = true ∧ checks.permit = true ∧
       checks.bytes = true ∧ checks.replayDigest = true := by
-  have exactReceipt := (CenterPublication.retirement_release_requires_exact_confirmed_receipt
+  have matched := (CenterPublication.retirement_release_requires_exact_confirmed_receipt
     released).2.1
   cases receipt with
-  | none => simp [Option.isSomeAnd] at exactReceipt
+  | none => simp [exactReceipt] at matched
   | some checks =>
-    exact ⟨checks, rfl, by simpa [Option.isSomeAnd, ReceiptChecks.exact, Bool.and_eq_true, and_assoc] using exactReceipt⟩
+    exact ⟨checks, rfl, by simpa [exactReceipt, ReceiptChecks.exact, Bool.and_eq_true, and_assoc] using matched⟩
 
 theorem unknown_does_not_promise (outstanding : Bool) (receipt : Option ReceiptChecks)
     (landed : Bool) : promisesRelease outstanding receipt (.unknown landed) = false := by
@@ -155,10 +164,10 @@ theorem drain_remove_confirm_is_reachable :
     Step.remove ⟨true, clear, false⟩ rfl rfl
   exact Trace.next (Trace.next (Trace.next (Trace.refl live) closed) drained) removed
 
-#audit_controller_proof no_removal_with_any_reference
-#audit_controller_proof release_requires_matching_receipt
-#audit_controller_proof unknown_does_not_promise
-#audit_controller_proof delete_and_remove_is_a_counterexample
-#audit_controller_proof drain_remove_confirm_is_reachable
+#audit_controller_proof SandboxModel.BranchCheckpoint.RetirementLifetime.no_removal_with_any_reference
+#audit_controller_proof SandboxModel.BranchCheckpoint.RetirementLifetime.release_requires_matching_receipt
+#audit_controller_proof SandboxModel.BranchCheckpoint.RetirementLifetime.unknown_does_not_promise
+#audit_controller_proof SandboxModel.BranchCheckpoint.RetirementLifetime.delete_and_remove_is_a_counterexample
+#audit_controller_proof SandboxModel.BranchCheckpoint.RetirementLifetime.drain_remove_confirm_is_reachable
 
 end SandboxModel.BranchCheckpoint.RetirementLifetime
