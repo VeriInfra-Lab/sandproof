@@ -27,7 +27,7 @@ for v in correct wrong; do
     if [[ "$v" == wrong ]]; then
         view=BranchObservationWrong
         before=$(sha256sum "$dir/$guard")
-        sed -i 's/same_kind \&\& same_parent \&\& same_port/same_kind \&\& same_port/;s/    same_parent: bool,/    _same_parent: bool,/' "$dir/$guard"
+        sed -i 's/same_kind \&\& same_parent \&\& same_port/same_kind \&\& same_port/;s/same_kind, same_parent, same_port/same_kind, _same_parent, same_port/' "$dir/$guard"
         [[ $(sha256sum "$dir/$guard") != "$before" ]]
     fi
     (

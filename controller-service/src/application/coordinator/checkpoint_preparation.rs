@@ -70,11 +70,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// inconclusive or failed I/O.
     pub fn drive_checkpoint_preparation<B>(
         &self,
-        request: CheckpointPreparationRequest<'_>,
+        request: &CheckpointPreparationRequest<'_>,
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
         guest: impl FnOnce(&B, u64, CheckpointPreparationIo<'_>) -> PreparationObservation,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
-        let CheckpointPreparationRequest {
+        let &CheckpointPreparationRequest {
             context,
             root,
             original,

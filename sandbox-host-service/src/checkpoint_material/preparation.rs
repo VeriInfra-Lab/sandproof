@@ -87,7 +87,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         let permit = self.work_permit(job.action == CheckpointPreparationAction::Read)?;
         self.execute_blocking(permit, move |app| {
             app.drive_checkpoint_preparation(
-                CheckpointPreparationRequest {
+                &CheckpointPreparationRequest {
                     context: &job.context,
                     root: &job.root,
                     original: &job.original,

@@ -138,7 +138,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         };
         exchange_restore_control(
             &mut inner,
-            plan,
+            &plan,
             prior,
             &mut ingress,
             &driver,
@@ -166,7 +166,7 @@ struct RestoreControlPlan<'a> {
 
 fn exchange_restore_control<H: ControllerHost, B, T>(
     inner: &mut Inner<H>,
-    plan: RestoreControlPlan<'_>,
+    plan: &RestoreControlPlan<'_>,
     prior: CheckpointPreparationStatus,
     ingress: &mut Option<CheckpointRestoreIngress<B>>,
     driver: &B,
@@ -209,7 +209,7 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
         {
             fence = close_restore_ingress(
                 inner,
-                &plan,
+                plan,
                 driver,
                 (&reader_profiles, check_material, admit),
                 &recheck,

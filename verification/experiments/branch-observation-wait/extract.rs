@@ -3,7 +3,7 @@
 mod observation_guard;
 
 pub fn route_matches(request: bool, center: bool, kind: bool, parent: bool, port: bool) -> bool {
-    observation_guard::metadata_matches(request, center, kind, parent, port)
+    observation_guard::metadata_matches((request, center, kind, parent, port))
 }
 
 #[cfg(test)]
