@@ -410,9 +410,7 @@ pub(super) fn freeze_unload(
     let snapshot = ledger
         .observe_branch_snapshot(&intent, source_incarnation)
         .map_err(map_error)?;
-    if !snapshot.members().is_empty() {
-        ledger.freeze(snapshot).map_err(map_error)?;
-    }
+    ledger.freeze(snapshot).map_err(map_error)?;
     Ok((next, intent))
 }
 

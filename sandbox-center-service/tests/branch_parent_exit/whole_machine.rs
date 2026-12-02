@@ -757,4 +757,5 @@ fn revised_host_partition_confirms_same_appended_close_before_or_after_publicati
     }
 }
 
+#[path = "whole_machine/product.rs"]
 mod product;

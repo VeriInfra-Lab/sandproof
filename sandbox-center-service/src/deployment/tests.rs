@@ -652,6 +652,71 @@ fn whole_root_deployment_requires_worker_evidence_and_the_fixed_memcg_template()
 }
 
 #[test]
+fn frozen_branch_lifecycle_requires_the_dedicated_whole_root_revision() {
+    use sandproof_protocol::checkpoint::host::WholeRootSaveMaterial;
+    use sandproof_protocol::lifecycle::ContentDigest;
+
+    let fixture = Fixture::new();
+    for (revision, admitted) in [
+        ("stable-memcg-gate-c-v1", true),
+        ("stable-memcg-b-only-v7", false),
+    ] {
+        let mut config = fixture.with_checkpoint_save();
+        let mut binding: TemplateBinding =
+            serde_json::from_value(config["templates"]["templates"][0].clone()).unwrap();
+        binding.template_id = "wholecheckpoint".into();
+        binding.revision = revision.into();
+        binding.kernel.sha256 =
+            "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e".into();
+        binding.kernel.size_bytes = 45_435_440;
+        let template = binding.canonical_digest().unwrap();
+        let registered_revision = format!("wholecheckpoint-{revision}");
+        config["templates"]["templates"] = json!([binding]);
+        config["templates"]["aliases"] = json!({"default":"wholecheckpoint"});
+        config["template_registrations"] =
+            json!([{"template_id":"wholecheckpoint","revision":registered_revision}]);
+        config["branching"] = json!({
+            "limits":{"max_batches":4,"max_branches_per_vm":2,"first_port":31000},
+            "template_revisions":[registered_revision]
+        });
+        let digest = |byte| ContentDigest::from_sha256([byte; 32]);
+        let save = &mut config["checkpoint_save"];
+        save["revision"] = json!(registered_revision);
+        save["scope"] = json!(WHOLE_ROOT_SCOPE);
+        save["isolated_validation"]["descriptor_digest"] = json!(template);
+        save["whole_root_material"] = json!(WholeRootSaveMaterial {
+            template: ContentDigest::from_sha256(template),
+            base: digest(0x22),
+            tool: digest(3),
+            writer_runtime: digest(4),
+            mount_rules: digest(5),
+            capture_policy: digest(6),
+        });
+        save["historical_fork"] = json!({"trust_domain":"test-cold", "cold_create":{
+            "template_revision":registered_revision, "template_digest":template,
+            "resources":{"instances":1,"cpu":1,"memory_bytes":129*1024*1024,"disk_bytes":1024*1024*1024},
+            "options":[], "startup_timeout_ms":1000,"timeout_ms":1000,"max_lifetime_ms":2000
+        }});
+
+        assert!(
+            fixture
+                .load(&config)
+                .unwrap()
+                .whole_machine_branch_lifecycle
+                .is_none()
+        );
+        config["whole_machine_branch_lifecycle"] = json!(true);
+        let result = fixture.load(&config);
+        if admitted {
+            let grant = result.unwrap().whole_machine_branch_lifecycle.unwrap();
+            assert_eq!(grant.descriptor_digest.as_bytes(), &template);
+        } else {
+            assert!(matches!(result, Err(AssemblyError::InvalidConfiguration)));
+        }
+    }
+}
+
+#[test]
 fn nodes_require_exact_deployment_original_template_digest_and_tls_role_pins() {
     let fixture = Fixture::new();
     let mut foreign = fixture.config.clone();

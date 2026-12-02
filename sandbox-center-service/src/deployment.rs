@@ -453,7 +453,11 @@ impl CenterAssemblyInputs {
         validate_checkpoint_isolation(&file)?;
         let whole_machine_branch_lifecycle = if file.whole_machine_branch_lifecycle {
             let saved = file.checkpoint_save.as_ref().ok_or_else(invalid)?;
-            if saved.historical_fork.is_none() || file.branching.is_none() {
+            if saved.revision.as_str() != "wholecheckpoint-stable-memcg-gate-c-v1"
+                || saved.scope.as_str() != WHOLE_ROOT_SCOPE
+                || saved.historical_fork.is_none()
+                || file.branching.is_none()
+            {
                 return Err(invalid());
             }
             Some(saved.isolated_validation.clone())
