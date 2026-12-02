@@ -1,5 +1,8 @@
 """Gate C uses explicit mode selection and rejects the B-only donor."""
+import hashlib
 import json
+import sqlite3
+import tempfile
 from pathlib import Path
 import sys
 import time
@@ -14,6 +17,7 @@ from _gate_a_save_config import validate_gate_selection
 from _hot_fanout_config import WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_GATE_C_REVISION
 from lifecycle_unload_scenario import PublicUnloadScenario
 import training_checkpoint_gate_c as gate_c
+import training_checkpoint_gate_c_verify as gate_c_verify
 
 
 class WholeRootGateCSelectionTests(unittest.TestCase):
@@ -70,3 +74,64 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
         self.assertEqual(client.current_acceptance["accepted_version"], 5)
         self.assertEqual(client.current_acceptance["key"], view["operation"])
         self.assertEqual(client.sequence, 5)
+
+    def test_idle_archive_requires_new_b_and_original_finished_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            material, reader_binding = b"sealed new volume", b"original reader binding"
+            child_rows = [dict(bytes=len(material), sha256=list(hashlib.sha256(material).digest()))]
+            plan = json.dumps(dict(files=child_rows))
+            manifest = hashlib.sha256(plan.encode()).hexdigest()
+            execution = dict(session="sandbox-1", incarnation=2)
+            unload, resume, save, fork = (dict(sequence=seq) for seq in range(1, 5))
+            worker = dict(pid=7, start_ticks=42, counter=21, offset=21, file="twenty", nonce="c"*64)
+            reader = dict(completed=1, reader_binding_sha256=hashlib.sha256(reader_binding).hexdigest())
+            checkpoint = "new-b"
+            branch = "new-member"
+            save_request = dict(action=dict(expected=dict(execution=execution)))
+            fork_request = dict(action=dict(kind="fork", count=1, source=dict(kind="checkpoint",
+                                                                              checkpoint=checkpoint)))
+            recovery = dict(unload=dict(key=unload), resume=dict(key=resume, session=execution["session"]),
+                            unloaded_branch_operations=0, parent=dict(after=worker, defaults={}, system={},
+                                                                       home="home"))
+            recovery["new_branch"] = dict(
+                save=save, fork=fork, manifest=manifest, checkpoint=checkpoint, execution=execution,
+                reader=reader, closed=True, settlement=dict(historical_executions=0), branch=branch,
+                before=worker, after=dict(worker, counter=22, offset=22), defaults={}, system={}, home="home")
+            adoption = dict(operation=save, checkpoint=checkpoint, manifest_sha256=manifest,
+                            manifest_utf8=plan, plan=json.loads(plan))
+            summary = dict(host_adoption=dict(checkpoint="old-b", manifest_sha256="b"*64))
+            save_result = dict(operation=save, outcome=dict(state="ready", completion=dict(kind="saved",
+                checkpoint=dict(captured=execution, checkpoint=checkpoint))))
+            fork_result = dict(outcome=dict(completion=dict(kind="forked",
+                branches=[dict(execution=dict(execution, target=dict(branch=branch)))])))
+            for name, document in (
+                ("gate-c-idle-unloaded.json", dict(unload=unload, branch_operations=0, authority=dict(sha256="d"*64))),
+                ("gate-c-new-saved-b.json", dict(result=save_result, adoption=adoption, parent=worker,
+                                                request=save_request)),
+                ("gate-c-new-fork-ready.json", dict(operation=fork, reader=reader, result=fork_result)),
+                ("gate-c-new-save-intent.json", dict(operation=save, request=save_request)),
+                ("gate-c-new-fork-intent.json", dict(operation=fork, request=fork_request)),
+            ):
+                (root/name).write_text(json.dumps(document))
+            adopted = root/"checkpoint-materials"/("adopted-"+manifest)
+            adopted.mkdir(parents=True)
+            (adopted/"0").write_bytes(material)
+            (root/"db").mkdir()
+            with sqlite3.connect(root/"db/controller.db") as connection:
+                connection.execute("CREATE TABLE host_checkpoint_material(checkpoint,operation,plan,digest,phase)")
+                connection.execute("CREATE TABLE host_checkpoint_material_reader(checkpoint,binding,finished)")
+                connection.execute("INSERT INTO host_checkpoint_material VALUES(?,?,?,?,?)",
+                                   (checkpoint, json.dumps(save), plan.encode(), bytes.fromhex(manifest), 2))
+                connection.execute("INSERT INTO host_checkpoint_material_reader VALUES(?,?,?)",
+                                   (checkpoint, reader_binding, 1))
+                connection.commit()
+                with patch.object(gate_c_verify, "private_path", side_effect=lambda path, **_: path), \
+                        patch.object(gate_c_verify, "checked_file", return_value=child_rows[0]):
+                    self.assertEqual(len(gate_c_verify.verify_idle_new_branch(root, recovery, summary)), 5)
+                    with self.assertRaisesRegex(ValueError, "new Save/Fork"):
+                        gate_c_verify.verify_idle_new_branch(root, recovery, dict(host_adoption=adoption))
+                    connection.execute("UPDATE host_checkpoint_material_reader SET finished=0")
+                    connection.commit()
+                    with self.assertRaisesRegex(ValueError, "settled reader"):
+                        gate_c_verify.verify_idle_new_branch(root, recovery, summary)

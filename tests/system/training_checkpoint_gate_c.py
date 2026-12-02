@@ -1,8 +1,11 @@
 """Exercise one whole-root Gate C mode through the original deployed roles."""
 from copy import deepcopy
 
-from _training_checkpoint_routes import original_running
-from lifecycle_unload_runtime import original_process
+from pathlib import Path
+
+from _training_checkpoint_routes import original_running, path_id
+from lifecycle_unload_runtime import checked_source_records, original_process
+from lifecycle_unload_scenario import PREFIX
 from tools.system_acceptance import write_once
 from training_checkpoint_acceptance import content, require
 from training_checkpoint_whole_root import (
@@ -114,6 +117,104 @@ def connect_resumed_parent(client, old_token):
     return parent, dict(operation=current['operation'], current_version=current['current_version'])
 
 
+def resumed_execution(runtime, saved, resume, recovered, deadline):
+    session = saved.client.session
+    def read(conn):
+        config = runtime.services.host_configs[0]
+        [original] = [record['restore']['intent'] for record in checked_source_records(conn, config, deadline)
+                      if record['restore'] is not None
+                      and record['restore']['intent']['request']['binding']['key'] == resume['key']]
+        binding, command = original['request']['binding'], original['request']['operation']
+        require(binding['session'] == session and command['kind'] == 'resume'
+                and command['target_incarnation'] > command['source_incarnation']
+                == saved.expected['execution']['incarnation']
+                and recovered['material_use_pin'] is True, 'different original Resume source or target')
+        # A lifecycle Resume creates a fresh incarnation. The checkpoint
+        # replacement generation is local to that incarnation and starts at one.
+        return dict(target=dict(kind='original', session=session), session=session,
+                    incarnation=command['target_incarnation'], generation=1)
+    return saved.store.host(read)
+
+
+def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, packages, recovered):
+    from training_checkpoint_gate_a import adoption
+    from _gate_a_saved_b import verify_material_version
+
+    client, routes, stores, workload = saved.client, saved.routes, saved.store, saved.workload
+    output = runtime.root
+    current = original_running(client)
+    target = dict(execution=expected, version=current['current_version'])
+    client.sequence += 1
+    save = routes.request(client.sequence, dict(kind='checkpoint', expected=target, retention_ms=None))
+    save_key = routes.key(save)
+    write_once(output/'gate-c-new-save-intent.json', dict(operation=save_key, request=save))
+    require(routes.submit(save) == {'operation': save_key}, 'new Save accepted a different key')
+    save_view = routes.wait(save)
+    terminal = save_view['outcome']
+    require(terminal['state'] == 'ready' and terminal['completion']['kind'] == 'saved',
+            'new Save on the resumed parent did not publish')
+    checkpoint = terminal['completion']['checkpoint']
+    cid = checkpoint['checkpoint']
+    require(cid != saved.checkpoint['checkpoint'] and checkpoint['captured'] == expected
+            and checkpoint['scope'] == saved.checkpoint['scope'] and checkpoint['save_method'] == 'physical'
+            and client.read_json('GET', PREFIX + '/checkpoints/' + path_id(cid), key=client.owner_key) == checkpoint,
+            'new B does not bind the resumed parent')
+    save_redis = stores.center(save_key, save, save_view)
+    scope = runtime.scope_profile
+    material = stores.host(lambda conn: adoption(conn, Path(scope['root']), save_key, save, checkpoint,
+        dict(runtime.material_binding, storage_bytes=scope['storage_bytes']), export_plan=True))
+    require(material['manifest_sha256'] != saved.adopted['manifest_sha256'],
+            'resumed Save reused the old B registration')
+    version = stores.host(lambda conn: verify_material_version(conn, material['plan'],
+        runtime.services.center_config['checkpoint_save']['whole_root_material']))
+    before = workload.observe(parent)
+    require(content(before, 21, 'twenty') == content(parent_before, 21, 'twenty'),
+            'new Save changed the resumed parent')
+    write_once(output/'gate-c-new-saved-b.json', dict(request=save, result=save_view, adoption=material,
+                                                     redis=save_redis, version=version, parent=before))
+
+    client.sequence += 1
+    fork = routes.request(client.sequence, dict(kind='fork', source=dict(kind='checkpoint', checkpoint=cid), count=1))
+    fork_key = routes.key(fork)
+    write_once(output/'gate-c-new-fork-intent.json', dict(operation=fork_key, request=fork))
+    require(routes.submit(fork) == {'operation': fork_key}, 'new Fork accepted a different key')
+    view = routes.wait(fork)
+    terminal = view['outcome']
+    require(terminal['state'] == 'ready' and terminal['completion']['kind'] == 'forked',
+            'new B Fork did not publish')
+    [entry] = terminal['completion']['branches']
+    branch = entry['execution']['target']['branch']
+    fork_redis = stores.center(fork_key, fork, view)
+    reader = stores.read_work(cid, material['manifest_sha256'], fork_key, 1)
+    require(reader['completed'] == 1 and entry['execution']['target']['kind'] == 'branch'
+            and entry['execution']['session'] == expected['session']
+            and entry['execution']['incarnation'] == expected['incarnation']
+            and original_process(recovered['source']),
+            'new Fork lacks the original resumed carrier or its finished reader')
+    write_once(output/'gate-c-new-fork-ready.json', dict(operation=fork_key, result=view, reader=reader))
+
+    sdk = client.sdk_branch(branch)
+    defaults = sdk_defaults(sdk)
+    home = saved.root_b['home_content']
+    home_view(sdk, home)
+    system = system_view(sdk, packages, tree=True, marker='twenty')
+    b = workload.observe(sdk)
+    require(content(b, 21, 'twenty') == content(before, 21, 'twenty'),
+            'new branch did not start from the new B')
+    advanced = workload.observe(sdk, 1)
+    require(content(advanced, 22, 'twenty') == content(b, 21, 'twenty')
+            == content(workload.observe(parent), 21, 'twenty'),
+            'new branch failed to advance independently of the resumed parent')
+    require(sdk.kill() is True, 'new branch did not accept its original Close')
+    client.confirm_sdk_branch_closed(branch)
+    closed_token(client, workload, sdk._envd_access_token)
+    settlement = stores.finish_branches(fork_key)
+    return dict(save=save_key, checkpoint=cid, manifest=material['manifest_sha256'], fork=fork_key,
+                reader=reader, fork_redis=fork_redis, execution=expected, branch=branch,
+                before=b, after=advanced, defaults=defaults, home=home, system=system,
+                closed=True, settlement=settlement)
+
+
 def exercise_gate_c(runtime, saved, mode, deadline, probe):
     client, workload, stores = saved.client, saved.workload, saved.store
     packages = runtime.whole_root_packages
@@ -137,6 +238,10 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     for branch, member in members.items():
         client.confirm_sdk_branch_closed(branch)
         closed_token(client, workload, member['sdk']._envd_access_token)
+    if mode == 'idle':
+        require(not any(row['plan']['request']['action']['kind'] == 'fork'
+                        for row in stores.state()['records']), 'idle Unload accepted a Fork')
+        write_once(runtime.root/'gate-c-idle-unloaded.json', dict(unload=unload['key'], branch_operations=0, authority=stores.last_read))
 
     revoked = list(members)[:1] if mode == 'revoke-one' else []
     for branch in revoked:
@@ -173,9 +278,9 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
                                 before=parent_before, after=parent_after, defaults=defaults,
                                 system=system, home=home, home_path=parent_home, sdk_execution=sdk_execution))
     if mode == 'idle':
-        require(not any(row['plan']['request']['action']['kind'] == 'fork'
-                        for row in stores.state()['records']), 'idle recovery accepted a Fork')
-        evidence['branch_operations'] = 0
+        expected = resumed_execution(runtime, saved, resume, recovered, deadline)
+        evidence['unloaded_branch_operations'] = 0
+        evidence['new_branch'] = idle_new_checkpoint(runtime, saved, parent, parent_after, expected, packages, recovered)
     else:
         retained, witnesses = resume_members(saved, packages, members, revoked)
         evidence.update(fork=fork, retained_members=retained, revoked_members=revoked,

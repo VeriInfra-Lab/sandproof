@@ -285,7 +285,10 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --case "
 三种模式都要从同一原 Create 和 Save 读回实际 B。确认 Full 捕获的原 VMM 与 helper 退出，
 原位置 Free 后再发原 Resume。重启管理服务后按原键查询和重放，核对新代 770 与旧令牌拒绝。
 父进程通过默认用户 SDK 持续观察 C/20→21、PID、RAM nonce、文件偏移、`/home/ubuntu` 和
-jq/tree。活成员模式分别确认两支或撤销后的单支从原 B/12→13；关闭一支后再读兄弟。
+jq/tree。空名单模式在 Unloaded 时独立读回零派生操作。恢复后按原 Resume 的目标代保存新 B，
+核对新 Save、原 Redis、宿主 SQLite 和逐件摘要，公开 Fork 一支。默认用户 SDK 见证该分支
+从新 B 的 21→22，父进程仍为 21。验证关闭后的旧令牌拒绝和额度归还，独立归档新旧两份 B。
+活成员模式分别确认两支或撤销后的单支从原 B/12→13；关闭一支后再读兄弟。
 [独立核验](../tests/system/training_checkpoint_gate_c_verify.py)接受原停止回执和完整候选与租约身份。
 卷、cgroup 和 HostLease 的实际回收由主控按同一试次单独签收。
 
