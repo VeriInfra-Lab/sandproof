@@ -417,3 +417,109 @@ fn ended_save_requires_exact_destroy_and_replays_after_lost_cas_reply() {
         Err(PortError::Conflict)
     );
 }
+
+#[test]
+fn ended_save_observes_original_key_after_parent_history_retires() {
+    use sandproof_protocol::lifecycle::{
+        ClosedLifecycleWindow, ConfirmedLifecycleResult, PublicDestroyRequest,
+    };
+
+    struct At(u64);
+    impl Clock for At {
+        fn now_ms(&self) -> Result<i64, PortError> {
+            i64::try_from(self.0).map_err(|_| PortError::Invalid)
+        }
+    }
+
+    let mut fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, limit, owner, expected) = running(&fixture, &proxy);
+    let (request, allocation, failed) = save(&expected, 1, "save-parent-retirement");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, allocation, NOW)
+        .unwrap();
+    let (_, app, _) = templates::application(&authority, false);
+    let app = app.with_clock(Arc::new(FixedClock));
+    let host = CleanupHost::default();
+    assert_eq!(
+        app.drive_checkpoint_save(&accepted.operation, &host),
+        Err(PortError::OutcomeUnknown)
+    );
+    app.drive_checkpoint_save(&accepted.operation, &host)
+        .unwrap();
+    let session = expected.execution.session;
+    let destroy = authority
+        .accept_public_destroy(
+            &owner,
+            session.clone(),
+            &PublicDestroyRequest {
+                window: request.window,
+                sequence: 2.try_into().unwrap(),
+                expected_version: expected.version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    authority
+        .confirm_terminal(&ConfirmedLifecycleResult {
+            result: terminal.clone(),
+        })
+        .unwrap();
+    let now = NOW + 4_000;
+    authority.begin_close(&terminal, now).unwrap();
+    authority
+        .apply_close_ack(
+            &ClosedLifecycleWindow {
+                retired_through: terminal.request.retention.window,
+                terminal,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(
+        authority
+            .snapshot()
+            .unwrap()
+            .center
+            .lifecycle_session(&owner, &session)
+            .is_none()
+    );
+    drop((app, authority));
+    fixture.stop();
+    fixture.start();
+    let (redis, _) = RedisLedger::open(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(redis).unwrap());
+    let (_, app, _) = templates::application(&authority, false);
+    let app = app.with_clock(Arc::new(At(now)));
+    let query = || {
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, now)
+            .unwrap()
+    };
+    assert_eq!(query().outcome, Outcome::CleaningUp {});
+    host.source_exited.set(true);
+    app.drive_checkpoint_save(&accepted.operation, &host)
+        .unwrap();
+    assert_eq!(
+        query().outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    let proof = host.exit_receipt();
+    authority
+        .observe_checkpoint_save_exit_cleanup(&proof.intent.node, &proof, now + 1)
+        .unwrap();
+    assert_eq!(
+        authority.query_checkpoint(&owner, &failed, now),
+        Err(PortError::NotFound)
+    );
+}

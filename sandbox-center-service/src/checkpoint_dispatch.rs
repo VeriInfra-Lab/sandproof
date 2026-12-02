@@ -65,8 +65,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             Err(PortError::Conflict) => (authority.checkpoint_reconciliation(key)?, false),
             Err(error) => return Err(error),
         };
-        let envelope = authority.snapshot()?;
-        let dispatch = save_dispatch(&envelope.center, &plan)?;
+        let dispatch = authority.resolve_checkpoint_save_dispatch(&plan, initial)?;
         let intent = &dispatch.intent;
         let Some(outcome) = host.save_outcome(&dispatch, initial)? else {
             return Ok(());

@@ -1179,6 +1179,26 @@ impl SharedBusinessAuthority {
             .map_err(authority_error)
     }
 
+    pub(crate) fn resolve_checkpoint_save_dispatch(
+        &self,
+        plan: &CheckpointPlan,
+        initial: bool,
+    ) -> Result<sandproof_protocol::checkpoint::host::SaveDispatch, PortError> {
+        let current = self.snapshot()?;
+        if !initial
+            && let Some(dispatch) = current
+                .metadata
+                .checkpoints
+                .as_ref()
+                .and_then(|ledger| ledger.find(&plan.operation))
+                .filter(|record| record.plan() == plan)
+                .and_then(crate::checkpoint::Record::save_exit_observe_dispatch)
+        {
+            return Ok(dispatch);
+        }
+        crate::checkpoint_dispatch::save_dispatch(&current.center, plan)
+    }
+
     /// Preserve the host cleanup stage before accepting independently confirmed guest closure.
     ///
     /// # Errors
@@ -1189,8 +1209,15 @@ impl SharedBusinessAuthority {
         receipt: &sandproof_protocol::checkpoint::host::SaveCleanup,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        self.observe_save_failure(&receipt.intent.operation, |_, ledger, record| {
-            record.with_save_cleanup(host, receipt, now_ms, ledger.limits().result_retention_ms)
+        self.observe_save_failure(&receipt.intent.operation, |current, ledger, record| {
+            let anchor = ledger.new_save_exit_anchor(&current.center, record);
+            record.with_save_cleanup(
+                host,
+                receipt,
+                now_ms,
+                ledger.limits().result_retention_ms,
+                anchor,
+            )
         })
     }
 
@@ -1203,22 +1230,13 @@ impl SharedBusinessAuthority {
         receipt: &sandproof_protocol::checkpoint::host::SaveExitCleanup,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        self.observe_save_failure(&receipt.intent.operation, |current, ledger, record| {
-            let next = record.with_save_exit_cleanup(
+        self.observe_save_failure(&receipt.intent.operation, |_, ledger, record| {
+            record.with_save_exit_cleanup(
                 host,
                 receipt,
                 now_ms,
                 ledger.limits().result_retention_ms,
-            )?;
-            if next.is_some() {
-                require_original_save_source_ended(
-                    current,
-                    ledger,
-                    record.plan(),
-                    &receipt.parent,
-                )?;
-            }
-            Ok(next)
+            )
         })
     }
 
@@ -1301,71 +1319,6 @@ pub(super) fn key(
         window,
         sequence,
     }
-}
-
-fn require_original_save_source_ended(
-    current: &Envelope,
-    ledger: &crate::checkpoint::CheckpointLedger,
-    plan: &CheckpointPlan,
-    parent: &sandproof_protocol::lifecycle::LifecycleAccessIdentity,
-) -> Result<(), DecisionError> {
-    use sandproof_protocol::lifecycle::TerminalStatus;
-
-    let Action::Checkpoint { expected, .. } = &plan.request.action else {
-        return Err(DecisionError::Conflict);
-    };
-    let TargetId::Original { session: target } = &expected.execution.target else {
-        return Err(DecisionError::Conflict);
-    };
-    let owner = &plan.operation.owner;
-    if target != &expected.execution.session
-        || ledger.execution_generation(owner, &expected.execution)
-            != expected.execution.generation.get()
-        || crate::checkpoint_dispatch::save_dispatch(&current.center, plan)
-            .map_err(|_| DecisionError::Conflict)?
-            .parent
-            != *parent
-    {
-        return Err(DecisionError::Conflict);
-    }
-    let session = current
-        .center
-        .lifecycle_session(owner, target)
-        .ok_or(DecisionError::Conflict)?;
-    let (last, before) = session
-        .operations()
-        .split_last()
-        .ok_or(DecisionError::Conflict)?;
-    let (first, renewals) = before.split_first().ok_or(DecisionError::Conflict)?;
-    // This narrow path covers the original carrier and exact same-incarnation
-    // renewals. Unload or Resume requires its own physical lineage receipt.
-    let matches_binding = |entry: &sandproof_center_core::LifecycleOperationRecord| {
-        let intent = entry.intent();
-        intent.center == parent.center && intent.request.binding.node == parent.node
-    };
-    if !matches_binding(first)
-        || first.running().is_none()
-        || !matches!(&first.intent().request.operation,
-            LifecycleOperation::Create { target_incarnation, .. } if *target_incarnation == parent.incarnation)
-        || !renewals.iter().all(|entry| {
-            matches_binding(entry)
-                && matches!(&entry.intent().request.operation,
-            LifecycleOperation::Renew { incarnation, .. } if *incarnation == parent.incarnation)
-        })
-        || !matches_binding(last)
-        || last.intent().accepted_version <= parent.accepted_version
-        || !matches!(
-            last.intent().request.operation,
-            LifecycleOperation::Destroy {}
-        )
-        || !last.terminal().is_some_and(|result| {
-            result.status == TerminalStatus::Cleaned && &result.request == last.intent()
-        })
-        || session.phase() != sandproof_center_core::SessionPhase::Cleaned
-    {
-        return Err(DecisionError::Conflict);
-    }
-    Ok(())
 }
 
 fn replay_checkpoint_request(

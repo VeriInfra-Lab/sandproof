@@ -528,7 +528,9 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 回执才提交失败终局并释放中心额度。线上的宿主/来宾证据生产、稳定摘要、Redis 转换和
 旧 Save wire 兼容由定向工程验收覆盖，局部 Lean 尚无这些接线的实现对应。
 [#1182 原 Save 退出后终局](../SandboxModel/BranchCheckpoint/SaveExitSettlement.lean)是待验收的条件模型。
-真实中心只在相同 host-only 清退与原 Destroy 的 Cleaned 持久记录仍可核对时承接受保护回执。
+中心首次确认 host-only 清退时保留原 Save 父身份，且在原 Destroy 的 Cleaned 事务中保留终态。
+原父行回收后，这两项记录只允许 Observe 原键。旧记录没有父身份时继续保留责任。
+历史入口的 Lean 义务对原父身份及 Destroy 采用布尔前提，实际 Redis 重开由定向工程用例覆盖。
 旧 VMM 进程、原 staging 实体及精确源代的持久连接仍待宿主提供，原输入不足时保留原责任。
 
 模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
