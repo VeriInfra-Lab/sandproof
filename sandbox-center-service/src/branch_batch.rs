@@ -371,6 +371,10 @@ impl BranchBatchLedger {
         &self.templates
     }
 
+    pub(crate) fn append_template(&mut self, revision: ResourceId) {
+        self.templates.push(revision);
+    }
+
     pub(crate) fn required_bytes(&self) -> usize {
         usize::from(self.limits.max_batches)
             .saturating_mul(usize::from(self.limits.max_branches_per_vm) * 384 + 2048)

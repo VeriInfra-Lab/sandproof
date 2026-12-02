@@ -808,7 +808,15 @@ fn provisioning_requires_whole_business_future_budget_without_separate_storage_m
     dead_code,
     reason = "use the fixed Redis/AOF engine with deployment-owned configuration"
 )]
-mod redis_engine;
+mod engine;
+
+#[cfg(target_os = "linux")]
+#[path = "../../../sandbox-center-store/tests/support/reply_loss.rs"]
+#[allow(
+    dead_code,
+    reason = "reuse the store's actual Redis reply-loss fixture"
+)]
+mod reply_loss;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -837,7 +845,9 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     };
 
     const NOW: u64 = 20;
-    let mut redis = redis_engine::Engine::new();
+    const OWNER_RETENTION_MS: u64 = 1_500;
+    let mut redis = engine::Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(redis.address);
     let fixture = Fixture::new();
     let digest = |byte| ContentDigest::from_sha256([byte; 32]);
     let whole = |version: &str, base: u8, tool: u8| {
@@ -913,7 +923,7 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     ]);
     config["branching"] = json!({"limits":{"max_batches":4,"max_branches_per_vm":2,"first_port":31000},
         "template_revisions":[old_create.template_revision,new_create.template_revision]});
-    config["redis"]["address"] = json!(redis.address);
+    config["redis"]["address"] = json!(proxy.address);
     // AOF comes from the original fixed Redis fixture. Keep its password out of result logs.
     let redis_conf = fs::read_to_string(redis.root.path().join("redis.conf")).unwrap();
     config["redis"]["username"] = json!("default");
@@ -927,6 +937,9 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     grant["scope"] = json!(WHOLE_ROOT_SCOPE);
     grant["limits"]["max_storage_bytes_per_owner"] = json!(200);
     grant["limits"]["max_executions_per_owner"] = json!(2);
+    grant["owner_retention"] = json!([{
+        "owner": "1", "default_retention_ms": OWNER_RETENTION_MS, "max_retention_ms": 3000
+    }]);
     grant["registered_whole_roots"] = json!([
         {"revision":old_create.template_revision,"material":old_material},
         {"revision":new_create.template_revision,"material":new_material}
@@ -944,6 +957,22 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         phase
     };
     let old_config = phase(&old_create, old_material, &new_create);
+    let mut single_config = old_config.clone();
+    for path in [
+        "/templates/templates",
+        "/template_registrations",
+        "/branching/template_revisions",
+        "/checkpoint_save/registered_whole_roots",
+        "/checkpoint_save/historical_fork/retained_cold_creates",
+    ] {
+        single_config
+            .pointer_mut(path)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+    }
     let mut new_config = phase(&new_create, new_material, &old_create);
     new_config["checkpoint_save"]["registered_whole_roots"]
         .as_array_mut()
@@ -1011,7 +1040,7 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         )
     };
     let owner = "1".try_into().unwrap();
-    let (mut authority, old_policy) = open(fixture.load(&old_config).unwrap(), true);
+    let (mut authority, old_policy) = open(fixture.load(&single_config).unwrap(), true);
     let mut changed_retained = old_config.clone();
     changed_retained["checkpoint_save"]["registered_whole_roots"][1]["material"]["writer_runtime"] =
         json!(old_material.writer_runtime);
@@ -1027,7 +1056,7 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     authority
         .refresh_node(&node.identity, 5000, node.limit)
         .unwrap();
-    for (descriptor, create) in [(old, &old_create), (new, &new_create)] {
+    let register = |authority: &SharedBusinessAuthority, descriptor, create: &CreateParameters| {
         let request = CacheRequest {
             node: node.identity.clone(),
             revision: create.template_revision.clone(),
@@ -1044,7 +1073,8 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
                 },
             )
             .unwrap();
-    }
+    };
+    register(&authority, old, &old_create);
     let save = |authority: &mut SharedBusinessAuthority,
                 policy: &crate::CheckpointSavePolicy,
                 create: &CreateParameters,
@@ -1176,6 +1206,10 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         else {
             panic!("the version-specific B must be adopted");
         };
+        assert_eq!(
+            checkpoint.checkpoint_expires_at_ms,
+            NOW + OWNER_RETENTION_MS
+        );
         let destroy = authority
             .accept_public_destroy(
                 &owner,
@@ -1259,9 +1293,100 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
     };
 
     let old_b = save(&mut authority, &old_policy, &old_create, old_material, 1u64);
+    let previous = authority.snapshot().unwrap();
+    let proposed = fixture.load(&old_config).unwrap();
+    assert!(
+        !previous
+            .metadata
+            .registration_matches(&proposed.provisioning.metadata)
+    );
+    assert!(matches!(
+        fixture
+            .load(&single_config)
+            .unwrap()
+            .append_checkpoint_carrier(proposed),
+        Err(sandproof_center_store::StoreError::WriterUnavailable)
+    ));
+    let previous = serde_json::to_value(previous).unwrap();
     drop(authority);
+    let append = |desired: &Value| {
+        fixture
+            .load(&single_config)
+            .unwrap()
+            .append_checkpoint_carrier(fixture.load(desired).unwrap())
+    };
+    let mut changed_original = old_config.clone();
+    let save_policy = &mut changed_original["checkpoint_save"];
+    save_policy["registered_whole_roots"][0]["material"]["writer_runtime"] =
+        json!(new_material.writer_runtime);
+    save_policy["whole_root_material"]["writer_runtime"] = json!(new_material.writer_runtime);
+    assert!(matches!(
+        append(&changed_original),
+        Err(sandproof_center_store::StoreError::Configuration)
+    ));
+    for (field, replacement) in [
+        (
+            "/checkpoint_save/limits/max_storage_bytes_per_owner",
+            json!(201),
+        ),
+        (
+            "/checkpoint_save/historical_fork/trust_domain",
+            json!("changed-domain"),
+        ),
+        ("/checkpoint_save/storage_bytes", json!(73)),
+        (
+            "/checkpoint_save/owner_retention/0/default_retention_ms",
+            json!(1499),
+        ),
+    ] {
+        let mut invalid = old_config.clone();
+        *invalid.pointer_mut(field).unwrap() = replacement;
+        assert!(
+            matches!(
+                append(&invalid),
+                Err(sandproof_center_store::StoreError::Configuration)
+            ),
+            "{field}"
+        );
+    }
+    assert!(matches!(
+        append(&new_config),
+        Err(sandproof_center_store::StoreError::Configuration)
+    ));
+    proxy.lose_after(0);
+    assert!(matches!(
+        append(&old_config),
+        Err(sandproof_center_store::StoreError::OutcomeUnknown)
+    ));
     redis.stop();
     redis.start();
+    let observed = append(&old_config).unwrap();
+    assert!(observed.already_registered);
+    assert_eq!(observed.added, new_create.template_revision);
+    let repeated = append(&old_config).unwrap();
+    assert!(repeated.already_registered);
+    assert_eq!(repeated.revision, observed.revision + 1);
+    let (retained, retained_policy) = open(fixture.load(&old_config).unwrap(), false);
+    let retained_state = serde_json::to_value(retained.snapshot().unwrap()).unwrap();
+    for pointer in [
+        "/center",
+        "/metadata/checkpoints/records",
+        "/metadata/branch_batches/batches",
+    ] {
+        assert_eq!(retained_state.pointer(pointer), previous.pointer(pointer));
+    }
+    assert_eq!(
+        retained_policy.writer_revision,
+        Some(old_create.template_revision.clone())
+    );
+    assert_eq!(
+        retained
+            .query_checkpoint(&owner, &old_b.checkpoint, NOW)
+            .unwrap(),
+        old_b
+    );
+    register(&retained, new, &new_create);
+    drop(retained);
     let (mut upgraded, new_policy) = open(fixture.load(&new_config).unwrap(), false);
     assert_eq!(
         upgraded
