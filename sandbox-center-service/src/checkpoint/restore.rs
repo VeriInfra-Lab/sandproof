@@ -173,7 +173,7 @@ pub trait CheckpointRestoreHost {
     ) -> Result<Option<RestorePreparationReceipt>, PortError>;
 }
 
-/// Protected reconciliation of a confirmed KeepSource decision.
+/// Protected reconciliation of a confirmed `KeepSource` decision.
 pub trait CheckpointRestoreRecoveryHost {
     /// # Errors
     /// No authenticated confirmation means the public route stays fenced.
