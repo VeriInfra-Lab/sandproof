@@ -41,6 +41,45 @@ pub(super) struct RegisteredHost {
     pub(super) checkpoint_save: Option<super::configuration::CheckpointSaveFile>,
     pub(super) checkpoint_preparation: Option<super::configuration::CheckpointPreparationFile>,
 }
+impl RegisteredHost {
+    async fn historical_fork_binding(
+        &self,
+        context: &AuthenticatedCenterContext,
+        claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+        config: &super::configuration::CheckpointSaveFile,
+        preparation: &super::configuration::CheckpointPreparationFile,
+    ) -> Result<sandproof_host_service::HistoricalPrepareBinding, ReceiveError> {
+        let descriptor = preparation
+            .readers
+            .iter()
+            .find(|reader| reader.revision == claim.template_revision)
+            .map(|reader| reader.descriptor)
+            .or_else(|| {
+                (preparation.readers.is_empty()
+                    && config.revision == claim.template_revision
+                    && config.scope == claim.scope)
+                    .then_some(config.isolated_validation.descriptor_digest)
+            })
+            .ok_or(ReceiveError::Unavailable)?;
+        let carrier = self
+            .facade
+            .lifecycle()
+            .historical_fork_carrier(context.clone(), claim.clone(), descriptor)
+            .await?;
+        let runtime = NodeHost::checkpoint_runtime_id(&self.native_namespace, carrier.vm());
+        Ok(sandproof_host_service::HistoricalPrepareBinding {
+            runtime: runtime
+                .as_str()
+                .try_into()
+                .map_err(|_| ReceiveError::Conflict)?,
+            runtime_generation: std::num::NonZeroU64::new(carrier.generation())
+                .ok_or(ReceiveError::Conflict)?,
+            descriptor,
+            max_material_bytes: config.max_bytes,
+        })
+    }
+}
+
 impl LifecycleReceiver for RegisteredHost {
     async fn branch_control(
         &self,
@@ -111,34 +150,9 @@ impl LifecycleReceiver for RegisteredHost {
             .as_ref()
             .filter(|preparation| preparation.root == config.root)
             .ok_or(ReceiveError::Unavailable)?;
-        let descriptor = preparation
-            .readers
-            .iter()
-            .find(|reader| reader.revision == claim.template_revision)
-            .map(|reader| reader.descriptor)
-            .or_else(|| {
-                (preparation.readers.is_empty()
-                    && config.revision == claim.template_revision
-                    && config.scope == claim.scope)
-                    .then_some(config.isolated_validation.descriptor_digest)
-            })
-            .ok_or(ReceiveError::Unavailable)?;
-        let carrier = self
-            .facade
-            .lifecycle()
-            .historical_fork_carrier(context.clone(), call.material.clone(), descriptor)
+        let binding = self
+            .historical_fork_binding(&context, claim, &config, preparation)
             .await?;
-        let runtime = NodeHost::checkpoint_runtime_id(&self.native_namespace, carrier.vm());
-        let binding = sandproof_host_service::HistoricalPrepareBinding {
-            runtime: runtime
-                .as_str()
-                .try_into()
-                .map_err(|_| ReceiveError::Conflict)?,
-            runtime_generation: std::num::NonZeroU64::new(carrier.generation())
-                .ok_or(ReceiveError::Conflict)?,
-            descriptor,
-            max_material_bytes: config.max_bytes,
-        };
         if !matches!(
             call.branches.action,
             sandproof_controller_service::application::branching::BranchControlAction::Release { .. }
