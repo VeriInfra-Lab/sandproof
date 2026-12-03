@@ -47,8 +47,11 @@ impl Release {
     }
 
     fn replay(&self) -> NodeResult<()> {
-        self.worker
-            .release_host_slot_mode(&self.occupied.context, Some(1))
+        let backing = self
+            .worker
+            .release_host_slot_mode(&self.occupied.context, Some(1))?;
+        assert!(backing.is_none());
+        Ok(())
     }
 }
 
