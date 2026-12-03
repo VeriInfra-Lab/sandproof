@@ -38,16 +38,22 @@ def ready_functions(signatures):
     ordinary = function_provider(calls)
     if ordinary.count(marker) != 1:
         raise ValueError('unexpected joint-row namespace')
-    # Keep the exact Rust trait spelling, including the leading double underscore.
-    binder = b'abbrev ArrayT1.Insts.RusqliteParamsParams.__bind_in '
-    if ordinary.count(binder) != 1:
-        raise ValueError('different sqlite Params binder')
-    ordinary = ordinary.replace(binder, b'set_option linter.style.nameCheck false in\n' + binder)
     return ordinary.replace(marker, marker + ('\n' + '\n'.join(definitions) + '\n').encode())
+
+
+def bind_in_name(data):
+    """Apply #1210's reversible ArrayT1 declaration/use spelling in this view alone."""
+    rust = b'ArrayT1.Insts.RusqliteParamsParams.__bind_in'
+    lean = b'ArrayT1.Insts.RusqliteParamsParams.bindIn'
+    if data.count(rust) != 1 or lean in data:
+        raise ValueError('unexpected ArrayT1 Params binder in joint reader')
+    return data.replace(rust, lean)
 
 
 def ready_modules(folder, reviewed):
     files = modules(folder, reviewed, functions=ready_functions)
+    for name in (LIB + '/Funs.lean', LIB + '/FunsExternal.lean'):
+        files[name] = bind_in_name(files[name])
     name = LIB + '/TypesExternal.lean'
     reader_types = (OPTIONS.parent / 'TypesExternal.lean.in').read_text()
     aliases = []

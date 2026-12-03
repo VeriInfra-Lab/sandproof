@@ -14,7 +14,7 @@
 
 原生用例从公开 journal 生成保存的 NoRequest，再独立编译正常 getter、已有的结束类别错误 getter 和还原版。重开同一数据库，在同一连接用只含 id 的 TEMP 表遮住 outbox。正确及还原版构造一次请求，并在准备查询时报告缺少 action_json。错误 getter 在工作守卫返回 CorruptStore，构造次数为零。原有未遮住 outbox 的成功与反例也继续检查。[用例](../continued-work-receipt/guard.rs.in)
 
-产生 SQL 字面量的长度界复用原读者的内核可判定字符串入口。Option 构造器及其回调、格式化与错误字典沿用同一读者的已登记定义。SQLite 准备和错误转换保留各自的调用结果。[逐符号接线](reader_view.py)
+产生 SQL 字面量的长度界复用原读者的内核可判定字符串入口。Option 构造器及其回调、格式化与错误字典沿用同一读者的已登记定义。SQLite 准备和错误转换保留各自的调用结果。ArrayT1 的 Params 实现名采用 #1210 的 bindIn 拼写，只变换限定声明与字典中对它的引用。原始抽取字节、结构字段及各项名称检查均保留。[逐符号接线](reader_view.py)
 
 在 ning 的干净检出用 [native.py](../continued-work-receipt/native.py) 对独立提交归档执行原生检查。证明机用同一候选的正常行抽取及原生回执执行下列入口。入口按固定配置重新抽取调用方与被调函数，校验各自的归档和 LLBC，并检查所有物理 Lean 文件和依赖。主控用本目录的[候选登记](registration.patch)接入共享入口。
 

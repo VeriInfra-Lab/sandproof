@@ -5,7 +5,7 @@ from pathlib import Path
 
 import check_gate
 from capture_row import READY, profile
-from reader_view import CALL, SOME, ready_functions
+from reader_view import CALL, SOME, bind_in_name, ready_functions
 
 
 class GateInputs(unittest.TestCase):
@@ -30,6 +30,17 @@ class GateInputs(unittest.TestCase):
                                              'full.validate.validate_record := changed'))
             with self.assertRaisesRegex(ValueError, 'different generated work'):
                 check_gate.shared_work(*folders)
+
+    def test_binder_spelling_only_changes_the_qualified_name_once(self):
+        old = b'ArrayT1.Insts.RusqliteParamsParams.__bind_in'
+        new = b'ArrayT1.Insts.RusqliteParamsParams.bindIn'
+        source = b'__bind_in := ' + old
+        changed = bind_in_name(source)
+        self.assertEqual(changed, b'__bind_in := ' + new)
+        self.assertEqual(changed.replace(new, old), source)
+        for invalid in (changed, source + old, source + new):
+            with self.assertRaises(ValueError):
+                bind_in_name(invalid)
 
     def test_rejects_unrecognized_option_adapter(self):
         with self.assertRaisesRegex(ValueError, 'different compiler inventory'):
