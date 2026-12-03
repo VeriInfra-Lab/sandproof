@@ -902,7 +902,7 @@ fn node_cache_cutoff_survives_redis_restart_without_removing_global_template() {
     reason = "assemble the protected node and carrier combinations used by real Redis"
 )]
 fn cache_cutoff_crosses_256_and_respects_original_redis_budget() {
-    use crate::{CheckpointLimits, business::SharedBusinessAuthority};
+    use crate::{business::SharedBusinessAuthority, checkpoint::CheckpointLimits};
     use sandproof_center_core::{AvailableTemplate, NodeMode, NodeRole};
     use sandproof_center_store::{
         RedisLedger, authority::CenterAuthority, business::BusinessMetadata,
@@ -1526,6 +1526,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
                 )
                 .is_err()
         );
+        let adoption = receipt.adoption;
         authority
             .observe_checkpoint_save_adoption(&host, plan, receipt, NOW)
             .unwrap();
@@ -1567,7 +1568,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
                 NOW,
             )
             .unwrap();
-        checkpoint
+        (checkpoint, adoption, host)
     };
     let fork = |authority: &SharedBusinessAuthority,
                 policy: crate::CheckpointSavePolicy,
@@ -1629,7 +1630,7 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         );
     };
 
-    let old_b = save(
+    let (old_b, old_adoption, old_host) = save(
         &mut authority,
         &old_policy,
         &old_create,
@@ -1748,24 +1749,16 @@ fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
         old_b
     );
     let physical_parents = if scenario == WholeRootLedgerScenario::RetainReferenced {
-        let before = upgraded.snapshot().unwrap();
-        let (_, _, adoption, source_host) = before
-            .metadata
-            .checkpoints
-            .as_ref()
-            .unwrap()
-            .checkpoint(&owner, &old_b.checkpoint, NOW)
-            .unwrap();
-        assert_eq!(source_host, &node.identity);
+        assert_eq!(old_host, node.identity);
         vec![crate::checkpoint::MaterialParent {
             checkpoint: old_b.checkpoint.clone(),
-            adoption,
+            adoption: old_adoption,
             kind: crate::checkpoint::MaterialKind::FileLayer,
         }]
     } else {
         Vec::new()
     };
-    let new_b = save(
+    let (new_b, _, _) = save(
         &mut upgraded,
         &new_policy,
         &new_create,
