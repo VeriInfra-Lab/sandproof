@@ -1,0 +1,609 @@
+"""Original branch route registration and whole-batch cleanup on port 770."""
+
+import base64
+import copy
+import errno
+import hashlib
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import tempfile
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+from tools.hot_fanout import checkpoint_fork as fork_guest, linux as guest_linux, whole_root
+from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, PrepareFailure
+from tools.hot_fanout.checkpoint_fork import (
+    OBSERVE_PREPARE_FAILURE, OBSERVE_RESTORE_DETAIL, OBSERVE_RESTORE_RAW, BranchListeners,
+    HistoricalForkGuest, _binary_digest, _owns_port, _pump,
+)
+from tools.hot_fanout.checkpoint_linux import LinuxCheckpoint, Process, _criu, _run_tool
+from tools.hot_fanout.checkpoint_restore import RestoreGuest
+from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
+from tools.hot_fanout.service import _dispatch
+from tools.hot_fanout.whole_vm import WholeVmGuest
+from tools.tests.test_checkpoint_guest import Effects, SAMPLES
+
+
+class HistoricalForkTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.effects = Effects()
+        self.owner = CheckpointGuest(Path(root.name) / "state", "vm-c", 9, self.effects, max_plans=8)
+        self.addCleanup(self.owner.close)
+        self.listeners = Mock()
+        self.listeners.launch.return_value = {"envd": {"pid": 7, "start_ticks": 8, "pid_namespace": 9}}
+        self.listeners.ready.return_value = True
+        self.listeners.exited.return_value = False
+        self.listeners.clean.return_value = True
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+
+    def original(self, ordinal, batch="history"):
+        branch = f"branch-{batch}-{ordinal}"
+        raw = copy.deepcopy(SAMPLES[2]["request"]["plan"])
+        raw["operation_id"] = raw["candidate_id"] = branch
+        raw["target"].update({"kind": "branch", "target_id": branch, "generation": 1})
+        plan = Plan.parse(raw)
+        self.owner._write(self.owner.state / f"{branch}.json", {"phase": "started", "plan": raw})
+        self.effects.effects[branch] = SAMPLES[2]["reply"]["receipt"]
+        prepared = self.owner.dispatch({"version": 1, "operation": "checkpoint_observe", "plan": raw})
+        original = {"batch_id": batch, "ordinal": ordinal, "count": 2,
+                    "port": 31000 + ordinal, "plan": plan.wire(),
+                    "prepared": _binary_digest(prepared)}
+        return {"version": 1, "operation": "checkpoint_fork_route",
+                "original": original, "access_token": "credential-" + branch}
+
+    def test_prepare_reports_exact_first_boundary_after_restart_and_discard(self):
+        self.fork = HistoricalForkGuest(RestoreGuest(self.owner, None, None), self.listeners)
+        first = self.original(0)["original"]["plan"]
+        plan = Plan.parse(first)
+        self.owner._write(self.owner.state / (plan.operation_id + ".json"),
+                          {"plan": first, "phase": "imported"})
+        self.effects.execute = Mock(wraps=LinuxCheckpoint._prepare.__get__(self.effects))
+        self.effects.materials = Mock()
+        self.effects.material_mounts = Mock()
+        self.effects.material_mounts.mount.side_effect = OSError(errno.ENOSPC, "private-path")
+        command = {"operation": "checkpoint_prepare", "version": 1, "plan": first}
+        observe = dict(command, operation=OBSERVE_PREPARE_FAILURE)
+        self.assertIsNone(_dispatch(None, observe, self.fork)["failure"])
+        self.assertEqual(_dispatch(None, command, self.fork)["status"], "unavailable")
+        expected = {"version": 1, "plan": first, "failure": {
+            "stage": "prepare_material_mount", "errno": errno.ENOSPC, "exit_status": None,
+        }}
+        self.assertEqual(_dispatch(None, observe, self.fork), expected)
+        self.assertEqual(self.fork.dispatch(dict(command, operation="checkpoint_discard"))["status"],
+                         "discarded")
+        self.owner.close()
+        self.owner = CheckpointGuest(self.owner.state, "vm-c", 9, self.effects, max_plans=8)
+        self.addCleanup(self.owner.close)
+        self.fork = HistoricalForkGuest(RestoreGuest(self.owner, None, None), self.listeners)
+        self.assertEqual(_dispatch(None, observe, self.fork), expected)
+        changed = dict(first, material_sha256="b" * 64)
+        with self.assertRaises(ValueError):
+            _dispatch(None, dict(observe, plan=changed), self.fork)
+        self.effects.execute.assert_called_once_with(plan)
+
+    def test_prepare_tool_exit_retains_numeric_status(self):
+        with self.assertRaises(OSError) as failure:
+            _run_tool([sys.executable, "-c", "raise SystemExit(17)"])
+        self.assertEqual(failure.exception.exit_status, 17)
+
+    def test_restore_detail_keeps_first_error_separate_from_raw_and_old_abi(self):
+        self.fork = HistoricalForkGuest(RestoreGuest(self.owner, None, None), self.listeners)
+        original = self.original(0)["original"]["plan"]
+        plan = Plan.parse(original)
+        self.owner._write(self.owner.state / (plan.operation_id + ".json"),
+                          {"plan": original, "phase": "imported"})
+        observer = RestoreDetail()
+        for event in ("cgroup_joined", "namespace_entered", "tool_invoked"):
+            observer.feed(f"{observer.marker} {event}\n".encode())
+        first = b"(00.010000) Error (criu/mount.c:321): cannot open /PRIVATE: Permission denied"
+        observer.feed(first[:25])
+        observer.feed(first[25:] + b"\nError (criu/cr-restore.c:15): later error\n")
+        failure = PrepareFailure("prepare_criu_restore")
+        failure.restore_detail = observer.detail
+        failure.restore_raw = observer.raw
+        self.effects.execute = Mock(side_effect=failure)
+        command = {"operation": "checkpoint_prepare", "version": 1, "plan": original}
+        with patch.object(fork_guest, "sync_directory", wraps=fork_guest.sync_directory) as sync:
+            self.assertEqual(_dispatch(None, command, self.fork)["status"], "unavailable")
+        sync.assert_any_call(self.fork.prepare_failures)
+        self.assertEqual(self.fork.dispatch(dict(command, operation="checkpoint_discard"))["status"],
+                         "discarded")
+        detail = self.fork.dispatch(dict(command, operation=OBSERVE_RESTORE_DETAIL))["detail"]
+        error = detail["first_criu_error"]
+        self.assertEqual(error["summary"], "CRIU mount.c:321: cannot open <path> (EACCES=13)")
+        self.assertEqual(error["line_sha256"], hashlib.sha256(first).hexdigest())
+        self.assertNotIn("PRIVATE", str(detail))
+        old = self.fork.dispatch(dict(command, operation=OBSERVE_PREPARE_FAILURE))
+        self.assertEqual(set(old["failure"]), {"stage", "errno", "exit_status"})
+        raw = self.fork.dispatch(dict(command, operation=OBSERVE_RESTORE_RAW))["raw"]
+        self.assertEqual(base64.b64decode(raw["first_criu_error"]), first)
+        with self.assertRaises(ValueError):
+            self.fork.dispatch(dict(command, operation=OBSERVE_RESTORE_RAW,
+                                    plan=dict(original, material_sha256="b" * 64)))
+        self.effects.execute.assert_called_once_with(plan)
+
+
+    def test_only_all_ready_routes_observed_and_replay_never_launches_twice(self):
+        first, second = self.original(0), self.original(1)
+        for message in [first, second]:
+            self.assertEqual(_dispatch(None, message, self.fork)["status"], "routed")
+            replay = dict(message)
+            replay.pop("access_token")
+            self.assertEqual(_dispatch(None, replay, self.fork)["status"], "routed")
+        self.assertEqual(self.listeners.launch.call_count, 2)
+        self.assertEqual(_dispatch(None, {"operation": "observe", "batch_id": "history"},
+                                   self.fork)["status"], "ready")
+        released = _dispatch(None, {"operation": "release", "batch_id": "history",
+                                    "branch_id": "branch-history-0"}, self.fork)
+        self.assertEqual(released["released"], ["branch-history-0"])
+        self.assertEqual(released["branches"], [{"branch_id": "branch-history-1", "port": 31001}])
+
+    def test_exited_registered_listener_settles_original_activation(self):
+        first = self.original(0)
+        self.assertEqual(self.fork.dispatch(first)["status"], "routed")
+        self.listeners.ready.return_value = False
+        self.assertEqual(self.fork.dispatch(first)["status"], "unknown")
+        self.listeners.exited.side_effect = PermissionError("unreadable proc")
+        self.assertEqual(self.fork.dispatch(first)["status"], "unknown")
+        self.listeners.exited.side_effect = None
+        self.listeners.exited.return_value = True
+        observe = {key: value for key, value in first.items() if key != "access_token"}
+        observed = self.fork.dispatch(observe)
+        self.assertEqual(observed["status"], "failed")
+        self.listeners.ready.return_value = True
+        self.assertEqual(self.fork.dispatch(observe)["status"], "routed")
+        self.listeners.ready.return_value = False
+        reply = self.fork.dispatch(first)
+        self.assertEqual(reply["original"], first["original"])
+        self.assertEqual(reply["status"], "failed")
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.listeners.ready.return_value = True
+        self.assertEqual(self.fork.dispatch(first), reply)
+        self.listeners.launch.assert_called_once()
+        self.assertEqual(self.fork.dispatch({
+            "operation": "checkpoint_discard", "version": 1, "plan": first["original"]["plan"],
+        })["status"], "discarded")
+
+    def test_prepare_refusal_replays_from_original_journal_and_discards(self):
+        first, second = self.original(0), self.original(1)
+        plan = Plan.parse(second["original"]["plan"])
+        path = self.owner.state / (plan.operation_id + ".json")
+        self.owner._write(path, {"plan": plan.wire(), "phase": "imported"})
+        self.effects.ready = False
+        command = {"operation": "checkpoint_prepare", "version": 1, "plan": plan.wire()}
+        refused = self.fork.dispatch(command)
+        self.assertEqual(refused["status"], "unavailable")
+        self.owner.close()
+        self.owner = CheckpointGuest(self.owner.state, "vm-c", 9, self.effects, max_plans=8)
+        self.addCleanup(self.owner.close)
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.effects.ready = True
+        self.assertEqual(self.fork.dispatch({**command, "operation": "checkpoint_observe"}), refused)
+        self.assertEqual(self.fork.dispatch(command), refused)
+        self.assertEqual(self.effects.executions, [])
+        for original in (first["original"], second["original"]):
+            reply = self.fork.dispatch({"operation": "checkpoint_discard", "version": 1,
+                                        "plan": original["plan"]})
+            self.assertEqual(reply["status"], "discarded")
+
+    def test_cold_import_probe_in_progress_keeps_original_plan_retryable(self):
+        plan = Plan.parse(self.original(0)["original"]["plan"])
+        path = self.owner.state / (plan.operation_id + ".json")
+        path.unlink()
+        wait = Mock(side_effect=[False, True])
+        self.fork = HistoricalForkGuest(self.owner, self.listeners, wait_for_tools=wait)
+        self.effects.ready = False
+        self.effects.import_materials = Mock()
+        with self.assertRaises(TimeoutError):
+            self.fork.import_materials(plan, None, None, None, ())
+        self.assertFalse(path.exists())
+        self.effects.ready = True
+        self.fork.import_materials(plan, None, None, None, ())
+        self.assertEqual(self.owner._row(path, plan)["phase"], "imported")
+        self.effects.import_materials.assert_called_once()
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux PID identities")
+    def test_confirmed_exit_checks_both_original_listener_processes(self):
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as relay:
+            binding = {"envd": asdict(Process.read(os.getpid())),
+                       "relay": asdict(Process.read(relay.pid))}
+            self.assertFalse(BranchListeners.exited(binding))
+            relay.communicate(input=b"stop\n", timeout=3)
+            self.assertTrue(BranchListeners.exited(binding))
+
+    def test_wrong_prepared_and_second_launch_failure_are_fenced_for_cleanup(self):
+        first, second = self.original(0), self.original(1)
+        wrong = copy.deepcopy(first)
+        wrong["original"]["prepared"] = [0] * 32
+        self.assertEqual(self.fork.dispatch(wrong)["status"], "unknown")
+        self.listeners.launch.assert_not_called()
+        self.assertEqual(self.fork.dispatch(first)["status"], "routed")
+        self.listeners.launch.side_effect = OSError("second listener refused")
+        self.assertEqual(self.fork.dispatch(second)["status"], "failed")
+        self.assertEqual(self.fork.dispatch(second)["status"], "failed")
+        self.assertEqual(self.listeners.launch.call_count, 2)
+        self.assertEqual(self.fork.branch_control({"operation": "observe", "batch_id": "history"}),
+                         {"status": "pending", "batch_id": "history"})
+        for message in [first, second]:
+            self.assertEqual(self.fork.dispatch({
+                "operation": "checkpoint_discard", "version": 1,
+                "plan": message["original"]["plan"],
+            })["status"], "discarded")
+        self.assertEqual(self.effects.discards, ["branch-history-0", "branch-history-1"])
+
+    def frozen_pair(self):
+        original = [self.original(index) for index in range(2)]
+        for request in original:
+            self.assertEqual(self.fork.dispatch(request)["status"], "routed")
+        roster = []
+        for request in original:
+            work = request["original"]
+            plan = work["plan"]
+            roster.append({
+                "selector": {"batch": {"parent": plan["target"]["session_id"], "incarnation": 1,
+                                       "checkpoint": plan["checkpoint_id"], "batch": work["batch_id"]},
+                             "operation": {"deployment": "scope", "owner": "1", "window": 1, "sequence": 2},
+                             "branch": plan["candidate_id"]},
+                "target": {"sandbox": plan["candidate_id"], "port": work["port"]},
+            })
+        root = self.owner.state.parent
+        journal, data, cgroups = (root / name for name in ("legacy", "legacy-data", "legacy-cgroups"))
+        for path in (journal, data, cgroups):
+            path.mkdir()
+        fanout = SimpleNamespace(state=journal, backend=SimpleNamespace(data=data, cgroups=cgroups))
+        self.owner.has_pending_effects = lambda: False
+        guest = WholeVmGuest(self.fork, fanout)
+        self.listeners.evidence.side_effect = lambda plan, _row, **_: {
+            "kind": "retained", "listener_port": next(m["target"]["port"] for m in roster
+                                                      if m["target"]["sandbox"] == plan.candidate_id)}
+        freeze = {"source_runtime_id": "vm-c", "source_generation": 9, "capture": {"original": "capture"},
+                  "source_work_sha256": "a" * 64, "full_work_sha256": "b" * 64,
+                  "roster_sha256": "c" * 64, "members": roster}
+        expose = {"version": 1, "operation": "checkpoint_freeze_whole_vm_branches", "freeze": freeze}
+        binding = {"operation_id": "restore-original", "work_sha256": "d" * 64, "manifest_sha256": "e" * 64,
+                   "previous": {"runtime_id": "vm-c", "generation": 9},
+                   "runtime": {"runtime_id": "vm-d", "generation": 10}}
+        return guest, expose, binding
+
+    def test_frozen_roster_installs_one_retained_and_one_revoked_with_read_only_replay(self):
+        self.effects.discard = Mock(return_value=True)
+        self.listeners.launch.return_value["members"] = []
+        self.listeners.discarded.return_value = True
+        guest, freeze, binding = self.frozen_pair()
+        self.assertEqual(guest.dispatch(freeze)["status"], "frozen")
+        self.assertTrue(guest.blocks_fanout())
+        self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_bind_runtime",
+                                         "binding": binding})["status"], "bound")
+        self.listeners.replace.return_value = {"envd": {"pid": 77}, "members": []}
+        wire = "checkpoint_restore_whole_vm_branch"
+        observe = "checkpoint_observe_restored_whole_vm_branch"
+        roster = freeze["freeze"]["members"]
+        retained = {"binding": binding, "roster_sha256": "c" * 64, "decision_sha256": "f" * 64,
+                    "member": roster[0], "credential_sha256": hashlib.sha256(b"9" * 64).hexdigest()}
+        self.assertEqual(guest.dispatch({"version": 1, "operation": observe, "restore": retained})["status"],
+                         "unknown")
+        reply = guest.dispatch({"version": 1, "operation": wire, "restore": retained, "token": "9" * 64})
+        self.assertEqual(reply["status"], "installed")
+        self.assertNotIn("9" * 64, repr(reply))
+        self.assertTrue(guest.blocks_fanout())
+        self.assertEqual(guest.dispatch({"version": 1, "operation": observe, "restore": retained}), reply)
+        self.listeners.replace.assert_called_once()
+        revoked = dict(retained, member=roster[1], credential_sha256=None)
+        with patch("tools.hot_fanout.whole_vm._port_rows", return_value=[]):
+            receipt = guest.dispatch({"version": 1, "operation": wire, "restore": revoked})
+            self.assertEqual(receipt["proof"]["kind"], "discard")
+            self.assertFalse(guest.blocks_fanout())
+            self.assertEqual(guest.dispatch({"version": 1, "operation": observe, "restore": revoked}), receipt)
+            changed = dict(revoked, decision_sha256="a" * 64)
+            self.assertEqual(guest.dispatch({"version": 1, "operation": wire, "restore": changed})["status"],
+                             "unknown")
+        self.effects.discard.assert_called_once()
+
+    def test_failed_credential_replacement_returns_original_errno_without_retrying(self):
+        self.effects.discard = Mock(return_value=True)
+        guest, freeze, binding = self.frozen_pair()
+        self.assertEqual(guest.dispatch(freeze)["status"], "frozen")
+        self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_bind_runtime",
+                                         "binding": binding})["status"], "bound")
+        self.listeners.replace.side_effect = OSError(errno.EADDRINUSE, "original listener unavailable")
+        work = {"binding": binding, "roster_sha256": "c" * 64, "decision_sha256": "f" * 64,
+                "member": freeze["freeze"]["members"][0],
+                "credential_sha256": hashlib.sha256(b"9" * 64).hexdigest()}
+        install = {"version": 1, "operation": "checkpoint_restore_whole_vm_branch",
+                   "restore": work, "token": "9" * 64}
+        fault = guest.dispatch(install)
+        self.assertEqual(fault["fault"]["errno"], errno.EADDRINUSE)
+        self.assertEqual(guest.dispatch(install), fault)
+        self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
+                                         "restore": work}), fault)
+        self.assertTrue(guest.blocks_fanout())
+        self.listeners.replace.assert_called_once()
+
+    def test_frozen_roster_excludes_a_branch_closed_before_snapshot(self):
+        guest, freeze, _ = self.frozen_pair()
+        members = freeze["freeze"]["members"]
+        original = {"operation": "release", "batch_id": "history", "branch_id": members[0]["target"]["sandbox"]}
+        closed = _dispatch(None, original, self.fork)
+        self.assertEqual(closed["released"], [original["branch_id"]])
+        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "physical-roster-differs")
+        current = dict(freeze, freeze=dict(freeze["freeze"], members=members[1:]))
+        self.assertEqual(guest.dispatch(current)["status"], "frozen")
+        self.assertEqual(self.listeners.freeze.call_count, 1)
+
+
+class RestoreDetailCommandTests(unittest.TestCase):
+    def test_whole_root_restore_passes_only_local_candidate_mount_sources(self):
+        keeper = Process.read(os.getpid())
+        with tempfile.TemporaryDirectory() as scratch, patch(
+                "tools.hot_fanout.checkpoint_linux._run_tool") as run:
+            work = Path(scratch)
+            _criu(keeper, "restore", work / "images", work, "--restore-detached", root_view=Path("/"))
+            argv, = run.call_args.args
+            external = [argv[index + 1] for index, item in enumerate(argv) if item == "--external"]
+            self.assertEqual(external, ["mnt[sandproof-root]:/", *(
+                f"mnt[sandproof-{name}]:{work / 'restore-mounts' / name}"
+                for name in ("proc", "sys", "dev", "dev-pts", "dev-shm", "run"))])
+            self.assertEqual({path.name for path in (work / "restore-mounts").iterdir()},
+                             {"proc", "sys", "dev", "dev-pts", "dev-shm", "run"})
+            self.assertTrue(any("localize_restore_mounts" in entry for entry in argv))
+
+    def test_cgroup_exec_and_archive_error_stages_are_distinct(self):
+        fake_nsenter = [sys.executable, "-c",
+                        "import os,sys; args=sys.argv[2:]; os.execv(args[0], args)", "--"]
+        fake_criu = [sys.executable, "-c",
+                     "import os; os.write(2,b'Error (criu/mount.c:13): cannot open <x>\\n'); exit(1)"]
+        with tempfile.TemporaryFile() as member:
+            examples = (
+                (member.fileno(), ["/nonexistent-sandproof-nsenter", "--", *fake_criu],
+                 ("joined", "exec_error", "unknown")),
+                (member.fileno(), [*fake_nsenter, "/nonexistent-sandproof-tool"],
+                 ("joined", "entered", "exec_error")),
+                (member.fileno(), [*fake_nsenter, *fake_criu], ("joined", "entered", "criu_started")),
+            )
+            for fd, argv, expected in examples:
+                with self.subTest(expected=expected):
+                    observer = RestoreDetail()
+                    with self.assertRaises(OSError):
+                        _run_tool(wrap(argv, fd, observer), fds=(fd,), observer=observer)
+                    self.assertEqual(tuple(observer.detail[field] for field in
+                                           ("cgroup", "namespace", "tool")), expected)
+                    self.assertEqual(observer.detail["exit_status"], 1)
+        with open(os.devnull, "rb") as member:
+            observer = RestoreDetail()
+            with self.assertRaises(OSError):
+                _run_tool(wrap([*fake_nsenter, *fake_criu], member.fileno(), observer),
+                          fds=(member.fileno(),), observer=observer)
+            self.assertEqual((observer.detail["cgroup"], observer.detail["cgroup_errno"]),
+                             ("write_error", errno.EBADF))
+            self.assertEqual(observer.detail["namespace"], "unknown")
+        with tempfile.TemporaryFile() as member:
+            observer = RestoreDetail()
+            setup = whole_root.restore_mount_launcher(-1, -1, "/unused", observer.marker)
+            argv = wrap([*fake_nsenter, *fake_criu], member.fileno(), observer, setup)
+            with self.assertRaises(OSError):
+                _run_tool(argv, fds=(member.fileno(),), observer=observer)
+            self.assertEqual(observer.detail["cgroup"], "joined")
+            self.assertEqual(observer.detail["namespace"], "exec_error")
+            self.assertIsNotNone(observer.detail["namespace_errno"])
+            self.assertEqual(observer.detail["tool"], "unknown")
+
+    def test_first_error_is_bounded_and_loader_has_its_own_evidence(self):
+        observer = RestoreDetail()
+        for event in ("cgroup_joined", "namespace_entered", "tool_invoked"):
+            observer.feed(f"{observer.marker} {event}\n".encode())
+        observer.feed(b"/usr/lib/sandproof-checkpoint/loader: error while loading shared libraries: "
+                      + b"SECRET" * 1000 + b"\n")
+        self.assertTrue(observer.detail["stderr_limited"])
+        self.assertEqual(observer.detail["tool"], "loader_error")
+        self.assertEqual(len(base64.b64decode(observer.raw["first_tool_error"])), 512)
+        self.assertNotIn("SECRET", str(observer.detail))
+
+    def test_fixed_criu_file_mode_error_retains_both_octal_modes_without_path(self):
+        for prefix in (b"", b"(00.010000) ", b"   222: ", b"(00.010000)    222: "):
+            with self.subTest(prefix=prefix):
+                observer = RestoreDetail()
+                for event in ("cgroup_joined", "namespace_entered", "tool_invoked"):
+                    observer.feed(f"{observer.marker} {event}\n".encode())
+                original = (prefix + b"Error (criu/files-reg.c:2294): "
+                            b"File /PRIVATE has bad mode 040700 (expect 040755)")
+                observer.feed(original + b"\nFile r/w/x checks can be skipped\n")
+                observer.feed(b"Error (criu/cr-restore.c:404): Restore failed\n")
+                first = observer.detail["first_criu_error"]
+                self.assertEqual(first["code"], "invalid")
+                self.assertEqual(first["summary"],
+                                 "CRIU files-reg.c:2294: File <path> has bad mode 040700 (expect 040755)")
+                self.assertEqual(base64.b64decode(observer.raw["first_criu_error"]), original)
+
+    def test_criu_error_source_header_and_positive_entry_are_retained(self):
+        observer = RestoreDetail()
+        for event in ("cgroup_joined", "namespace_entered", "tool_invoked"):
+            observer.feed(f"{observer.marker} {event}\n".encode())
+        observer.feed(b"   222: Error (criu/include/namespaces.h:27): cannot open /private: No such file or directory\n")
+        self.assertEqual(observer.detail["first_criu_error"]["summary"],
+                         "CRIU namespaces.h:27: cannot open <path> (ENOENT=2)")
+
+class HistoricalRelayTests(unittest.TestCase):
+    def test_whole_root_bundle_is_pinned_from_the_exact_restored_worker(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            worker = Process.read(os.getpid())
+            keeper = SimpleNamespace(pid=-1, pid_namespace=worker.pid_namespace)
+            candidate = SimpleNamespace(init=keeper, merged=Path("/"))
+            checkpoint = SimpleNamespace(candidate_lookup=Mock(return_value=candidate))
+            listeners = BranchListeners(checkpoint, SimpleNamespace(envd=Path(os.devnull), envd_sha256=""),
+                                        Path(scratch) / "listeners")
+            listeners.effects.candidate_state = Mock(return_value="T")
+            plan = SimpleNamespace(scope=guest_linux.WHOLE_ROOT_SCOPE)
+
+            def start(_plan, _receipt, _candidate, _port, _token, net, pid, *, whole_root_fds):
+                mount, root = whole_root_fds
+                paths = ("/proc/self/ns/net", "/proc/self/ns/pid", "/proc/self/ns/mnt", "/")
+                for descriptor, path in zip((net, pid, mount, root), paths, strict=True):
+                    self.assertTrue(os.path.samestat(os.fstat(descriptor), os.stat(path)))
+                return "started"
+
+            with (patch.object(listeners, "_start", side_effect=start) as activate,
+                  patch.object(fork_guest.whole_root, "validate_view") as validate_view):
+                self.assertEqual(listeners.launch(plan, {"process": asdict(worker)}, 31000, "test"), "started")
+                stale = Process(worker.pid, worker.start_ticks + 1, worker.pid_namespace)
+                with self.assertRaisesRegex(ValueError, "worker changed"):
+                    listeners.launch(plan, {"process": asdict(stale)}, 31000, "test")
+            self.assertEqual(activate.call_count, 1)
+            validate_view.assert_any_call(worker, candidate.merged)
+
+    def test_whole_root_sdk_child_enters_candidate_mount_namespace_and_root(self):
+        class BeforeExec(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            native = SimpleNamespace(last_cap=40)
+            checkpoint = SimpleNamespace(candidate_lookup=Mock())
+            listeners = BranchListeners(checkpoint, native, base / "listeners", workspace_envd=Path(os.devnull))
+            listeners.effects.candidate_state = Mock(return_value="T")
+            plan = SimpleNamespace(candidate_id="branch-sdk", scope=guest_linux.WHOLE_ROOT_SCOPE)
+            pidns = os.open("/proc/self/ns/pid", os.O_RDONLY)
+            candidate = SimpleNamespace(init=SimpleNamespace(pid_namespace=os.fstat(pidns).st_ino),
+                                        scope=base / "scope", merged=base / "mounted")
+            envd = os.open(os.devnull, os.O_RDONLY)
+            root = Mock(side_effect=AssertionError("unexpected second SDK root"))
+            join = Mock(side_effect=BeforeExec)
+            relay_started = False
+
+            def enter_sdk_child(_scope, launch):
+                nonlocal relay_started
+                if relay_started:
+                    launch()
+                relay_started = True
+                return 1
+
+            try:
+                with (patch.object(fork_guest.socket, "socket", return_value=MagicMock()),
+                      patch.object(fork_guest, "_spawn_member", side_effect=enter_sdk_child),
+                      patch.object(fork_guest, "pin_envd", return_value=envd),
+                      patch.object(fork_guest, "_close_extra"),
+                      patch.object(fork_guest.os, "setns"),
+                      patch.object(fork_guest.os, "fork", return_value=0),
+                      patch.object(fork_guest, "_root", root),
+                      patch.object(fork_guest, "_enter_existing_root", join)):
+                    with self.assertRaises(BeforeExec):
+                        listeners._start(plan, {}, candidate, 31000, "test-only", pidns, pidns,
+                                         whole_root_fds=(71, 72))
+            finally:
+                os.close(pidns)
+            join.assert_called_once_with(71, 72, 40)
+            root.assert_not_called()
+            self.assertFalse((listeners.data / plan.candidate_id).exists())
+
+    def test_sdk_child_binds_the_original_candidate_workspace_before_pivot(self):
+        class BeforePivot(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            workspace = base / "candidate-work"
+            workspace.mkdir()
+            native = SimpleNamespace(lowers=(base / "root-layer",), last_cap=40)
+            native.lowers[0].mkdir()
+            native.lowers[0].chmod(0o755)
+            checkpoint = SimpleNamespace(candidate_lookup=Mock())
+            listeners = BranchListeners(checkpoint, native, base / "listeners", workspace_envd=Path(os.devnull))
+            listeners.effects.candidate_state = Mock(return_value="T")
+            plan = SimpleNamespace(candidate_id="branch-sdk")
+            pidns = os.open("/proc/self/ns/pid", os.O_RDONLY)
+            candidate = SimpleNamespace(init=SimpleNamespace(pid_namespace=os.fstat(pidns).st_ino),
+                                        scope=base / "scope", merged=workspace)
+            envd = os.open(os.devnull, os.O_RDONLY)
+            libc = Mock()
+            libc.unshare.return_value = 0
+            mounted = Mock()
+            relay_started = False
+
+            def enter_sdk_child(_scope, launch):
+                nonlocal relay_started
+                if relay_started:
+                    launch()
+                relay_started = True
+                return 1
+
+            try:
+                original_umask = os.umask(0o777)
+                with (patch.object(fork_guest.socket, "socket", return_value=MagicMock()),
+                      patch.object(fork_guest, "_spawn_member", side_effect=enter_sdk_child),
+                      patch.object(fork_guest, "pin_envd", return_value=envd),
+                      patch.object(fork_guest, "_close_extra"),
+                      patch.object(fork_guest.os, "setns"),
+                      patch.object(fork_guest.os, "fork", return_value=0),
+                      patch.object(fork_guest.ctypes, "CDLL", return_value=libc),
+                      patch.object(guest_linux.os, "chdir"),
+                      patch.object(guest_linux, "_mount", mounted),
+                      patch.object(guest_linux, "_pivot", side_effect=BeforePivot)):
+                    with self.assertRaises(BeforePivot):
+                        listeners._start(plan, {}, candidate, 31000, "test-only", pidns, pidns)
+            finally:
+                os.umask(original_umask)
+                os.close(pidns)
+            work = listeners.data / plan.candidate_id / "root" / "work"
+            self.assertTrue(work.is_dir())
+            mounted.assert_called_with(libc, workspace, work, flags=4096)
+            slot = listeners.data / plan.candidate_id
+            modes = [stat.S_IMODE(path.stat().st_mode) for path in
+                     (slot, slot / "root", slot / "upper", slot / "work")]
+            self.assertEqual(modes, [0o700, 0o700, 0o755, 0o700])
+
+    @unittest.skipUnless(Path("/proc/self/net/tcp").exists(), "requires Linux TCP observations")
+    def test_listener_requires_the_exact_live_socket_owner(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            owner = Process.read(os.getpid())
+            stale = Process(owner.pid, owner.start_ticks + 1, owner.pid_namespace)
+            self.assertTrue(_owns_port(owner, port))
+            self.assertFalse(_owns_port(stale, port))
+        self.assertFalse(_owns_port(owner, port))
+
+    def test_sdk_relay_preserves_both_streams_and_write_half_close(self):
+        sender, left = socket.socketpair()
+        right, receiver = socket.socketpair()
+
+        def copy_bytes(endpoint, sent, received):
+            endpoint.sendall(sent)
+            endpoint.shutdown(socket.SHUT_WR)
+            read = bytearray()
+            while block := endpoint.recv(8192):
+                read.extend(block)
+            received.append(bytes(read))
+
+        with sender, left, right, receiver:
+            for endpoint in (sender, receiver):
+                endpoint.settimeout(2)
+            first, second = b"a" * 200000, b"b" * 200000
+            first_received, second_received, errors = [], [], []
+
+            def run(callback, *args):
+                try:
+                    callback(*args)
+                except BaseException as error:
+                    errors.append(error)
+
+            threads = [threading.Thread(target=run, args=args, daemon=True) for args in [
+                (_pump, left, right), (copy_bytes, sender, first, first_received),
+                (copy_bytes, receiver, second, second_received),
+            ]]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=3)
+            self.assertTrue(all(not thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(first_received, [second])
+            self.assertEqual(second_received, [first])

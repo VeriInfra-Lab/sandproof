@@ -31,9 +31,11 @@ CLONE_NEWNS = 0x00020000
 CLONE_NEWPID = 0x20000000
 CLONE_INTO_CGROUP = 0x200000000
 SYS_CLONE3 = 435  # Linux x86_64 and aarch64.
+MS_RDONLY = 1
 MS_NOSUID = 2
 MS_NODEV = 4
 MS_NOEXEC = 8
+MS_BIND = 4096
 MS_REC = 16384
 MS_PRIVATE = 1 << 18
 PR_SET_NO_NEW_PRIVS = 38
@@ -41,6 +43,7 @@ PR_CAPBSET_DROP = 24
 MNT_DETACH = 2
 DEVICE_CAPS = {0, 1, 3, 4, 5, 6, 7}
 OVERLAY_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
+WHOLE_ROOT_SCOPE = "training-whole-root-v1"
 LOGGER = logging.getLogger(__name__)
 
 
@@ -91,18 +94,41 @@ def _restrict(libc, last_cap):
     _checked(libc.capset(ctypes.byref(header), data), "set fan-out capabilities")
 
 
-def _root(libc, slot, lowers, last_cap):
-    _checked(libc.unshare(CLONE_NEWNS), "create fan-out mount namespace")
-    _mount(libc, None, "/", flags=MS_PRIVATE | MS_REC)
+def _mount_root_overlay(libc, slot, lowers, *, flags=0):
     options = (f"lowerdir={':'.join(map(str, lowers))},upperdir={slot / 'upper'},"
                f"workdir={slot / 'work'},index=off,metacopy=off,redirect_dir=off")
     if len(os.fsencode(options)) >= os.sysconf("SC_PAGE_SIZE"):
         raise ValueError("fan-out overlay paths exceed kernel option limit")
     merged = slot / "root"
-    _mount(libc, "overlay", merged, "overlay", options=options)
+    _mount(libc, "overlay", merged, "overlay", flags=flags, options=options)
+    return merged
+
+
+def _root(libc, slot, lowers, last_cap, *, workspace=None):
+    _checked(libc.unshare(CLONE_NEWNS), "create fan-out mount namespace")
+    _mount(libc, None, "/", flags=MS_PRIVATE | MS_REC)
+    merged = _mount_root_overlay(libc, slot, lowers)
+    if workspace is not None:
+        work = merged / "work"
+        work.mkdir(exist_ok=True)
+        if not stat.S_ISDIR(work.lstat().st_mode):
+            raise ValueError("branch workspace mountpoint must be a directory")
+        _mount(libc, workspace, work, flags=MS_BIND)
+    _enter_root(libc, merged, last_cap)
+
+
+def _enter_root(libc, merged, last_cap, *, whole_root=False):
     os.chdir(merged)
     _pivot(libc)
-    for target in ("/dev", "/proc", "/run", "/tmp"):
+    _root_runtime_mounts(libc, whole_root=whole_root)
+    _finish_branch_root(libc, last_cap)
+
+
+def _root_runtime_mounts(libc, *, whole_root=False):
+    targets = ("/dev", "/proc", "/run", "/tmp")
+    if whole_root:
+        targets += ("/sys",)
+    for target in targets:
         # Reject mountpoint indirection from a prepared root image.
         if not stat.S_ISDIR(os.lstat(target).st_mode):
             raise ValueError("fan-out root mountpoint must be a directory")
@@ -132,7 +158,14 @@ def _root(libc, slot, lowers, last_cap):
     _mount(libc, "tmpfs", "/dev/shm", "tmpfs", flags=restricted, options="mode=1777")
     _mount(libc, "tmpfs", "/run", "tmpfs", flags=restricted, options="mode=0755")
     os.mkdir("/run/lock", 0o755)
-    _mount(libc, "tmpfs", "/tmp", "tmpfs", flags=MS_NODEV | MS_NOSUID, options="mode=1777")
+    if whole_root:
+        # The whole-root profile persists ordinary /tmp in the system layer.
+        _mount(libc, "sysfs", "/sys", "sysfs", flags=restricted | MS_RDONLY)
+    else:
+        _mount(libc, "tmpfs", "/tmp", "tmpfs", flags=MS_NODEV | MS_NOSUID, options="mode=1777")
+
+
+def _finish_branch_root(libc, last_cap):
     _restrict(libc, last_cap)
     fd = os.open("/dev/null", os.O_RDWR | os.O_CLOEXEC)
     try:
@@ -140,6 +173,26 @@ def _root(libc, slot, lowers, last_cap):
             os.dup2(fd, standard)
     finally:
         os.close(fd)
+
+
+def _enter_existing_root(mount_fd, root_fd, last_cap):
+    """Use the keeper's existing mount namespace and root, including its mounts."""
+    os.setns(mount_fd, CLONE_NEWNS)
+    os.fchdir(root_fd)
+    os.chroot(".")
+    os.chdir("/")
+    os.close(mount_fd)
+    os.close(root_fd)
+    _finish_branch_root(ctypes.CDLL(None, use_errno=True), last_cap)
+
+
+def _whole_root_matches(process, merged):
+    try:
+        return (process.current()
+                and os.path.samestat(Path(f"/proc/{process.pid}/root").stat(), merged.stat())
+                and process.current())
+    except (FileNotFoundError, ProcessLookupError):
+        return False
 
 
 def _write_control(path, value):
@@ -162,6 +215,14 @@ class CloneArgs(ctypes.Structure):
 def _spawn_member(cgroup, work):
     """Start a new process directly inside one reserved cgroup v2 scope."""
     fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        return _spawn_member_fd(fd, work)
+    finally:
+        os.close(fd)
+
+
+def _spawn_member_fd(fd, work):
+    """Clone into a pinned scope, closing the child's copy before running work."""
     args = CloneArgs(flags=CLONE_INTO_CGROUP, exit_signal=signal.SIGCHLD, cgroup=fd)
     # PyDLL keeps the GIL while crossing the syscall. The donor is verified
     # single-threaded and the CPython fork hooks reset interpreter state.
@@ -171,27 +232,25 @@ def _spawn_member(cgroup, work):
     api.PyOS_BeforeFork.restype = None
     api.PyOS_AfterFork_Parent.restype = None
     api.PyOS_AfterFork_Child.restype = None
-    try:
-        api.PyOS_BeforeFork()
-        pid = syscall(ctypes.c_long(SYS_CLONE3), ctypes.byref(args),
-                      ctypes.c_size_t(ctypes.sizeof(args)))
-        error = ctypes.get_errno()
-        if pid == 0:
-            api.PyOS_AfterFork_Child()
-            os.close(fd)
-            try:
-                work()
-            except OSError as error:
-                LOGGER.warning("fan-out child setup failed (errno %s)", error.errno)
-            except (RuntimeError, ValueError):
-                LOGGER.warning("fan-out child setup rejected")
-            finally:
-                os._exit(1)
-        api.PyOS_AfterFork_Parent()
-        if pid < 0:
-            raise OSError(error, "clone3 into fan-out cgroup")
-    finally:
+    api.PyOS_BeforeFork()
+    pid = syscall(ctypes.c_long(SYS_CLONE3), ctypes.byref(args),
+                  ctypes.c_size_t(ctypes.sizeof(args)))
+    error = ctypes.get_errno()
+    if pid == 0:
+        api.PyOS_AfterFork_Child()
         os.close(fd)
+        try:
+            work()
+        except OSError as error:
+            LOGGER.warning("fan-out child setup failed (errno %s)", error.errno)
+        except (RuntimeError, ValueError):
+            LOGGER.warning("fan-out child setup rejected")
+        finally:
+            os._exit(1)
+    api.PyOS_AfterFork_Parent()
+    if pid < 0:
+        raise OSError(error, "clone3 into fan-out cgroup")
+    return pid
 
 
 def _wait_exit(pid):
@@ -315,15 +374,47 @@ def _owns_tcp_listener(cgroup, port, *, observe=False):
     return bool(listening) and listening == origins
 
 
+def pin_envd(path, expected_sha256=ENVD_SHA256):
+    envd = os.memfd_create("sandproof-envd", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        # Execute the checked bytes even if the configured path is later
+        # replaced. The donor and its children cannot modify the payload.
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        pinned = os.open(path, flags)
+        with os.fdopen(pinned, "rb") as source, os.fdopen(os.dup(envd), "wb") as target:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError("fan-out envd must be a regular executable image")
+            if os.fstat(source.fileno()).st_size > 64 * 1024 * 1024:
+                raise ValueError("fan-out envd executable image too large")
+            expected = os.fstat(source.fileno()).st_size
+            for _ in range((expected + 1024 * 1024 - 1) // (1024 * 1024)):
+                target.write(source.read(1024 * 1024))
+            if source.read(1):
+                raise ValueError("fan-out envd grew while copying the executable")
+        os.lseek(envd, 0, os.SEEK_SET)
+        with os.fdopen(os.dup(envd), "rb") as payload:
+            if hashlib.file_digest(payload, "sha256").hexdigest() != expected_sha256:
+                raise ValueError("fan-out envd does not match the pinned build")
+        os.fchmod(envd, 0o500)
+        fcntl.fcntl(envd, fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+        return envd
+    except BaseException:
+        os.close(envd)
+        raise
+
 class LinuxGuest:
     """Bind one pre-prepared live donor and frozen root layers to the guest gate."""
 
     def __init__(self, data, cgroups, lowers, envd, *, startup_timeout=10, cleanup_timeout=5,
-                 default_user="user", default_workdir="/home/user"):
+                 default_user="user", default_workdir="/home/user", envd_sha256=ENVD_SHA256):
         self.data = Path(data)
         self.cgroups = Path(cgroups)
         self.lowers = tuple(Path(lower) for lower in lowers)
         self.envd = Path(envd)
+        if not isinstance(envd_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", envd_sha256):
+            raise ValueError("fan-out requires a sealed envd digest")
+        self.envd_sha256 = envd_sha256
         self.startup_timeout = startup_timeout
         self.cleanup_timeout = cleanup_timeout
         self.default_user = default_user
@@ -358,29 +449,8 @@ class LinuxGuest:
             if int(fd.name) > 2 and int(fd.name) not in manager_fds:
                 raise ValueError("fan-out checkpoint requires closed nonstandard descriptors")
 
-        envd = os.memfd_create("sandproof-envd", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        envd = pin_envd(self.envd, self.envd_sha256)
         try:
-            # Execute the checked bytes even if the configured path is later
-            # replaced. The donor and its children cannot modify the payload.
-            flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-            pinned = os.open(self.envd, flags)
-            with os.fdopen(pinned, "rb") as source, os.fdopen(os.dup(envd), "wb") as target:
-                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                    raise ValueError("fan-out envd must be a regular executable image")
-                if os.fstat(source.fileno()).st_size > 64 * 1024 * 1024:
-                    raise ValueError("fan-out envd executable image too large")
-                expected = os.fstat(source.fileno()).st_size
-                for _ in range((expected + 1024 * 1024 - 1) // (1024 * 1024)):
-                    target.write(source.read(1024 * 1024))
-                if source.read(1):
-                    raise ValueError("fan-out envd grew while copying the executable")
-            os.lseek(envd, 0, os.SEEK_SET)
-            with os.fdopen(os.dup(envd), "rb") as payload:
-                if hashlib.file_digest(payload, "sha256").hexdigest() != ENVD_SHA256:
-                    raise ValueError("fan-out envd does not match the pinned build")
-            os.fchmod(envd, 0o500)
-            fcntl.fcntl(envd, fcntl.F_ADD_SEALS,
-                        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
             manager, donor = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             try:
                 self.donor = os.fork()

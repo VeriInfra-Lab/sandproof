@@ -61,6 +61,27 @@ HTTP、持久化和实机分别按下面的产品路径取证。
   新分支 ID、预留及退额；覆盖父 VM 离线后在同宿主恢复、删除与已有引用竞争、多分支部分失败收尾。
   证据按确切候选记录，原型的本地账本结果与产品实机回执分开。
 
+### 运行中检查点来宾验收（#1179）
+
+[私有协议组件回归](../tools/tests/test_checkpoint_guest.py)覆盖样例、旧 probe、运行代和版本拒绝、重开后按原计划读回丢失的效果以及迟到准备的丢弃围栏。组件入口使用受控效果，原版 SDK 与 CRIU/DeltaFS 的接线须在主控登记的 ning KVM 租约下另行检查。
+
+离线装配用 [build_workspace_checkpoint_guest.py](../tools/build_workspace_checkpoint_guest.py) 的 `--assets`、`--inventory-sha256`、`--output`。
+受信材料目录提供 `inputs.json`，按文件名登记 `bytes` 和 `sha256`，包含 `rootfs.ext4`、`kernel`、`criu-real`、动态加载器 `loader` 及 CRIU 依赖的实际 SONAME 文件。装配器用[原型输入锁](../references/checkpoint-guest.json)核对前三项，并用独立提供的清单摘要核对全量输入。使用受信 Linux x86_64 的 e2fsprogs 对私有镜像装配，读回并比对安装的字节、原 envd 和输出摘要；装配不会启用监听器。
+重建修订 `lane8-criu411` 通过独立的[修订输入锁](../references/checkpoint-guest-lane8-criu411.json)指定原型锁、线 8 原回执、六件运行依赖和独立清单摘要。装配命令增加 `--revision lane8-criu411`，并使用锁中的 `E2FSPROGS_FAKE_TIME`。两次独立构建都比较整盘摘要和逐件读回；只在实际摘要相等时记录镜像字节等价。该修订仍使用原型内核和基盘的原版 envd。
+固定模板启动时在自己的私有工作盘运行 `probe_workspace_tools`，以实机 CRIU check 和独立测试 OverlayFS 的 DeltaFS ioctl 验证配置。该回执只用于证明能力探测，仍须核对模板与宿主设备及实际监听器。原型核验的是 QEMU/KVM 使用的内核；候选 Firecracker 启动、裁剪配置、动态依赖封存和第二次干净装配需要各自原始回执。
+
+[材料专项回归](../tools/tests/test_checkpoint_material.py)覆盖错作用域、操作变更、超额、截断、多余与错摘要字节、原导入重放，以及真实 ext4 镜像中的文件内容、硬链接、属主、xattr。真实白化设备、受保护属性、挂载和 CRIU 恢复仍使用下述 KVM 场景。
+
+原型的 Linux 6.8 内核未内置或配置 vsock。可把固定 Linux v6.8 构建出的完整三件 virtio-vsock 模块集装入禁用镜像作候选，装配器只核对来源清单和安装字节。启用前须核对固定 ELF 导出、模块 ABI 和加载结果，并由实际 Firecracker 经宿主 UDS 发送管理探针。模块装配或内核版本字符串相同仅用于进入后续探测。
+
+真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
+
+
+标准整根独立来宾使用[离线构建与逐件读回](whole-root-guest-build.md)。用同一
+原 SDK 命令和文件入口核对私有 `/etc`、包数据库、文件与打开的 FD，保留源和
+兄弟隔离、错代拒绝及退场证据。组件回归记录同一 Save 完整清单清退和丢回复
+后的原键观察。它与实际公开 Save 失败结算分别签收。DeltaFS 切层只用于独立能力试验。
+
 ### 训练检查点宿主材料组件（#1180）
 
 以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。未知或清理未证的候选保留原占额与物理依赖，已接管父本仍可读。另核对只有宿主输出的明确空间失败在原暂存清理并同步后退额，源读同 errno 不退额。
