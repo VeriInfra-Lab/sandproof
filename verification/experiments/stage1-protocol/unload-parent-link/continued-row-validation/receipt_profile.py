@@ -62,3 +62,28 @@ def check_process_mappings(view, mappings, lib):
                REQUIREMENT + CLONE: path + '/source.rs', QUESTION + CLONE: path + '/continuation.rs',
                QUESTION + '.impl.source': path + '/continuation.rs'}
     check_methods(view, mappings, lib, sources, local=True, prefix='sandproof_controller_service::capture::')
+
+CORE = 'sandbox_controller_core'
+ACTIVATION_METHODS = {
+    'model.EffectId.command': 'model.rs',
+    'capture.continuation.OriginalContinueIdentity.activation_command': 'capture/continuation.rs',
+    'model.Command.Insts.CoreCmpPartialEqCommand.eq': 'model.rs',
+    'ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq': 'ids.rs',
+    'ids.VmId.Insts.CoreCmpPartialEqVmId.eq': 'ids.rs',
+}
+
+
+def extend_activation(opts):
+    include = opts['include'] + [CORE + '::model::*::command', CORE + '::capture::continuation::*::activation_command']
+    for module, name in (('model', 'Command'), ('ids', 'SandboxId'), ('ids', 'VmId')):
+        owner = CORE + '::' + module
+        ty = owner + '::' + name
+        if module == 'ids':
+            include.append(ty)
+        include.append(owner + '::{core::cmp::PartialEq<' + ty + ',' + ty + '>}::eq')
+    opts['include'] = list(dict.fromkeys(include))
+
+
+def check_activation_mappings(view, mappings, lib):
+    sources = {CORE + '.' + name: 'controller-core/src/' + path for name, path in ACTIVATION_METHODS.items()}
+    check_methods(view, mappings, lib, sources, local=False, prefix=CORE + '::')

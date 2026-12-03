@@ -37,6 +37,16 @@ class ReturnedRowInputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile(ready=True, rows=True, process=True)
 
+    def test_activation_profile_extends_the_checked_process_view(self):
+        opts = dict(ready=True, rows=True, receipt=True, process=True)
+        before, after = [profile(**opts, activation=v)['charon_options'] for v in (False, True)]
+        self.assertEqual(before['start_from'], after['start_from'])
+        self.assertEqual(before['opaque'], after['opaque'])
+        self.assertLess(set(before['include']), set(after['include']))
+        self.assertIn('sandbox_controller_core::capture::continuation::*::activation_command', after['include'])
+        with self.assertRaises(ValueError):
+            profile(ready=True, rows=True, receipt=True, activation=True)
+
     def test_callback_drift_is_detected(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b = [Path(directory) / name for name in ('a', 'b')]

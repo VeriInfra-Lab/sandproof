@@ -8,7 +8,7 @@ import subprocess
 
 from check_rows import (HERE, LIB, ROOT, capture, check_protocol, common_files, compare, declarations, leaf,
                         proof_files, read, shared_work)
-from receipt_profile import PROCESS, PROCESS_EQ
+from receipt_profile import ACTIVATION_METHODS, CORE, PROCESS, PROCESS_EQ
 from row_view import receipt_functions, receipt_modules
 
 SOURCE = HERE.parents[1] / 'source-observation'
@@ -48,18 +48,36 @@ def old_equality(generated):
             'SourceEquality.lean': (SOURCE / 'SourceEquality.lean.in').read_bytes()}
 
 
-def check(parent, tools, packages, mcp, output):
+def check_activation(generated):
+    previous = ROOT / 'verification/aeneas/stage1-protocol/unload-parent-link/SandproofOriginalSourceRows'
+    before, now = [declarations(d / 'Funs.lean', CORE + '.') for d in (previous, generated)]
+    for short in ACTIVATION_METHODS:
+        if short.endswith('.activation_command'):
+            continue  # This constructor is newly extracted on the historical continue identity.
+        name = CORE + '.' + short
+        if before[name] != now[name]:
+            raise ValueError('different original command/accessor/comparison: ' + name)
+    for name in ('ids.SandboxId', 'ids.VmId', 'model.Command', 'model.LogicalEffectId', 'model.EffectId'):
+        pattern = r'(?ms)^(?:def|structure|inductive) ' + re.escape(CORE + '.' + name) + r'\b.*?(?=\n/--|\nend \w+\s*\Z)'
+        (left,), (right,) = [re.findall(pattern, (d / 'Types.lean').read_text()) for d in (previous, generated)]
+        if left.rstrip() != right.rstrip():
+            raise ValueError('different original command type: ' + name)
+
+
+def check(parent, tools, packages, mcp, output, *, activation=False):
     if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT):
         raise ValueError('expected clean candidate')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     opts = dict(ready=True, rows=True, receipt=True)
-    base, _, _ = read(parent, 'original', tools, **opts)
+    parent_opts = dict(opts, process=activation)
+    child_opts = dict(opts, process=True, activation=activation)
+    base, _, _ = read(parent, 'original', tools, **parent_opts)
     if base['source'] != head:
         raise ValueError('validated receipt belongs to another revision')
     output.mkdir(mode=0o700)
     full = output / 'capture'
-    capture(full, 'original', tools, **opts, process=True)
-    current, _, _ = read(full, 'original', tools, **opts, process=True)
+    capture(full, 'original', tools, **child_opts)
+    current, _, _ = read(full, 'original', tools, **child_opts)
     if (current['source'], current['archive']) != (head, base['archive']):
         raise ValueError('different process and receipt source archives')
     shared_work(parent, full)
@@ -71,16 +89,23 @@ def check(parent, tools, packages, mcp, output):
     files.update(proof_files(receipt=True))
     files.update(old_equality(full / generated))
     files[ROOT_PAGE + '.lean'] = (HERE / (ROOT_PAGE + '.lean.in')).read_bytes()
+    root = ROOT_PAGE
+    case = 'returned-process'
+    if activation:
+        root = 'ReturnedActivation'
+        case = 'returned-activation'
+        check_activation(full / generated)
+        files[root + '.lean'] = (HERE / (root + '.lean.in')).read_bytes()
     project = output / 'project'
-    expected = leaf.write_project(project, files, ROOT_PAGE, 'unload-returned-process', packages, mcp)
+    expected = leaf.write_project(project, files, root, 'unload-returned-process', packages, mcp)
     os.environ['SANDPROOF_FORMAL_PACKAGES'] = str(packages)
     physical = output / 'physical'
-    actual = leaf.check(project, 'returned-process', expected, physical, root=ROOT_PAGE)
+    actual = leaf.check(project, case, expected, physical, root=root)
     checked = json.loads((physical / 'checked.json').read_bytes())
-    if read(parent, 'original', tools, **opts)[0] != base or read(full, 'original', tools, **opts, process=True)[0] != current:
+    if read(parent, 'original', tools, **parent_opts)[0] != base or read(full, 'original', tools, **child_opts)[0] != current:
         raise ValueError('current receipt or process capture changed during checking')
-    leaf.write_json(output / 'result.json', dict(complete=True, source=head, archive=current['archive'],
-                    receipt_ir=base['ir'], process_ir=current['ir'], actual=actual,
+    links = dict(process_ir=base['ir'], activation_ir=current['ir']) if activation else dict(receipt_ir=base['ir'], process_ir=current['ir'])
+    leaf.write_json(output / 'result.json', dict(complete=True, source=head, archive=current['archive'], **links, actual=actual,
                     commands=current['commands'] + checked['commands'], ning_acceptance=False))
 
 
@@ -88,7 +113,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('parent', 'tools', 'packages', 'lean-mcp', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--activation', action='store_true', help='expand the command filter on the checked process view')
     args = parser.parse_args()
     os.umask(0o077)
     check(*(p.resolve(strict=True) for p in (args.parent, args.tools, args.packages, args.lean_mcp)),
-          args.output.resolve())
+          args.output.resolve(), activation=args.activation)

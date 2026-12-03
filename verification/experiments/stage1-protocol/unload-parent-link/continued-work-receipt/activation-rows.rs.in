@@ -1,0 +1,60 @@
+    // Pick the original activation and its exact receipt bytes from the reopened journal.
+    let mut lookup = tx.prepare(
+        "SELECT action_json,receipt_json FROM main.outbox WHERE operation_id=?1 AND dispatch_state='receipted' ORDER BY id",
+    ).unwrap();
+    let mut rows = lookup.query([pause_text.as_str()]).unwrap();
+    let (original_action, original_receipt) = loop {
+        let row = rows.next().unwrap().expect("fixture must contain the original activation");
+        let bytes: Vec<u8> = row.get(0).unwrap();
+        let action: sandproof_protocol::WorkAction<core::EffectId> = serde_json::from_slice(&bytes).unwrap();
+        if action.command.command() == &recovered.activation_command() {
+            break (action, row.get::<_, Vec<u8>>(1).unwrap());
+        }
+    };
+    drop(rows);
+    drop(lookup);
+    let core::Command::ActivateVm { sandbox, epoch, generation, vm } = recovered.activation_command() else {
+        panic!("expected an activation command");
+    };
+    let alternatives = [
+        core::Command::FreezeVm { sandbox, epoch, generation, vm },
+        core::Command::ActivateVm { sandbox: core::SandboxId(sandbox.0 ^ 1), epoch, generation, vm },
+        core::Command::ActivateVm { sandbox, epoch: epoch ^ 1, generation, vm },
+        core::Command::ActivateVm { sandbox, epoch, generation: generation ^ 1, vm },
+        core::Command::ActivateVm { sandbox, epoch, generation, vm: core::VmId(vm.0 ^ 1) },
+    ];
+    let append_other_commands = || {
+        for other in &alternatives {
+            let mut action = original_action.clone();
+            action.command.logical.command = other.clone();
+            let bytes = serde_json::to_vec(&action).unwrap();
+            // The second column cannot decode. A skipped command never reaches that decode.
+            tx.execute(
+                "INSERT INTO temp.outbox(operation_id,dispatch_state,action_json,receipt_json) VALUES (?1,'receipted',?2,?3)",
+                rusqlite::params![pause_text.as_str(), bytes, b"?".as_slice()],
+            ).unwrap();
+        }
+    };
+    let read_activation = || {
+        PROCESS_READS.with(|n| n.set(0));
+        let label = match full::continued_ready_records::<ProcessEvidence<0>>(&tx, &world, &journal.namespace, local, &native) {
+            Ok(Some((question, action, raw))) => {
+                assert_eq!(question.identity(), recovered);
+                assert_eq!((action, raw), (original_action.clone(), original_receipt.clone()));
+                "original"
+            }
+            Err(JournalError::UnresolvedAction) => "no match",
+            Err(JournalError::CorruptStore) => "work refused",
+            other => panic!("unexpected activation filter result: {other:?}"),
+        };
+        (label, PROCESS_READS.with(|n| n.get()))
+    };
+    append_other_commands();
+    let no_activation = read_activation();
+    append_pause();
+    append_other_commands();
+    let between_others = read_activation();
+    let expected = if kind == "NoRequest" { (("no match", 0), ("original", 1)) }
+                   else { (("work refused", 0), ("work refused", 0)) };
+    assert_eq!((no_activation, between_others), expected);
+    eprintln!("activation filter: {no_activation:?} {between_others:?}");
