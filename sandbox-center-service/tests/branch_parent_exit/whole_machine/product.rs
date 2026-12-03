@@ -266,6 +266,10 @@ fn application(
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one public operation history across reply loss and Redis restart"
+)]
 fn product_actors_resume_original_roster_after_host_reply_loss_and_redis_restart() {
     let mut engine = engine::Engine::new();
     let proxy = reply_loss::ReplyLoss::new(engine.address);
