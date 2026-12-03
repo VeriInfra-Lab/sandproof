@@ -50,8 +50,8 @@ def bind_in_name(data):
     return data.replace(rust, lean)
 
 
-def ready_modules(folder, reviewed):
-    files = modules(folder, reviewed, functions=ready_functions)
+def ready_modules(folder, reviewed, *, functions=ready_functions):
+    files = modules(folder, reviewed, functions=functions)
     for name in (LIB + '/Funs.lean', LIB + '/FunsExternal.lean'):
         files[name] = bind_in_name(files[name])
     name = LIB + '/TypesExternal.lean'

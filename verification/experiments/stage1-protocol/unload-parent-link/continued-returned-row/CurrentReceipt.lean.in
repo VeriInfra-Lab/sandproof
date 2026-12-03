@@ -1,0 +1,144 @@
+import CursorOutcomes
+
+open Aeneas Aeneas.Std Result
+open scoped Classical
+namespace SandboxModel.Stage1Protocol.CurrentReceipt
+open SandproofJointRow sandproof_protocol
+
+theorem kind_eq (a b : ResourceKind) :
+    ResourceKind.Insts.CoreCmpPartialEqResourceKind.eq a b = .ok (decide (a = b)) := by
+  cases a <;> cases b <;> simp [ResourceKind.Insts.CoreCmpPartialEqResourceKind.eq, ResourceKind.read_discriminant]
+
+theorem resource_eq (a b : ResourceRef) :
+    ResourceRef.Insts.CoreCmpPartialEqResourceRef.eq a b = .ok (decide (a = b)) := by
+  rcases a with ⟨ka, ia⟩
+  rcases b with ⟨kb, ib⟩
+  by_cases hk : ka = kb <;> by_cases hi : ia = ib <;>
+    simp [ResourceRef.Insts.CoreCmpPartialEqResourceRef.eq, kind_eq,
+      ResourceId.Insts.CoreCmpPartialEqResourceId.eq,
+      SandproofFoundationsRust.alloc.string.String.Insts.CoreCmpPartialEqString.eq, hk, hi]
+
+theorem identity_eq (a b : ActionIdentity) :
+    ActionIdentity.Insts.CoreCmpPartialEqActionIdentity.eq a b = .ok (decide (a = b)) := by
+  rcases a with ⟨pa, oa, sa, xa, ea, ga, la, ta, ra⟩
+  rcases b with ⟨pb, ob, sb, xb, eb, gb, lb, tb, rb⟩
+  simp only [ActionIdentity.Insts.CoreCmpPartialEqActionIdentity.eq,
+    TenantId.Insts.CoreCmpPartialEqTenantId.eq, SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    OperationId.Insts.CoreCmpPartialEqOperationId.eq, LogicalActionId.Insts.CoreCmpPartialEqLogicalActionId.eq,
+    SandproofFoundationsRust.alloc.string.String.Insts.CoreCmpPartialEqString.eq, resource_eq, ActionIdentity.mk.injEq]
+  split_ifs <;> simp_all
+  by_cases ho : oa = ob <;> by_cases hs : sa = sb <;> by_cases hx : xa = xb <;> by_cases hl : la = lb <;> simp_all
+
+variable [Representations] [Calls] {E C : Type} (dict : ResourceEvidence E) (r : WorkReceipt E) (a : WorkAction C)
+
+theorem action_version_first (bad : a.identity.protocol_version ≠ 1#u16) :
+    WorkReceipt.validate_for dict r a = .ok (.Err (.UnsupportedVersion a.identity.protocol_version)) := by
+  simp [WorkReceipt.validate_for, ActionIdentity.validate_version, PROTOCOL_VERSION, bad,
+    core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+theorem receipt_version_second (ok : a.identity.protocol_version = 1#u16) (bad : r.identity.protocol_version ≠ 1#u16) :
+    WorkReceipt.validate_for dict r a = .ok (.Err (.UnsupportedVersion r.identity.protocol_version)) := by
+  simp [WorkReceipt.validate_for, ActionIdentity.validate_version, PROTOCOL_VERSION, ok, bad,
+    core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+theorem identity_before_resource (av : a.identity.protocol_version = 1#u16) (rv : r.identity.protocol_version = 1#u16)
+    (diff : r.identity ≠ a.identity) : WorkReceipt.validate_for dict r a = .ok (.Err .MismatchedIdentity) := by
+  simp [WorkReceipt.validate_for, ActionIdentity.validate_version, PROTOCOL_VERSION, av, rv,
+    core.result.Result.Insts.CoreOpsTry.branch, core.cmp.PartialEq.ne.trait_default,
+    core.cmp.PartialEq.ne.default, identity_eq, diff]
+
+/-- Observation carried by each generated outcome, including partial and last observations. -/
+def observed : WorkOutcome E → Option E
+  | .ObservedSuccess e => some e
+  | .DefinitiveFailure _ _ partialEvidence => partialEvidence
+  | .Unknown _ last => last
+
+omit [Calls] in
+theorem outcome_read (o : WorkOutcome E) : WorkOutcome.observation o = .ok (observed o) := by
+  cases o <;> rfl
+
+theorem on_resource (av : a.identity.protocol_version = 1#u16) (ident : r.identity = a.identity) :
+    WorkReceipt.validate_for dict r a =
+      (match observed r.outcome with
+      | none => .ok (.Ok ())
+      | some e => do
+        let resource ← dict.resource e
+        if resource = a.identity.resource then .ok (.Ok ()) else .ok (.Err .MismatchedObservation)) := by
+  simp [WorkReceipt.validate_for, ActionIdentity.validate_version, PROTOCOL_VERSION, ident, av,
+    core.result.Result.Insts.CoreOpsTry.branch, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    identity_eq, outcome_read]
+  cases h : observed r.outcome with
+  | none => simp [SandproofFoundationsRust.core.option.Option.is_some_and]
+  | some e =>
+    simp [SandproofFoundationsRust.core.option.Option.is_some_and,
+      WorkReceipt.validate_for.closure.Insts.CoreOpsFunctionFnOnceTupleSharedEBool.call_once,
+      core.cmp.PartialEq.ne.default, resource_eq, bind_assoc]
+
+/-- Only the observation actually present in the receipt needs a returning getter. -/
+theorem validates_iff :
+    WorkReceipt.validate_for dict r a = .ok (.Ok ()) ↔
+      a.identity.protocol_version = 1#u16 ∧ r.identity = a.identity ∧
+      ∀ e, observed r.outcome = some e → dict.resource e = .ok a.identity.resource := by
+  constructor
+  · intro valid
+    by_cases av : a.identity.protocol_version = 1#u16
+    swap
+    · rw [action_version_first dict r a av] at valid
+      simp at valid
+    by_cases rv : r.identity.protocol_version = 1#u16
+    swap
+    · rw [receipt_version_second dict r a av rv] at valid
+      simp at valid
+    by_cases same : r.identity = a.identity
+    swap
+    · rw [identity_before_resource dict r a av rv same] at valid
+      simp at valid
+    refine ⟨av, same, ?_⟩
+    intro e seen
+    rw [on_resource dict r a av same, seen] at valid
+    obtain ⟨v, got, last⟩ := ReturnedRow.read_ok valid
+    split at last
+    · next eq => simpa only [eq] using got
+    · simp at last
+  · rintro ⟨av, same, gets⟩
+    rw [on_resource dict r a av same]
+    cases seen : observed r.outcome with
+    | none => rfl
+    | some e => simp [gets e seen]
+
+
+theorem observation_mismatch (av : a.identity.protocol_version = 1#u16) (same : r.identity = a.identity)
+    {e : E} {other : ResourceRef} (seen : observed r.outcome = some e)
+    (got : dict.resource e = .ok other) (different : other ≠ a.identity.resource) :
+    WorkReceipt.validate_for dict r a = .ok (.Err .MismatchedObservation) := by
+  simp [on_resource dict r a av same, seen, got, different]
+
+open controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation IssuedOutboxReads ReturnedRow
+
+/-- The exact action and the receipt decoded from the returned bytes share the
+    entire current identity and the observed resource on this issued cursor. -/
+theorem returned_identity {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : ReadyWorkGate.Binding) (v : ReadyWorkGate.Native)
+    (e : Evidence) (returned : ready_records host serde conn w ns b v = .ok (.Ok (some e))) :
+    ∃ (issued : Issued host serde conn w ns b v e)
+      (origin : Origin host serde issued.cursor issued.id issued.sources w ns issued.question e),
+      e.2.1.identity.protocol_version = 1#u16 ∧ origin.matched.receipt.identity = e.2.1.identity ∧
+      host.sandproof_protocolResourceEvidenceInst.resource origin.matched.evidence = .ok e.2.1.identity.resource := by
+  obtain ⟨issued, ⟨origin⟩⟩ := returned_origin host serde conn w ns b v e returned
+  obtain ⟨av, same, resource⟩ := (validates_iff _ _ _).mp origin.matched.validReceipt
+  exact ⟨issued, origin, av, same, resource _ (by simp [origin.matched.observed, observed])⟩
+
+end SandboxModel.Stage1Protocol.CurrentReceipt
+
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.kind_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.resource_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.identity_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.action_version_first
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.receipt_version_second
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.identity_before_resource
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.outcome_read
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.on_resource
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.validates_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.observation_mismatch
+#audit_controller_proof SandboxModel.Stage1Protocol.CurrentReceipt.returned_identity

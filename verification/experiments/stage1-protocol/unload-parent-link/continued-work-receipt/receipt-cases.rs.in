@@ -1,0 +1,74 @@
+    fn check_decoded_receipt(mut action: sandproof_protocol::WorkAction<core::EffectId>) {
+        use sandproof_protocol::{
+            ContractError, FailureCode, ResourceEvidence, ResourceKind, ResourceRef, UnknownReason,
+            WorkOutcome, WorkReceipt,
+        };
+        use std::cell::Cell;
+
+        struct Observation<'a>(ResourceRef, &'a Cell<usize>);
+        impl ResourceEvidence for Observation<'_> {
+            fn resource(&self) -> &ResourceRef {
+                self.1.set(self.1.get() + 1);
+                &self.0
+            }
+        }
+
+        let reads = Cell::new(0);
+        let mut pairs = 0;
+        let kinds = [ResourceKind::Sandbox, ResourceKind::Vm, ResourceKind::Workspace,
+                     ResourceKind::Snapshot, ResourceKind::NetworkSlot];
+        for wanted in kinds {
+            action.identity.resource.kind = wanted;
+            for observed in kinds {
+                let mut resource = action.identity.resource.clone();
+                resource.kind = observed;
+                let receipt = WorkReceipt {
+                    identity: action.identity.clone(),
+                    outcome: WorkOutcome::ObservedSuccess(Observation(resource, &reads)),
+                };
+                let expected = if wanted == observed { Ok(()) } else { Err(ContractError::MismatchedObservation) };
+                assert_eq!(receipt.validate_for(&action), expected);
+                pairs += 1;
+                assert_eq!(reads.get(), pairs);
+            }
+        }
+
+        action.identity.resource.kind = ResourceKind::Snapshot;
+        let mut other = action.identity.resource.clone();
+        other.kind = ResourceKind::Workspace;
+        let mut receipt = WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: WorkOutcome::ObservedSuccess(Observation(other, &reads)),
+        };
+        receipt.identity.resource.kind = ResourceKind::NetworkSlot;
+        reads.set(0);
+        let version = action.identity.protocol_version;
+        action.identity.protocol_version = 7;
+        receipt.identity.protocol_version = 8;
+        assert_eq!(receipt.validate_for(&action), Err(ContractError::UnsupportedVersion(7)));
+        action.identity.protocol_version = version;
+        assert_eq!(receipt.validate_for(&action), Err(ContractError::UnsupportedVersion(8)));
+        receipt.identity.protocol_version = version;
+        assert_eq!(receipt.validate_for(&action), Err(ContractError::MismatchedIdentity));
+        assert_eq!(reads.get(), 0);
+
+        receipt.identity = action.identity.clone();
+        for has_observation in [false, true] {
+            for is_failure in [false, true] {
+                let mut resource = action.identity.resource.clone();
+                resource.kind = ResourceKind::NetworkSlot;
+                let evidence = has_observation.then_some(Observation(resource, &reads));
+                receipt.outcome = if is_failure {
+                    WorkOutcome::DefinitiveFailure { code: FailureCode::ExternalFailure, retryable: false, partial: evidence }
+                } else {
+                    WorkOutcome::Unknown { reason: UnknownReason::DispatchInterrupted, last_observation: evidence }
+                };
+                let expected = if has_observation { Err(ContractError::MismatchedObservation) } else { Ok(()) };
+                let before = reads.get();
+                assert_eq!(receipt.validate_for(&action), expected);
+                assert_eq!(reads.get() - before, usize::from(has_observation));
+            }
+        }
+        assert_eq!((pairs, reads.get()), (25, 2));
+        eprintln!("decoded receipt kinds={pairs}; early reads=0; optional reads={}", reads.get());
+    }

@@ -13,6 +13,7 @@ sys.path.insert(0, str(HERE.parents[1]))
 from unload_audit_driver import command, digest, load
 
 prior = load(PARENT/'native.py')
+PROTOCOL = Path('sandbox-protocol/src/lib.rs')
 MUTANT = 'receipt-no-request-as-returned'
 CASES = ('original', MUTANT, 'restored')
 TEST_ACCESS = b'\n#[cfg(test)]\npub(super) use continuation::work as proof_recovered_work;\n'
@@ -20,6 +21,7 @@ TEST_ACCESS = b'\n#[cfg(test)]\npub(super) use continuation::work as proof_recov
 
 def test_inputs():
     return {
+        'protocol': digest(ROOT/PROTOCOL),
         'caller': digest(ROOT/CALLER),
         'observed_caller': hashlib.sha256(observe_site((ROOT/CALLER).read_bytes())).hexdigest(),
         'support': hashlib.sha256((ROOT/FULL).read_bytes() + TEST_ACCESS + (HERE/'site-observer.rs.in').read_bytes()).hexdigest(),
@@ -28,6 +30,8 @@ def test_inputs():
 
 
 def assertion(text, case):
+    if text.count('decoded receipt kinds=25; early reads=0; optional reads=2') != 1:
+        raise ValueError('missing five-kind and optional resource observations')
     expected_gate = 'work refused; constructions=0' if case == MUTANT else 'outbox prepare; constructions=1'
     if text.count('recovered work at unavailable outbox: ' + expected_gate) != 1:
         raise ValueError('missing exact work and outbox observation')
@@ -88,7 +92,8 @@ def run(project, output):
     support = TEST_ACCESS + (HERE/'site-observer.rs.in').read_bytes()
     before = {name: (ROOT/name).read_bytes() for name in paths}
     fragment = probe()
-    if ((project/'.git').exists() or any((project/n).read_bytes() != before[n] for n in paths)
+    if ((project/'.git').exists() or digest(project/PROTOCOL) != digest(ROOT/PROTOCOL)
+            or any((project/n).read_bytes() != before[n] for n in paths)
             or TEST_ACCESS in before[FULL] or fragment in before[TESTS]):
         raise ValueError('expected a fresh source archive')
     correct, wrong = before[END], wrong_end(before[END])
