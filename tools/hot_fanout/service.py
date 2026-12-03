@@ -46,6 +46,7 @@ def _dispatch(owner, message, checkpoint=None):
 
 TRANSFER_SECONDS = 90
 IMPORT_FRAMED_VERSION = 2
+CAPTURE_FAILURE_WIRE = {"checkpoint_capture_failure_cleanup", "checkpoint_capture_failure_observe"}
 
 
 def import_trailer(manifest_sha256):
@@ -122,12 +123,34 @@ def _material_exchange(owner, connection, message):
     _write_frame(connection, {"status": "imported", "plan": plan.wire()})
 
 
+def _capture_failure_exchange(owner, connection, message):
+    from .checkpoint import VERSION
+    from .checkpoint_material import MAX_HOST_PLAN_BYTES
+
+    if (message.keys() != {"operation", "version", "plan", "manifest_sha256"}
+            or type(message["version"]) is not int):
+        raise ValueError("invalid framed failed capture request")
+    deadline = time.monotonic() + TRANSFER_SECONDS
+    count = int.from_bytes(_read_exact(connection, 4, deadline), "big")
+    if not 0 < count <= MAX_HOST_PLAN_BYTES:
+        raise ValueError("failed capture manifest exceeds its bound")
+    manifest = bytes(_read_exact(connection, count, deadline)).decode()
+    reply = owner.dispatch(dict(message, version=VERSION, manifest=manifest))
+    connection.settimeout(_remaining(deadline))
+    _write_frame(connection, reply)
+
+
 def _reply(owner, connection, receive, send, checkpoint=None):
     connection.settimeout(1)
     try:
         try:
             message = receive(connection)
             if message is None:
+                return
+            if (checkpoint is not None and receive is _read_frame and type(message) is dict
+                    and type(message.get("operation")) is str and message["operation"] in CAPTURE_FAILURE_WIRE
+                    and message.get("version") == IMPORT_FRAMED_VERSION):
+                _capture_failure_exchange(checkpoint, connection, message)
                 return
             if (checkpoint is not None and receive is _read_frame and type(message) is dict
                     and message.get("operation") in ("checkpoint_material_read", "checkpoint_material_import")):

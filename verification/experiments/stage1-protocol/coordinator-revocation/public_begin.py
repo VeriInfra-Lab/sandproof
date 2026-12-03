@@ -30,11 +30,12 @@ AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
 AUDITS.update('SandproofActualRecordRust.PublicReplay.'+n for n in (
-    'hook_return', 'retained', 'conflict', 'mapped_unloads', 'changed_capture', 'journal_error', 'fresh_unload_gate_conflict'))
+    'hook_return', 'retained', 'conflict', 'mapped_unloads', 'changed_capture', 'journal_error', 'fresh_unload_gate_conflict',
+    'fresh_unload_material_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicLoaded.'+n for n in (
     'replay_return', 'retained', 'conflict', 'load_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicUnload.'+n for n in (
-    'append_current', 'record_after_save', 'commit_reply', 'fresh_unload', 'mapped_append_witness',
+    'original_unload_gates_pass', 'append_current', 'record_after_save', 'commit_reply', 'fresh_unload', 'mapped_append_witness',
     'commit_validation_error', 'fresh_sqlite_outcome', 'recorded_commit_dispatch', 'fresh_sqlite_dispatch',
     'save_encode_returned', 'save_encoding_refusals', 'fresh_save_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicUnloadRefusal.'+n for n in (
@@ -85,11 +86,13 @@ AUDITS.update('SandproofActualRecordRust.ValidatedUnloadMapping.'+n for n in (
 SHA = {'Types': 'db97009e871f38f0a63b65375f6a876736292ef6bf45bf7bf1dfe06aec60cdc6',
        'Funs': 'a0f22ba475ab2ac45b8475697e41ddcf235816b43aa737f3a16c1a03871de486'}
 # The current recording provider and the public extraction must move together.
-# Preserve the raw comparison for both registered source pairs.
+# Preserve the raw comparison for each registered source pair.
 TYPES_BY_RECORDING_PROVIDER = {
     '9337104b6809b423b01f16c795a13fdab7baea02be82e1bfa56a17745361aaa4': SHA['Types'],
     '7150f5d8c572b3b62c5eae6bacb4398ef765fce30a517643d842efb727041596':
         'df14354ab9c1fb1f7752ef8c7d8c76e7cd987c5d51f18a4c6c574ffec384e115',
+    'c89a8f28252474fcfa75f4e77a13ee2e4fabb29502e7ea50049801e42e43c394':
+        '9392d884ec84f31d2c6119ecba73b556cf57fb95d45a3d22eaddf31c0dce07cf',
 }
 BINDERS = {'Types': b'variable [FileHandle]',
            'Funs': b'variable [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]'}

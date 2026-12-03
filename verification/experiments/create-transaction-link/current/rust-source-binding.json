@@ -62,15 +62,19 @@
     "sandbox-protocol/src/lifecycle/terminal.rs": "5daf92c2ea486d187b91f8c2e38e863353ff55bc373b819a3ede9af3792f7396"
   },
   "current_file_overrides": {
+    "Cargo.lock": "3ee8638cada7a9ab7ad10c0d9010eddb0c75078dbb18f5071f52d11f7a5fd02a",
     "controller-service/src/application/coordinator/lifecycle_intent.rs": "eb4f85ee7db504205ba1aa91315b86120e150558c35b7342e9a6eddaef01a87a",
-    "controller-service/src/controller/lifecycle_inbox/recording.rs": "dc28175e1f72b6d482b75452d2903b949f3d97dfc0546f77ecc414dd273cedfa",
+    "controller-service/src/controller/lifecycle_inbox.rs": "229d134bdd9cbba0733ffda9716c07f79d2e7c77ad78c39cd4c733dcd9b40f06",
+    "controller-service/src/controller/lifecycle_inbox/recording.rs": "763d109127d02606691a084f9bae5e46d5bbe98f039c95062dc58db49e5d90b2",
     "controller-service/src/host_contract.rs": "5b94f7e4b3e7e3bf140462e7f43462af7aec698e524a3c9e58eff13001bb2d5d",
-    "sandbox-protocol/src/lib.rs": "cef562a9d8f219cd8e2032de10e9d9911de1202a7e793273d316378e0a4e82a5",
-    "controller-service/src/lib.rs": "445508fdf7e6a85b1ea28be436aeadd583699afb15062193e6ca9fb5eb31bca9"
+    "controller-service/src/lib.rs": "901400ee088beb8eb9a390dc7290c779fbd9d05f7b6ef04db54ff68274d2713d",
+    "sandbox-protocol/src/lib.rs": "cef562a9d8f219cd8e2032de10e9d9911de1202a7e793273d316378e0a4e82a5"
   },
   "additional_current_files": {
-    "controller-service/src/controller/branching.rs": "4e0b5d920f77c399b10940420dd874301d5e36c3fca5763676d44839179fcac2",
-    "sandbox-protocol/src/checkpoint.rs": "428457b1df265e955eb70f598c860d6817329d70f3e3599e1d1226f28aff5f16"
+    "controller-service/src/controller/branching.rs": "e016ea5a5b6092e6819682b2795ec6a68041838d3af8d7da3aa7929cc8ac0556",
+    "sandbox-protocol/src/checkpoint.rs": "70353984d4f2662e7fe3a3fe1c476fbd4f64205e623496a2334ae2efb3359681",
+    "controller-service/src/controller/lifecycle_inbox/unload_guards.rs": "5c9bdf15ef20104f66c224d2e4cc4cc26ab2e286fc0749e5e9bafb5be05f2bbe",
+    "controller-service/src/controller/checkpoint_material.rs": "4d30469835f4cd42a5c918f76e2f0b936103b3e9015c2a1f6f4efc4c3fc4760e"
   },
   "entry": "ControllerJournal::record_lifecycle_intent",
   "after_begin": "same WorldTransaction, original namespace, unit StandardRecordCodec",

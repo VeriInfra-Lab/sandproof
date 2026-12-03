@@ -224,6 +224,16 @@ theorem record_with_gate (before : StandardRecord Unit) (intent : Intent) (conte
 def GatePassed (owner : StandardRecord Unit) (intent : Intent) : Prop :=
   (CallerBranches.actualEffects codec).check_before_commit owner intent = .ok (.Ok (), owner)
 
+theorem original_unload_gates_pass (owner : StandardRecord Unit) (intent : Intent)
+    (source : sandproof_protocol.lifecycle.identity.IncarnationId)
+    (captureId : SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.CaptureId)
+    (operation : intent.request.operation = .Unload source captureId)
+    (branch : owner.tx.checkParentUnload owner.tx.parent intent.request.binding source = .ok (.Ok ()))
+    (material : owner.tx.checkMaterialUnload owner.tx.parent intent.request.binding source = .ok (.Ok ())) :
+    GatePassed owner intent :=
+  CallerBranches.actual_standard_record_unload_uses_material_after_branch
+    codec owner intent source captureId operation (.Ok ()) branch material
+
 theorem finish_after_gate (owner : StandardRecord Unit) (intent : Intent) (allowed : GatePassed owner intent) :
     finishRecording owner intent = SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent := by
   unfold finishRecording
@@ -536,3 +546,4 @@ end SandproofActualRecordRust.PublicUnload
 #audit_controller_proof SandproofActualRecordRust.PublicUnload.save_encode_returned
 #audit_controller_proof SandproofActualRecordRust.PublicUnload.save_encoding_refusals
 #audit_controller_proof SandproofActualRecordRust.PublicUnload.fresh_save_refusal
+#audit_controller_proof SandproofActualRecordRust.PublicUnload.original_unload_gates_pass
