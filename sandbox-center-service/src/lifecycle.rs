@@ -270,7 +270,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         );
         if matches!(phase, SessionPhase::Unloading | SessionPhase::Resuming) {
             let deadline = self.reply_deadline()?;
-            if self.reconcile_frozen_lifecycle(intent, deadline)?.is_some() {
+            if let Some(completed) = self.reconcile_frozen_lifecycle(intent, deadline)? {
+                if completed && phase == SessionPhase::Resuming {
+                    return self.query_resumed(owner, session, intent, deadline);
+                }
                 return self
                     .authority
                     .lock()
@@ -288,7 +291,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             SessionPhase::Resuming | SessionPhase::Running | SessionPhase::Renewing
         ) && self.is_resumed_execution(intent)?
         {
-            return self.query_resumed(owner, session, intent);
+            return self.query_resumed(owner, session, intent, self.reply_deadline()?);
         }
         if matches!(
             phase,
