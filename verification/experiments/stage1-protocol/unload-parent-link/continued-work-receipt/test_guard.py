@@ -75,13 +75,15 @@ class GuardInputs(unittest.TestCase):
             observe_site(original + original)
 
     def test_wrong_variant_must_reach_both_rejections_without_a_construction(self):
-        log = ('the saved no-request receipt must reach the question unchanged\n'
+        log = ('recovered work at unavailable outbox: work refused; constructions=0\n'
+               'the saved no-request receipt must reach the question unchanged\n'
                '  left: ("Returned", "CorruptStore", 0, "CorruptStore", 0)\n'
                ' right: ("NoRequest", "original question", 1, "original question", 2)\n'
                '    '+native.prior.READ+'\nFAILED. 0 passed; 1 failed;')
         native.assertion(log, native.MUTANT)
         for bad in (log.replace('"CorruptStore", 0', '"CorruptStore", 1', 1),
                     log.replace('Returned', 'NoRequest'), log.replace('"CorruptStore"', '"Sql"'),
+                    log.replace('work refused;', 'outbox prepare;'), log.replace('constructions=0', 'constructions=1'),
                     'error: failed to compile'):
             with self.assertRaises(ValueError):
                 native.assertion(bad, native.MUTANT)

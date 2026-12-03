@@ -13,3 +13,5 @@
 两个既有 Rust 变异使用共同的 `StopContract`。提前验证会在缺少保存值的无效行上返回错误。仅比较回执会在当前 VM 缺失时构造请求。后者另有当前 VM 编号不同的反例。原生入口分别编译原版、两种变异和还原版，通过 SQLite 重开和核心 checkpoint 恢复核对请求，也记录失败分支的构造次数。[提前验证](../continued-saved-order/SavedOrderWitness.lean.in) · [仅比较回执](../continued-receipt-only/ReceiptVmWitness.lean.in) · [原生入口](../continued-work-control/native.py)
 
 主控在 #1219 的共享登记之后应用[候选增量](registration.patch)。沿用三个已登记入口。正常连接调用 [check_key.py](../refound-work-key/check_key.py)，两个错误版分别调用 [check_order.py](../continued-saved-order/check_order.py) 和 [check_receipt.py](../continued-receipt-only/check_receipt.py)。两个错误版接收同一提交的原版行抽取与原生回执目录。各入口对完整物理文件闭包执行内核检查、逐项依赖审计及规定服务检查。ning 接普通、共享原生与整套验收。
+
+已选中行进入上层读取后，工作空值转为 CorruptStore、工作首错传播以及下一步准备 outbox SQL 的接线见[同一生成视图的调用方证明](../continued-outbox-gate/README.md)。

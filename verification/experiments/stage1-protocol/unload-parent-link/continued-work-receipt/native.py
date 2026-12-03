@@ -28,6 +28,9 @@ def test_inputs():
 
 
 def assertion(text, case):
+    expected_gate = 'work refused; constructions=0' if case == MUTANT else 'outbox prepare; constructions=1'
+    if text.count('recovered work at unavailable outbox: ' + expected_gate) != 1:
+        raise ValueError('missing exact work and outbox observation')
     if case != MUTANT:
         prior.check_output(text, 'original')
         return

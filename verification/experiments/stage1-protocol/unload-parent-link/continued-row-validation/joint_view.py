@@ -23,9 +23,12 @@ def field_name(name):
 
 
 def type_provider(signatures):
-    if not signatures or any(sig != ': Type' for sig in signatures.values()):
+    row_cursor = 'rusqlite.row.MappedRows'
+    if not signatures or any(sig != ('(F : Type) : Type' if n == row_cursor else ': Type')
+                             for n, sig in signatures.items()):
         raise ValueError('unexpected external type signature')
-    fields = ''.join('  ' + field_name(name) + ' : Type\n' for name in signatures)
+    fields = ''.join('  ' + field_name(name) + (' : Type → Type\n' if name == row_cursor else ' : Type\n')
+                     for name in signatures)
     names = ''.join('abbrev ' + name + ' [r : Representations] := r.' + field_name(name) + '\n' for name in signatures)
     return ('import Aeneas\n\nnamespace ' + LIB + '\n\nclass Representations where\n' + fields + '\n' + names +
             '\nend ' + LIB + '\n').encode()
@@ -85,7 +88,7 @@ def parameterized(data, stem):
     return data
 
 
-def modules(raw, reviewed):
+def modules(raw, reviewed, *, functions=function_provider):
     source = raw / 'generated' / LIB
     def generated(name):
         data = (source / name).read_bytes()
@@ -94,7 +97,7 @@ def modules(raw, reviewed):
         return data
     files = {f'{LIB}/{stem}.lean': parameterized(generated(stem + '.lean'), stem)
              for stem in ('Types', 'Funs')}
-    for stem, make in (('Types', type_provider), ('Funs', function_provider)):
+    for stem, make in (('Types', type_provider), ('Funs', functions)):
         inventory = external_signatures(generated(stem + 'External_Template.lean'))
         files[f'{LIB}/{stem}External.lean'] = make(inventory)
     return files
