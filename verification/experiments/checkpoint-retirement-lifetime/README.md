@@ -19,4 +19,4 @@ Lean 选择 `SandboxModel/BranchCheckpoint/RetirementLifetime.lean`。同一已�
 
 错误版在独立私有源码副本 `git apply verification/experiments/checkpoint-retirement-lifetime/delete-releases.patch`。它仅让真实宿主 Deleted 许可跨过持有查询的拒绝分支，Expire 仍维持原行为。使用同一个原 `dependency_cutoff_waits_for_writers_readers_and_shared_versions`，必须实际编译运行并在第一次对 A 执行 Deleted 许可仍应 Held 的断言失败。恢复原源码后原用例通过。保留 diff、测试程序摘要、退出码、断言及收尾。Lean 的 `delete_and_remove_is_a_counterexample` 证明同一错误后态不在合法轨迹中。
 
-共享旧版本和基础材料另有宿主 `retire_checkpoint_material_version` 与 `claim_checkpoint_material_dependency_retirement`，前者查还在运行的捕获和原计划，后者只对已截止的引用版本建立墓碑。实际共享根、内核、旧运行时文件还需要受信 provisioner 接手、同步删除及回执。该生产消费者、真实升级后恢复旧 B、并发 A/B/C KVM 和共享依赖的最后物理释放仍需单独验收。
+共享旧版本和基础材料另有宿主 `retire_checkpoint_material_version` 与 `claim_checkpoint_material_dependency_retirement`，前者查还在运行的捕获和原计划，后者只对已截止的引用版本建立墓碑。对于受管同宿主冷载体副本，#1220 的受保护运维入口连接中心 cutoff、宿主同一物理副本的执行和持久回执，见[部署操作](../../../docs/ARCHITECTURE.md)。该入口的实际 XFS 中断恢复、真实升级后恢复旧 B 和并发 A/B/C KVM 仍需逐项验收。共享模板原件和外部运行时保留原所有者责任。
