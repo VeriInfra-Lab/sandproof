@@ -103,6 +103,10 @@ vsock，派生分支数由当前账本给出。创建原始受管目标时派生
 操作员先登记两套资产，再切换默认版本；如配置不足以匹配旧档，调用方仍可按原键查询，
 原档按其保存期限继续保留。原版 SDK 在整批准入后按各分支凭据连接。
 
+宿主从出生时登记的有序 native 模板集合按描述摘要、原 pin 和 scope 选择当前 Save 写者。
+切换写者时保留原物理模板的顺序和租约映射，派发前再次核对实际 VMM 运行代的本地模板摘要。
+历史读者仍按 B 的原版本和描述选择载体。
+
 历史 Fork 与原 SDK 关支沿用原接口。独立试验部署通过 `checkpoint_save.allow_restore`
 和 `checkpoint_save.allow_conditional_close` 分别启用原地恢复和带版本条件的关闭。
 两项缺省关闭。关闭新准入后，同键同参重试返回已持久受理的记录，同键异参冲突。
@@ -266,6 +270,10 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
 已接受请求、完整宿主 manifest 和源连续性，再回收原暂存。只读
 `checkpoint_capture_failure_observe` 可按原键确认。宿主与中心的失败结算
 仍须各自原许可及持久回执。实际组装见[整根来宾离线构建](whole-root-guest-build.md)。
+
+已封存的 `wholecheckpoint-stable-memcg-a-save-cleanup-r3` 使用宿主固定的
+MEMCG 内核和 r3 系统盘指纹。新部署以实际模板描述登记原 r3 自读者，公开 Save
+产生的新 B 随原写入版本读取。其他已登记版本仍按各自的描述和读者范围选择。
 
 ### 历史派生的注册宿主准备与收尾（#1184）
 

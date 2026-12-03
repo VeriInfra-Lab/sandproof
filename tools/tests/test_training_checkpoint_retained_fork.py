@@ -76,7 +76,7 @@ def whole_matrix():
         host_save = dict(revision=REVISIONS[ordinal], template=key['template'], scope=key['scope'],
                          tool=key['tool'], local_descriptor_digest=pins[ordinal]['descriptor_digest'],
                          native_pin='workspace-start', root='/material')
-        host = dict(native=dict(hot_fanout=dict(template=pins[ordinal], retained_templates=[pins[1-ordinal]],
+        host = dict(native=dict(hot_fanout=dict(template=pins[0], retained_templates=[pins[1]],
                                                 max_branches_per_vm=4)),
                     checkpoint_save=host_save, template_cache=dict(root='/cache'),
                     checkpoint_preparation=dict(root='/material', readers=readers, material_versions=versions))
@@ -135,8 +135,20 @@ class RetainedFork(unittest.TestCase):
         configs = whole_matrix()
         self.assertEqual(set(matrix_plan(*configs)), set(REVISIONS))
         v6_center, v6_host, v7_center, v7_host = configs
-        v7_host['native']['hot_fanout']['retained_templates'][0]['descriptor_digest'][0] ^= 1
+        for host in (v6_host, v7_host):
+            host['native']['hot_fanout']['retained_templates'][0]['descriptor_digest'][0] ^= 1
         with self.assertRaisesRegex(ValueError, 'cached descriptor'):
+            matrix_plan(v6_center, v6_host, v7_center, v7_host)
+
+    def test_reject_reordered_native_pins_and_wrong_save_pin(self):
+        v6_center, v6_host, v7_center, v7_host = whole_matrix()
+        reordered = deepcopy(v7_host)
+        hot = reordered['native']['hot_fanout']
+        hot['template'], hot['retained_templates'][0] = hot['retained_templates'][0], hot['template']
+        with self.assertRaisesRegex(ValueError, 'resource envelope'):
+            matrix_plan(v6_center, v6_host, v7_center, reordered)
+        v7_host['checkpoint_save']['local_descriptor_digest'] = v6_host['checkpoint_save']['local_descriptor_digest']
+        with self.assertRaisesRegex(ValueError, 'Save writer differs'):
             matrix_plan(v6_center, v6_host, v7_center, v7_host)
 
     def test_reject_changed_reader_and_insufficient_branch_budget(self):

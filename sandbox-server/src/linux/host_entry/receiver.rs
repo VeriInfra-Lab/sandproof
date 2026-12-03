@@ -309,12 +309,10 @@ impl LifecycleReceiver for RegisteredHost {
                     use sandproof_controller_service::application::ApplicationError;
 
                     let control = host
-                        .prepare_branch_control(
-                            parent.sandbox(),
-                            parent.vm(),
-                            parent.generation(),
+                        .prepare_checkpoint_save_control(
+                            parent,
                             &config.native_pin,
-                            1,
+                            config.local_descriptor_digest.into_bytes(),
                         )?
                         .ok_or(ApplicationError::Conflict)?;
                     let runtime = control
