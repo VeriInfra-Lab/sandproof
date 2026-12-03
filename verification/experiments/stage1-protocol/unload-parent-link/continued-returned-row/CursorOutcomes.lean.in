@@ -1,0 +1,185 @@
+import ReturnedCursorRow
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.CursorOutcomes
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open IssuedOutboxReads ReturnedRow ReadyWorkGate RecoveredRowValidation
+variable [Representations] [Calls]
+
+abbrev ScanResult := core.result.Result Unit JournalError × Option Evidence
+
+variable {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+
+abbrev scan (cur : Cursor) (found : Option Evidence) (env : Env) :=
+  scan_continued_rows (iter host serde) (handler host serde) cur found env
+
+/-- EOF and the first rejecting row are the two possible normal stops. A prior success
+    prefix uses actual cursor and callback transitions on the original environment. -/
+inductive Stop (first : Cursor) (id : ReadyWorkGate.Id) (s : codec.Sources) (w : World)
+    (ns : Str) (q : Question) : ScanResult → Prop where
+  | eof {before after found} :
+      Prefix host serde first (id, s, w, ns, q) before found →
+      (iter host serde).next before = .ok (none, after) →
+      Stop first id s w ns q (.Ok (), found)
+  | rejected {before after found row err} :
+      Prefix host serde first (id, s, w, ns, q) before found →
+      (iter host serde).next before = .ok (some row, after) →
+      continued_row host serde row id s w ns q (core.option.Option.is_some found) = .ok (.Err err) →
+      Stop first id s w ns q (.Err err, found)
+
+variable (id : ReadyWorkGate.Id) (s : codec.Sources) (w : World) (ns : Str) (q : Question)
+
+private theorem callback_error (row : Input) (found next : Option Evidence) (f : Env) (err : JournalError) :
+    (handler host serde).call_mut (id, s, w, ns, q) (row, found) = .ok ((.Err err, next), f) ↔
+      continued_row host serde row id s w ns q (core.option.Option.is_some found) = .ok (.Err err) ∧
+      next = found ∧ f = (id, s, w, ns, q) := by
+  simp only [ready_records.closure_1.Insts.CoreOpsFunctionFnMutPairResultPairVecU8VecU8ErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8PairResultTupleJournalErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8.call_mut]
+  constructor
+  · intro ret
+    obtain ⟨(none | hit) | reason, recognized, ret⟩ := read_ok ret
+    · simp at ret
+    · simp at ret
+    · simp only [Result.ok.injEq, Prod.mk.injEq, core.result.Result.Err.injEq] at ret
+      rcases ret with ⟨⟨rfl, rfl⟩, rfl⟩
+      exact ⟨recognized, rfl, rfl⟩
+  · rintro ⟨failed, rfl, rfl⟩
+    change continued_row host serde row id s w ns q next.isSome = _ at failed
+    simp [failed]
+
+private theorem callback_environment (row : Input) (found next : Option Evidence) (f : Env)
+    (call : (handler host serde).call_mut (id, s, w, ns, q) (row, found) = .ok ((.Ok (), next), f)) :
+    f = (id, s, w, ns, q) := by
+  simp only [ready_records.closure_1.Insts.CoreOpsFunctionFnMutPairResultPairVecU8VecU8ErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8PairResultTupleJournalErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8.call_mut] at call
+  obtain ⟨(none | hit) | err, _, call⟩ := read_ok call <;> simp_all
+
+private theorem after_prefix (first cur : Cursor) (env : Env) (found : Option Evidence)
+    (path : Prefix host serde first env cur found) :
+    scan host serde first none env = scan host serde cur found env := by
+  induction path with
+  | start => rfl
+  | step path supplied call ih =>
+    exact ih.trans (ContinuedDriverAgreement.actual_success_continues_with_new_state _ _ _ _ _ _ _ _ _ supplied call)
+
+theorem scan_iff (first : Cursor) (out : ScanResult) :
+    scan host serde first none (id, s, w, ns, q) = .ok out ↔ Stop host serde first id s w ns q out := by
+  let env : Env := (id, s, w, ns, q)
+  constructor
+  · intro ret
+    change scan_continued_rows _ _ _ _ _ = _ at ret
+    rw [ContinuedDriverAgreement.actual_run_is_original] at ret
+    apply OriginalRowsDriver.run_normal_return_of_calls (iter host serde) (handler host serde)
+      (fun i found f => f = env ∧ Prefix host serde first env i found)
+      (Stop host serde first id s w ns q) ?_ ?_ ?_ first none env ⟨rfl, .start⟩ out ret
+    · rintro i found _ next ⟨rfl, path⟩ eof
+      exact .eof path eof
+    · rintro i found _ next row found' f' ⟨rfl, path⟩ supplied call
+      have stable := callback_environment host serde id s w ns q row found found' f' call
+      subst f'
+      exact ⟨rfl, path.step supplied call⟩
+    · rintro i found _ next row err found' f' ⟨rfl, path⟩ supplied call
+      obtain ⟨failed, rfl, _⟩ := (callback_error host serde id s w ns q row found found' f' err).mp call
+      exact .rejected path supplied failed
+  · intro stop
+    cases stop with
+    | eof path eof =>
+        exact (after_prefix host serde _ _ _ _ path).trans
+          (ContinuedDriverAgreement.actual_eof_returns_current_state _ _ _ _ _ _ eof)
+    | rejected path supplied failed =>
+        apply (after_prefix host serde _ _ _ _ path).trans
+        apply ContinuedDriverAgreement.actual_first_error_stops _ _ _ _ _ _ _ _ _ _ supplied
+        exact (callback_error host serde id s w ns q _ _ _ _ _).mpr ⟨failed, rfl, rfl⟩
+
+/-- The reader returns the first handler error regardless of an earlier match. At EOF
+    the accumulator determines whether it returns the evidence or UnresolvedAction. -/
+def report : ScanResult → core.result.Result (Option Evidence) JournalError
+  | (.Err err, _) => .Err err
+  | (.Ok (), none) => .Err .UnresolvedAction
+  | (.Ok (), some evidence) => .Ok (some evidence)
+
+variable {conn : rusqlite.Connection} {world : World} {space : Str} {b : Binding} {v : Native}
+  (opened : Opened host serde conn world space b v)
+
+private theorem after_issue :
+    ready_records host serde conn world space b v = (do
+      let out ← scan host serde opened.cursor none (opened.id, opened.sources, world, space, opened.question)
+      .ok (report out)) := by
+  simp [ready_records, opened.history, opened.loaded, opened.stopped, selection, opened.retained, opened.same,
+    opened.returnedWork, opened.prepared, opened.identifier, opened.text, opened.issued,
+    core.result.Result.Insts.CoreOpsTry.branch, core.option.Option.ok_or, scan]
+  apply congrArg (fun k => scan host serde opened.cursor none (opened.id, opened.sources, world, space, opened.question) >>= k)
+  funext ⟨reply, found⟩
+  cases reply <;> cases found <;> simp [report, SandproofJointRow.core.option.Option.map,
+    P.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once, core.option.Option.Some.constructor,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+theorem reader_iff (answer : core.result.Result (Option Evidence) JournalError) :
+    ready_records host serde conn world space b v = .ok answer ↔
+      ∃ out, Stop host serde opened.cursor opened.id opened.sources world space opened.question out ∧ report out = answer := by
+  rw [after_issue host serde opened]
+  constructor
+  · intro returned
+    obtain ⟨out, observed, h⟩ := read_ok returned
+    exact ⟨out, (scan_iff host serde _ _ _ _ _ _ _).mp observed, by simpa only [Result.ok.injEq] using h⟩
+  · rintro ⟨out, stop, rfl⟩
+    simp [(scan_iff host serde _ _ _ _ _ _ _).mpr stop]
+
+/-- A pre-existing match does not mask a later rejecting row. A row may itself return
+    UnresolvedAction, so this value alone does not identify an empty EOF. -/
+theorem reader_error_iff (err : JournalError) :
+    ready_records host serde conn world space b v = .ok (.Err err) ↔
+    (err = .UnresolvedAction ∧ Stop host serde opened.cursor opened.id opened.sources world space opened.question (.Ok (), none)) ∨
+      ∃ saved, Stop host serde opened.cursor opened.id opened.sources world space opened.question (.Err err, saved) := by
+  rw [reader_iff host serde opened]
+  constructor
+  · rintro ⟨⟨reply, found⟩, stop, reported⟩
+    cases reply with
+    | Ok u =>
+      cases u
+      cases found with
+      | none =>
+        cases reported
+        exact Or.inl ⟨rfl, stop⟩
+      | some _ => contradiction
+    | Err reason =>
+      cases reported
+      exact Or.inr ⟨found, stop⟩
+  · rintro (⟨rfl, eof⟩ | ⟨saved, rejected⟩)
+    · exact ⟨_, eof, rfl⟩
+    · exact ⟨_, rejected, rfl⟩
+
+theorem reader_evidence_iff (evidence : Evidence) :
+    ready_records host serde conn world space b v = .ok (.Ok (some evidence)) ↔
+      Stop host serde opened.cursor opened.id opened.sources world space opened.question (.Ok (), some evidence) := by
+  rw [reader_iff host serde opened]
+  constructor
+  · rintro ⟨⟨reply, found⟩, stop, reported⟩
+    cases reply with
+    | Ok u =>
+      cases u
+      cases found with
+      | none => contradiction
+      | some _ =>
+        cases reported
+        exact stop
+    | Err _ => contradiction
+  · intro eof
+    exact ⟨_, eof, rfl⟩
+
+/-- The original work and query have occurred. Nothing is required of the unread
+    cursor tail after the second valid row. -/
+theorem reader_duplicate (before after : Cursor) (prior hit : Evidence) (row : Input)
+    (prefixReads : Prefix host serde opened.cursor (opened.id, opened.sources, world, space, opened.question) before (some prior))
+    (supplied : (iter host serde).next before = .ok (some row, after))
+    (fresh : continued_row host serde row opened.id opened.sources world space opened.question false = .ok (.Ok (some hit))) :
+    ready_records host serde conn world space b v = .ok (.Err .CorruptStore) := by
+  apply (reader_error_iff host serde opened .CorruptStore).mpr
+  exact Or.inr ⟨some prior, .rejected prefixReads supplied
+    (duplicate_rejected host serde row opened.id opened.sources world space opened.question hit.1 hit.2.1 hit.2.2 fresh)⟩
+
+end SandboxModel.Stage1Protocol.CursorOutcomes
+
+#audit_controller_proof SandboxModel.Stage1Protocol.CursorOutcomes.scan_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.CursorOutcomes.reader_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.CursorOutcomes.reader_error_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.CursorOutcomes.reader_evidence_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.CursorOutcomes.reader_duplicate
