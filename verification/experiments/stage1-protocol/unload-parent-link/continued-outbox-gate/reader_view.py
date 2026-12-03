@@ -25,6 +25,13 @@ def ready_functions(signatures):
     for symbol in (SOME, CALL):
         definition, = re.findall(r'(?m)^def ' + re.escape(symbol) + r' \{T : Type\}[^\n]*$', provider)
         definitions.append(definition)
+    map_name = 'core.option.Option.map'
+    map_sig = ('{T : Type} {U : Type} {F : Type} (opsfunctionFnOnceFTupleTUInst : '
+               'core.ops.function.FnOnce F T U) : Option T → F → Result (Option U)')
+    if calls.pop(map_name) != map_sig:
+        raise ValueError('different Option map call in returned evidence')
+    map_def, = re.findall(r'(?ms)^def core\.option\.Option\.map\b.*?(?=\n\s*\n)', provider)
+    definitions.append(map_def.rstrip())
     bounded, = re.findall(r'(?m)^def toStr \(text : String\)\n[^\n]+\n  Aeneas.Std.toStr text bounded$', provider)
     definitions.append(bounded)
     marker = ('namespace ' + LIB + '\n').encode()

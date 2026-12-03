@@ -31,6 +31,9 @@ def assertion(text, case):
     expected_gate = 'work refused; constructions=0' if case == MUTANT else 'outbox prepare; constructions=1'
     if text.count('recovered work at unavailable outbox: ' + expected_gate) != 1:
         raise ValueError('missing exact work and outbox observation')
+    filtered = '("work refused", 0) ("work refused", 0)' if case == MUTANT else '("evidence", 2) ("no receipt", 1)'
+    if text.count('filtered outbox by Pause and original operation: ' + filtered) != 1:
+        raise ValueError('missing two operation-filtered outbox observations')
     if case != MUTANT:
         prior.check_output(text, 'original')
         return

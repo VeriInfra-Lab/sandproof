@@ -41,6 +41,41 @@
     };
     assert_eq!((before_scan, blocked_count), expected);
     eprintln!("recovered work at unavailable outbox: {before_scan}; constructions={blocked_count}");
+    let pause_text = crate::controller::identity::operation_id(&journal.namespace, recovered.key).unwrap();
+    let origin_text = crate::controller::identity::operation_id(
+        &journal.namespace, core::OperationKey { sandbox: local.sandbox, operation: local.operation },
+    ).unwrap();
+    assert_ne!(pause_text, origin_text);
+    tx.execute_batch(
+        "CREATE TEMP TABLE proof_outbox_operation(value TEXT NOT NULL);
+         CREATE TEMP VIEW outbox AS SELECT * FROM main.outbox
+             WHERE operation_id=(SELECT value FROM temp.proof_outbox_operation);",
+    ).unwrap();
+    let filtered_read = |operation: &str| {
+        tx.execute("DELETE FROM temp.proof_outbox_operation", []).unwrap();
+        tx.execute("INSERT INTO temp.proof_outbox_operation VALUES (?1)", [operation]).unwrap();
+        full::proof_take_work_constructions();
+        let observed = match full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native) {
+            Ok(Some((question, _, _))) => {
+                assert_eq!(question.identity(), recovered);
+                "evidence"
+            }
+            Err(JournalError::UnresolvedAction) => "no receipt",
+            Err(JournalError::CorruptStore) => "work refused",
+            other => panic!("unexpected read from operation-filtered outbox: {other:?}"),
+        };
+        (observed, full::proof_take_work_constructions())
+    };
+    let by_pause = filtered_read(pause_text.as_str());
+    let by_origin = filtered_read(origin_text.as_str());
+    tx.execute_batch("DROP VIEW temp.outbox; DROP TABLE temp.proof_outbox_operation").unwrap();
+    let expected_reads = if kind == "NoRequest" {
+        (("evidence", 2), ("no receipt", 1))
+    } else {
+        (("work refused", 0), ("work refused", 0))
+    };
+    assert_eq!((by_pause, by_origin), expected_reads);
+    eprintln!("filtered outbox by Pause and original operation: {by_pause:?} {by_origin:?}");
     assert_eq!(
         (kind, classify(direct), direct_count, classify(reader), reader_count),
         ("NoRequest", "original question", 1, "original question", 2),
