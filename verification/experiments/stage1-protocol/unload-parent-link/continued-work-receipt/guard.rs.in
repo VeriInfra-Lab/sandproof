@@ -51,6 +51,11 @@
         &journal.namespace, core::OperationKey { sandbox: local.sandbox, operation: local.operation },
     ).unwrap();
     assert_ne!(pause_text, origin_text);
+    let bytes: Vec<u8> = tx.query_row(
+        "SELECT action_json FROM main.outbox WHERE operation_id=?1 AND dispatch_state='receipted' ORDER BY id LIMIT 1",
+        [pause_text.as_str()], |r| r.get(0),
+    ).unwrap();
+    check_decoded_receipt(serde_json::from_slice(&bytes).unwrap());
     tx.execute_batch(
         "CREATE TEMP TABLE proof_outbox_operation(value TEXT NOT NULL);
          CREATE TEMP VIEW outbox AS SELECT * FROM main.outbox

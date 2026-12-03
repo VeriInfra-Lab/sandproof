@@ -17,6 +17,18 @@ class ReturnedRowInputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile(rows=True)
 
+    def test_receipt_profile_retains_the_same_root_and_enables_every_identity_comparison(self):
+        before, after = [profile(ready=True, rows=True, receipt=r)['charon_options'] for r in (False, True)]
+        self.assertEqual(before['start_from'], after['start_from'])
+        self.assertEqual(before['opaque'], after['opaque'])
+        self.assertLess(set(before['include']), set(after['include']))
+        for name in ('ActionIdentity', 'TenantId', 'SandboxId', 'OperationId', 'LogicalActionId',
+                     'ResourceRef', 'ResourceKind', 'ResourceId'):
+            ty = 'sandproof_protocol::' + name
+            self.assertIn('sandproof_protocol::{core::cmp::PartialEq<' + ty + ',' + ty + '>}::eq', after['include'])
+        with self.assertRaises(ValueError):
+            profile(ready=True, receipt=True)
+
     def test_callback_drift_is_detected(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b = [Path(directory) / name for name in ('a', 'b')]

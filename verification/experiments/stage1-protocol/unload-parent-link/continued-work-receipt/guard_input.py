@@ -23,7 +23,7 @@ def probe():
     accept = b'    let answer =\n'
     if parent.count(accept) != 1:
         raise ValueError('different retained-row fixture in the recovered-question reader')
-    return parent.replace(accept, (HERE/'guard.rs.in').read_bytes() + accept)
+    return parent.replace(accept, (HERE/'receipt-cases.rs.in').read_bytes() + (HERE/'guard.rs.in').read_bytes() + accept)
 
 CALLER = FULL.with_suffix('')/'continuation.rs'
 

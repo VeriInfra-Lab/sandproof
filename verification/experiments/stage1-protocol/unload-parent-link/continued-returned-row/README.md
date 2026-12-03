@@ -21,3 +21,13 @@
 `reader_error_iff` 区分空游标末尾与单行拒绝，这两条路径可以给出同名错误。`reader_duplicate` 接上单行的重复拒绝定理，先有匹配、再读到另一条本可接受的行，入口即返回 `CorruptStore`。查询签发前的失败按原 work 与 reader 前缀合同验收。发散和外部效果保留在 Aeneas Result 中。
 
 原生对照在重开的同一 SQLite 日志连接上读取两组行。每组含两份原 Pause 回执行与同一条格式错误的动作。交换第二份回执行与坏行的次序，首错分别为 Json 和 CorruptStore，完整工作问题的构造次数分别为 2 和 3。[原生见证](../continued-work-receipt/guard.rs.in)
+
+## 当前协议回执与返回行
+
+`returned_identity` 从同一个已签发游标的实际返回推出三件事：动作的 `protocol_version` 为 1，第二列解码的回执与返回动作在全部九个身份字段上相等，已观察成功的证据经实际 `ResourceEvidence::resource` 返回该动作的完整资源。这里的 1 是 `WorkAction` 的协议版本；生命周期请求封套有自己的版本字段。[回执定理](CurrentReceipt.lean.in)
+
+`validates_iff` 对任意解码后的动作和回执给出双向合同。动作版本、回执版本、完整身份依次检查。前三项通过后，成功观察、失败中的 partial 和未知结果的 last_observation 使用同一资源比较；缺少观察时直接接受。回调产生的效果或发散按原 Aeneas Result 保留。实际资源是否存在、证据是否来自主机、反序列化、事务持久性继续由各自提供者负责。
+
+固定工具从同一 reader 入手，展开依赖 crate 的 12 个真实方法与闭包。旧 V0 生成体中 14 个函数、字典或常量声明与本次生成内容逐字相同；旧资源枚举含四种，当前含五种。新证明直接检查当前生成类型的 25 种比较组合与标识符相等性。String 与 Option 调用绑定到已有 V0 定义。Charon 对依赖 crate 记录源位置，归档的 Rust 和编译输入逐文件核对。[检查器](check_rows.py)
+
+复现时先运行本页原游标检查，再用同一组参数和新的输出目录运行 `check_rows.py --receipt`。原生见证从重开的 SQLite 日志读取真实动作，再在内存中改变资源类型、观察和版本。五种资源的 25 对、三种首错以及四个部分或末次观察分支均检查实际返回值与 getter 次数。[Rust 见证](../continued-work-receipt/receipt-cases.rs.in)
