@@ -2807,3 +2807,78 @@ fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
         Err(JournalError::Conflict)
     ));
 }
+
+#[test]
+fn dependency_release_binds_one_replica_across_reopen() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (fixture, mut journal) = Fixture::new(1);
+    let original = plan("original", 1);
+    let version = material_version(&original, CheckpointMaterialFormat::WorkspaceV1, b"writer");
+    let replica = tempfile::tempdir().unwrap();
+    let file = replica.path().join("base");
+    fs::write(&file, version.base.as_bytes()).unwrap();
+    let identity = fs::metadata(&file).unwrap();
+    let binding = CheckpointDependencyRelease {
+        dependency: version.base,
+        object: digest(b"manager-owned replica key"),
+        manifest: digest(b"original immutable manifest"),
+        device: identity.dev(),
+        inode: identity.ino().try_into().unwrap(),
+    };
+    journal
+        .register_checkpoint_material_version(&fixture.material, &version)
+        .unwrap();
+    assert!(matches!(
+        journal.begin_checkpoint_dependency_release(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
+    assert!(file.is_file());
+    journal
+        .retire_checkpoint_material_version(&fixture.material, &version.key)
+        .unwrap();
+    journal
+        .claim_checkpoint_material_dependency_retirement(&fixture.material, &version.base)
+        .unwrap();
+    assert!(matches!(
+        journal.complete_checkpoint_dependency_release(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .begin_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Pending
+    );
+    drop(journal);
+    // Model the manager's synchronized removal followed by a lost receipt.
+    fs::remove_file(&file).unwrap();
+    File::open(replica.path()).unwrap().sync_all().unwrap();
+    let mut journal = fixture.reopen();
+    assert_eq!(
+        journal
+            .begin_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Pending
+    );
+    let mut changed = binding.clone();
+    changed.manifest = digest(b"replacement manifest");
+    assert!(matches!(
+        journal.complete_checkpoint_dependency_release(&fixture.material, &changed),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .complete_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Completed
+    );
+    drop(journal);
+    assert_eq!(
+        fixture
+            .reopen()
+            .begin_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Completed
+    );
+}

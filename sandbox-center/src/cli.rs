@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: sandproof-center initialize|serve|audit --config ABSOLUTE_CONFIG, \
-    append-checkpoint-carrier --config ABSOLUTE_CONFIG --new-config ABSOLUTE_CONFIG, or contract-versions";
+    append-checkpoint-carrier --config ABSOLUTE_CONFIG --new-config ABSOLUTE_CONFIG, \
+    cutoff-checkpoint-cache --config ABSOLUTE_CONFIG --request ABSOLUTE_REQUEST, or contract-versions";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -10,6 +11,7 @@ pub enum Command {
     Serve(PathBuf),
     Audit(PathBuf),
     AppendCheckpointCarrier(PathBuf, PathBuf),
+    CutoffCheckpointCache(PathBuf, PathBuf),
 }
 
 impl Command {
@@ -27,6 +29,17 @@ impl Command {
             let desired = PathBuf::from(desired);
             if previous.is_absolute() && desired.is_absolute() {
                 return Ok(Self::AppendCheckpointCarrier(previous, desired));
+            }
+        }
+        if let [command, config, path, request_flag, request] = arguments.as_slice()
+            && command == "cutoff-checkpoint-cache"
+            && config == "--config"
+            && request_flag == "--request"
+        {
+            let config = PathBuf::from(path);
+            let request = PathBuf::from(request);
+            if config.is_absolute() && request.is_absolute() {
+                return Ok(Self::CutoffCheckpointCache(config, request));
             }
         }
         if arguments.len() != 3 || arguments[1] != "--config" {
@@ -79,6 +92,19 @@ mod tests {
             Ok(Command::AppendCheckpointCarrier(
                 "/old".into(),
                 "/new".into()
+            ))
+        );
+        assert_eq!(
+            parse(&[
+                "cutoff-checkpoint-cache",
+                "--config",
+                "/center",
+                "--request",
+                "/cutoff"
+            ]),
+            Ok(Command::CutoffCheckpointCache(
+                "/center".into(),
+                "/cutoff".into()
             ))
         );
         for invalid in [

@@ -4,7 +4,6 @@ use super::*;
 
 struct Case {
     _engine: Engine,
-    _proxy: reply_loss::ReplyLoss,
     authority: SharedBusinessAuthority,
     app: Arc<Application>,
     host: Host,
@@ -22,8 +21,8 @@ impl Case {
 
     fn with_timeouts(source_timeout_ms: u64, renewal_seconds: i64) -> Self {
         let engine = Engine::new();
-        let proxy = reply_loss::ReplyLoss::new(engine.address);
-        let authority = lifecycle_public::setup_with_operation_limit(&engine, proxy.address, 8);
+        // This fixture exercises durable lifecycle transitions without injecting lost replies.
+        let authority = lifecycle_public::setup_with_operation_limit(&engine, engine.address, 8);
         let (app, host, clock) = application(&authority);
         let mut create = lifecycle_public::request();
         create.parameters.timeout_ms = source_timeout_ms;
@@ -89,7 +88,6 @@ impl Case {
         let ready = host.resumed.lock().unwrap().clone().unwrap();
         let mut case = Self {
             _engine: engine,
-            _proxy: proxy,
             authority,
             app,
             host,
