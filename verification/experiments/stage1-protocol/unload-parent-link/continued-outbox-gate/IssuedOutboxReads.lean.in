@@ -95,13 +95,17 @@ local macro "branchResult" loc:Lean.Parser.Tactic.location : tactic => `(tactic|
     core.convert.FromSame.from] $loc)
 
 /-- Invert success, including fallible and diverging input providers. -/
-theorem returned_issued {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
-    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (evidence)
-    (returned : ready_records host serde conn w ns b v = .ok (.Ok (some evidence))) :
-    Nonempty (Issued host serde conn w ns b v evidence) := by
+private theorem normal_path {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (outcome : Option Evidence)
+    (returned : ready_records host serde conn w ns b v = .ok (.Ok outcome)) :
+    match outcome with
+    | none => historical_identity w b v = .ok none
+    | some evidence => Nonempty (Issued host serde conn w ns b v evidence) := by
   unfold ready_records at returned
   obtain ⟨_ | id, history, returned⟩ := read_ok returned
   · simp at returned
+    subst outcome
+    exact history
   obtain ⟨(none | sources) | _, loaded, returned⟩ := read_ok returned
   · branchResult at returned
   · branchResult at returned
@@ -136,7 +140,7 @@ theorem returned_issued {E : Type} (host : host_contract.HostEvidence E) (serde 
                 | some hit =>
                   simp [SandproofJointRow.core.option.Option.map, P.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once,
                     core.option.Option.Some.constructor] at returned
-                  subst evidence
+                  subst outcome
                   exact ⟨⟨id, sources, index, row, q, stmt, operation, parameter, cursor, afterQuery,
                       history, loaded, loop, get, same, workRead, prepared, identified, text, issued, scan⟩⟩
             · branchResult at returned
@@ -148,6 +152,20 @@ theorem returned_issued {E : Type} (host : host_contract.HostEvidence E) (serde 
           simp at bad
       · branchResult at returned
   · branchResult at returned
+
+theorem returned_issued {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (evidence)
+    (returned : ready_records host serde conn w ns b v = .ok (.Ok (some evidence))) :
+    Nonempty (Issued host serde conn w ns b v evidence) :=
+  normal_path host serde conn w ns b v (some evidence) returned
+
+/-- An empty successful reader result singles out the initial history lookup. -/
+theorem empty_iff {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) :
+    ready_records host serde conn w ns b v = .ok (.Ok none) ↔ historical_identity w b v = .ok none := by
+  refine ⟨normal_path host serde conn w ns b v none, ?_⟩
+  intro missing
+  simp [ready_records, missing]
 
 theorem returned_iff {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
     (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (evidence : Evidence) :
@@ -167,3 +185,5 @@ end SandboxModel.Stage1Protocol.IssuedOutboxReads
 #audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.returned_issued
 
 #audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.returned_iff
+
+#audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.empty_iff

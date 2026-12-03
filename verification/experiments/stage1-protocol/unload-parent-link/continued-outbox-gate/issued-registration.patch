@@ -7,7 +7,7 @@
 -AUDIT_TEMPLATE_COUNT = 790
 -AUDIT_DECLARATION_COUNT = 3267
 +AUDIT_TEMPLATE_COUNT = 791
-+AUDIT_DECLARATION_COUNT = 3270
++AUDIT_DECLARATION_COUNT = 3271
 
 
  def native_labels(profile='full'):
@@ -30,7 +30,7 @@
  6e81bc457ab04091eb1ee39b388ef93030ca924d6b01017b8f319e326e872d30  verification/experiments/stage1-protocol/protocol-record/evidence.py
  1f90402c3990cc7f5f16894f0ce94cea67412be4d82e3c0f5a8f37ed2612746a  verification/experiments/stage1-protocol/protocol-record/inventory.json
 -17f5776bc046f6ceece352f9ec2028b0dd6415864e33dd96ca613c3ad08b42fd  verification/experiments/stage1-protocol/registered.py
-+65e40a02c44386d3ea50d9a547d1ce3b94ec89110fd3d4f754ed19552c0b026f  verification/experiments/stage1-protocol/registered.py
++0995f1b3d2de5538ed3b4ce4efe9e70f875d8d65908c6ccd938f74670eedd1db  verification/experiments/stage1-protocol/registered.py
  397e631948d00d712937def8c4fcb275e2efda42adb1ffbe50d319803978fdd5  verification/experiments/stage1-protocol/registry_identity.py
  a5307afee147cf203d295ba45aeb8d2f67f27329b5a656ea143ede533979be55  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalDeadline.lean.in
  fb0123edb755e968618caa5fa8b898cfec7664b068ff57cad7adae8ed60c2fd9  verification/experiments/stage1-protocol/renewal-confirmation/NegativeRenewalFirst.lean.in
@@ -48,7 +48,7 @@
  90f79e504d4c21f88c9e8623c5df60ab06a3331a86274dabb7da9e417695c295  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/check_guard.py
  3aa62b8e467c7a42e736e0eca8ab44384bf646f57b46d5baee2cb335add101d8  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/enum-instances.lean.txt
 -3abf86f1c78d14c54f59c754330d0c17430b73f844f540a4aba039736f11029d  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/guard.rs.in
-+4548b0ed04178182fd722c7bd329abe74b8944e47cb58daa852c0d0e1a6d09a8  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/guard.rs.in
++1ecdf738fc768756ad198cee01cfc03da54dfa69b4d2f5850fb06454d2f69cea  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/guard.rs.in
  749a3b773097323e60f8dfdd8e63d7d4221044408b676c432cc92033639f0b45  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/guard_input.py
 -5d3066c68b374a775f0d3f88eb3deef767707e5cc08e0559347ff795cb3903ea  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/native.py
 +8fab3287987ed62dd5c705c9ac385703d9573b458b1d80faab15a50acffff651  verification/experiments/stage1-protocol/unload-parent-link/continued-work-receipt/native.py
@@ -63,12 +63,12 @@
  2ac7c50e6e8b31d75ab5f767496daf5b606350185f95826bae238364bf6adc1b  verification/experiments/stage1-protocol/unload-parent-link/continued-work-outcomes/WorkResult.lean.in
  c3863a32f3332d04cbae3c60e7885eef96a7c8b0051f7edd2d1314f553fd5c3c  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/ReadyWorkGate.lean.in
 -446bf176720858fac56e67bdce0049b275a1bda98c2946994a785ec0b602d551  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/check_gate.py
--82a75373734ecb4805501b901c8ecf9f8ebea4dee436c90154d6419a950522dd  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/reader_view.py
+-bd775053e275c289ffccad36cc5175288dd8b5a33cb39e8472e71d988b07b57f  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/reader_view.py
 +5c2ff2465a061486d4d333db15120b88677ae5c7eb13868db2a2884067364f8b  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/check_gate.py
-+33049598373d44956c86fc9b4fe6d27bf492a3f829f533d8f564708cb0242c35  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/reader_view.py
++0af1c1aedcfa15d942e3891d39eb52fb317c3c780aa53364ac4b8579690794f9  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/reader_view.py
  278eabd9d1f1755caae09263085c7e46a528032503e151b0d4d533a5b0ff749d  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/generated-inputs.json
- 101db2643235881f36f50b8f7dbf3396808160f908d913358d5d8ff4f8935d83  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/test_inputs.py
-+d4b552954a5e85a9ced5d4d2e68c38175f8b64b9a55feb81df8cfa38a7d41c3c  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/IssuedOutboxReads.lean.in
+ 7eed566a0d835f0f1ffe4a7e9cdc62bbff901c0f9dd8f26015431f412a68ecf7  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/test_inputs.py
++12a80b1414bf3b1933c52bdbd0e9278668d80e5ce2d0b8b26a212b95047718da  verification/experiments/stage1-protocol/unload-parent-link/continued-outbox-gate/IssuedOutboxReads.lean.in
 --- a/verification/v3-transaction-source-inputs.sha256
 +++ b/verification/v3-transaction-source-inputs.sha256
 @@ -342,7 +342,7 @@
@@ -76,7 +76,7 @@
  c57b890e1f5eee5827316279b76e4cf8d7f8f16b34c6f5bf01015eb6f993a472  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Funs.lean
  c3d0a193cba91a5aa663cb257ce7902162f2f4128afe49f0fa3eddff674f6e2f  verification/experiments/stage1-protocol/protocol-record/standard-read/generated/SandproofStandardRecord/Types.lean
 -17f5776bc046f6ceece352f9ec2028b0dd6415864e33dd96ca613c3ad08b42fd  verification/experiments/stage1-protocol/registered.py
-+65e40a02c44386d3ea50d9a547d1ce3b94ec89110fd3d4f754ed19552c0b026f  verification/experiments/stage1-protocol/registered.py
++0995f1b3d2de5538ed3b4ce4efe9e70f875d8d65908c6ccd938f74670eedd1db  verification/experiments/stage1-protocol/registered.py
  178e9f432f8bf10a5ebd75c169b9b1788b28b66991167e61fbffec6b5e1595b1  verification/experiments/stage1-protocol/retention-lane/LaneLibrary.lean.in
  b1f5519d7696c27e1b5779234d5bbfaefdd04a29471ab923f26291a19bebcc1d  verification/experiments/stage1-protocol/retention-lane/LaneModel.lean.in
  3f8771a4d4f4ac647bcc0c44ca6e30f2ea919f7f20e51fa4a12304480e055343  verification/experiments/stage1-protocol/retention-lane/LaneProofs.lean.in

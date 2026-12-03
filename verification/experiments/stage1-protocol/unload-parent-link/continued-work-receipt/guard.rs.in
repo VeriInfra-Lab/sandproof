@@ -32,8 +32,13 @@
         Err(JournalError::Sqlite(error)) if error.to_string().contains("no such column: action_json") => "outbox prepare",
         result => panic!("unexpected continued reader at unavailable outbox: {result:?}"),
     };
-    tx.execute_batch("DROP TABLE temp.outbox").unwrap();
     let blocked_count = full::proof_take_work_constructions();
+    let mut no_history = native.clone();
+    no_history.current_operation = None;
+    let empty = full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &no_history).unwrap();
+    assert!(empty.is_none());
+    assert_eq!(full::proof_take_work_constructions(), 0);
+    tx.execute_batch("DROP TABLE temp.outbox").unwrap();
     let expected = match kind {
         "NoRequest" => ("outbox prepare", 1),
         "Returned" => ("work refused", 0),

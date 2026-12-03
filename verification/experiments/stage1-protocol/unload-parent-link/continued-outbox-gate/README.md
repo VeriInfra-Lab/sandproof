@@ -27,10 +27,10 @@ python3 "$pkg/continued-outbox-gate/check_gate.py" \
 ```
 ## 返回证据对应的实际读取
 
-`returned_iff` 对任意已解码输入和具体返回证据给出充要条件。先从真实 `ready_records` 的 `Ok(Some(evidence))` 反推全部读取，再由同一组读取重建这个返回。实际来源选择循环保持历史身份、来源集合及记录向量，随后在返回的索引读取该行。调用方在同一 World 上通过绑定比较，取得实际 `work` 构造的问题。[读取反演与反向构造](IssuedOutboxReads.lean.in)
+`returned_iff` 对任意已解码输入和具体返回证据给出充要条件。先从真实 `ready_records` 的 `Ok(Some(evidence))` 反推全部读取，再由同一组读取重建这个返回。空成功返回也有精确条件。`empty_iff` 证明返回 Ok(None) 当且仅当最初的历史身份读取返回空。工作读取为空或游标扫描无匹配均不能产生这个正常空值。实际来源选择循环保持历史身份、来源集合及记录向量，随后在返回的索引读取该行。调用方在同一 World 上通过绑定比较，取得实际 `work` 构造的问题。[读取反演与反向构造](IssuedOutboxReads.lean.in)
 
 同一连接准备固定 SQL；当前 namespace 和恢复操作键生成操作号，原 `as_str` 提供唯一参数。实际 `query_map` 使用该操作文本、原回调、单元素数组和上一步的 statement，返回游标及借用后的 statement。真实扫描调用从空状态开始，收到这个游标、同一历史身份、来源集合、World、namespace 和工作问题，并成功返回入口交回的整份证据。Option map、Some 及其调用字典复用原读者的定义。循环不变量复用 [#770 的普通返回规则](../../original-source-rows/OriginalRowsInvariant.lean.in)。扫描内部每一行的业务判断、宿主真实性、数据库持久性继续使用原提供者。
 
-正常和还原的 SQLite 用例在同一连接上单独显示 Pause 操作或原 Create 操作的真实 outbox 行。前者返回原证据并两次构造工作问题；后者返回 UnresolvedAction，仅在扫描前构造一次。既有结束类别错误 getter 在两种视图上均提前拒绝，构造零次。[原生用例](../continued-work-receipt/guard.rs.in)
+正常和还原的 SQLite 用例在同一连接上单独显示 Pause 操作或原 Create 操作的真实 outbox 行。前者返回原证据并两次构造工作问题；后者返回 UnresolvedAction，仅在扫描前构造一次。既有结束类别错误 getter 在两种视图上均提前拒绝，构造零次。另外，在不兼容的 outbox 仍被遮蔽时，去掉快照的当前操作，三个版本均返回空且构造零次。[原生用例](../continued-work-receipt/guard.rs.in)
 
 ning 沿用上节原生入口。主控在 #1222 后应用[本次登记增量](issued-registration.patch)，同一个 `check_gate.py` 检查扩展闭包。
