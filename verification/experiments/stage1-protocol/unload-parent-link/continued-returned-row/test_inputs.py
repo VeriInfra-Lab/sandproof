@@ -60,6 +60,24 @@ class ReturnedRowInputs(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'different generated'):
                     compare(a, b, 'continued_row', 2)
 
+    def test_question_expands_only_owned_types_and_clone_methods(self):
+        from clone_profile import GROUPS, extend_question
+        opts = dict(ready=True, rows=True, receipt=True, process=True, activation=True)
+        parent = profile(**opts)['charon_options']
+        child = profile(**opts, question=True)['charon_options']
+        self.assertEqual(child['start_from'], parent['start_from'])
+        self.assertEqual(child['opaque'], parent['opaque'])
+        fixed = {'include': []}
+        extend_question(fixed)
+        methods = [n for n in fixed['include'] if n.endswith('::clone')]
+        self.assertEqual((35, 81), (len(methods), len(fixed['include'])))
+        self.assertEqual(set(child['include']), set(parent['include']) | set(fixed['include']))
+        for module, _, names, carried in GROUPS:
+            for name in (names + ' ' + carried).split():
+                self.assertIn(module + '::' + name, child['include'])
+        with self.assertRaisesRegex(ValueError, 'historical command'):
+            profile(ready=True, rows=True, receipt=True, process=True, question=True)
+
 
 if __name__ == '__main__':
     unittest.main()

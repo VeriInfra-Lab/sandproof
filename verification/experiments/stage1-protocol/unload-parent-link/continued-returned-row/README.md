@@ -47,3 +47,11 @@
 第一列成功解码但命令不匹配时，`continued_row` 立即返回 Ok(None)。真实回调保留已有匹配、游标环境，继续扫描。此性质允许第二列是任意字节。构造器或四个字段的差异都适用。检查器重抽当前五个方法，将命令、EffectId 读取、两个标识符的比较及相关五个类型与原 #770 视图逐字核对。这里得到的是解码动作中的逻辑命令；实际派发、VM 状态和持久接受分别验收。
 
 复现时在同一提交取得上一节的 process capture，再用 `check_process.py --activation --parent <进程输出>/capture` 和相同的工具、包、服务及新输出参数。真实 SQLite 组件先只读五条不同命令，再将原始匹配行放在两组不同命令之间；这些不同命令的回执列均不能解码。比较原字节及实际主机进程读取次数。[原生对照](../continued-work-receipt/activation-rows.rs.in)
+
+## 返回问题的完整值
+
+`returned_question` 从实际 reader 的成功值找到同一签发游标和接受行，返回的问题等于签发时的完整问题。等式同时覆盖历史身份、完整 Full、来源要求、结束回执、网络策略和文件策略。`row_iff` 对任意候选副本给出充要条件。满足同一行的匹配条件且之前尚无匹配时，只能返回原问题。[定理](ReturnedQuestion.lean.in)
+
+在同一个 reader 根中展开 35 个本仓克隆方法，核对 46 个输入类型。与 restore-work 逐字核对 32 个方法体和 42 个类型声明。31 个方法沿用原克隆引理，来源进程沿用上一节的 `clone_process`。历史身份及结束回执的实际 Copy 克隆直接返回原值。网络规则及可写盘向量使用原元素字典和 V0 的有限 Vec 引理，字符串使用登记的正常值合同。摘要按值传递，编码、分配资源、主机事实和事务持久性分别验收。[克隆提供者](question_clone.py) · [原 restore-work 证明](../../restore-work/RestoreWorkCloning.lean.in)
+
+取同一提交的激活命令 capture，用 `check_process.py --question --parent <激活输出>/capture` 和相同的工具、包、服务与新输出参数重抽并检查。真实 SQLite 对照把 reader 返回的问题与同一来源行、同一 World 的实际 work 返回逐值比较，再分别变动六个字段，每次均与返回值不同。既有 End 错误版在复制前由 work 拒绝。[原生见证](../continued-work-receipt/question-cases.rs.in)

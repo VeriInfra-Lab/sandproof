@@ -30,6 +30,9 @@ def test_inputs():
 
 
 def assertion(text, case):
+    copies = text.count('returned work copy: same original; six single-field differences')
+    if copies != (0 if case == MUTANT else 1):
+        raise ValueError('different number of complete question comparisons')
     if text.count('decoded receipt kinds=25; early reads=0; optional reads=2') != 1:
         raise ValueError('missing five-kind and optional resource observations')
     expected_gate = 'work refused; constructions=0' if case == MUTANT else 'outbox prepare; constructions=1'
