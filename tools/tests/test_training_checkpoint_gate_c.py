@@ -23,6 +23,7 @@ import training_checkpoint_gate_c_verify as gate_c_verify
 class WholeRootGateCSelectionTests(unittest.TestCase):
     def test_c_requires_its_exact_independent_revision(self):
         for revision, accepted in ((WHOLE_ROOT_GATE_C_REVISION, True),
+                                   ("stable-memcg-gate-c-v1", False),
                                    (WHOLE_ROOT_B_ONLY_V7_REVISION, False),
                                    ("stable-memcg-capture-diag-v6", False)):
             with self.subTest(revision=revision):
@@ -52,7 +53,9 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
         tools = json.loads((root / "gate-b-memcg-tools.json").read_bytes())
         receipt["binding"]["revision"] = WHOLE_ROOT_GATE_C_REVISION
         receipt["isolated_whole_vm"] = True
-        with self.assertRaisesRegex(ValueError, "unregistered exact whole-root Gate C donor"):
+        with self.assertRaisesRegex(
+            ValueError, "exact isolated Gate C donor and protected registration assets required",
+        ):
             verify_assets(receipt, tools, gate_c=True)
         with self.assertRaisesRegex(ValueError, "Gate C media cannot substitute"):
             verify_assets(receipt, tools, gate_b=True)

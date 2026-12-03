@@ -282,7 +282,7 @@ Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读�
 
 ### 门 C 的整根 Unload 与 Resume
 
-使用已封存的 `wholecheckpoint/stable-memcg-gate-c-v1`。先在独立输入渲染器传 `--gate-c`，
+使用已封存的 `wholecheckpoint/stable-memcg-gate-c-v2`。先在独立输入渲染器传 `--gate-c`，
 再在门 A 驱动传 `--gate-c idle`、`--gate-c retain-both` 或 `--gate-c revoke-one`，每种使用
 各自的隔离部署与原租约。驱动还要求已核准的 `--whole-root-packages-manifest`、对应
 `--whole-root-packages-sha256` 和 `--whole-root-packages-source`。阶段 C 的角色配置必须在首次

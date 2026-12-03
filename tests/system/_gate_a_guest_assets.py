@@ -79,6 +79,12 @@ WHOLE_ROOT_CAPTURE_DIAG_V6_RECEIPT = '5c7d38c40ab6e13b22f24b7c6bdf3765a5043eb968
 WHOLE_ROOT_CAPTURE_DIAG_V6_TOOLS = 'c415cee17e45285feeaa00abdda24e927010f0c3b1f7e968ed2bc9b9b0ff7d7b'
 
 SEALED = {
+    WHOLE_ROOT_GATE_C_REVISION: (
+        Path('/var/lib/sandproof-retention/ning/payloads/a231d29a8cf8411db2c4cdd30085efd1/product'),
+        'ee2f272720f11f483dd877e6731bcf2b1dd8f412f112398ecf6d6554b0771b1b',
+        'e2639be34caebb34dbe0ff6d7daeb73120c9a4bd43b03838f3c3538b4df5559b',
+        'Gate C whole root v2',
+    ),
     WHOLE_ROOT_B_ONLY_V7_REVISION: (Path('/var/lib/sandproof-retention/ning/payloads/27414595da2541588e04bdb62e2bc933/product'),
                                 '4944b5d00575c2a3898e86a72762c210662f18f8caf7060b1cef3299cde69511',
                                 'f689db7b01fe7d6e5d2c765dc26d132be78afe086b7b075cbcb457a9185cfb0e', 'Gate B whole root v7'),
@@ -158,7 +164,8 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False, gate_
             or binding['revision'] not in revisions
             or pin['checkpoint_id'] != 'workspace-start' or manifest.get('schema') != 1
             or type(entries) is not dict or not FILES <= set(entries)):
-        raise ValueError(f'exact isolated Gate {"B" if gate_b else "A"} donor and protected registration assets required')
+        gate = "C" if gate_c else "B" if gate_b else "A"
+        raise ValueError(f'exact isolated Gate {gate} donor and protected registration assets required')
     for name in FILES:
         item = entries[name]
         if (type(item) is not dict or set(item) != {'bytes', 'sha256'}
