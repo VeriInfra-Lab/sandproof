@@ -67,6 +67,7 @@ def carriers():
 def inputs(original, generated, projected, database):
     files = order.common_files() | order.modules(original, generated)
     files['RowValidationSpec.lean'] = (row.HERE / 'RowValidationSpec.lean.in').read_bytes()
+    files['WorkOutcomes.lean'] = (HERE.parent / 'continued-work-outcomes/WorkOutcomes.lean.in').read_bytes()
     files['ReceiptVmCarriers.lean'] = carriers()
     files['ReceiptVmInput.lean'] = module(fixture(database))
     files['ReceiptOnlyActual.lean'] = projected

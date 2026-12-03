@@ -15,7 +15,7 @@ from prepare import checked, sha
 from revision_capture import configuration
 from check_row import leaf, common_files, modules, read
 
-PROOF = 'ReturnedWorkIdentity'
+PROOF = 'WorkResult'
 
 
 def check(base, revision, row, tools, packages, mcp, out, comparison=None):
@@ -71,7 +71,9 @@ def check(base, revision, row, tools, packages, mcp, out, comparison=None):
     if sha(page) != providers['module']:
         raise ValueError('different materialized receipt or VM comparison')
     files['WorkReturnComparators.lean'] = page
-    for name in ('RefoundWorkKey', 'RefoundRequestPolicy', PROOF):
+    for name in ('WorkOutcomes', PROOF):
+        files[name + '.lean'] = (HERE.parent / 'continued-work-outcomes' / (name + '.lean.in')).read_bytes()
+    for name in ('RefoundWorkKey', 'RefoundRequestPolicy', 'ReturnedWorkIdentity'):
         files[name + '.lean'] = (HERE / (name + '.lean.in')).read_bytes()
     project = out / 'project'
     expected = leaf.write_project(project, files, PROOF, 'refound-work-key', packages, mcp)

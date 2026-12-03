@@ -40,6 +40,8 @@
     full::validate_record(row, &restored).unwrap();
     assert_eq!(row.capture_work_end_receipt().unwrap(), Some(restored_question.end_receipt()));
     assert_eq!(restored_question.end_receipt(), restored_saved.end_receipt);
+    assert_eq!(restored_question.full(), row.full_capture().unwrap());
+    assert_eq!(restored_question.source(), row.work.requirement());
     assert_eq!(restored_question.network_policy(), &restored_record.policy);
     assert_eq!(restored_question.file_policy(), restored_record.file_policy);
     assert_eq!(restored_record, returned_record);

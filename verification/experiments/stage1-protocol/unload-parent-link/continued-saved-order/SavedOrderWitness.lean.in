@@ -1,5 +1,7 @@
 import SavedOrderProof
 
+import WorkOutcomes
+
 open Aeneas Aeneas.Std SandproofJointRow
 namespace SandboxModel.Stage1Protocol.SavedOrder.Witness
 open RecoveredRowValidation
@@ -34,6 +36,15 @@ theorem counterexample :
   have pair := first_results record captured () retained rfl rfl absent invalid
   exact ⟨invalid, pair.1, pair.2, rejects seed captured () retained rfl absent⟩
 
+/-- The real reordered parent violates the same empty-return biconditional as the original satisfies. -/
+theorem fails_stop_contract : ¬ WorkOutcomes.StopContract early := by
+  intro contract
+  have empty := (WorkOutcomes.no_work_iff record ()).1 counterexample.2.1
+  have wrong := (contract.1 record ()).2 empty
+  rw [counterexample.2.2.1] at wrong
+  simp at wrong
+
 end SandboxModel.Stage1Protocol.SavedOrder.Witness
 
 #audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.Witness.counterexample
+#audit_controller_proof SandboxModel.Stage1Protocol.SavedOrder.Witness.fails_stop_contract
