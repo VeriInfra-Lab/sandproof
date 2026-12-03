@@ -77,7 +77,6 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             SaveOutcome::Adopted(receipt) if receipt.physical_parents == plan.physical_parents => {
                 receipt
             }
-            SaveOutcome::Adopted(_) => return Err(PortError::Conflict),
             SaveOutcome::Cleanup(receipt) => {
                 return authority.observe_checkpoint_save_cleanup(
                     &intent.node,
@@ -92,7 +91,9 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     self.now()?,
                 );
             }
-            SaveOutcome::SourceExited(_) => return Err(PortError::Conflict),
+            SaveOutcome::Adopted(_) | SaveOutcome::SourceExited(_) => {
+                return Err(PortError::Conflict);
+            }
         };
         authority.observe_checkpoint_save_adoption(&intent.node, plan, receipt, self.now()?)
     }

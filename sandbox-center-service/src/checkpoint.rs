@@ -1601,7 +1601,7 @@ impl CheckpointLedger {
                             matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
                                 && exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))
                         }
-                        _ => true,
+                        Progress::Queued {} => true,
                     }
                     && serde_json::to_vec(row).is_ok_and(|value| value.len() <= MAX_RECORD_BYTES)
             })
