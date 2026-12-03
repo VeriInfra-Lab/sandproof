@@ -32,6 +32,8 @@ pub struct RetirementManifest {
     uplink_intent: bool,
     namespace: Option<NamespaceIdentity>,
     unlaunched_network_absence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_backing: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +129,14 @@ fn record_digest(path: &Path) -> Result<[u8; 32], RuntimeError> {
 }
 
 impl RetirementManifest {
+    /// The exact backing removal recorded before this claim was retired.
+    /// Use only after re-observing the original physical slot release.
+    #[must_use]
+    pub fn released_save_backing(&self) -> Option<(super::RuntimeProcessIdentity, [u8; 32])> {
+        let source = self.process.as_ref()?.source_identity().ok()?;
+        Some((source, self.save_backing?))
+    }
+
     /// Pure serialized upper bound for one future retirement manifest. The
     /// supplied runtime configuration and resource ID must already bound the
     /// caller's configured paths/identity. This returns only a byte count,
@@ -174,10 +184,33 @@ impl RetirementManifest {
                 inode: u64::MAX,
             }),
             unlaunched_network_absence: false,
+            save_backing: Some([u8::MAX; 32]),
         };
         u64::try_from(serde_json::to_vec(&value)?.len())
             .map_err(|_| RuntimeError::InvalidConfiguration("retirement size overflow"))
     }
+}
+
+fn capture_claim_files(claim_path: &Path) -> Result<BTreeMap<String, RetiredFile>, RuntimeError> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(claim_path)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| RuntimeError::InvalidId)?;
+        if !known_claim_file(name.as_str()) {
+            return Err(RuntimeError::IdentityMismatch(
+                "unknown retirement claim entry",
+            ));
+        }
+        let file = RetiredFile::capture(&entry.path(), name == "console.log")?;
+        if file.identity.owner != 0 {
+            return Err(RuntimeError::IdentityMismatch("retirement file owner"));
+        }
+        files.insert(name, file);
+    }
+    Ok(files)
 }
 
 impl Runtime {
@@ -205,6 +238,7 @@ impl Runtime {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            save_backing: None,
         };
         if path_present(&claim_path)? {
             check_trusted_path(&claim_path)?;
@@ -215,25 +249,11 @@ impl Runtime {
                 ));
             }
             manifest.claim = Some(FileIdentity::from_metadata(&metadata));
-            for entry in fs::read_dir(&claim_path)? {
-                let entry = entry?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| RuntimeError::InvalidId)?;
-                if !known_claim_file(name.as_str()) {
-                    return Err(RuntimeError::IdentityMismatch(
-                        "unknown retirement claim entry",
-                    ));
-                }
-                let file = RetiredFile::capture(&entry.path(), name == "console.log")?;
-                if file.identity.owner != 0 {
-                    return Err(RuntimeError::IdentityMismatch("retirement file owner"));
-                }
-                manifest.files.insert(name, file);
-            }
+            manifest.files = capture_claim_files(&claim_path)?;
             if manifest.files.contains_key("record.json") {
-                manifest.process = Some(self.read_record(id)?);
+                let process = self.read_record(id)?;
+                manifest.save_backing = self.retired_save_backing(id, &process)?;
+                manifest.process = Some(process);
             } else if !self.was_reclaimed_unlaunched(id)? {
                 return Err(RuntimeError::MissingRecord);
             }
@@ -306,7 +326,7 @@ impl Runtime {
         self.observe_retired_locked(id, manifest)
     }
 
-    /// Finish a freshly observed unload on a single exclusive slot lock. Install the
+    /// Finish physical retirement on a single exclusive slot lock. Install the
     /// original Releasing record before destructive work; the node publishes Free
     /// under this same lock only after the final physical and node observations.
     /// An interruption leaves only the durable manifest for the ordinary recovery path.
@@ -314,19 +334,19 @@ impl Runtime {
     /// # Errors
     /// Gate, identity, observation, cleanup and publication errors propagate to
     /// the caller, including an uncertain write of either durable slot record.
-    pub fn with_fresh_unload_retirement<E: From<RuntimeError>>(
+    pub fn with_slot_retirement<T, E: From<RuntimeError>>(
         &self,
         id: &str,
         manifest: &RetirementManifest,
         install_releasing: impl FnOnce() -> Result<(), E>,
         remove_node_files: impl FnOnce() -> Result<(), E>,
-        publish_free: impl FnOnce() -> Result<(), E>,
-    ) -> Result<(), E> {
+        publish_free: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         self.validate_retirement_manifest(id, manifest)?;
         let gate = self
             .acquire_helper_gate()?
             .ok_or(RuntimeError::InvalidConfiguration(
-                "unload retirement requires an exclusive physical slot",
+                "retirement requires an exclusive physical slot",
             ))?;
         install_releasing()?;
         self.retire_claim_locked(id, manifest, Some(&gate))?;
@@ -385,13 +405,24 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
+        self.with_released_slot(id, manifest, || Ok(()))
+    }
+
+    /// Recheck the original Free cell and consume the immutable result while
+    /// the exact slot gate still excludes reuse.
+    /// # Errors
+    /// Propagates original physical and caller-side observations.
+    pub fn with_released_slot<T, E: From<RuntimeError>>(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+        observe: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         self.validate_retirement_manifest(id, manifest)?;
         let _gate = self.acquire_helper_gate()?;
         self.verify_retirement_locations(id, manifest)?;
-        if path_present(&self.config.chroot_base.join(".claims").join(id))? {
-            return Err(RuntimeError::IdentityMismatch("retired claim still exists"));
-        }
-        self.require_retired_conntrack_absent(id)
+        self.verify_retired_claim_and_flows(id)?;
+        observe()
     }
 
     fn observe_retired_locked(
@@ -430,6 +461,12 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|claim| claim.owner != 0)
             || (manifest.files.contains_key("record.json") != manifest.process.is_some())
+            || manifest.save_backing.is_some_and(|backing| {
+                backing == [0; 32]
+                    || manifest.process.is_none()
+                    || !manifest.files.contains_key(super::save_backing::REGISTERED)
+                    || !manifest.files.contains_key(super::save_backing::REMOVED)
+            })
             || (manifest.files.contains_key("network.json") != manifest.namespace.is_some())
             || (manifest.unlaunched_network_absence
                 && !permits_unlaunched_namespace_absence(manifest))
@@ -752,6 +789,7 @@ mod tests {
             uplink_intent: false,
             namespace: None,
             unlaunched_network_absence: false,
+            save_backing: None,
         };
         (temp, manifest)
     }

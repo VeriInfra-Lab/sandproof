@@ -176,6 +176,14 @@ impl SharedBusinessAuthority {
         if writer_revision.is_some_and(|revision| revision != &plan.template_revision) {
             return Err(PortError::Conflict);
         }
+        if current
+            .metadata
+            .cache_cutoffs
+            .iter()
+            .any(|cache| ledger.uses_cutoff_cache(&current.center, &current.metadata, cache, &plan))
+        {
+            return Err(PortError::Conflict);
+        }
         authority
             .decide(|confirmed| {
                 let mut next = confirmed.clone();
@@ -643,7 +651,12 @@ impl SharedBusinessAuthority {
                     (None, None) => {}
                     _ => return Err(DecisionError::Invalid.into()),
                 }
-                let plan = record.claim()?;
+                let anchor = crate::checkpoint::CheckpointLedger::new_save_exit_anchor(
+                    &current.center,
+                    current.metadata.branch_batches.as_ref(),
+                    record.plan(),
+                );
+                let plan = record.claim(anchor)?;
                 Ok((next, plan))
             })
             .map_err(authority_error)
@@ -1122,6 +1135,14 @@ impl SharedBusinessAuthority {
         {
             return Ok(());
         }
+        if matches!(receipt.plan.allocation, Allocation::Save { .. })
+            && matches!(
+                receipt.disposition,
+                HostDisposition::CleaningUp { .. } | HostDisposition::Cleaned { .. }
+            )
+        {
+            return Err(PortError::Conflict);
+        }
         if matches!(
             receipt.disposition,
             HostDisposition::Prepared { .. }
@@ -1171,6 +1192,29 @@ impl SharedBusinessAuthority {
             .map_err(authority_error)
     }
 
+    pub(crate) fn resolve_checkpoint_save_dispatch(
+        &self,
+        plan: &CheckpointPlan,
+        initial: bool,
+    ) -> Result<sandproof_protocol::checkpoint::host::SaveDispatch, PortError> {
+        let current = self.snapshot()?;
+        if let Some(dispatch) = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(&plan.operation))
+            .filter(|record| record.plan() == plan)
+            .and_then(crate::checkpoint::Record::save_exit_observe_dispatch)
+        {
+            return if initial {
+                Err(PortError::Conflict)
+            } else {
+                Ok(dispatch)
+            };
+        }
+        crate::checkpoint_dispatch::save_dispatch(&current.center, plan)
+    }
+
     /// Preserve the host cleanup stage before accepting independently confirmed guest closure.
     ///
     /// # Errors
@@ -1181,6 +1225,39 @@ impl SharedBusinessAuthority {
         receipt: &sandproof_protocol::checkpoint::host::SaveCleanup,
         now_ms: u64,
     ) -> Result<(), PortError> {
+        self.observe_save_failure(&receipt.intent.operation, |_, ledger, record| {
+            record.with_save_cleanup(host, receipt, now_ms, ledger.limits().result_retention_ms)
+        })
+    }
+
+    /// Settle a host-only Save cleanup after the independently confirmed exact Destroy.
+    /// # Errors
+    /// Missing or inconsistent exit, parent, generation or host evidence retains the Save.
+    pub fn observe_checkpoint_save_exit_cleanup(
+        &self,
+        host: &NodeIdentity,
+        receipt: &sandproof_protocol::checkpoint::host::SaveExitCleanup,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        self.observe_save_failure(&receipt.intent.operation, |_, ledger, record| {
+            record.with_save_exit_cleanup(
+                host,
+                receipt,
+                now_ms,
+                ledger.limits().result_retention_ms,
+            )
+        })
+    }
+
+    fn observe_save_failure(
+        &self,
+        key: &OperationKey,
+        decide: impl FnOnce(
+            &Envelope,
+            &crate::checkpoint::CheckpointLedger,
+            &crate::checkpoint::Record,
+        ) -> Result<Option<crate::checkpoint::Record>, DecisionError>,
+    ) -> Result<(), PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         let current = authority.snapshot_envelope().map_err(authority_error)?;
         let ledger = current
@@ -1188,11 +1265,9 @@ impl SharedBusinessAuthority {
             .checkpoints
             .as_ref()
             .ok_or(PortError::NotFound)?;
-        let key = &receipt.intent.operation;
         let record = ledger.find(key).ok_or(PortError::NotFound)?;
-        let Some(replacement) = record
-            .with_save_cleanup(host, receipt, now_ms, ledger.limits().result_retention_ms)
-            .map_err(|error| authority_error(error.into()))?
+        let Some(replacement) =
+            decide(&current, ledger, record).map_err(|error| authority_error(error.into()))?
         else {
             return Ok(());
         };

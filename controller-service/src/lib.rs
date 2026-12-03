@@ -35,7 +35,7 @@ mod workflow;
 pub use host_contract::{
     AdmissionError, AdmissionLimits, BoundedHostConfig, ConsolePolicy, CreateNetwork,
     CreateNetworking, CreateOptions, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS,
-    HostEvidence, HostSlotContext, WorkerTransportError,
+    HostEvidence, HostSaveBacking, HostSlotContext, WorkerTransportError,
 };
 
 // Original inbox remains only while its assertions move to the current path.
@@ -260,6 +260,7 @@ impl From<ContractError> for JournalError {
 
 #[cfg(all(feature = "durable", unix))]
 pub use controller::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };

@@ -7,6 +7,7 @@ mod ownership;
 mod preparation;
 mod restore_fence;
 mod restore_sdk;
+pub(super) mod save_exit;
 mod version;
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
@@ -20,8 +21,9 @@ pub(super) use restore_fence::branch_ingress_closed;
 pub use restore_sdk::RestoreSdkAssignment;
 pub(super) use restore_sdk::restore_sdk_port_held;
 pub use version::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };
 #[cfg(test)]
 pub(super) mod tests;
@@ -563,6 +565,7 @@ impl ControllerJournal {
         bound_root(&tx, root)?;
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(save_exit::SQL)?;
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
@@ -594,6 +597,7 @@ impl ControllerJournal {
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
             tx.execute_batch(capture::RELEASE_SQL)?;
+            tx.execute_batch(save_exit::SQL)?;
             failed::ensure_plan_column(&tx)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
@@ -604,6 +608,7 @@ impl ControllerJournal {
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(save_exit::SQL)?;
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         tx.execute_batch(&format!(

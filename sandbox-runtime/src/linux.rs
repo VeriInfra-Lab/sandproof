@@ -39,6 +39,8 @@ mod observation;
 mod original_stop;
 #[path = "retirement.rs"]
 mod retirement;
+#[path = "save_backing.rs"]
+mod save_backing;
 #[path = "snapshot.rs"]
 mod snapshot;
 #[path = "snapshot_restore.rs"]
@@ -876,9 +878,13 @@ impl Runtime {
         // group must be verified empty before deleting any backing disk.
         self.observe_cleanup_jail(id, owner)?;
         self.cleanup_cgroup(id, false)?;
+        let backing = self.open_tracked_save_backing(id, owner);
         self.cleanup_jail(id, owner, false)?;
         if self.config.private_netns.is_some() {
             self.cleanup_private_network_with_gate(id, gate)?;
+        }
+        if let Some(backing) = backing {
+            self.record_save_backing_removed(id, backing)?;
         }
         Ok(())
     }

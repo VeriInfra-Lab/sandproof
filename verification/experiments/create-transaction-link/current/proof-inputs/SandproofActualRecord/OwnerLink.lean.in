@@ -33,6 +33,15 @@ def controller.branching.check_parent_unload
     Result (core.result.Result Unit JournalError) :=
   view.checkParentUnload view.parent binding source
 
+-- Both guard observations use the same saved owner and request identity.
+-- The material provider's SQLite rows are outside this caller correspondence.
+def controller.checkpoint_material.check_parent_unload
+    (view : controller.transaction.WorldTransaction)
+    (binding : sandproof_protocol.lifecycle.identity.OperationBinding)
+    (source : sandproof_protocol.lifecycle.identity.IncarnationId) :
+    Result (core.result.Result Unit JournalError) :=
+  view.checkMaterialUnload view.parent binding source
+
 -- This definition is compared to the independently extracted classifier.
 def controller.lifecycle_inbox.recording.unload_branch_scope
   (intent : sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent) :
