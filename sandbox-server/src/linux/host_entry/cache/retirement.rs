@@ -161,7 +161,12 @@ pub(super) fn release_with(
         return Err("cache manifest does not match the center cutoff".into());
     }
     if protected_digests.contains(&item.digest)
-        || protected_digests.contains(&manifest.local.canonical_digest()?)
+        || protected_digests.contains(
+            &manifest
+                .local
+                .canonical_digest()
+                .map_err(|_| "invalid original local cache descriptor")?,
+        )
     {
         return Err("a protected host descriptor still uses this cache".into());
     }

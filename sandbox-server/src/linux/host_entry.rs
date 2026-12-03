@@ -174,7 +174,11 @@ pub(crate) async fn retire_checkpoint_cache(
             {
                 return Err("a protected native template uses the managed cache".into());
             }
-            pins.push(template.canonical_digest()?);
+            pins.push(
+                template
+                    .canonical_digest()
+                    .map_err(|_| "invalid protected native template descriptor")?,
+            );
         }
     }
     if node_config.rootfs.starts_with(&config.template_cache.root)
