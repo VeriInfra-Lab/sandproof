@@ -34,6 +34,9 @@ def assertion(text, case):
     filtered = '("work refused", 0) ("work refused", 0)' if case == MUTANT else '("evidence", 2) ("no receipt", 1)'
     if text.count('filtered outbox by Pause and original operation: ' + filtered) != 1:
         raise ValueError('missing two operation-filtered outbox observations')
+    ordered = '(("CorruptStore", 0), ("CorruptStore", 0))' if case == MUTANT else '(("Json", 2), ("CorruptStore", 3))'
+    if text.count('ordered outbox errors: ' + ordered) != 1:
+        raise ValueError('missing first row error with the real construction counts')
     if case != MUTANT:
         prior.check_output(text, 'original')
         return

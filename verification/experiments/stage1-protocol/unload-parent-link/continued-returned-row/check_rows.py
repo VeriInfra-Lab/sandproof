@@ -11,7 +11,7 @@ from check_gate import shared_work
 from capture_row import ROOT, capture, read
 from check_row import common_files, leaf
 
-PROOF = 'ReturnedCursorRow'
+PROOF = 'CursorOutcomes'
 OBSERVATION = HERE.parents[1] / 'unload-continued-observation'
 
 
@@ -59,7 +59,7 @@ def check(ready, tools, packages, mcp, output):
                    *(HERE.parents[1] / 'original-source-rows' / (n + '.lean.in')
                      for n in ('OriginalRowsDriver', 'OriginalRowsInvariant')),
                    OBSERVATION / 'proof-inputs/ContinuedDriverAgreement.lean.in',
-                   *(HERE / (n + '.lean.in') for n in ('ContinuedDriverActual', 'ReturnedRow', PROOF))]:
+                   *(HERE / (n + '.lean.in') for n in ('ContinuedDriverActual', 'ReturnedRow', 'ReturnedCursorRow', PROOF))]:
         files[source.stem] = source.read_bytes()
     project = output / 'project'
     expected = leaf.write_project(project, files, PROOF, 'unload-returned-row', packages, mcp)

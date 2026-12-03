@@ -74,6 +74,53 @@
     let by_pause = filtered_read(pause_text.as_str());
     let by_origin = filtered_read(origin_text.as_str());
     tx.execute_batch("DROP VIEW temp.outbox; DROP TABLE temp.proof_outbox_operation").unwrap();
+    // Use the same receipted rows twice. Only the malformed row's position
+    // differs. The work counter also observes whether the second match ran.
+    tx.execute_batch(
+        "CREATE TEMP TABLE outbox(id INTEGER PRIMARY KEY, operation_id TEXT, dispatch_state TEXT,
+            action_json BLOB, receipt_json BLOB)",
+    ).unwrap();
+    let append_pause = || {
+        let inserted = tx.execute(
+            "INSERT INTO temp.outbox(operation_id,dispatch_state,action_json,receipt_json)
+             SELECT operation_id,dispatch_state,action_json,receipt_json FROM main.outbox
+             WHERE operation_id=?1 AND dispatch_state='receipted' ORDER BY id",
+            [pause_text.as_str()],
+        ).unwrap();
+        assert!(inserted > 0);
+    };
+    let append_invalid = || {
+        tx.execute(
+            "INSERT INTO temp.outbox(operation_id,dispatch_state,action_json,receipt_json)
+             VALUES (?1,'receipted',?2,?3)",
+            rusqlite::params![pause_text.as_str(), b"?".as_slice(), b"{}".as_slice()],
+        ).unwrap();
+    };
+    let following_error = |invalid_first| {
+        tx.execute("DELETE FROM temp.outbox", []).unwrap();
+        append_pause();
+        if invalid_first { append_invalid(); }
+        append_pause();
+        if !invalid_first { append_invalid(); }
+        full::proof_take_work_constructions();
+        let err = full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
+            .unwrap_err();
+        let reason = match err {
+            JournalError::Json(_) => "Json",
+            JournalError::CorruptStore => "CorruptStore",
+            other => panic!("unexpected continued cursor error: {other:?}"),
+        };
+        (reason, full::proof_take_work_constructions())
+    };
+    let actual_errors = (following_error(true), following_error(false));
+    tx.execute_batch("DROP TABLE temp.outbox").unwrap();
+    let expected_errors = if kind == "NoRequest" {
+        (("Json", 2), ("CorruptStore", 3))
+    } else {
+        (("CorruptStore", 0), ("CorruptStore", 0))
+    };
+    assert_eq!(actual_errors, expected_errors);
+    eprintln!("ordered outbox errors: {actual_errors:?}");
     let expected_reads = if kind == "NoRequest" {
         (("evidence", 2), ("no receipt", 1))
     } else {
