@@ -52,8 +52,8 @@ def receipt_functions(signatures):
     return data.removesuffix(marker) + aliases.encode() + marker
 
 
-def receipt_modules(folder, reviewed):
-    files = ready_modules(folder, reviewed, functions=receipt_functions)
+def receipt_modules(folder, reviewed, *, functions=receipt_functions):
+    files = ready_modules(folder, reviewed, functions=functions)
     name = LIB + '/Types.lean'
     first = ('import ' + LIB + '.TypesExternal\n').encode()
     if files[name].count(first) != 1:

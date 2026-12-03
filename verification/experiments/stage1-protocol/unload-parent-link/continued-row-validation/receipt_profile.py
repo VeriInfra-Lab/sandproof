@@ -22,13 +22,43 @@ def receipt_names():
 
 
 def check_receipt_mappings(view, mappings, lib):
-    path = 'sandbox-protocol/src/lib.rs'
-    for name in sorted(receipt_names()):
-        entry, = (m for m in mappings if m['lean_name'] == lib + '.sandproof_protocol.' + name)
+    check_methods(view, mappings, lib, {'sandproof_protocol.' + n: 'sandbox-protocol/src/lib.rs'
+                                        for n in receipt_names()}, local=False, prefix=PROTOCOL)
+
+
+def check_methods(view, mappings, lib, sources, *, local, prefix):
+    for name, path in sorted(sources.items()):
+        entry, = (m for m in mappings if m['lean_name'] == lib + '.' + name)
         decl, = (f for f in view['fun_decls'] if f and f['def_id'] == entry['def_id'])
         span = decl['item_meta']['span']['Untagged']['data']
-        if (entry['is_local'] or entry['is_opaque'] or not entry['rust_name'].startswith(PROTOCOL)
+        if (entry['is_local'] != local or entry['is_opaque'] or not entry['rust_name'].startswith(prefix)
                 or entry['lean_file'] != lib + '/Funs.lean' or decl['item_meta']['opacity'] != 'Transparent'
                 or 'Structured' not in decl['body'] or view['files'][span['file_id']]['name'] != {'Local': path}
+                or (local and view['files'][span['file_id']]['contents'] is None)
                 or entry['source'] != dict(file=path, begin_line=span['beg']['line'], end_line=span['end']['line'])):
             raise ValueError('different extracted protocol receipt declaration: ' + name)
+
+PROCESS = 'capture.SourceProcessIdentity'
+REQUIREMENT = 'capture.source.SourceObservationRequirement'
+QUESTION = 'capture.continuation.OriginalContinueWorkRequest'
+CLONE = '.Insts.CoreCloneClone.clone'
+PROCESS_EQ = PROCESS + '.Insts.CoreCmpPartialEqSourceProcessIdentity.eq'
+
+
+def extend_process(opts):
+    mod = 'sandproof_controller_service::capture'
+    process = mod + '::SourceProcessIdentity'
+    for ns, name in ((mod, process), (mod + '::continuation', mod + '::continuation::OriginalContinueWorkRequest'),
+                     (mod + '::source', mod + '::source::SourceObservationRequirement')):
+        opts['include'].append(ns + '::{core::clone::Clone<' + name + '>}::clone')
+    opts['include'] += [mod + '::{core::cmp::PartialEq<' + process + ',' + process + '>}::eq',
+                        mod + '::continuation::*::source']
+    opts['include'] = list(dict.fromkeys(opts['include']))
+
+
+def check_process_mappings(view, mappings, lib):
+    path = 'controller-service/src/capture'
+    sources = {PROCESS + CLONE: path + '.rs', PROCESS_EQ: path + '.rs',
+               REQUIREMENT + CLONE: path + '/source.rs', QUESTION + CLONE: path + '/continuation.rs',
+               QUESTION + '.impl.source': path + '/continuation.rs'}
+    check_methods(view, mappings, lib, sources, local=True, prefix='sandproof_controller_service::capture::')

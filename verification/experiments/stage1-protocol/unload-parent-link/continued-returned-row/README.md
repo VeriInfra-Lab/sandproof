@@ -31,3 +31,11 @@
 固定工具从同一 reader 入手，展开依赖 crate 的 12 个真实方法与闭包。旧 V0 生成体中 14 个函数、字典或常量声明与本次生成内容逐字相同；旧资源枚举含四种，当前含五种。新证明直接检查当前生成类型的 25 种比较组合与标识符相等性。String 与 Option 调用绑定到已有 V0 定义。Charon 对依赖 crate 记录源位置，归档的 Rust 和编译输入逐文件核对。[检查器](check_rows.py)
 
 复现时先运行本页原游标检查，再用同一组参数和新的输出目录运行 `check_rows.py --receipt`。原生见证从重开的 SQLite 日志读取真实动作，再在内存中改变资源类型、观察和版本。五种资源的 25 对、三种首错以及四个部分或末次观察分支均检查实际返回值与 getter 次数。[Rust 见证](../continued-work-receipt/receipt-cases.rs.in)
+
+## 返回请求中的来源进程
+
+对同一 `ready_records` 成功返回，`returned_process` 给出接受行和签发游标：它从已解码动作读取命令，向同一证据的主机字典传入该命令及动作资源，返回的进程值与原工作问题和返回副本中的来源进程都相等。相等包括 PID、启动时钟和 boot ID。在指定的已解码动作、回执与命令下，如果该行的主机读取缺失或返回不同值，就不能从这行返回该三元组。[定理](ReturnedProcess.lean.in)
+
+当前读者展开 `source()` 和三层真实 `clone`。只有返回的副本才要求保留来源进程，其他字段的复制依然可以产生效果或失败。检查器核对旧 SourceObservation 的进程结构和比较声明，并在新类型上原样检查原相等定理。String 的正常复制使用 A6-network-stdlib 的逐符号合同。实际进程的存在、来源证据的真实性与机器状态由宿主提供。[检查器](check_process.py)
+
+先取得同一提交上上一节 `--receipt` 的 capture，再运行 `python3 check_process.py --parent <回执输出>/capture --tools <固定工具> --packages <固定依赖> --lean-mcp <规定服务> --output <新目录>`。原生见证在同一重开的日志上调用真实读者，固定其他接口，只改变测试提供者返回的进程。匹配值成功返回；缺失、单独改变 PID、启动时钟或 boot ID 时，真实读者返回 CorruptStore。[主机测试字典](../continued-work-receipt/process-cases.rs.in)

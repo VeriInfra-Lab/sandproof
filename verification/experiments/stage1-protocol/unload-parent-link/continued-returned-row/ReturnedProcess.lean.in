@@ -1,0 +1,119 @@
+import CurrentReceipt
+import SourceEquality
+
+open Aeneas Aeneas.Std Result
+open scoped Classical
+namespace SandboxModel.Stage1Protocol.ReturnedProcess
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation IssuedOutboxReads ReturnedRow
+
+abbrev Process := capture.SourceProcessIdentity
+abbrev Requirement [Representations] := capture.source.SourceObservationRequirement
+
+theorem clone_process (s : Process) :
+    capture.SourceProcessIdentity.Insts.CoreCloneClone.clone s = .ok s := by
+  cases s
+  simp [capture.SourceProcessIdentity.Insts.CoreCloneClone.clone, core.clone.impls.CloneU32.clone,
+    core.clone.impls.CloneU64.clone, alloc.string.String.Insts.CoreCloneClone.clone, lift]
+
+variable [Representations] [Calls]
+
+theorem compare_slot (slot : Option Process) (wanted : Process) :
+    sourceDiff slot (some wanted) = .ok (decide (slot ≠ some wanted)) := by
+  cases slot with
+  | none => simp [sourceDiff, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+  | some s =>
+    simp [sourceDiff, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq, SourceObservation.Equality.source_eq]
+
+/-- Other fields may use effectful clone dictionaries. Any returned copy still carries the same process. -/
+theorem requirement_source (x y : Requirement)
+    (done : capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone x = .ok y) :
+    y.source = x.source := by
+  unfold capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone at done
+  obtain ⟨_, _, h⟩ := read_ok done
+  obtain ⟨_, _, h⟩ := read_ok h
+  obtain ⟨_, _, h⟩ := read_ok h
+  obtain ⟨_, _, h⟩ := read_ok h
+  simp only [clone_process, bind_tc_ok] at h
+  obtain ⟨_, _, final⟩ := read_ok h
+  simp only [Result.ok.injEq] at final
+  cases final
+  rfl
+
+theorem question_source (q copy : Question) (done : cloneQuestion q = .ok copy) :
+    copy.source.source = q.source.source := by
+  unfold cloneQuestion capture.continuation.OriginalContinueWorkRequest.Insts.CoreCloneClone.clone at done
+  obtain ⟨_, _, h⟩ := read_ok done
+  obtain ⟨_, _, h⟩ := read_ok h
+  obtain ⟨req, copied, h⟩ := read_ok h
+  obtain ⟨_, _, h⟩ := read_ok h
+  obtain ⟨_, _, h⟩ := read_ok h
+  obtain ⟨_, _, final⟩ := read_ok h
+  simp only [Result.ok.injEq] at final
+  cases final
+  exact requirement_source _ req copied
+
+theorem matched_process {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+    {input id s w ns q a raw} (m : Matched host serde input id s w ns q a raw) :
+    host.source_process_identity m.evidence m.command a.identity.resource = .ok (some q.source.source) := by
+  have src := m.source
+  simp [capture.continuation.OriginalContinueWorkRequest.impl.source] at src
+  have expected := m.cloneSource
+  simp [clone_process] at expected
+  have same := m.sameSource
+  rw [compare_slot] at same
+  simp at same
+  simpa [same, ← expected, ← src] using m.hostProcess
+
+/-- For this decoded action and receipt, an absent or different host process rules out
+    returning the triple from this row, whatever the accumulated cursor state. -/
+theorem row_other_process {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (input : Input) (id : ReadyWorkGate.Id) (s : codec.Sources) (w : World) (ns : Str)
+    (q copy : Question) (seen : Bool) (a : Action) (raw : Bytes) (receipt : sandproof_protocol.WorkReceipt E)
+    (e : E) (c : sandbox_controller_core.model.Command) (actual : Option Process)
+    (decoded : decodeReceipt serde (alloc.vec.Vec.deref raw) = .ok (.Ok receipt))
+    (observed : receipt.outcome = .ObservedSuccess e) (readCmd : cmd a.command = .ok c)
+    (process : host.source_process_identity e c a.identity.resource = .ok actual)
+    (different : actual ≠ some q.source.source) :
+    continued_row host serde input id s w ns q seen ≠ .ok (.Ok (some (copy, a, raw))) := by
+  intro returned
+  obtain ⟨⟨m⟩, _, _⟩ := (returned_iff host serde input id s w ns q seen copy a raw).mp returned
+  have sameReceipt := m.decodedReceipt
+  have sameCommand := m.gotCommand
+  rw [decoded] at sameReceipt
+  rw [readCmd] at sameCommand
+  simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at sameReceipt sameCommand
+  have evidence := m.observed
+  rw [← sameReceipt, observed] at evidence
+  simp only [sandproof_protocol.WorkOutcome.ObservedSuccess.injEq] at evidence
+  have required := matched_process m
+  rw [← sameCommand, ← evidence, process] at required
+  exact different (Result.ok.injEq.mp required)
+
+/-- The command and resource on the returned action are the arguments to the
+    host dictionary. Its returned value equals both the source in work and the one in the returned copy. -/
+theorem returned_process {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : ReadyWorkGate.Binding) (v : ReadyWorkGate.Native)
+    (e : Evidence) (returned : ready_records host serde conn w ns b v = .ok (.Ok (some e))) :
+    ∃ (issued : Issued host serde conn w ns b v e)
+      (origin : Origin host serde issued.cursor issued.id issued.sources w ns issued.question e),
+      cmd e.2.1.command = .ok origin.matched.command ∧
+      origin.matched.receipt.identity = e.2.1.identity ∧
+      host.source_process_identity origin.matched.evidence origin.matched.command e.2.1.identity.resource =
+        .ok (some e.1.source.source) ∧ e.1.source.source = issued.question.source.source := by
+  obtain ⟨issued, ⟨origin⟩⟩ := returned_origin host serde conn w ns b v e returned
+  have copied := question_source _ _ origin.cloned
+  have valid := (CurrentReceipt.validates_iff _ _ _).mp origin.matched.validReceipt
+  exact ⟨issued, origin, origin.matched.gotCommand, valid.2.1, copied ▸ matched_process origin.matched, copied⟩
+
+end SandboxModel.Stage1Protocol.ReturnedProcess
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.clone_process
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.compare_slot
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.requirement_source
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.question_source
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.matched_process
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.row_other_process
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedProcess.returned_process
