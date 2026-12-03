@@ -191,6 +191,28 @@ impl RetirementManifest {
     }
 }
 
+fn capture_claim_files(claim_path: &Path) -> Result<BTreeMap<String, RetiredFile>, RuntimeError> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(claim_path)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| RuntimeError::InvalidId)?;
+        if !known_claim_file(name.as_str()) {
+            return Err(RuntimeError::IdentityMismatch(
+                "unknown retirement claim entry",
+            ));
+        }
+        let file = RetiredFile::capture(&entry.path(), name == "console.log")?;
+        if file.identity.owner != 0 {
+            return Err(RuntimeError::IdentityMismatch("retirement file owner"));
+        }
+        files.insert(name, file);
+    }
+    Ok(files)
+}
+
 impl Runtime {
     /// Capture the bounded claim deletion plan after physical cleanup.
     /// The caller must durably store it before calling `retire` and retain the
@@ -227,23 +249,7 @@ impl Runtime {
                 ));
             }
             manifest.claim = Some(FileIdentity::from_metadata(&metadata));
-            for entry in fs::read_dir(&claim_path)? {
-                let entry = entry?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| RuntimeError::InvalidId)?;
-                if !known_claim_file(name.as_str()) {
-                    return Err(RuntimeError::IdentityMismatch(
-                        "unknown retirement claim entry",
-                    ));
-                }
-                let file = RetiredFile::capture(&entry.path(), name == "console.log")?;
-                if file.identity.owner != 0 {
-                    return Err(RuntimeError::IdentityMismatch("retirement file owner"));
-                }
-                manifest.files.insert(name, file);
-            }
+            manifest.files = capture_claim_files(&claim_path)?;
             if manifest.files.contains_key("record.json") {
                 let process = self.read_record(id)?;
                 manifest.save_backing = self.retired_save_backing(id, &process)?;
