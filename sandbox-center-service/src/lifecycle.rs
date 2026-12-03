@@ -13,9 +13,9 @@ use sandproof_api::{PortError, lifecycle::LifecyclePort};
 use sandproof_center_core::SessionPhase;
 use sandproof_protocol::TenantId;
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, CurrentCreateReadiness, LifecycleOperation, PublicAcceptance,
-    PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest, PublicSessionPhase,
-    PublicSessionView, PublicUnloadRequest, SessionId,
+    AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
+    PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
+    PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
 };
 use std::time::Instant;
 
@@ -242,6 +242,22 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         }
     }
 
+    fn create_projection_observation(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+    ) -> Result<Option<CreateObservation>, PortError> {
+        match self.current_create_observation_attempt(intent) {
+            Ok(observation) => Ok(Some(observation)),
+            Err(CurrentObservationError::Shared(error)) => Err(error),
+            Err(
+                CurrentObservationError::Host(_)
+                | CurrentObservationError::Pending
+                | CurrentObservationError::Superseded
+                | CurrentObservationError::Deadline,
+            ) => Ok(None),
+        }
+    }
+
     fn query_lifecycle_projection(
         &self,
         owner: &sandproof_protocol::TenantId,
@@ -284,19 +300,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             // A local Running can already be committed while the center still
             // retains pending Create. Observe that same operation; never issue
             // another create or infer current readiness from saved history.
-            let observation = match self.current_create_observation_attempt(intent) {
-                Ok(observation) => Some(observation),
-                Err(crate::lifecycle_dispatch::CurrentObservationError::Shared(error)) => {
-                    return Err(error);
-                }
-                Err(
-                    crate::lifecycle_dispatch::CurrentObservationError::Host(_)
-                    | crate::lifecycle_dispatch::CurrentObservationError::Pending
-                    | crate::lifecycle_dispatch::CurrentObservationError::Superseded
-                    | crate::lifecycle_dispatch::CurrentObservationError::Deadline,
-                ) => None,
-            };
-            if let Some(observation) = observation {
+            if let Some(observation) = self.create_projection_observation(intent)? {
                 if matches!(
                     observation.readiness,
                     CurrentCreateReadiness::Refused { .. }

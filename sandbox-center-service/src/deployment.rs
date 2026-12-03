@@ -425,17 +425,7 @@ impl CenterAssemblyInputs {
         let invalid = || AssemblyError::InvalidConfiguration;
         let application = application_config(&file)?;
         let private_build_boundary = private_boundary(&file, owner)?;
-        let private_builds = file
-            .private_builds
-            .as_ref()
-            .map(|build| {
-                build.resolve(
-                    &file.templates,
-                    &file.template_registrations,
-                    file.credentials[0].tenant,
-                )
-            })
-            .transpose()?;
+        let private_builds = resolve_private_builds(&file)?;
         file.node_observation
             .validate(Duration::from_millis(file.expiry_scan_ms))
             .map_err(|_| invalid())?;
@@ -530,6 +520,21 @@ impl CenterAssemblyInputs {
     }
 }
 
+fn resolve_private_builds(
+    file: &DeploymentFile,
+) -> Result<Option<crate::business::PrivateBuildConfig>, AssemblyError> {
+    file.private_builds
+        .as_ref()
+        .map(|build| {
+            build.resolve(
+                &file.templates,
+                &file.template_registrations,
+                file.credentials[0].tenant,
+            )
+        })
+        .transpose()
+}
+
 fn validate_checkpoint_isolation(file: &DeploymentFile) -> Result<(), AssemblyError> {
     if let Some(saved) = &file.checkpoint_save {
         let grant = &saved.isolated_validation;
@@ -586,6 +591,39 @@ type CheckpointRegistration = (
     Vec<sandproof_protocol::checkpoint::host::IsolatedSaveValidation>,
 );
 
+fn registered_whole_roots(
+    saved: &mut CheckpointSaveFile,
+) -> Result<Vec<RegisteredWholeRoot>, AssemblyError> {
+    let invalid = || AssemblyError::InvalidConfiguration;
+    let mut registered = std::mem::take(&mut saved.registered_whole_roots);
+    if let Some(single) = saved.registered_whole_root.take() {
+        if !registered.is_empty() {
+            return Err(invalid());
+        }
+        registered.push(single);
+    }
+    let descriptor_digest = saved.isolated_validation.descriptor_digest;
+    match (saved.scope.as_str(), saved.whole_root_material.take()) {
+        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == descriptor_digest => {
+            if registered.is_empty() {
+                registered.push(RegisteredWholeRoot {
+                    revision: saved.revision.clone(),
+                    material,
+                    whole_machine_tool: None,
+                });
+            } else if !registered
+                .iter()
+                .any(|entry| entry.revision == saved.revision && entry.material == material)
+            {
+                return Err(invalid());
+            }
+        }
+        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {}
+        _ => return Err(invalid()),
+    }
+    Ok(registered)
+}
+
 fn checkpoint_registration(
     metadata: RegistryMetadata,
     checkpoint: Option<CheckpointSaveFile>,
@@ -593,7 +631,7 @@ fn checkpoint_registration(
     branching_enabled: bool,
 ) -> Result<CheckpointRegistration, AssemblyError> {
     let duplicates = metadata.repeated_static_revisions();
-    let Some(saved) = checkpoint else {
+    let Some(mut saved) = checkpoint else {
         return if duplicates.is_empty() && !whole_machine_enabled {
             Ok((metadata, None, Vec::new()))
         } else {
@@ -621,31 +659,8 @@ fn checkpoint_registration(
     );
     templates.sort_unstable_by(|lhs, rhs| lhs.as_str().cmp(rhs.as_str()));
     let invalid = || AssemblyError::InvalidConfiguration;
-    let mut registered = saved.registered_whole_roots;
-    if let Some(single) = saved.registered_whole_root {
-        if !registered.is_empty() {
-            return Err(invalid());
-        }
-        registered.push(single);
-    }
-    match (saved.scope.as_str(), saved.whole_root_material) {
-        (WHOLE_ROOT_SCOPE, Some(material)) if material.template == grant.descriptor_digest => {
-            if registered.is_empty() {
-                registered.push(RegisteredWholeRoot {
-                    revision: saved.revision.clone(),
-                    material,
-                    whole_machine_tool: None,
-                });
-            } else if !registered
-                .iter()
-                .any(|entry| entry.revision == saved.revision && entry.material == material)
-            {
-                return Err(invalid());
-            }
-        }
-        (_, None) if crate::checkpoint::legacy_workspace_scope(&saved.scope) => {}
-        _ => return Err(invalid()),
-    }
+    let registered = registered_whole_roots(&mut saved)?;
+    let grant = &saved.isolated_validation;
     // Repeated public IDs are reserved for one isolated whole-root family.
     if !duplicates.is_empty()
         && (saved.scope.as_str() != WHOLE_ROOT_SCOPE
