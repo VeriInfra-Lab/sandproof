@@ -824,6 +824,13 @@ capture-caller、pause-publication、pause-stop 原模块分别为 278.988、328
 已经追加的清理仍要求目标代对精确成员给出消除回执。真实宿主增量 770 和 Redis
 持久模型与实现的对应仍待联合验收。
 
+宿主整机恢复在 Full 捕获和重载时重新核对受保护启动计划、内核身份和恢复后配置。
+门 C 的 MEMCG 模板按独立修订、固定根盘摘要与原 SDK 默认值登记。
+[宿主启动准入](../sandbox-node/src/linux/credentials.rs)和
+[快照重载](../sandbox-runtime/src/snapshot_restore.rs)的 Rust 定向回归覆盖旧启动计划、
+错误材料和目标代监听拒绝。旧冻结结果仍绑定原登记输入。本次 Rust 路径、实际
+Firecracker 配置读回和宿主回执到中心发布的组合尚无实现对应证明。
+
 ## 单机模板缓存与评测容量：实现变更的证明边界（#775）
 
 `PhysicalTemplateCache::peak_bytes` 和 Python 安装预算按同一公式计算：宿主模板缓存的

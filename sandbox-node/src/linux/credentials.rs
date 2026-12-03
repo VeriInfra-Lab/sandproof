@@ -56,6 +56,10 @@ const MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION: &str = "stable-memcg-b-only-v7";
 const MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256: &str =
     "c9605880ff1734725da2342b8ed6daea7c0dfbc10ffcfb0ca030b753965dfb11";
 
+const MEMCG_WHOLE_ROOT_GATE_C_REVISION: &str = "stable-memcg-gate-c-v2";
+const MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256: &str =
+    "7d85af4251c3a3c6420e58aed76751903e441c81f800f7fa491b06ba507aff48";
+
 fn is_whole_root_revision(revision: &str) -> bool {
     matches!(
         revision,
@@ -66,12 +70,14 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_REVISION
             | MEMCG_FORK_FAULT_REVISION
     )
 }
 
 fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
+        MEMCG_WHOLE_ROOT_GATE_C_REVISION => Some(MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION => Some(MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256),
         MEMCG_STABLE_REVISION => Some(MEMCG_STABLE_ROOTFS_SHA256),
         MEMCG_PREPARE_OBSERVE_REVISION => Some(MEMCG_PREPARE_OBSERVE_ROOTFS_SHA256),
@@ -195,6 +201,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_REVISION
             | MEMCG_FORK_FAULT_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
         startup.user == "ubuntu"
@@ -240,6 +247,29 @@ pub(super) fn workcheckpoint_boot(
 }
 
 impl LinuxWorker {
+    /// Revalidate the accepted generation against the current protected
+    /// `workcheckpoint` approval before deriving snapshot compatibility.
+    pub(super) fn require_checkpoint_snapshot_pin(&self, secret: &GuestSecret) -> NodeResult<bool> {
+        let template = secret.template.as_ref();
+        let accepted = workcheckpoint_boot(secret.hot_fanout.as_ref(), template)?;
+        let protected = template.is_some_and(|binding| binding.template_id == "workcheckpoint")
+            && self
+                .config
+                .hot_fanout_template
+                .as_ref()
+                .is_some_and(|pin| pin.checkpoint_bootstrap);
+        if !accepted.0 && !protected {
+            return Ok(false);
+        }
+        let pin = self
+            .require_hot_fanout_pin(secret)?
+            .ok_or("workcheckpoint snapshot lacks its original protected template")?;
+        if !accepted.0 || workcheckpoint_boot(Some(pin), template)? != accepted {
+            return Err("workcheckpoint snapshot boot approval changed".into());
+        }
+        Ok(true)
+    }
+
     /// Create the root-only credential for one already bound native generation.
     /// The caller must use a CSPRNG and not log or pass the token in argv.
     /// # Errors
@@ -996,6 +1026,13 @@ mod hot_fanout_tests {
         assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_err());
         v7.rootfs.sha256 = MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256.into();
         assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_ok());
+        let mut gate_c = v7.clone();
+        gate_c.revision = MEMCG_WHOLE_ROOT_GATE_C_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_err());
+        gate_c.rootfs.sha256 = MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_ok());
+        gate_c.startup = None;
+        assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_err());
         let mut v6_with_v7_assets = changed.clone();
         v6_with_v7_assets
             .rootfs

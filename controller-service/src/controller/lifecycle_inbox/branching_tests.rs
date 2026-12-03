@@ -1047,7 +1047,8 @@ fn protected_unload_checks_roster_before_material_and_rolls_back_tentative_roste
         )
         .unwrap();
 
-    let wrong = journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash);
+    let wrong =
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash);
     assert!(
         matches!(wrong, Err(JournalError::Conflict)),
         "protected roster rejection must precede material SQL: {wrong:?}",

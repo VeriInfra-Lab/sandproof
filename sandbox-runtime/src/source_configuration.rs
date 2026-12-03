@@ -181,6 +181,19 @@ fn private_metadata(
 }
 
 impl Runtime {
+    pub(in crate::linux) fn verify_restored_workcheckpoint_kernel(
+        &self,
+        original: &OriginalVmSource,
+    ) -> Result<(), RuntimeError> {
+        let mut kernel = original_file(original, "vmlinux")?;
+        let (sha256, bytes) = self
+            .config
+            .workcheckpoint_kernel_identity()
+            .ok_or_else(|| error("missing protected restore kernel profile"))?;
+        super::super::verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
+        matches_entry(&original.root, OsStr::new("vmlinux"), &kernel)
+    }
+
     /// Fingerprint the same local plan used by actual cold startup and visible
     /// configuration checks. This does not observe or certify a live VM.
     /// # Errors

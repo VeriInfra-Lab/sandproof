@@ -301,9 +301,19 @@ fn wrong_branch_install_receipt_leaves_activation_and_members_pending() {
             .unwrap()
             .is_none()
     );
-    assert!(journal.branch_cleanup_work(&cleanup, &context).unwrap().is_none());
+    assert!(
+        journal
+            .branch_cleanup_work(&cleanup, &context)
+            .unwrap()
+            .is_none()
+    );
     finish_activation(&mut journal, sandbox, &action, original_installed);
-    assert!(journal.branch_cleanup_work(&cleanup, &context).unwrap().is_some());
+    assert!(
+        journal
+            .branch_cleanup_work(&cleanup, &context)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
