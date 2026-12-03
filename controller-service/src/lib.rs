@@ -12,6 +12,11 @@ extern crate self as sandproof_controller_service;
 
 pub mod application;
 pub mod capture;
+mod checkpoint_retirement;
+pub use checkpoint_retirement::{
+    CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement,
+};
 pub mod lifecycle_renewal;
 pub use application::BuildWindow;
 #[cfg(feature = "durable")]
@@ -55,6 +60,14 @@ pub use controller::{
     SourceWork, SourceWorkRecord,
 };
 
+#[cfg(all(feature = "durable", unix))]
+pub use controller::{
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
+    CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
+    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointAdoption,
+    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus,
+};
 #[cfg(feature = "durable")]
 pub use dispatch::DispatchResult;
 #[cfg(feature = "durable")]
