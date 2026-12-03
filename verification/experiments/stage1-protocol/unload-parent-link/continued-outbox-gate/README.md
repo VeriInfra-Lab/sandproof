@@ -1,0 +1,27 @@
+# 恢复 Unload 首次读取 outbox
+
+`ready_records` 使用一个连接加载已解码的来源行，在同一 World 中恢复历史身份。联合抽取让调用方、实际被调的 `work`、行校验和 Full binding 共享生成类型。检查器同时读回独立的行抽取，逐字核对两者的六个生成声明，含取键、请求存取器和最终构造器。[核对入口](check_gate.py)
+
+`Selected` 明确列出到达工作读取的条件。历史身份已恢复，连接已读出来源集合，实际选行循环在该集合中返回索引，取到该行，且行绑定通过调用方比较。既有组件分别提供首项匹配和完整绑定比较的证明。这里保留这些调用的实际返回值。[选首项](../continued-record-selection/README.md) · [绑定比较](../continued-record-binding/README.md)
+
+| 工作读取处的条件 | 调用方在首次 outbox 查询处的行为 |
+| --- | --- |
+| 满足 `NoWork` | `work` 返回空。调用方转换为 `Err(CorruptStore)`。 |
+| 满足 `FirstError(e)` | 调用方原样返回 `Err(e)`。 |
+| 实际返回请求且准备 outbox 语句失败 | 用同一连接准备真实 SQL，返回该 SQLite 错误经过原转换接口得到的错误。 |
+
+前两条对任意后续 SQLite 提供者成立。`NoWork` 描述解码值域，历史恢复成功的持久数据库能否到达某个空分支还需结合 World 与选行不变量。SQLite 读写、服务端事务提交、授权及真实 VM 状态仍各自验收。[调用方定理](ReadyWorkGate.lean.in) · [工作返回合同](../continued-work-outcomes/README.md)
+
+原生用例从公开 journal 生成保存的 NoRequest，再独立编译正常 getter、已有的结束类别错误 getter 和还原版。重开同一数据库，在同一连接用只含 id 的 TEMP 表遮住 outbox。正确及还原版构造一次请求，并在准备查询时报告缺少 action_json。错误 getter 在工作守卫返回 CorruptStore，构造次数为零。原有未遮住 outbox 的成功与反例也继续检查。[用例](../continued-work-receipt/guard.rs.in)
+
+产生 SQL 字面量的长度界复用原读者的内核可判定字符串入口。Option 构造器及其回调、格式化与错误字典沿用同一读者的已登记定义。SQLite 准备和错误转换保留各自的调用结果。[逐符号接线](reader_view.py)
+
+在 ning 的干净检出用 [native.py](../continued-work-receipt/native.py) 对独立提交归档执行原生检查。证明机用同一候选的正常行抽取及原生回执执行下列入口。入口按固定配置重新抽取调用方与被调函数，校验各自的归档和 LLBC，并检查所有物理 Lean 文件和依赖。主控用本目录的[候选登记](registration.patch)接入共享入口。
+
+```sh
+pkg=verification/experiments/stage1-protocol/unload-parent-link
+python3 "$pkg/continued-outbox-gate/check_gate.py" \
+  --original "$row_original" --native "$recovered_receipt_native" \
+  --tools "$fixed_aeneas" --packages "$formal_packages" \
+  --lean-mcp "$registered_client" --output "$fresh_output"
+```

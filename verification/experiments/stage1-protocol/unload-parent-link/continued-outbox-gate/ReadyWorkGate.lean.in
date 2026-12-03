@@ -1,0 +1,63 @@
+import WorkOutcomes
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.ReadyWorkGate
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation WorkOutcomes
+
+variable [Representations] [Calls]
+abbrev Binding := controller.internal_inbox.model.InternalLocalBinding
+abbrev Native := controller.lifecycle_inbox.readiness.NativeCreateSnapshot
+abbrev Id := sandbox_controller_core.capture.continuation.OriginalContinueIdentity
+
+/-- The actual prefix on one connection. Selection and comparison here refer to the
+    same generated row passed to work, in the same World used to recover identity. -/
+def Selected (conn : rusqlite.Connection) (w : World) (b : Binding) (v : Native) (row : Row) : Prop :=
+  ∃ (id : Id) (s : codec.Sources) (stop : Usize),
+    historical_identity w b v = .ok (some id) ∧ codec.load conn = .ok (.Ok (some s)) ∧
+    ready_records_loop id s 0#usize = .ok (id, s.config, s.node, s.max_sessions, s.records, stop) ∧
+    core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row) (alloc.vec.Vec.deref s.records) stop =
+      .ok (some row) ∧
+    core.cmp.PartialEq.ne.trait_default
+      controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding
+      row.work.anchor.local b = .ok false
+
+variable {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+  (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (row : Row)
+
+theorem empty_before_outbox (selected : Selected conn w b v row) (empty : NoWork row w) :
+    ready_records host serde conn w ns b v = .ok (.Err .CorruptStore) := by
+  obtain ⟨id, s, stop, history, load, loop, get, binding⟩ := selected
+  have out := (no_work_iff row w).2 empty
+  change full.continuation.work row w = _ at out
+  simp [ready_records, history, load, loop, get, binding, out, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from, core.option.Option.ok_or]
+
+theorem error_before_outbox (e : JournalError) (selected : Selected conn w b v row) (first : FirstError row w e) :
+    ready_records host serde conn w ns b v = .ok (.Err e) := by
+  obtain ⟨id, s, stop, history, load, loop, get, binding⟩ := selected
+  have out := (first_error_iff row w e).2 first
+  change full.continuation.work row w = _ at out
+  simp [ready_records, history, load, loop, get, binding, out, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from, core.option.Option.ok_or]
+
+/-- Once actual work supplies a question, prepare is the next fallible read. -/
+theorem prepare_error_on_question (q : Question) (sqlError : rusqlite.error.Error) (e : JournalError)
+    (selected : Selected conn w b v row) (question : full.continuation.work row w = .ok (.Ok (some q)))
+    (prepare : rusqlite.Connection.prepare conn (SandproofJointRow.toStr
+      "SELECT action_json,receipt_json FROM outbox WHERE operation_id=?1 AND dispatch_state=\'receipted\' ORDER BY id") = .ok (.Err sqlError))
+    (converted : JournalError.Insts.CoreConvertFromError.from sqlError = .ok e) :
+    ready_records host serde conn w ns b v = .ok (.Err e) := by
+  obtain ⟨id, s, stop, history, load, loop, get, binding⟩ := selected
+  simp [ready_records, history, load, loop, get, binding, question, prepare, converted,
+    core.result.Result.Insts.CoreOpsTry.branch, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.option.Option.ok_or]
+
+end SandboxModel.Stage1Protocol.ReadyWorkGate
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyWorkGate.empty_before_outbox
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyWorkGate.error_before_outbox
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyWorkGate.prepare_error_on_question

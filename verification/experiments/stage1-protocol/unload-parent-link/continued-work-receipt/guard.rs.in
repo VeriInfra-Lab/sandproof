@@ -23,8 +23,26 @@
     let direct_count = full::proof_take_work_constructions();
     let reader = full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native)
         .map(|q| q.is_some_and(|(q, _, _)| q.end_receipt() == saved.end_receipt));
+    let reader_count = full::proof_take_work_constructions();
+    // Shadow the lookup only on this open SQLite connection. Its source records and World stay usable.
+    tx.execute_batch("CREATE TEMP TABLE outbox (id INTEGER)").unwrap();
+    let blocked = full::continued_ready_records::<Evidence>(&tx, &world, &journal.namespace, local, &native);
+    let before_scan = match blocked {
+        Err(JournalError::CorruptStore) => "work refused",
+        Err(JournalError::Sqlite(error)) if error.to_string().contains("no such column: action_json") => "outbox prepare",
+        result => panic!("unexpected continued reader at unavailable outbox: {result:?}"),
+    };
+    tx.execute_batch("DROP TABLE temp.outbox").unwrap();
+    let blocked_count = full::proof_take_work_constructions();
+    let expected = match kind {
+        "NoRequest" => ("outbox prepare", 1),
+        "Returned" => ("work refused", 0),
+        _ => unreachable!(),
+    };
+    assert_eq!((before_scan, blocked_count), expected);
+    eprintln!("recovered work at unavailable outbox: {before_scan}; constructions={blocked_count}");
     assert_eq!(
-        (kind, classify(direct), direct_count, classify(reader), full::proof_take_work_constructions()),
+        (kind, classify(direct), direct_count, classify(reader), reader_count),
         ("NoRequest", "original question", 1, "original question", 2),
         "the saved no-request receipt must reach the question unchanged"
     );

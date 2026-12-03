@@ -17,10 +17,11 @@ work = action.work
 LIB = 'SandproofJointRow'
 VALIDATE = work.WORK + '::full::validate::validate_record'
 BINDING = work.WORK + '::full::validate::full_binding'
+READY = work.WORK + '::full::continuation::ready_records'
 VARIANTS = ('original', WRONG)
 
 
-def profile():
+def profile(*, ready=False):
     prior = work.profile()
     opts = prior['charon_options']
     opts['include'] += [
@@ -31,7 +32,12 @@ def profile():
         'sandproof_protocol::lifecycle::manifest::CaptureBinding', work.CRATE + '::capture::source::SourceObservationRequirement',
         work.CRATE + '::capture::work::FullCaptureWorkRequest', work.CRATE + '::capture::work::PauseWorkRequest',
     ]
-    return dict(roots=[work.ROOT_FN, VALIDATE, BINDING], charon_options=opts,
+    roots = [work.ROOT_FN, VALIDATE, BINDING]
+    if ready:
+        roots.insert(0, READY)
+        opts['start_from'] = [READY]
+        opts['include'] += [READY, work.WORK + '::codec::Sources', work.CRATE + '::host_contract::HostEvidence']
+    return dict(roots=roots, charon_options=opts,
                 aeneas_options=[LIB if x == work.LIB else x for x in prior['aeneas_options']])
 
 
@@ -64,8 +70,8 @@ def checked_sources(folder, record, view, variant):
         raise ValueError('missing the compiled parent, validator or key')
 
 
-def verify(folder, record, variant, tools):
-    cfg = profile()
+def verify(folder, record, variant, tools, *, ready=False):
+    cfg = profile(ready=ready)
     if variant not in VARIANTS or record['variant'] != variant or record['profile'] != cfg:
         raise ValueError('different joint validation compiler profile')
     target, runs = action.commands(folder, tools, cfg)
@@ -89,9 +95,12 @@ def verify(folder, record, variant, tools):
     files = {LIB + '/' + f for f in ('Funs.lean', 'Types.lean', 'FunsExternal_Template.lean', 'TypesExternal_Template.lean')}
     if record['generated'] != work.selection.generated_files(gen) or set(record['generated']) != files | {'translation.json'}:
         raise ValueError('different joint validation generated file set')
-    if record['generated'] != json.loads((HERE / 'generated-inputs.json').read_bytes())[variant]:
+    inventory = HERE.parent / 'continued-outbox-gate' if ready else HERE
+    if record['generated'] != json.loads((inventory / 'generated-inputs.json').read_bytes())[variant]:
         raise ValueError('joint validation generation differs from the reviewed functions, types or translation map')
     mappings = json.loads((gen / 'translation.json').read_bytes())['functions']
+    if ready:
+        work.selection.check_function_mapping(view['fun_decls'], mappings, READY, LIB, str(PARENT), has_loop=True)
     for symbol, path in ((work.ROOT_FN, PARENT), (VALIDATE, VALIDATOR), (BINDING, VALIDATOR), (work.WORK + '::full::key', FULL)):
         work.selection.check_function_mapping(view['fun_decls'], mappings, symbol, LIB, str(path))
     for symbol, short, path in (
@@ -110,20 +119,20 @@ def verify(folder, record, variant, tools):
     return view, mappings
 
 
-def read(folder, variant, tools):
+def read(folder, variant, tools, *, ready=False):
     path = folder / 'result.json'
     before = path.read_bytes()
     record = json.loads(before)
     if record.get('complete') is not True:
         raise ValueError('incomplete joint validation capture')
-    view, mappings = verify(folder, record, variant, tools)
+    view, mappings = verify(folder, record, variant, tools, ready=ready)
     if before != path.read_bytes():
         raise ValueError('joint validation receipt changed during readback')
     return record, view, mappings
 
 
-def capture(folder, variant, tools):
-    cfg = profile()
+def capture(folder, variant, tools, *, ready=False):
+    cfg = profile(ready=ready)
     folder.mkdir(mode=0o700)
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     result = dict(complete=False, commands=[], source=head, variant=variant, profile=cfg)
@@ -144,7 +153,7 @@ def capture(folder, variant, tools):
             work.selection.command(result, env, src, folder, label, argv)
         result.update(ir=work.selection.digest(folder / 'actual.llbc'),
                       generated=work.selection.generated_files(folder / 'generated'))
-        verify(folder, result, variant, tools)
+        verify(folder, result, variant, tools, ready=ready)
         result['complete'] = True
     finally:
         (folder / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
