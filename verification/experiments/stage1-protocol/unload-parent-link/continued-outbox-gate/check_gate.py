@@ -16,7 +16,7 @@ from check_row import common_files, leaf
 from unload_audit_driver import load
 
 GUARD = load(HERE.parent / 'continued-work-receipt/native.py')
-PROOF = 'ReadyWorkGate'
+PROOF = 'IssuedOutboxReads'
 WORK = 'controller.lifecycle_inbox.source_work.'
 DECLARATIONS = [WORK + name for name in ('full.key', 'SourceWork.request', 'full.validate.full_binding',
                                         'full.validate.validate_record', 'full.continuation.work')]
@@ -52,7 +52,9 @@ def check(original, native, tools, packages, mcp, output):
         raise ValueError('reader, work and validator must come from the same archive')
     shared_work(original, joint)
     files = common_files() | ready_modules(joint, both['generated'])
-    for template in (HERE.parent / 'continued-row-validation/RowValidationSpec.lean.in',
+    original_rows = HERE.parents[1] / 'original-source-rows'
+    for template in (original_rows / 'OriginalRowsDriver.lean.in', original_rows / 'OriginalRowsInvariant.lean.in',
+                     HERE / 'ReadyWorkGate.lean.in', HERE.parent / 'continued-row-validation/RowValidationSpec.lean.in',
                      HERE.parent / 'continued-work-outcomes/WorkOutcomes.lean.in', HERE / (PROOF + '.lean.in')):
         files[template.stem] = template.read_bytes()
     project = output / 'project'

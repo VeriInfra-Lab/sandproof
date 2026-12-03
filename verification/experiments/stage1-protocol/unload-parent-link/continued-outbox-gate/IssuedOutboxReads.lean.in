@@ -1,0 +1,189 @@
+import ReadyWorkGate
+import OriginalRowsInvariant
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.IssuedOutboxReads
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open ReadyWorkGate RecoveredRowValidation
+variable [Representations] [Calls]
+
+omit [Representations] [Calls] in
+private theorem read_ok {m : Result α} {k : α → Result β} {v : β}
+    (returned : m >>= k = .ok v) : ∃ x, m = .ok x ∧ k x = .ok v := by
+  cases m <;> simp_all
+
+abbrev SelectedValues := ReadyWorkGate.Id × capture.source.SourceObservationConfig × sandproof_protocol.internal.NodeIdentity ×
+  U16 × alloc.vec.Vec Row × Usize
+
+def selection (id : ReadyWorkGate.Id) (s : codec.Sources) (index : Usize) : SelectedValues :=
+  (id, s.config, s.node, s.max_sessions, s.records, index)
+
+theorem loop_preserves_loaded (id : ReadyWorkGate.Id) (s : codec.Sources) (i : Usize) (out : SelectedValues)
+    (done : ready_records_loop id s i = .ok out) : ∃ j, out = selection id s j := by
+  apply OriginalRowsDriver.loop_normal_return (ready_records_loop.body id s) (fun _ => True)
+    (fun result => ∃ j, result = selection id s j) _ i trivial out done
+  intro index _ flow observed
+  unfold ready_records_loop.body at observed
+  dsimp only at observed
+  split at observed
+  · obtain ⟨r, _, observed⟩ := read_ok observed
+    obtain ⟨k, _, observed⟩ := read_ok observed
+    obtain ⟨cmp, _, observed⟩ := read_ok observed
+    cases cmp with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at observed
+      obtain ⟨j, _, observed⟩ := read_ok observed
+      simp only [Result.ok.injEq] at observed
+      subst flow
+      trivial
+    | true =>
+      simp only [↓reduceIte, Result.ok.injEq] at observed
+      subst flow
+      exact ⟨index, rfl⟩
+  · simp only [Result.ok.injEq] at observed
+    subst flow
+    exact ⟨index, rfl⟩
+
+/-- These are the actual dictionaries used by rusqlite at the generated call site. -/
+abbrev textParameter := ArrayT1.Insts.RusqliteParamsParams
+  (Shared0T.Insts.RusqliteTypesTo_sqlToSql Str.Insts.RusqliteTypesTo_sqlToSql)
+abbrev mapper {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E) :=
+  ready_records.closure.Insts.CoreOpsFunctionFnMutTupleSharedRowResultPairVecU8VecU8Error host serde
+
+abbrev sql := SandproofJointRow.toStr
+  "SELECT action_json,receipt_json FROM outbox WHERE operation_id=?1 AND dispatch_state='receipted' ORDER BY id"
+
+abbrev Evidence := Question × sandproof_protocol.WorkAction sandbox_controller_core.model.EffectId × alloc.vec.Vec U8
+abbrev handler {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E) :=
+  ready_records.closure_1.Insts.CoreOpsFunctionFnMutPairResultPairVecU8VecU8ErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8PairResultTupleJournalErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8 host serde
+
+/-- A successful path from the history lookup to the raw scan result. The scanner
+    receives the cursor returned by query_map and the question returned by work. -/
+structure Issued {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (evidence : Evidence) where
+  id : ReadyWorkGate.Id
+  sources : codec.Sources
+  index : Usize
+  row : Row
+  question : Question
+  stmt : rusqlite.statement.Statement
+  operation : sandproof_protocol.OperationId
+  parameter : Str
+  cursor : rusqlite.row.MappedRows Unit
+  afterQuery : rusqlite.statement.Statement
+  history : historical_identity w b v = .ok (some id)
+  loaded : codec.load conn = .ok (.Ok (some sources))
+  stopped : ready_records_loop id sources 0#usize = .ok (selection id sources index)
+  retained : core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row) sources.records.deref index =
+    .ok (some row)
+  same : core.cmp.PartialEq.ne.trait_default
+    controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding
+    row.work.anchor.local b = .ok false
+  returnedWork : full.continuation.work row w = .ok (.Ok (some question))
+  prepared : rusqlite.Connection.prepare conn sql = .ok (.Ok stmt)
+  identifier : controller.identity.operation_id ns id.key = .ok (.Ok operation)
+  text : sandproof_protocol.OperationId.as_str operation = .ok parameter
+  issued : rusqlite.statement.Statement.query_map textParameter (mapper host serde)
+    stmt (Array.make 1#usize [parameter]) () = .ok (.Ok cursor, afterQuery)
+  scanned : scan_continued_rows (rusqlite.row.MappedRows.Insts.CoreIterTraitsIteratorIteratorResultTError (mapper host serde))
+    (handler host serde) cursor (none : Option Evidence) (id, sources, w, ns, question) = .ok (.Ok (), some evidence)
+
+
+local macro "branchResult" loc:Lean.Parser.Tactic.location : tactic => `(tactic|
+  simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from] $loc)
+
+/-- Invert success, including fallible and diverging input providers. -/
+private theorem normal_path {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (outcome : Option Evidence)
+    (returned : ready_records host serde conn w ns b v = .ok (.Ok outcome)) :
+    match outcome with
+    | none => historical_identity w b v = .ok none
+    | some evidence => Nonempty (Issued host serde conn w ns b v evidence) := by
+  unfold ready_records at returned
+  obtain ⟨_ | id, history, returned⟩ := read_ok returned
+  · simp at returned
+    subst outcome
+    exact history
+  obtain ⟨(none | sources) | _, loaded, returned⟩ := read_ok returned
+  · branchResult at returned
+  · branchResult at returned
+    obtain ⟨out, loop, returned⟩ := read_ok returned
+    obtain ⟨index, rfl⟩ := loop_preserves_loaded id sources _ out loop
+    simp [selection] at returned
+    obtain ⟨_ | row, get, returned⟩ := read_ok returned
+    · branchResult at returned
+    branchResult at returned
+    obtain ⟨guard, same, returned⟩ := read_ok returned
+    cases guard with
+    | true => simp at returned
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at returned
+      obtain ⟨(none | q) | _, workRead, returned⟩ := read_ok returned
+      · branchResult at returned
+      · branchResult at returned
+        obtain ⟨stmt | db, prepared, returned⟩ := read_ok returned
+        · branchResult at returned
+          obtain ⟨operation | e, identified, returned⟩ := read_ok returned
+          · branchResult at returned
+            obtain ⟨parameter, text, returned⟩ := read_ok returned
+            obtain ⟨⟨cursor | db, afterQuery⟩, issued, returned⟩ := read_ok returned
+            · branchResult at returned
+              obtain ⟨⟨result, found⟩, scan, returned⟩ := read_ok returned
+              cases result with
+              | Err e => branchResult at returned
+              | Ok u =>
+                cases found with
+                | none =>
+                  simp [SandproofJointRow.core.option.Option.map] at returned
+                | some hit =>
+                  simp [SandproofJointRow.core.option.Option.map, P.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once,
+                    core.option.Option.Some.constructor] at returned
+                  subst outcome
+                  exact ⟨⟨id, sources, index, row, q, stmt, operation, parameter, cursor, afterQuery,
+                      history, loaded, loop, get, same, workRead, prepared, identified, text, issued, scan⟩⟩
+            · branchResult at returned
+              obtain ⟨_, _, bad⟩ := read_ok returned
+              simp at bad
+          · branchResult at returned
+        · branchResult at returned
+          obtain ⟨_, _, bad⟩ := read_ok returned
+          simp at bad
+      · branchResult at returned
+  · branchResult at returned
+
+theorem returned_issued {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (evidence)
+    (returned : ready_records host serde conn w ns b v = .ok (.Ok (some evidence))) :
+    Nonempty (Issued host serde conn w ns b v evidence) :=
+  normal_path host serde conn w ns b v (some evidence) returned
+
+/-- An empty successful reader result singles out the initial history lookup. -/
+theorem empty_iff {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) :
+    ready_records host serde conn w ns b v = .ok (.Ok none) ↔ historical_identity w b v = .ok none := by
+  refine ⟨normal_path host serde conn w ns b v none, ?_⟩
+  intro missing
+  simp [ready_records, missing]
+
+theorem returned_iff {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : Binding) (v : Native) (evidence : Evidence) :
+    ready_records host serde conn w ns b v = .ok (.Ok (some evidence)) ↔
+    Nonempty (Issued host serde conn w ns b v evidence) := by
+  refine ⟨returned_issued host serde conn w ns b v evidence, ?_⟩
+  rintro ⟨reads⟩
+  simp [ready_records, reads.history, reads.loaded, reads.stopped, selection, reads.retained, reads.same,
+    reads.returnedWork, reads.prepared, reads.identifier, reads.text, reads.issued, reads.scanned,
+    core.result.Result.Insts.CoreOpsTry.branch, core.option.Option.ok_or, SandproofJointRow.core.option.Option.map,
+    P.Insts.CoreOpsFunctionFnOnceTupleTOption.call_once, core.option.Option.Some.constructor]
+
+end SandboxModel.Stage1Protocol.IssuedOutboxReads
+
+#audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.loop_preserves_loaded
+
+#audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.returned_issued
+
+#audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.returned_iff
+
+#audit_controller_proof SandboxModel.Stage1Protocol.IssuedOutboxReads.empty_iff
