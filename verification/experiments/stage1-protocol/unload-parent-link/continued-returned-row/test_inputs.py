@@ -1,0 +1,35 @@
+from pathlib import Path
+import tempfile
+import unittest
+
+from check_rows import compare
+from capture_row import READY, profile
+
+
+class ReturnedRowInputs(unittest.TestCase):
+    def test_scan_extends_the_existing_ready_profile(self):
+        before, after = [profile(ready=True, rows=r)['charon_options'] for r in (False, True)]
+        self.assertEqual([READY], after['start_from'])
+        self.assertEqual(before['opaque'], after['opaque'])
+        self.assertLess(set(before['include']), set(after['include']))
+        for name in ('scan_continued_rows', 'continued_row'):
+            self.assertIn(READY.rsplit('::', 1)[0] + '::' + name, after['include'])
+        with self.assertRaises(ValueError):
+            profile(rows=True)
+
+    def test_callback_drift_is_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = [Path(directory) / name for name in ('a', 'b')]
+            name = 'controller.lifecycle_inbox.source_work.full.continuation.continued_row'
+            text = 'def ' + name + ' := ok input\n/-- callback -/\ndef\n  ' + name + '.closure := ok row\nend V\n'
+            a.write_text(text)
+            b.write_text(text)
+            compare(a, b, 'continued_row', 2)
+            for altered in (text.replace('ok row', 'ok input'), text.replace(name + '.closure', 'different')):
+                b.write_text(altered)
+                with self.assertRaisesRegex(ValueError, 'different generated'):
+                    compare(a, b, 'continued_row', 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
