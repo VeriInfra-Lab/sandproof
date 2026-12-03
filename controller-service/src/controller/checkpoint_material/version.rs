@@ -111,8 +111,8 @@ impl CheckpointMaterialVersion {
         };
         if !scope_matches
             || self
-                .whole_root_material()
-                .is_some_and(|material| !material.valid())
+                .dependencies()
+                .any(|digest| *digest.as_bytes() == [0; 32])
             || self.verified_readers.len() > READER_LIMIT
             || self.verified_readers.contains(&self.writer_runtime)
             || self
