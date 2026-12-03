@@ -206,7 +206,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
     }
 }
 
-fn guest_identifier(value: &str) -> bool {
+pub(crate) fn guest_identifier(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value
@@ -235,6 +235,9 @@ fn drive<H: ControllerHost, B>(
         operation: request.operation.clone(),
         batch: request.batch.clone(),
     };
+    if app.host_branch_release_recorded(request, context, &key)? {
+        return Ok(BranchControlStatus::Released {});
+    }
     let parent = &request.parent;
     let batch_id = &request.batch.batch;
     let reserve = matches!(
@@ -372,7 +375,7 @@ fn probe_exited_parent<H: ControllerHost, B>(
     Ok(BranchControlStatus::ParentExited { source })
 }
 
-fn arm_observed_routes<H: ControllerHost>(
+pub(crate) fn arm_observed_routes<H: ControllerHost>(
     app: &ControllerApplication<H>,
     request: &BranchControlRequest,
     context: &AuthenticatedCenterContext,

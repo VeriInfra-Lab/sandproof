@@ -2,6 +2,8 @@ use crate::cache::{
     CACHE_PATH, CACHE_REQUEST_BYTES, CACHE_RESPONSE_BYTES, CacheAvailability, CacheReceiver,
     CacheRequest,
 };
+use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
+use crate::checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement};
 use crate::status::{
     HostStatus, STATUS_PATH, STATUS_REQUEST_BYTES, STATUS_RESPONSE_BYTES, StatusReceiver,
     StatusRequest,
@@ -34,12 +36,103 @@ mod lifecycle;
 /// Cancellation can leave durable effects: implementations must keep their
 /// work budget until the actual worker exits, not just until this future drops.
 pub trait LifecycleReceiver: Send + Sync + 'static {
+    fn checkpoint_restore_activation(
+        &self,
+        _call: crate::checkpoint_restore::RestoreActivationCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<
+            Option<sandproof_protocol::checkpoint::restore::RestoreActivationReceipt>,
+            ReceiveError,
+        >,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
     /// Branches are optional; an unconfigured host never adopts a plan.
     fn branch_control(
         &self,
         _request: BranchControlRequest,
         _context: AuthenticatedCenterContext,
     ) -> impl std::future::Future<Output = Result<BranchControlReply, ReceiveError>> + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    fn historical_prepare(
+        &self,
+        _call: sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<
+            sandproof_controller_service::application::branching::historical::HistoricalPrepareReply,
+            ReceiveError,
+        >,
+    > + Send{
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    fn checkpoint_restore(
+        &self,
+        _call: crate::checkpoint_restore::RestorePreparationCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<
+            Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
+            ReceiveError,
+        >,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    fn checkpoint_restore_phase(
+        &self,
+        _call: crate::checkpoint_restore::RestorePhaseCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<crate::checkpoint_restore::RestorePhaseReceipt>, ReceiveError>,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    fn checkpoint_save(
+        &self,
+        _call: sandproof_protocol::checkpoint::host::SaveCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError>,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    /// Only registered hosts with material storage can retire the original save.
+    fn checkpoint_retirement(
+        &self,
+        _permit: CheckpointMaterialRetirement,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<Option<CheckpointMaterialRetired>, ReceiveError>> + Send
+    {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    fn checkpoint_save_outcome(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<Option<sandproof_protocol::checkpoint::host::SaveOutcome>, ReceiveError>,
+    > + Send {
+        async move {
+            self.checkpoint_save(call, context)
+                .await
+                .map(|reply| reply.map(sandproof_protocol::checkpoint::host::SaveOutcome::Adopted))
+        }
+    }
+
+    /// The original prepare declaration and read-only reconciliation are private.
+    fn checkpoint_preparation(
+        &self,
+        _call: PreparationCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<PreparationReply, ReceiveError>> + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
 
@@ -129,6 +222,15 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
 /// TLS and a matching node do not grant Exec/FileRead/FileWrite or name a VM.
 /// The receiver must retain exact route/child leases until their real exits.
 pub trait DataReceiver: Send + Sync + 'static {
+    fn receive_restored_data(
+        &self,
+        _parent: LifecycleAccessIdentity,
+        _route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        _context: AuthenticatedCenterContext,
+        _request: Request<Body>,
+    ) -> impl std::future::Future<Output = Response<Body>> + Send {
+        std::future::ready(sandproof_data_transport::response(StatusCode::UNAUTHORIZED))
+    }
     fn receive_data(
         &self,
         identity: LifecycleAccessIdentity,
@@ -297,9 +399,13 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
         request: Request<Incoming>,
         streaming: watch::Sender<bool>,
     ) -> Result<Response<Body>, Infallible> {
-        let data_prefix = [DATA_PATH_PREFIX, BRANCH_DATA_PATH_PREFIX]
-            .into_iter()
-            .find(|prefix| request.uri().path().starts_with(prefix));
+        let data_prefix = [
+            DATA_PATH_PREFIX,
+            BRANCH_DATA_PATH_PREFIX,
+            crate::checkpoint_restore::RESTORED_DATA_PATH,
+        ]
+        .into_iter()
+        .find(|prefix| request.uri().path().starts_with(prefix));
         if let Some(prefix) = data_prefix {
             let Some(registration) = self.lifecycle.as_ref() else {
                 return Ok(sandproof_data_transport::response(
@@ -321,6 +427,13 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_protocol::lifecycle::WINDOW_CLOSE_PATH
             || request.uri().path() == VALIDATION_PATH
             || request.uri().path() == BRANCH_CONTROL_PATH
+            || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
+            || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
+            || request.uri().path() == crate::checkpoint_retirement::PATH
+            || request.uri().path() == crate::checkpoint_preparation::PATH
+            || request.uri().path() == crate::checkpoint_restore::PHASE_PATH
+            || request.uri().path() == crate::checkpoint_restore::PATH
+            || request.uri().path() == crate::checkpoint_restore::ACTIVATION_PATH
         {
             let call = if request.uri().path()
                 == sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH
@@ -346,6 +459,20 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 == sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_PATH
             {
                 lifecycle::Call::RenewalConfirm
+            } else if request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH {
+                lifecycle::Call::HistoricalPrepare
+            } else if request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH {
+                lifecycle::Call::SaveCheckpoint
+            } else if request.uri().path() == crate::checkpoint_restore::PHASE_PATH {
+                lifecycle::Call::RestoreCheckpointPhase
+            } else if request.uri().path() == crate::checkpoint_restore::PATH {
+                lifecycle::Call::RestoreCheckpoint
+            } else if request.uri().path() == crate::checkpoint_restore::ACTIVATION_PATH {
+                lifecycle::Call::ActivateRestore
+            } else if request.uri().path() == crate::checkpoint_retirement::PATH {
+                lifecycle::Call::CheckpointRetirement
+            } else if request.uri().path() == crate::checkpoint_preparation::PATH {
+                lifecycle::Call::CheckpointPreparation
             } else if request.uri().path() == BRANCH_CONTROL_PATH {
                 lifecycle::Call::BranchControl
             } else if request.uri().path() == VALIDATION_PATH {
@@ -409,11 +536,22 @@ async fn receive_data<H: DataReceiver>(
     if identity.validate(&context).is_err() {
         return sandproof_data_transport::response(StatusCode::CONFLICT);
     }
-    let branch = match branch_selector(request.headers(), prefix == BRANCH_DATA_PATH_PREFIX) {
-        Ok(Some(selector)) if selector.matches_parent(&identity) => Some(selector),
-        Ok(Some(_)) => return sandproof_data_transport::response(StatusCode::CONFLICT),
-        Ok(None) => None,
-        Err(status) => return sandproof_data_transport::response(status),
+    let (branch, restored) = if prefix == crate::checkpoint_restore::RESTORED_DATA_PATH {
+        match data_selector::<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>(
+            request.headers(),
+            true,
+        ) {
+            Ok(Some(route)) if route.matches_parent(&identity) => (None, Some(route)),
+            Ok(_) => return sandproof_data_transport::response(StatusCode::CONFLICT),
+            Err(status) => return sandproof_data_transport::response(status),
+        }
+    } else {
+        match branch_selector(request.headers(), prefix == BRANCH_DATA_PATH_PREFIX) {
+            Ok(Some(selector)) if selector.matches_parent(&identity) => (Some(selector), None),
+            Ok(Some(_)) => return sandproof_data_transport::response(StatusCode::CONFLICT),
+            Ok(None) => (None, None),
+            Err(status) => return sandproof_data_transport::response(status),
+        }
     };
     let path = request
         .uri()
@@ -435,6 +573,11 @@ async fn receive_data<H: DataReceiver>(
     request.headers_mut().remove("x-access-token");
     let _ = streaming.send(true);
     let request = request.map(Body::new);
+    if let Some(route) = restored {
+        return handler
+            .receive_restored_data(identity, route, context, request)
+            .await;
+    }
     match branch {
         Some(selector) => {
             handler
@@ -456,6 +599,13 @@ fn branch_selector(
     headers: &hyper::HeaderMap,
     branch_stream: bool,
 ) -> Result<Option<BranchAccessSelector>, StatusCode> {
+    data_selector(headers, branch_stream)
+}
+
+fn data_selector<T: serde::de::DeserializeOwned>(
+    headers: &hyper::HeaderMap,
+    branch_stream: bool,
+) -> Result<Option<T>, StatusCode> {
     let mut values = headers.get_all(BRANCH_DATA_SELECTOR_HEADER).iter();
     let Some(first) = values.next() else {
         return if branch_stream {

@@ -87,61 +87,82 @@ impl SharedBusinessAuthority {
     }
 
     fn restore_dispatch_plan(&self, plan: &CheckpointPlan) -> Result<RestoreDispatch, PortError> {
-        let Action::Restore { expected, .. } = &plan.request.action else {
-            return Err(PortError::Invalid);
-        };
-        let Allocation::Restore { execution } = &plan.allocation else {
-            return Err(PortError::Invalid);
-        };
-        let version = plan.lifecycle_version.ok_or(PortError::Invalid)?;
-        let envelope = self.snapshot()?;
-        let parent = envelope
-            .center
-            .lifecycle_session(&plan.operation.owner, &expected.execution.session)
-            .and_then(|session| {
-                session
-                    .operations()
-                    .iter()
-                    .map(sandproof_center_core::LifecycleOperationRecord::intent)
-                    .find(|intent| intent.accepted_version == version)
-            })
-            .ok_or(PortError::NotFound)?;
-        let bytes = serde_json::to_vec(plan).map_err(|_| PortError::Invalid)?;
-        let dispatch = RestoreDispatch {
-            operation: plan.operation.clone(),
-            request: plan.request.clone(),
-            carrier: LifecycleAccessIdentity {
-                protocol_version: PROTOCOL_VERSION,
-                center: parent.center.clone(),
-                node: parent.request.binding.node.clone(),
-                session: parent.request.binding.session.clone(),
-                operation: parent.request.binding.key.clone(),
-                accepted_version: parent.accepted_version,
-                incarnation: expected.execution.incarnation,
-            },
-            candidate: execution.clone(),
-            template_revision: plan.template_revision.clone(),
-            manifest: plan.input_manifest.ok_or(PortError::Invalid)?,
-            adoption: plan.input_adoption.ok_or(PortError::Invalid)?,
-            original_prepare: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
-        };
-        if dispatch.carrier.node == plan.host && dispatch.valid() {
-            Ok(dispatch)
-        } else {
-            Err(PortError::Conflict)
-        }
+        restore_dispatch_in(&self.snapshot()?.center, plan)
     }
+}
+
+pub(crate) fn restore_dispatch_in(
+    center: &sandproof_center_core::CenterState,
+    plan: &CheckpointPlan,
+) -> Result<RestoreDispatch, PortError> {
+    let Action::Restore { expected, .. } = &plan.request.action else {
+        return Err(PortError::Invalid);
+    };
+    let Allocation::Restore { execution } = &plan.allocation else {
+        return Err(PortError::Invalid);
+    };
+    let version = plan.lifecycle_version.ok_or(PortError::Invalid)?;
+    let parent = center
+        .lifecycle_session(&plan.operation.owner, &expected.execution.session)
+        .and_then(|session| {
+            session
+                .operations()
+                .iter()
+                .map(sandproof_center_core::LifecycleOperationRecord::intent)
+                .find(|intent| intent.accepted_version == version)
+        })
+        .ok_or(PortError::NotFound)?;
+    let dispatch = RestoreDispatch {
+        source_route: plan.source_route.clone(),
+        operation: plan.operation.clone(),
+        request: plan.request.clone(),
+        carrier: LifecycleAccessIdentity {
+            protocol_version: PROTOCOL_VERSION,
+            center: parent.center.clone(),
+            node: parent.request.binding.node.clone(),
+            session: parent.request.binding.session.clone(),
+            operation: parent.request.binding.key.clone(),
+            accepted_version: parent.accepted_version,
+            incarnation: expected.execution.incarnation,
+        },
+        candidate: execution.clone(),
+        template_revision: plan.template_revision.clone(),
+        manifest: plan.input_manifest.ok_or(PortError::Invalid)?,
+        adoption: plan.input_adoption.ok_or(PortError::Invalid)?,
+        original_prepare: prepare_digest(plan)?,
+    };
+    if dispatch.carrier.node == plan.host && dispatch.valid() {
+        Ok(dispatch)
+    } else {
+        Err(PortError::Conflict)
+    }
+}
+
+pub(super) fn prepare_digest(plan: &CheckpointPlan) -> Result<ContentDigest, PortError> {
+    let bytes = serde_json::to_vec(plan).map_err(|_| PortError::Invalid)?;
+    Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
 }
 
 use super::CandidateEvidence;
 use crate::{CenterApplication, HostPort, TemplateProvider};
+use sandproof_internal::checkpoint_restore::{RestorePhaseCall, RestorePhaseReceipt};
 use sandproof_protocol::checkpoint::restore::{
-    RestorePreparationReceipt, RestorePreparationStatus,
+    RestoreActivationPermit, RestoreActivationReceipt, RestorePreparationReceipt,
+    RestorePreparationStatus,
 };
 
 /// Protected host restore continuation. Only a confirmed original host
 /// preparation row may become a receipt here.
 pub trait CheckpointRestoreHost {
+    /// # Errors
+    /// Unknown results grant no SDK route or second activate permission.
+    fn restore_activation(
+        &self,
+        _permit: &RestoreActivationPermit,
+        _poll: RestorePoll,
+    ) -> Result<Option<RestoreActivationReceipt>, PortError> {
+        Err(PortError::OutcomeUnknown)
+    }
     /// Send the exact original plan once, or observe it without redispatch.
     ///
     /// # Errors
@@ -153,7 +174,75 @@ pub trait CheckpointRestoreHost {
     ) -> Result<Option<RestorePreparationReceipt>, PortError>;
 }
 
+/// Protected reconciliation of a confirmed `KeepSource` decision.
+pub trait CheckpointRestoreRecoveryHost {
+    /// # Errors
+    /// No authenticated confirmation means the public route stays fenced.
+    fn restore_keep_source(
+        &self,
+        call: &RestorePhaseCall,
+    ) -> Result<Option<RestorePhaseReceipt>, PortError>;
+}
+
+impl CheckpointRestoreRecoveryHost for crate::RegisteredHosts {
+    fn restore_keep_source(
+        &self,
+        call: &RestorePhaseCall,
+    ) -> Result<Option<RestorePhaseReceipt>, PortError> {
+        let client = self.client(&call.dispatch.carrier.node)?;
+        self.runtime
+            .block_on(client.checkpoint_restore_phase(call))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+}
+
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
+    /// # Errors
+    /// Unconfirmed work retains the original selection and route fence.
+    pub fn drive_checkpoint_restore(
+        &self,
+        host: &NodeIdentity,
+        key: &OperationKey,
+        receiver: &(impl CheckpointRestoreHost + CheckpointRestoreRecoveryHost),
+    ) -> Result<(), PortError> {
+        let authority = self
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .clone();
+        let work = authority.checkpoint_work(host, key)?;
+        match (work.restore_selection, work.position) {
+            (Some(RecoverySelection::Undecided), _) => self
+                .drive_checkpoint_restore_preparation(host, key, receiver)
+                .map(|_| ()),
+            (Some(RecoverySelection::UseReplacement), WorkPosition::Selected { .. }) => {
+                let (permit, poll) =
+                    authority.checkpoint_restore_activation_dispatch(host, key, self.now()?)?;
+                let Some(receipt) = receiver.restore_activation(&permit, poll)? else {
+                    return Ok(());
+                };
+                if !receipt.matches(&permit) {
+                    return Err(PortError::Conflict);
+                }
+                authority.publish_checkpoint_restore_activation(host, &receipt, self.now()?)
+            }
+            (Some(RecoverySelection::KeepSource), WorkPosition::CleaningUp { evidence }) => {
+                let call = authority.checkpoint_restore_keep_source_call(
+                    host,
+                    &work.plan,
+                    evidence,
+                    self.now()?,
+                )?;
+                let Some(receipt) = receiver.restore_keep_source(&call)? else {
+                    return Ok(());
+                };
+                authority.confirm_checkpoint_restore_keep_source(host, &call, &receipt, self.now()?)
+            }
+            (Some(_), _) => Ok(()),
+            (None, _) => Err(PortError::Invalid),
+        }
+    }
+
     /// Advance the preparation cut of an original restore with its registered
     /// protected host adapter. Any committed selection is returned for the
     /// next cut. Publication requires an independently ready host route.

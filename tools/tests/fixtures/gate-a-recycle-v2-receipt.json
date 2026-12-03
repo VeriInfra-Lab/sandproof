@@ -1,0 +1,72 @@
+{
+  "binding": {
+    "template_id": "workcheckpoint",
+    "revision": "gate-a-recycle-v2",
+    "owner": 1,
+    "kernel": {
+      "path": "/var/lib/sandproof-retention/ning/payloads/9c57fc06e1804acab319b42b0b936ac1/product/kernel",
+      "sha256": "0ba5e9ee744bcb2bac3391e967cf36cfeb10fd3add067055321cb136cd5004c0",
+      "size_bytes": 45348080
+    },
+    "rootfs": {
+      "path": "/var/lib/sandproof-retention/ning/payloads/9c57fc06e1804acab319b42b0b936ac1/product/rootfs.ext4",
+      "sha256": "c2a12d85a4f8b07686584583eb907c4e02edc2c69c61e261717361d6602932ec",
+      "size_bytes": 10737418240
+    },
+    "resources": {
+      "cpu_count": 2,
+      "memory_mib": 2048,
+      "disk_bytes": 10737418240,
+      "host_memory_bytes": 3221225472
+    },
+    "envd_version": "0.9.0"
+  },
+  "native_hot_fanout": {
+    "template": {
+      "descriptor_digest": [
+        143,
+        10,
+        221,
+        98,
+        65,
+        101,
+        207,
+        122,
+        13,
+        23,
+        182,
+        2,
+        27,
+        98,
+        217,
+        233,
+        239,
+        87,
+        133,
+        36,
+        77,
+        159,
+        182,
+        146,
+        4,
+        161,
+        21,
+        204,
+        125,
+        179,
+        178,
+        113
+      ],
+      "checkpoint_id": "workspace-start",
+      "max_branches": 4
+    },
+    "max_batches": 8,
+    "max_branches_per_vm": 4
+  },
+  "envd_sha256": "ba9241eb02f6eb7a540b32f30966635d23dab35535811ecadc6965eb365164ab",
+  "tool_sha256": "ca96fbff6250fe3d9cd0fb7f9882dd14c5ffbcd025f81a62813acfc349eefb41",
+  "workspace_profile_installed": true,
+  "isolated_gate_a": true,
+  "isolated_bc": false,
+  "product_launch_approved": false
+}

@@ -33,6 +33,7 @@ LIGHT_MODULES = frozenset('test_' + name for name in """
 # These groups exercise original Linux production primitives, rather than a
 # substitute Mach-O helper, sendfile API or filesystem accounting algorithm.
 LINUX_GROUPS = {
+    'test_checkpoint_restore_product.ProductRestore': 'Linux allocated disk blocks for the original guest restore',
     'test_lifecycle_command_disconnect.LinuxRelayTests': 'actual Linux procfs identity and pidfd relay exit',
     'test_lifecycle_late_material_receipt.LinuxLateMaterialPhysicalReaderTests': 'real Linux procfs process/start/boot observations',
     'test_ci_retention.RetentionTests': 'Linux mountinfo and same-filesystem bind-mount refusal',

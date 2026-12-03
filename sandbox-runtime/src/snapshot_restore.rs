@@ -191,6 +191,11 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        if self.config.workcheckpoint_legacy_mmio {
+            return Err(invalid(
+                "workcheckpoint is not eligible for whole-VM snapshot restore",
+            ));
+        }
         let SnapshotRestoreOptions {
             timeout,
             track_dirty_pages,
@@ -231,14 +236,13 @@ impl Runtime {
         let record = self.spawn_jailer(id, &claim)?;
         self.wait_api_socket(id, record.pid)?;
         self.require_launch_jail(id, 0)?;
-        let root = File::from(
-            fs::open(
-                self.root_path(id).as_path(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?,
-        );
+        let root = fs::open(
+            self.root_path(id).as_path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(std::io::Error::from)?;
         copy_private_kernel(
             &self.config.kernel,
             &self.root_path(id).join("vmlinux"),

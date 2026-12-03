@@ -26,7 +26,7 @@ fn queued_restore(
     sandproof_protocol::internal::NodeIdentity,
     OperationKey,
 ) {
-    let (authority, _, owner, expected) = running_with_execution_limit(fixture, proxy, 1);
+    let (authority, _, owner, expected) = running_with_fanout(fixture, proxy, 1);
     let (request, proposal, checkpoint) = save(&expected, 1, "save-b");
     let saved = authority
         .accept_checkpoint_operation(&owner, &request, proposal, NOW)
@@ -82,6 +82,164 @@ fn claimed_restore(
     let plan = authority.claim_checkpoint_dispatch(&key).unwrap();
     let disposition = prepared(&plan);
     (authority, CheckpointReceipt { plan, disposition })
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original Restore across two durable unknown commits"
+)]
+fn original_destroy_settles_activation_claim_lost_before_host_send() {
+    use sandproof_controller_service::CheckpointMaterialReaderReleased;
+    use sandproof_protocol::{
+        checkpoint::{
+            Failure, Outcome,
+            restore::{RestoreActivationReceipt, RestorePoll},
+        },
+        lifecycle::{PublicDestroyRequest, TerminalStatus},
+    };
+
+    let mut fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, receipt) = claimed_restore(&fixture, &proxy);
+    let host = &receipt.plan.host;
+    let key = &receipt.plan.operation;
+    authority
+        .reconcile_restore_selection(host, &receipt, NOW)
+        .unwrap();
+    let limit = authority.snapshot().unwrap().required_block_bytes();
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.checkpoint_restore_activation_dispatch(host, key, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    drop(authority);
+    fixture.stop();
+    fixture.start();
+    let (ledger, _) = RedisLedger::open(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    let mut authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    let (permit, poll) = authority
+        .checkpoint_restore_activation_dispatch(host, key, NOW)
+        .unwrap();
+    assert_eq!(poll, RestorePoll::Observe);
+    let destroy = authority
+        .accept_public_destroy(
+            &key.owner,
+            permit.dispatch.carrier.session.clone(),
+            &PublicDestroyRequest {
+                window: key.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: permit.dispatch.carrier.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    let mut pending = terminal.clone();
+    pending.status = TerminalStatus::Pending;
+    authority
+        .accept_lifecycle_terminal_observation(&pending, NOW)
+        .unwrap();
+    assert_eq!(
+        authority
+            .checkpoint_work(host, key)
+            .unwrap()
+            .restore_selection,
+        Some(RecoverySelection::UseReplacement)
+    );
+    let mut foreign = terminal.clone();
+    foreign.request.request.binding.node = wire::node("host-other");
+    assert!(
+        authority
+            .accept_lifecycle_terminal_observation(&foreign, NOW)
+            .is_err()
+    );
+    proxy.lose_after(1);
+    assert!(
+        authority
+            .accept_lifecycle_terminal_observation(&terminal, NOW)
+            .is_err()
+    );
+    assert_eq!(
+        authority.checkpoint_work(host, key),
+        Err(PortError::OutcomeUnknown)
+    );
+    authority.recover().unwrap();
+    let query = |authority: &SharedBusinessAuthority| {
+        authority
+            .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+            .unwrap()
+    };
+    let failed = query(&authority);
+    assert_eq!(failed.operation, *key);
+    assert_eq!(
+        failed.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW + 1)
+        .unwrap();
+    assert_eq!(query(&authority), failed);
+    assert_eq!(
+        authority.checkpoint_restore_activation_dispatch(host, key, NOW),
+        Err(PortError::Conflict)
+    );
+    let late = RestoreActivationReceipt {
+        permit,
+        activated: evidence(),
+        listener: evidence(),
+        source_revoked: evidence(),
+    };
+    assert!(
+        authority
+            .publish_checkpoint_restore_activation(host, &late, NOW)
+            .is_err()
+    );
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .restored_routes
+            .is_empty()
+    );
+    assert!(
+        authority
+            .checkpoint_work(host, key)
+            .unwrap()
+            .material_reader_held
+    );
+    let Action::Restore { checkpoint, .. } = &receipt.plan.request.action else {
+        unreachable!()
+    };
+    let released = CheckpointMaterialReaderReleased {
+        operation: key.clone(),
+        node: host.clone(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        manifest: receipt.plan.input_manifest.unwrap(),
+        adoption: receipt.plan.input_adoption.unwrap(),
+    };
+    let mut wrong = released.clone();
+    wrong.manifest = evidence();
+    assert_eq!(
+        authority.confirm_checkpoint_reader_release(host, &wrong),
+        Err(PortError::Conflict)
+    );
+    authority
+        .confirm_checkpoint_reader_release(host, &released)
+        .unwrap();
+    assert!(
+        !authority
+            .checkpoint_work(host, key)
+            .unwrap()
+            .material_reader_held
+    );
+    assert_eq!(query(&authority), failed);
 }
 
 #[test]
@@ -272,8 +430,82 @@ fn uncommitted_preparation_keeps_both_routes_closed_until_the_next_choice() {
         reason: Failure::RestoreFailed,
         evidence: evidence(),
     };
+    assert_eq!(
+        authority.observe_checkpoint_operation(&host, &receipt, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_keep_source_after_lost_resume(&fixture, &proxy, &mut authority, &receipt);
+}
+
+fn assert_keep_source_after_lost_resume(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    authority: &mut SharedBusinessAuthority,
+    receipt: &CheckpointReceipt,
+) {
+    use sandproof_internal::checkpoint_restore::{
+        RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt, RestorePhaseStatus,
+    };
+    let host = &receipt.plan.host;
+    let owner = &receipt.plan.operation.owner;
+    let Action::Restore { checkpoint, .. } = &receipt.plan.request.action else {
+        panic!("expected Restore");
+    };
+    let (dispatch, _) = authority
+        .checkpoint_restore_dispatch(host, &receipt.plan.operation)
+        .unwrap();
+    let call = RestorePhaseCall {
+        dispatch: dispatch.clone(),
+        action: RestorePhaseAction::KeepSource {
+            refusal: evidence(),
+        },
+    };
+    let reader = sandproof_controller_service::CheckpointMaterialReaderReleased {
+        operation: dispatch.operation.clone(),
+        node: host.clone(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        adoption: dispatch.adoption,
+        manifest: dispatch.manifest,
+    };
+    let resumed = |reader| RestorePhaseReceipt {
+        dispatch: dispatch.clone(),
+        status: RestorePhaseStatus::SourceResumed {
+            refusal: evidence(),
+            listener: evidence(),
+            reader,
+        },
+    };
+    let mut foreign = reader.clone();
+    foreign.operation.sequence = 99.try_into().unwrap();
+    assert_eq!(
+        authority.confirm_checkpoint_restore_keep_source(host, &call, &resumed(foreign), NOW),
+        Err(PortError::Conflict)
+    );
+    let reply = resumed(reader);
+    let mut stale = call.clone();
+    stale.dispatch.carrier.incarnation = 99.try_into().unwrap();
+    let mut stale_reply = reply.clone();
+    stale_reply.dispatch = stale.dispatch.clone();
+    assert_eq!(
+        authority.confirm_checkpoint_restore_keep_source(host, &stale, &stale_reply, NOW),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority.public_snapshot().unwrap().checkpoint_fences.len(),
+        1
+    );
+    let before_resume = fixture.durable_block().1;
+    // Let the reaffirmation through and lose only the terminal CAS reply.
+    proxy.lose_after(1);
+    assert_eq!(
+        authority.confirm_checkpoint_restore_keep_source(host, &call, &reply, NOW),
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(authority.public_snapshot().is_err());
+    assert_ne!(fixture.durable_block().1, before_resume);
+    authority.recover().unwrap();
     authority
-        .observe_checkpoint_operation(&host, &receipt, NOW)
+        .confirm_checkpoint_restore_keep_source(host, &call, &reply, NOW)
         .unwrap();
     assert!(
         !authority
@@ -326,8 +558,11 @@ fn lost_restore_dispatch_claim_never_reissues_start() {
     assert_eq!(original.operation, key);
 }
 
-#[test]
-fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
+    use crate::lifecycle_public::{OWNER_KEY, send_public};
+    use axum::http::StatusCode;
+
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, host, original_key) = queued_restore(&fixture, &proxy);
@@ -354,8 +589,6 @@ fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
         incarnation: target_incarnation,
         generation: 1.try_into().unwrap(),
     };
-    let mut candidate = source.clone();
-    candidate.generation = 2.try_into().unwrap();
     let request = Request {
         protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
         window: 1.try_into().unwrap(),
@@ -369,17 +602,16 @@ fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
         },
     };
     let fences = authority.public_snapshot().unwrap().checkpoint_fences;
-    assert_eq!(
-        authority.accept_checkpoint_operation(
-            &owner,
-            &request,
-            Allocation::Restore {
-                execution: candidate
-            },
-            NOW
-        ),
-        Err(PortError::QuotaExceeded)
-    );
+    let router = super::http::recovery_router(&authority);
+    let response = send_public(
+        &router,
+        "POST",
+        "/sandproof/lifecycle/checkpoint-operations",
+        OWNER_KEY,
+        Some(&serde_json::to_value(&request).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let refused = operation(&owner, &request);
     assert_eq!(
         authority.checkpoint_restore_dispatch(&host, &refused),
@@ -397,3 +629,6 @@ fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() {
         sandproof_center_service::checkpoint::WorkPosition::Queued
     );
 }
+
+#[path = "checkpoint_restore/background.rs"]
+mod background;

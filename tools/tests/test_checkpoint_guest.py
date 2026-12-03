@@ -74,6 +74,64 @@ class CheckpointGuestTests(unittest.TestCase):
         self.assertEqual(self.backend.executions, ["op-save", "op-restore"])
         self.assertEqual(self.backend.discards, ["op-restore"])
 
+    def test_capture_diagnostic_replays_only_for_the_exact_charged_operation(self):
+        import errno
+        from tools.hot_fanout.checkpoint import CaptureFailure
+
+        request = SAMPLES[1]["request"]
+        observe = dict(request, operation="checkpoint_capture_diagnostic")
+
+        def fail(plan):
+            self.backend.executions.append(plan.operation_id)
+            raise CaptureFailure("fence-sdk", OSError(errno.EBUSY, "/secret/workload"))
+
+        self.backend.execute = fail
+        with self.owner() as owner:
+            self.assertIsNone(owner.dispatch(observe)["failure"])
+            self.assertEqual(owner.dispatch(request)["status"], "unknown")
+            record = owner.dispatch(observe)
+            self.assertEqual(record["failure"], {
+                "stage": "fence-sdk", "error": "OSError", "errno": errno.EBUSY,
+                "exit_status": None, "tool": None, "tool_exit_unconfirmed": False,
+            })
+            self.assertNotIn("/secret", json.dumps(record))
+        with self.owner() as owner:
+            self.assertEqual(owner.dispatch(request)["status"], "unknown")
+            self.assertEqual(owner.dispatch(observe), record)
+            with self.assertRaises(ValueError):
+                owner.dispatch(dict(observe, plan=dict(observe["plan"], checkpoint_id="another")))
+        self.assertEqual(self.backend.executions, [request["plan"]["operation_id"]])
+
+    def test_capture_diagnostic_reports_preflight_and_later_receipt_without_reserving_on_refusal(self):
+        import errno
+        from tools.hot_fanout.checkpoint import CaptureFailure
+
+        request = SAMPLES[1]["request"]
+        diagnostic = dict(request, operation="checkpoint_capture_diagnostic")
+        self.backend.capture_refusal = Mock(return_value=CaptureFailure(
+            "capture-material-capacity", OSError(errno.ENOSPC, "/secret/staging")))
+        self.backend.capture_receipt_written = Mock(return_value=True)
+        with self.owner(max_plans=1) as owner:
+            self.assertEqual(owner.dispatch(request)["status"], "unavailable")
+            self.assertEqual(list(self.state.glob("*.json")), [])
+            refused = owner.dispatch(diagnostic)
+            self.assertIsNone(refused["journal_phase"])
+            self.assertFalse(refused["receipt_written"])
+            self.assertEqual(refused["failure"]["errno"], errno.ENOSPC)
+            self.backend.capture_refusal.side_effect = PermissionError(errno.EACCES, "/secret/tool")
+            with self.assertRaises(PermissionError):
+                owner.dispatch(request)
+            self.assertEqual(owner.dispatch(diagnostic), refused)
+            self.backend.capture_refusal.side_effect = None
+            self.backend.capture_refusal.return_value = None
+            self.assertEqual(owner.dispatch(request), SAMPLES[1]["reply"])
+            success = owner.dispatch(diagnostic)
+            self.assertEqual(success["journal_phase"], "started")
+            self.assertTrue(success["receipt_written"])
+            self.assertEqual(success["failure"], refused["failure"])
+            self.assertNotIn("/secret", json.dumps(success))
+        self.assertEqual(self.backend.executions, [request["plan"]["operation_id"]])
+
     def test_same_plan_observes_lost_reply_after_reopen(self):
         self.backend.lost_reply = True
         prepare = SAMPLES[2]
@@ -213,8 +271,9 @@ class CheckpointGuestTests(unittest.TestCase):
         settings = dict(state=self.state.parent / "legacy", checkpoint_id="outer",
                         max_branches=4, max_batches=3, ports=range(31000, 31010))
         with self.owner() as workspace:
-            def verify_listener(legacy, *, checkpoint):
+            def verify_listener(legacy, *, checkpoint, after_listen):
                 self.assertIs(checkpoint, workspace)
+                self.assertIsNone(after_listen)
                 self.assertEqual(_dispatch(legacy, {"operation": "probe"}, checkpoint),
                                  {"status": "checkpoint_ready", "checkpoint_id": "outer",
                                   "max_branches": 4})

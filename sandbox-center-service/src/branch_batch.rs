@@ -11,6 +11,8 @@ use sandproof_protocol::{
     lifecycle::{ContentDigest, IncarnationId, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
+mod close;
+use close::CheckpointClose;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BatchError {
@@ -48,6 +50,8 @@ pub(crate) struct BranchBatchRecord {
     state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_exit: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoint_closes: Vec<CheckpointClose>,
 }
 
 impl BranchBatchRecord {
@@ -81,6 +85,7 @@ impl BranchBatchRecord {
             plan,
             state: State::Pending {},
             parent_exit: None,
+            checkpoint_closes: Vec::new(),
         })
     }
 
@@ -272,6 +277,7 @@ impl BranchBatchRecord {
                 .parent_exit
                 .is_none_or(|source| *source.as_bytes() != [0; 32])
             && valid_ready_targets(&self.plan, &self.plan, self.request.count)
+            && self.closes_valid()
             && match &self.state {
                 State::Ready { branches } => branches.len() == self.plan.len(),
                 _ => true,
@@ -391,21 +397,23 @@ impl BranchBatchLedger {
     ) -> Result<Vec<u16>, BatchError> {
         let ports: Vec<_> = (0..self.limits.max_branches_per_vm)
             .map(|offset| self.limits.first_port + offset)
-            .filter(|port| {
-                !self.batches.iter().any(|batch| {
-                    &batch.identity.parent == parent
-                        && batch
-                            .plan
-                            .iter()
-                            .any(|target| target.port.get() == *port && batch.holds(target))
-                })
-            })
+            .filter(|port| !self.holds_port(parent, *port))
             .take(count)
             .collect();
         if ports.len() != count {
             return Err(BatchError::Capacity);
         }
         Ok(ports)
+    }
+
+    pub(crate) fn holds_port(&self, parent: &SessionId, port: u16) -> bool {
+        self.batches.iter().any(|batch| {
+            &batch.identity.parent == parent
+                && batch
+                    .plan
+                    .iter()
+                    .any(|target| target.port.get() == port && batch.holds(target))
+        })
     }
 
     pub(crate) fn start(
@@ -419,6 +427,9 @@ impl BranchBatchLedger {
             return original
                 .replay(&operation, &identity.parent, &request)?
                 .ok_or(BatchError::Conflict);
+        }
+        if self.has_close_key(&operation) {
+            return Err(BatchError::Conflict);
         }
         if self.parent_exited(&operation.owner, &identity.parent, identity.incarnation) {
             return Err(BatchError::Conflict);
@@ -466,9 +477,12 @@ impl BranchBatchLedger {
 
     /// Retired public windows are permanent rejection frontiers. Keep any
     /// unresolved work and current-window result independent of record age.
-    pub(crate) fn retire_closed(&mut self, is_closed: impl Fn(&OperationKey) -> bool) {
+    pub(crate) fn retire_closed(&mut self, now_ms: u64, is_closed: impl Fn(&OperationKey) -> bool) {
         self.batches.retain(|batch| {
-            batch.parent_exit.is_some() || batch.reserved() != 0 || !is_closed(&batch.operation)
+            batch.parent_exit.is_some()
+                || batch.reserved() != 0
+                || !is_closed(&batch.operation)
+                || batch.retains_close(now_ms, &is_closed)
         });
     }
 
@@ -612,6 +626,9 @@ fn valid_templates(templates: &[ResourceId]) -> bool {
 
 fn conflicts(a: &BranchBatchRecord, b: &BranchBatchRecord) -> bool {
     a.operation == b.operation
+        || b.has_close_key(&a.operation)
+        || a.close_keys()
+            .any(|key| key == b.operation || b.has_close_key(&key))
         || a.identity.batch == b.identity.batch
         || a.plan.iter().any(|left| {
             b.plan.iter().any(|right| {
@@ -924,5 +941,110 @@ mod tests {
         let reopened: BranchBatchLedger = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(reopened, ledger);
         assert!(reopened.blocks_parent_unload(&first.identity.parent));
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_close_tests {
+    use super::*;
+    use sandproof_protocol::checkpoint::{
+        Action, PROTOCOL_VERSION, Request, TargetExecution, TargetId, TargetPrecondition,
+    };
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn close_results_use_the_original_batch_bound_and_survive_its_old_window() {
+        let count = MAX_HOT_FANOUT_BRANCHES;
+        let limits = BranchBatchLimits {
+            max_batches: 1,
+            max_branches_per_vm: count,
+            first_port: BranchRelayPort::FIRST,
+        };
+        let mut ledger = BranchBatchLedger::new(limits, vec!["base".try_into().unwrap()]).unwrap();
+        let operation = OperationKey {
+            deployment: "d".repeat(128).as_str().try_into().unwrap(),
+            owner: "t".repeat(128).as_str().try_into().unwrap(),
+            window: (u64::MAX - 1).try_into().unwrap(),
+            sequence: u64::MAX.try_into().unwrap(),
+        };
+        let identity = BranchBatchIdentity {
+            parent: "s".repeat(128).as_str().try_into().unwrap(),
+            incarnation: u64::MAX.try_into().unwrap(),
+            checkpoint: "c".repeat(128).as_str().try_into().unwrap(),
+            batch: "b".repeat(128).as_str().try_into().unwrap(),
+        };
+        let request = PublicBranchBatchRequest {
+            window: operation.window,
+            sequence: operation.sequence,
+            expected_version: u64::MAX,
+            checkpoint: identity.checkpoint.clone(),
+            count: count.try_into().unwrap(),
+        };
+        let targets: Vec<_> = (0..count)
+            .map(|ordinal| BranchTarget {
+                sandbox: format!("branch-{ordinal:02}-{}", "x".repeat(118))
+                    .as_str()
+                    .try_into()
+                    .unwrap(),
+                port: (limits.first_port + ordinal).try_into().unwrap(),
+            })
+            .collect();
+        ledger
+            .start(
+                operation.clone(),
+                identity.clone(),
+                request,
+                targets.clone(),
+            )
+            .unwrap();
+        let batch = ledger.find_mut(&operation).unwrap();
+        batch.publish(&identity, &targets).unwrap();
+        for (ordinal, target) in targets.iter().enumerate() {
+            let key = OperationKey {
+                window: u64::MAX.try_into().unwrap(),
+                sequence: (u64::MAX - ordinal as u64).try_into().unwrap(),
+                ..operation.clone()
+            };
+            let expected = TargetPrecondition {
+                execution: TargetExecution {
+                    target: TargetId::Branch {
+                        branch: target.sandbox.clone(),
+                    },
+                    session: identity.parent.clone(),
+                    incarnation: identity.incarnation,
+                    generation: NonZeroU64::MAX,
+                },
+                version: u64::MAX,
+            };
+            batch
+                .close_checkpoint_branch(&key, &target.sandbox, &expected, u64::MAX)
+                .unwrap();
+            batch.confirm_release(&identity, &target.sandbox).unwrap();
+        }
+        assert!(ledger.is_valid());
+        assert!(serde_json::to_vec(&ledger).unwrap().len() <= ledger.required_bytes());
+        let key = OperationKey {
+            window: u64::MAX.try_into().unwrap(),
+            ..operation.clone()
+        };
+        let old = ledger.checkpoint_close_view(&key, u64::MAX - 1).unwrap();
+        ledger.retire_closed(u64::MAX - 1, |_| true);
+        assert_eq!(ledger.checkpoint_close_view(&key, u64::MAX - 1), Some(old));
+        let wrong = Request {
+            protocol_version: PROTOCOL_VERSION,
+            window: key.window,
+            sequence: key.sequence,
+            action: Action::Delete {
+                checkpoint: "checkpoint".try_into().unwrap(),
+            },
+        };
+        assert_eq!(
+            ledger.replay_checkpoint_close(&key, &wrong, u64::MAX - 1),
+            Err(sandproof_center_core::DecisionError::Conflict)
+        );
+        ledger.retire_closed(u64::MAX, |key| key.window == operation.window);
+        assert!(ledger.has_close_key(&key));
+        ledger.retire_closed(u64::MAX, |_| true);
+        assert!(!ledger.has_close_key(&key));
     }
 }

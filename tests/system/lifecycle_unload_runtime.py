@@ -16,6 +16,7 @@ _require_assertions()
 
 from contextlib import closing
 import copy
+import errno
 import fcntl
 import hashlib
 import json
@@ -298,16 +299,32 @@ def continued_capture_question(question,accepted,records,source):
     return copy.deepcopy(record)
 
 
-def original_process(source):
+def original_process(source, *, pidfd=None):
     if source['boot_id']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
         raise ValueError('foreign original source boot')
-    proc=Path('/proc')/str(source['pid'])
+    proc_stat=Path('/proc')/str(source['pid'])/'stat'
     try:
-        fields=(proc/'stat').read_text().rsplit(')',1)[1].split()
+        try:
+            raw=proc_stat.read_text()
+        except ProcessLookupError as error:
+            if error.errno!=errno.ESRCH:
+                raise
+            if pidfd is not None and pidfd_exited(pidfd):
+                return False
+            # Linux may return ESRCH after opening stat during real exit.
+            # Without a confirmed pidfd exit, re-read to establish absence or
+            # PID reuse. An unresolved second read error remains unknown.
+            raw=proc_stat.read_text()
     except FileNotFoundError:
+        if pidfd is not None and not pidfd_exited(pidfd):
+            raise ValueError('original stat is absent but its bound pidfd has not exited')
         return False
+    fields=raw.rsplit(')',1)[1].split()
     # A zombie still holds process identity/capacity; it is not a released PID.
-    return int(fields[19])==source['start_time_ticks']
+    same=int(fields[19])==source['start_time_ticks']
+    if not same and pidfd is not None and not pidfd_exited(pidfd):
+        raise ValueError('original PID changed but its bound pidfd has not exited')
+    return same
 
 
 def pidfd_exited(descriptor,timeout_ms=0):
@@ -364,8 +381,10 @@ def checked_file(path,limit,*,mode=None):
     return dict(bytes=before.st_size,sha256=list(digest),device=before.st_dev,inode=before.st_ino)
 
 
-def original_json(path,limit):
+def original_json(path,limit,*,expected_sha256=None):
     checked=checked_file(path,limit)
+    if expected_sha256 is not None and bytes(checked['sha256']).hex()!=expected_sha256:
+        raise ValueError('original JSON differs from independently approved fingerprint')
     raw=Path(path).read_bytes()
     if len(raw)!=checked['bytes'] or list(hashlib.sha256(raw).digest())!=checked['sha256']:
         raise ValueError('original JSON changed after file observation')
@@ -1683,7 +1702,7 @@ def retained_deployment_lease(args,quota):
     return HostLease(args.ci_state_root,identity)
 
 
-def prepare(args):
+def prepare(args, *, runtime_factory=UnloadRuntime):
     if os.geteuid()!=0:
         raise ValueError('approved isolated root host required')
     os.umask(0o077)
@@ -1734,7 +1753,7 @@ def prepare(args):
         write_once(private_path(quota['deployment_control'],directory=True)/'scenario-starting.json',
             dict(identity=lease.identity,boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                  pid=os.getpid(),start_time_ticks=process_start_ticks(os.getpid())))
-        runtime=UnloadRuntime(args,fixture,root,captures,quota,lease,lock)
+        runtime=runtime_factory(args,fixture,root,captures,quota,lease,lock)
         write_once(root/'lifecycle-unload-admission.json',dict(operator_pid=os.getpid(),
             operator_start_time_ticks=process_start_ticks(os.getpid()),identity=lease.identity,
             boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),

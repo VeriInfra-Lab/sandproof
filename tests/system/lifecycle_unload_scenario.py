@@ -658,27 +658,60 @@ class PublicUnloadScenario:
 
     def sdk(self):
         """Original no-create SDK constructor; does not renew the lifetime."""
+        sandbox, token = self._sdk_target(self.session)
+        if hasattr(self,'data_token') and token!=self.data_token:
+            self.previous_tokens.append(self.data_token)
+        self.data_token=token
+        return sandbox
+
+    def sdk_branch(self, branch):
+        """Connect to the published branch through the stock SDK."""
+        import importlib.metadata
+        from e2b import Sandbox
+
+        assert importlib.metadata.version('e2b') == '2.51.0'
+        assert branch.startswith('branch-') and all(
+            char.isascii() and (char.isalnum() or char in '-_.') for char in branch)
+        self.step('owner-sdk-branch-connect', 200)
+        sandbox = Sandbox.connect(branch, api_url=self.base_url, sandbox_url=self.base_url,
+                                  api_key=self.owner_key, domain='example.invalid', retries=0,
+                                  request_timeout=min(30, self.remaining()))
+        assert sandbox.sandbox_id == branch and sandbox._envd_access_token
+        return sandbox
+
+    def confirm_sdk_branch_closed(self, branch):
+        """A released branch must reject the same Connect path that opened it."""
+        from e2b.exceptions import SandboxNotFoundException
+
+        try:
+            self.sdk_branch(branch)
+        except SandboxNotFoundException:
+            self.step('owner-sdk-branch-closed', 404)
+            self.last_http_status = dict(expected=404, actual=404)
+            return
+        raise ValueError('closed branch still accepts stock SDK Connect')
+
+    def _sdk_target(self, ident):
         import importlib.metadata
         from e2b import Sandbox
         from e2b.connection_config import ConnectionConfig
         from packaging.version import Version
         assert importlib.metadata.version('e2b') == '2.51.0'
+        assert ident and all(char.isascii() and (char.isalnum() or char in '-_.') for char in ident)
         self.step('owner-sdk-detail', 200)
-        detail=self.read_json('GET','/sandboxes/'+self.session,key=self.owner_key)
-        assert detail['sandboxID']==self.session and detail['clientID']=='tenant-'+self.owner
+        detail=self.read_json('GET','/sandboxes/'+ident,key=self.owner_key)
+        assert detail['sandboxID']==ident and detail['clientID']=='tenant-'+self.owner
         assert detail['state']=='running'
         token=detail['envdAccessToken']
         assert type(token) is str and token
-        if hasattr(self,'data_token') and token!=self.data_token:
-            self.previous_tokens.append(self.data_token)
-        self.data_token=token
         connection=ConnectionConfig(api_url=self.base_url,sandbox_url=self.base_url,
             domain=detail['domain'],api_key=self.owner_key,retries=0,
             request_timeout=min(30,self.remaining()),
             extra_sandbox_headers={'X-Access-Token':token})
-        return Sandbox(sandbox_id=self.session,sandbox_domain=detail['domain'],
+        sandbox=Sandbox(sandbox_id=ident,sandbox_domain=detail['domain'],
             envd_version=Version(detail['envdVersion']),envd_access_token=token,
             connection_config=connection)
+        return sandbox,token
 
     def witness_command(self,sandbox,command):
         self.step('ram-witness-'+command)

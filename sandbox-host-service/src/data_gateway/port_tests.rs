@@ -530,3 +530,6 @@ async fn tracked_connection_preserves_pipes_control_and_drain_ownership() {
     drop((read, write, child, permit, exit));
     assert!(port.drain.drained());
 }
+
+#[path = "port_tests/observation_wait.rs"]
+mod observation_wait;

@@ -1,5 +1,5 @@
 use super::{PreparedRestore, RestoreGuestPlan, RestoreGuestTransport, VERSION};
-use sandproof_controller_service::JournalError;
+use sandproof_controller_service::{JournalError, application::RestoreSdkAssignment};
 use sandproof_node::branch_recovery::{RecoveryAction, RecoveryProgress};
 use sandproof_protocol::{checkpoint::TargetExecution, lifecycle::ContentDigest};
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,17 @@ struct SourceReply {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetirementPairReply {
+    version: u32,
+    plan: Value,
+    source: Value,
+    status: String,
+    process: Option<RestoreGuestProcess>,
+    prepared: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CoexistenceReply {
     version: u32,
     plan: Value,
@@ -93,6 +104,8 @@ pub struct RestoreQualifiedRoute {
     pub execution: TargetExecution,
     pub port: NonZeroU16,
     pub evidence: ContentDigest,
+    /// Verified authentication rejection of the old credential on this listener.
+    pub source_revoked: Option<ContentDigest>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +124,8 @@ struct RouteReply {
 struct ReadyListener {
     port: NonZeroU16,
     evidence: ContentDigest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revoked: Option<ContentDigest>,
 }
 
 impl RestoreGuestPlan {
@@ -141,6 +156,118 @@ impl RestoreGuestPlan {
             ("source_observed", Some(process), Some(_)) => Ok(Some(process)),
             ("unknown", None, None) => Ok(None),
             _ => Err(JournalError::InvalidHostEvidence),
+        }
+    }
+
+    /// Recover the exact C and B even after the original C was retired.
+    ///
+    /// # Errors
+    /// Rejects an unexpected guest plan, target or prepared candidate.
+    pub fn observe_retirement_pair(
+        &self,
+        prepared: ContentDigest,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<(RestoreGuestProcess, RestoreGuestProcess)>, JournalError> {
+        let source = self.source_target();
+        let request = serde_json::to_vec(&json!({
+            "operation": "checkpoint_restore_probe_retirement",
+            "version": VERSION, "plan": self.wire, "source": source,
+        }))?;
+        let reply: RetirementPairReply = serde_json::from_slice(&guest.exchange(&request)?)?;
+        if reply.version != VERSION || reply.plan != self.wire || reply.source != source {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        match (reply.status.as_str(), reply.process, reply.prepared) {
+            ("retirement_observed", Some(process), Some(raw)) => {
+                let candidate = self.prepared_fact(raw)?;
+                if candidate.prepared != prepared {
+                    return Err(JournalError::ConflictingReceipt);
+                }
+                let replacement =
+                    serde_json::from_value(candidate.guest_receipt["process"].clone())?;
+                Ok(Some((process, replacement)))
+            }
+            ("unknown", None, None) => Ok(None),
+            _ => Err(JournalError::InvalidHostEvidence),
+        }
+    }
+
+    /// Apply or observe whole C writer retirement on the protected production path.
+    ///
+    /// # Errors
+    /// Absence of a verified C writer retirement grants no release receipt.
+    pub fn retire_registered_source(
+        &self,
+        progress: &RecoveryProgress,
+        source: RestoreGuestProcess,
+        prepared: ContentDigest,
+        observe_only: bool,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<ContentDigest>, JournalError> {
+        if progress.next_action() != Some(RecoveryAction::RetireSource) {
+            return Err(JournalError::Conflict);
+        }
+        Ok(self
+            .drive_registered_effect(progress, source, Some(prepared), None, observe_only, guest)?
+            .filter(|value| value.effect == RestoreGuestEffect::SourceExited)
+            .map(|value| value.evidence))
+    }
+
+    /// Bind the original host-protected C SDK credential to its registered
+    /// guest execution. The guest must confirm real authentication and only
+    /// echo the non-secret identity.
+    ///
+    /// # Errors
+    /// An unknown or foreign reply grants no authority to close C.
+    pub fn bind_source_credential(
+        &self,
+        credential: &str,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<bool, JournalError> {
+        self.bind_registered_source_credential(credential, None, guest)
+    }
+
+    /// In addition to SDK authentication, bind the port of a derived source to
+    /// the original host branch selector.
+    ///
+    /// # Errors
+    /// A changed or unconfirmed branch listener grants no ingress authority.
+    pub fn bind_registered_source_credential(
+        &self,
+        credential: &str,
+        port: Option<sandproof_controller_service::application::branching::BranchRelayPort>,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<bool, JournalError> {
+        let runtime = json!({
+            "runtime_id": self.wire["runtime_id"], "generation": self.wire["generation"],
+        });
+        let target = self.source_target();
+        let mut request = json!({
+            "operation": "checkpoint_restore_bind_source_credential", "version": VERSION,
+            "runtime": runtime, "target": target, "access_token": credential,
+        });
+        if let Some(port) = port {
+            request["source_port"] = json!(port.get());
+        }
+        let request = serde_json::to_vec(&request)?;
+        // Parse failure may be caused by a foreign response; never include
+        // the protected payload in any returned diagnostic.
+        let raw = guest.exchange(&request)?;
+        let reply: Value =
+            serde_json::from_slice(&raw).map_err(|_| JournalError::InvalidHostEvidence)?;
+        let mut expected =
+            json!({"version": VERSION, "runtime": runtime, "target": target, "status": "bound"});
+        if let Some(port) = port {
+            expected["source_port"] = json!(port.get());
+        }
+        if reply == expected {
+            return Ok(true);
+        }
+        expected["status"] = json!("unknown");
+        if reply == expected {
+            Ok(false)
+        } else {
+            Err(JournalError::InvalidHostEvidence)
         }
     }
 
@@ -220,12 +347,43 @@ impl RestoreGuestPlan {
         }
         match (reply.status.as_str(), reply.listener) {
             ("ready", Some(listener)) if *listener.evidence.as_bytes() != [0; 32] => {
-                let facts =
-                    serde_json::to_vec(&(&self.reader, &self.wire, target, process, &listener))?;
+                let selected = progress.next_action() == Some(RecoveryAction::PublishCandidate);
+                let source_revoked = match listener.source_revoked {
+                    Some(proof) if selected && *proof.as_bytes() != [0; 32] => {
+                        Some(ContentDigest::from_sha256(
+                            Sha256::digest(serde_json::to_vec(&(
+                                &self.reader,
+                                &self.wire,
+                                &target,
+                                process,
+                                listener.port,
+                                listener.evidence,
+                                proof,
+                            ))?)
+                            .into(),
+                        ))
+                    }
+                    None if !selected => None,
+                    // Older guests cannot authorize the selected SDK route.
+                    None => return Ok(None),
+                    Some(_) => return Err(JournalError::InvalidHostEvidence),
+                };
+                let listener_facts = ReadyListener {
+                    source_revoked: None,
+                    ..listener
+                };
+                let facts = serde_json::to_vec(&(
+                    &self.reader,
+                    &self.wire,
+                    target,
+                    process,
+                    &listener_facts,
+                ))?;
                 Ok(Some(RestoreQualifiedRoute {
                     execution: execution.clone(),
-                    port: listener.port,
+                    port: listener_facts.port,
                     evidence: ContentDigest::from_sha256(Sha256::digest(facts).into()),
+                    source_revoked,
                 }))
             }
             ("unknown", None) => Ok(None),
@@ -245,6 +403,7 @@ impl RestoreGuestPlan {
         progress: &RecoveryProgress,
         source: RestoreGuestProcess,
         prepared: Option<ContentDigest>,
+        assignment: Option<&RestoreSdkAssignment>,
         observe_only: bool,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<Option<RestoreGuestObservation>, JournalError> {
@@ -252,7 +411,10 @@ impl RestoreGuestPlan {
             return Err(JournalError::Conflict);
         }
         let mut fact = None;
-        if progress.next_action() == Some(RecoveryAction::ActivateCandidate) && !observe_only {
+        if progress.next_action() == Some(RecoveryAction::ActivateCandidate)
+            && !observe_only
+            && assignment.is_some()
+        {
             let request = self.request("checkpoint_observe")?;
             fact = self.prepared(&guest.exchange(&request)?)?;
             if let Some(ref fact) = fact
@@ -267,7 +429,7 @@ impl RestoreGuestPlan {
         self.drive(
             progress,
             source,
-            fact.as_ref(),
+            fact.as_ref().map(|fact| (fact, assignment)),
             prepared,
             observe_only,
             guest,
@@ -291,7 +453,7 @@ impl RestoreGuestPlan {
         self.drive(
             progress,
             source_process,
-            prepared,
+            prepared.map(|fact| (fact, None)),
             prepared.map(|fact| fact.prepared),
             observe_only,
             guest,
@@ -302,7 +464,7 @@ impl RestoreGuestPlan {
         &self,
         progress: &RecoveryProgress,
         source_process: RestoreGuestProcess,
-        prepared: Option<&PreparedRestore>,
+        prepared: Option<(&PreparedRestore, Option<&RestoreSdkAssignment>)>,
         prepared_digest: Option<ContentDigest>,
         observe_only: bool,
         guest: &mut impl RestoreGuestTransport,
@@ -317,15 +479,23 @@ impl RestoreGuestPlan {
             Some(RecoveryAction::ActivateCandidate) => {
                 ("checkpoint_activate_candidate", "candidate_active")
             }
-            Some(RecoveryAction::RetireSource) => ("checkpoint_retire_source", "source_exited"),
+            Some(RecoveryAction::RetireSource) => (
+                "checkpoint_restore_retire_registered_source",
+                "source_exited",
+            ),
             _ => return Err(JournalError::Conflict),
         };
         if self.recovery != *progress.plan() {
             return Err(JournalError::Conflict);
         }
         let source = self.source_target();
+        let operation = match (observe_only, expected) {
+            (true, "source_exited") => "checkpoint_restore_observe_retired_source",
+            (true, _) => "checkpoint_restore_observe",
+            (false, _) => operation,
+        };
         let mut request = json!({
-            "operation": if observe_only { "checkpoint_restore_observe" } else { operation },
+            "operation": operation,
             "version": VERSION, "plan": self.wire, "source": source, "process": source_process,
         });
         let replacement = matches!(expected, "candidate_active" | "source_exited");
@@ -333,10 +503,17 @@ impl RestoreGuestPlan {
             return Err(JournalError::InvalidHostEvidence);
         }
         if !observe_only && expected == "candidate_active" {
-            let fact = prepared
-                .filter(|fact| fact.execution == self.candidate && fact.guest_plan == self.wire)
+            let (fact, assignment) = prepared
+                .filter(|(fact, _)| {
+                    fact.execution == self.candidate && fact.guest_plan == self.wire
+                })
                 .ok_or(JournalError::InvalidHostEvidence)?;
             request["prepared"] = fact.guest_receipt.clone();
+            if let Some(assignment) = assignment {
+                request["route"] = json!({
+                    "port": assignment.port().get(), "access_token": assignment.credential(),
+                });
+            }
         }
 
         let raw = guest.exchange(&serde_json::to_vec(&request)?)?;
@@ -361,22 +538,7 @@ impl RestoreGuestPlan {
             };
         }
         let fact = reply.receipt.ok_or(JournalError::InvalidHostEvidence)?;
-        let candidate = if replacement {
-            let original = fact
-                .prepared
-                .clone()
-                .ok_or(JournalError::InvalidHostEvidence)?;
-            let original = self.prepared_fact(original)?;
-            let process = serde_json::from_value(original.guest_receipt["process"].clone())?;
-            if Some(original.prepared) != prepared_digest || fact.candidate != Some(process) {
-                return Err(JournalError::ConflictingReceipt);
-            }
-            Some(process)
-        } else if fact.prepared.is_none() && fact.candidate.is_none() {
-            None
-        } else {
-            return Err(JournalError::InvalidHostEvidence);
-        };
+        let candidate = self.effect_candidate(&fact, replacement, prepared_digest)?;
         let effect = match expected {
             "source_frozen" if fact.candidate.is_none() => RestoreGuestEffect::SourceFrozen,
             "source_continuing" if fact.candidate.is_none() => RestoreGuestEffect::SourceContinuing,
@@ -398,5 +560,29 @@ impl RestoreGuestPlan {
             effect,
             evidence: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
         }))
+    }
+
+    fn effect_candidate(
+        &self,
+        fact: &EffectReceipt,
+        replacement: bool,
+        prepared_digest: Option<ContentDigest>,
+    ) -> Result<Option<RestoreGuestProcess>, JournalError> {
+        if replacement {
+            let original = fact
+                .prepared
+                .clone()
+                .ok_or(JournalError::InvalidHostEvidence)?;
+            let original = self.prepared_fact(original)?;
+            let process = serde_json::from_value(original.guest_receipt["process"].clone())?;
+            if Some(original.prepared) != prepared_digest || fact.candidate != Some(process) {
+                return Err(JournalError::ConflictingReceipt);
+            }
+            Ok(Some(process))
+        } else if fact.prepared.is_none() && fact.candidate.is_none() {
+            Ok(None)
+        } else {
+            Err(JournalError::InvalidHostEvidence)
+        }
     }
 }

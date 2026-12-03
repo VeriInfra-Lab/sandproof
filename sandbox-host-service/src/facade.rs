@@ -157,3 +157,39 @@ impl<H: ControllerHost + Send + 'static> ValidationReceiver for HostFacade<H> {
         self.lifecycle.validation_evidence(request, context).await
     }
 }
+
+#[cfg(unix)]
+pub type RestoreCarrierCheck<H> =
+    fn(
+        &H,
+        &sandproof_controller_service::application::HostBranchParent,
+        &sandproof_controller_service::capture::SourceProcessIdentity,
+    ) -> Result<(), sandproof_controller_service::application::ApplicationError>;
+
+#[cfg(unix)]
+impl<H: ControllerHost + Send + 'static> HostFacade<H> {
+    /// Relay one already authenticated replacement route using the original host budgets.
+    pub async fn receive_restored_data(
+        &self,
+        root: std::path::PathBuf,
+        identity: LifecycleAccessIdentity,
+        route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        context: AuthenticatedCenterContext,
+        request: Request<Body>,
+        verify: RestoreCarrierCheck<H>,
+    ) -> Response<Body> {
+        data_gateway::handle_internal_restored(
+            Arc::clone(&self.application),
+            Arc::clone(&self.gateway),
+            data_gateway::RestoredRequest {
+                root,
+                identity,
+                route,
+                context,
+            },
+            request,
+            verify,
+        )
+        .await
+    }
+}

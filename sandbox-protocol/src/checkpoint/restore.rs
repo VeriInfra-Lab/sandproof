@@ -6,6 +6,7 @@ use crate::{
     lifecycle::{ContentDigest, LifecycleAccessIdentity, OperationKey},
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +14,8 @@ pub struct RestoreDispatch {
     pub operation: OperationKey,
     pub request: Request,
     pub carrier: LifecycleAccessIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<RestoreRouteIdentity>,
     pub candidate: TargetExecution,
     pub template_revision: ResourceId,
     pub manifest: ContentDigest,
@@ -40,6 +43,13 @@ impl RestoreDispatch {
             && self.operation != self.carrier.operation
             && source.session == self.carrier.session
             && source.incarnation == self.carrier.incarnation
+            && match self.source_route.as_ref() {
+                Some(route) => route.matches_branch_source(source, &self.operation),
+                None => {
+                    !matches!(source.target, TargetId::Branch { .. })
+                        || source.generation.get() == 1
+                }
+            }
             && self.candidate.session == source.session
             && self.candidate.incarnation == source.incarnation
             && self.candidate.target == source.target
@@ -78,4 +88,75 @@ pub enum RestorePreparationStatus {
     CleaningUp {
         evidence: ContentDigest,
     },
+}
+
+/// Original selected recovery and its single protected listener assignment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreActivationPermit {
+    pub dispatch: RestoreDispatch,
+    pub prepared: ContentDigest,
+    pub port: NonZeroU16,
+}
+
+impl RestoreActivationPermit {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.dispatch.valid() && *self.prepared.as_bytes() != [0; 32]
+    }
+}
+
+/// Once the original host verifies all effects, this receipt may select the SDK route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreActivationReceipt {
+    pub permit: RestoreActivationPermit,
+    pub activated: ContentDigest,
+    pub listener: ContentDigest,
+    pub source_revoked: ContentDigest,
+}
+
+impl RestoreActivationReceipt {
+    #[must_use]
+    pub fn matches(&self, permit: &RestoreActivationPermit) -> bool {
+        self.permit == *permit
+            && [self.activated, self.listener, self.source_revoked]
+                .iter()
+                .all(|value| *value.as_bytes() != [0; 32])
+    }
+}
+
+/// Protected SDK route identity. The host resolves the credential in its original ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRouteIdentity {
+    pub operation: OperationKey,
+    pub execution: TargetExecution,
+    pub port: NonZeroU16,
+    pub listener: ContentDigest,
+}
+
+impl RestoreRouteIdentity {
+    /// Match the earlier selected listener to a new operation on this exact branch.
+    #[must_use]
+    pub fn matches_branch_source(&self, source: &TargetExecution, next: &OperationKey) -> bool {
+        matches!(source.target, TargetId::Branch { .. })
+            && source.generation.get() > 1
+            && self.execution == *source
+            && self.operation != *next
+            && self.operation.owner == next.owner
+            && self.operation.deployment == next.deployment
+            && *self.listener.as_bytes() != [0; 32]
+    }
+
+    #[must_use]
+    pub fn matches_parent(&self, parent: &LifecycleAccessIdentity) -> bool {
+        self.operation.owner == parent.operation.owner
+            && self.operation.deployment == parent.operation.deployment
+            && self.operation != parent.operation
+            && self.execution.session == parent.session
+            && self.execution.incarnation == parent.incarnation
+            && *self.listener.as_bytes() != [0; 32]
+            && !matches!(&self.execution.target, TargetId::Original { session } if *session != parent.session)
+    }
 }

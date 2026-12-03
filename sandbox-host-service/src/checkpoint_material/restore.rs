@@ -4,20 +4,19 @@
 //! observations must enter the host's original durable restore record before
 //! being reported as committed host evidence to the center.
 
-use super::{
-    ApplicationError, ControllerHost, HostLifecycle, import_guest_request, verify_guest_import,
+use super::{import_guest_request, verify_guest_import};
+use sandproof_controller_service::{
+    CheckpointMaterialWork, CheckpointReadMaterial, HostCheckpointMaterialPlan, JournalError,
 };
-use sandproof_controller_service::{CheckpointMaterialWork, CheckpointReadMaterial, JournalError};
 use sandproof_node::branch_recovery::{RecoveryAction, RecoveryPlan, RecoveryProgress};
 use sandproof_protocol::{
     ResourceId,
     checkpoint::{TargetExecution, TargetId},
-    lifecycle::{AuthenticatedCenterContext, ContentDigest},
+    lifecycle::ContentDigest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{fmt::Write as _, num::NonZeroU64, path::PathBuf};
+use std::{fmt::Write as _, num::NonZeroU64, ops::ControlFlow};
 
 mod effects;
 mod system;
@@ -27,6 +26,7 @@ pub use effects::{
 pub use system::RegisteredRestorePlan;
 
 const VERSION: u32 = 1;
+const WHOLE_ROOT_SCOPE: &str = "training-whole-root-v1";
 
 /// Original host allocations for the selected private listener and candidate.
 /// The VM listener generation and the logical target generation are separate.
@@ -45,6 +45,8 @@ pub struct RestoreGuestPlan {
     reader: CheckpointMaterialWork,
     candidate: TargetExecution,
     wire: Value,
+    material_budget: NonZeroU64,
+    root: &'static str,
 }
 
 impl RestoreGuestPlan {
@@ -99,7 +101,41 @@ impl RestoreGuestPlan {
             reader,
             candidate,
             wire,
+            material_budget: guest.material_budget,
+            root: if guest.scope.as_str() == WHOLE_ROOT_SCOPE {
+                "/"
+            } else {
+                "/work"
+            },
         })
+    }
+
+    /// Check original material against the protected destination before C is fenced.
+    ///
+    /// # Errors
+    /// A foreign registered scope, revision, template, tool or exceeded byte budget.
+    pub fn check_admission_material(
+        &self,
+        material: &HostCheckpointMaterialPlan,
+        revision: &ResourceId,
+        template: ContentDigest,
+        tool: ContentDigest,
+    ) -> Result<(), JournalError> {
+        if self.wire["scope"] != material.scope.as_str()
+            || &material.template_revision != revision
+            || material.template != template
+            || material.tool != tool
+        {
+            return Err(JournalError::Conflict);
+        }
+        let total = material
+            .files
+            .iter()
+            .try_fold(0_u64, |total, file| total.checked_add(file.bytes.get()));
+        if total.is_none_or(|total| total > self.material_budget.get()) {
+            return Err(JournalError::CaptureMaterialQuotaExceeded);
+        }
+        Ok(())
     }
 
     fn require(
@@ -128,42 +164,61 @@ impl RestoreGuestPlan {
     }
 
     fn prepared(&self, response: &[u8]) -> Result<Option<PreparedRestore>, JournalError> {
+        match self.preparation_observation(response)? {
+            ControlFlow::Continue(prepared) => Ok(prepared),
+            ControlFlow::Break(_) => Ok(None),
+        }
+    }
+
+    fn preparation_observation(
+        &self,
+        response: &[u8],
+    ) -> Result<ControlFlow<ContentDigest, Option<PreparedRestore>>, JournalError> {
         let reply = self.reply(response)?;
         match reply.status {
             GuestStatus::Prepared => self
                 .prepared_fact(reply.receipt.ok_or(JournalError::InvalidHostEvidence)?)
-                .map(Some),
-            GuestStatus::Unknown | GuestStatus::Unavailable if reply.receipt.is_none() => Ok(None),
+                .map(|value| ControlFlow::Continue(Some(value))),
+            GuestStatus::Unavailable if reply.receipt.is_none() => {
+                use sha2::{Digest, Sha256};
+                let original = serde_json::to_vec(&("restore_prepare_unavailable", &self.wire))?;
+                Ok(ControlFlow::Break(ContentDigest::from_sha256(
+                    Sha256::digest(original).into(),
+                )))
+            }
+            GuestStatus::Unknown if reply.receipt.is_none() => Ok(ControlFlow::Continue(None)),
             _ => Err(JournalError::InvalidHostEvidence),
         }
     }
 
     fn prepared_fact(&self, original: Value) -> Result<PreparedRestore, JournalError> {
         let receipt: GuestPrepared = serde_json::from_value(original.clone())?;
-        if receipt.workspace != "/work" || self.wire["material_sha256"] != receipt.material_sha256 {
+        if receipt.workspace != self.root || self.wire["material_sha256"] != receipt.material_sha256
+        {
             return Err(JournalError::InvalidHostEvidence);
         }
-        let bytes = serde_json::to_vec(&(&self.reader, &self.candidate, &self.wire, &original))?;
+        let prepared = sandproof_internal::checkpoint_preparation::prepared_guest_reply_digest(
+            &self.wire, &original,
+        )?;
         Ok(PreparedRestore {
             execution: self.candidate.clone(),
-            prepared: ContentDigest::from_sha256(Sha256::digest(bytes).into()),
+            prepared,
             guest_plan: self.wire.clone(),
             guest_receipt: original,
         })
     }
 
-    fn prepare_from_materials(
+    fn import_materials(
         &self,
         materials: &mut [CheckpointReadMaterial],
         guest: &mut impl RestoreGuestTransport,
-    ) -> Result<Option<PreparedRestore>, JournalError> {
+    ) -> Result<(), JournalError> {
         let [material] = materials else {
             return Err(JournalError::UnsupportedInput);
         };
         let request = import_guest_request(material, &self.wire)?;
         let response = guest.import(&request, material)?;
-        verify_guest_import(&response, &self.wire)?;
-        self.prepared(&guest.exchange(&self.request("checkpoint_prepare")?)?)
+        verify_guest_import(&response, &self.wire)
     }
 
     /// Re-observe an original candidate without reopening the material reader,
@@ -189,8 +244,26 @@ impl RestoreGuestPlan {
         progress: &RecoveryProgress,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<bool, JournalError> {
+        self.discard_registered(progress, false, guest)
+    }
+
+    /// Apply the original discard or observe it without guest cleanup effects.
+    ///
+    /// # Errors
+    /// Refuses a changed plan or an inconclusive transport.
+    pub fn discard_registered(
+        &self,
+        progress: &RecoveryProgress,
+        observe_only: bool,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<bool, JournalError> {
         self.require(progress, RecoveryAction::DiscardCandidate)?;
-        let response = guest.exchange(&self.request("checkpoint_discard")?)?;
+        let operation = if observe_only {
+            "checkpoint_restore_observe_discarded"
+        } else {
+            "checkpoint_discard"
+        };
+        let response = guest.exchange(&self.request(operation)?)?;
         let reply = self.reply(&response)?;
         match (reply.status, reply.receipt) {
             (GuestStatus::Discarded, None) => Ok(true),
@@ -270,10 +343,9 @@ impl RestoreGuestTransport for &sandproof_node::NativeBranchControl {
         material: &mut CheckpointReadMaterial,
     ) -> Result<Vec<u8>, JournalError> {
         let mut stream = self
-            .open_checkpoint_material(request, std::time::Duration::from_secs(60))
+            .open_checkpoint_material(request, std::time::Duration::from_mins(1))
             .map_err(|_| JournalError::UnresolvedAction)?;
-        material.write_import_payload(&mut stream)?;
-        stream.finish_upload()?;
+        super::write_guest_import(material, &mut stream)?;
         Ok(stream.reply()?)
     }
 
@@ -288,31 +360,5 @@ impl RestoreGuestTransport for &sandproof_node::NativeBranchControl {
             Ok(BranchProviderReply::Guest(bytes)) => Ok(bytes),
             _ => Err(JournalError::UnresolvedAction),
         }
-    }
-}
-
-impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
-    /// Import the unchanged adopted manifest under the real durable reader and
-    /// then prepare the same private B. Call after the original host has
-    /// persisted its preparation claim. Unknown preparation is re-observed
-    /// against that original plan. The reader is retained for explicit release.
-    ///
-    /// # Errors
-    /// Refuses work outside the preparation stage, ambiguous or changed
-    /// evidence, and material graphs the original importer cannot support.
-    pub async fn prepare_restore_candidate(
-        &self,
-        context: AuthenticatedCenterContext,
-        root: PathBuf,
-        progress: &RecoveryProgress,
-        plan: RestoreGuestPlan,
-        mut guest: impl RestoreGuestTransport + Send + 'static,
-    ) -> Result<Option<PreparedRestore>, ApplicationError> {
-        plan.require(progress, RecoveryAction::PrepareCandidate)
-            .map_err(|_| ApplicationError::Conflict)?;
-        self.with_checkpoint_reader(context, root, plan.reader.clone(), move |materials| {
-            plan.prepare_from_materials(materials, &mut guest)
-        })
-        .await
     }
 }

@@ -33,8 +33,8 @@ def envelope(profile):
     return sum(item["bytes"] for item in parts), inodes
 
 
-def envelope_breakdown(profile):
-    """Validate the original profile and explain every byte in its envelope."""
+def _envelope_components(profile):
+    """Validate the allocation components and count their inode peaks."""
     if (type(profile) is not dict or set(profile) != PROFILE_FIELDS or type(profile["version"]) is not int or profile["version"] != 1
             or type(profile["pools"]) is not list or not 1 <= len(profile["pools"]) <= 2):
         raise ValueError("invalid fixed physical profile")
@@ -132,6 +132,18 @@ def envelope_breakdown(profile):
         if path == Path("/") or any(path == other or path in other.parents or other in path.parents for other in paths):
             raise ValueError("physical allocation roots overlap")
         paths.append(path)
+    return parts, inodes
+
+
+def minimum_inode_provision(profile):
+    """Count all declared components while preserving the pre-existing floor."""
+    _, inodes = _envelope_components(profile)
+    return max(positive(profile["filesystem_overhead_inodes"]), inodes)
+
+
+def envelope_breakdown(profile):
+    """Validate the original profile and explain every byte in its envelope."""
+    parts, inodes = _envelope_components(profile)
     peak = sum(item["bytes"] for item in parts)
     if peak + _new_work_headroom(profile) > MAXIMUM or 2 * positive(profile["filesystem_overhead_inodes"]) > MAXIMUM or profile["filesystem_overhead_inodes"] < inodes:
         raise ValueError("physical envelope overflow or insufficient inode provision")

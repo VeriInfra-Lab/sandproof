@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from threading import Lock
 
+from .checkpoint import CaptureFailure
 from .control import private_directory, sync_directory
 from .linux import OVERLAY_PATH, _decode
 
@@ -180,6 +181,10 @@ class CheckpointMaterials:
         if needed > self.max_bytes - consumed:
             raise ValueError("material staging capacity unavailable")
 
+    def require_capacity(self, plan, roots):
+        with self.lock:
+            self._check_budget(plan, tuple(self.volume_sizes(plan, roots)))
+
     @contextmanager
     def _stage(self, plan, lengths):
         with self.lock:
@@ -226,11 +231,20 @@ class CheckpointMaterials:
         with self._stage(plan, lengths) as stage:
             for index, (root, length) in enumerate(zip(roots, lengths, strict=True)):
                 volume = stage / (_label(index) + ".ext4")
-                self.encode(root, volume, length)
-                with _open_regular(volume) as stream:
-                    os.fchmod(stream.fileno(), 0o400)
-                    digest = _hash_stream(stream, length)
-                    os.fsync(stream.fileno())
+                try:
+                    self.encode(root, volume, length)
+                except OSError as error:
+                    if index == 0 and isinstance(error.__cause__, subprocess.SubprocessError):
+                        raise CaptureFailure("seal-process-material", error, tool="process-mke2fs") from error
+                    raise
+                try:
+                    with _open_regular(volume) as stream:
+                        os.fchmod(stream.fileno(), 0o400)
+                        digest = _hash_stream(stream, length)
+                        os.fsync(stream.fileno())
+                except OSError as error:
+                    phase = "sync-process-material" if index == 0 else "sync-root-material"
+                    raise CaptureFailure(phase, error) from error
                 records.append(_record(index, length, digest))
             self._seal(stage, plan, records)
         return records
@@ -294,6 +308,20 @@ class CheckpointMaterials:
     def retire_import(self, plan):
         if plan.kind != "prepare":
             raise ValueError("only a private candidate's import can be retired here")
+        self._retire(plan)
+
+    def import_absent(self, plan):
+        if plan.kind != "prepare":
+            raise ValueError("only a private candidate import can be checked")
+        return all(not (self.root / name).exists() and not (self.root / name).is_symlink()
+                   for name in (plan.operation_id, ".retire-" + plan.operation_id))
+
+    def retire_capture(self, plan):
+        if plan.kind != "capture":
+            raise ValueError("only an adopted capture can be retired here")
+        self._retire(plan)
+
+    def _retire(self, plan):
         with self.lock:
             slot = self.root / plan.operation_id
             if slot.exists():
@@ -374,6 +402,10 @@ class MaterialMounts:
             _mount_occupancy(slot / _label(index), volume, length, mountinfo, Path("/sys/dev/block"))
             for index, (volume, length) in enumerate(zip(imported.volumes, imported.sizes, strict=True))
         )
+
+    def absent(self, plan):
+        slot = self.directory / plan.operation_id
+        return not slot.exists() and not slot.is_symlink()
 
     def retire(self, plan):
         slot = self.directory / plan.operation_id

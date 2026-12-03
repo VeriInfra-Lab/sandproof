@@ -1,26 +1,83 @@
+from contextlib import nullcontext
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
+import stat
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan
-from tools.hot_fanout import checkpoint_linux as linux
+from tools.hot_fanout import checkpoint_candidate, checkpoint_linux as linux
 from tools.hot_fanout.checkpoint_material import CheckpointMaterials, _mount_occupancy, write_ext4_volume
-from tools.hot_fanout.service import _read_frame, _reply, _write_frame
+from tools.hot_fanout.service import _read_frame, _reply, _write_frame, import_trailer
 from tools.tests.test_checkpoint_guest import SAMPLES
 
 OP = {"deployment": "demo", "owner": "owner", "window": 1, "sequence": 2}
 SOURCE = {"incarnation": 3, "session": "training", "target": {"kind": "root"},
           "generation": 3, "capture": 5, "writer": "capture-worker"}
 BLOBS = (b"CRIU image", b"frozen upper", b"initial lower")
+
+
+class CandidateRootModeTests(unittest.TestCase):
+    def test_capture_criu_diagnostic_is_sanitized_and_uses_private_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory)
+            log = logs / "dump.log"
+            log.write_bytes(b"(00.005) Error (criu/mount.c:58): Cannot open /private/token: Permission denied\n")
+            fact = linux._capture_criu_detail(logs)
+            self.assertEqual((fact["source"], fact["line"], fact["code"]), ("mount.c", 58, "permission"))
+            self.assertNotIn("/private/token", json.dumps(fact))
+            log.rename(logs / "original")
+            log.symlink_to(logs / "original")
+            self.assertIsNone(linux._capture_criu_detail(logs))
+
+    def test_upper_root_uses_leftmost_layer_mode_despite_restrictive_umask(self):
+        for expected, covered in ((0o755, 0o700), (0o700, 0o755), (0o7755, 0o755)):
+            with self.subTest(expected=oct(expected)), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch).resolve()
+                cgroups = root / "cgroups"
+                cgroups.mkdir()
+                (cgroups / "cgroup.controllers").touch()
+                top, bottom = root / "top", root / "bottom"
+                for layer, mode in ((top, expected), (bottom, covered)):
+                    layer.mkdir()
+                    layer.chmod(mode)
+                scope = checkpoint_candidate.CandidateScopes(root / "candidates", cgroups)
+                plan = SimpleNamespace(candidate_id="branch-mode", scope="training-workspace")
+                candidate = SimpleNamespace(init=object())
+                slot = scope.directory / plan.candidate_id
+                observed = {}
+
+                def inspect_mount(_libc, source, target, kind, *, options):
+                    self.assertEqual((source, target, kind), ("overlay", slot / "root", "overlay"))
+                    self.assertIn(f"lowerdir={top}:{bottom},", options)
+                    for path in (slot, slot / "root", slot / "upper", slot / "work"):
+                        observed[path.name] = stat.S_IMODE(path.stat().st_mode)
+
+                previous = os.umask(0o777)
+                try:
+                    with (patch.object(checkpoint_candidate, "_mount", side_effect=inspect_mount),
+                          patch.object(checkpoint_candidate, "_spawn_member"),
+                          patch.object(checkpoint_candidate, "_workspace_matches", return_value=True),
+                          patch.object(scope, "lookup", return_value=candidate)):
+                        self.assertIs(scope.start(plan, SimpleNamespace(lowers=(top, bottom))), candidate)
+                finally:
+                    os.umask(previous)
+                self.assertEqual(observed, {"branch-mode": 0o700, "root": 0o700,
+                                            "upper": expected, "work": 0o700})
+                self.assertEqual(stat.S_IMODE(top.stat().st_mode), expected)
+                self.assertEqual(stat.S_IMODE(bottom.stat().st_mode), covered)
 
 
 class MaterialTests(unittest.TestCase):
@@ -65,6 +122,123 @@ class MaterialTests(unittest.TestCase):
         self.materials.retire_import(self.prepare)
         self.materials.retire_import(self.prepare)
         self.assertFalse(imported.process.exists())
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
+    def test_adoption_releases_guest_volumes_and_preserves_old_capture_replay(self):
+        store = CheckpointMaterials(self.root / "repeat", max_bytes=12,
+                                    volume_sizes=lambda _, roots: [4] * len(roots),
+                                    encode=lambda blob, output, _: output.write_bytes(blob))
+        paths = self.root / "captures"
+
+        class Backend(linux.LinuxCheckpoint):
+            def execute(self, plan):
+                slot = paths / plan.operation_id
+                slot.mkdir()
+                (slot / "criu.scratch").write_bytes(b"temporary log")
+                return linux._write_receipt(slot, {
+                    "files": store.capture(plan, (b"CRIU", b"work")),
+                    "process": asdict(linux.Process.read(os.getpid())), "source_observation": {},
+                })
+
+        backend = Backend(paths, capability=lambda: True, capture_boundary=None, materials=store,
+                          material_mounts=object(), candidate_scope=None, candidate_lookup=None,
+                          candidate_retire=None, capture_source=lambda _: SimpleNamespace(merged=self.root))
+        journal = self.root / "journal"
+        first = SAMPLES[1]["request"]
+        second = {**first, "plan": dict(first["plan"], operation_id="save-next", checkpoint_id="save-next")}
+        third = {**first, "plan": dict(first["plan"], operation_id="save-third", checkpoint_id="save-third")}
+
+        def retire(request, receipt, digest):
+            return {**request, "operation": "checkpoint_capture_retire",
+                    "adoption": {"manifest_sha256": digest, "files": receipt["receipt"]["files"]}}
+
+        with CheckpointGuest(journal, "vm-c", 9, backend, max_plans=2) as owner:
+            original = owner.dispatch(first)
+            self.assertEqual(owner.dispatch(second)["status"], "unavailable")
+            self.assertFalse((paths / "save-next").exists())
+            adoption = retire(first, original, "b" * 64)
+            wrong = {**adoption, "adoption": dict(adoption["adoption"], files=self.records)}
+            with self.assertRaises(ValueError):
+                owner.dispatch(wrong)
+            self.assertTrue((store.root / self.capture.operation_id).exists())
+            cleanup = backend.retire_capture
+
+            def lose_reply(plan):
+                cleanup(plan)
+                raise OSError("interruption after guest reclamation")
+
+            with patch.object(backend, "retire_capture", side_effect=lose_reply):
+                self.assertEqual(owner.dispatch(adoption)["status"], "unknown")
+            self.assertEqual(owner.dispatch({**first, "operation": "checkpoint_observe"}), original)
+            self.assertFalse((store.root / self.capture.operation_id).exists())
+            self.assertFalse((paths / self.capture.operation_id).exists())
+        with CheckpointGuest(journal, "vm-c", 9, backend, max_plans=2) as owner:
+            self.assertEqual(owner.dispatch(adoption)["status"], "retired")
+            self.assertEqual(owner.dispatch(adoption)["status"], "retired")
+            self.assertEqual(owner.dispatch(first), original)
+            with self.assertRaises(ValueError), owner.export_materials(self.capture):
+                self.fail("retired capture cannot export")
+            with self.assertRaises(ValueError):
+                owner.dispatch(retire(first, original, "c" * 64))
+            latest = owner.dispatch(second)
+            self.assertEqual(latest["status"], "captured")
+            self.assertEqual(owner.dispatch(retire(second, latest, "d" * 64))["status"], "retired")
+            with self.assertRaises(ValueError):
+                owner.dispatch(third)
+            self.assertEqual(list(store.root.iterdir()), [])
+            self.assertEqual(list(paths.iterdir()), [])
+
+    def test_tool_group_exit_controls_bounded_scratch_reclamation(self):
+        backend = linux.LinuxCheckpoint(
+            self.root / "scratch-capture", capability=lambda: True, capture_boundary=None,
+            materials=None, material_mounts=None, candidate_scope=None, candidate_lookup=None,
+            candidate_retire=None, capture_scratch=(1024**2, 32))
+        tool = Mock(pid=22)
+        with (patch.object(linux.subprocess, "Popen", return_value=tool),
+              patch.object(linux.os, "killpg") as signal_group,
+              patch.object(linux, "_mount") as mount,
+              patch.object(linux.ctypes, "CDLL") as libc):
+            libc.return_value.umount2.return_value = 0
+            tool.wait.side_effect = [subprocess.TimeoutExpired("criu", 30), 0]
+            signal_group.side_effect = [None, ProcessLookupError()]
+            with self.assertRaisesRegex(OSError, "timed out"), backend._capture_scratch() as scratch:
+                linux._run_tool(["criu"])
+            self.assertFalse(scratch.exists())
+            self.assertIn("size=1048576,nr_inodes=32", mount.call_args.kwargs["options"])
+            libc.return_value.umount2.assert_called_once()
+            tool.wait.side_effect = [subprocess.TimeoutExpired("criu", 30), subprocess.TimeoutExpired("criu", 5)]
+            signal_group.side_effect = None
+            with self.assertRaises(linux.ToolExitUnknown), backend._capture_scratch():
+                linux._run_tool(["criu"])
+            self.assertTrue(scratch.is_dir())
+            libc.return_value.umount2.assert_called_once()
+
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
+    def test_pidfd_closed_when_poll_registration_fails(self):
+        process = linux.Process.read(os.getpid())
+        source = linux.Source(process, process, self.root, self.root, (), self.root)
+        backend = linux.LinuxCheckpoint(
+            self.root / "pidfd-capture", capability=lambda: True, capture_boundary=lambda _: nullcontext(source),
+            materials=None, material_mounts=None, candidate_scope=None, candidate_lookup=None,
+            candidate_retire=None)
+        with (patch.object(linux, "source_matches", return_value=True),
+              patch.object(linux, "_state", return_value="R"),
+              patch.object(linux.select, "poll") as poll,
+              patch.object(linux.signal, "pidfd_send_signal") as send):
+            fd = os.open("/dev/null", os.O_RDONLY)
+            try:
+                poll.return_value.register.side_effect = OSError("poll registration failed")
+                with patch.object(linux.os, "pidfd_open", return_value=fd):
+                    with self.assertRaisesRegex(OSError, "poll registration failed"):
+                        backend._capture(self.capture)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                send.assert_not_called()
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def test_wrong_manifest_scope_operation_and_reservation(self):
         for manifest, operation, source, change in (
@@ -122,7 +296,7 @@ class MaterialTests(unittest.TestCase):
             observe = {"operation": "checkpoint_material_observe", "version": 1,
                        "plan": self.prepare.wire()}
             with ThreadPoolExecutor(max_workers=1) as executor:
-                def exchange(message, payload=b""):
+                def exchange(message, payload=b"", *, close_write=True):
                     client, server = socket.socketpair()
 
                     def serve():
@@ -135,7 +309,8 @@ class MaterialTests(unittest.TestCase):
                         _write_frame(client, message)
                         if payload:
                             client.sendall(payload)
-                            client.shutdown(socket.SHUT_WR)
+                            if close_write:
+                                client.shutdown(socket.SHUT_WR)
                         response = _read_frame(client)
                         body = client.makefile("rb")
                         with body:
@@ -155,11 +330,18 @@ class MaterialTests(unittest.TestCase):
                     self.assertEqual(json.loads(journal.read_bytes())["phase"], "importing")
                 response, _ = exchange(observe)
                 self.assertEqual(response["status"], "unknown")
-                response, data = exchange(write, payload)
+                framed = dict(write, version=2)
+                trailer = import_trailer(self.prepare.material_sha256)
+                with self.assertRaises(OSError):
+                    exchange(framed, payload + trailer[:-1] + bytes([trailer[-1] ^ 1]), close_write=False)
+                self.assertFalse((self.materials.root / self.prepare.operation_id).exists())
+                response, data = exchange(framed, payload + trailer, close_write=False)
                 self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
                 self.assertEqual(data, b"")
                 response, _ = exchange(observe)
                 self.assertEqual(response, {"status": "imported", "plan": self.prepare.wire()})
+                response, _ = exchange(framed, payload + trailer, close_write=False)
+                self.assertEqual(response["status"], "imported")
                 response, _ = exchange(write, payload)
                 self.assertEqual(response["status"], "imported")
                 staged = self.materials.imported(self.prepare).process
@@ -211,6 +393,67 @@ class MaterialTests(unittest.TestCase):
             self.assertEqual(receipt["scope"]["inode"], cgroup.stat().st_ino)
             with patch.object(linux, "_pids", side_effect=({11, 12}, {11, 13})):
                 self.assertIsNone(linux.LinuxCheckpoint._candidate_receipt(self.prepare, candidate, ()))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                         "requires Linux PIDFD")
+    def test_capture_keeps_nested_workspace_and_fences_lost_original_process(self):
+        merged = self.root / "merged"
+        nested = merged / "first" / "second"
+        nested.mkdir(parents=True)
+        (nested / "marker").write_bytes(b"twelve")
+        cgroup = self.root / "original-scope"
+        cgroup.mkdir()
+        for live in (True, False):
+            with self.subTest(live=live), subprocess.Popen(
+                [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(20)"],
+                stdout=subprocess.PIPE,
+            ) as child:
+                try:
+                    self.assertEqual(child.stdout.readline(), b"ready\n")
+                    process = linux.Process.read(child.pid)
+                    (cgroup / "cgroup.procs").write_text(f"{child.pid}\n")
+                    source = linux.Source(process, process, cgroup, merged, (), merged)
+                    plan = Plan.parse(dict(self.capture.wire(), operation_id=f"capture-{int(live)}"))
+                    material = CheckpointMaterials(self.root / f"store-{live}", max_bytes=1024,
+                        volume_sizes=lambda plan, roots: [1, 6],
+                        encode=lambda root, path, length: path.write_bytes(b"i" if length == 1 else
+                            (root / "first" / "second" / "marker").read_bytes()))
+
+                    def prove_continuity(_plan, observed_source):
+                        self.assertEqual(observed_source, source)
+                        if not live:
+                            child.kill()
+                            child.wait(timeout=4)
+                        return True
+
+                    backend = linux.LinuxCheckpoint(self.root / f"capture-{live}", capability=lambda: True,
+                        capture_boundary=lambda plan: nullcontext(source), materials=material,
+                        material_mounts=None, candidate_scope=None, candidate_lookup=None,
+                        candidate_retire=None, prove_continuity=prove_continuity)
+                    with (patch.object(linux, "_workspace_matches", return_value=True),
+                          patch.object(linux, "_check_workload_files"), patch.object(linux, "_criu"),
+                          patch.object(linux, "_delta_checkpoint") as delta):
+                        if live:
+                            backend.execute(plan)
+                            receipt = backend.observe(plan)
+                            self.assertTrue(receipt["source_observation"]["current"])
+                        else:
+                            with self.assertRaises(OSError):
+                                backend.execute(plan)
+                            self.assertIsNone(backend.observe(plan))
+                        delta.assert_not_called()
+                    state = backend.paths / plan.operation_id / "source-observation"
+                    observation = json.loads(state.read_bytes())
+                    self.assertEqual(observation["after_seal"]["state"], "T")
+                    self.assertTrue(observation["after_seal"]["state_namespace_verified"])
+                    self.assertEqual(observation["after_resume"]["pidfd_exit_ready"], not live)
+                    if not live:
+                        self.assertEqual(observation["failure"]["phase"], "prove-source-continuity")
+                    slot = material.root / plan.operation_id
+                    self.assertEqual((slot / "layer-00.ext4").read_bytes(), b"twelve")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
 
 
 class Ext4MaterialTests(unittest.TestCase):

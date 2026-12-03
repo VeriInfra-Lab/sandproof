@@ -5,7 +5,7 @@ checks. Planning output alone never certifies available space or a hard quota.
 """
 import copy
 from pathlib import Path
-from tools.template_physical_storage import activation_budget, envelope
+from tools.template_physical_storage import activation_budget, envelope, minimum_inode_provision
 
 MIB=1024**2
 MAX_ACTIVATION_BYTES=200*1024**3
@@ -22,12 +22,14 @@ def static_cache(pool, catalog, root):
 
 
 def profile_declaration(native_pools, catalogs, layout, *, registry, service_peaks,
-                        activation_ceiling_bytes=None, physical_inodes=None):
+                        activation_ceiling_bytes=None, physical_inodes=None, derive_physical_inodes=False):
     """Derive the exact declaration; this performs no physical admission."""
     profiles = [native['bounded_host']['physical_storage'] for native in native_pools]
     if any(profile != profiles[0] for profile in profiles[1:]):
         raise ValueError('one original shared physical declaration required')
     profile = copy.deepcopy(profiles[0])
+    if derive_physical_inodes and physical_inodes is not None:
+        raise ValueError('derive or explicitly declare filesystem inodes once')
     if physical_inodes is not None:
         if (type(physical_inodes) is not int
                 or not profile['filesystem_overhead_inodes'] <= physical_inodes <= 2**63-1):
@@ -64,7 +66,9 @@ def profile_declaration(native_pools, catalogs, layout, *, registry, service_pea
     if profile['service_data']:
         raise ValueError('fresh service declarations required; existing service roots are not relocated')
     profile['service_data']=copy.deepcopy(service_peaks)
-    peak,inodes=envelope(profile)
+    if derive_physical_inodes:
+        profile['filesystem_overhead_inodes'] = minimum_inode_provision(profile)
+    envelope(profile)
     if activation_ceiling_bytes is not None:
         if (type(activation_ceiling_bytes) is not int
                 or not 0<activation_ceiling_bytes<=PREPARED_CI_MAX_ACTIVATION_BYTES):
