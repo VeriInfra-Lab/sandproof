@@ -1,0 +1,174 @@
+import IssuedOutboxReads
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.ReturnedRow
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation IssuedOutboxReads
+variable [Representations] [Calls]
+abbrev Bytes := alloc.vec.Vec U8
+abbrev Action := sandproof_protocol.WorkAction sandbox_controller_core.model.EffectId
+abbrev Input := core.result.Result (Bytes × Bytes) rusqlite.error.Error
+abbrev decodeAction := serde_json.de.from_slice (sandproof_protocol.WorkAction.Insts.Serde_coreDeDeserialize
+  sandbox_controller_core.model.EffectId.Insts.Serde_coreDeDeserialize)
+abbrev decodeReceipt {E : Type} (serde : serde_core.de.DeserializeOwned E) :=
+  serde_json.de.from_slice (sandproof_protocol.WorkReceipt.Insts.Serde_coreDeDeserialize serde.DeserializeInst)
+abbrev cloneQuestion := capture.continuation.OriginalContinueWorkRequest.Insts.CoreCloneClone.clone
+abbrev cmd := sandbox_controller_core.model.EffectId.command
+abbrev commandDiff := core.cmp.PartialEq.ne.trait_default sandbox_controller_core.model.Command.Insts.CoreCmpPartialEqCommand
+abbrev sourceDiff := core.cmp.PartialEq.ne.trait_default (core.option.Option.Insts.CoreCmpPartialEqOption
+  capture.SourceProcessIdentity.Insts.CoreCmpPartialEqSourceProcessIdentity)
+
+/-- Successful reads made by the real row recognizer, up to the duplicate check. -/
+structure Matched {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (input : Input) (id : ReadyWorkGate.Id) (sources : codec.Sources) (w : World) (ns : Str)
+    (question : Question) (action : Action) (raw : Bytes) where
+  actionBytes : Bytes
+  command : sandbox_controller_core.model.Command
+  activation : sandbox_controller_core.model.Command
+  logical : sandbox_controller_core.model.LogicalEffectRecord
+  record : Row
+  receipt : sandproof_protocol.WorkReceipt E
+  evidence : E
+  process : Option capture.SourceProcessIdentity
+  requirement : capture.source.SourceObservationRequirement
+  expected : capture.SourceProcessIdentity
+  columns : input = .Ok (actionBytes, raw)
+  decodedAction : decodeAction (alloc.vec.Vec.deref actionBytes) = .ok (.Ok action)
+  gotCommand : cmd action.command = .ok command
+  gotActivation : sandbox_controller_core.capture.continuation.OriginalContinueIdentity.activation_command id = .ok activation
+  sameCommand : commandDiff command activation = .ok false
+  current : sandbox_controller_core.model.World.logical_effect w action.command.logical = .ok (some logical)
+  attempt : logical.current_attempt = action.command.attempt
+  boundRecord : action_record sources w ns action = .ok (.Ok (some record))
+  decodedReceipt : decodeReceipt serde (alloc.vec.Vec.deref raw) = .ok (.Ok receipt)
+  validReceipt : sandproof_protocol.WorkReceipt.validate_for host.sandproof_protocolResourceEvidenceInst receipt action = .ok (.Ok ())
+  observed : receipt.outcome = .ObservedSuccess evidence
+  validHost : host.validates evidence command = .ok true
+  hostProcess : host.source_process_identity evidence command action.identity.resource = .ok process
+  source : capture.continuation.OriginalContinueWorkRequest.impl.source question = .ok requirement
+  cloneSource : capture.SourceProcessIdentity.Insts.CoreCloneClone.clone requirement.source = .ok expected
+  sameSource : sourceDiff process (some expected) = .ok false
+
+omit [Representations] [Calls] in
+theorem read_ok {m : Result α} {k : α → Result β} {v : β}
+    (h : m >>= k = .ok v) : ∃ x, m = .ok x ∧ k x = .ok v := by
+  cases m <;> simp_all
+
+local macro "branches" loc:Lean.Parser.Tactic.location : tactic => `(tactic|
+  simp [core.option.Option.ok_or, core.result.Result.map_err, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from, P.Insts.CoreOpsFunctionFnOnceTupleErrorJournalError,
+    P.Insts.CoreOpsFunctionFnOnceTupleErrorJournalError.call_once, JournalError.Json.constructor] $loc)
+
+variable {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+  (input : Input) (id : ReadyWorkGate.Id) (sources : codec.Sources) (w : World) (ns : Str)
+  (q : Question) (seen : Bool) (copy : Question) (a : Action) (raw : Bytes)
+
+private theorem matching_tail (m : Matched host serde input id sources w ns q a raw) :
+    continued_row host serde input id sources w ns q seen =
+      (if seen then .ok (.Err .CorruptStore) else do
+        let result ← cloneQuestion q
+        .ok (.Ok (some (result, a, raw)))) := by
+  have da := m.decodedAction
+  have dr := m.decodedReceipt
+  unfold decodeAction at da
+  unfold decodeReceipt at dr
+  simp [continued_row, m.columns, da, dr, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.map_err, m.gotCommand, m.gotActivation, m.sameCommand, m.current,
+    SandproofFoundationsRust.core.option.Option.is_none_or,
+    continued_row.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once,
+    m.attempt, m.boundRecord, core.option.Option.ok_or, m.validReceipt, m.observed,
+    m.validHost, m.hostProcess, m.source, m.cloneSource, m.sameSource, cloneQuestion]
+
+theorem returned_iff :
+    continued_row host serde input id sources w ns q seen = .ok (.Ok (some (copy, a, raw))) ↔
+      Nonempty (Matched host serde input id sources w ns q a raw) ∧ seen = false ∧
+        cloneQuestion q = .ok copy := by
+  constructor
+  · intro ret
+    unfold continued_row at ret
+    cases input with
+    | Err db =>
+      branches at ret
+      obtain ⟨_, _, bad⟩ := read_ok ret
+      simp at bad
+    | Ok cols =>
+      rcases cols with ⟨ab, rb⟩
+      branches at ret
+      obtain ⟨action | _, da, ret⟩ := read_ok ret
+      swap
+      · branches at ret
+      branches at ret
+      obtain ⟨command, hc, ret⟩ := read_ok ret
+      obtain ⟨target, ht, ret⟩ := read_ok ret
+      obtain ⟨b, same, ret⟩ := read_ok ret
+      cases b
+      swap
+      · simp at ret
+      simp only [Bool.false_eq_true, ↓reduceIte] at ret
+      obtain ⟨_ | logical, current, ret⟩ := read_ok ret
+      · simp [SandproofFoundationsRust.core.option.Option.is_none_or] at ret
+      by_cases attempt : logical.current_attempt = action.command.attempt
+      swap
+      · simp [SandproofFoundationsRust.core.option.Option.is_none_or,
+          continued_row.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once, attempt] at ret
+      simp [SandproofFoundationsRust.core.option.Option.is_none_or,
+        continued_row.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once, attempt] at ret
+      obtain ⟨(none | record) | _, bound, ret⟩ := read_ok ret
+      · branches at ret
+      swap
+      · branches at ret
+      branches at ret
+      obtain ⟨receipt | _, dr, ret⟩ := read_ok ret
+      swap
+      · branches at ret
+      branches at ret
+      obtain ⟨u | e, valid, ret⟩ := read_ok ret
+      swap
+      · branches at ret
+        obtain ⟨_, _, bad⟩ := read_ok ret
+        simp at bad
+      branches at ret
+      cases u
+      cases observed : receipt.outcome with
+      | DefinitiveFailure _ _ _ => simp [observed] at ret
+      | Unknown _ _ => simp [observed] at ret
+      | ObservedSuccess evidence =>
+        simp only [observed] at ret
+        obtain ⟨command', hc', ret⟩ := read_ok ret
+        have eqCmd : command' = command := by simpa only [Result.ok.injEq] using hc'.symm.trans hc
+        subst command'
+        obtain ⟨b, vh, ret⟩ := read_ok ret
+        cases b
+        · simp at ret
+        simp only [↓reduceIte] at ret
+        obtain ⟨process, hp, ret⟩ := read_ok ret
+        obtain ⟨req, src, ret⟩ := read_ok ret
+        obtain ⟨spi, cs, ret⟩ := read_ok ret
+        obtain ⟨b, eqSrc, ret⟩ := read_ok ret
+        cases b
+        swap
+        · simp at ret
+        cases seen
+        swap
+        · simp at ret
+        simp only [Bool.false_eq_true, ↓reduceIte] at ret
+        obtain ⟨copy', clone, ret⟩ := read_ok ret
+        simp only [Result.ok.injEq, core.result.Result.Ok.injEq, Option.some.injEq, Prod.mk.injEq] at ret
+        rcases ret with ⟨rfl, rfl, rfl⟩
+        exact ⟨⟨⟨ab, command, target, logical, record, receipt, evidence, process, req, spi,
+          rfl, da, hc, ht, same, current, attempt, bound, dr, valid, observed, vh, hp, src, cs, eqSrc⟩⟩, rfl, clone⟩
+  · rintro ⟨⟨m⟩, rfl, clone⟩
+    rw [matching_tail host serde input id sources w ns q false a raw m]
+    simp [clone]
+
+/-- Setting only the prior-match flag on an otherwise successful row yields the exact Rust error. -/
+theorem duplicate_rejected (hit : continued_row host serde input id sources w ns q false = .ok (.Ok (some (copy, a, raw)))) :
+    continued_row host serde input id sources w ns q true = .ok (.Err .CorruptStore) := by
+  obtain ⟨⟨m⟩, _, _⟩ := (returned_iff host serde input id sources w ns q false copy a raw).mp hit
+  exact matching_tail host serde input id sources w ns q true a raw m
+
+end SandboxModel.Stage1Protocol.ReturnedRow
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedRow.returned_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedRow.duplicate_rejected
