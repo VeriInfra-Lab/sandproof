@@ -286,7 +286,10 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
         // Rejection drops the transaction before any new intent can be observed.
         match unload_branch_scope(intent) {
             Some((binding, source)) => {
-                super::super::branching::check_parent_unload(&self.tx, binding, source)
+                super::super::branching::check_parent_unload(&self.tx, binding, source)?;
+                #[cfg(unix)]
+                super::super::checkpoint_material::check_parent_unload(&self.tx, binding, source)?;
+                Ok(())
             }
             None => Ok(()),
         }

@@ -58,3 +58,10 @@ pub use coordinator::{
 };
 pub use listing::{InstancePage, ListCursor, ListSelection, Order};
 pub use models::*;
+
+#[cfg(all(feature = "durable", unix))]
+pub use crate::controller::{CheckpointPreparation, CheckpointPreparationStatus};
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::checkpoint_preparation::{
+    CheckpointPreparationAction, CheckpointPreparationIo,
+};

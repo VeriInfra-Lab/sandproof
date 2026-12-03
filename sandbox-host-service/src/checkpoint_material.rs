@@ -174,7 +174,7 @@ pub fn verify_guest_export(
     )
 }
 
-/// Frame a self-contained import of this preserved host manifest.
+/// Frame a self-contained v2 import of this preserved host manifest.
 ///
 /// # Errors
 /// Refuses a mismatched destination plan or unsupported external dependencies.
@@ -198,9 +198,25 @@ pub fn import_guest_request(
         return Err(JournalError::InvalidHostEvidence);
     }
     Ok(serde_json::to_vec(&json!({
-        "operation": "checkpoint_material_import", "version": 1,
+        "operation": "checkpoint_material_import", "version": 2,
         "plan": prepare, "original_operation": plan.operation, "original_source": plan.source,
     }))?)
+}
+
+/// Write a complete framed v2 import while the socket stays bidirectional.
+///
+/// # Errors
+/// Partial bytes or a failed flush leave the original import unresolved.
+pub fn write_guest_import(
+    source: &mut CheckpointReadMaterial,
+    mut stream: impl std::io::Write,
+) -> Result<(), JournalError> {
+    let manifest = source.plan().manifest_sha256()?;
+    source.write_import_payload(&mut stream)?;
+    stream.write_all(b"SPC-END\0")?;
+    stream.write_all(manifest.as_bytes())?;
+    stream.flush()?;
+    Ok(())
 }
 
 /// Confirm only the exact original guest import operation.
@@ -217,3 +233,5 @@ fn verify_guest_reply(response: &[u8], expected: &Value) -> Result<(), JournalEr
     }
     Ok(())
 }
+
+mod preparation;
