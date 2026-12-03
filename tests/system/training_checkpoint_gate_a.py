@@ -534,9 +534,17 @@ def exercise(runtime, deadline, report):
                 evidence='gate-b-live-restore/whole-root-restore-result.json')
         report['same_vmm_after_restore'] = runtime.confirm_running(client.session, physical, deadline)
         write_once(runtime.root/'gate-b-live-carrier.json', report['same_vmm_after_restore'])
+    delete_shared = getattr(runtime.args, 'gate_b_delete_shared', False)
+    if delete_shared:
+        from training_checkpoint_delete_shared import exercise_delete_shared
+        report['phase'] = 'delete-shared'
+        output = runtime.root / 'gate-b-delete-shared'
+        output.mkdir(mode=0o700)
+        report['delete_shared'] = exercise_delete_shared(runtime, saved, output)
     retire_parent(runtime, saved, deadline, report)
-    whole_root_cold = runtime.args.cold_fork and runtime.whole_root_packages is not None
-    if runtime.args.cold_fork:
+    cold = runtime.args.cold_fork and not delete_shared
+    whole_root_cold = cold and runtime.whole_root_packages is not None
+    if cold:
         report['phase'] = 'cold-public-fork'
         if whole_root_cold:
             from training_checkpoint_whole_root import run_cold_slice
@@ -553,11 +561,14 @@ def exercise(runtime, deadline, report):
         report['settlement'] = runtime.settlement_evidence(deadline)
     need(runtime.role_configuration_facts() == runtime.configs, 'protected role files changed')
     retained = Path(runtime.scope_profile['root']) / ('adopted-' + report['host_adoption']['manifest_sha256'])
-    meta = private_path(retained, directory=True).lstat()
-    need(report['host_adoption']['seal']['directory'] == dict(device=meta.st_dev, inode=meta.st_ino),
-         'published B was not retained through original runtime settlement')
+    if delete_shared:
+        need(not os.path.lexists(retained), 'deleted B reappeared after original runtime settlement')
+    else:
+        meta = private_path(retained, directory=True).lstat()
+        need(report['host_adoption']['seal']['directory'] == dict(device=meta.st_dev, inode=meta.st_ino),
+             'published B was not retained through original runtime settlement')
     runtime.physical_complete = True
-    report['saved_material_retained'] = True
+    report['saved_material_retained'] = not delete_shared
     report['phase'] = 'complete'
     report['complete'] = True
 
@@ -574,6 +585,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
     parser.add_argument('--gate-c', choices=('idle', 'retain-both', 'revoke-one'))
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
+    parser.add_argument('--gate-b-delete-shared', action='store_true',
+                        help='logically delete B while its original historical reader is held')
     parser.add_argument('--gate-b-branch-restore', action='store_true', help='Save and Restore a published branch beside its sibling')
     parser.add_argument('--gate-b-live-restore', action='store_true', help='Restore the same saved B over the live C')
     parser.add_argument('--gate-b-prepare-failure-directory', type=Path,
@@ -606,6 +619,9 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
              args.whole_root_fork_fault_seal_sha256)
     need(not any(fault) or all(fault) and args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None,
          'fault media is reserved for one explicitly selected whole-root cold trial')
+    need(not args.gate_b_delete_shared or (args.gate_b and args.cold_fork and all(package_inputs)
+         and matrix_configure is None and not any(fault)),
+         'delete-shared requires the ordinary isolated Gate B whole-root cold configuration')
     admission = nullcontext()
     if all(fault):
         from training_checkpoint_fork_fault_config import admit_fault_media
@@ -621,6 +637,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     root = private_path(args.run_root, directory=True)
     scenario = ('whole-root-fork-partial-start' if all(fault) else
                 'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
+                'delete-shared' if args.gate_b_delete_shared else
                 'branch-restore' if args.gate_b_branch_restore else
                 'session-restore' if args.gate_b_live_restore else 'cold-fork' if args.gate_b else None)
     report = dict(kind=f'production-gate-b-{scenario}' if scenario else 'production-gate-a-save',
