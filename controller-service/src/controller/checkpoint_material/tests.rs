@@ -2936,9 +2936,11 @@ fn save_exit_release_commit(durable: bool) {
         journal
             .journal
             .connection
-            .query_row("SELECT COUNT(*) FROM controller_release_witnesses", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM controller_release_witnesses",
+                [],
+                |row| row.get(0),
+            )
             .unwrap()
     };
     assert_eq!(witness_count(&journal), 0);
