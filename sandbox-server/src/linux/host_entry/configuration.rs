@@ -20,6 +20,14 @@ pub(super) struct HostConfig {
     pub(super) internal: InternalSettings,
     pub(super) template_cache: PhysicalTemplateCache,
     pub(super) artifact_source: ArtifactSource,
+    pub(super) checkpoint_preparation: Option<CheckpointPreparationFile>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointPreparationFile {
+    pub(super) root: PathBuf,
+    pub(super) stream_timeout_ms: std::num::NonZeroU64,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +132,15 @@ impl HostConfig {
     pub(super) fn validate_static(
         &self,
     ) -> Result<(DeploymentContract, DriverConfig), Box<dyn Error>> {
+        if self
+            .checkpoint_preparation
+            .as_ref()
+            .is_some_and(|preparation| {
+                !preparation.root.is_absolute() || preparation.stream_timeout_ms.get() > 86_400_000
+            })
+        {
+            return Err("invalid protected checkpoint preparation configuration".into());
+        }
         let contract = DeploymentContract::validate(&self.native)?;
         self.template_cache.validate()?;
         if self.template_cache.max_entries > 256

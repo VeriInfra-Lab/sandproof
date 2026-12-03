@@ -133,11 +133,10 @@ impl HotFanoutMaterialStream {
         response_frame(&mut self.stream, self.deadline)
     }
 
-    /// Mark exact end of upload and keep the read half for confirmation.
-    ///
-    /// # Errors
-    /// Fails on expiry or a closed write half.
-    pub fn finish_upload(&self) -> io::Result<()> {
+    // Legacy EOF contract coverage. Production import uses the v2 explicit
+    // end frame because Firecracker closes both directions on host EOF.
+    #[cfg(test)]
+    fn finish_upload(&self) -> io::Result<()> {
         time_left(self.deadline)?;
         self.stream.shutdown(std::net::Shutdown::Write)
     }

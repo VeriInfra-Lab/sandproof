@@ -2,6 +2,17 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 宿主候选准备与 Unload 事务边界（#1202）
+
+合成基线 `6ed5fea3` 之后，宿主仅从原 SQLite 的有序持久回执确认准备结果。
+读者 pin 与准备计划在同一事务提交。新增 Unload 的提交前检查读取原材料与读者，
+相反顺序的新准备或采集检查原 Unload 状态。旧材料登记仍须通过原格式与目录身份核对。
+
+原 MaterialAdoption 模型继续覆盖其抽象合同。其既有证明与旧 StandardRecord
+回执未覆盖本次更改的真实提交前检查。需按原事务入口重新抽取 StandardRecord
+及公开调用方，复核首个 Unload、已登记下游和原错误版，方能更新当前来源登记。
+注册 mTLS、VMM 代门闩、部署的来宾 import v2 与准备记录也未纳入该模型的实现对应。
+
 ## 训练检查点宿主存储退额（#1180）
 
 明确的宿主输出空间错误只有在确切暂存清理和同步后才提交失败身份并结算本地名额。

@@ -757,3 +757,160 @@ fn branch_inbox_row(journal: &ControllerJournal) -> (Vec<u8>, Vec<u8>, i64) {
         )
         .unwrap()
 }
+
+#[cfg(unix)]
+fn material_plan(
+    parent: &LifecycleAccessIdentity,
+) -> crate::controller::checkpoint_material::HostCheckpointMaterialPlan {
+    let mut plan = crate::controller::checkpoint_material::tests::plan("capture-b", 20);
+    plan.operation.deployment = parent.node.deployment_id.clone();
+    plan.operation.owner = parent.operation.owner.clone();
+    plan.source.node = parent.node.clone();
+    plan.source.session = parent.session.clone();
+    plan.source.incarnation = parent.incarnation;
+    plan
+}
+
+#[cfg(unix)]
+fn material_root(directory: &Path, journal: &mut ControllerJournal) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let root = directory.canonicalize().unwrap().join("materials");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    journal
+        .configure_checkpoint_materials(
+            &root,
+            crate::controller::checkpoint_material::HostCheckpointMaterialLimits {
+                max_checkpoints: 4,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    root
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_checkpoint_capture_and_native_unload_commit_only_one_original_request() {
+    use std::sync::{Arc, Barrier, Mutex};
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    let root = material_root(directory.path(), &mut journal);
+    let unload = unload_parent(&parent);
+    let plan = material_plan(&parent);
+    let journal = Arc::new(Mutex::new(journal));
+    let barrier = Arc::new(Barrier::new(3));
+    let (capture_result, unload_result) = std::thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            barrier.wait();
+            journal
+                .lock()
+                .unwrap()
+                .reserve_checkpoint_materials(&root, &plan)
+        });
+        let pause = scope.spawn(|| {
+            barrier.wait();
+            journal
+                .lock()
+                .unwrap()
+                .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        });
+        barrier.wait();
+        (capture.join().unwrap(), pause.join().unwrap())
+    });
+    assert!(matches!(
+        (&capture_result, &unload_result),
+        (Ok(_), Err(JournalError::Conflict)) | (Err(JournalError::Conflict), Ok(_))
+    ));
+    drop(journal);
+    let mut reopened = fixture::open(&db);
+    assert_eq!(
+        reopened
+            .checkpoint_material_status(&root, &plan)
+            .unwrap()
+            .is_some(),
+        capture_result.is_ok(),
+    );
+    assert_eq!(
+        reopened.lifecycle_work_state(&unload, &context).is_ok(),
+        unload_result.is_ok()
+    );
+    // No second winner can appear on retry after reopening.
+    if capture_result.is_ok() {
+        assert!(matches!(
+            reopened.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+            Err(JournalError::Conflict)
+        ));
+    } else {
+        assert!(matches!(
+            reopened.reserve_checkpoint_materials(&root, &plan),
+            Err(JournalError::Conflict)
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn adopted_material_allows_unload_after_exact_pending_reader_is_settled() {
+    use crate::controller::checkpoint_material::{
+        CheckpointMaterialBinding, CheckpointMaterialWork,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    let root = material_root(directory.path(), &mut journal);
+    let unload = unload_parent(&parent);
+    let plan = material_plan(&parent);
+    journal.reserve_checkpoint_materials(&root, &plan).unwrap();
+    journal
+        .stage_checkpoint_materials(
+            &root,
+            &plan,
+            &mut [&mut &b"process image"[..], &mut &b"delta file layer"[..]],
+        )
+        .unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    let saved = journal.adopt_checkpoint_materials(&root, &plan).unwrap();
+
+    let mut work = CheckpointMaterialWork {
+        operation: plan.operation.clone(),
+        node: plan.source.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: plan.checkpoint.clone(),
+            manifest: saved.manifest_sha256,
+            adoption: saved.digest().unwrap(),
+        },
+        destination: Some(parent),
+    };
+    work.operation.sequence = 21.try_into().unwrap();
+    let pending =
+        journal.with_checkpoint_reader::<()>(&root, &work, |_| Err(JournalError::Conflict));
+    assert!(matches!(pending, Err(JournalError::Conflict)));
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    journal.finish_checkpoint_reader(&root, &work).unwrap();
+    journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    work.operation.sequence = 22.try_into().unwrap();
+    assert!(matches!(
+        journal.with_checkpoint_reader(&root, &work, |_| Ok(())),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal.checkpoint_material_status(&root, &plan).unwrap(),
+        Some(
+            crate::controller::checkpoint_material::HostCheckpointMaterialStatus::Adopted(
+                Box::new(saved)
+            )
+        ),
+    );
+}

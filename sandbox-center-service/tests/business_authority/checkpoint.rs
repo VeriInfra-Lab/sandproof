@@ -1359,6 +1359,7 @@ fn original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper
             manifest: adopted.manifest_sha256,
             adoption,
         },
+        destination: None,
     };
     journal
         .with_checkpoint_reader(&material, &reader, |_| Ok(()))
