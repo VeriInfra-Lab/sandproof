@@ -152,12 +152,8 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         if !dispatch.intent.physical_parents.is_empty() {
             return Err(ApplicationError::Conflict);
         }
-        let permit = self.work_permit(observe);
-        if permit.is_err() {
-            capture_diagnostic::Diagnostic::new(&dispatch, observe)
-                .result("host-work-permit", &permit);
-        }
-        self.execute_blocking(permit?, move |app| {
+        let permit = self.checkpoint_save_work_permit(&dispatch, observe)?;
+        self.execute_blocking(permit, move |app| {
             if observe
                 && let Some(receipt) = app.checkpoint_save_exit(&context, &dispatch, &root)?
             {
@@ -250,6 +246,19 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             Ok(retired.then_some(SaveOutcome::Adopted(receipt)))
         })
         .await
+    }
+
+    fn checkpoint_save_work_permit(
+        &self,
+        dispatch: &SaveDispatch,
+        observe: bool,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ApplicationError> {
+        let permit = self.work_permit(observe);
+        if permit.is_err() {
+            capture_diagnostic::Diagnostic::new(dispatch, observe)
+                .result("host-work-permit", &permit);
+        }
+        permit
     }
 }
 
