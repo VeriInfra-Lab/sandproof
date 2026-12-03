@@ -38,6 +38,9 @@ def assertion(text, case):
     process = ['("refused", 0)'] * 5 if case == MUTANT else ['("match", 1)'] + ['("refused", 1)'] * 4
     if text.count('source process reads: [' + ', '.join(process) + ']') != 1:
         raise ValueError('missing exact process result and dictionary calls')
+    activation = '("work refused", 0) ("work refused", 0)' if case == MUTANT else '("no match", 0) ("original", 1)'
+    if text.count('activation filter: ' + activation) != 1:
+        raise ValueError('missing activation skips before and after the match')
     filtered = '("work refused", 0) ("work refused", 0)' if case == MUTANT else '("evidence", 2) ("no receipt", 1)'
     if text.count('filtered outbox by Pause and original operation: ' + filtered) != 1:
         raise ValueError('missing two operation-filtered outbox observations')

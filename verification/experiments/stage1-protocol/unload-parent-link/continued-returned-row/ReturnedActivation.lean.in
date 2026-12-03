@@ -1,0 +1,82 @@
+import ReturnedProcess
+
+open Aeneas Aeneas.Std Result
+open scoped Classical
+namespace SandboxModel.Stage1Protocol.ReturnedActivation
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation IssuedOutboxReads ReturnedRow
+open sandbox_controller_core
+
+variable [Representations] [Calls]
+
+abbrev expected (i : ReadyWorkGate.Id) : model.Command := .ActivateVm i.key.sandbox i.epoch i.generation i.vm
+
+theorem activation_eq (c : model.Command) (i : ReadyWorkGate.Id) :
+    model.Command.Insts.CoreCmpPartialEqCommand.eq c (expected i) = .ok (decide (c = expected i)) := by
+  cases c <;> simp [model.Command.Insts.CoreCmpPartialEqCommand.eq, expected, model.Command.read_discriminant,
+    ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, ids.VmId.Insts.CoreCmpPartialEqVmId.eq, lift]
+  split_ifs <;> simp_all
+
+theorem command_diff (a : Action) (i : ReadyWorkGate.Id) :
+    commandDiff a.command.logical.command (expected i) = .ok (decide (a.command.logical.command ≠ expected i)) := by
+  simp [commandDiff, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, activation_eq]
+
+theorem matched_activation {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+    {input i s w ns q a raw} (m : Matched host serde input i s w ns q a raw) :
+    a.command.logical.command = expected i := by
+  have got := m.gotCommand
+  have activation := m.gotActivation
+  simp [cmd, model.EffectId.command] at got
+  simp [capture.continuation.OriginalContinueIdentity.activation_command] at activation
+  have test := m.sameCommand
+  rw [← got, ← activation] at test
+  change commandDiff a.command.logical.command (expected i) = .ok false at test
+  simpa [command_diff] using test
+
+/-- A different command skips this row before reading its receipt or asking the host. -/
+theorem other_command_skips {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (actionBytes raw : Bytes) (a : Action) (i : ReadyWorkGate.Id) (s : codec.Sources) (w : World)
+    (ns : Str) (q : Question) (seen : Bool)
+    (decoded : decodeAction (alloc.vec.Vec.deref actionBytes) = .ok (.Ok a))
+    (different : a.command.logical.command ≠ expected i) :
+    continued_row host serde (.Ok (actionBytes, raw)) i s w ns q seen = .ok (.Ok none) := by
+  have rejected : core.cmp.PartialEq.ne.trait_default model.Command.Insts.CoreCmpPartialEqCommand
+      a.command.logical.command (.ActivateVm i.key.sandbox i.epoch i.generation i.vm) = .ok true := by
+    simpa [different] using command_diff a i
+  unfold decodeAction at decoded
+  simp [continued_row, decoded, core.result.Result.map_err, core.result.Result.Insts.CoreOpsTry.branch,
+    model.EffectId.command, capture.continuation.OriginalContinueIdentity.activation_command, rejected]
+
+theorem other_command_keeps_cursor_state {E : Type} (host : host_contract.HostEvidence E)
+    (serde : serde_core.de.DeserializeOwned E) (actionBytes raw : Bytes) (a : Action)
+    (i : ReadyWorkGate.Id) (s : codec.Sources) (w : World) (ns : Str) (q : Question) (found : Option Evidence)
+    (decoded : decodeAction (alloc.vec.Vec.deref actionBytes) = .ok (.Ok a))
+    (different : a.command.logical.command ≠ expected i) :
+    (handler host serde).call_mut (i, s, w, ns, q) (.Ok (actionBytes, raw), found) =
+      .ok ((.Ok (), found), (i, s, w, ns, q)) := by
+  simp [ready_records.closure_1.Insts.CoreOpsFunctionFnMutPairResultPairVecU8VecU8ErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8PairResultTupleJournalErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8.call_mut,
+    other_command_skips host serde actionBytes raw a i s w ns q _ decoded different]
+
+theorem returned_activation {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : ReadyWorkGate.Binding) (v : ReadyWorkGate.Native)
+    (e : Evidence) (returned : ready_records host serde conn w ns b v = .ok (.Ok (some e))) :
+    ∃ (issued : Issued host serde conn w ns b v e)
+      (origin : Origin host serde issued.cursor issued.id issued.sources w ns issued.question e),
+      e.2.1.command.logical.command = expected issued.id ∧
+      model.World.logical_effect w e.2.1.command.logical = .ok (some origin.matched.logical) ∧
+      origin.matched.logical.current_attempt = e.2.1.command.attempt ∧ origin.matched.receipt.identity = e.2.1.identity ∧
+      host.source_process_identity origin.matched.evidence (expected issued.id) e.2.1.identity.resource =
+        .ok (some e.1.source.source) ∧ e.1.source.source = issued.question.source.source := by
+  obtain ⟨issued, origin, readCmd, valid, source, copied⟩ := ReturnedProcess.returned_process host serde conn w ns b v e returned
+  have act := matched_activation origin.matched
+  simp [cmd, model.EffectId.command] at readCmd
+  exact ⟨issued, origin, act, origin.matched.current, origin.matched.attempt, valid, by simpa [← readCmd, act] using source, copied⟩
+
+end SandboxModel.Stage1Protocol.ReturnedActivation
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedActivation.activation_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedActivation.command_diff
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedActivation.matched_activation
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedActivation.other_command_skips
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedActivation.other_command_keeps_cursor_state
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedActivation.returned_activation

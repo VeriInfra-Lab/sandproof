@@ -39,3 +39,11 @@
 当前读者展开 `source()` 和三层真实 `clone`。只有返回的副本才要求保留来源进程，其他字段的复制依然可以产生效果或失败。检查器核对旧 SourceObservation 的进程结构和比较声明，并在新类型上原样检查原相等定理。String 的正常复制使用 A6-network-stdlib 的逐符号合同。实际进程的存在、来源证据的真实性与机器状态由宿主提供。[检查器](check_process.py)
 
 先取得同一提交上上一节 `--receipt` 的 capture，再运行 `python3 check_process.py --parent <回执输出>/capture --tools <固定工具> --packages <固定依赖> --lean-mcp <规定服务> --output <新目录>`。原生见证在同一重开的日志上调用真实读者，固定其他接口，只改变测试提供者返回的进程。匹配值成功返回；缺失、单独改变 PID、启动时钟或 boot ID 时，真实读者返回 CorruptStore。[主机测试字典](../continued-work-receipt/process-cases.rs.in)
+
+## 历史 ActivateVm 与跳过的行
+
+`returned_activation` 将返回动作里的真实逻辑命令连到本次已签发查询的历史身份。构造器是 ActivateVm，沙箱、epoch、generation、VM 四项都相等。同一 World 在该逻辑标识上的实际读取返回记录，当前尝试号等于动作的尝试号。已接受回执的完整身份以及主机进程返回值继续来自同一行。[命令与入口定理](ReturnedActivation.lean.in)
+
+第一列成功解码但命令不匹配时，`continued_row` 立即返回 Ok(None)。真实回调保留已有匹配、游标环境，继续扫描。此性质允许第二列是任意字节。构造器或四个字段的差异都适用。检查器重抽当前五个方法，将命令、EffectId 读取、两个标识符的比较及相关五个类型与原 #770 视图逐字核对。这里得到的是解码动作中的逻辑命令；实际派发、VM 状态和持久接受分别验收。
+
+复现时在同一提交取得上一节的 process capture，再用 `check_process.py --activation --parent <进程输出>/capture` 和相同的工具、包、服务及新输出参数。真实 SQLite 组件先只读五条不同命令，再将原始匹配行放在两组不同命令之间；这些不同命令的回执列均不能解码。比较原字节及实际主机进程读取次数。[原生对照](../continued-work-receipt/activation-rows.rs.in)

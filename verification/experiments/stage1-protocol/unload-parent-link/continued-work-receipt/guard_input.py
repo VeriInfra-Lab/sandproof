@@ -23,7 +23,12 @@ def probe():
     accept = b'    let answer =\n'
     if parent.count(accept) != 1:
         raise ValueError('different retained-row fixture in the recovered-question reader')
-    fragment = b''.join((HERE/name).read_bytes() for name in ('receipt-cases.rs.in', 'process-cases.rs.in', 'guard.rs.in'))
+    guard = (HERE/'guard.rs.in').read_bytes()
+    point = b'    let append_invalid = || {'
+    if guard.count(point) != 1:
+        raise ValueError('different reopened outbox fixture')
+    guard = guard.replace(point, (HERE/'activation-rows.rs.in').read_bytes() + point)
+    fragment = (HERE/'receipt-cases.rs.in').read_bytes() + (HERE/'process-cases.rs.in').read_bytes() + guard
     return parent.replace(accept, fragment + accept)
 
 CALLER = FULL.with_suffix('')/'continuation.rs'
