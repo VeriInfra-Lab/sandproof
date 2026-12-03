@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tarfile
 
-from receipt_profile import extend_receipt, check_receipt_mappings
+from receipt_profile import check_process_mappings, check_receipt_mappings, extend_process, extend_receipt
 from row_input import CONSTRUCTOR, FULL, HERE, PARENT, PRODUCTION_INPUTS, REQUEST_ACCESSOR, ROOT, VALIDATOR, WRONG, variant_source
 
 sys.path.insert(0, str(HERE.parent / 'continued-action-match'))
@@ -22,7 +22,7 @@ READY = work.WORK + '::full::continuation::ready_records'
 VARIANTS = ('original', WRONG)
 
 
-def profile(*, ready=False, rows=False, receipt=False):
+def profile(*, ready=False, rows=False, receipt=False, process=False):
     if rows and not ready:
         raise ValueError('row recognition requires the ready_records caller')
     prior = work.profile()
@@ -47,6 +47,10 @@ def profile(*, ready=False, rows=False, receipt=False):
         if not rows:
             raise ValueError('receipt validation requires the complete continued-row caller')
         extend_receipt(opts)
+    if process:
+        if not receipt:
+            raise ValueError('process recognition requires the validated receipt')
+        extend_process(opts)
     return dict(roots=roots, charon_options=opts,
                 aeneas_options=[LIB if x == work.LIB else x for x in prior['aeneas_options']])
 
@@ -80,8 +84,8 @@ def checked_sources(folder, record, view, variant):
         raise ValueError('missing the compiled parent, validator or key')
 
 
-def verify(folder, record, variant, tools, *, ready=False, rows=False, receipt=False):
-    cfg = profile(ready=ready, rows=rows, receipt=receipt)
+def verify(folder, record, variant, tools, *, ready=False, rows=False, receipt=False, process=False):
+    cfg = profile(ready=ready, rows=rows, receipt=receipt, process=process)
     if variant not in VARIANTS or record['variant'] != variant or record['profile'] != cfg:
         raise ValueError('different joint validation compiler profile')
     target, runs = action.commands(folder, tools, cfg)
@@ -109,6 +113,8 @@ def verify(folder, record, variant, tools, *, ready=False, rows=False, receipt=F
     if rows:
         inventory = HERE.parent / 'continued-returned-row'
     filename = 'receipt-generated-inputs.json' if receipt else 'generated-inputs.json'
+    if process:
+        filename = 'process-generated-inputs.json'
     if record['generated'] != json.loads((inventory / filename).read_bytes())[variant]:
         raise ValueError('joint validation generation differs from the reviewed functions, types or translation map')
     mappings = json.loads((gen / 'translation.json').read_bytes())['functions']
@@ -135,23 +141,25 @@ def verify(folder, record, variant, tools, *, ready=False, rows=False, receipt=F
             raise ValueError('different request accessor or constructor: ' + symbol)
     if receipt:
         check_receipt_mappings(view, mappings, LIB)
+    if process:
+        check_process_mappings(view, mappings, LIB)
     return view, mappings
 
 
-def read(folder, variant, tools, *, ready=False, rows=False, receipt=False):
+def read(folder, variant, tools, *, ready=False, rows=False, receipt=False, process=False):
     path = folder / 'result.json'
     before = path.read_bytes()
     record = json.loads(before)
     if record.get('complete') is not True:
         raise ValueError('incomplete joint validation capture')
-    view, mappings = verify(folder, record, variant, tools, ready=ready, rows=rows, receipt=receipt)
+    view, mappings = verify(folder, record, variant, tools, ready=ready, rows=rows, receipt=receipt, process=process)
     if before != path.read_bytes():
         raise ValueError('joint validation receipt changed during readback')
     return record, view, mappings
 
 
-def capture(folder, variant, tools, *, ready=False, rows=False, receipt=False):
-    cfg = profile(ready=ready, rows=rows, receipt=receipt)
+def capture(folder, variant, tools, *, ready=False, rows=False, receipt=False, process=False):
+    cfg = profile(ready=ready, rows=rows, receipt=receipt, process=process)
     folder.mkdir(mode=0o700)
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     result = dict(complete=False, commands=[], source=head, variant=variant, profile=cfg)
@@ -172,7 +180,7 @@ def capture(folder, variant, tools, *, ready=False, rows=False, receipt=False):
             work.selection.command(result, env, src, folder, label, argv)
         result.update(ir=work.selection.digest(folder / 'actual.llbc'),
                       generated=work.selection.generated_files(folder / 'generated'))
-        verify(folder, result, variant, tools, ready=ready, rows=rows, receipt=receipt)
+        verify(folder, result, variant, tools, ready=ready, rows=rows, receipt=receipt, process=process)
         result['complete'] = True
     finally:
         (folder / 'result.json').write_text(json.dumps(result, indent=2) + '\n')

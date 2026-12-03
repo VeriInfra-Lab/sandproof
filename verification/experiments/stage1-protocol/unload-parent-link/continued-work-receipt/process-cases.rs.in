@@ -1,0 +1,31 @@
+    #[derive(serde::Deserialize)]
+    #[serde(transparent)]
+    struct ProcessEvidence<const CASE: u8>(Evidence);
+
+    thread_local! { static PROCESS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    impl<const CASE: u8> sandproof_protocol::ResourceEvidence for ProcessEvidence<CASE> {
+        fn resource(&self) -> &sandproof_protocol::ResourceRef {
+            sandproof_protocol::ResourceEvidence::resource(&self.0)
+        }
+    }
+    impl<const CASE: u8> HostEvidence for ProcessEvidence<CASE> {
+        fn validates(&self, command: &core::Command) -> bool {
+            self.0.validates(command)
+        }
+        fn source_process_identity(
+            &self, command: &core::Command, resource: &sandproof_protocol::ResourceRef,
+        ) -> Option<crate::capture::SourceProcessIdentity> {
+            let mut source = self.0.source_process_identity(command, resource)?;
+            PROCESS_READS.with(|n| n.set(n.get() + 1));
+            match CASE {
+                0 => {}
+                1 => return None,
+                2 => source.pid ^= 1,
+                3 => source.start_time_ticks ^= 1,
+                4 => source.boot_id.push('x'),
+                _ => unreachable!(),
+            }
+            Some(source)
+        }
+    }

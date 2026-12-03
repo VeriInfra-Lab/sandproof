@@ -32,6 +32,22 @@ def compare(before, after, prefix, count):
         raise ValueError('different generated ' + prefix + ' implementation or callbacks')
 
 
+def proof_files(*, receipt):
+    files = {}
+    pkg = HERE.parent
+    for source in [pkg / 'continued-row-validation/RowValidationSpec.lean.in',
+                   pkg / 'continued-work-outcomes/WorkOutcomes.lean.in',
+                   *(pkg / 'continued-outbox-gate' / (n + '.lean.in') for n in ('ReadyWorkGate', 'IssuedOutboxReads')),
+                   *(HERE.parents[1] / 'original-source-rows' / (n + '.lean.in')
+                     for n in ('OriginalRowsDriver', 'OriginalRowsInvariant')),
+                   OBSERVATION / 'proof-inputs/ContinuedDriverAgreement.lean.in',
+                   *(HERE / (n + '.lean.in') for n in ('ContinuedDriverActual', 'ReturnedRow', 'ReturnedCursorRow', PROOF))]:
+        files[source.stem] = source.read_bytes()
+    if receipt:
+        files['CurrentReceipt.lean'] = (HERE / 'CurrentReceipt.lean.in').read_bytes()
+    return files
+
+
 def check_protocol(full):
     registered = ROOT / 'verification/aeneas/foundations/SandproofFoundations'
     joint = full / 'generated' / LIB
@@ -74,17 +90,7 @@ def check(ready, tools, packages, mcp, output, *, receipt=False):
              if receipt or name in ('SandboxModel/ProofAuditCommand.lean', 'SandproofFoundations/TypesExternal.lean')}
     make_modules = receipt_modules if receipt else row_modules
     files.update(make_modules(full, both['generated']))
-    pkg = HERE.parent
-    for source in [pkg / 'continued-row-validation/RowValidationSpec.lean.in',
-                   pkg / 'continued-work-outcomes/WorkOutcomes.lean.in',
-                   *(pkg / 'continued-outbox-gate' / (n + '.lean.in') for n in ('ReadyWorkGate', 'IssuedOutboxReads')),
-                   *(HERE.parents[1] / 'original-source-rows' / (n + '.lean.in')
-                     for n in ('OriginalRowsDriver', 'OriginalRowsInvariant')),
-                   OBSERVATION / 'proof-inputs/ContinuedDriverAgreement.lean.in',
-                   *(HERE / (n + '.lean.in') for n in ('ContinuedDriverActual', 'ReturnedRow', 'ReturnedCursorRow', PROOF))]:
-        files[source.stem] = source.read_bytes()
-    if receipt:
-        files[root + '.lean'] = (HERE / (root + '.lean.in')).read_bytes()
+    files.update(proof_files(receipt=receipt))
     project = output / 'project'
     expected = leaf.write_project(project, files, root, 'unload-returned-row', packages, mcp)
     os.environ['SANDPROOF_FORMAL_PACKAGES'] = str(packages)

@@ -77,6 +77,7 @@ class GuardInputs(unittest.TestCase):
     def test_wrong_variant_must_reach_both_rejections_without_a_construction(self):
         log = ('decoded receipt kinds=25; early reads=0; optional reads=2\n'
                'recovered work at unavailable outbox: work refused; constructions=0\n'
+               'source process reads: [("refused", 0), ("refused", 0), ("refused", 0), ("refused", 0), ("refused", 0)]\n'
                'filtered outbox by Pause and original operation: ("work refused", 0) ("work refused", 0)\n'
                'ordered outbox errors: (("CorruptStore", 0), ("CorruptStore", 0))\n'
                'the saved no-request receipt must reach the question unchanged\n'
@@ -84,7 +85,7 @@ class GuardInputs(unittest.TestCase):
                ' right: ("NoRequest", "original question", 1, "original question", 2)\n'
                '    '+native.prior.READ+'\nFAILED. 0 passed; 1 failed;')
         native.assertion(log, native.MUTANT)
-        for bad in (log.replace('early reads=0', 'early reads=1'), log.replace('"CorruptStore", 0', '"CorruptStore", 1', 1),
+        for bad in (log.replace('source process reads:', 'changed source:'), log.replace('early reads=0', 'early reads=1'), log.replace('"CorruptStore", 0', '"CorruptStore", 1', 1),
                     log.replace('Returned', 'NoRequest'), log.replace('"CorruptStore"', '"Sql"'),
                     log.replace('work refused;', 'outbox prepare;'), log.replace('constructions=0', 'constructions=1'),
                     log.replace('original operation:', 'other operation:'), log.replace('ordered outbox errors:', 'late error:'), 'error: failed to compile'):

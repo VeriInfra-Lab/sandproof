@@ -79,6 +79,33 @@
     let by_pause = filtered_read(pause_text.as_str());
     let by_origin = filtered_read(origin_text.as_str());
     tx.execute_batch("DROP VIEW temp.outbox; DROP TABLE temp.proof_outbox_operation").unwrap();
+    // Read the original journal and change only the test provider's returned process value.
+    macro_rules! process_case {
+        ($case:literal) => {{
+            PROCESS_READS.with(|n| n.set(0));
+            let result = full::continued_ready_records::<ProcessEvidence<$case>>(
+                &tx, &world, &journal.namespace, local, &native,
+            );
+            let label = match result {
+                Ok(Some((question, action, raw))) => {
+                    let receipt: sandproof_protocol::WorkReceipt<Evidence> = serde_json::from_slice(&raw).unwrap();
+                    let observed = receipt.outcome.observation().unwrap();
+                    assert_eq!(observed.source_process_identity(action.command.command(), &action.identity.resource),
+                               Some(question.source().source.clone()));
+                    "match"
+                }
+                Err(JournalError::CorruptStore) => "refused",
+                other => panic!("unexpected source process result: {other:?}"),
+            };
+            (label, PROCESS_READS.with(|n| n.get()))
+        }};
+    }
+    let process_results = [process_case!(0), process_case!(1), process_case!(2), process_case!(3), process_case!(4)];
+    let expected_process = if kind == "NoRequest" {
+        [("match", 1), ("refused", 1), ("refused", 1), ("refused", 1), ("refused", 1)]
+    } else { [("refused", 0); 5] };
+    assert_eq!(process_results, expected_process);
+    eprintln!("source process reads: {process_results:?}");
     // Use the same receipted rows twice. Only the malformed row's position
     // differs. The work counter also observes whether the second match ran.
     tx.execute_batch(

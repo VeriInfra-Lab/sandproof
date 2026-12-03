@@ -29,6 +29,14 @@ class ReturnedRowInputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile(ready=True, receipt=True)
 
+    def test_process_extends_the_same_validated_receipt(self):
+        before, after = [profile(ready=True, rows=True, receipt=True, process=v)['charon_options'] for v in (False, True)]
+        self.assertEqual(before['start_from'], after['start_from'])
+        self.assertEqual(before['opaque'], after['opaque'])
+        self.assertEqual(len(set(after['include']) - set(before['include'])), 5)
+        with self.assertRaises(ValueError):
+            profile(ready=True, rows=True, process=True)
+
     def test_callback_drift_is_detected(self):
         with tempfile.TemporaryDirectory() as directory:
             a, b = [Path(directory) / name for name in ('a', 'b')]

@@ -1,0 +1,17 @@
+import SandproofJointRow.Funs
+import SandboxModel.ProofAuditCommand
+open Aeneas Aeneas.Std
+namespace SandproofSourceObservationRust
+namespace capture
+export SandproofJointRow.capture (SourceProcessIdentity)
+end capture
+namespace capture.SourceProcessIdentity.Insts.CoreCmpPartialEqSourceProcessIdentity
+export SandproofJointRow.capture.SourceProcessIdentity.Insts.CoreCmpPartialEqSourceProcessIdentity (eq)
+end capture.SourceProcessIdentity.Insts.CoreCmpPartialEqSourceProcessIdentity
+namespace capture.SourceProcessIdentity.mk
+export SandproofJointRow.capture.SourceProcessIdentity.mk (injEq)
+end capture.SourceProcessIdentity.mk
+namespace alloc.string.String.Insts.CoreCmpPartialEqString
+export SandproofJointRow.alloc.string.String.Insts.CoreCmpPartialEqString (eq)
+end alloc.string.String.Insts.CoreCmpPartialEqString
+end SandproofSourceObservationRust
