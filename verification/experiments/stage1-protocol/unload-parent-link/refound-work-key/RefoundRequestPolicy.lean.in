@@ -35,6 +35,10 @@ structure WorkReads (row : Row) (world : World) (q : Question) (plan : Plan) (ha
   epoch : q.identity.epoch = plan.epoch
   generation : q.identity.generation = plan.generation
   vm : q.identity.vm = saved.vm
+  payload : ∃ f source, full.SourceWorkRecord.full_capture row = .ok (some f) ∧
+    capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone f = .ok q.full ∧
+    SourceWork.impl.requirement row.work = .ok source ∧
+    capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone source = .ok q.source
   policy : ∃ record, sandbox_controller_core.model.World.sandbox_record world q.identity.key.sandbox =
     .ok (some record) ∧ sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone record.policy =
       .ok q.network_policy ∧ q.file_policy = record.file_policy
@@ -61,12 +65,12 @@ theorem returned_reads (row : Row) (world : World) (q : Question)
   obtain ⟨_ | record, readSandbox, done⟩ := bind_success done
   · reduceRead at done
   reduceRead at done
-  obtain ⟨_ | request, _, done⟩ := bind_success done
+  obtain ⟨_ | request, readFull, done⟩ := bind_success done
   · reduceRead at done
   reduceRead at done
-  obtain ⟨fullCopy, _, done⟩ := bind_success done
-  obtain ⟨source, _, done⟩ := bind_success done
-  obtain ⟨sourceCopy, _, done⟩ := bind_success done
+  obtain ⟨fullCopy, copiedFull, done⟩ := bind_success done
+  obtain ⟨source, readSource, done⟩ := bind_success done
+  obtain ⟨sourceCopy, copiedSource, done⟩ := bind_success done
   obtain ⟨network, cloned, done⟩ := bind_success done
   simp [capture.continuation.OriginalContinueWorkRequest.from_ended_source] at done
   subst q
@@ -77,7 +81,7 @@ theorem returned_reads (row : Row) (world : World) (q : Question)
       simpa [SandproofJointRow.core.option.Option.and_then, handEq,
         P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once] using readSaved
     exact ⟨plan, hand, saved, readKey, ⟨readPlan, handEq, picked⟩, readValid, gotReceipt, receiptGuard, vmGuard,
-      rfl, rfl, rfl, record, readSandbox, cloned, rfl⟩
+      rfl, rfl, rfl, ⟨request, source, readFull, copiedFull, readSource, copiedSource⟩, record, readSandbox, cloned, rfl⟩
 
 /-- Invert only the real parent's successful request return. Even when clones
     can fail or return different values, the exact policy clone call is exposed. -/

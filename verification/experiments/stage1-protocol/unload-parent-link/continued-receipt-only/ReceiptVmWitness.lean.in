@@ -2,6 +2,8 @@ import ReceiptVmProof
 import ReceiptVmInput
 import ReceiptVmCarriers
 
+import WorkOutcomes
+
 open Aeneas Aeneas.Std SandproofJointRow
 namespace SandboxModel.Stage1Protocol.ReceiptVm.Witness
 open RecoveredRowValidation ReceiptVmInput
@@ -189,6 +191,14 @@ theorem absent_sandbox (current : Option Vm) :
     exact ((value_difference_iff _ _ _ _ _ _ prior (fun _ => rfl)).mp diff).2 refused
   exact ⟨same.trans refused, refused⟩
 
+/-- The receipt-only parent violates the original error biconditional on the absent-VM witness. -/
+theorem fails_stop_contract : ¬ WorkOutcomes.StopContract wrong := by
+  intro contract
+  have mismatch := (WorkOutcomes.first_error_iff (row none) true .CorruptStore).1 counterexamples.1
+  have rejected := (contract.2 (row none) true .CorruptStore).2 mismatch
+  rw [counterexamples.2.1] at rejected
+  simp at rejected
+
 end SandboxModel.Stage1Protocol.ReceiptVm.Witness
 
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.counterexamples
@@ -196,3 +206,4 @@ end SandboxModel.Stage1Protocol.ReceiptVm.Witness
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.rejects
 
 #audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.absent_sandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.fails_stop_contract

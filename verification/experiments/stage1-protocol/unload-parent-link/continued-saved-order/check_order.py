@@ -124,6 +124,7 @@ def check(original, controls, tools, packages, mcp, out):
     files = common_files() | modules(original, correct['generated'])
     for name in ('RowValidationSpec', 'RowValidationProof'):
         files[name + '.lean'] = (row.HERE / (name + '.lean.in')).read_bytes()
+    files['WorkOutcomes.lean'] = (HERE.parent / 'continued-work-outcomes/WorkOutcomes.lean.in').read_bytes()
     files['SavedOrderActual.lean'] = actual
     for name in ('SavedOrderProof', ROOT):
         files[name + '.lean'] = (HERE / (name + '.lean.in')).read_bytes()

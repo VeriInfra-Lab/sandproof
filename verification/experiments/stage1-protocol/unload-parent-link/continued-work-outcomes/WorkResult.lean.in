@@ -1,0 +1,44 @@
+import ReturnedWorkIdentity
+import WorkOutcomes
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.WorkOutcomes
+open SandproofJointRow
+open controller.lifecycle_inbox.source_work
+open RecoveredRowValidation
+open RefoundRequestPolicy (WorkReads)
+variable [Representations] [Calls]
+
+/-- On the successful path even an abstract dependency must supply the data
+    that actually reached the constructor. No value-preserving clone is presumed here. -/
+theorem question_iff (r : Row) (w : World) (q : Question) :
+    work r w = .ok (.Ok (some q)) ↔ ∃ p h s, WorkReads r w q p h s := by
+  refine ⟨RefoundRequestPolicy.returned_reads r w q, ?_⟩
+  rintro ⟨p, h, s, key, ⟨plan, hand, saved⟩, valid, read, equal, vmGuard, epoch, generation, vm,
+    ⟨f, source, fullRead, fullCopy, sourceRead, sourceCopy⟩, ⟨box, boxRead, policyCopy, file⟩⟩
+  change full.validate.validate_record r w = _ at valid
+  simp only [work, full.continuation.work, key, plan, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, hand, SandproofJointRow.core.option.Option.and_then,
+    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once,
+    saved, valid, read, equal, vmGuard, boxRead, fullRead, fullCopy, sourceRead, sourceCopy, policyCopy,
+    bind_tc_ok, Bool.false_eq_true, ↓reduceIte, capture.continuation.OriginalContinueWorkRequest.from_ended_source]
+  rw [← epoch, ← generation, ← vm, ← file]
+
+/-- Exact contract for every business return. The outer Aeneas Result retains
+    fail/div; those outcomes do not establish any of these completed reads. -/
+def Completed (r : Row) (w : World) : core.result.Result (Option Question) JournalError → Prop
+  | .Ok none => NoWork r w
+  | .Err e => FirstError r w e
+  | .Ok (some q) => ∃ p h s, WorkReads r w q p h s
+
+theorem completed_iff (r : Row) (w : World) (out : core.result.Result (Option Question) JournalError) :
+    work r w = .ok out ↔ Completed r w out := by
+  rcases out with (_ | q) | e
+  · exact no_work_iff r w
+  · exact question_iff r w q
+  · exact first_error_iff r w e
+
+end SandboxModel.Stage1Protocol.WorkOutcomes
+
+#audit_controller_proof SandboxModel.Stage1Protocol.WorkOutcomes.question_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.WorkOutcomes.completed_iff
