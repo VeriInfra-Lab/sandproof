@@ -1,0 +1,31 @@
+    fn check_returned_copy(
+        issued: &crate::capture::OriginalContinueWorkRequest,
+        returned: &crate::capture::OriginalContinueWorkRequest,
+    ) {
+        assert_eq!(returned, issued);
+        for field in ["identity", "full", "source", "end", "network", "file"] {
+            let mut identity = issued.identity();
+            let mut full = issued.full().clone();
+            let mut source = issued.source().clone();
+            let mut end = issued.end_receipt();
+            let mut network = issued.network_policy().clone();
+            let mut file = issued.file_policy();
+            match field {
+                "identity" => identity.generation ^= 1,
+                "full" => full.memory_bytes ^= 1,
+                "source" => source.limits.max_configuration_bytes ^= 1,
+                "end" => end.end_binding[31] ^= 1,
+                "network" => network = match network {
+                    core::NetworkPolicy::DenyAll => core::NetworkPolicy::StaticAllowlist(Vec::new()),
+                    _ => core::NetworkPolicy::DenyAll,
+                },
+                "file" => file.digest.0 ^= 1,
+                _ => unreachable!(),
+            }
+            let different = crate::capture::OriginalContinueWorkRequest::from_ended_source(
+                identity, full, source, end, network, file,
+            );
+            assert_ne!(returned, &different, "returned request lost {field}");
+        }
+        eprintln!("returned work copy: same original; six single-field differences");
+    }

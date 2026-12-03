@@ -1,0 +1,50 @@
+import ReturnedActivation
+import QuestionCloneReuse
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.ReturnedQuestion
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation IssuedOutboxReads ReturnedRow
+open sandbox_controller_core.capture.continuation
+
+theorem clone_identity (i : OriginalContinueIdentity) :
+    OriginalContinueIdentity.Insts.CoreCloneClone.clone i = .ok i := rfl
+
+theorem clone_end (e : CaptureWorkEndReceipt) :
+    CaptureWorkEndReceipt.Insts.CoreCloneClone.clone e = .ok e := rfl
+
+/-- The last clone on the accepted row preserves the entire issued request. -/
+theorem clone_question (q : Question) : cloneQuestion q = .ok q := by
+  cases q
+  simp [cloneQuestion, capture.continuation.OriginalContinueWorkRequest.Insts.CoreCloneClone.clone,
+    clone_identity, clone_end]
+
+variable [Representations] [Calls]
+
+theorem row_iff {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (input : Input) (id : ReadyWorkGate.Id) (s : codec.Sources) (w : World) (ns : Str)
+    (q : Question) (seen : Bool) (copy : Question) (a : Action) (raw : Bytes) :
+    continued_row host serde input id s w ns q seen = .ok (.Ok (some (copy, a, raw))) ↔
+      Nonempty (Matched host serde input id s w ns q a raw) ∧ seen = false ∧ q = copy := by
+  simpa only [clone_question, Result.ok.injEq] using returned_iff host serde input id s w ns q seen copy a raw
+
+theorem returned_question {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : ReadyWorkGate.Binding) (v : ReadyWorkGate.Native)
+    (e : Evidence) (returned : ready_records host serde conn w ns b v = .ok (.Ok (some e))) :
+    ∃ (issued : Issued host serde conn w ns b v e)
+      (origin : Origin host serde issued.cursor issued.id issued.sources w ns issued.question e),
+      e.1 = issued.question ∧ e.2.1.command.logical.command = ReturnedActivation.expected issued.id ∧
+      origin.matched.receipt.identity = e.2.1.identity := by
+  obtain ⟨issued, origin, cmd, _, _, identity, _⟩ :=
+    ReturnedActivation.returned_activation host serde conn w ns b v e returned
+  have copy := origin.cloned
+  rw [clone_question] at copy
+  exact ⟨issued, origin, (Result.ok.injEq.mp copy).symm, cmd, identity⟩
+
+end SandboxModel.Stage1Protocol.ReturnedQuestion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedQuestion.clone_identity
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedQuestion.clone_end
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedQuestion.clone_question
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedQuestion.row_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedQuestion.returned_question

@@ -9,6 +9,7 @@ import subprocess
 from check_rows import (HERE, LIB, ROOT, capture, check_protocol, common_files, compare, declarations, leaf,
                         proof_files, read, shared_work)
 from receipt_profile import ACTIVATION_METHODS, CORE, PROCESS, PROCESS_EQ
+from question_clone import reuse
 from row_view import receipt_functions, receipt_modules
 
 SOURCE = HERE.parents[1] / 'source-observation'
@@ -64,13 +65,14 @@ def check_activation(generated):
             raise ValueError('different original command type: ' + name)
 
 
-def check(parent, tools, packages, mcp, output, *, activation=False):
+def check(parent, tools, packages, mcp, output, *, activation=False, question=False):
     if subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT):
         raise ValueError('expected clean candidate')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     opts = dict(ready=True, rows=True, receipt=True)
-    parent_opts = dict(opts, process=activation)
-    child_opts = dict(opts, process=True, activation=activation)
+    activation = activation or question
+    parent_opts = dict(opts, process=activation, activation=question)
+    child_opts = dict(opts, process=True, activation=activation, question=question)
     base, _, _ = read(parent, 'original', tools, **parent_opts)
     if base['source'] != head:
         raise ValueError('validated receipt belongs to another revision')
@@ -96,6 +98,17 @@ def check(parent, tools, packages, mcp, output, *, activation=False):
         case = 'returned-activation'
         check_activation(full / generated)
         files[root + '.lean'] = (HERE / (root + '.lean.in')).read_bytes()
+    if question:
+        root = 'ReturnedQuestion'
+        case = 'returned-question'
+        clone = 'capture.continuation.OriginalContinueWorkRequest.Insts.CoreCloneClone.clone'
+        old, new = [declarations(folder / generated / 'Funs.lean', clone) for folder in (parent, full)]
+        if set(old) != {clone} or old != new:
+            raise ValueError('different final clone in the issued row')
+        files['QuestionCloneReuse.lean'] = reuse(full / generated)
+        foundation = 'SandboxModel/Foundations/Cloning.lean'
+        files[foundation] = (ROOT / foundation).read_bytes()
+        files[root + '.lean'] = (HERE / (root + '.lean.in')).read_bytes()
     project = output / 'project'
     expected = leaf.write_project(project, files, root, 'unload-returned-process', packages, mcp)
     os.environ['SANDPROOF_FORMAL_PACKAGES'] = str(packages)
@@ -104,7 +117,12 @@ def check(parent, tools, packages, mcp, output, *, activation=False):
     checked = json.loads((physical / 'checked.json').read_bytes())
     if read(parent, 'original', tools, **parent_opts)[0] != base or read(full, 'original', tools, **child_opts)[0] != current:
         raise ValueError('current receipt or process capture changed during checking')
-    links = dict(process_ir=base['ir'], activation_ir=current['ir']) if activation else dict(receipt_ir=base['ir'], process_ir=current['ir'])
+    before, after = ('receipt_ir', 'process_ir')
+    if activation:
+        before, after = ('process_ir', 'activation_ir')
+    if question:
+        before, after = ('activation_ir', 'question_ir')
+    links = {before: base['ir'], after: current['ir']}
     leaf.write_json(output / 'result.json', dict(complete=True, source=head, archive=current['archive'], **links, actual=actual,
                     commands=current['commands'] + checked['commands'], ning_acceptance=False))
 
@@ -114,7 +132,8 @@ if __name__ == '__main__':
     for name in ('parent', 'tools', 'packages', 'lean-mcp', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--activation', action='store_true', help='expand the command filter on the checked process view')
+    parser.add_argument('--question', action='store_true', help='expand the complete clone on the checked activation view')
     args = parser.parse_args()
     os.umask(0o077)
     check(*(p.resolve(strict=True) for p in (args.parent, args.tools, args.packages, args.lean_mcp)),
-          args.output.resolve(), activation=args.activation)
+          args.output.resolve(), activation=args.activation, question=args.question)

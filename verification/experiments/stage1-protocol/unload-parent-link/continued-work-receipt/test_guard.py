@@ -86,6 +86,8 @@ class GuardInputs(unittest.TestCase):
                ' right: ("NoRequest", "original question", 1, "original question", 2)\n'
                '    '+native.prior.READ+'\nFAILED. 0 passed; 1 failed;')
         native.assertion(log, native.MUTANT)
+        with self.assertRaisesRegex(ValueError, 'complete question'):
+            native.assertion(log + 'returned work copy: same original; six single-field differences', native.MUTANT)
         for bad in (log.replace('activation filter:', 'activation skipped:'), log.replace('source process reads:', 'changed source:'), log.replace('early reads=0', 'early reads=1'), log.replace('"CorruptStore", 0', '"CorruptStore", 1', 1),
                     log.replace('Returned', 'NoRequest'), log.replace('"CorruptStore"', '"Sql"'),
                     log.replace('work refused;', 'outbox prepare;'), log.replace('constructions=0', 'constructions=1'),

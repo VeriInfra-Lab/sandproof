@@ -39,6 +39,7 @@
         PROCESS_READS.with(|n| n.set(0));
         let label = match full::continued_ready_records::<ProcessEvidence<0>>(&tx, &world, &journal.namespace, local, &native) {
             Ok(Some((question, action, raw))) => {
+                check_returned_copy(&full::proof_recovered_work(row, &world).unwrap().unwrap(), &question);
                 assert_eq!(question.identity(), recovered);
                 assert_eq!((action, raw), (original_action.clone(), original_receipt.clone()));
                 "original"

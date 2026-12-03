@@ -16,9 +16,7 @@ theorem clone_process (s : Process) :
   simp [capture.SourceProcessIdentity.Insts.CoreCloneClone.clone, core.clone.impls.CloneU32.clone,
     core.clone.impls.CloneU64.clone, alloc.string.String.Insts.CoreCloneClone.clone, lift]
 
-variable [Representations] [Calls]
-
-theorem compare_slot (slot : Option Process) (wanted : Process) :
+theorem compare_slot [Representations] [Calls] (slot : Option Process) (wanted : Process) :
     sourceDiff slot (some wanted) = .ok (decide (slot ≠ some wanted)) := by
   cases slot with
   | none => simp [sourceDiff, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
@@ -28,7 +26,7 @@ theorem compare_slot (slot : Option Process) (wanted : Process) :
       core.option.Option.Insts.CoreCmpPartialEqOption.eq, SourceObservation.Equality.source_eq]
 
 /-- Other fields may use effectful clone dictionaries. Any returned copy still carries the same process. -/
-theorem requirement_source (x y : Requirement)
+theorem requirement_source [Representations] [Calls] (x y : Requirement)
     (done : capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone x = .ok y) :
     y.source = x.source := by
   unfold capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone at done
@@ -41,6 +39,8 @@ theorem requirement_source (x y : Requirement)
   simp only [Result.ok.injEq] at final
   cases final
   rfl
+
+variable [Representations] [Calls]
 
 theorem question_source (q copy : Question) (done : cloneQuestion q = .ok copy) :
     copy.source.source = q.source.source := by
