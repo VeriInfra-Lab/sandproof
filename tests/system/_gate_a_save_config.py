@@ -21,6 +21,12 @@ def value_or_error(condition, message):
         raise ValueError(message)
 
 
+def validate_delete_shared_selection(enabled, *, gate_b, cold_fork, package_inputs, matrix, fault_inputs):
+    value_or_error(not enabled or (gate_b and cold_fork and all(package_inputs) and matrix is None
+                   and not any(fault_inputs)),
+                   'delete-shared requires the ordinary isolated Gate B whole-root cold configuration')
+
+
 def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None, gate_c=False, branch_restore=False):
     if branch_restore:
         value_or_error(gate_b and not (cold_fork or live_restore or gate_c)

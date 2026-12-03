@@ -22,7 +22,10 @@ from _gate_a_guest_assets import verify_assets
 from _gate_a_save_diagnostic import SaveDiagnostic
 from _gate_a_saved_b import consume, match_saved_b, verify_material_version, workload_witness
 from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, ready_host_log, wait_running
-from _gate_a_save_config import WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_gate_selection, validate_profile, value_or_error as need
+from _gate_a_save_config import (
+    WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_delete_shared_selection, validate_gate_selection,
+    validate_profile, value_or_error as need,
+)
 from _hot_fanout_config import descriptor_digest
 from _runtime_services import RuntimeServices
 from _training_checkpoint_routes import CheckpointRoutes, original_running, path_id
@@ -619,9 +622,9 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
              args.whole_root_fork_fault_seal_sha256)
     need(not any(fault) or all(fault) and args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None,
          'fault media is reserved for one explicitly selected whole-root cold trial')
-    need(not args.gate_b_delete_shared or (args.gate_b and args.cold_fork and all(package_inputs)
-         and matrix_configure is None and not any(fault)),
-         'delete-shared requires the ordinary isolated Gate B whole-root cold configuration')
+    validate_delete_shared_selection(
+        args.gate_b_delete_shared, gate_b=args.gate_b, cold_fork=args.cold_fork,
+        package_inputs=package_inputs, matrix=matrix_configure, fault_inputs=fault)
     admission = nullcontext()
     if all(fault):
         from training_checkpoint_fork_fault_config import admit_fault_media
