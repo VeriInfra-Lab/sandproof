@@ -98,6 +98,135 @@ pub(crate) async fn observe_center(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireCacheRequest {
+    cache: sandproof_internal::cache::CacheAvailability,
+    version: sandproof_controller_service::CheckpointMaterialVersionKey,
+}
+
+pub(crate) async fn retire_checkpoint_cache(
+    config: &Path,
+    request: &Path,
+) -> Result<(), Box<dyn Error>> {
+    use sandbox_controller_core::maintenance::slots::HostSlotPhase;
+
+    let config = read_configuration(config)?;
+    let item: RetireCacheRequest = serde_json::from_slice(&read_protected(request, 0, 4096)?)?;
+    let (contract, _) = config.validate_static()?;
+    let preparation = config
+        .checkpoint_preparation
+        .as_ref()
+        .ok_or("checkpoint material root is unavailable")?;
+    private_root_path(&preparation.root)?;
+    let digest = item.version.template.as_bytes();
+    if item.cache.node != config.inbox.node
+        || item.cache.revision != item.version.template_revision
+        || item.version.scope.as_str() != sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+        || &item.cache.digest != digest
+        || config
+            .checkpoint_save
+            .as_ref()
+            .is_some_and(|save| save.revision == item.cache.revision)
+        || preparation
+            .readers
+            .iter()
+            .any(|reader| reader.revision == item.cache.revision)
+        || preparation
+            .material_versions
+            .iter()
+            .any(|version| version.key.template.as_bytes() == digest)
+    {
+        return Err(
+            "original cache is foreign or still used by protected host configuration".into(),
+        );
+    }
+    validate_config(&config.native)?;
+    preflight_journal_configuration(&config.native, &contract)?;
+    let audit = ControllerJournal::audit_lifecycle_complete(
+        &config.native.database,
+        &config.native.namespace,
+        &contract.bounded,
+        &contract.maintenance,
+        &config.inbox,
+    )?;
+    if audit.source_observation != config.source_observation {
+        return Err("stored source observation limits do not match protected configuration".into());
+    }
+    let node_config = node_configuration(&config.native, contract.bounded.clone());
+    let _physical = validate_physical_storage(&config.native, &node_config)?;
+    let mut pins = node_config
+        .hot_fanout_template
+        .iter()
+        .chain(&node_config.retained_hot_fanout_templates)
+        .map(|pin| pin.descriptor_digest)
+        .collect::<Vec<_>>();
+    if let Some(catalog) = &config.native.templates {
+        for template in &catalog.templates {
+            if template
+                .kernel
+                .path
+                .starts_with(&config.template_cache.root)
+                || template
+                    .rootfs
+                    .path
+                    .starts_with(&config.template_cache.root)
+            {
+                return Err("a protected native template uses the managed cache".into());
+            }
+            pins.push(template.canonical_digest()?);
+        }
+    }
+    if node_config.rootfs.starts_with(&config.template_cache.root)
+        || node_config.kernel.starts_with(&config.template_cache.root)
+    {
+        return Err("the protected host bootstrap uses the managed cache".into());
+    }
+    let node = LinuxWorker::new(node_config)?;
+    let source = ProtectedHostEpochSource::at(config.protected_bootstrap_path.clone())?;
+    if config.inbox.host_epoch.as_ref()
+        != Some(&node.host_epoch_registration(&source, &config.inbox.node)?)
+    {
+        return Err("stored host bootstrap registration does not match protected material".into());
+    }
+    let mut journal = open_journal(
+        config.native.database.clone(),
+        &config.native.namespace,
+        &contract,
+    )?;
+    audit_host_inventory(&node, &journal)?;
+    if node
+        .host_slot_inventory()?
+        .iter()
+        .any(|(_, phase)| *phase != HostSlotPhase::Free)
+        || journal
+            .host_slot_inventory()?
+            .iter()
+            .any(|(_, phase)| *phase != HostSlotPhase::Free)
+        || !journal.uncertain_actions()?.is_empty()
+    {
+        return Err("the original host still owns live or uncertain work".into());
+    }
+    config
+        .artifact_source
+        .client(config.inbox.node.clone())?
+        .read_cache_cutoff(&item.cache)
+        .await?;
+    let receipt = cache::retirement::release(
+        &config.template_cache,
+        &mut journal,
+        &preparation.root,
+        &item.cache,
+        &pins,
+        |journal| {
+            journal.retire_checkpoint_material_version(&preparation.root, &item.version)?;
+            Ok(())
+        },
+    )?;
+    serde_json::to_writer(std::io::stdout().lock(), &receipt)?;
+    Ok(())
+}
+
 /// Explicit provisioning; neither normal service startup nor audit may create
 /// missing authority or replace an older experimental format.
 pub(crate) fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {

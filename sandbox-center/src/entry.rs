@@ -21,6 +21,20 @@ pub fn execute(command: Command) -> Result<(), &'static str> {
     match command {
         Command::Initialize(path) => initialize(load(&path)?),
         Command::Audit(path) => inspect(load(&path)?),
+        Command::CutoffCheckpointCache(config, request) => {
+            let inputs = load(&config)?;
+            let bytes = sandproof_internal::read_protected(
+                &request,
+                rustix::process::geteuid().as_raw(),
+                4096,
+            )
+            .map_err(|_| "protected cache cutoff request rejected")?;
+            let item =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid cache cutoff request")?;
+            inputs.cutoff_checkpoint_cache(&item)?;
+            serde_json::to_writer(std::io::stdout().lock(), &item)
+                .map_err(|_| "cache cutoff receipt output failed; repeat original request")
+        }
         Command::AppendCheckpointCarrier(previous, desired) => {
             let receipt = load(&previous)?
                 .append_checkpoint_carrier(&load(&desired)?)

@@ -820,11 +820,332 @@ mod reply_loss;
 
 #[cfg(target_os = "linux")]
 #[test]
+fn node_cache_cutoff_survives_redis_restart_without_removing_global_template() {
+    use crate::business::SharedBusinessAuthority;
+    use sandproof_center_store::{RedisLedger, WriterLease, authority::CenterAuthority};
+    use sandproof_internal::cache::{CacheAvailability, CacheRequest};
+
+    let mut redis = engine::Engine::new();
+    let fixture = Fixture::new();
+    let mut config = fixture.with_checkpoint_save();
+    config["redis"]["address"] = json!(redis.address);
+    let redis_conf = fs::read_to_string(redis.root.path().join("redis.conf")).unwrap();
+    config["redis"]["username"] = json!("default");
+    config["redis"]["password"] = json!(
+        redis_conf
+            .lines()
+            .find_map(|line| line.strip_prefix("requirepass "))
+            .unwrap()
+    );
+    let open = |initialize| {
+        let inputs = fixture.load(&config).unwrap();
+        let lease = WriterLease::acquire(
+            &inputs.writer_root,
+            inputs.provisioning.center.deployment().clone(),
+        )
+        .unwrap();
+        let ledger = if initialize {
+            RedisLedger::initialize(
+                inputs.redis_endpoint,
+                inputs.store,
+                lease,
+                &inputs.provisioning,
+            )
+            .unwrap()
+            .0
+        } else {
+            RedisLedger::open(inputs.redis_endpoint, inputs.store, lease)
+                .unwrap()
+                .0
+        };
+        SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap())
+    };
+    let authority = open(true);
+    let original = authority.snapshot().unwrap();
+    let (revision, descriptor) = original.metadata.static_artifacts().unwrap().remove(0);
+    let item = CacheAvailability {
+        node: original.center.nodes()[0].identity.clone(),
+        revision,
+        digest: descriptor.canonical_digest().unwrap(),
+    };
+    let request = CacheRequest {
+        node: item.node.clone(),
+        revision: item.revision.clone(),
+        digest: item.digest,
+        descriptor: descriptor.clone(),
+    };
+    assert!(authority.cutoff_checkpoint_cache(&item).is_err());
+    authority.register_cache(&request, &item).unwrap();
+    authority.cutoff_checkpoint_cache(&item).unwrap();
+    drop(authority);
+    redis.stop();
+    redis.start();
+    let authority = open(false);
+    authority.cutoff_checkpoint_cache(&item).unwrap();
+    assert!(authority.register_cache(&request, &item).is_err());
+    let reopened = authority.snapshot().unwrap();
+    assert!(reopened.metadata.cache_cutoff(&item));
+    assert_eq!(
+        reopened
+            .metadata
+            .artifact_binding(&item.revision, &item.digest)
+            .unwrap(),
+        descriptor
+    );
+    assert!(reopened.center.nodes()[0].templates.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "two phases reopen one authority and keep both original B receipts"
+    reason = "assemble the protected node and carrier combinations used by real Redis"
 )]
+fn cache_cutoff_crosses_256_and_respects_original_redis_budget() {
+    use crate::{CheckpointLimits, business::SharedBusinessAuthority};
+    use sandproof_center_core::{AvailableTemplate, NodeMode, NodeRole};
+    use sandproof_center_store::{
+        RedisLedger, authority::CenterAuthority, business::BusinessMetadata,
+    };
+    use sandproof_internal::cache::CacheAvailability;
+    use sandproof_protocol::{
+        checkpoint::host::WholeRootSaveMaterial,
+        internal::{NodeIdentity, lifecycle::Resources},
+        lifecycle::ContentDigest,
+    };
+
+    let mut redis = engine::Engine::new();
+    let fixture = Fixture::new();
+    let original = fixture.load(&fixture.config).unwrap();
+    let mut catalog: TemplateCatalog =
+        serde_json::from_value(fixture.config["templates"].clone()).unwrap();
+    let initial = catalog.templates.pop().unwrap();
+    catalog.aliases.clear();
+
+    let mut registrations = Vec::new();
+    let mut versions = Vec::new();
+    for byte in 1..=32_u8 {
+        let mut binding = initial.clone();
+        binding.template_id = format!("carrier-{byte}");
+        binding.owner = Some(1);
+        binding.kernel.sha256 =
+            "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e".into();
+        binding.kernel.size_bytes = 45_435_440;
+        binding.rootfs.path = format!("/protected/carrier-{byte}/rootfs").into();
+        binding.rootfs.sha256 = format!("{byte:02x}").repeat(32);
+        let revision: sandproof_protocol::ResourceId =
+            format!("{}-{}", binding.template_id, binding.revision)
+                .as_str()
+                .try_into()
+                .unwrap();
+        let material = WholeRootSaveMaterial {
+            template: ContentDigest::from_sha256(binding.canonical_digest().unwrap()),
+            base: ContentDigest::from_sha256([byte; 32]),
+            tool: ContentDigest::from_sha256([101; 32]),
+            writer_runtime: ContentDigest::from_sha256([102; 32]),
+            mount_rules: ContentDigest::from_sha256([103; 32]),
+            capture_policy: ContentDigest::from_sha256([104; 32]),
+        };
+        versions.push((revision.clone(), material));
+        registrations.push(TemplateRegistration {
+            revision,
+            template_id: binding.template_id.clone(),
+        });
+        catalog.templates.push(binding);
+    }
+    let templates = versions
+        .iter()
+        .map(|(revision, _)| revision.clone())
+        .collect();
+    let mut metadata = RegistryMetadata::new(
+        catalog,
+        registrations,
+        original.provisioning.metadata.registry().config().clone(),
+        MetadataBudget {
+            max_certificate_bytes: 65_536,
+        },
+        None,
+    )
+    .unwrap()
+    .with_registered_checkpoint_versions(
+        CheckpointLimits {
+            max_operations: 1,
+            max_storage_bytes_per_owner: 1024,
+            max_executions_per_owner: 1,
+            default_retention_ms: 1000,
+            max_retention_ms: 1000,
+            result_retention_ms: 1000,
+        },
+        templates,
+        versions.clone(),
+        Vec::new(),
+    )
+    .unwrap();
+
+    let deployment = engine::deployment();
+    let resources = original.provisioning.center.nodes()[0].limit;
+    let mut cutoffs = Vec::new();
+    let mut available = Vec::new();
+    let nodes = (1..=9)
+        .map(|index| {
+            let identity = NodeIdentity {
+                deployment_id: deployment.clone(),
+                node_id: format!("cutoff-host-{index}").as_str().try_into().unwrap(),
+                node_generation: 1.try_into().unwrap(),
+            };
+            let templates = versions
+                .iter()
+                .skip(1)
+                .filter_map(|(revision, material)| {
+                    let item = CacheAvailability {
+                        node: identity.clone(),
+                        revision: revision.clone(),
+                        digest: material.template.into_bytes(),
+                    };
+                    if cutoffs.len() < 256 {
+                        cutoffs.push(item);
+                        None
+                    } else {
+                        available.push(item.clone());
+                        Some(AvailableTemplate {
+                            revision: item.revision,
+                            digest: item.digest,
+                        })
+                    }
+                })
+                .collect();
+            NodeRegistration {
+                identity,
+                role: NodeRole::Runtime,
+                mode: NodeMode::Accepting,
+                limit: resources,
+                free: Resources::ZERO,
+                templates,
+                protocol_version: 2,
+                healthy_until_ms: 0,
+                retention_slots: 2,
+            }
+        })
+        .collect();
+    let center = CenterState::new(
+        deployment.clone(),
+        Bounds {
+            max_nodes: 9,
+            max_templates_per_node: 32,
+            max_sandboxes: 2,
+            operations_per_sandbox: 4,
+            max_options_bytes: 4096,
+            result_retention_ms: 1000,
+            platform: resources,
+        },
+        nodes,
+        vec![TenantBudget {
+            tenant: "1".try_into().unwrap(),
+            limit: resources,
+        }],
+        CenterIdentity {
+            deployment,
+            center: "center".try_into().unwrap(),
+        },
+        vec![LifecycleWindow {
+            owner: "1".try_into().unwrap(),
+            window: 1.try_into().unwrap(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(cutoffs.len(), 256);
+    let first = cutoffs[0].clone();
+    let mut wire = serde_json::to_value(metadata).unwrap();
+    wire["cache_cutoffs"] = json!(cutoffs);
+    metadata = serde_json::from_value(wire).unwrap();
+    let provisioned = BusinessEnvelope { center, metadata };
+    assert!(provisioned.is_valid());
+
+    let mut next_metadata = serde_json::to_value(&provisioned.metadata).unwrap();
+    next_metadata["cache_cutoffs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(available[0]));
+    let next: RegistryMetadata = serde_json::from_value(next_metadata).unwrap();
+    let budget = provisioned.center.required_authority_bytes() + next.required_block_bytes();
+    assert!(budget > provisioned.required_block_bytes());
+    let (ledger, _) = RedisLedger::initialize(
+        engine::endpoint(redis.address),
+        engine::Engine::config(budget),
+        redis.lease(),
+        &provisioned,
+    )
+    .unwrap();
+    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    authority.cutoff_checkpoint_cache(&available[0]).unwrap();
+    let durable = redis.durable_block().1;
+    assert_eq!(
+        authority.cutoff_checkpoint_cache(&available[1]),
+        Err(sandproof_api::PortError::QuotaExceeded)
+    );
+    assert_eq!(redis.durable_block().1, durable);
+    drop(authority);
+
+    redis.stop();
+    redis.start();
+    let (ledger, _) = RedisLedger::<BusinessEnvelope<RegistryMetadata>>::open(
+        engine::endpoint(redis.address),
+        engine::Engine::config(budget),
+        redis.lease(),
+    )
+    .unwrap();
+    let reopened = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    reopened.cutoff_checkpoint_cache(&first).unwrap();
+    reopened.cutoff_checkpoint_cache(&available[0]).unwrap();
+    let snapshot = reopened.snapshot().unwrap();
+    assert_eq!(snapshot.required_block_bytes(), budget);
+    assert!(snapshot.metadata.cache_cutoff(&first));
+    assert!(snapshot.metadata.cache_cutoff(&available[0]));
+    assert!(!snapshot.metadata.cache_cutoff(&available[1]));
+    let remaining = snapshot
+        .center
+        .nodes()
+        .iter()
+        .find(|node| node.identity == available[1].node)
+        .unwrap();
+    assert!(remaining.templates.iter().any(|template| {
+        template.revision == available[1].revision && template.digest == available[1].digest
+    }));
+    assert_eq!(redis.durable_block().1, durable);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
+    whole_root_ledger_scenario(WholeRootLedgerScenario::RollBack);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn independent_v7_checkpoint_keeps_cold_fork_after_v6_cache_cutoff() {
+    whole_root_ledger_scenario(WholeRootLedgerScenario::RetireIndependent);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn v7_checkpoint_with_v6_file_parent_blocks_v6_cache_cutoff() {
+    whole_root_ledger_scenario(WholeRootLedgerScenario::RetainReferenced);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WholeRootLedgerScenario {
+    RollBack,
+    RetireIndependent,
+    RetainReferenced,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise protected role changes and exact receipts on one real Redis ledger"
+)]
+fn whole_root_ledger_scenario(scenario: WholeRootLedgerScenario) {
     use crate::{
         AuthorityPort, LifecyclePolicy,
         business::{HistoricalForkProvision, SharedBusinessAuthority},
@@ -989,7 +1310,7 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         ),
         (
             "/checkpoint_save/registered_whole_roots/0/material/base",
-            json!(old_material.base),
+            json!(digest(251)),
         ),
         (
             "/checkpoint_save/registered_whole_roots/0/material/writer_runtime",
@@ -1079,7 +1400,8 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
                 policy: &crate::CheckpointSavePolicy,
                 create: &CreateParameters,
                 material: WholeRootSaveMaterial,
-                sequence: u64| {
+                sequence: u64,
+                physical_parents: Vec<crate::checkpoint::MaterialParent>| {
         let selected = SharedBusinessAuthority::snapshot(authority)
             .unwrap()
             .metadata
@@ -1139,26 +1461,41 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
                 retention_ms: None,
             },
         };
-        let accepted = authority
-            .accept_checkpoint_save_for_writer(
+        let standard = physical_parents.is_empty();
+        let allocation = crate::checkpoint::Allocation::Save {
+            checkpoint: format!(
+                "cp-{}-{:016x}-{sequence:016x}",
+                owner.as_str(),
+                request.window.get()
+            )
+            .as_str()
+            .try_into()
+            .unwrap(),
+            scope: if standard {
+                policy.scope.clone()
+            } else {
+                "workspace".try_into().unwrap()
+            },
+            storage_bytes: policy.storage_bytes.get(),
+        };
+        let accepted = if standard {
+            authority.accept_checkpoint_save_for_writer(
                 &owner,
                 &request,
-                crate::checkpoint::Allocation::Save {
-                    checkpoint: format!(
-                        "cp-{}-{:016x}-{sequence:016x}",
-                        owner.as_str(),
-                        request.window.get()
-                    )
-                    .as_str()
-                    .try_into()
-                    .unwrap(),
-                    scope: policy.scope.clone(),
-                    storage_bytes: policy.storage_bytes.get(),
-                },
+                allocation,
                 policy.writer_revision.as_ref(),
                 NOW,
             )
-            .unwrap();
+        } else {
+            authority.accept_checkpoint_operation_with_parents(
+                &owner,
+                &request,
+                allocation,
+                physical_parents.clone(),
+                NOW,
+            )
+        }
+        .unwrap();
         let plan = authority
             .claim_checkpoint_dispatch(&accepted.operation)
             .unwrap();
@@ -1167,8 +1504,8 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
             manifest: digest(u8::try_from(sequence).unwrap()),
             adoption: digest(55),
             reserved_bytes: 72.try_into().unwrap(),
-            physical_parents: vec![],
-            whole_root_material: Some(material),
+            physical_parents,
+            whole_root_material: standard.then_some(material),
         };
         let host = plan.host.clone();
         let wrong = if material == old_material {
@@ -1292,7 +1629,23 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
         );
     };
 
-    let old_b = save(&mut authority, &old_policy, &old_create, old_material, 1u64);
+    let old_b = save(
+        &mut authority,
+        &old_policy,
+        &old_create,
+        old_material,
+        1,
+        Vec::new(),
+    );
+    assert!(
+        authority
+            .cutoff_checkpoint_cache(&CacheAvailability {
+                node: node.identity.clone(),
+                revision: old_create.template_revision.clone(),
+                digest: old_create.template_digest,
+            })
+            .is_err()
+    );
     let previous = authority.snapshot().unwrap();
     let proposed = fixture.load(&old_config).unwrap();
     assert!(
@@ -1394,7 +1747,94 @@ fn registered_whole_root_writers_switch_and_roll_back_on_one_ledger() {
             .unwrap(),
         old_b
     );
-    let new_b = save(&mut upgraded, &new_policy, &new_create, new_material, 3u64);
+    let physical_parents = if scenario == WholeRootLedgerScenario::RetainReferenced {
+        let before = upgraded.snapshot().unwrap();
+        let (_, _, adoption, source_host) = before
+            .metadata
+            .checkpoints
+            .as_ref()
+            .unwrap()
+            .checkpoint(&owner, &old_b.checkpoint, NOW)
+            .unwrap();
+        assert_eq!(source_host, &node.identity);
+        vec![crate::checkpoint::MaterialParent {
+            checkpoint: old_b.checkpoint.clone(),
+            adoption,
+            kind: crate::checkpoint::MaterialKind::FileLayer,
+        }]
+    } else {
+        Vec::new()
+    };
+    let new_b = save(
+        &mut upgraded,
+        &new_policy,
+        &new_create,
+        new_material,
+        3,
+        physical_parents,
+    );
+    if scenario != WholeRootLedgerScenario::RollBack {
+        let delete = Request {
+            protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+            window: 1.try_into().unwrap(),
+            sequence: 5.try_into().unwrap(),
+            action: Action::Delete {
+                checkpoint: old_b.checkpoint.clone(),
+            },
+        };
+        upgraded
+            .logically_delete_checkpoint(&owner, &delete, NOW)
+            .unwrap();
+        let retirement =
+            upgraded.begin_checkpoint_material_retirement(&owner, &old_b.checkpoint, NOW);
+        let retained = scenario == WholeRootLedgerScenario::RetainReferenced;
+        if retained {
+            assert!(retirement.is_err());
+        } else {
+            upgraded
+                .confirm_checkpoint_material_retirement(
+                    &node.identity,
+                    &crate::checkpoint::MaterialRetirementReceipt {
+                        retirement: retirement.unwrap(),
+                        released_bytes: 72,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            upgraded
+                .query_checkpoint(&owner, &old_b.checkpoint, NOW)
+                .is_err()
+        );
+        let cache = CacheAvailability {
+            node: node.identity.clone(),
+            revision: old_create.template_revision.clone(),
+            digest: old_create.template_digest,
+        };
+        drop(upgraded);
+        let result = fixture
+            .load(&new_config)
+            .unwrap()
+            .cutoff_checkpoint_cache(&cache);
+        if retained {
+            assert_eq!(result, Err("cache cutoff refused or references remain"));
+        } else {
+            result.unwrap();
+        }
+        redis.stop();
+        redis.start();
+        let (reopened, policy) = open(fixture.load(&new_config).unwrap(), false);
+        let state = reopened.snapshot().unwrap();
+        assert_eq!(state.metadata.cache_cutoff(&cache), !retained);
+        assert_eq!(
+            state.center.nodes()[0].templates.iter().any(|template| {
+                template.revision == cache.revision && template.digest == cache.digest
+            }),
+            retained,
+        );
+        fork(&reopened, policy, &new_b, 6);
+        return;
+    }
     fork(&upgraded, new_policy, &old_b, 5);
     drop(upgraded);
     let (rolled_back, rollback_policy) = open(fixture.load(&old_config).unwrap(), false);

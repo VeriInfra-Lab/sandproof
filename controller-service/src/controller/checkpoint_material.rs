@@ -20,8 +20,9 @@ pub(super) use restore_fence::branch_ingress_closed;
 pub use restore_sdk::RestoreSdkAssignment;
 pub(super) use restore_sdk::restore_sdk_port_held;
 pub use version::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };
 #[cfg(test)]
 pub(super) mod tests;
