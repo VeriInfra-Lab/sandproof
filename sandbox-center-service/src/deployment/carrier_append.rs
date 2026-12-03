@@ -35,6 +35,75 @@ fn appended_carrier<'a>(
 }
 
 impl CenterAssemblyInputs {
+    /// Protected offline decision for a non-default retained carrier's local copy.
+    ///
+    /// # Errors
+    /// Requires the original writer lease, exact registration, and no live references.
+    pub fn cutoff_checkpoint_cache(
+        self,
+        item: &sandproof_internal::cache::CacheAvailability,
+    ) -> Result<(), &'static str> {
+        let policy = self
+            .checkpoint_save
+            .as_ref()
+            .ok_or("checkpoint policy unavailable")?;
+        if policy.scope.as_str() != WHOLE_ROOT_SCOPE
+            || policy.writer_revision.as_ref() == Some(&item.revision)
+            || !policy.historical_fork.as_ref().is_some_and(|history| {
+                std::iter::once(&history.cold_create)
+                    .chain(&history.retained_cold_creates)
+                    .any(|carrier| {
+                        carrier.template_revision == item.revision
+                            && carrier.template_digest == item.digest
+                    })
+            })
+            || !self.provisioning.center.nodes().iter().any(|node| {
+                node.identity == item.node
+                    && !node
+                        .templates
+                        .iter()
+                        .any(|row| row.revision == item.revision)
+            })
+        {
+            return Err("retirement requires a non-default carrier and a dynamic local cache");
+        }
+        let lease = WriterLease::acquire(
+            &self.writer_root,
+            self.provisioning.center.deployment().clone(),
+        )
+        .map_err(|_| "center writer lease unavailable")?;
+        let (ledger, observed) = RedisLedger::<BusinessEnvelope<RegistryMetadata>>::open(
+            self.redis_endpoint,
+            self.store,
+            lease,
+        )
+        .map_err(|_| "original center authority unavailable")?;
+        if !observed
+            .state()
+            .center
+            .registration_matches(&self.provisioning.center)
+            || !observed
+                .state()
+                .metadata
+                .registration_matches(&self.provisioning.metadata)
+        {
+            return Err("original center registration does not match protected configuration");
+        }
+        let authority = sandproof_center_store::authority::CenterAuthority::attach(ledger)
+            .map_err(|_| "center authority confirmation unknown")?;
+        crate::business::SharedBusinessAuthority::new(authority)
+            .cutoff_checkpoint_cache(item)
+            .map_err(|error| match error {
+                sandproof_api::PortError::OutcomeUnknown => {
+                    "cache cutoff outcome unknown; repeat original request"
+                }
+                sandproof_api::PortError::QuotaExceeded => {
+                    "cache cutoff exceeds center ledger capacity"
+                }
+                _ => "cache cutoff refused or references remain",
+            })
+    }
+
     /// Offline protected provisioning for one new retained whole-root identity.
     /// The selected writer remains unchanged until a separate ordinary restart.
     ///

@@ -103,8 +103,30 @@ pub struct RegistryMetadata {
     pub(super) branch_batches: Option<BranchBatchLedger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) checkpoints: Option<CheckpointLedger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) cache_cutoffs: Vec<sandproof_internal::cache::CacheAvailability>,
 }
+
 impl RegistryMetadata {
+    /// True when the original Redis authority has permanently withdrawn this
+    /// revision's node-local cache, independent of the global template record.
+    #[must_use]
+    pub fn cache_is_cut_off(
+        &self,
+        node: &sandproof_protocol::internal::NodeIdentity,
+        revision: &ResourceId,
+    ) -> bool {
+        self.cache_cutoffs
+            .iter()
+            .any(|row| &row.node == node && &row.revision == revision)
+    }
+
+    /// Read the exact durable cutoff for a previously registered local copy.
+    #[must_use]
+    pub fn cache_cutoff(&self, item: &sandproof_internal::cache::CacheAvailability) -> bool {
+        self.cache_cutoffs.contains(item)
+    }
+
     /// Attaching a deployment preserves dynamic records, windows and cache
     /// facts. Only the immutable protected registration is compared here.
     #[must_use]
@@ -237,6 +259,7 @@ impl RegistryMetadata {
             private_builds: private_builds.map(PrivateBuilds::new).transpose()?,
             branch_batches: None,
             checkpoints: None,
+            cache_cutoffs: Vec::new(),
         };
         if !value.structurally_valid() {
             return Err(PortError::Invalid);
@@ -646,6 +669,33 @@ impl BusinessMetadata for RegistryMetadata {
         if !self.structurally_valid() || !self.private_valid_for(center) {
             return false;
         }
+        // A cutoff permanently occupies one pair from the original node and
+        // protected static revision registrations. The Redis byte budget
+        // separately limits the space these exact receipts can consume.
+        let mut cutoff_keys = std::collections::BTreeSet::new();
+        if self.cache_cutoffs.len()
+            > center
+                .nodes()
+                .len()
+                .saturating_mul(self.registrations.len())
+            || self.cache_cutoffs.iter().any(|row| {
+                !cutoff_keys.insert((row.node.node_id.as_str(), row.revision.as_str()))
+                    || !self
+                        .registrations
+                        .iter()
+                        .any(|entry| entry.revision == row.revision)
+                    || self.artifact_binding(&row.revision, &row.digest).is_err()
+                    || !center.nodes().iter().any(|node| {
+                        node.identity == row.node
+                            && !node
+                                .templates
+                                .iter()
+                                .any(|template| template.revision == row.revision)
+                    })
+            })
+        {
+            return false;
+        }
         if self.checkpoints.as_ref().is_some_and(|ledger| {
             !ledger.valid_for(center)
                 || self.branch_batches.as_ref().is_some_and(|batches| {
@@ -723,6 +773,7 @@ impl BusinessMetadata for RegistryMetadata {
             .protected_configuration()
             .map_or(usize::MAX, |bytes| bytes.len());
         configuration
+            .saturating_add(self.cache_cutoffs.len().saturating_mul(1024))
             .saturating_add(
                 self.private_builds
                     .as_ref()

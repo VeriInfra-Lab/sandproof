@@ -260,6 +260,7 @@ impl From<ContractError> for JournalError {
 
 #[cfg(all(feature = "durable", unix))]
 pub use controller::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };

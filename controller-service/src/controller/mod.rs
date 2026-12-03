@@ -1152,6 +1152,7 @@ fn apply_outcome<E: HostEvidence>(
 
 #[cfg(unix)]
 pub use checkpoint_material::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };

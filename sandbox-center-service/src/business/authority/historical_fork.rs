@@ -269,6 +269,11 @@ impl SharedBusinessAuthority {
                     batch: *batch, captured: saved.captured, scope: saved.scope, managed_create
                 }),
             };
+            if current.metadata.cache_cutoffs.iter().any(|cache| {
+                ledger.uses_cutoff_cache(&current.center, &current.metadata, cache, &plan)
+            }) {
+                return Err(DecisionError::Conflict.into());
+            }
             next.metadata.branch_batches.as_mut().ok_or(DecisionError::Unavailable)?
                 .start(operation.clone(), identity, PublicBranchBatchRequest {
                     window: operation.window,

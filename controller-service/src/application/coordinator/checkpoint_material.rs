@@ -674,7 +674,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)
     }
 
-    /// Record the durable cutoff that authorizes exact local dependency removal.
+    /// Close checkpoint usage of the dependency. This does not establish
+    /// that a template is inactive or that a local replica has been removed.
     ///
     /// # Errors
     /// Refuses unresolved material, active versions and unknown dependencies.
@@ -688,6 +689,40 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .claim_checkpoint_material_dependency_retirement(root, dependency)
+            .map_err(map_journal)
+    }
+
+    /// Bind one local replica to its original dependency cutoff.
+    ///
+    /// # Errors
+    /// Refuses pending references, changed identity and unavailable authority.
+    pub fn begin_checkpoint_dependency_release(
+        &self,
+        root: &Path,
+        item: &crate::CheckpointDependencyRelease,
+    ) -> Result<crate::CheckpointDependencyReleaseState, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .begin_checkpoint_dependency_release(root, item)
+            .map_err(map_journal)
+    }
+
+    /// Accept the trusted physical manager's confirmation after directory sync.
+    ///
+    /// # Errors
+    /// Refuses missing, mismatched and unverifiable original bindings.
+    pub fn complete_checkpoint_dependency_release(
+        &self,
+        root: &Path,
+        item: &crate::CheckpointDependencyRelease,
+    ) -> Result<crate::CheckpointDependencyReleaseState, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .complete_checkpoint_dependency_release(root, item)
             .map_err(map_journal)
     }
 }

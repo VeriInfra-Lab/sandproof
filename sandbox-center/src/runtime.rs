@@ -26,6 +26,30 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         inputs.store,
         &inputs.provisioning,
     )?;
+    if let Some(writer) = inputs
+        .checkpoint_save
+        .as_ref()
+        .and_then(|policy| policy.writer_revision.as_ref())
+    {
+        let original = authority
+            .snapshot()
+            .map_err(|_| "original checkpoint authority unavailable")?;
+        let role = original.metadata.artifact_role(writer);
+        let matching = original
+            .center
+            .nodes()
+            .iter()
+            .filter(|node| node.role == role);
+        if matching
+            .clone()
+            .any(|node| original.metadata.cache_is_cut_off(&node.identity, writer))
+            && matching
+                .clone()
+                .all(|node| original.metadata.cache_is_cut_off(&node.identity, writer))
+        {
+            return Err("the selected checkpoint writer has no unretired carrier node");
+        }
+    }
     let hosts = RegisteredHosts::new(inputs.hosts, tokio::runtime::Handle::current())
         .map_err(|_| "registered host transport rejected")?;
     let prepared = artifacts::assemble(
