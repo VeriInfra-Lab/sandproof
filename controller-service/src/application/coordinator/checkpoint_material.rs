@@ -1,9 +1,10 @@
 use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
 use crate::{
-    CheckpointMaterialFile, CheckpointMaterialRetired, CheckpointMaterialRetirement,
-    CheckpointMaterialWork, CheckpointReadMaterial, ControllerJournal, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus, JournalError,
+    CheckpointMaterialFile, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, CheckpointMaterialWork, CheckpointReadMaterial,
+    ControllerJournal, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    JournalError,
 };
 use sandproof_protocol::{
     internal::NodeIdentity,
@@ -134,15 +135,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
         transfer: impl FnOnce(&mut [CheckpointReadMaterial]) -> Result<T, JournalError>,
     ) -> Result<T, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
-            if let Some(destination) = &work.destination {
-                journal
-                    .require_checkpoint_reader_destination(
-                        destination,
-                        context,
-                        self.clock.now_ms()?,
-                    )
-                    .map_err(map_journal)?;
-            }
             journal
                 .with_checkpoint_reader(root, work, transfer)
                 .map_err(map_journal)
@@ -158,7 +150,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &AuthenticatedCenterContext,
         root: &Path,
         work: &CheckpointMaterialWork,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<CheckpointMaterialReaderReleased, ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
             journal
                 .finish_checkpoint_reader(root, work)

@@ -182,24 +182,10 @@ impl LinuxWorker {
         // own tracked shared routes. No new Full or initialization is sent.
         let _guard = slot.helper_gate.try_acquire(Some(&slot))?;
         self.check_continue_context(context)?;
-        let identity = context.work.identity();
-        let name = context.work.source().resource.id.as_str();
-        let secret = self.secret(identity.key.sandbox, identity.generation)?;
-        if self.require_hot_fanout_pin(&secret)?.is_some()
-            && !matches!(
-                context.work.end_receipt().end,
-                core::capture::CaptureWorkEnd::Returned { .. }
-            )
-        {
-            // On the fixed Firecracker version, PATCHing a paused vsock VM
-            // without a SnapshotCreate can strand its RX path. An already
-            // Running original can still be observed through the usual
-            // same-candidate management and envd checks.
-            return context.require_running();
-        }
-        context
-            .runtime
-            .continue_original_vm(name, &context.expected)?;
+        context.runtime.continue_original_vm(
+            context.work.source().resource.id.as_str(),
+            &context.expected,
+        )?;
         Ok(())
     }
 
@@ -218,14 +204,11 @@ impl LinuxWorker {
         )?;
         self.observe_private_disk_after_candidate(identity.key.sandbox, identity.generation)?;
         let secret = self.secret(identity.key.sandbox, identity.generation)?;
-        let name = context.work.source().resource.id.as_str();
-        if self.guest_file_status(name, &secret.token)? != "200" {
+        if self.guest_file_status(context.work.source().resource.id.as_str(), &secret.token)?
+            != "200"
+        {
             return Err("original continuation guest authorization not ready".into());
         }
-        // A Failed/NoRequest capture can leave the original VM running
-        // while its management transport remains unavailable. Recheck the
-        // listener on this same generation before acknowledging continuation.
-        self.verify_guest_checkpoint_control(&context.runtime, name, &context.expected, &secret)?;
         context.require_running()?;
         if self.secret(identity.key.sandbox, identity.generation)? != secret {
             return Err("original continuation credential changed".into());

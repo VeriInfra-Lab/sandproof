@@ -287,7 +287,9 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
         match unload_branch_scope(intent) {
             Some((binding, source)) => {
                 super::super::branching::check_parent_unload(&self.tx, binding, source)?;
-                super::super::checkpoint_material::check_parent_unload(&self.tx, binding, source)
+                #[cfg(unix)]
+                super::super::checkpoint_material::check_parent_unload(&self.tx, binding, source)?;
+                Ok(())
             }
             None => Ok(()),
         }

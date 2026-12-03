@@ -64,68 +64,6 @@ pub(in crate::controller) fn pinned(
     }))
 }
 
-// Read the existing lifecycle owner from the same SQLite write transaction
-// that admits new checkpoint work. Unqualified legacy readers have no carrier
-// identity, so they cannot bypass an unsettled Unload on this owner and node.
-pub(super) fn require_checkpoint_work_compatible(
-    tx: &WorldTransaction<'_>,
-    node: &sandproof_protocol::internal::NodeIdentity,
-    owner: &sandproof_protocol::TenantId,
-    source: Option<(
-        &sandproof_protocol::lifecycle::SessionId,
-        sandproof_protocol::lifecycle::IncarnationId,
-    )>,
-) -> Result<(), JournalError> {
-    let Some(inbox) = codec::load(tx)? else {
-        return Ok(());
-    };
-    for session in &inbox.sessions {
-        if &session.owner != owner || session.terminal {
-            continue;
-        }
-        let Some(entry) = session.entries.last() else {
-            return Err(JournalError::CorruptStore);
-        };
-        let LifecycleOperation::Unload {
-            source_incarnation, ..
-        } = entry.intent.request.operation
-        else {
-            continue;
-        };
-        if &entry.intent.request.binding.node != node
-            || source.is_some_and(|(id, incarnation)| {
-                id != &session.id || incarnation != source_incarnation
-            })
-            || entry
-                .unload_resolution
-                .as_ref()
-                .and_then(unload_resolution::UnloadResolution::result)
-                .is_some()
-        {
-            continue;
-        }
-        if session.local.is_some_and(|local| {
-            let world = tx.world();
-            world
-                .sandbox_record(local.sandbox)
-                .is_some_and(|row| row.phase == core::Phase::Paused && row.current_vm.is_none())
-                && world
-                    .resource_index(local.sandbox)
-                    .slots
-                    .iter()
-                    .all(|slot| {
-                        world
-                            .slot_record(*slot)
-                            .is_some_and(|slot| slot.reclaimed && !slot.active)
-                    })
-        }) {
-            continue;
-        }
-        return Err(JournalError::Conflict);
-    }
-    Ok(())
-}
-
 fn authenticated(
     inbox: &Inbox,
     intent: &AcceptedLifecycleIntent,
@@ -838,3 +776,64 @@ pub(super) fn dispatch_epoch_allows(
 }
 
 mod lifetime_sql;
+
+// Original lifecycle work and new material claims share the same write transaction.
+#[cfg(unix)]
+pub(super) fn require_checkpoint_work_compatible(
+    tx: &WorldTransaction<'_>,
+    node: &sandproof_protocol::internal::NodeIdentity,
+    owner: &sandproof_protocol::TenantId,
+    source: Option<(
+        &sandproof_protocol::lifecycle::SessionId,
+        sandproof_protocol::lifecycle::IncarnationId,
+    )>,
+) -> Result<(), JournalError> {
+    let Some(inbox) = codec::load(tx)? else {
+        return Ok(());
+    };
+    for session in &inbox.sessions {
+        if &session.owner != owner || session.terminal {
+            continue;
+        }
+        let Some(entry) = session.entries.last() else {
+            return Err(JournalError::CorruptStore);
+        };
+        let LifecycleOperation::Unload {
+            source_incarnation, ..
+        } = entry.intent.request.operation
+        else {
+            continue;
+        };
+        if &entry.intent.request.binding.node != node
+            || source.is_some_and(|(id, incarnation)| {
+                id != &session.id || incarnation != source_incarnation
+            })
+            || entry
+                .unload_resolution
+                .as_ref()
+                .and_then(unload_resolution::UnloadResolution::result)
+                .is_some()
+        {
+            continue;
+        }
+        if session.local.is_some_and(|local| {
+            let world = tx.world();
+            world
+                .sandbox_record(local.sandbox)
+                .is_some_and(|row| row.phase == core::Phase::Paused && row.current_vm.is_none())
+                && world
+                    .resource_index(local.sandbox)
+                    .slots
+                    .iter()
+                    .all(|slot| {
+                        world
+                            .slot_record(*slot)
+                            .is_some_and(|slot| slot.reclaimed && !slot.active)
+                    })
+        }) {
+            continue;
+        }
+        return Err(JournalError::Conflict);
+    }
+    Ok(())
+}

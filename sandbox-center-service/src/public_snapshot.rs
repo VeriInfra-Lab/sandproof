@@ -5,11 +5,16 @@ use crate::PublicTemplate;
 use crate::application::find;
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, Sandbox};
-use sandproof_protocol::{ResourceId, SandboxId, TenantId};
+use sandproof_protocol::{
+    ResourceId, SandboxId, TenantId,
+    checkpoint::{TargetExecution, TargetId},
+    lifecycle::LifecycleAccessIdentity,
+};
 
 #[derive(Clone, Debug)]
 pub struct PublicSnapshot {
     pub state: CenterState,
+    pub checkpoint_fences: Vec<(TenantId, TargetExecution)>,
     pub hidden_sandboxes: Vec<SandboxId>,
     pub branch_routes:
         Vec<sandproof_controller_service::application::branching::BranchAccessSelector>,
@@ -18,6 +23,22 @@ pub struct PublicSnapshot {
     pub templates: Vec<PublicTemplate>,
 }
 impl PublicSnapshot {
+    pub(crate) fn checkpoint_fenced(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        branch: Option<&SandboxId>,
+    ) -> bool {
+        self.checkpoint_fences.iter().any(|(owner, execution)| {
+            *owner == identity.operation.owner
+                && execution.incarnation == identity.incarnation
+                && execution.session == identity.session
+                && match (&execution.target, branch) {
+                    (TargetId::Original { session }, None) => *session == identity.session,
+                    (TargetId::Branch { branch: target }, Some(branch)) => target == branch,
+                    _ => false,
+                }
+        })
+    }
     /// # Errors
     /// Missing or changed original bindings never fall back to current aliases.
     pub fn bound_template(

@@ -1,0 +1,12 @@
+{
+  "save": {"protocol_version":1,"window":1,"sequence":4,"action":{"kind":"checkpoint","expected":{"execution":{"target":{"kind":"original","session":"session-1"},"session":"session-1","incarnation":1,"generation":1},"version":1},"retention_ms":null}},
+  "accepted": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":4}},
+  "whole_root": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":4},"outcome":{"state":"ready","completion":{"kind":"saved","checkpoint":{"checkpoint":"cp-8-0000000000000001-0000000000000004","captured":{"target":{"kind":"original","session":"session-1"},"session":"session-1","incarnation":1,"generation":1},"template_revision":"example-whole-root-revision","scope":"training-whole-root-v1","save_method":"physical","checkpoint_expires_at_ms":9000}}},"result_expires_at_ms":8000},
+  "legacy": {"checkpoint":"original-old-B","captured":{"target":{"kind":"original","session":"old-session"},"session":"old-session","incarnation":1,"generation":1},"template_revision":"example-old-workspace-revision","scope":"training-workspace","save_method":"physical","checkpoint_expires_at_ms":8500},
+  "reconciling": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":4},"outcome":{"state":"reconciling"},"result_expires_at_ms":null},
+  "cleaning_up": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":4},"outcome":{"state":"cleaning_up"},"result_expires_at_ms":null},
+  "capture_failed": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":4},"outcome":{"state":"failed","reason":"capture_failed"},"result_expires_at_ms":8000},
+  "unsupported_scope": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":4},"outcome":{"state":"failed","reason":"unsupported_scope"},"result_expires_at_ms":8000},
+  "restore": {"protocol_version":1,"window":1,"sequence":5,"action":{"kind":"restore","expected":{"execution":{"target":{"kind":"original","session":"session-1"},"session":"session-1","incarnation":1,"generation":1},"version":1},"checkpoint":"cp-8-0000000000000001-0000000000000004"}},
+  "restore_unavailable": {"operation":{"deployment":"deployment-1","owner":"8","window":1,"sequence":5},"outcome":{"state":"failed","reason":"checkpoint_unavailable"},"result_expires_at_ms":8000}
+}

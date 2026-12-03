@@ -306,29 +306,20 @@ impl LinuxWorker {
         let name = self.vm_name(vm);
         let secret = self.secret_for_vm(sandbox, vm)?;
         self.initialize_guest_authorization(&name, &secret)?;
-        if self.require_hot_fanout_pin(&secret)?.is_some() {
+        if let Some(pin) = self.require_hot_fanout_pin(&secret)? {
             let runtime = self.runtime(sandbox, vm)?;
             let identity = runtime.source_process_identity(&name)?;
-            self.verify_guest_checkpoint_control(&runtime, &name, &identity, &secret)?;
-        }
-        Ok(())
-    }
-
-    // The physical endpoint and the template pin are checked independently.
-    // A probe verifies the pre-existing listener and never starts a template.
-    pub(super) fn verify_guest_checkpoint_control(
-        &self,
-        runtime: &sandbox_runtime::Runtime,
-        name: &str,
-        identity: &sandbox_runtime::RuntimeProcessIdentity,
-        secret: &super::GuestSecret,
-    ) -> NodeResult<()> {
-        let Some(pin) = self.require_hot_fanout_pin(secret)? else {
-            return Ok(());
-        };
-        let reply = runtime.observe_checkpoint_control(name, identity)?;
-        if !hot_checkpoint_matches(&reply, pin) {
-            return Err("hot fan-out checkpoint is not ready with its approved identity".into());
+            let reply = runtime.exchange_hot_fanout_control(
+                &name,
+                &identity,
+                br#"{"operation":"probe"}"#,
+                Duration::from_secs(2),
+            )?;
+            if !hot_checkpoint_matches(&reply, pin) {
+                return Err(
+                    "hot fan-out checkpoint is not ready with its approved identity".into(),
+                );
+            }
         }
         Ok(())
     }

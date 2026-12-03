@@ -356,7 +356,7 @@ structure controller.transaction.memo.Cells (Self : Type) (W : Type) where
   take_candidate : Self → Result ((Option W) × Self)
 
 /-- [sandproof_controller_service::CrashPoint]
-    Source: 'controller-service/src/lib.rs', lines 78:0-85:1
+    Source: 'controller-service/src/lib.rs', lines 91:0-98:1
     Visibility: public -/
 @[discriminant isize]
 inductive CrashPoint where
@@ -368,7 +368,7 @@ inductive CrashPoint where
 | AfterRetirementDelete : CrashPoint
 
 /-- [sandproof_controller_service::JournalError]
-    Source: 'controller-service/src/lib.rs', lines 103:0-131:1
+    Source: 'controller-service/src/lib.rs', lines 116:0-144:1
     Visibility: public -/
 @[discriminant isize]
 inductive JournalError where

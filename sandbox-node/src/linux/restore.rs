@@ -6,9 +6,6 @@ use super::{
 };
 use crate::ProtectedHostEpochSource;
 use sandbox_runtime::{LoadedSnapshotObservation, LoadedSnapshotState};
-#[path = "restore_listener.rs"]
-mod restore_listener;
-use restore_listener::ListenerBinding;
 use sandproof_controller_service::capture::{
     RestoreActivationPermit, RestoreCandidateExitObservation, RestoreWorkRequest,
     SourceProcessIdentity,
@@ -36,25 +33,6 @@ fn finish_permitted_activation(
         return Err("restore authorization changed its original candidate".into());
     }
     Ok(after)
-}
-
-// Both activation and its observation-only recovery require fresh guest
-// readiness on the same loaded candidate and the same generation credential.
-fn confirm_restore_authorization(
-    original: &LoadedSnapshotObservation,
-    mut observe: impl FnMut() -> NodeResult<LoadedSnapshotObservation>,
-    verify_services: impl FnOnce(&sandbox_runtime::RuntimeProcessIdentity) -> NodeResult<()>,
-    credential_is_current: impl FnOnce() -> NodeResult<bool>,
-) -> NodeResult<LoadedSnapshotObservation> {
-    let running = observe()?;
-    if running.process != original.process || running.state != LoadedSnapshotState::Running {
-        return Err("restore activation original candidate not observed Running".into());
-    }
-    verify_services(&running.process)?;
-    if observe()? != running || !credential_is_current()? {
-        return Err("restore candidate or credential changed while checking guest services".into());
-    }
-    Ok(running)
 }
 
 // The original core queues ApplyFilePolicy AFTER ActivateVm. Observe only that
@@ -398,9 +376,6 @@ impl LinuxWorker {
             )?
         } else {
             let launch = self.secret(context.sandbox, context.generation)?;
-            // Snapshot load can reconnect the device while the restored
-            // guest listener still holds the source generation. Require a
-            // supported generation handoff before admitting this profile.
             if launch.hot_fanout.is_some() {
                 return Err("whole-VM restore is not enabled for hot fan-out parents".into());
             }
@@ -510,34 +485,15 @@ impl LinuxWorker {
     ) -> NodeResult<ObservedResult> {
         let before = context.observe()?;
         let secret = self.secret(context.sandbox, context.generation)?;
-        let listener = self
-            .require_hot_fanout_pin(&secret)?
-            .map(|_| {
-                ListenerBinding::for_restore(context.work, context.action, &context.work_digest)
-            })
-            .transpose()?;
         let confirm = || {
-            confirm_restore_authorization(
-                &before,
-                || context.observe(),
-                |process| {
-                    if self.guest_file_status(&context.name, &secret.token)? != "200" {
-                        return Err(
-                            "restore activation/current guest credential not observed".into()
-                        );
-                    }
-                    if let Some(listener) = &listener {
-                        listener.observe(|request| {
-                            context
-                                .runtime
-                                .query_checkpoint_control(&context.name, process, request)
-                                .map_err(Into::into)
-                        })?;
-                    }
-                    Ok(())
-                },
-                || Ok(self.secret(context.sandbox, context.generation)? == secret),
-            )
+            let after = context.observe()?;
+            if after.process != before.process
+                || after.state != LoadedSnapshotState::Running
+                || self.guest_file_status(&context.name, &secret.token)? != "200"
+            {
+                return Err("restore activation/current guest credential not observed".into());
+            }
+            Ok(after)
         };
         let after = if observe_only {
             confirm()?
@@ -562,18 +518,7 @@ impl LinuxWorker {
                 },
                 // RAM already contains the template process. Only rotate
                 // authorization; never dispatch startup a second time.
-                || {
-                    self.initialize_guest_authorization(&context.name, &secret)?;
-                    if let Some(listener) = &listener {
-                        listener.bind(|request| {
-                            context
-                                .runtime
-                                .bind_checkpoint_control(&context.name, &before.process, request)
-                                .map_err(Into::into)
-                        })?;
-                    }
-                    Ok(())
-                },
+                || self.initialize_guest_authorization(&context.name, &secret),
                 confirm,
             )?
         };

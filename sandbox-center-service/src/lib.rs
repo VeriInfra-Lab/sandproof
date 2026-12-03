@@ -6,6 +6,7 @@
 mod application;
 mod branch_batch;
 mod branching_dispatch;
+pub mod checkpoint;
 pub use branch_batch::BranchBatchLimits;
 pub mod business;
 mod contracts;
@@ -49,3 +50,5 @@ pub use transport::{RegisteredHost, RegisteredHosts};
 mod test_tls;
 #[cfg(test)]
 mod tests;
+
+pub mod historical_fork;

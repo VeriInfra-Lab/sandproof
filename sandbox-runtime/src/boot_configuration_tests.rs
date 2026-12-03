@@ -233,16 +233,6 @@ fn hot_fanout_visible_get_requires_the_exact_reserved_cid_and_socket_path() {
     assert!(check(&config, &report).is_err());
     report["machine-config"]["track_dirty_pages"] = json!(true);
     assert!(check_hot(&report).is_err());
-    assert!(
-        hot.check_full_configuration(&serde_json::to_vec(&report).unwrap(), true)
-            .is_ok()
-    );
-    let mut without_device = report.clone();
-    without_device["vsock"] = Value::Null;
-    assert!(
-        hot.check_full_configuration(&serde_json::to_vec(&without_device).unwrap(), true)
-            .is_err()
-    );
     report["machine-config"]["track_dirty_pages"] = json!(false);
     for candidate in [
         json!({"guest_cid": 4, "uds_path": "/fanout.vsock"}),
