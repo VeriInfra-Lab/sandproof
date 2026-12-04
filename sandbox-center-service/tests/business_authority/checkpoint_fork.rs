@@ -298,7 +298,13 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
             .branch,
         placement.targets[1].sandbox
     );
-    finish_followup_restore(&authority, &request, &source.execution, &route);
+    finish_followup_restore(
+        &authority,
+        &restore_plan.host,
+        &request,
+        &source.execution,
+        &route,
+    );
     assert!(
         app.resolve_data_route(&replacement.envd_access_token)
             .is_err()
@@ -308,6 +314,7 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
 
 fn finish_followup_restore(
     authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
     request: &Request,
     retired: &sandproof_protocol::checkpoint::TargetExecution,
     previous: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
@@ -316,10 +323,6 @@ fn finish_followup_restore(
     use sandproof_protocol::checkpoint::restore::{RestoreActivationReceipt, RestorePoll};
 
     let owner = &previous.operation.owner;
-    let host = authority
-        .checkpoint_reconciliation(&previous.operation)
-        .unwrap()
-        .host;
     let Action::Restore {
         expected,
         checkpoint,
@@ -345,7 +348,7 @@ fn finish_followup_restore(
     ));
     assert!(matches!(
         authority.confirm_checkpoint_restore_source_release(
-            &host,
+            host,
             &RestoreSourceRelease {
                 operation: previous.operation.clone(),
                 execution: previous.execution.clone(),
@@ -356,7 +359,7 @@ fn finish_followup_restore(
     ));
     authority
         .confirm_checkpoint_restore_source_release(
-            &host,
+            host,
             &RestoreSourceRelease {
                 operation: previous.operation.clone(),
                 execution: retired.clone(),
@@ -377,7 +380,7 @@ fn finish_followup_restore(
         .accept_checkpoint_restore(owner, &followup, NOW + 2)
         .unwrap();
     let (dispatch, poll) = authority
-        .checkpoint_restore_dispatch(&host, &accepted.operation)
+        .checkpoint_restore_dispatch(host, &accepted.operation)
         .unwrap();
     assert_eq!(poll, RestorePoll::Start);
     assert_eq!(dispatch.source_route.as_ref(), Some(previous));
@@ -391,7 +394,7 @@ fn finish_followup_restore(
         .unwrap();
     authority
         .reconcile_restore_selection(
-            &host,
+            host,
             &CheckpointReceipt {
                 plan,
                 disposition: HostDisposition::Prepared {
@@ -406,14 +409,14 @@ fn finish_followup_restore(
         )
         .unwrap();
     let (permit, poll) = authority
-        .checkpoint_restore_activation_dispatch(&host, &accepted.operation, NOW + 2)
+        .checkpoint_restore_activation_dispatch(host, &accepted.operation, NOW + 2)
         .unwrap();
     assert_eq!(poll, RestorePoll::Start);
     assert_ne!(permit.port, previous.port);
     assert_eq!(permit.dispatch, dispatch);
     authority
         .publish_checkpoint_restore_activation(
-            &host,
+            host,
             &RestoreActivationReceipt {
                 permit,
                 activated: digest(93),

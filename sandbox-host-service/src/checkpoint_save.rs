@@ -121,7 +121,9 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             .await?
         {
             Some(SaveOutcome::Adopted(adoption)) => Ok(Some(adoption)),
-            Some(SaveOutcome::Cleanup(_)) => Err(ApplicationError::Failed),
+            Some(SaveOutcome::Cleanup(_) | SaveOutcome::SourceExited(_)) => {
+                Err(ApplicationError::Failed)
+            }
             None => Ok(None),
         }
     }
@@ -150,12 +152,13 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         if !dispatch.intent.physical_parents.is_empty() {
             return Err(ApplicationError::Conflict);
         }
-        let permit = self.work_permit(observe);
-        if permit.is_err() {
-            capture_diagnostic::Diagnostic::new(&dispatch, observe)
-                .result("host-work-permit", &permit);
-        }
-        self.execute_blocking(permit?, move |app| {
+        let permit = self.checkpoint_save_work_permit(&dispatch, observe)?;
+        self.execute_blocking(permit, move |app| {
+            if observe
+                && let Some(receipt) = app.checkpoint_save_exit(&context, &dispatch, &root)?
+            {
+                return Ok(Some(SaveOutcome::SourceExited(Box::new(receipt))));
+            }
             if let Some(cleanup) = app.checkpoint_capture_cleanup(&context, &dispatch, &root)? {
                 if !observe || cleanup.guest.is_some() {
                     return Ok(Some(SaveOutcome::Cleanup(cleanup)));
@@ -243,6 +246,19 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             Ok(retired.then_some(SaveOutcome::Adopted(receipt)))
         })
         .await
+    }
+
+    fn checkpoint_save_work_permit(
+        &self,
+        dispatch: &SaveDispatch,
+        observe: bool,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ApplicationError> {
+        let permit = self.work_permit(observe);
+        if permit.is_err() {
+            capture_diagnostic::Diagnostic::new(dispatch, observe)
+                .result("host-work-permit", &permit);
+        }
+        permit
     }
 }
 
