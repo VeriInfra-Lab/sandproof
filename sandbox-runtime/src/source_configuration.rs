@@ -1,9 +1,8 @@
 //! Independent, nonmutating facts for the original accepted source work.
 //! The node still checks the registered epoch/template and constructs the
 //! compatibility profile; these bytes are neither admission nor Stop rights.
-use super::{
-    OriginalVmSource, Runtime, RuntimeConfig, RuntimeError, RuntimeProcessIdentity, error,
-};
+use super::{OriginalVmSource, Runtime, RuntimeError, RuntimeProcessIdentity, error};
+use crate::RuntimeConfig;
 use crate::snapshot_store::{FileStamp, matches_entry};
 use rustix::fs::{self, Mode, OFlags};
 use serde::Deserialize;
