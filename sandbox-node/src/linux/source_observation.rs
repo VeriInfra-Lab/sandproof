@@ -11,13 +11,14 @@ impl LinuxWorker {
         allowed_cpus: &[u32],
     ) -> NodeResult<RawSourceObservation> {
         let context = self.original_source_context(&requirement.resource)?;
-        if self.config.hot_fanout_template.is_some()
-            && self
-                .secret(context.binding.sandbox, context.binding.generation)?
-                .hot_fanout
-                .is_some()
-        {
-            return Err("persistent unload is not enabled for hot fan-out parents".into());
+        if let Some(primary) = self.config.hot_fanout_template.as_ref() {
+            let secret = self.secret(context.binding.sandbox, context.binding.generation)?;
+            super::credentials::check_persistent_unload_parent(
+                primary,
+                &self.config.retained_hot_fanout_templates,
+                secret.hot_fanout.as_ref(),
+                secret.template.as_ref(),
+            )?;
         }
         let expected = crate::source_observation::expected_source(requirement)?;
         let limits = crate::source_observation::runtime_limits(&requirement.limits)?;

@@ -187,6 +187,30 @@ fn approved_deployment_template<'a>(
     approved_hot_template(approved, template)
 }
 
+// Only the sealed Gate C parent implements the original-listener freeze and
+// rebind protocol. The launch pin must still be the deployed approval for the
+// same descriptor. This check alone supplies no freeze or capture authority.
+pub(super) fn check_persistent_unload_parent(
+    primary: &HotFanoutTemplate,
+    retained: &[HotFanoutTemplate],
+    accepted: Option<&HotFanoutTemplate>,
+    template: Option<&TemplateBinding>,
+) -> NodeResult<()> {
+    let Some(accepted) = accepted else {
+        return Ok(());
+    };
+    if !template.is_some_and(|template| {
+        template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE
+            && template.revision == MEMCG_WHOLE_ROOT_GATE_C_REVISION
+    }) {
+        return Err("persistent unload is not enabled for hot fan-out parents".into());
+    }
+    if approved_deployment_template(Some(primary), retained, template)? != Some(accepted) {
+        return Err("original Gate C persistent-unload approval changed".into());
+    }
+    Ok(())
+}
+
 pub(super) fn workcheckpoint_boot(
     pin: Option<&HotFanoutTemplate>,
     template: Option<&TemplateBinding>,
@@ -827,6 +851,72 @@ mod hot_fanout_tests {
             workcheckpoint_boot(selected, Some(&template)).unwrap(),
             (false, None)
         );
+    }
+
+    #[test]
+    fn persistent_unload_requires_the_original_gate_c_approval_for_hot_parents() {
+        let mut gate_c = descriptor();
+        gate_c.template_id = MEMCG_WHOLE_ROOT_TEMPLATE.into();
+        gate_c.revision = MEMCG_WHOLE_ROOT_GATE_C_REVISION.into();
+        let (kernel, bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+        gate_c.kernel.sha256 = kernel.into();
+        gate_c.kernel.size_bytes = bytes;
+        gate_c.rootfs.sha256 = MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256.into();
+        gate_c.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        gate_c.resources = ResourceShape {
+            cpu_count: 2,
+            memory_mib: 2048,
+            disk_bytes: MEMCG_STABLE_ROOTFS_BYTES,
+            host_memory_bytes: 3072 * 1024 * 1024,
+        };
+        gate_c.startup = Some(sandproof_controller_service::templates::TemplateStartup {
+            env_vars: Default::default(),
+            user: "ubuntu".into(),
+            workdir: "/home/ubuntu".into(),
+            argv: Vec::new(),
+        });
+        let pin_for = |template: &TemplateBinding| HotFanoutTemplate {
+            descriptor_digest: template.canonical_digest().unwrap(),
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 2,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-whole-root-v1".try_into().unwrap()),
+        };
+        let gate_c_pin = pin_for(&gate_c);
+        assert!(check_persistent_unload_parent(&gate_c_pin, &[], None, None).is_ok());
+        assert!(
+            check_persistent_unload_parent(&gate_c_pin, &[], Some(&gate_c_pin), Some(&gate_c))
+                .is_ok()
+        );
+
+        let mut b_only = gate_c.clone();
+        b_only.revision = MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION.into();
+        b_only.rootfs.sha256 = MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256.into();
+        let b_pin = pin_for(&b_only);
+        assert!(approved_hot_template(Some(&b_pin), Some(&b_only)).is_ok());
+        assert!(
+            check_persistent_unload_parent(
+                &b_pin,
+                std::slice::from_ref(&gate_c_pin),
+                Some(&gate_c_pin),
+                Some(&gate_c),
+            )
+            .is_ok()
+        );
+        assert!(check_persistent_unload_parent(&b_pin, &[], Some(&b_pin), Some(&b_only)).is_err());
+        assert!(
+            check_persistent_unload_parent(&b_pin, &[], Some(&gate_c_pin), Some(&gate_c)).is_err()
+        );
+
+        let changed_pin = HotFanoutTemplate {
+            checkpoint_id: "another-start".into(),
+            ..gate_c_pin.clone()
+        };
+        assert!(
+            check_persistent_unload_parent(&changed_pin, &[], Some(&gate_c_pin), Some(&gate_c))
+                .is_err()
+        );
+        assert!(check_persistent_unload_parent(&gate_c_pin, &[], Some(&gate_c_pin), None).is_err());
     }
 
     #[test]
