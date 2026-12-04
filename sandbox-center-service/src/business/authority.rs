@@ -8,7 +8,9 @@ use crate::application::diagnostics::{
 };
 use crate::{AuthorityPort, application::authority_error};
 use sandproof_api::{PortError, TemplateView};
-use sandproof_center_core::{CenterState, DecisionError, LifecycleSubmission};
+use sandproof_center_core::{
+    CenterState, DecisionError, LifecycleOperationRecord, LifecycleSubmission,
+};
 use sandproof_center_store::{
     authority::{AuthorityError, CenterAuthority},
     business::{BusinessEnvelope, BusinessMetadata},
@@ -50,7 +52,7 @@ fn cache_has_lifecycle_users(
     }
     current.center.sandboxes().iter().any(|session| {
         let mut operations = session.operations().iter();
-        let Some(first) = operations.next().map(|operation| operation.intent()) else {
+        let Some(first) = operations.next().map(LifecycleOperationRecord::intent) else {
             return true;
         };
         if first.request.binding.node != item.node
