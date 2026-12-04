@@ -286,6 +286,18 @@ Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读�
 停住时实际枚举未发布的路由，最终核对原逐路清理和 C 继续。该驱动保持准备、发布和真实
 资源收尾分开取证。完整物理与租约收据由主控归档。
 
+### 标准整根三份完整归档
+
+同一原父 VM 连续保存 A、B、C，并用默认用户 SDK 在三次 Save 之前写入不同的
+`/home/ubuntu` 内容。渲染器与门 A 驱动同时选择 `--gate-b --cold-fork --whole-root-abc`，
+模式分别为 `delete` 和 `expiry`。每种使用独立的两槽部署、三份完整材料的配额和
+固定离线包。原会话从现场 C Restore 到 B。确认原 VM 退出后，核对 A 的公开 Delete 或
+原绝对期限到期、Redis 与 SQLite 退休回执、A 的目录消失。随后由原 B、C 各冷 Fork(1)，
+用默认 SDK 命令、Files、PID、内存与文件偏移核对各自原内容，逐一关闭并确认资源归还。
+最后退休 B、C，检查同一材料根为空、A 仍不可读。原归档逐份记录
+`logical_parent=null` 和 `physical_parents=[]`。存储组件的共享物理父边另外按原
+FileLayer 依赖和物理回收收据验收。
+
 ### 门 C 的整根 Unload 与 Resume
 
 使用已封存的 `wholecheckpoint/stable-memcg-gate-c-v2`。先在独立输入渲染器传 `--gate-c`，

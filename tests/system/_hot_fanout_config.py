@@ -224,20 +224,21 @@ def protected_checkpoint_preparation(hosts, *, material=None):
     host["checkpoint_preparation"] = preparation
 
 
-def protected_checkpoint_cold(center, hosts, deadlines):
+def protected_checkpoint_cold(center, hosts, deadlines, *, retained_sessions=2):
     """Enable just the protected historical carrier for the isolated cold Fork slice."""
     [host] = hosts
     [staged] = center["templates"]["templates"]
     saved = center["checkpoint_save"]
     accepted = host["checkpoint_save"]
     slots = host["native"]["bounded_host"]["maintenance"]["max_host_slots"]
-    if (center["bounds"]["max_sandboxes"] != 2 or host["inbox"]["max_sessions"] != 2
+    if (retained_sessions not in (2, 3) or center["bounds"]["max_sandboxes"] != retained_sessions
+            or host["inbox"]["max_sessions"] != retained_sessions
             or slots not in (1, 2)
             or set(deadlines) != {"startup_timeout_ms", "timeout_ms", "max_lifetime_ms"}
             or not 0 < deadlines["startup_timeout_ms"] <= deadlines["max_lifetime_ms"]
             or not 0 < deadlines["timeout_ms"] <= deadlines["max_lifetime_ms"]
             or "checkpoint_preparation" in host or "historical_fork" in saved):
-        raise ValueError("cold proof needs two retained sessions, one or two exact physical slots and fixed deadlines")
+        raise ValueError("cold proof needs matching retained session bounds, one or two physical slots and fixed deadlines")
     shape = staged["resources"]
     cold_create = dict(template_revision=saved["revision"], template_digest=accepted["template"],
         resources=dict(instances=1, cpu=shape["cpu_count"], memory_bytes=shape["host_memory_bytes"],

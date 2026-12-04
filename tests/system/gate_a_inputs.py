@@ -14,7 +14,10 @@ sys.path.insert(0, str(ROOT))
 
 from _center_host_services import identities
 from _complete_runtime import complete_runtime
-from _gate_a_save_config import WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_gate_selection, value_or_error as need
+from _gate_a_save_config import (
+    ABC_COPIES, ABC_OPERATIONS, ABC_RETAINED_MS, ABC_SESSIONS, WHOLE_ROOT_SCOPE,
+    abc_material_budget, checkpoint_geometry, validate_gate_selection, value_or_error as need,
+)
 from _hot_fanout_config import (
     WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
     WHOLE_ROOT_NORMAL_FORK4_REVISION, WHOLE_ROOT_TEMPLATE_ID,
@@ -65,7 +68,7 @@ def retained_artifact_length(artifact):
         return info.st_size
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False, branch_restore=False, normal_fork4=False):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False, branch_restore=False, normal_fork4=False, abc=None):
     validate_gate_selection(gate_b=gate_b, cold_fork=cold_fork, live_restore=live_restore,
                             revision=donor['binding']['revision'], gate_c=gate_c, branch_restore=branch_restore)
     if fork_fault:
@@ -81,6 +84,9 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
     request = seed['request']
     binding = donor['binding']
     scope, save_bytes, store_bytes = checkpoint_geometry(donor)
+    store_bytes = abc_material_budget(abc, scope, save_bytes, store_bytes, gate_b=gate_b,
+                                      cold_fork=cold_fork, matrix=matrix_peer is not None, fault=fork_fault,
+                                      other_slice=gate_c or branch_restore or live_restore)
     need(scope != WHOLE_ROOT_SCOPE or gate_b or gate_c, 'whole-root donor requires its isolated profile')
     shape = binding['resources']
     kernel, disk = (binding[key] for key in ('kernel', 'rootfs'))
@@ -138,7 +144,7 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
     for field in ('firecracker', 'jailer'):
         trusted_path(Path(native[field]))
     catalog['templates'] = bindings
-    retained = 5 if matrix_peer is not None else (2 if cold_fork or live_restore or branch_restore or gate_c else 1)
+    retained = ABC_SESSIONS if abc else 5 if matrix_peer is not None else (2 if cold_fork or live_restore or branch_restore or gate_c else 1)
     native = complete_runtime(native, slots=slots, inbox_sessions=retained)
     native['bounded_host']['physical_storage']['filesystem_overhead_bytes'] = 64 * MIB
     captures = [instantiate_copy_limits(capture, native, catalog)
@@ -163,14 +169,14 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
                    activation_ceiling_bytes=seed['activation_ceiling_bytes'], **request)
     save = dict(scope=scope, workload=WORKLOAD,
                 tool_sha256=donor['tool_sha256'], root=str(run/'checkpoint-materials'),
-                storage_bytes=save_bytes, max_checkpoints=2 if scope == WHOLE_ROOT_SCOPE else 1,
+                storage_bytes=save_bytes, max_checkpoints=ABC_COPIES if abc else 2 if scope == WHOLE_ROOT_SCOPE else 1,
                 max_bytes=store_bytes, stream_timeout_ms=90000,
-                limits=dict(max_operations=10 if matrix_peer is not None else 4,
+                limits=dict(max_operations=ABC_OPERATIONS if abc else 10 if matrix_peer is not None else 4,
                             max_storage_bytes_per_owner=store_bytes,
                             max_executions_per_owner=4 if matrix_peer is not None or fork_fault else (3 if gate_b or gate_c else 1),
-                            default_retention_ms=1200000 if matrix_peer is not None else 600000,
+                            default_retention_ms=ABC_RETAINED_MS if abc or matrix_peer is not None else 600000,
                             max_retention_ms=1200000,
-                            result_retention_ms=1200000 if matrix_peer is not None else 600000))
+                            result_retention_ms=ABC_RETAINED_MS if abc or matrix_peer is not None else 600000))
     observed = plan(profile, directory if planning_backing is None else planning_backing,
                     image_bytes=None, host_reserve_bytes=host_reserve)
     summary = dict(project=project, physical_inodes=profile['filesystem_overhead_inodes'],
@@ -212,6 +218,7 @@ def main():
     parser.add_argument('--matrix-peer-sha256')
     parser.add_argument('--whole-root-fork-fault-seal', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal-sha256')
+    parser.add_argument('--whole-root-abc', choices=('delete', 'expiry'))
     a = parser.parse_args()
     fault = a.whole_root_fork_fault_seal, a.whole_root_fork_fault_seal_sha256
     need(not any(fault) or all(fault) and a.gate_b and a.cold_fork and a.matrix_peer is None,
@@ -241,7 +248,7 @@ def main():
                          check_material(a.redis_material, protected=True),
                          (a.center_uid, a.center_gid, a.redis_uid, a.redis_gid), a.host_reserve_bytes, cold_fork=a.cold_fork,
                          gate_b=a.gate_b, live_restore=a.gate_b_live_restore, matrix_peer=matrix_peer, fork_fault=all(fault),
-                         gate_c=a.gate_c, branch_restore=a.gate_b_branch_restore)
+                         gate_c=a.gate_c, branch_restore=a.gate_b_branch_restore, abc=a.whole_root_abc)
     for name, value in results.items():
         write_once(output / (name.replace('_', '-') + '.json'), value)
     print(json.dumps(results['build_summary'], indent=2, sort_keys=True))

@@ -8,6 +8,20 @@ from _hot_fanout_config import (WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_REVISIONS
 
 
 WORKSPACE_SCOPE = 'training-workspace'
+ABC_COPIES = 3
+ABC_SESSIONS = 3  # One original, two sequential managed cold carriers.
+ABC_OPERATIONS = 12
+ABC_A_RETENTION_MS = 600_000
+ABC_RETAINED_MS = 1_200_000
+
+
+def abc_material_budget(mode, scope, single_save, standard_store, *, gate_b, cold_fork, matrix, fault, other_slice=False):
+    if mode is None:
+        return standard_store
+    value_or_error(mode in ('delete', 'expiry') and scope == WHOLE_ROOT_SCOPE
+                   and gate_b and cold_fork and not (matrix or fault or other_slice),
+                   'A/B/C requires one ordinary protected whole-root Gate B deployment')
+    return ABC_COPIES * single_save
 
 
 POLICY_FIELDS = {'scope', 'storage_bytes', 'limits', 'root', 'tool_sha256',

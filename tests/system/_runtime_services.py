@@ -346,15 +346,19 @@ class RuntimeServices:
         if checkpoint_save is not None:
             from _hot_fanout_config import protected_checkpoint_save
             protected_checkpoint_save(center,host_configs,checkpoint_save,tools=checkpoint_tools)
-        if checkpoint_restore:
-            from _hot_fanout_config import protected_checkpoint_preparation
-            if checkpoint_save is None or checkpoint_cold is not None:
-                raise ValueError('exact original Save and separate Restore preparation required')
-            protected_checkpoint_preparation(host_configs, material=center['checkpoint_save'].get('whole_root_material'))
-            center['checkpoint_save']['allow_restore'] = True
         if checkpoint_cold is not None:
             from _hot_fanout_config import protected_checkpoint_cold
-            protected_checkpoint_cold(center,host_configs,checkpoint_cold)
+            protected_checkpoint_cold(center, host_configs, checkpoint_cold, retained_sessions=retained_sessions)
+        if checkpoint_restore:
+            from _hot_fanout_config import protected_checkpoint_preparation
+            if checkpoint_save is None:
+                raise ValueError('exact original Save and Restore preparation required')
+            material = center['checkpoint_save'].get('whole_root_material')
+            if checkpoint_cold is None:
+                protected_checkpoint_preparation(host_configs, material=material)
+            elif not (getattr(args, 'whole_root_abc', None) and material is not None):
+                raise ValueError('combined Restore and cold Fork require the ordinary whole-root A/B/C trial')
+            center['checkpoint_save']['allow_restore'] = True
         center['redis']['writer_root']=str(layout['writer'])
         matrix_next = None
         if checkpoint_matrix is not None:
