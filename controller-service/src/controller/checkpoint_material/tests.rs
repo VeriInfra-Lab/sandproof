@@ -2747,9 +2747,21 @@ fn whole_root_v7_and_fork4_keep_their_original_save_and_reader() {
     drop(journal);
 
     let mut journal = fixture.reopen();
-    for (sequence, adoption, selected, unrelated) in [
-        (3, &original_adoption, &original_version, &fork4_version),
-        (4, &fork4_adoption, &fork4_version, &original_version),
+    for (sequence, adoption, source, selected, unrelated) in [
+        (
+            3,
+            &original_adoption,
+            &original,
+            &original_version,
+            &fork4_version,
+        ),
+        (
+            4,
+            &fork4_adoption,
+            &fork4,
+            &fork4_version,
+            &original_version,
+        ),
     ] {
         let work = material_work(adoption, sequence);
         assert!(matches!(
@@ -2769,10 +2781,7 @@ fn whole_root_v7_and_fork4_keep_their_original_save_and_reader() {
                 |reader, material| {
                     assert_eq!(reader.version, *selected);
                     assert_eq!(reader.reader_runtime, selected.writer_runtime);
-                    assert_eq!(
-                        material[0].plan().whole_root_material,
-                        adoption.whole_root_material
-                    );
+                    assert_eq!(material[0].plan(), source);
                     Ok(())
                 },
             )
