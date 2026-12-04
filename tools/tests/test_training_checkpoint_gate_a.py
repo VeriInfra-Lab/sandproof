@@ -71,13 +71,21 @@ class GateATests(unittest.TestCase):
         store.host.return_value = {'reader': 'sealed'}
         report = {'identity': {'candidate': {'candidate': 'fixture'}}}
 
+        # The formal launcher owns its receipts as root. Here the test owns the file.
+        def receipt_digest(path, limit):
+            raw = path.read_bytes()
+            self.assertLessEqual(len(raw), limit)
+            return {'sha256': list(hashlib.sha256(raw).digest())}
+
         with TemporaryDirectory() as tmp, patch.multiple(
                 gate, CheckpointRoutes=Mock(return_value=routes), SaveDiagnostic=Mock(),
                 original_running=Mock(return_value={'current_version': 2}), Stores=Mock(return_value=store),
-                workload_witness=Mock(return_value=witness), match_saved_b=Mock()):
+                workload_witness=Mock(return_value=witness), match_saved_b=Mock(), checked_file=receipt_digest):
             output = Path(tmp).resolve()
             saved = gate.save_current(runtime, client, source, output, time.monotonic()+30, report)
-            durable = json.loads(saved.saved_b.read_text())
+            raw = saved.saved_b.read_bytes()
+        durable = json.loads(raw)
+        self.assertEqual(report['saved_b_sha256'], hashlib.sha256(raw).hexdigest())
         self.assertEqual(durable['source']['home_content'], content)
         self.assertEqual(durable['source']['sdk_after_save'], witness)
         self.assertEqual(durable['whole_root_version'], {'reader': 'sealed'})
