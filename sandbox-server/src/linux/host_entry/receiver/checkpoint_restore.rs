@@ -126,7 +126,7 @@ impl RegisteredHost {
     fn restore_registration(
         &self,
         dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
-    ) -> Result<(PathBuf, ContentDigest, std::num::NonZeroU64), ReceiveError> {
+    ) -> Result<(PathBuf, ContentDigest), ReceiveError> {
         let config = self
             .checkpoint_save
             .as_ref()
@@ -151,7 +151,7 @@ impl RegisteredHost {
                     .then_some(config.isolated_validation.descriptor_digest)
             })
             .ok_or(ReceiveError::Unavailable)?;
-        Ok((root, descriptor, config.max_bytes))
+        Ok((root, descriptor))
     }
 
     async fn registered_restore_plan(
@@ -165,7 +165,7 @@ impl RegisteredHost {
         use std::num::NonZeroU64;
 
         let dispatch = &call.dispatch;
-        let (root, descriptor, max_bytes) = self.restore_registration(dispatch)?;
+        let (root, descriptor) = self.restore_registration(dispatch)?;
         let Action::Restore {
             expected,
             checkpoint,
@@ -190,10 +190,10 @@ impl RegisteredHost {
             )
             .await
             .map_err(restore_receive_error)?;
-        let scope = self
+        let (scope, material_budget) = self
             .facade
             .lifecycle()
-            .checkpoint_material_scope(
+            .checkpoint_restore_material_bounds(
                 context.clone(),
                 root.clone(),
                 sandproof_controller_service::CheckpointMaterialWork {
@@ -236,7 +236,7 @@ impl RegisteredHost {
                 runtime_generation: NonZeroU64::new(carrier.generation())
                     .ok_or(ReceiveError::Conflict)?,
                 scope,
-                material_budget: max_bytes,
+                material_budget,
             },
         )
         .map_err(|_| ReceiveError::Conflict)?;

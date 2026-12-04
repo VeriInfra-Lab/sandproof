@@ -1857,14 +1857,25 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
     };
     assert_eq!(
         journal
-            .checkpoint_material_scope(
+            .checkpoint_restore_material_bounds(
                 &fixture.material,
                 &original.reader,
                 &historical.template_revision
             )
             .unwrap(),
-        historical.scope,
+        (
+            historical.scope.clone(),
+            NonZeroU64::new(saved.reserved_bytes).unwrap()
+        ),
     );
+    assert!(matches!(
+        journal.checkpoint_restore_material_bounds(
+            &fixture.material,
+            &original.reader,
+            &"foreign".try_into().unwrap()
+        ),
+        Err(JournalError::Conflict)
+    ));
     assert!(matches!(
         journal.verify_checkpoint_restore_material(
             &fixture.material,

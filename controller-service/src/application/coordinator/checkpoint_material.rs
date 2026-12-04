@@ -10,7 +10,7 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
 };
-use std::{io::Read, path::Path};
+use std::{io::Read, num::NonZeroU64, path::Path};
 
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Retire terminal replay rows after the registered center closes its
@@ -552,20 +552,20 @@ fn require_validation_template(
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
-    /// Read the original scope from the exact adopted manifest for this reader.
+    /// Read the scope and single-candidate bytes from the exact adopted manifest.
     ///
     /// # Errors
     /// Refuses a different owner, adoption, revision or registered node.
-    pub fn checkpoint_material_scope(
+    pub fn checkpoint_restore_material_bounds(
         &self,
         context: &AuthenticatedCenterContext,
         root: &Path,
         work: &CheckpointMaterialWork,
         revision: &sandproof_protocol::ResourceId,
-    ) -> Result<sandproof_protocol::ResourceId, ApplicationError> {
+    ) -> Result<(sandproof_protocol::ResourceId, NonZeroU64), ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
             journal
-                .checkpoint_material_scope(root, work, revision)
+                .checkpoint_restore_material_bounds(root, work, revision)
                 .map_err(map_journal)
         })
     }
