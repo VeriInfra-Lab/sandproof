@@ -910,6 +910,58 @@ class RestoreGateBindingTests(unittest.TestCase):
 
 
 class DuplicateUnloadHistoryTests(unittest.TestCase):
+    def test_gate_c_preserves_only_the_observed_sdk_renewal(self):
+        from copy import deepcopy
+
+        key=dict(deployment='deployment', owner='1', window=1, sequence=3)
+        def operation(kind, operation_key, version, **parameters):
+            return dict(binding=dict(session='session', key=operation_key), accepted_version=version,
+                        operation=dict(kind=kind, **parameters))
+        renewal_key=dict(key, window=2, sequence=2)
+        accepted=dict(session='session', key=key, accepted_version=3)
+        renewal=dict(session='session', key=renewal_key, accepted_version=2)
+        operations=[operation('create', dict(key, sequence=1), 1, target_incarnation=1),
+                    operation('renew', renewal_key, 2, incarnation=1, extend_only=True),
+                    operation('unload', key, 3, source_incarnation=1, capture=7)]
+        audit=dict(sandboxes=[dict(create=dict(binding=dict(session='session')), operations=operations)])
+        saved=dict(unload_outcome=dict(state='unloaded', facts=dict(capture=7, source_incarnation=1)))
+        for sequence in (2, 3, 8):
+            observed_key=dict(renewal_key, sequence=sequence)
+            observed=deepcopy(audit)
+            observed['sandboxes'][0]['operations'][1]['binding']['key']=observed_key
+            with self.subTest(renewal_sequence=sequence):
+                result=runtime.original_unload_operation(
+                    observed, accepted, saved, sdk_renewal=dict(renewal,key=observed_key))
+                self.assertEqual((result['matching_operations'], result['original_session_operations']), (1, 3))
+        with self.assertRaises(ValueError):
+            runtime.original_unload_operation(audit, accepted, saved)
+        for change in ('extra', 'duplicate-unload', 'incarnation', 'authored-shortening', 'version', 'owner',
+                       'window', 'create-owner', 'create-session', 'order'):
+            wrong=deepcopy(audit)
+            rows=wrong['sandboxes'][0]['operations']
+            if change == 'extra':
+                rows.insert(1, deepcopy(rows[1]))
+            elif change == 'duplicate-unload':
+                rows.append(deepcopy(rows[-1]))
+            elif change == 'incarnation':
+                rows[1]['operation']['incarnation'] = 2
+            elif change == 'authored-shortening':
+                rows[1]['operation']['extend_only'] = False
+            elif change == 'version':
+                rows[1]['accepted_version'] = 3
+            elif change == 'owner':
+                rows[1]['binding']['key']['owner'] = '2'
+            elif change == 'window':
+                rows[1]['binding']['key']['window'] = 1
+            elif change == 'create-owner':
+                rows[0]['binding']['key']['owner'] = '2'
+            elif change == 'create-session':
+                rows[0]['binding']['session'] = 'foreign'
+            else:
+                rows[0], rows[1] = rows[1], rows[0]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                runtime.original_unload_operation(wrong, accepted, saved, sdk_renewal=renewal)
+
     def test_original_history_has_one_business_operation_and_exact_capture(self):
         key=dict(deployment='deployment',owner='1',window=1,sequence=2)
         acceptance=dict(session='session',key=key,accepted_version=2)

@@ -1,6 +1,7 @@
 """Whole-root workload and cold Fork verification for the checkpoint product trial."""
 import argparse
 import hashlib
+from http import HTTPStatus
 import importlib.metadata
 import json
 from pathlib import Path
@@ -94,6 +95,21 @@ def connect(client, ident):
     return sandbox
 
 
+def connect_error_facts(error):
+    """Keep only approved HTTP error facts from the stock SDK exception."""
+    value = getattr(error, 'status_code', None)
+    if not (type(value) is int or isinstance(value, HTTPStatus)) or not 400 <= value <= 599:
+        return {}
+    try:
+        status = HTTPStatus(value)
+    except ValueError:
+        return {}
+    facts = dict(http_status=status.value)
+    if error.args == (f'{status.value}: {status.phrase}',):
+        facts['public_message'] = status.phrase
+    return facts
+
+
 def install(sandbox, plan, target):
     rows = package_plan(plan)[target]
     checks = []
@@ -179,6 +195,46 @@ def sdk_defaults(sandbox):
     return parse_sdk_defaults(run_command(sandbox, SDK_DEFAULTS_COMMAND).splitlines())
 
 
+def guest_space(sandbox, phase):
+    """Use the default SDK account to observe this guest's visible merged root."""
+    fields = run_command(sandbox, "stat -f -c '%T %S %b %f %a %c %d' -- /").split()
+    require(len(fields) == 7 and fields[0] == 'overlayfs'
+            and all(re.fullmatch(r'[0-9]{1,20}', field) for field in fields[1:]),
+            'expected bounded statfs output from the whole-root overlay')
+    fragment, total, free, available, inodes, free_inodes = map(int, fields[1:])
+    require(fragment > 0 and 0 <= available <= free <= total and 0 <= free_inodes <= inodes,
+            'whole-root overlay returned inconsistent statfs counters')
+    return dict(phase=phase, mount_scope='sdk-visible-root', mountpoint='/', filesystem=fields[0],
+                fragment_bytes=fragment, total_bytes=total * fragment, free_bytes=free * fragment,
+                available_bytes=available * fragment, total_inodes=inodes, free_inodes=free_inodes)
+
+
+def separate_sdk_writes(sandboxes, home_content):
+    """Every branch writes, reads its own content, and checks all peer paths."""
+    home = WHOLE_ROOT_SDK_DEFAULTS['workdir']
+    paths = [f'{HOME_MARKER}.branch-{ordinal}' for ordinal in range(len(sandboxes))]
+    values = [f'{home_content}:{ordinal}' for ordinal in range(len(sandboxes))]
+    for sandbox, path, value in zip(sandboxes, paths, values, strict=True):
+        absolute = home + '/' + path
+        require(not sandbox.files.exists(absolute, request_timeout=TIMEOUT), 'branch probe exists before its write')
+        sandbox.files.write(absolute, value, request_timeout=TIMEOUT)
+        require(run_command(sandbox, f'cat -- {path}') == value, 'SDK command could not read its own SDK file write')
+        run_command(sandbox, f'printf %s {shlex.quote(value + ":command")} > {path}')
+        require(sandbox.files.read(absolute, request_timeout=TIMEOUT) == value + ':command',
+                'SDK Files could not read its own command write')
+    witnesses = []
+    for ordinal, sandbox in enumerate(sandboxes):
+        missing = [other for other in range(len(paths)) if other != ordinal
+                   and not sandbox.files.exists(home + '/' + paths[other], request_timeout=TIMEOUT)]
+        require(len(missing) == len(paths) - 1, 'ordinary SDK write appeared in a sibling root')
+        content = sandbox.files.read(home + '/' + paths[ordinal], request_timeout=TIMEOUT)
+        require(content == values[ordinal] + ':command', 'an isolated SDK file changed after peer writes')
+        witnesses.append(dict(ordinal=ordinal, path=home + '/' + paths[ordinal],
+                              final_sha256=hashlib.sha256(content.encode()).hexdigest(),
+                              peer_ordinals_absent=missing))
+    return witnesses
+
+
 def uses_sdk_defaults(template_revision):
     return template_revision in {f'{WHOLE_ROOT_TEMPLATE_ID}-{revision}' for revision in WHOLE_ROOT_DEFAULTS_REVISIONS}
 
@@ -235,7 +291,7 @@ def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False
     if defaults is not None:
         result['sdk_defaults'] = defaults
     if home_content is not None:
-        require(defaults is not None and re.fullmatch(r'(v6|v7)-[a-f0-9]{32}', home_content),
+        require(defaults is not None and re.fullmatch(r'(v6|v7|fork4|gate-c|abc-[abc])-[a-f0-9]{32}', home_content),
                 'matrix home witness requires a distinct ordinary-user payload')
         path = WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/' + HOME_MARKER
         require(not sandbox.files.exists(path, request_timeout=TIMEOUT), 'home witness already exists')
@@ -267,10 +323,11 @@ def restored_b(sandbox, plan, workload, before_save, *, require_defaults=False):
     defaults = sdk_defaults(sandbox) if require_defaults else None
     system = system_view(sandbox, plan, tree=False, marker='twelve')
     before = workload_witness(workload.observe(sandbox), 12)
+    require(all(before[field]==before_save[field] for field in ('pid','nonce')),
+            'original B worker PID or memory differs before advancing')
     after = workload_witness(workload.observe(sandbox, 1), 13)
-    require(before['pid']==after['pid']==before_save['pid']
-            and before['nonce']==after['nonce']==before_save['nonce']
-            and before['start_ticks']==after['start_ticks'], 'original B worker PID, memory or FD differs')
+    require(all(after[field]==before[field] for field in ('pid','nonce','start_ticks')),
+            'original B worker identity or memory changed while advancing')
     result = dict(before=before, after=after, system=system)
     if defaults is not None:
         result['sdk_defaults'] = defaults
@@ -278,7 +335,7 @@ def restored_b(sandbox, plan, workload, before_save, *, require_defaults=False):
 
 
 def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrier, whole_root_scope,
-                         count=2, home_content=None):
+                         count=2, home_content=None, normal_fork4=False):
     """Run once after product Ready and native evidence on the exact carrier."""
     require(whole_root_scope==WHOLE_ROOT_SCOPE
             and bundle['adoption']['plan']['scope']==whole_root_scope,
@@ -296,10 +353,17 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
     require(len(set(ids))==count, 'duplicate public branch')
     sandboxes = tuple(connect(client, ident) for ident in ids)
     first, *siblings = sandboxes
+    require(not normal_fork4 or home_content is not None, 'ordinary four-route scenario requires the saved home witness')
+    if normal_fork4:
+        # Material is imported and all branches are Ready, before any SDK progress or write.
+        for ordinal, sandbox in enumerate(sandboxes):
+            write_once(output/f'branch-{ordinal}-root-space.json', guest_space(sandbox, 'ready-before-sdk-writes'))
     for ordinal, sandbox in enumerate(sandboxes):
         witness = restored_b(sandbox, plan, workload, bundle['source']['sdk'],
                              require_defaults=(home_content is not None or
                                                uses_sdk_defaults(bundle['adoption']['plan']['template_revision'])))
+        if normal_fork4:
+            require(witness['sdk_defaults']['uid'] == 1000, 'stock SDK did not use the sealed Ubuntu uid')
         if home_content is not None:
             witness['home_path'] = home_view(sandbox, home_content)
             witness['home_content'] = home_content
@@ -326,12 +390,15 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
                     'ordinary-user rename leaked across sibling homes')
             readback['home_content'] = home_content
         readbacks.append(readback)
+    sdk_writes = separate_sdk_writes(sandboxes, home_content) if normal_fork4 and count == 4 else None
     saved = bundle['save']['result']['outcome']['completion']['checkpoint']
     require(client.read_json('GET', PREFIX+'/checkpoints/'+path_id(saved['checkpoint']),
                              key=client.owner_key)==saved, 'branch mutation changed the public B')
     verify_files(bundle, Path(bundle['adoption']['protected_path']), original=True)
     evidence = dict(operation=view['operation'], branches=ids,
                     saved_manifest_sha256=bundle['adoption']['manifest_sha256'])
+    if sdk_writes is not None:
+        evidence['sdk_writes'] = sdk_writes
     if count == 2:
         evidence['sibling'] = readbacks[0]
     else:
@@ -373,7 +440,7 @@ def close_cold_branches(client, workload, view, sandboxes, output):
 
 
 def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, expected, physical, output,
-                      *, whole_root_scope, fault_directory=None):
+                      *, whole_root_scope, fault_directory=None, failure_report=None):
     """Use one real Restore from C, optionally with the existing physical Prepare barrier."""
     output = private_path(output, directory=True)
     saved = bundle['save']['result']['outcome']['completion']['checkpoint']
@@ -386,36 +453,76 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
     request, view = submit(routes,client,dict(kind='restore',expected=expected,checkpoint=checkpoint),
                            output,'whole-root-restore',fault=fault)
     key = routes.key(request)
-    report = dict(operation=key,redis=store.center(key,request,view),
-                  host=store.read_work(checkpoint,manifest,key,1))
-    require(report['host']['reader_runtime_sha256']==bytes(bundle['whole_root_material']['writer_runtime']).hex(),
-            'Restore did not use the sealed whole-root self-reader')
-    if fault is not None:
-        verify_failed_session_restore(client,sdk,workload,store,output,report,expected,view,key,
-                                      c['worker'],physical,fault)
-        report['root'] = system_view(sdk,plan,tree=True,marker='twenty')
-    else:
+    report = dict(operation=key)
+    if fault is None:
         outcome = view['outcome']
-        require(outcome['state']=='ready' and outcome['completion']['kind']=='restored'
-                and report['host']['completed']==1 and report['host']['evidence']==report['redis']['prepared'],
-                'original Restore lacks matching physical preparation')
+        require(outcome['state']=='ready' and outcome['completion']['kind']=='restored',
+                'original Restore did not publish restored')
         current = outcome['completion']['current']
         old,new = expected['execution'],current['execution']
-        require(new['session']==old['session'] and new['target']==old['target']
+        require(all(new[field]==old[field] for field in ('session','target','incarnation'))
                 and new['generation']>old['generation'] and current['version']>expected['version'],
                 'actual Restore selected a different target or no new generation')
+
+    report['redis'] = store.center(key,request,view)
+    writer = bytes(bundle['whole_root_material']['writer_runtime']).hex()
+
+    def verify_prepared(host):
+        require(host['reader_runtime_sha256']==writer,
+                'Restore did not use the sealed whole-root self-reader')
+        require(host['completed']==1 and host['evidence']==report['redis']['prepared'],
+                'original Restore lacks matching physical preparation')
+
+    def observe_sdk(host):
+        verify_prepared(host)
+        # Published activation binds the SDK route before the old source and reader settle.
         report['protected_route'] = prove_restore_route(store,key,request,view,manifest,
-                                                        report['host']['evidence'][0],physical['source'])
-        report['source_retirement'] = store.finish_source(key,old)
+                                                        host['evidence'][0],physical['source'])
         original_token = client.data_token
-        replacement = connect(client,new['session'])
+        try:
+            replacement = connect(client,new['session'])
+        except Exception as error:
+            receipt = dict(operation=key, execution=new, observed_at_ns=time.time_ns(),
+                           connect=connect_error_facts(error))
+            if failure_report is not None:
+                failure_report['sdk_connect_failure'] = receipt
+            try:
+                write_once(output/'whole-root-restore-connect-failure.json', receipt)
+            except (OSError, ValueError):
+                pass  # Preserve the original exception and the outer report facts.
+            raise
         require(replacement._envd_access_token!=original_token,'Restore reused the original credential')
         client.sdk()
         require(client.data_token==replacement._envd_access_token,'replacement credential changed during readback')
         report['replacement_connect_running'] = original_running(client, after_sdk_connect=True)
+        require(original_token in client.previous_tokens, 'original Restore credential missing from denial probe')
         client.assert_previous_tokens_closed()
+        write_once(output/'whole-root-restore-authorization.json',
+                   dict(operation=key, execution=new, protected_route=report['protected_route'],
+                        replacement_connect_running=report['replacement_connect_running'],
+                        original_credential_http=401, observed_at_ns=time.time_ns()))
         report['restored'] = restored_b(replacement, plan, workload, bundle['source']['sdk'],
                                         require_defaults=uses_sdk_defaults(saved['template_revision']))
+        write_once(output/'whole-root-restore-sdk.json',
+                   dict(operation=key, execution=new, restored=report['restored'],
+                        observed_at_ns=time.time_ns()))
+
+    report['host'] = store.read_work(checkpoint,manifest,key,1,
+                                    on_prepared=observe_sdk if fault is None else None)
+    if fault is not None:
+        require(report['host']['reader_runtime_sha256']==writer,
+                'Restore did not use the sealed whole-root self-reader')
+        verify_failed_session_restore(client,sdk,workload,store,output,report,expected,view,key,
+                                      c['worker'],physical,fault)
+        report['root'] = system_view(sdk,plan,tree=True,marker='twenty')
+    else:
+        verify_prepared(report['host'])
+        write_once(output/'whole-root-restore-reader-settled.json',
+                   dict(operation=key, host=report['host'], observed_at_ns=time.time_ns()))
+        report['source_retirement'] = store.finish_source(key,old)
+        write_once(output/'whole-root-restore-source-settled.json',
+                   dict(operation=key, execution=old, source_retirement=report['source_retirement'],
+                        observed_at_ns=time.time_ns()))
     replay(routes,client,request,view)
     require(client.read_json('GET',PREFIX+'/checkpoints/'+path_id(checkpoint),key=client.owner_key)==saved,
             'Restore changed original public B')

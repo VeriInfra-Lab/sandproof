@@ -85,6 +85,33 @@ def whole_matrix():
 
 
 class RetainedFork(unittest.TestCase):
+    def test_maintenance_single_registration_preserves_exact_native_and_physical_budget(self):
+        from _checkpoint_carrier_maintenance import single_carrier_configs
+
+        center, host, _, _ = whole_matrix()
+        node = dict(deployment_id='one', node_id='host-runtime', node_generation=1)
+        center['nodes'] = [dict(registration=dict(identity=node, templates=[]))]
+        host['inbox'] = dict(node=node)
+        original_center, original_host = deepcopy(center), deepcopy(host)
+        single_center, single_host = single_carrier_configs(center, host)
+        self.assertEqual((center, host), (original_center, original_host))
+        self.assertEqual(set(carrier_map(single_center)), {REVISIONS[0]})
+        self.assertEqual(single_host['native'], host['native'])
+        self.assertEqual(single_host['template_cache'], host['template_cache'])
+        self.assertEqual(single_host['checkpoint_preparation']['readers'],
+                         host['checkpoint_preparation']['readers'][:1])
+        self.assertEqual(len(single_host['checkpoint_preparation']['material_versions']), 1)
+
+    def test_maintenance_single_registration_rejects_static_retirement_carrier(self):
+        from _checkpoint_carrier_maintenance import single_carrier_configs
+
+        center, host, _, _ = whole_matrix()
+        node = dict(deployment_id='one', node_id='host-runtime', node_generation=1)
+        center['nodes'] = [dict(registration=dict(identity=node, templates=[dict(revision=REVISIONS[0])]))]
+        host['inbox'] = dict(node=node)
+        with self.assertRaisesRegex(ValueError, 'dynamically cached carrier'):
+            single_carrier_configs(center, host)
+
     def test_original_work_moves_to_retained(self):
         original, upgraded = phase()
         self.assertEqual(selection_plan(original, upgraded),

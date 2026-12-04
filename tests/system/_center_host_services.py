@@ -99,7 +99,7 @@ def validate_redis_operation_timeout_ms(value):
 def render(native_pools, *, registered_catalogs, deployment, center_root, host_tls_roots, host_addresses,
            public_address, artifact_address, redis_address, password, key, retained_sessions,
            registry, versions, capture_settings, private_builds=None, private_build_boundary=None,extra_credentials=None,
-           redis_operation_timeout_ms=1000, whole_root_matrix=False):
+           redis_operation_timeout_ms=1000, matrix_revisions=None):
     """Render one explicit protected product configuration per role.
 
     This function neither computes Rust canonical descriptor digests nor models
@@ -208,10 +208,15 @@ def render(native_pools, *, registered_catalogs, deployment, center_root, host_t
             healthy_until_ms=0, free={name: 0 for name in limits}, templates=[],
             protocol_version=versions['internal_protocol'], retention_slots=max_records), address=address,
             server_name='host.test', peer_certificates_der=[str(center_root / ('tls/host-' + role + '.der'))]))
-    if whole_root_matrix:
-        from _retained_fork_acceptance import REVISIONS
-        if (len(native_pools) != 1 or [entry['revision'] for entry in registrations] != list(REVISIONS)
-                or [binding['owner'] for binding in catalog['templates']] != [1, 1]
+    if matrix_revisions is not None:
+        from _hot_fanout_config import WHOLE_ROOT_TEMPLATE_ID
+        bindings = catalog['templates']
+        if (len(native_pools) != 1 or type(matrix_revisions) is not tuple
+                or len(matrix_revisions) != 2 or matrix_revisions[0] == matrix_revisions[1]
+                or tuple(entry['revision'] for entry in registrations) != matrix_revisions
+                or [binding['owner'] for binding in bindings] != [1, 1]
+                or any(binding['template_id'] != WHOLE_ROOT_TEMPLATE_ID for binding in bindings)
+                or bindings[0]['resources'] != bindings[1]['resources']
                 or private_builds is not None or extra_credentials):
             raise ValueError('matrix needs exactly two protected revisions of one isolated static template')
     elif len({entry['template_id'] for entry in registrations}) != len(registrations):

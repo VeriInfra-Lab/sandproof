@@ -494,25 +494,44 @@ def validate_restore_gate(record, expected, run_identity):
     return record
 
 
-def original_unload_operation(audit, acceptance, unloaded):
+def original_unload_operation(audit, acceptance, unloaded, *, sdk_renewal=None):
     """Read the original center history at the existing manager restart."""
     sessions=[row for row in audit['sandboxes']
         if row['create']['binding']['session']==acceptance['session']]
     if len(sessions)!=1:
         raise ValueError('one original public session required after duplicate delivery')
     operations=sessions[0]['operations']
+    expected_kinds=['create','unload'] if sdk_renewal is None else ['create','renew','unload']
     matches=[row for session in audit['sandboxes'] for row in session['operations']
         if row['binding']['key']==acceptance['key']]
-    if (len(matches)!=1 or len(operations)!=2
-            or [row['operation']['kind'] for row in operations]!=['create','unload']
+    if (len(matches)!=1 or [row['operation']['kind'] for row in operations]!=expected_kinds
             or matches[0]['binding']['session']!=acceptance['session']
             or matches[0]['accepted_version']!=acceptance['accepted_version']
             or matches[0]['operation']['capture']!=unloaded['unload_outcome']['facts']['capture']
             or matches[0]['operation']['source_incarnation']!=unloaded['unload_outcome']['facts']['source_incarnation']):
         raise ValueError('duplicate delivery produced a different/additional original operation')
+    if sdk_renewal is not None:
+        create, renew, unload = operations
+        create_key, renew_key = create['binding']['key'], renew['binding']['key']
+        # The SDK sequence uses the center allocation counter. The public window
+        # uses caller sequences. The lifecycle versions establish their causal order.
+        if (create['binding']['session'] != acceptance['session']
+                or create_key != dict(acceptance['key'], sequence=create_key['sequence'])
+                or not create_key['sequence'] < acceptance['key']['sequence']
+                or unload['binding']['key'] != acceptance['key']
+                or renew['binding']['session'] != sdk_renewal['session'] or sdk_renewal['session'] != acceptance['session']
+                or renew_key != sdk_renewal['key'] or renew_key['window'] != 2
+                or renew_key != dict(acceptance['key'], window=2, sequence=renew_key['sequence'])
+                or renew['accepted_version'] != sdk_renewal['accepted_version']
+                or renew['accepted_version'] != create['accepted_version'] + 1
+                or unload['accepted_version'] != renew['accepted_version'] + 1
+                or renew['operation']['extend_only'] is not True
+                or not (renew['operation']['incarnation'] == create['operation']['target_incarnation']
+                        == unload['operation']['source_incarnation'])):
+            raise ValueError('original SDK renewal differs from the observed pre-Unload execution')
     return dict(session=acceptance['session'],key=acceptance['key'],
         accepted_version=acceptance['accepted_version'],matching_operations=1,
-        original_session_operations=2,capture=matches[0]['operation']['capture'])
+        original_session_operations=len(operations),capture=matches[0]['operation']['capture'])
 
 
 def assert_same_restore_candidate(running, receipt):
@@ -1617,7 +1636,7 @@ class UnloadRuntime:
             self.services.processes.start('center')
             self.services.wait_ready(timeout=min(remaining(deadline),900),for_admission=False)
 
-    def restart_managers(self,deadline,*,original_unload=None,host_env=None,on_managers_stopped=None):
+    def restart_managers(self,deadline,*,original_unload=None,sdk_renewal=None,host_env=None,on_managers_stopped=None):
         remaining(deadline)
         before=self.services.processes.observe()
         redis=self.services.processes.children['redis']
@@ -1632,7 +1651,7 @@ class UnloadRuntime:
         if original_unload is not None:
             acceptance,unloaded=original_unload
             operation_evidence=original_unload_operation(
-                self.services.processes.audit('center'),acceptance,unloaded)
+                self.services.processes.audit('center'),acceptance,unloaded,sdk_renewal=sdk_renewal)
         for name in ('center','host-0'):
             role=self.services.processes.bindings[name]
             if role_facts(Path(role['config']).parent,role['config'],uid=role['uid'],gid=role['gid'])!=self.configs[name]:

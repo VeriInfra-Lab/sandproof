@@ -6,7 +6,8 @@ from pathlib import Path
 import re
 
 from _hot_fanout_config import (
-    WHOLE_ROOT_B_ONLY_V7_REVISION,
+    WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION, WHOLE_ROOT_B_ONLY_V7_REVISION,
+    WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_NORMAL_FORK4_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_REVISIONS,
     WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
@@ -79,6 +80,21 @@ WHOLE_ROOT_CAPTURE_DIAG_V6_RECEIPT = '5c7d38c40ab6e13b22f24b7c6bdf3765a5043eb968
 WHOLE_ROOT_CAPTURE_DIAG_V6_TOOLS = 'c415cee17e45285feeaa00abdda24e927010f0c3b1f7e968ed2bc9b9b0ff7d7b'
 
 SEALED = {
+    WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION: (
+        Path('/var/lib/sandproof-retention/ning/payloads/e6dd00faa2644190bf2392f878a12040/product'),
+        'fb964017890bde2d85d04f3713fca6524f35abd4bdd1d07132259ac8018a9a70',
+        '95ce8f826e6931cb0a0ecb0ef839098e6dc7752d9d05c4b6131e4dd942eece68',
+        'Gate A whole root Save cleanup r3',
+    ),
+    WHOLE_ROOT_GATE_C_REVISION: (
+        Path('/var/lib/sandproof-retention/ning/payloads/a231d29a8cf8411db2c4cdd30085efd1/product'),
+        'ee2f272720f11f483dd877e6731bcf2b1dd8f412f112398ecf6d6554b0771b1b',
+        'e2639be34caebb34dbe0ff6d7daeb73120c9a4bd43b03838f3c3538b4df5559b',
+        'Gate C whole root v2',
+    ),
+    WHOLE_ROOT_NORMAL_FORK4_REVISION: (None, '9b4cc75541ba38b78b6de5078ce8827e7155b911e3ce718e481e4c1f222fa47e',
+                                      'ae67f4822beae20dddb851a87459d9b87e78bec7411072164b0894084b6fca8e',
+                                      'Gate B ordinary four-branch whole root'),
     WHOLE_ROOT_B_ONLY_V7_REVISION: (Path('/var/lib/sandproof-retention/ning/payloads/27414595da2541588e04bdb62e2bc933/product'),
                                 '4944b5d00575c2a3898e86a72762c210662f18f8caf7060b1cef3299cde69511',
                                 'f689db7b01fe7d6e5d2c765dc26d132be78afe086b7b075cbcb457a9185cfb0e', 'Gate B whole root v7'),
@@ -108,12 +124,22 @@ def canonical_sha256(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def verify_sealed(receipt, manifest, projected_root):
-    source, receipt_digest, tools_digest, label = SEALED[receipt['binding']['revision']]
+def verify_sealed(receipt, manifest, projected_root, sealed_source):
+    revision = receipt['binding']['revision']
+    source, receipt_digest, tools_digest, label = SEALED[revision]
+    if source is None:
+        if sealed_source is None:
+            raise ValueError('ordinary four-branch donor needs its protected source path')
+        source = Path(sealed_source)
+        if not source.is_absolute() or source.resolve(strict=True) != source or source.name != 'product':
+            raise ValueError('invalid protected ordinary four-branch source path')
+    elif sealed_source is not None and Path(sealed_source) != source:
+        raise ValueError('sealed donor source path changed')
     root = source
     if projected_root is not None:
         root = Path(projected_root)
-        if re.fullmatch(r'/run/sb\.[A-Za-z0-9]{4}/donor', str(root)) is None:
+        expected = 'donor-v7' if revision == WHOLE_ROOT_NORMAL_FORK4_REVISION else 'donor'
+        if re.fullmatch(r'/run/sb\.[A-Za-z0-9]{4}/' + expected, str(root)) is None:
             raise ValueError('invalid private checkpoint donor projection root')
     binding = receipt['binding']
     assets = {'kernel': 'kernel', 'rootfs': 'rootfs.ext4'}
@@ -132,14 +158,23 @@ def verify_sealed(receipt, manifest, projected_root):
         raise ValueError(f'sealed {label} tool manifest differs')
 
 
-def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False):
+def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False, gate_c=False, sealed_source=None):
     entries = manifest.get('files')
     pin = receipt['native_hot_fanout']['template']
     binding = receipt['binding']
     isolated = (receipt.get('isolated_bc') is True and receipt.get('isolated_gate_a') is False
-                if gate_b else receipt.get('isolated_gate_a') is True)
+                if gate_b or gate_c else receipt.get('isolated_gate_a') is True)
+    if gate_c:
+        if (gate_b or receipt.get('isolated_whole_vm') is not True
+                or binding['revision'] != WHOLE_ROOT_GATE_C_REVISION
+                or binding['revision'] not in SEALED):
+            raise ValueError('unregistered exact whole-root Gate C donor')
+    elif binding['revision'] == WHOLE_ROOT_GATE_C_REVISION:
+        raise ValueError('Gate C media cannot substitute for Gate A/B assets')
     revisions = (MEMCG_REVISION, PREPARE_OBSERVE_REVISION, RESTORE_DETAIL_REVISION,
                  MEMCG_SDK_REVISION, WORK_MODE_REVISION, *WHOLE_ROOT_REVISIONS) if gate_b else ('gate-a-v1', RECYCLE_REVISION)
+    if gate_c:
+        revisions = (WHOLE_ROOT_GATE_C_REVISION,)
     whole_root = binding['revision'] in WHOLE_ROOT_REVISIONS
     if (receipt.get('workspace_profile_installed') is not True or not isolated
             or binding['template_id'] != (WHOLE_ROOT_TEMPLATE_ID if whole_root else 'workcheckpoint')
@@ -149,7 +184,8 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False):
             or binding['revision'] not in revisions
             or pin['checkpoint_id'] != 'workspace-start' or manifest.get('schema') != 1
             or type(entries) is not dict or not FILES <= set(entries)):
-        raise ValueError(f'exact isolated Gate {"B" if gate_b else "A"} donor and protected registration assets required')
+        gate = "C" if gate_c else "B" if gate_b else "A"
+        raise ValueError(f'exact isolated Gate {gate} donor and protected registration assets required')
     for name in FILES:
         item = entries[name]
         if (type(item) is not dict or set(item) != {'bytes', 'sha256'}
@@ -161,6 +197,6 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False):
             'bytes': len(worker), 'sha256': hashlib.sha256(worker).hexdigest()}:
         raise ValueError('sealed image worker differs from the original bundled workload')
     if binding['revision'] in SEALED:
-        verify_sealed(receipt, manifest, projected_root)
+        verify_sealed(receipt, manifest, projected_root, sealed_source)
     elif canonical_sha256(manifest) in {record[2] for record in SEALED.values()}:
         raise ValueError('sealed tool manifest requires its approved Gate A revision')

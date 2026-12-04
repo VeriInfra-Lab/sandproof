@@ -22,10 +22,15 @@ WHOLE_ROOT_CAPTURE_DIAG_REVISION = "stable-memcg-capture-diag-v4"
 WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION = "stable-memcg-capture-diag-v5"
 WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION = "stable-memcg-capture-diag-v6"
 WHOLE_ROOT_B_ONLY_V7_REVISION = "stable-memcg-b-only-v7"
+WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION = "stable-memcg-a-save-cleanup-r3"
+WHOLE_ROOT_NORMAL_FORK4_REVISION = "stable-memcg-b-only-v7-fork4-v1"
 WHOLE_ROOT_FORK_FAULT_REVISION = "stable-memcg-b-only-v7-fork-fault-v1"
+WHOLE_ROOT_GATE_C_REVISION = "stable-memcg-gate-c-v2"
 WHOLE_ROOT_DEFAULTS_REVISIONS = (WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_CAPTURE_DIAG_REVISION,
                                  WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
-                                 WHOLE_ROOT_B_ONLY_V7_REVISION)
+                                 WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION,
+                                 WHOLE_ROOT_NORMAL_FORK4_REVISION,
+                                 WHOLE_ROOT_GATE_C_REVISION)
 WHOLE_ROOT_REVISIONS = ("stable-memcg-v1", "stable-memcg-boot-v2", *WHOLE_ROOT_DEFAULTS_REVISIONS)
 WHOLE_ROOT_SDK_DEFAULTS = dict(env_vars={}, user="ubuntu", workdir="/home/ubuntu", argv=[])
 
@@ -219,20 +224,21 @@ def protected_checkpoint_preparation(hosts, *, material=None):
     host["checkpoint_preparation"] = preparation
 
 
-def protected_checkpoint_cold(center, hosts, deadlines):
+def protected_checkpoint_cold(center, hosts, deadlines, *, retained_sessions=2):
     """Enable just the protected historical carrier for the isolated cold Fork slice."""
     [host] = hosts
     [staged] = center["templates"]["templates"]
     saved = center["checkpoint_save"]
     accepted = host["checkpoint_save"]
     slots = host["native"]["bounded_host"]["maintenance"]["max_host_slots"]
-    if (center["bounds"]["max_sandboxes"] != 2 or host["inbox"]["max_sessions"] != 2
+    if (retained_sessions not in (2, 3) or center["bounds"]["max_sandboxes"] != retained_sessions
+            or host["inbox"]["max_sessions"] != retained_sessions
             or slots not in (1, 2)
             or set(deadlines) != {"startup_timeout_ms", "timeout_ms", "max_lifetime_ms"}
             or not 0 < deadlines["startup_timeout_ms"] <= deadlines["max_lifetime_ms"]
             or not 0 < deadlines["timeout_ms"] <= deadlines["max_lifetime_ms"]
             or "checkpoint_preparation" in host or "historical_fork" in saved):
-        raise ValueError("cold proof needs two retained sessions, one or two exact physical slots and fixed deadlines")
+        raise ValueError("cold proof needs matching retained session bounds, one or two physical slots and fixed deadlines")
     shape = staged["resources"]
     cold_create = dict(template_revision=saved["revision"], template_digest=accepted["template"],
         resources=dict(instances=1, cpu=shape["cpu_count"], memory_bytes=shape["host_memory_bytes"],

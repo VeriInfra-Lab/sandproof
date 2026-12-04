@@ -208,8 +208,9 @@ class PublicSavedBTests(unittest.TestCase):
                 client.confirm_sdk_branch_closed(branch)
 
     def test_cold_enables_registration_for_two_retained_sessions_and_explicit_slots(self):
-        center = dict(bounds=dict(max_sandboxes=2), templates=dict(templates=[dict(resources=dict(
-            cpu_count=2, host_memory_bytes=200, disk_bytes=300))]), checkpoint_save=dict(revision='workspace'))
+        staged = dict(revision='workspace', resources=dict(cpu_count=2, host_memory_bytes=200, disk_bytes=300))
+        center = dict(bounds=dict(max_sandboxes=2), templates=dict(templates=[staged]),
+                      checkpoint_save=dict(revision=staged['revision']))
         host = dict(checkpoint_save=dict(template=[9] * 32, root='/private/material', stream_timeout_ms=90000),
                     inbox=dict(max_sessions=2), native=dict(bounded_host=dict(maintenance=dict(max_host_slots=1))))
         deadlines = dict(startup_timeout_ms=120000, timeout_ms=200000, max_lifetime_ms=240000)

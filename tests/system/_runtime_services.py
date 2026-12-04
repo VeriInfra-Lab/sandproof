@@ -181,7 +181,8 @@ class RuntimeServices:
     def prepare(cls,args,root,native_pools,registered_catalogs,key,public_address,record,
                 retained_sessions,private_builds=None,registry_config=None,extra_credentials=None,
                 activation_ceiling_bytes=None,hot_fanout=None,checkpoint_save=None,checkpoint_cold=None,
-                checkpoint_restore=False,checkpoint_tools=None,checkpoint_matrix=None):
+                checkpoint_restore=False,checkpoint_tools=None,checkpoint_matrix=None,
+                checkpoint_matrix_revisions=None,checkpoint_product_source=None):
         redis_operation_timeout_ms=validate_redis_operation_timeout_ms(args.redis_operation_timeout_ms)
         if os.geteuid()!=0 or not 1<=len(native_pools)<=2 or len(native_pools)!=len(registered_catalogs):
             raise ValueError('explicit isolated root host cohort required')
@@ -197,6 +198,12 @@ class RuntimeServices:
                        (private_builds, extra_credentials, hot_fanout, checkpoint_save, checkpoint_cold, checkpoint_tools))
                 or checkpoint_restore):
             raise ValueError('matrix requires its own approved paired role preparation')
+        if checkpoint_matrix is None and (checkpoint_matrix_revisions is not None or checkpoint_product_source is not None):
+            raise ValueError('explicit paired role preparation required for a matrix source and revisions')
+        if checkpoint_matrix is not None:
+            from _retained_fork_acceptance import matrix_revisions
+            if checkpoint_matrix_revisions not in (matrix_revisions(False), matrix_revisions(True)):
+                raise ValueError('exact approved ordered whole-root revisions required')
         if type(retained_sessions) is not int or not 1<=retained_sessions<=2**16-1:
             raise ValueError('explicit finite retained-session count required')
         test_credentials(key,extra_credentials)
@@ -205,9 +212,18 @@ class RuntimeServices:
         ids=identities(args.center_uid,args.center_gid,args.redis_uid,args.redis_gid,
                        uid_base=min(native['uid_base'] for native in pools))
         paths=dict(center=Path(args.center),host=Path(args.host))
-        manifest=json_file(private_path(args.candidate_manifest),limit=16384)
-        candidate=subprocess.check_output(['git','-C',str(Path(__file__).resolve().parents[2]),
-            'rev-parse','HEAD'],text=True).strip()
+        checkout = Path(__file__).resolve().parents[2]
+        if checkpoint_product_source is None:
+            candidate = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+        else:
+            checkout, expected_commit, expected_tree = checkpoint_product_source
+            if not checkout.is_absolute() or checkout.resolve(strict=True) != checkout:
+                raise ValueError('canonical product checkout required')
+            git = ['git', '--no-optional-locks', '-c', f'safe.directory={checkout}', '-C', str(checkout)]
+            candidate, tree = subprocess.check_output([*git, 'rev-parse', 'HEAD', 'HEAD^{tree}'], text=True).splitlines()
+            if ((candidate, tree) != (expected_commit, expected_tree)
+                    or subprocess.check_output([*git, 'status', '--porcelain'], text=True)):
+                raise ValueError('exact clean matrix product source required')
         versions=contract_versions(paths['center'],{'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
         if contract_versions(paths['host'],{'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})!=versions:
             raise ValueError('actual service metadata disagrees')
@@ -323,32 +339,37 @@ class RuntimeServices:
             artifact_address='127.0.0.1:'+str(artifact_port),redis_address='127.0.0.1:'+str(redis_port),
             password=password,key=key,retained_sessions=retained_sessions,registry=registry,versions=versions,
             capture_settings=captures,private_builds=private_builds,private_build_boundary=private_boundary,extra_credentials=extra_credentials,
-            redis_operation_timeout_ms=redis_operation_timeout_ms, whole_root_matrix=checkpoint_matrix is not None)
+            redis_operation_timeout_ms=redis_operation_timeout_ms, matrix_revisions=checkpoint_matrix_revisions)
         if hot_fanout is not None:
             from _hot_fanout_config import protected_configs
             protected_configs(center,host_configs,hot_fanout)
         if checkpoint_save is not None:
             from _hot_fanout_config import protected_checkpoint_save
             protected_checkpoint_save(center,host_configs,checkpoint_save,tools=checkpoint_tools)
-        if checkpoint_restore:
-            from _hot_fanout_config import protected_checkpoint_preparation
-            if checkpoint_save is None or checkpoint_cold is not None:
-                raise ValueError('exact original Save and separate Restore preparation required')
-            protected_checkpoint_preparation(host_configs, material=center['checkpoint_save'].get('whole_root_material'))
-            center['checkpoint_save']['allow_restore'] = True
         if checkpoint_cold is not None:
             from _hot_fanout_config import protected_checkpoint_cold
-            protected_checkpoint_cold(center,host_configs,checkpoint_cold)
+            protected_checkpoint_cold(center, host_configs, checkpoint_cold, retained_sessions=retained_sessions)
+        if checkpoint_restore:
+            from _hot_fanout_config import protected_checkpoint_preparation
+            if checkpoint_save is None:
+                raise ValueError('exact original Save and Restore preparation required')
+            material = center['checkpoint_save'].get('whole_root_material')
+            if checkpoint_cold is None:
+                protected_checkpoint_preparation(host_configs, material=material)
+            elif not (getattr(args, 'whole_root_abc', None) and material is not None):
+                raise ValueError('combined Restore and cold Fork require the ordinary whole-root A/B/C trial')
+            center['checkpoint_save']['allow_restore'] = True
         center['redis']['writer_root']=str(layout['writer'])
         matrix_next = None
         if checkpoint_matrix is not None:
-            from _retained_fork_acceptance import matrix_plan
+            from _retained_fork_acceptance import matrix_plan, matrix_revisions
+            normal_fork4 = checkpoint_matrix_revisions == matrix_revisions(True)
             [host] = host_configs
             projected = dict(zip(('v6', 'v7'), center['templates']['templates'], strict=True))
             phases = checkpoint_matrix(center, host, projected)
             center, initial_host = phases['v6']
             matrix_next = phases['v7']
-            matrix_plan(center, initial_host, *matrix_next)
+            matrix_plan(center, initial_host, *matrix_next, normal_fork4=normal_fork4)
             host_configs = [initial_host]
         write_role(layout['center_control']/'token.key',secrets.token_bytes(32),uid=ids['center'][0],gid=ids['center'][1])
         center_path=layout['center_control']/'center.json'
@@ -359,7 +380,7 @@ class RuntimeServices:
         if matrix_next is not None:
             # Fresh original host provisioning assigns the only admissible epoch.
             matrix_next[1]['inbox']['host_epoch'] = copy.deepcopy(host_configs[0]['inbox']['host_epoch'])
-            matrix_plan(center, host_configs[0], *matrix_next)
+            matrix_plan(center, host_configs[0], *matrix_next, normal_fork4=normal_fork4)
         redis_path=layout['redis']/'redis.conf'
         write_role(redis_path,redis_configuration(layout['redis'],port=redis_port,password=password).encode(),
                    uid=ids['redis'][0],gid=ids['redis'][1])
