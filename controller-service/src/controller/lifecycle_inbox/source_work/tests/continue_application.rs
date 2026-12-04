@@ -646,6 +646,48 @@ fn continue_permission_requires_saved_dispatch_and_completion_requires_original_
 }
 
 #[test]
+fn recorded_resume_claims_and_receipts_its_nonterminal_fence_without_a_create_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, source) = unloaded_resume_source(&path);
+    let sandbox = source.work.anchor.local.sandbox;
+    let intent = record_real_resume(&mut journal);
+    let admitted = admit_real_resume(&mut journal, &intent);
+    let operation = admitted.local_operation.unwrap();
+    drop(journal);
+
+    let state = Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        ..State::default()
+    }));
+    let app = reopened(&path, state, 10);
+    assert_eq!(
+        app.lifecycle_pending_resumes(&v3::config().node).unwrap(),
+        vec![intent.clone()]
+    );
+    app.advance_recorded_lifecycle_resume(&intent, &v3::config().node, v3::fixture::compute())
+        .unwrap();
+
+    let world = world(&path);
+    let key = core::OperationKey { sandbox, operation };
+    let plan = world.operation_plan(key).unwrap();
+    let fence = core::Command::InstallFence {
+        sandbox,
+        epoch: plan.epoch,
+        terminal: false,
+    };
+    assert!(world.effect_ids().iter().any(|action| {
+        action.command() == &fence
+            && matches!(
+                world.effect_status(action),
+                Some(core::EffectStatus::Acknowledged(
+                    core::EffectOutcome::Succeeded(_)
+                ))
+            )
+    }));
+}
+
+#[test]
 fn completed_real_resume_mapping_allows_current_access_but_rejects_old_version_and_incarnation() {
     let dir = tempfile::tempdir().unwrap();
     let (journal, _, intent) = running_successor(&dir.path().join("db"));
