@@ -1,0 +1,85 @@
+import CompletionBinding
+import ParentErrors
+import SandboxModel.Lifecycle.Protocol.NativeCompletionProofs
+
+open Aeneas Aeneas.Std
+open SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion
+open UnloadFirstObservation.Parent
+open Errors
+open NativeReadiness (CompletedOriginal)
+
+/-- The provider installed in the actual parent decides the existing full leaf contract. -/
+theorem installed_contract (r : Representations) (ops : @ParentCalls (representations r))
+    : PortContract r (install r ops) :=
+  fun _ _ => NativeReadiness.full_contract _ _
+
+/-- The same installed port accepts the original Create and Resume witnesses and rejects Pending. -/
+theorem installed_examples (r : Representations) (ops : @ParentCalls (representations r)) :
+    letI : Representations := representations r
+    let check := fun s => (install r ops).hasCompletedOriginalExecution (parentSnapshot r s)
+      (parentBinding r NativeReadiness.sampleBinding)
+    check NativeReadiness.sampleCreate = .ok true ∧ check NativeReadiness.sampleResume = .ok true ∧
+      check NativeReadiness.pendingSnapshot = .ok false :=
+  ⟨NativeReadiness.normal_create_and_resume.1, NativeReadiness.normal_create_and_resume.2,
+   NativeReadiness.field_omission_rejections NativeReadiness.pendingSnapshot (by simp [NativeReadiness.rejectedSnapshots])⟩
+
+/-- Once this exact parent has obtained its native row, a completed execution with no
+historical result rejects before the anchor encoder. The completion Boolean is derived. -/
+theorem completed_without_history (r : Representations) (ops : @ParentCalls (representations r)) :
+    letI : Representations := representations r
+    letI : ParentCalls := install r ops
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (reads : NativeRead host serde tx ns intent now input),
+      CompletedOriginal (snapshot (r := r) reads.native) (binding (r := r) reads.localValue) →
+      reads.base.view.historical_result = none →
+      NoQuestion host serde tx ns intent now input .UnresolvedAction := by
+  letI : Representations := representations r
+  letI : ParentCalls := install r ops
+  intro E host serde tx ns intent now input reads completed missing
+  apply missing_history_skips_question reads _ missing
+  simpa [completed] using installed_contract r ops reads.native reads.localValue
+
+/-- On the other branch, the original continued-records call on the same connection,
+World, local binding and native snapshot propagates its error and the encoder cannot run. -/
+theorem incomplete_continued_error (r : Representations) (ops : @ParentCalls (representations r)) :
+    letI : Representations := representations r
+    letI : ParentCalls := install r ops
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (reads : NativeRead host serde tx ns intent now input),
+      ¬ CompletedOriginal (snapshot (r := r) reads.native) (binding (r := r) reads.localValue) →
+      ∀ (conn : rusqlite.Connection), ops.transactionConnection tx = .ok conn →
+      ∀ err, ops.readContinuedRecords host serde conn input.world ns reads.localValue reads.native = .ok (.Err err) →
+      NoQuestion host serde tx ns intent now input err := by
+  letI : Representations := representations r
+  letI : ParentCalls := install r ops
+  intro E host serde tx ns intent now input reads incomplete conn connected err failed
+  have completed : (install r ops).hasCompletedOriginalExecution reads.native reads.localValue = .ok false := by
+    simpa [incomplete] using installed_contract r ops reads.native reads.localValue
+  exact continued_error_skips_question ⟨reads, conn, completed, connected⟩ err failed
+
+theorem incomplete_without_continuation (r : Representations) (ops : @ParentCalls (representations r)) :
+    letI : Representations := representations r
+    letI : ParentCalls := install r ops
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (reads : NativeRead host serde tx ns intent now input),
+      ¬ CompletedOriginal (snapshot (r := r) reads.native) (binding (r := r) reads.localValue) →
+      ∀ (conn : rusqlite.Connection), ops.transactionConnection tx = .ok conn →
+      ops.readContinuedRecords host serde conn input.world ns reads.localValue reads.native = .ok (.Ok none) →
+      NoQuestion host serde tx ns intent now input .UnresolvedAction := by
+  letI : Representations := representations r
+  letI : ParentCalls := install r ops
+  intro E host serde tx ns intent now input reads incomplete conn connected missing
+  have completed : (install r ops).hasCompletedOriginalExecution reads.native reads.localValue = .ok false := by
+    simpa [incomplete] using installed_contract r ops reads.native reads.localValue
+  exact continued_absent_skips_question ⟨reads, conn, completed, connected⟩ missing
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.installed_contract
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.completed_without_history
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.incomplete_continued_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.incomplete_without_continuation
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.installed_examples

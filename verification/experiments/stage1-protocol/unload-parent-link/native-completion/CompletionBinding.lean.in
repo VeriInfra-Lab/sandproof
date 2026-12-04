@@ -1,0 +1,70 @@
+import SandproofUnloadFirstObservation.FunsExternal
+import SandboxModel.Lifecycle.Protocol.NativeCompletionModel
+
+open Aeneas Aeneas.Std
+open SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion
+open NativeReadiness (Snapshot LocalBinding)
+
+/-- Instantiate just the Rust field types shared by the two extraction views. -/
+@[reducible] def representations (other : Representations) : Representations :=
+  { other with
+    sandbox_controller_core_ids_SandboxId := SandproofNativeReadinessRust.sandbox_controller_core.ids.SandboxId
+    sandbox_controller_core_ids_TenantId := SandproofNativeReadinessRust.sandbox_controller_core.ids.TenantId
+    sandbox_controller_core_ids_OperationId := SandproofNativeReadinessRust.sandbox_controller_core.ids.OperationId
+    sandbox_controller_core_ids_VmId := SandproofNativeReadinessRust.sandbox_controller_core.ids.VmId
+    sandbox_controller_core_model_Phase := NativeReadiness.Phase
+    sandbox_controller_core_model_Operation := NativeReadiness.Operation
+    sandbox_controller_core_model_EffectId := SandproofNativeReadinessRust.sandbox_controller_core.model.EffectId
+    controller_admission_Lifetime := SandproofNativeReadinessRust.sandproof_controller_service.controller.admission.Lifetime }
+
+abbrev ParentNative (other : Representations) :=
+  @controller.lifecycle_inbox.readiness.NativeCreateSnapshot (representations other)
+abbrev ParentLocal (other : Representations) :=
+  @controller.internal_inbox.model.InternalLocalBinding (representations other)
+
+def snapshot {r : Representations} (s : ParentNative r) : Snapshot :=
+  letI : Representations := representations r
+  { owner := s.owner, phase := s.phase, terminal := s.terminal, epoch := s.epoch,
+    generation := s.generation, current_vm := s.current_vm, current_operation := s.current_operation,
+    lifetime := s.lifetime, uncertain_actions := s.uncertain_actions }
+
+def parentSnapshot (r : Representations) (s : Snapshot) : ParentNative r :=
+  letI : Representations := representations r
+  { owner := s.owner, phase := s.phase, terminal := s.terminal, epoch := s.epoch,
+    generation := s.generation, current_vm := s.current_vm, current_operation := s.current_operation,
+    lifetime := s.lifetime, uncertain_actions := s.uncertain_actions }
+
+def binding {r : Representations} (b : ParentLocal r) : LocalBinding :=
+  letI : Representations := representations r
+  { sandbox := b.sandbox, owner := b.owner, operation := b.operation }
+
+def parentBinding (r : Representations) (b : LocalBinding) : ParentLocal r :=
+  letI : Representations := representations r
+  { sandbox := b.sandbox, owner := b.owner, operation := b.operation }
+
+theorem snapshot_roundtrips (r : Representations) :
+    (∀ s, snapshot (r := r) (parentSnapshot r s) = s) ∧
+    (∀ s, parentSnapshot r (snapshot (r := r) s) = s) := ⟨fun _ => rfl, fun _ => rfl⟩
+
+theorem binding_roundtrips (r : Representations) :
+    (∀ b, binding (r := r) (parentBinding r b) = b) ∧
+    (∀ b, parentBinding r (binding (r := r) b) = b) := ⟨fun _ => rfl, fun _ => rfl⟩
+
+/-- The caller passes both of its actual values to the original completion method. -/
+@[reducible] def install (r : Representations) (other : @ParentCalls (representations r)) :
+    @ParentCalls (representations r) :=
+  letI : Representations := representations r
+  { other with hasCompletedOriginalExecution :=
+      fun s b => NativeReadiness.run (snapshot (r := r) s) (binding (r := r) b) }
+
+/-- The same leaf predicate on the complete values supplied to this parent port. -/
+def PortContract (r : Representations) (ops : @ParentCalls (representations r)) : Prop :=
+  letI : Representations := representations r
+  ∀ s b, ops.hasCompletedOriginalExecution s b =
+    .ok (by classical exact decide (NativeReadiness.CompletedOriginal (snapshot (r := r) s) (binding (r := r) b)))
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.snapshot_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.binding_roundtrips

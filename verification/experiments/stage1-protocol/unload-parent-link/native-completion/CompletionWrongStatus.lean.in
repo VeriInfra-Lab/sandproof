@@ -1,0 +1,47 @@
+import CompletionBinding
+import ParentErrors
+import SandboxModel.Lifecycle.Protocol.NativeCompletionWrongStatus
+
+open Aeneas Aeneas.Std
+open SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion
+open UnloadFirstObservation.Parent Errors
+open NativeReadiness (pendingSnapshot sampleBinding)
+
+/-- Invoke the same installed port on the complete, independently extracted Pending witness. -/
+theorem pending_returns_true (r : Representations) (ops : @ParentCalls (representations r)) :
+    letI : Representations := representations r
+    (install r ops).hasCompletedOriginalExecution (parentSnapshot r pendingSnapshot) (parentBinding r sampleBinding) =
+      .ok true :=
+  NativeReadiness.wrong_status_accepts_pending
+
+theorem wrong_refutes_port (r : Representations) (ops : @ParentCalls (representations r)) :
+    ¬ PortContract r (install r ops) := by
+  intro h
+  have observed := h (parentSnapshot r pendingSnapshot) (parentBinding r sampleBinding)
+  rw [pending_returns_true r ops] at observed
+  change Result.ok true = .ok (by classical exact decide (NativeReadiness.CompletedOriginal pendingSnapshot sampleBinding)) at observed
+  simp [NativeReadiness.pending_rejected_by_unchanged_spec] at observed
+
+/-- If the parent reached this full Pending row and lacks history, the status mutant
+takes the completed branch. It skips the continued reader, including any error it might return. -/
+theorem pending_without_history (r : Representations) (ops : @ParentCalls (representations r)) :
+    letI : Representations := representations r
+    letI : ParentCalls := install r ops
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (reads : NativeRead host serde tx ns intent now input),
+      reads.native = parentSnapshot r pendingSnapshot → reads.localValue = parentBinding r sampleBinding →
+      reads.base.view.historical_result = none →
+      NoQuestion host serde tx ns intent now input .UnresolvedAction := by
+  letI : Representations := representations r
+  letI : ParentCalls := install r ops
+  intro E host serde tx ns intent now input reads native localEq missing
+  apply missing_history_skips_question reads _ missing
+  rw [native, localEq]
+  exact pending_returns_true r ops
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.pending_returns_true
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.wrong_refutes_port
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.NativeCompletion.pending_without_history
