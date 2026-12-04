@@ -1004,6 +1004,95 @@ fn protected_branch_unload_records_exact_active_roster_and_rejects_changed_repla
 }
 
 #[test]
+fn protected_unload_checks_roster_before_material_and_rolls_back_tentative_roster() {
+    use crate::application::branching::BranchSnapshot;
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    journal.configure_host_branching(LIMITS).unwrap();
+    material_root(directory.path(), &mut journal);
+    let native = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let branch = key(&parent, "batch-a", 10);
+    let targets = [target("a", 31_000)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &branch, &targets, NOW)
+        .unwrap();
+    journal
+        .publish_host_branch_batch(&parent, &context, &branch, &targets, NOW)
+        .unwrap();
+
+    let unload = unload_parent(&parent);
+    let full = crate::controller::branching::observe_branch_snapshot(
+        &journal.journal.connection,
+        &unload,
+        native.sandbox(),
+        native.vm(),
+        native.generation(),
+    )
+    .unwrap();
+    let empty = BranchSnapshot::from_observation(&unload, Vec::new()).unwrap();
+    let observer =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let before = crate::controller::tests_support::unload_watch::read_inbox(&observer);
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "CREATE TEMP TABLE original_material_config AS
+             SELECT * FROM host_checkpoint_material_config;
+             DELETE FROM host_checkpoint_material_config;",
+        )
+        .unwrap();
+
+    let wrong =
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash);
+    assert!(
+        matches!(wrong, Err(JournalError::Conflict)),
+        "protected roster rejection must precede material SQL: {wrong:?}",
+    );
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash),
+        Err(JournalError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "INSERT INTO host_checkpoint_material_config SELECT * FROM original_material_config;",
+        )
+        .unwrap();
+    let accepted = journal
+        .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = fixture::open(&db);
+    assert_eq!(
+        journal.recorded_branch_roster(&unload, &context).unwrap(),
+        Some(full.clone())
+    );
+    assert_eq!(
+        journal
+            .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+            .unwrap(),
+        accepted
+    );
+}
+
+#[test]
 fn native_unload_preserves_original_errors_and_replay_with_damaged_branch_ledger() {
     let directory = tempfile::tempdir().unwrap();
     let (mut journal, parent, context) = running(&directory.path().join("db"));

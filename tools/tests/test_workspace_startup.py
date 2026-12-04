@@ -433,6 +433,32 @@ class WorkspaceStartupTests(unittest.TestCase):
             finally:
                 listener.stdin.close()
 
+    @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process and mount identity")
+    def test_failed_save_continuity_checks_the_sdk_root_before_and_after_health(self):
+        process = Process.read(os.getpid())
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Path(directory)
+            (scope / "cgroup.procs").write_text(str(process.pid) + "\n")
+            source = Source(process, process, scope, Path("/"), (), scope, "/")
+            entry = SimpleNamespace(source=source, sdk=process, port=1234, gate=scope, health=scope / "health")
+            registry = WorkspaceRegistry.__new__(WorkspaceRegistry)
+            registry._entry = Mock(return_value=entry)
+            registry.held = Mock(return_value=False)
+            registry._application_health = Mock(return_value=True)
+            plan = Plan.parse(SAMPLES[1]["request"]["plan"])
+            with patch("tools.hot_fanout.workspace_registry._owns_tcp_listener", return_value=True):
+                self.assertTrue(registry.prove_cleanup_continuity(plan, source))
+                registry._application_health.assert_called_once_with(entry.health, source)
+                registry._application_health.reset_mock()
+
+                # Lose just the SDK's mount namespace after the health response.
+                def same_namespace(*participants):
+                    return len(participants) == 2 or not registry._application_health.called
+
+                with patch("tools.hot_fanout.whole_root.same_mount_namespace", side_effect=same_namespace):
+                    self.assertFalse(registry.prove_cleanup_continuity(plan, source))
+                registry._application_health.assert_called_once_with(entry.health, source)
+
     def test_failed_capture_holds_the_original_fence(self):
         registry = WorkspaceRegistry.__new__(WorkspaceRegistry)
         registry.fence = Mock()

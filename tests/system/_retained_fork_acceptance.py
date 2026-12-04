@@ -254,7 +254,7 @@ def original_reader(host, bundle):
 
 
 def matrix_plan(v6_center, v6_host, v7_center, v7_host):
-    """Require the frozen dual registration and complementary exact host defaults."""
+    """Require one frozen physical registration and two exact Save writers."""
     retained = selection_plan(v6_center, v7_center)
     require(selection_plan(v7_center, v6_center)['template_revision'] == REVISIONS[1]
             and retained['template_revision'] == REVISIONS[0]
@@ -263,10 +263,8 @@ def matrix_plan(v6_center, v6_host, v7_center, v7_host):
     require({k:v for k,v in v6_center.items() if k != 'checkpoint_save'}
             == {k:v for k,v in v7_center.items() if k != 'checkpoint_save'},
             'center settings outside Save changed across the transition')
-    require({k:v for k,v in v6_host.items() if k not in ('checkpoint_save', 'native')}
-            == {k:v for k,v in v7_host.items() if k not in ('checkpoint_save', 'native')}
-            and {k:v for k,v in v6_host['native'].items() if k != 'hot_fanout'}
-            == {k:v for k,v in v7_host['native'].items() if k != 'hot_fanout'},
+    require({k:v for k,v in v6_host.items() if k != 'checkpoint_save'}
+            == {k:v for k,v in v7_host.items() if k != 'checkpoint_save'},
             'transition changed original host, store, or resource envelope')
     v6_save, v7_save = (center['checkpoint_save'] for center in (v6_center, v7_center))
     registrations = v6_save['registered_whole_roots']
@@ -281,7 +279,8 @@ def matrix_plan(v6_center, v6_host, v7_center, v7_host):
     for center, host, revision in zip((v6_center, v7_center), (v6_host, v7_host), REVISIONS, strict=True):
         save, host_save = center['checkpoint_save'], host['checkpoint_save']
         hot, prep = host['native']['hot_fanout'], host['checkpoint_preparation']
-        require(len(hot['retained_templates']) == 1 and len(prep['readers']) == len(prep['material_versions']) == 2,
+        pins = [hot['template'], *hot['retained_templates']]
+        require(len(pins) == 2 and len(prep['readers']) == len(prep['material_versions']) == 2,
                 'exactly two original native pins and material readers required')
         require(save['scope'] == host_save['scope'] == WHOLE_ROOT_SCOPE
                 and save['revision'] == host_save['revision'] == revision
@@ -289,11 +288,9 @@ def matrix_plan(v6_center, v6_host, v7_center, v7_host):
                 and host_save['root'] == prep['root']
                 and host_save['template'] == materials[revision]['template']
                 and host_save['tool'] == materials[revision]['tool']
-                and hot['template']['descriptor_digest'] == host_save['local_descriptor_digest']
-                and hot['template']['checkpoint_id'] == host_save['native_pin']
                 and hot['max_branches_per_vm'] >= 4
                 and all(pin['checkpoint_bootstrap'] is True and pin['checkpoint_scope'] == WHOLE_ROOT_SCOPE
-                        and pin['max_branches'] >= 4 for pin in (hot['template'], *hot['retained_templates'])),
+                        and pin['max_branches'] >= 4 for pin in pins),
                 'active Save must match the exact retained host mount and native pin')
         for registered, material in materials.items():
             binding = exact_template(center, registered)
@@ -313,9 +310,13 @@ def matrix_plan(v6_center, v6_host, v7_center, v7_host):
             cache_key = hashlib.sha256(registered.encode() + b'\0' + digest).hexdigest()
             directory = Path(host['template_cache']['root'])/'artifacts'/cache_key
             local['kernel']['path'], local['rootfs']['path'] = str(directory/'kernel'), str(directory/'rootfs.ext4')
-            pin = hot['template'] if registered == revision else hot['retained_templates'][0]
-            require(pin['descriptor_digest'] == list(descriptor_digest(local)),
-                    'local staged carrier pin differs from the exact cached descriptor')
+            local_digest = list(descriptor_digest(local))
+            matching = [pin for pin in pins if pin['descriptor_digest'] == local_digest]
+            require(len(matching) == 1, 'local staged carrier pin differs from the exact cached descriptor')
+            if registered == revision:
+                require(host_save['local_descriptor_digest'] == local_digest
+                        and host_save['native_pin'] == matching[0]['checkpoint_id'],
+                        'Save writer differs from its original native approval')
     return carrier_map(v6_center)
 
 

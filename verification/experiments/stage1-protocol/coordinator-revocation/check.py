@@ -184,9 +184,9 @@ def capture_parent(source, evidence, tools, fixed, *, refactored=False):
     return result
 
 
-def capture_public(source, folder, tools, fixed, *, include_lease=False):
+def capture_public(source, folder, tools, fixed, *, include_lease=False, target_directory=None):
     folder.mkdir(mode=0o700)
-    os.environ['CARGO_TARGET_DIR'] = str(folder/'target')
+    os.environ['CARGO_TARGET_DIR'] = str(target_directory or folder/'target')
     ir = folder/'actual.llbc'
     wrapper = RECORDING+'::proof_public_journal'
     with transaction_roots(source, public=True) as (profile, inputs):

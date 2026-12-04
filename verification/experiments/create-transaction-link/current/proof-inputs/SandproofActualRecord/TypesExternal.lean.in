@@ -84,6 +84,7 @@ structure CallerOwnerView where
   parent : ParentOwner
   terminate : TerminateObservation
   checkParentUnload : UnloadGateObservation
+  checkMaterialUnload : UnloadGateObservation
 
 abbrev controller.transaction.WorldTransaction := CallerOwnerView
 abbrev controller.lifecycle_inbox.model.Inbox :=

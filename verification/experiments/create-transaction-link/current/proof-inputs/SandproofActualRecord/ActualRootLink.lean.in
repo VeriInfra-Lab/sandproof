@@ -61,8 +61,30 @@ theorem actual_root_propagates_unload_gate_rejection_before_commit
     proof_record_actual_parent retirement terminal renewal unload graphic codecEffects crash
       owner namespaceName codec intent context crashes = .ok (.Err error, crashes) := by
   rw [extraction_root_uses_real_constructor_and_dictionary]
-  have rejected := actual_standard_record_unload_uses_original_gate_scope
-    codecEffects afterSave intent source captureId isUnload (.Err error) observed
+  have rejected := actual_standard_record_unload_preserves_branch_error
+    codecEffects afterSave intent source captureId isUnload error observed
+  exact actual_gate_error_precedes_commit retirement terminal renewal unload graphic
+    (actualEffects codecEffects) crash ⟨owner, namespaceName, codec⟩ afterSave afterSave
+    intent context crashes value error recorded rejected
+
+theorem actual_root_propagates_material_rejection_before_commit
+    (owner : CallerOwnerView) (namespaceName : Str) (codec : D) (crashes : C)
+    (afterSave : StandardRecord D) (value : model.LifecycleWorkState)
+    (source : sandproof_protocol.lifecycle.identity.IncarnationId)
+    (captureId : SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.CaptureId)
+    (isUnload : intent.request.operation = .Unload source captureId) (error : JournalError)
+    (recorded : record_using retirement terminal renewal unload graphic
+      (actualEffects codecEffects).RecordEffectsInst ⟨owner, namespaceName, codec⟩ intent context =
+      .ok (.Ok (.Recorded value), afterSave))
+    (observed : afterSave.tx.checkParentUnload afterSave.tx.parent intent.request.binding source =
+      .ok (.Ok ()))
+    (material : afterSave.tx.checkMaterialUnload afterSave.tx.parent intent.request.binding source =
+      .ok (.Err error)) :
+    proof_record_actual_parent retirement terminal renewal unload graphic codecEffects crash
+      owner namespaceName codec intent context crashes = .ok (.Err error, crashes) := by
+  rw [extraction_root_uses_real_constructor_and_dictionary]
+  have rejected := actual_standard_record_unload_uses_material_after_branch
+    codecEffects afterSave intent source captureId isUnload (.Err error) observed material
   exact actual_gate_error_precedes_commit retirement terminal renewal unload graphic
     (actualEffects codecEffects) crash ⟨owner, namespaceName, codec⟩ afterSave afterSave
     intent context crashes value error recorded rejected
@@ -147,3 +169,4 @@ end SandproofActualRecordRust.ActualRootLink
 #audit_controller_proof SandproofActualRecordRust.ActualRootLink.actual_root_propagates_unload_gate_rejection_before_commit
 #audit_controller_proof SandproofActualRecordRust.ActualRootLink.actual_root_saved_owner_commits
 #audit_controller_proof SandproofActualRecordRust.ActualRootLink.actual_root_saved_owner_commit_uncertain
+#audit_controller_proof SandproofActualRecordRust.ActualRootLink.actual_root_propagates_material_rejection_before_commit

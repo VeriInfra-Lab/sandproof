@@ -180,10 +180,11 @@ impl HostConfig {
         if self.checkpoint_save.as_ref().is_some_and(|saved| {
             saved.isolated_validation.deployment != self.inbox.node.deployment_id
                 || self.native.hot_fanout.as_ref().is_none_or(|configured| {
-                    let pin = configured.template();
-                    pin.descriptor_digest != saved.local_descriptor_digest.into_bytes()
-                        || pin.checkpoint_id != saved.native_pin.as_str()
-                        || pin.checkpoint_scope.as_ref() != Some(&saved.scope)
+                    !configured.templates().any(|pin| {
+                        pin.descriptor_digest == saved.local_descriptor_digest.into_bytes()
+                            && pin.checkpoint_id == saved.native_pin.as_str()
+                            && pin.checkpoint_scope.as_ref() == Some(&saved.scope)
+                    })
                 })
                 || (saved.historical_fork
                     && self

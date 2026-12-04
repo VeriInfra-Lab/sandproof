@@ -68,6 +68,24 @@ impl NodeHost {
             .prepare_branch_control(sandbox, vm, generation, checkpoint, count, None)
     }
 
+    /// Open a Save transport only for the descriptor approved for the original generation.
+    /// # Errors
+    /// Unavailable provenance or the original host limits refuse preparation.
+    pub fn prepare_checkpoint_save_control(
+        &self,
+        parent: &sandproof_controller_service::application::HostBranchParent,
+        checkpoint: &ResourceId,
+        descriptor: [u8; 32],
+    ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
+        self.worker.prepare_checkpoint_save_control(
+            parent.sandbox(),
+            parent.vm(),
+            parent.generation(),
+            checkpoint,
+            descriptor,
+        )
+    }
+
     /// Bind a historical read to both the approved local pin and B's original scope.
     /// # Errors
     /// An unavailable or mismatched original carrier refuses all branch preparation.

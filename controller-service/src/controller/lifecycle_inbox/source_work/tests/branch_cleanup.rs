@@ -255,6 +255,68 @@ fn stage_before_activation_receipt(
 }
 
 #[test]
+fn wrong_branch_install_receipt_leaves_activation_and_members_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, original, _) = active_fixture(&path);
+    let context = v3::context();
+    let sandbox = journal
+        .lifecycle_work_state(&original.resume, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let InFlightClose {
+        action,
+        original_installed,
+        cleanup,
+        ..
+    } = stage_before_activation_receipt(&mut journal, sandbox, &original, &context);
+    let mut wrong = original_installed.clone();
+    wrong.decision = ContentDigest::from_sha256([42; 32]);
+    let result = journal.complete(
+        &WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: WorkOutcome::ObservedSuccess(InstalledEvidence {
+                original: FullEvidence {
+                    resource: action.identity.resource.clone(),
+                    command: action.command.command().clone(),
+                },
+                branches: Some(wrong),
+            }),
+        },
+        &mut NeverCrash,
+    );
+    assert!(
+        matches!(result, Err(JournalError::InvalidHostEvidence)),
+        "wrong member decision must not advance activation: {result:?}",
+    );
+    assert!(journal.journal.connection.is_autocommit());
+    drop(journal);
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    assert!(
+        journal
+            .lifecycle_branch_install_result(&original, &context, 10)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        journal
+            .branch_cleanup_work(&cleanup, &context)
+            .unwrap()
+            .is_none()
+    );
+    finish_activation(&mut journal, sandbox, &action, original_installed);
+    assert!(
+        journal
+            .branch_cleanup_work(&cleanup, &context)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

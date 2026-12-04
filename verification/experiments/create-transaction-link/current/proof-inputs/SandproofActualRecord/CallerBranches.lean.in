@@ -126,17 +126,43 @@ theorem actual_standard_record_create_bypasses_unload_gate {D : Type}
   simp [StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordTransaction.check_before_commit,
     unload_branch_scope, create]
 
-theorem actual_standard_record_unload_uses_original_gate_scope {D : Type}
+theorem actual_standard_record_unload_preserves_branch_error {D : Type}
+    (codec : RecordCodec D) (state : StandardRecord D) (intent : Intent)
+    (source : sandproof_protocol.lifecycle.identity.IncarnationId)
+    (captureId : SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.CaptureId)
+    (unload : intent.request.operation = .Unload source captureId)
+    (error : JournalError)
+    (observed : state.tx.checkParentUnload state.tx.parent intent.request.binding source =
+      .ok (.Err error)) :
+    (actualEffects codec).check_before_commit state intent = .ok (.Err error, state) := by
+  simp [StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordTransaction.check_before_commit,
+    unload_branch_scope, unload_guards.branch_then_material,
+    RecordTransactionStandardRecord.check_before_commit.closure.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once,
+    RecordTransactionStandardRecord.check_before_commit.closure_1.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once,
+    controller.branching.check_parent_unload, controller.checkpoint_material.check_parent_unload,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    unload, observed]
+
+theorem actual_standard_record_unload_uses_material_after_branch {D : Type}
     (codec : RecordCodec D) (state : StandardRecord D) (intent : Intent)
     (source : sandproof_protocol.lifecycle.identity.IncarnationId)
     (captureId : SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity.CaptureId)
     (unload : intent.request.operation = .Unload source captureId)
     (answer : core.result.Result Unit JournalError)
     (observed : state.tx.checkParentUnload state.tx.parent intent.request.binding source =
+      .ok (.Ok ()))
+    (material : state.tx.checkMaterialUnload state.tx.parent intent.request.binding source =
       .ok answer) :
     (actualEffects codec).check_before_commit state intent = .ok (answer, state) := by
   simp [StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordTransaction.check_before_commit,
-    unload_branch_scope, controller.branching.check_parent_unload, unload, observed]
+    unload_branch_scope, unload_guards.branch_then_material,
+    RecordTransactionStandardRecord.check_before_commit.closure.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once,
+    RecordTransactionStandardRecord.check_before_commit.closure_1.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once,
+    controller.branching.check_parent_unload, controller.checkpoint_material.check_parent_unload,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    unload, observed, material]
 
 -- This connects the same owner to its original destructor, conditional on
 -- normal Drop dispatch and the SQLite rollback response.
@@ -182,7 +208,8 @@ end SandproofActualRecordRust.CallerBranches
 #audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_gate_error_precedes_commit
 #audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_recorded_success
 #audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_standard_record_create_bypasses_unload_gate
-#audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_standard_record_unload_uses_original_gate_scope
+#audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_standard_record_unload_preserves_branch_error
+#audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_standard_record_unload_uses_material_after_branch
 #audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_original_owner_drop_uses_live_rollback
 #audit_controller_proof SandproofActualRecordRust.CallerBranches.actual_standard_record_uses_original_commit
 #audit_controller_proof SandproofActualRecordRust.CallerBranches.extraction_root_uses_real_constructor_and_dictionary
