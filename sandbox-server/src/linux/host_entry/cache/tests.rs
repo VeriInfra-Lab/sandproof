@@ -901,12 +901,7 @@ fn install_retirement_cache(
     kernel: &[u8],
     base: &[u8],
 ) -> std::path::PathBuf {
-    for path in [
-        root,
-        &root.join("inbox"),
-        &root.join("artifacts"),
-        material,
-    ] {
+    for path in [root, &root.join("inbox"), &root.join("artifacts"), material] {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
     OpenOptions::new()
