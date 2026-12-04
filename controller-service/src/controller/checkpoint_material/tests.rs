@@ -2800,7 +2800,11 @@ fn adopted_capture_allows_retirement_after_original_material_removal() {
         plan.files[1].name = "layer-00".try_into().unwrap();
         let intent = save_intent_for_plan(&plan, 64);
         plan.accepted_request = serde_json::to_vec(&intent).unwrap();
-        let version = material_version(&plan, CheckpointMaterialFormat::WholeRootV1, name.as_bytes());
+        let version = material_version(
+            &plan,
+            CheckpointMaterialFormat::WholeRootV1,
+            name.as_bytes(),
+        );
         journal
             .register_checkpoint_material_version(&fixture.material, &version)
             .unwrap();
@@ -2808,9 +2812,11 @@ fn adopted_capture_allows_retirement_after_original_material_removal() {
         journal
             .bind_captured_whole_root_version(&fixture.material, &mut plan, template)
             .unwrap();
-        assert!(journal
-            .admit_checkpoint_capture(&fixture.material, &intent, Some(&version.key))
-            .unwrap());
+        assert!(
+            journal
+                .admit_checkpoint_capture(&fixture.material, &intent, Some(&version.key))
+                .unwrap()
+        );
         (plan, version)
     };
     let (old, old_version) = install(&mut journal, "old-b", 2, "old-v6-carrier");
@@ -2834,10 +2840,12 @@ fn adopted_capture_allows_retirement_after_original_material_removal() {
     let (new, new_version) = install(&mut journal, "new-b", 6, "new-v7-carrier");
     let new_adoption = fixture.save(&mut journal, &new);
     let retirement = material_retirement(&old_adoption, 9);
-    assert!(journal
-        .retire_checkpoint_materials(&fixture.material, &retirement, 50)
-        .unwrap()
-        .is_some());
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &retirement, 50)
+            .unwrap()
+            .is_some()
+    );
     drop(journal);
 
     let mut journal = fixture.reopen();
@@ -2845,7 +2853,10 @@ fn adopted_capture_allows_retirement_after_original_material_removal() {
         .retire_checkpoint_material_version(&fixture.material, &old_version.key)
         .unwrap();
     journal
-        .claim_checkpoint_material_dependency_retirement(&fixture.material, &old_version.key.template)
+        .claim_checkpoint_material_dependency_retirement(
+            &fixture.material,
+            &old_version.key.template,
+        )
         .unwrap();
     journal
         .with_versioned_checkpoint_reader(
