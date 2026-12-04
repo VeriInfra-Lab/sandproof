@@ -1,6 +1,7 @@
 contract = "SandboxModel.Boundaries.BoundedWriter.Refinement.finishedView"
 source = "SandboxModel/Boundaries/BoundedWriter/Contract.lean"
 module = "SandboxModel.Boundaries.BoundedWriter.Contract"
+scope_module = "tools.contract_pr_scope"
 build_script = "scripts/stage1-lean-build-dev.sh"
 
 [proofs]
@@ -12,3 +13,7 @@ proof_audit = "SandboxModel/Boundaries/BoundedWriter/Audit.lean"
 [scenarios.capacity_is_recognized]
 description = "写入超限仍被识别为容量错误"
 proposition = "(match SandboxModel.Boundaries.BoundedWriter.Refinement.finishedView (.Err .MaintenanceCapacity) with | some (.error .capacity) => true | _ => false) = true"
+
+[scenarios.size_fault_overrides_success]
+description = "超限标志已设定时，完成写入会返回容量错误"
+proposition = "(match SandboxModel.Boundaries.BoundedWriter.finishSpec ({ bytes := [], limit := 0, exceeded := true } : SandboxModel.Boundaries.BoundedWriter.WriterValue) (Except.ok () : Except Nat Unit) with | .error .capacity => true | _ => false) = true"

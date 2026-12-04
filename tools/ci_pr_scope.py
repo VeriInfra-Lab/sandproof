@@ -36,9 +36,9 @@ def invocation(pr):
         raise ValueError('expected the clean exact PR head and a full base SHA')
     changed = git('diff', '--name-only', '--no-renames', '-z', base+'...'+head).split('\0')[:-1]
     scope = checklist(pr['body'])
-    require_scope(base, changed, scope['lean'])
+    contract_scope = require_scope(base, changed, scope['lean'], rust=scope['rust'])
     return dict(pr=pr['number'], head=head, base=base, tree=git('rev-parse', 'HEAD^{tree}'),
-                changed=changed, scope=scope)
+                changed=changed, scope=scope, contract_scope=contract_scope)
 
 
 def closeout(run):
