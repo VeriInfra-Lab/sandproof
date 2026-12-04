@@ -276,9 +276,18 @@ fn capture_may_use(
         {
             return Err(JournalError::CorruptStore);
         }
-        if intent.template_revision == key.template_revision && intent.scope == key.scope {
+        if intent.template_revision != key.template_revision || intent.scope != key.scope {
+            continue;
+        }
+        let Some(saved) = super::load(connection, "operation=?1", [&operation])? else {
+            return Ok(true);
+        };
+        if !saved.adopted {
             return Ok(true);
         }
+        // Adoption transfers the capture's responsibility to the material.
+        // The live-plan check still protects the adopted material and its readers.
+        super::super::checkpoint_handoff::verify_save_plan(&intent, &saved.plan)?;
     }
     Ok(false)
 }
