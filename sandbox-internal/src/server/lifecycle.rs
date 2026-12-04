@@ -110,14 +110,14 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     if matches!(call, Call::Confirm | Call::Close) {
         return terminal_command(&body.to_bytes(), context, handler, call).await;
     }
+    let body = body.to_bytes();
     if matches!(call, Call::CreateObservation)
-        && let Ok(selected) = serde_json::from_slice::<
-            crate::lifecycle::CheckpointCreateObservationRequest,
-        >(&body.to_bytes())
+        && let Ok(selected) =
+            serde_json::from_slice::<crate::lifecycle::CheckpointCreateObservationRequest>(&body)
     {
         return checkpoint_create_observation(selected, context, handler).await;
     }
-    let intent = match crate::lifecycle::decode_accepted_with(&body.to_bytes(), &context, |input| {
+    let intent = match crate::lifecycle::decode_accepted_with(&body, &context, |input| {
         serde_json::from_slice::<AcceptedLifecycleIntent>(input)
     }) {
         Ok(intent) => intent,
