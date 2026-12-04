@@ -1,7 +1,10 @@
 //! The original six certificate/private-owner regressions on current intents.
 use super::*;
 use crate::controller::{lifecycle_inbox::tests as fixture, tests_support as workflow_fixture};
-use crate::{CrashInjector, CrashPoint, InternalAdmission, NeverCrash, templates::TemplateBinding};
+use crate::{
+    CrashInjector, CrashPoint, InternalAdmission, LifecycleWorkState, NeverCrash,
+    templates::TemplateBinding,
+};
 use sandproof_protocol::lifecycle::{LifecycleWindowClose, TerminalStatus};
 
 struct Stop(CrashPoint);
@@ -812,6 +815,7 @@ fn has_revision_table(journal: &ControllerJournal) -> bool {
 }
 
 fn fill_admission_rows(journal: &ControllerJournal, rows: u64) {
+    let rows = i64::try_from(rows).expect("fixture row count must fit in an SQLite integer");
     let connection = &journal.journal.connection;
     connection
         .execute_batch(
