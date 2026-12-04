@@ -1,0 +1,14 @@
+contract = "SandboxModel.Boundaries.BoundedWriter.Refinement.finishedView"
+source = "SandboxModel/Boundaries/BoundedWriter/Contract.lean"
+module = "SandboxModel.Boundaries.BoundedWriter.Contract"
+build_script = "scripts/stage1-lean-build-dev.sh"
+
+[proofs]
+actual_finish_contract = "SandboxModel/Boundaries/BoundedWriter/Refinement.lean"
+actual_finish_success_is_bounded = "SandboxModel/Boundaries/BoundedWriter/Refinement.lean"
+actual_history_then_200_is_bounded = "SandboxModel/Boundaries/BoundedWriter/Refinement.lean"
+proof_audit = "SandboxModel/Boundaries/BoundedWriter/Audit.lean"
+
+[scenarios.capacity_is_recognized]
+description = "写入超限仍被识别为容量错误"
+proposition = "(match SandboxModel.Boundaries.BoundedWriter.Refinement.finishedView (.Err .MaintenanceCapacity) with | some (.error .capacity) => true | _ => false) = true"

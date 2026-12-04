@@ -12,6 +12,7 @@ import tempfile
 
 from tools import formal_builds
 from tools.check_pr_policy import validate
+from tools.contract_pr_scope import require_scope
 from tools.pr_scope import checklist
 from tools.pr_scope_jobs import execute
 from tools.system_acceptance import digest, json_file, private_path, write_once
@@ -33,9 +34,11 @@ def invocation(pr):
     if (git('rev-parse', 'HEAD') != head or len(base) != 40 or not all(c in '0123456789abcdef' for c in base)
             or git('status', '--porcelain')):
         raise ValueError('expected the clean exact PR head and a full base SHA')
+    changed = git('diff', '--name-only', '--no-renames', '-z', base+'...'+head).split('\0')[:-1]
+    scope = checklist(pr['body'])
+    require_scope(base, changed, scope['lean'])
     return dict(pr=pr['number'], head=head, base=base, tree=git('rev-parse', 'HEAD^{tree}'),
-                changed=git('diff', '--name-only', '--no-renames', base+'...'+head).splitlines(),
-                scope=checklist(pr['body']))
+                changed=changed, scope=scope)
 
 
 def closeout(run):
