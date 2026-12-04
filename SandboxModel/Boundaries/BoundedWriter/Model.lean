@@ -117,7 +117,7 @@ inductive EncodeFailure (E : Type) where
 /-- Size faults are sticky; an allocation refusal alone does not set the flag. -/
 def finishSpec {E : Type} (writer : WriterValue) (result : Except E Unit) :
     Except (EncodeFailure E) WireBytes :=
-  if writer.exceeded then .error .capacity
+  if writer.exceeded = true then .error .capacity
   else match result with
     | .error error => .error (.json error)
     | .ok () => .ok writer.bytes
