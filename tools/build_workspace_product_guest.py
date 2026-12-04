@@ -117,8 +117,11 @@ Restart=no
                                            "candidate_memory_bytes": 256 * 1024**2,
                                            "disk_bytes": 256 * 1024**2}
         if root_bytes is not None:
+            material_bytes = root_bytes + config["volume_bytes"]
             config.update(scope=whole_root.SCOPE, root_volume_bytes=root_bytes,
-                          max_bytes=import_slots * (root_bytes + config["volume_bytes"]))
+                          max_bytes=import_slots * material_bytes)
+            if import_slots == 4:
+                config["staging_runtime_reserve_bytes"] = material_bytes
             config["slots"][0].update(workspace=str(whole_root.MERGED),
                                       work_cgroup=str(whole_root.WORKERS), sdk_cgroup=str(whole_root.SDK))
             if restore_resources:
@@ -133,8 +136,9 @@ Restart=no
 
 def _whole_root_staging_capacity(disk, import_slots):
     profile = json.loads(debugfs(disk, "cat " + PRODUCT_CONFIG + "/workspace.json"))
-    expected = import_slots * (profile["root_volume_bytes"] + profile["volume_bytes"])
-    if profile["max_bytes"] != expected:
+    reserve = profile["root_volume_bytes"] + profile["volume_bytes"]
+    expected = import_slots * reserve
+    if profile["max_bytes"] != expected or profile.get("staging_runtime_reserve_bytes") != reserve:
         raise ValueError("whole-root import staging differs from the protected profile")
 
     stats = debugfs(disk, "stats")
@@ -145,9 +149,10 @@ def _whole_root_staging_capacity(disk, import_slots):
             raise ValueError("cannot verify whole-root ext4 staging capacity")
         fields[label] = int(match[1])
     available = (fields["Free blocks"] - fields["Reserved block count"]) * fields["Block size"]
-    if fields["Block size"] <= 0 or available < expected:
-        raise ValueError("whole-root ext4 cannot stage its approved imports")
-    return {"import_slots": import_slots, "max_bytes": expected, "sealed_available_bytes": available}
+    if fields["Block size"] <= 0 or available < expected + reserve:
+        raise ValueError("whole-root ext4 cannot stage its approved imports and runtime reserve")
+    return {"import_slots": import_slots, "max_bytes": expected,
+            "runtime_reserve_bytes": reserve, "sealed_available_bytes": available}
 
 
 def _whole_root_template(args, directory, locked_base_sha256, envd_sha256):

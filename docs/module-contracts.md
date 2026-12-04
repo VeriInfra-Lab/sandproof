@@ -259,7 +259,7 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
 
 材料计划再绑定模板登记的 `scope` 和正整数 `max_material_bytes`。捕获回执按宿主清单格式列出一件 `process_image` 和从上到下排序的 `file_layer` 整卷，记录每件的逻辑长度及 SHA-256。宿主仍用原已接受操作、来源和预算登记接管，原捕获计划只向原来宾连接验证。来宾 `checkpoint_material_read` 用同一捕获计划和序号返回该件的帧头、字节及 EOF；原宿主按独立边界验证接管流。
 
-导入 `checkpoint_material_import` 使用目的运行代的原 prepare 计划及由受信宿主提供的原保存操作和来源。控制帧后发送四字节大端清单长度、原宿主清单字节及按清单顺序拼接的定长材料。Firecracker 使用导入 version 2，末尾写 `SPC-END`、一个 NUL 和原清单 SHA-256 的 32 个原始字节，等待 ACK 后关闭。每个连接承载一次导入，来宾在精确位置读取结束帧，核对原清单、作用域、原保存操作与来源及逐件字节，再同步并回 ACK。导入 version 1 保留原写半关闭语义用于对照。准备候选前须完成原导入，导入回执只表示来宾私有字节暂存。导入回包丢失时用 version 1 的 `checkpoint_material_observe` 携原 prepare 计划，只读重新核验本地字节。实体白化项、受保护 xattr、挂载和 CRIU 连续性需实机核对。
+导入 `checkpoint_material_import` 使用目的运行代的原 prepare 计划及由受信宿主提供的原保存操作和来源。控制帧后发送四字节大端清单长度、原宿主清单字节及按清单顺序拼接的定长材料。Firecracker 使用导入 version 2，末尾写 `SPC-END`、一个 NUL 和原清单 SHA-256 的 32 个原始字节，等待 ACK 后关闭。每个连接承载一次导入，来宾在精确位置读取结束帧，核对原清单、作用域、原保存操作与来源及逐件字节，再同步并回 ACK。导入 version 1 保留原写半关闭语义用于对照。准备候选前须完成原导入，导入回执只表示来宾私有字节暂存。普通四路整根载体在独立修订中封存四份完整材料的容量，另留一份同几何材料的运行余量。封存时核对实际 ext4 可用块并扣除保留块，来宾每次开始新的暂存前以实际可用块复核余量。原两份容量的模板和已登记材料沿各自的原修订与读者恢复。导入回包丢失时用 version 1 的 `checkpoint_material_observe` 携原 prepare 计划，只读重新核验本地字节。实体白化项、受保护 xattr、挂载和 CRIU 连续性需实机核对。
 
 标准整根模板使用 `training-whole-root-v1` scope，保留旧受信工作区 scope。
 固定只读系统盘与受保护私有可写层组成同代根视图。冻结边界内复制整根文件树

@@ -38,7 +38,10 @@ class WorkspaceStartupTests(unittest.TestCase):
                     [(profile, _, _), *_] = product._isolated_gate_a(
                         scratch / "disk", scratch, historical=True, root_bytes=root_bytes, **options)
                     expected = (2 if slots is None else slots) * (root_bytes + process_bytes)
-                    self.assertEqual(json.loads(profile.read_bytes())["max_bytes"], expected)
+                    config = json.loads(profile.read_bytes())
+                    self.assertEqual(config["max_bytes"], expected)
+                    self.assertEqual(config.get("staging_runtime_reserve_bytes"),
+                                     root_bytes + process_bytes if slots == 4 else None)
 
     @unittest.skipUnless(Path("/usr/sbin/mke2fs").is_file()
                          and Path("/usr/sbin/debugfs").is_file(), "requires e2fsprogs")
@@ -50,8 +53,9 @@ class WorkspaceStartupTests(unittest.TestCase):
                 "root_volume_bytes": 7 * 1024**2,
                 "volume_bytes": 1024**2,
                 "max_bytes": 32 * 1024**2,
+                "staging_runtime_reserve_bytes": 8 * 1024**2,
             }))
-            for disk_mib, admitted in ((32, False), (48, True)):
+            for disk_mib, admitted in ((32, False), (40, False), (56, True)):
                 with self.subTest(disk_mib=disk_mib):
                     disk = scratch / f"root-{disk_mib}.ext4"
                     with disk.open("xb") as stream:
@@ -66,10 +70,32 @@ class WorkspaceStartupTests(unittest.TestCase):
                     if admitted:
                         result = product._whole_root_staging_capacity(disk, 4)
                         self.assertEqual(result["max_bytes"], 32 * 1024**2)
-                        self.assertGreaterEqual(result["sealed_available_bytes"], result["max_bytes"])
+                        self.assertEqual(result["runtime_reserve_bytes"], 8 * 1024**2)
+                        self.assertGreaterEqual(result["sealed_available_bytes"],
+                                                result["max_bytes"] + result["runtime_reserve_bytes"])
                     else:
                         with self.assertRaisesRegex(ValueError, "cannot stage"):
                             product._whole_root_staging_capacity(disk, 4)
+
+    def test_fourth_import_preserves_measured_runtime_staging_reserve(self):
+        from tools.hot_fanout.checkpoint_material import CheckpointMaterials
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = CheckpointMaterials(root, max_bytes=32, volume_sizes=None,
+                                            runtime_reserve_bytes=8)
+            for index in range(3):
+                staged = root / str(index)
+                staged.mkdir(mode=0o700)
+                (staged / "original.ext4").write_bytes(b"12345678")
+            plan = SimpleNamespace(max_material_bytes=8)
+            with patch("tools.hot_fanout.checkpoint_material.os.statvfs") as stat:
+                stat.return_value = SimpleNamespace(f_bavail=15, f_frsize=1)
+                with self.assertRaisesRegex(ValueError, "protected runtime reserve"):
+                    materials._check_budget(plan, (1, 7))
+                stat.return_value = SimpleNamespace(f_bavail=4, f_frsize=4)
+                materials._check_budget(plan, (1, 7))
+                stat.assert_called_with(root)
 
     def test_whole_root_members_pin_the_management_cgroup_before_setns(self):
         from tools.hot_fanout import whole_root
