@@ -235,26 +235,7 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
             .require_unstarted_checkpoint_restore(plan.root, binding)
             .map_err(map_journal)?;
     } else if !matches!(ingress, Some(CheckpointRestoreIngress::Read)) {
-        let mut fence = inner
-            .journal
-            .bind_checkpoint_restore_fence(plan.root, binding, None, None)
-            .map_err(map_journal)?;
-        if fence == RestoreFenceStatus::Absent
-            && matches!(ingress, Some(CheckpointRestoreIngress::Close { .. }))
-            && let Some(CheckpointRestoreIngress::Close {
-                reader_profiles,
-                check_material,
-                admit,
-            }) = ingress.take()
-        {
-            fence = close_restore_ingress(
-                inner,
-                plan,
-                driver,
-                (&reader_profiles, check_material, admit),
-                &recheck,
-            )?;
-        }
+        let fence = bind_restore_exchange_fence(inner, plan, ingress, driver, &recheck)?;
         match fence {
             RestoreFenceStatus::Closed => {
                 require_restore_drain(inner, binding)?;
@@ -313,6 +294,36 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
         inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
     }
     Ok(observed)
+}
+
+fn bind_restore_exchange_fence<H: ControllerHost, B>(
+    inner: &mut Inner<H>,
+    plan: &RestoreControlPlan<'_>,
+    ingress: &mut Option<CheckpointRestoreIngress<B>>,
+    driver: &B,
+    recheck: &impl Fn(&H) -> Result<(), ApplicationError>,
+) -> Result<RestoreFenceStatus, ApplicationError> {
+    let fence = inner
+        .journal
+        .bind_checkpoint_restore_fence(plan.root, plan.binding, None, None)
+        .map_err(map_journal)?;
+    if fence == RestoreFenceStatus::Absent
+        && matches!(ingress, Some(CheckpointRestoreIngress::Close { .. }))
+        && let Some(CheckpointRestoreIngress::Close {
+            reader_profiles,
+            check_material,
+            admit,
+        }) = ingress.take()
+    {
+        return close_restore_ingress(
+            inner,
+            plan,
+            driver,
+            (&reader_profiles, check_material, admit),
+            recheck,
+        );
+    }
+    Ok(fence)
 }
 
 fn confirm_restore_route<H: ControllerHost>(

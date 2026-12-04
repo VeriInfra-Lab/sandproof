@@ -661,43 +661,9 @@ impl RestoreGuestTransport for CoexistenceObservation {
     }
 }
 
-#[test]
-fn restore_checks_registered_root_and_material_before_fencing_source() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
-    let material_root = root.join("materials");
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&material_root)
-        .unwrap();
-    let (_, parent) = ready_host(&root, &material_root);
-    let prepare = progress(&parent, 3);
-    let mut material = save_plan(&parent);
-    let checkpoint = material.checkpoint.clone();
-    let candidate = |scope: &str, budget| {
-        RestoreGuestPlan::new(
-            &prepare,
-            CheckpointMaterialWork {
-                operation: prepare.plan().key.clone(),
-                node: parent.node.clone(),
-                destination: Some(parent.clone()),
-                material: CheckpointMaterialBinding {
-                    checkpoint: checkpoint.clone(),
-                    manifest: digest(b"exact original manifest"),
-                    adoption: digest(b"exact original adoption"),
-                },
-            },
-            &RestoreGuestIdentity {
-                operation: "restore-id".try_into().unwrap(),
-                candidate: "candidate-id".try_into().unwrap(),
-                runtime: "vm-c".try_into().unwrap(),
-                runtime_generation: 9.try_into().unwrap(),
-                scope: scope.try_into().unwrap(),
-                material_budget: budget,
-            },
-        )
-        .unwrap()
-    };
+fn assert_restore_coexistence_observation(
+    candidate: &impl Fn(&str, std::num::NonZeroU64) -> RestoreGuestPlan,
+) {
     let process = RestoreGuestProcess {
         pid: 12.try_into().unwrap(),
         start_ticks: 34.try_into().unwrap(),
@@ -757,6 +723,46 @@ fn restore_checks_registered_root_and_material_before_fencing_source() {
         upgraded.observe_coexistence_refusal(process, two.try_into().ok(), &mut old),
         Err(JournalError::UnresolvedAction)
     ));
+}
+
+#[test]
+fn restore_checks_registered_root_and_material_before_fencing_source() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let material_root = root.join("materials");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&material_root)
+        .unwrap();
+    let (_, parent) = ready_host(&root, &material_root);
+    let prepare = progress(&parent, 3);
+    let mut material = save_plan(&parent);
+    let checkpoint = material.checkpoint.clone();
+    let candidate = |scope: &str, budget| {
+        RestoreGuestPlan::new(
+            &prepare,
+            CheckpointMaterialWork {
+                operation: prepare.plan().key.clone(),
+                node: parent.node.clone(),
+                destination: Some(parent.clone()),
+                material: CheckpointMaterialBinding {
+                    checkpoint: checkpoint.clone(),
+                    manifest: digest(b"exact original manifest"),
+                    adoption: digest(b"exact original adoption"),
+                },
+            },
+            &RestoreGuestIdentity {
+                operation: "restore-id".try_into().unwrap(),
+                candidate: "candidate-id".try_into().unwrap(),
+                runtime: "vm-c".try_into().unwrap(),
+                runtime_generation: 9.try_into().unwrap(),
+                scope: scope.try_into().unwrap(),
+                material_budget: budget,
+            },
+        )
+        .unwrap()
+    };
+    assert_restore_coexistence_observation(&candidate);
 
     let legacy = candidate("workspace", 1024.try_into().unwrap());
     let whole = candidate("training-whole-root-v1", 1024.try_into().unwrap());
