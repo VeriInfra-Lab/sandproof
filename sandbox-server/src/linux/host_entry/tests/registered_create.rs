@@ -38,6 +38,8 @@ fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::Re
     native["firecracker"] = json!("/usr/bin/true");
     let profile = &mut native["bounded_host"]["physical_storage"];
     profile["coordination_file"] = path("profile");
+    // Cover 4096 provisioned inodes at 4 KiB plus the profile marker.
+    profile["filesystem_overhead_bytes"] = json!(32 * 1024 * 1024);
     profile["host_template_caches"][0]["root"] = path("cache");
     profile["host_template_caches"][0]["namespace"] = json!(namespace);
     profile["service_data"][0]["root"] = path("c/s");
