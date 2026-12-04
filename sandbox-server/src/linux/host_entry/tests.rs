@@ -377,3 +377,51 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
     config["checkpoint_preparation"]["readers"][0]["runtime"] = json!(vec![8; 32]);
     assert!(!check(config));
 }
+
+#[test]
+fn switching_save_writer_keeps_the_original_node_marker() {
+    let mut original = host_settings();
+    let enrolled = |value| {
+        json!({
+            "descriptor_digest": vec![value; 32], "checkpoint_id": "startup",
+            "max_branches": 1, "checkpoint_bootstrap": true, "checkpoint_scope": "workspace",
+        })
+    };
+    let primary = enrolled(9);
+    let retained = enrolled(10);
+    original["native"]["hot_fanout"] = json!({
+        "template": primary, "retained_templates": [retained],
+        "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    original["checkpoint_save"] = json!({
+        "root": "/private/checkpoint-materials", "revision": "first-writer", "scope": "workspace",
+        "template": vec![7; 32], "tool": vec![2; 32], "native_pin": "startup",
+        "local_descriptor_digest": vec![9; 32], "max_checkpoints": 8, "max_bytes": 1024,
+        "stream_timeout_ms": 2000,
+        "isolated_validation": {
+            "deployment": "deployment-a", "tenant": 1, "descriptor_digest": vec![7; 32],
+        },
+    });
+    let marker = |settings| {
+        let config: HostConfig = serde_json::from_value(settings).unwrap();
+        let (contract, _) = config.validate_static().unwrap();
+        let node = node_configuration(&config.native, contract.bounded);
+        serde_json::to_vec(&(1_u32, node)).unwrap()
+    };
+
+    let mut upgraded = original.clone();
+    let saved = &mut upgraded["checkpoint_save"];
+    saved["revision"] = json!("retained-writer");
+    saved["local_descriptor_digest"] = json!(vec![10; 32]);
+    saved["template"] = json!(vec![8; 32]);
+    saved["isolated_validation"]["descriptor_digest"] = json!(vec![8; 32]);
+    assert_eq!(marker(original.clone()), marker(upgraded.clone()));
+
+    let mut reordered = upgraded.clone();
+    reordered["native"]["hot_fanout"]["template"] = retained;
+    reordered["native"]["hot_fanout"]["retained_templates"] = json!([primary]);
+    assert_ne!(marker(original), marker(reordered));
+
+    upgraded["checkpoint_save"]["local_descriptor_digest"] = json!(vec![11; 32]);
+    assert!(!check(upgraded));
+}
