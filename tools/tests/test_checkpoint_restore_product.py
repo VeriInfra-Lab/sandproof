@@ -1,9 +1,12 @@
 """Restore resources and route evidence through the original guest owner."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import errno
 import json
+import os
 import shutil
+import socket
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -437,6 +440,106 @@ class ProductRestore(unittest.TestCase):
             registry.retire_fenced_sdk(self.plan, self.source)
             self.assertEqual(sum("stop" in call.args[0] for call in service.call_args_list), 1)
             kill.assert_not_called()
+
+    @unittest.skipUnless(Path("/proc/self/ns/mnt").exists(), "Linux process namespaces required")
+    def test_whole_root_retirement_after_original_worker_exits(self):
+        from tools.hot_fanout.workspace_registry import Registration, WorkspaceRegistry, _identity
+
+        def process():
+            child = subprocess.Popen(
+                ["/usr/bin/sleep", "30"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.addCleanup(child.wait, timeout=3)
+            self.addCleanup(child.kill)
+            return child
+
+        worker, sdk = process(), process()
+        work, gate, state = (self.root / name for name in ("work-leaf", "sdk-leaf", "registry-state"))
+        for path in (work, gate, state):
+            path.mkdir()
+        (work / "cgroup.procs").write_text(f"{worker.pid}\n")
+        (work / "cgroup.events").write_text("populated 1\n")
+        members = gate / "cgroup.procs"
+        members.write_text(f"{sdk.pid}\n")
+        (gate / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+        merged = Path("/")
+        source = SimpleNamespace(
+            workspace="/", merged=merged, scope=work,
+            init=Process.read(os.getpid()), worker=Process.read(worker.pid),
+        )
+        registry = object.__new__(WorkspaceRegistry)
+        registry.state = state
+        # Reserve an otherwise unused TCP port throughout the drain check.
+        with socket.socket() as port_pin:
+            port_pin.bind(("127.0.0.1", 0))
+            entry = Registration(source, Process.read(sdk.pid), gate, port_pin.getsockname()[1],
+                                 self.root / "health", tuple(map(_identity, (work, gate, merged))))
+            registry.entries = {self.source: entry}
+            registry._fence_path(entry).write_text(json.dumps(self.plan.wire()))
+            stopped = False
+
+            def systemctl(args, **_):
+                nonlocal stopped
+                if "stop" in args:
+                    stopped = True
+                return SimpleNamespace(returncode=0, stdout=(
+                    "ActiveState=inactive\nSubState=dead\n" if stopped else "ActiveState=active\nSubState=running\n"
+                ))
+
+            def kill_original(path, content):
+                self.assertEqual((path, content), (gate / "cgroup.kill", b"1"))
+                sdk.kill()
+                sdk.wait(timeout=3)
+                members.write_text("")
+                (gate / "cgroup.events").write_text("populated 0\nfrozen 1\n")
+
+            module = "tools.hot_fanout.workspace_registry"
+            with (patch(module + "._protected", side_effect=lambda path, **_: path),
+                  patch(module + "._sdk_cgroups_readonly", return_value=True),
+                  patch(module + "._owns_tcp_listener", return_value=True),
+                  patch.object(registry, "_managed_sdk_unit", return_value="sandproof-envd.service"),
+                  patch(module + ".subprocess.run", side_effect=systemctl) as service,
+                  patch(module + "._write_control", side_effect=kill_original) as control):
+                self.assertTrue(registry._sdk_quiescent(entry))
+                selected_source = SimpleNamespace(**vars(source))
+                selected_source.init = source.worker
+                selected = replace(entry, source=selected_source, retirement_keeper=source.init)
+                selected_fence = registry._new_fence(self.plan, selected)
+                self.assertGreater(selected_fence["retirement"]["mount_namespace"], 0)
+                worker.terminate()
+                worker.wait(timeout=3)
+                (work / "cgroup.procs").write_text("")
+                (work / "cgroup.events").write_text("populated 0\n")
+                self.assertFalse(registry._sdk_quiescent(entry))
+                self.assertTrue(entry.sdk.current())
+                registry.entries[self.source] = selected
+                self.assertFalse(registry._retiring_sdk_quiescent(self.plan, self.source, selected))
+                fence = registry._fence_path(selected)
+                fence.write_text(json.dumps(selected_fence))
+                self.assertTrue(registry._retiring_sdk_quiescent(self.plan, self.source, selected))
+                wrong_sdk = replace(selected, sdk=replace(selected.sdk, start_ticks=selected.sdk.start_ticks + 1))
+                self.assertIsNone(registry._read_fence(self.plan, wrong_sdk))
+                with patch(module + ".whole_root.mount_namespace",
+                           return_value=selected_fence["retirement"]["mount_namespace"] + 1):
+                    with self.assertRaisesRegex(OSError, "writers are still uncertain"):
+                        registry.retire_fenced_sdk(self.plan, self.source)
+                with patch(module + "._sdk_cgroups_readonly", return_value=False):
+                    with self.assertRaisesRegex(OSError, "writers are still uncertain"):
+                        registry.retire_fenced_sdk(self.plan, self.source)
+                registry.entries[self.source] = entry
+                fence.write_text(json.dumps(self.plan.wire()))
+                members.write_text(f"{sdk.pid}\n{os.getpid()}\n")
+                with self.assertRaisesRegex(OSError, "writers are still uncertain"):
+                    registry.retire_fenced_sdk(self.plan, self.source)
+                service.assert_not_called()
+                control.assert_not_called()
+                members.write_text(f"{sdk.pid}\n")
+                registry.retire_fenced_sdk(self.plan, self.source)
+                self.assertTrue(registry.retired_fenced_sdk(self.plan, self.source))
+                registry.retire_fenced_sdk(self.plan, self.source)
+                self.assertEqual(sum("stop" in call.args[0] for call in service.call_args_list), 1)
+                control.assert_called_once()
 
     def test_whole_root_sdk_retirement_requires_its_protected_leaf(self):
         from tools.hot_fanout import whole_root
