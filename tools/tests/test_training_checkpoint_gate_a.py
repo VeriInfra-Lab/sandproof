@@ -8,8 +8,9 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import URLError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +33,59 @@ def profile(root):
 
 
 class GateATests(unittest.TestCase):
+    def test_save_current_reads_and_persists_whole_root_home_content(self):
+        client = Mock(session='sandbox-1', owner_key='owner', sequence=1, create_acceptance={})
+        execution = dict(session=client.session, generation=1)
+        checkpoint = dict(checkpoint='saved-a', captured=execution, save_method='physical',
+                          scope=WHOLE_ROOT_SCOPE)
+        client.read_json.return_value = checkpoint
+        view = dict(outcome=dict(state='ready', completion=dict(kind='saved', checkpoint=checkpoint)))
+        key = dict(window=1, sequence=2)
+        request = {'sequence': 2}
+        routes = Mock()
+        routes.key.return_value = key
+        routes.request.return_value = request
+        routes.wait.return_value = view
+        routes.submit.return_value = {'operation': key}
+
+        content = 'ABC generation A'
+        sdk = Mock()
+        sdk.commands.run.return_value = SimpleNamespace(exit_code=0, stdout=content)
+        sdk.files.read.return_value = content
+        witness = dict(counter=12, offset=12, file='twelve', pid=100, start_ticks=200)
+        source = SimpleNamespace(witness=witness, physical={}, workload=Mock(), sdk=sdk, execution=execution,
+                                 root={'home_content': content}, home_content=content)
+        processes = Mock()
+        redis = Mock(pid=123)
+        redis.poll.return_value = None
+        processes.children = {'redis': redis}
+        processes.observe.return_value = {'redis': {'start_time_ticks': 42}}
+        services = Mock(processes=processes, host_configs=[
+            {'inbox': {'node': 'node'}, 'native': {'database': '/protected/host.db'}}],
+            center_config={'redis': {}, 'checkpoint_save': {'whole_root_material': {}}})
+        runtime = Mock(services=services, args=SimpleNamespace(), whole_root_packages={},
+                       scope_profile={'scope': WHOLE_ROOT_SCOPE})
+        runtime._host_snapshot.return_value = {'plan': {}}
+        store = Mock(last_read={})
+        store.matching.return_value = [{}]
+        store.host.return_value = {'reader': 'sealed'}
+        report = {'identity': {'candidate': {'candidate': 'fixture'}}}
+
+        with TemporaryDirectory() as tmp, patch.multiple(
+                gate, CheckpointRoutes=Mock(return_value=routes), SaveDiagnostic=Mock(),
+                original_running=Mock(return_value={'current_version': 2}), Stores=Mock(return_value=store),
+                workload_witness=Mock(return_value=witness), match_saved_b=Mock()):
+            output = Path(tmp).resolve()
+            saved = gate.save_current(runtime, client, source, output, time.monotonic()+30, report)
+            durable = json.loads(saved.saved_b.read_text())
+        self.assertEqual(durable['source']['home_content'], content)
+        self.assertEqual(durable['source']['sdk_after_save'], witness)
+        self.assertEqual(durable['whole_root_version'], {'reader': 'sealed'})
+        sdk.commands.run.assert_called_once()
+        sdk.files.read.assert_called_once()
+        self.assertEqual(routes.submit.call_args_list[0], routes.submit.call_args_list[1])
+        self.assertEqual(routes.submit.call_count, 2)
+
     def test_first_save_reconciling_observes_only_the_original_read(self):
         client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
                                       time.monotonic() + 10)

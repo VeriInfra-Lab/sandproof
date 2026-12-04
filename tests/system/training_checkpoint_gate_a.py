@@ -379,7 +379,7 @@ def save_parent(runtime, client, parameters, output, deadline, report, *, sequen
     if runtime.whole_root_packages is None:
         b = workload_witness(workload.observe(source_sdk), 12)
     else:
-        from training_checkpoint_whole_root import connect, home_view, prepare_b, uses_sdk_defaults
+        from training_checkpoint_whole_root import connect, prepare_b, uses_sdk_defaults
         source_sdk = connect(client, client.session)
         need(source_sdk._envd_access_token == client.data_token,
              'original SDK Connect returned a different source credential')
@@ -476,6 +476,8 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
     if runtime.whole_root_packages is not None:
         material = runtime.services.center_config['checkpoint_save']['whole_root_material']
         if home_content is not None:
+            from training_checkpoint_whole_root import home_view
+
             home_view(source_sdk, root_b['home_content'])
             bundle['source']['home_content'] = root_b['home_content']
         bundle['whole_root_material'] = material
