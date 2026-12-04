@@ -51,6 +51,8 @@ V3 `protocol-record` 和 `unload-parent-link` 继续承担各自的实际持久�
 联合检查。宿主改动涉及已登记材料根、版本/依赖退出、原 cache manifest 和 HostLease/CacheLease。
 这些边及跨两个持久引擎的中断恢复没有形式对应证明。历史生成物及原反例继续绑定原源码，
 共享冻结输入须按实际导入和源码坐标另行核对。
+宿主缓存清退在原租约下区分历史模板 pin 与当前 Save 写者和读者的描述摘要。
+本地和全局摘要的跨修订保护、静态路径和引导路径校验属于定向工程范围。
 
 节点级截止另沿原 Save 已接管版本的 descriptor 与文件基底、原 reader 的
 checkpoint/manifest/adoption 链、原 Create 首绑和分支的父会话检查实际依赖。
