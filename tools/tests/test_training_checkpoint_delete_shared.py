@@ -1,5 +1,6 @@
 """No-KVM checks for the public Delete scenario and its exact host hold."""
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,22 +46,25 @@ class DeleteSharedTests(unittest.TestCase):
             with sqlite3.connect(db) as writer, sqlite3.connect(db.as_uri() + '?mode=ro', uri=True) as observer:
                 self.assertEqual(writer.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
                 writer.execute('CREATE TABLE host_checkpoint_material_reader '
-                               '(checkpoint, operation, binding, finished)')
+                               '(checkpoint TEXT, operation BLOB PRIMARY KEY, binding BLOB, finished INTEGER)')
                 original = dict(operation=KEY, node='node', material=MATERIAL)
                 store = SimpleNamespace(node='node', host=lambda query: query(observer))
                 for wrong in (dict(operation=dict(KEY, sequence=9)), dict(node='elsewhere'),
                               dict(material=dict(MATERIAL, checkpoint='foreign'))):
                     writer.execute('DELETE FROM host_checkpoint_material_reader')
                     writer.execute('INSERT INTO host_checkpoint_material_reader VALUES (?, ?, ?, 0)',
-                                   (MATERIAL['checkpoint'], json.dumps(KEY), json.dumps(dict(original, **wrong))))
+                                   (MATERIAL['checkpoint'], json.dumps(KEY).encode(),
+                                    json.dumps(dict(original, **wrong)).encode()))
                     writer.commit()
                     with self.assertRaisesRegex(ValueError, 'sole original Fork'):
                         reader(store, MATERIAL['checkpoint'], KEY)
-                writer.execute('UPDATE host_checkpoint_material_reader SET binding=?',
-                               (json.dumps(dict(work=original, runtime=[3] * 32)),))
-                writer.commit()
-                observed = reader(store, MATERIAL['checkpoint'], KEY)
-                require_live_reader(observed, MATERIAL)
+                for stored in (original, dict(work=original, runtime=[3] * 32)):
+                    binding = json.dumps(stored, separators=(',', ':')).encode()
+                    writer.execute('UPDATE host_checkpoint_material_reader SET binding=?', (binding,))
+                    writer.commit()
+                    observed = reader(store, MATERIAL['checkpoint'], KEY)
+                    require_live_reader(observed, MATERIAL)
+                    self.assertEqual(observed['binding_sha256'], hashlib.sha256(binding).hexdigest())
                 with self.assertRaisesRegex(ValueError, 'unfinished reader'):
                     require_live_reader(observed, dict(MATERIAL, adoption=[7] * 32))
                 writer.execute('UPDATE host_checkpoint_material_reader SET finished=1')
