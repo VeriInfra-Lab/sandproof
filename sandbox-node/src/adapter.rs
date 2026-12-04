@@ -65,7 +65,51 @@ impl NodeHost {
         count: usize,
     ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
         self.worker
-            .prepare_branch_control(sandbox, vm, generation, checkpoint, count)
+            .prepare_branch_control(sandbox, vm, generation, checkpoint, count, None)
+    }
+
+    /// Open a Save transport only for the descriptor approved for the original generation.
+    /// # Errors
+    /// Unavailable provenance or the original host limits refuse preparation.
+    pub fn prepare_checkpoint_save_control(
+        &self,
+        parent: &sandproof_controller_service::application::HostBranchParent,
+        checkpoint: &ResourceId,
+        descriptor: [u8; 32],
+    ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
+        self.worker.prepare_checkpoint_save_control(
+            parent.sandbox(),
+            parent.vm(),
+            parent.generation(),
+            checkpoint,
+            descriptor,
+        )
+    }
+
+    /// Bind a historical read to both the approved local pin and B's original scope.
+    /// # Errors
+    /// An unavailable or mismatched original carrier refuses all branch preparation.
+    pub fn prepare_historical_branch_control(
+        &self,
+        parent: &sandproof_controller_service::application::HostBranchParent,
+        checkpoint: &ResourceId,
+        scope: &ResourceId,
+        count: usize,
+    ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
+        self.worker.prepare_branch_control(
+            parent.sandbox(),
+            parent.vm(),
+            parent.generation(),
+            checkpoint,
+            count,
+            Some(scope),
+        )
+    }
+
+    /// Format the protected VM name shared with the guest boot configuration.
+    #[must_use]
+    pub fn checkpoint_runtime_id(namespace: &str, vm: core::VmId) -> String {
+        format!("vm-{namespace}-{}", vm.0)
     }
 
     /// Connect only to the VMM selected independently from its original
@@ -630,12 +674,11 @@ impl WorkRecovery for NodeHost {
         match self.worker.observe_action(action) {
             Ok(receipt) => Some(receipt),
             Err(error) => {
-                project(
+                crate::linux::emit_work_fault(
                     FaultStage::Observe,
                     FaultContext::action(action),
                     error.as_ref(),
-                )
-                .emit();
+                );
                 None
             }
         }
@@ -868,6 +911,27 @@ fn relay_launch_error(
 }
 
 impl DataRelay for NodeHost {
+    fn acquire_checkpoint_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        self.worker
+            .acquire_checkpoint_gate(sandbox, vm, generation)
+            .map(Some)
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<sandbox_runtime::RuntimeError>(),
+                    Some(sandbox_runtime::RuntimeError::HelperGateBusy)
+                ) {
+                    ApplicationError::DataGateBusy
+                } else {
+                    ApplicationError::Busy
+                }
+            })
+    }
+
     fn acquire_data_gate(
         &self,
         sandbox: core::SandboxId,
@@ -949,6 +1013,21 @@ impl DataRelay for NodeHost {
                         generation: Some(generation),
                         ..FaultContext::instance(sandbox, None)
                     },
+                )
+            })
+    }
+
+    fn restore_original_data_drained(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .restore_original_data_drained(context)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::DataGate,
+                    FaultContext::slot(context),
                 )
             })
     }
@@ -1165,6 +1244,43 @@ impl LaunchConfiguration for NodeHost {
     ) -> Result<bool, ApplicationError> {
         self.worker
             .has_bound_launch_secret(sandbox, generation, options)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::CheckCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn put_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        token: &str,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<(), ApplicationError> {
+        self.worker
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::PutCredential,
+                    FaultContext::instance(sandbox, None),
+                )
+            })
+    }
+
+    fn has_lifecycle_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &CreateOptions,
+        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    ) -> Result<bool, ApplicationError> {
+        self.worker
+            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
             .map_err(|error| {
                 busy(
                     error.as_ref(),

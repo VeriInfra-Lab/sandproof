@@ -35,7 +35,7 @@ pub async fn bind<T: TemplateProvider>(
     private: Option<PrivateBuildBoundary>,
     admission: Arc<RequestAdmission>,
     limits: TransferLimits,
-    branching: bool,
+    extensions: (bool, Option<sandproof_center_service::CheckpointSavePolicy>),
 ) -> Result<Boundaries, &'static str> {
     sandproof_api::validate_credentials(&credentials)
         .map_err(|_| "public center credentials rejected")?;
@@ -69,7 +69,20 @@ pub async fn bind<T: TemplateProvider>(
         )
         .map_err(|_| "public lifecycle boundary rejected")?,
     );
-    if branching {
+    if let Some(policy) = extensions.1 {
+        public = public.merge(
+            sandproof_api::checkpoint::router_with_admission(
+                Arc::new(sandproof_center_service::CenterCheckpointPort::new(
+                    Arc::clone(&app),
+                    policy,
+                )),
+                credentials.clone(),
+                Arc::clone(&admission),
+            )
+            .map_err(|_| "public checkpoint boundary rejected")?,
+        );
+    }
+    if extensions.0 {
         public = public.merge(
             sandproof_api::branching::router_with_admission(
                 port,

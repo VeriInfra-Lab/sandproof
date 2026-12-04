@@ -166,6 +166,14 @@ def run(output, lock, lock_fd, scope=SCOPE):
                 actual = generated/name
                 require(sha(actual) == all_files[str(CALLER/name)],
                         'current actual generated file differs: '+name)
+            external_and_mapping = profile['generated_external_and_mapping']
+            require(external_and_mapping.keys() == {
+                'SandproofActualRecord/FunsExternal_Template.lean',
+                'SandproofActualRecord/TypesExternal_Template.lean', 'translation.json',
+            }, 'missing or unexpected external declarations or translation map')
+            for name, digest in external_and_mapping.items():
+                require(sha(generated.parent/name) == digest,
+                        'current actual caller external or map differs: '+name)
             classifier_profile = profile['unload_branch_scope']
             classifier_raw, classifier_generated = extract(
                 'unload-branch-scope', classifier_profile, 'SandproofUnloadBranchScope')

@@ -345,6 +345,7 @@ async fn native_branch_control_release_fences_before_exchange_and_waits_for_cens
 
     let mut fixture = fixture.restarted();
     assert!(!fixture.route_open(0) && !fixture.route_open(1));
+    assert_committed_release_replays_without_native_provider(&fixture).await;
     fixture.request.action = BranchControlAction::Observe {};
     fixture
         .exchange(|command| {
@@ -358,6 +359,37 @@ async fn native_branch_control_release_fences_before_exchange_and_waits_for_cens
         .unwrap();
     assert!(!fixture.route_open(0));
     fixture.assert_sibling_credential(&sibling_credential);
+}
+
+async fn assert_committed_release_replays_without_native_provider(fixture: &Fixture) {
+    assert_eq!(
+        fixture
+            .lifecycle
+            .drive_branch_control(
+                fixture.request.clone(),
+                fixture.context.clone(),
+                |_, _| panic!("a committed release must not reacquire its native provider"),
+                |(), _| panic!("a committed release must not consult the guest")
+            )
+            .await
+            .unwrap()
+            .status,
+        BranchControlStatus::Released {}
+    );
+    let mut changed = fixture.request.clone();
+    changed.targets[0].port = 31_007.try_into().unwrap();
+    assert_eq!(
+        fixture
+            .lifecycle
+            .drive_branch_control(
+                changed,
+                fixture.context.clone(),
+                |_, _| panic!("a changed original must not acquire a native provider"),
+                |(), _| panic!("a changed original must not consult the guest")
+            )
+            .await,
+        Err(sandproof_internal::ReceiveError::Unavailable)
+    );
 }
 
 async fn replay_fenced_release_after_restart(
@@ -667,10 +699,11 @@ fn checkpoint_stream_plan(
             capture: 1_u64.try_into().unwrap(),
             writer: "original-worker".try_into().unwrap(),
         },
-        template_revision: "template".try_into().unwrap(),
+        template_revision: local::template().revision,
         template: digest,
         scope: "workspace".try_into().unwrap(),
         tool: digest,
+        whole_root_material: None,
         logical_parent: None,
         physical_parents: vec![],
         files: [
@@ -801,11 +834,17 @@ fn framed_checkpoint_import(
 
 #[cfg(unix)]
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "observe one protected capture and read through material transfer"
+)]
 async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     use sandproof_controller_service::{
-        CheckpointMaterialBinding, CheckpointMaterialWork, HostCheckpointMaterialLimits,
-        HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+        HostCheckpointMaterialLimits, HostCheckpointMaterialReservation,
+        HostCheckpointMaterialStatus,
     };
+    use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+    use sandproof_protocol::checkpoint::{TargetExecution, TargetId, host::ForkReadIntent};
     use std::os::unix::fs::DirBuilderExt;
     let fixture = Fixture::new().await;
     let material = fixture.dir.path().canonicalize().unwrap().join("material");
@@ -824,7 +863,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         )
         .unwrap();
     let parent = &fixture.request.parent;
-    let mut operation = fixture.request.operation;
+    let mut operation = fixture.request.operation.clone();
     operation.sequence = 15_u64.try_into().unwrap();
     let plan = checkpoint_stream_plan(parent, operation.clone());
     let mut stale = plan.clone();
@@ -868,7 +907,7 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
     assert_eq!(
         fixture
             .lifecycle
-            .reconcile_checkpoint_materials(fixture.context.clone(), material.clone(), plan)
+            .reconcile_checkpoint_materials(fixture.context.clone(), material.clone(), plan.clone())
             .await
             .unwrap(),
         Some(HostCheckpointMaterialStatus::Adopted(Box::new(
@@ -876,30 +915,827 @@ async fn protected_checkpoint_streams_bind_active_parent_and_restore_bytes() {
         ))),
     );
     operation.sequence = 16_u64.try_into().unwrap();
-    let read = CheckpointMaterialWork {
-        operation,
+    let read = ForkReadIntent {
+        reader: operation,
         node: parent.node.clone(),
-        material: CheckpointMaterialBinding {
-            checkpoint: receipt.checkpoint.clone(),
-            manifest: receipt.manifest_sha256,
-            adoption: receipt.digest().unwrap(),
+        checkpoint: receipt.checkpoint.as_str().try_into().unwrap(),
+        manifest: receipt.manifest_sha256,
+        adoption: receipt.digest().unwrap(),
+        captured: TargetExecution {
+            session: receipt.source.session.clone(),
+            target: TargetId::Original {
+                session: receipt.source.session.clone(),
+            },
+            incarnation: receipt.source.incarnation,
+            generation: receipt.source.generation,
         },
-        destination: None,
+        template_revision: plan.template_revision,
+        scope: plan.scope,
+        destination: parent.clone(),
     };
+    let mut bad = read.clone();
+    bad.captured.incarnation = bad.captured.incarnation.checked_next().unwrap();
+    assert!(
+        fixture
+            .lifecycle
+            .with_historical_fork_reader::<()>(
+                fixture.context.clone(),
+                material.clone(),
+                bad,
+                |_| panic!("wrong source cannot transfer")
+            )
+            .await
+            .is_err()
+    );
     let bytes = fixture
         .lifecycle
-        .with_checkpoint_reader(
+        .with_historical_fork_reader(
             fixture.context.clone(),
             material.clone(),
             read.clone(),
-            checkpoint_import_fixture,
+            |material| checkpoint_import_fixture(std::slice::from_mut(material)),
         )
         .await
         .unwrap();
+    let reader = historical_fork_reader_work(&read).unwrap();
     assert_eq!(bytes, b"xx");
     fixture
         .lifecycle
-        .finish_checkpoint_reader(fixture.context, material, read)
+        .finish_checkpoint_reader(fixture.context.clone(), material.clone(), reader)
         .await
         .unwrap();
+    let fixture = exercise_historical_preparation(fixture, material.clone(), read.clone()).await;
+    exercise_historical_activation(fixture, material, read).await;
+}
+
+#[cfg(unix)]
+async fn exercise_historical_preparation(
+    mut fixture: Fixture,
+    material: std::path::PathBuf,
+    mut read: sandproof_protocol::checkpoint::host::ForkReadIntent,
+) -> Fixture {
+    use sandproof_controller_service::application::branching::historical::{
+        HistoricalPrepareCall, HistoricalPrepareResult,
+    };
+    use sandproof_host_service::HistoricalPrepareBinding;
+
+    let sandproof_protocol::lifecycle::LifecycleOperation::Create { create, .. } =
+        local::request().request.operation
+    else {
+        unreachable!()
+    };
+    read.reader = fixture.request.operation.clone();
+    fixture.request.targets[0].sandbox = "branch-first".try_into().unwrap();
+    fixture.request.targets[1].sandbox = "branch-second".try_into().unwrap();
+    let descriptor =
+        sandproof_protocol::lifecycle::ContentDigest::from_sha256(create.template_digest);
+    let generation = fixture
+        .lifecycle
+        .historical_fork_carrier(fixture.context.clone(), read.clone(), descriptor)
+        .await
+        .unwrap()
+        .generation()
+        .try_into()
+        .unwrap();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let drive = |action, lose_discard| {
+        let mut branches = fixture.request.clone();
+        branches.action = action;
+        let trace = Arc::clone(&trace);
+        fixture.lifecycle.prepare_historical_fork(
+            fixture.context.clone(),
+            HistoricalPrepareCall {
+                branches,
+                material: read.clone(),
+                original_prepare: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                    [7; 32],
+                ),
+                selected: Vec::new(),
+            },
+            material.clone(),
+            HistoricalPrepareBinding {
+                runtime: "boot".try_into().unwrap(),
+                runtime_generation: generation,
+                descriptor,
+                max_material_bytes: 1024_u64.try_into().unwrap(),
+            },
+            move |_, _| {
+                Ok(Some(PartialHistoricalGuest {
+                    trace,
+                    generation,
+                    lose_discard,
+                }))
+            },
+        )
+    };
+    let prepared = drive(BranchControlAction::Start {}, false).await.unwrap();
+    assert!(matches!(
+        prepared.result,
+        HistoricalPrepareResult::Unavailable { ordinal: 1, .. }
+    ));
+    assert!(!fixture.route_open(0));
+    assert!(!fixture.route_open(1));
+
+    let cleanup = BranchControlAction::Release { branch: None };
+    assert_eq!(
+        drive(cleanup.clone(), true).await.unwrap().result,
+        HistoricalPrepareResult::Pending {},
+    );
+    assert!(matches!(
+        drive(cleanup, false).await.unwrap().result,
+        HistoricalPrepareResult::Discarded { receipts, reader }
+            if receipts.len() == 2 && reader.operation == read.reader
+    ));
+    assert_eq!(
+        *trace.lock().unwrap(),
+        [
+            "import/branch-first",
+            "checkpoint_prepare/branch-first",
+            "import/branch-second",
+            "checkpoint_prepare/branch-second",
+            "checkpoint_discard/branch-first",
+            "checkpoint_discard/branch-second",
+            "checkpoint_discard/branch-first",
+            "checkpoint_discard/branch-second",
+        ]
+    );
+    fixture
+}
+
+#[cfg(unix)]
+async fn exercise_historical_activation(
+    mut fixture: Fixture,
+    material: std::path::PathBuf,
+    mut read: sandproof_protocol::checkpoint::host::ForkReadIntent,
+) {
+    use sandproof_controller_service::application::branching::historical::{
+        HistoricalPrepareCall, HistoricalPrepareResult,
+    };
+    use sandproof_host_service::HistoricalPrepareBinding;
+    use sandproof_protocol::lifecycle::ContentDigest;
+
+    let mut creation = local::request();
+    let descriptor = ContentDigest::from_sha256(local::create_mut(&mut creation).template_digest);
+    fixture.request.operation.sequence = 17_u64.try_into().unwrap();
+    fixture.request.batch.batch = "historical-live".try_into().unwrap();
+    fixture.request.targets[0].sandbox = "branch-live-first".try_into().unwrap();
+    fixture.request.targets[1].sandbox = "branch-live-second".try_into().unwrap();
+    read.reader = fixture.request.operation.clone();
+    let generation = fixture
+        .lifecycle
+        .historical_fork_carrier(fixture.context.clone(), read.clone(), descriptor)
+        .await
+        .unwrap()
+        .generation()
+        .try_into()
+        .unwrap();
+    let credentials = Arc::new(Mutex::new(Vec::new()));
+    let drive = |selected| {
+        let branches = fixture.request.clone();
+        let credentials = Arc::clone(&credentials);
+        let expected = branches.targets.clone();
+        fixture.lifecycle.prepare_historical_fork(
+            fixture.context.clone(),
+            HistoricalPrepareCall {
+                branches,
+                material: read.clone(),
+                original_prepare: ContentDigest::from_sha256([8; 32]),
+                selected,
+            },
+            material.clone(),
+            HistoricalPrepareBinding {
+                runtime: "boot".try_into().unwrap(),
+                runtime_generation: generation,
+                descriptor,
+                max_material_bytes: 1024_u64.try_into().unwrap(),
+            },
+            move |_, _| {
+                Ok(Some(ActivationGuest {
+                    expected,
+                    credentials,
+                }))
+            },
+        )
+    };
+    let HistoricalPrepareResult::Prepared { receipts } = drive(Vec::new()).await.unwrap().result
+    else {
+        panic!("missing original preparations")
+    };
+    assert!(!fixture.route_open(0));
+    assert!(!fixture.route_open(1));
+    let routed = drive(receipts.clone()).await.unwrap();
+    assert!(
+        matches!(&routed.result, HistoricalPrepareResult::Routed { registrations, reader }
+        if registrations.len() == 2 && reader.operation == read.reader)
+    );
+    for (index, secret) in credentials.lock().unwrap().iter().enumerate() {
+        assert_eq!(fixture.route_credential(index).as_ref(), Some(secret));
+    }
+    assert_eq!(credentials.lock().unwrap().len(), 2);
+    assert_eq!(drive(receipts).await.unwrap(), routed);
+    assert_eq!(credentials.lock().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+struct ActivationGuest {
+    expected: Vec<sandproof_controller_service::application::branching::BranchTarget>,
+    credentials: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl sandproof_host_service::HistoricalPrepareGuest for ActivationGuest {
+    fn exchange(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+        let command: Value = serde_json::from_slice(bytes)?;
+        let plan = &command["plan"];
+        let reply = match command["operation"].as_str().unwrap() {
+            "checkpoint_prepare" => json!({
+                "version": 1, "plan": plan, "status": "prepared",
+                "receipt": {
+                    "material_sha256": plan["material_sha256"], "workspace": "/work",
+                    "process": {"pid": 2, "start_ticks": 1, "pid_namespace": 1},
+                    "keeper": {"pid": 3, "start_ticks": 1, "pid_namespace": 1},
+                    "scope": {"device": 1, "inode": 2}, "material_occupancy": [],
+                },
+            }),
+            "checkpoint_fork_route" => {
+                if let Some(token) = command["access_token"].as_str() {
+                    self.credentials.lock().unwrap().push(token.to_owned());
+                }
+                json!({
+                    "version": 1, "original": command["original"], "status": "routed",
+                    "listener": {"pid": 4, "start_ticks": 1, "pid_namespace": 1},
+                })
+            }
+            "observe" => {
+                let branches: Vec<_> = self
+                    .expected
+                    .iter()
+                    .map(|target| json!({"branch_id": target.sandbox, "port":target.port}))
+                    .collect();
+                json!({"status":"ready", "batch_id":command["batch_id"], "branches":branches,"released":[]})
+            }
+            _ => panic!("unexpected historical activation command"),
+        };
+        Ok(serde_json::to_vec(&reply)?)
+    }
+
+    fn import(
+        &self,
+        material: &mut sandproof_controller_service::CheckpointReadMaterial,
+        _plan: &Value,
+    ) -> Result<(), sandproof_controller_service::JournalError> {
+        assert_eq!(
+            checkpoint_import_fixture(std::slice::from_mut(material))?,
+            b"xx"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct PartialHistoricalGuest {
+    trace: Arc<Mutex<Vec<String>>>,
+    generation: std::num::NonZeroU64,
+    lose_discard: bool,
+}
+
+#[cfg(unix)]
+impl sandproof_host_service::HistoricalPrepareGuest for PartialHistoricalGuest {
+    fn exchange(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, sandproof_controller_service::JournalError> {
+        let command: Value = serde_json::from_slice(bytes)?;
+        let plan = &command["plan"];
+        assert_eq!(plan["generation"].as_u64(), Some(self.generation.get()));
+        let branch = plan["candidate_id"].as_str().unwrap();
+        let operation = command["operation"].as_str().unwrap();
+        self.trace
+            .lock()
+            .unwrap()
+            .push(format!("{operation}/{branch}"));
+        let reply = match (operation, branch) {
+            ("checkpoint_prepare", "branch-first") => json!({
+                "version": 1, "plan": plan, "status": "prepared",
+                "receipt": {
+                    "material_sha256": plan["material_sha256"], "workspace": "/work",
+                    "process": {"pid": 2, "start_ticks": 1, "pid_namespace": 1},
+                    "keeper": {"pid": 3, "start_ticks": 1, "pid_namespace": 1},
+                    "scope": {"device": 1, "inode": 2}, "material_occupancy": [],
+                },
+            }),
+            ("checkpoint_prepare", "branch-second") => json!({
+                "version": 1, "plan": plan, "status": "unavailable",
+            }),
+            ("checkpoint_discard", "branch-first") if self.lose_discard => {
+                return Err(sandproof_controller_service::JournalError::UnresolvedAction);
+            }
+            ("checkpoint_discard", _) => json!({"version": 1, "plan": plan, "status": "discarded"}),
+            _ => panic!("unexpected historical work"),
+        };
+        Ok(serde_json::to_vec(&reply)?)
+    }
+
+    fn import(
+        &self,
+        material: &mut sandproof_controller_service::CheckpointReadMaterial,
+        plan: &Value,
+    ) -> Result<(), sandproof_controller_service::JournalError> {
+        let branch = plan["candidate_id"].as_str().unwrap();
+        self.trace.lock().unwrap().push(format!("import/{branch}"));
+        assert_eq!(
+            checkpoint_import_fixture(std::slice::from_mut(material))?,
+            b"xx"
+        );
+        Ok(())
+    }
+}
+
+mod checkpoint_save {
+    use super::*;
+    use sandproof_controller_service::{
+        HostCheckpointMaterialLimits, HostCheckpointMaterialStatus, JournalError,
+    };
+    use sandproof_host_service::{CheckpointGuestBinding, CheckpointGuestPort};
+    use sandproof_protocol::{
+        checkpoint::{
+            Action, Request, TargetExecution, TargetId, TargetPrecondition,
+            host::{SaveDispatch, SaveIntent, WHOLE_ROOT_SCOPE},
+        },
+        lifecycle::ContentDigest,
+    };
+    use std::{
+        fmt::Write as _,
+        fs::DirBuilder,
+        io::Write,
+        os::unix::{fs::DirBuilderExt, net::UnixStream},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const ARTIFACTS: [(&str, &str, &[u8], &str); 2] = [
+        (
+            "process",
+            "process_image",
+            b"process-image",
+            "b490ad9bfb6e01ea4d2c669ab7dc0564e86fc49e0eb60bc2eaf62c42ef79814d",
+        ),
+        (
+            "layer-00",
+            "file_layer",
+            b"file-layer",
+            "a90c059919b4a33bbc7bb75ae0d962a964e027a0b111c35c6b57f3f6147bed7a",
+        ),
+    ];
+
+    fn file(ordinal: usize) -> Value {
+        let (name, kind, bytes, hash) = ARTIFACTS[ordinal];
+        let digest: [u8; 32] =
+            std::array::from_fn(|i| u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).unwrap());
+        json!({"name":name,"kind":kind,"bytes":bytes.len(),"sha256":digest})
+    }
+
+    struct Guest {
+        calls: Arc<AtomicUsize>,
+        app: Arc<ControllerApplication<local::TestHost>>,
+        context: AuthenticatedCenterContext,
+        dispatch: SaveDispatch,
+        root: std::path::PathBuf,
+        retirement: Arc<Mutex<Option<Value>>>,
+    }
+    impl CheckpointGuestPort for Guest {
+        type Stream = UnixStream;
+
+        fn capture(&self, request: &[u8]) -> Result<Vec<u8>, ApplicationError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let request: Value = serde_json::from_slice(request).unwrap();
+            assert_eq!(request["plan"]["max_material_bytes"], 128);
+            assert_eq!(request["plan"]["generation"], 1);
+            if request["operation"] == "checkpoint_capture_retire" {
+                return self.retire(&request, call);
+            }
+            if call == 0 {
+                assert_eq!(request["operation"], "checkpoint_capture");
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            assert!((1..=2).contains(&call));
+            assert_eq!(request["operation"], "checkpoint_observe");
+            let mut process = file(0);
+            let whole = self.dispatch.intent.scope.as_str() == WHOLE_ROOT_SCOPE;
+            if call == 1 && !whole {
+                process["name"] = json!("wrong");
+            }
+            let workspace = if whole && call == 2 { "/" } else { "/work" };
+            Ok(serde_json::to_vec(&json!({
+                "version":1, "status":"captured", "plan":request["plan"],
+                "receipt":{"checkpoint_id":request["plan"]["checkpoint_id"],"workspace":workspace,"files":[process,file(1)]},
+            })).unwrap())
+        }
+
+        fn open_material(&self, request: &[u8]) -> Result<(Vec<u8>, Self::Stream), JournalError> {
+            let request: Value = serde_json::from_slice(request)?;
+            assert_eq!(request["operation"], "checkpoint_material_read");
+            let ordinal = usize::try_from(request["ordinal"].as_u64().unwrap()).unwrap();
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), ordinal + 3);
+            let (mut source, target) = UnixStream::pair()?;
+            source.write_all(ARTIFACTS[ordinal].2)?;
+            source.shutdown(std::net::Shutdown::Write)?;
+            let reply = serde_json::to_vec(&json!({
+                "status":"stream","plan":request["plan"],"ordinal":ordinal,"file":file(ordinal),
+            }))?;
+            Ok((reply, target))
+        }
+    }
+
+    impl Guest {
+        fn retire(&self, request: &Value, call: usize) -> Result<Vec<u8>, ApplicationError> {
+            let plan = self
+                .app
+                .checkpoint_capture_plan(&self.context, &self.dispatch, &self.root)
+                .unwrap()
+                .unwrap();
+            let Some(HostCheckpointMaterialStatus::Adopted(adopted)) = self
+                .app
+                .reconcile_checkpoint_materials(&self.context, &self.root, &plan)
+                .unwrap()
+            else {
+                panic!("retirement preceded durable adoption");
+            };
+            assert_eq!(request["adoption"]["files"], json!([file(0), file(1)]));
+            let mut manifest = String::with_capacity(64);
+            for byte in adopted.manifest_sha256.as_bytes() {
+                write!(manifest, "{byte:02x}").unwrap();
+            }
+            assert_eq!(request["adoption"]["manifest_sha256"], manifest);
+            let mut original = self.retirement.lock().unwrap();
+            assert_eq!(original.get_or_insert_with(|| request.clone()), request);
+            let mut reply = json!({"version":1, "status":"retired", "plan":request["plan"],
+                "adoption":request["adoption"]});
+            match call {
+                5 => return Err(ApplicationError::OutcomeUnknown),
+                6 => reply["status"] = json!("unknown"),
+                7 => reply["adoption"]["manifest_sha256"] = json!("00".repeat(32)),
+                8 => {}
+                _ => panic!("unexpected staging retirement"),
+            }
+            Ok(serde_json::to_vec(&reply).unwrap())
+        }
+    }
+
+    fn dispatch(fixture: &Fixture, scope: &str) -> SaveDispatch {
+        let parent = fixture.request.parent.clone();
+        let mut operation = fixture.request.operation.clone();
+        operation.sequence = 8.try_into().unwrap();
+        SaveDispatch {
+            intent: SaveIntent {
+                node: parent.node.clone(),
+                checkpoint: "cp-host-streams".try_into().unwrap(),
+                template_revision: local::template().revision,
+                scope: scope.try_into().unwrap(),
+                storage_bytes: 128.try_into().unwrap(),
+                lifecycle_version: parent.accepted_version,
+                checkpoint_expires_at_ms: 999,
+                physical_parents: Vec::new(),
+                request: Request {
+                    protocol_version: 1,
+                    window: operation.window,
+                    sequence: operation.sequence,
+                    action: Action::Checkpoint {
+                        expected: TargetPrecondition {
+                            execution: TargetExecution {
+                                target: TargetId::Original {
+                                    session: parent.session.clone(),
+                                },
+                                session: parent.session.clone(),
+                                incarnation: parent.incarnation,
+                                generation: 1.try_into().unwrap(),
+                            },
+                            version: parent.accepted_version,
+                        },
+                        retention_ms: None,
+                    },
+                },
+                operation,
+            },
+            parent,
+        }
+    }
+
+    fn prepare(
+        fixture: &Fixture,
+        dispatch: &SaveDispatch,
+        root: &std::path::Path,
+        invoke: Arc<AtomicUsize>,
+        retirement: Arc<Mutex<Option<Value>>>,
+    ) -> impl FnOnce(
+        &local::TestHost,
+        &sandproof_controller_service::application::HostBranchParent,
+    ) -> Result<(Guest, CheckpointGuestBinding), ApplicationError>
+    + Send
+    + 'static {
+        let scope = dispatch.intent.scope.clone();
+        let template = if scope.as_str() == WHOLE_ROOT_SCOPE {
+            ContentDigest::from_sha256(local::template().digest)
+        } else {
+            ContentDigest::from_sha256([1; 32])
+        };
+        let guest = Guest {
+            calls: invoke,
+            app: Arc::clone(&fixture.app),
+            context: fixture.context.clone(),
+            dispatch: dispatch.clone(),
+            root: root.to_owned(),
+            retirement,
+        };
+        move |_: &local::TestHost,
+              parent: &sandproof_controller_service::application::HostBranchParent| {
+            Ok((
+                guest,
+                CheckpointGuestBinding {
+                    revision: local::template().revision,
+                    scope,
+                    template,
+                    tool: ContentDigest::from_sha256([2; 32]),
+                    runtime: "vm-runtime".try_into().unwrap(),
+                    generation: parent.generation().try_into().unwrap(),
+                },
+            ))
+        }
+    }
+
+    fn material_root(fixture: &Fixture) -> std::path::PathBuf {
+        let root = fixture
+            .dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("checkpoints");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fixture
+            .app
+            .configure_checkpoint_materials(
+                &root,
+                HostCheckpointMaterialLimits {
+                    max_checkpoints: 2,
+                    max_bytes: 256,
+                },
+            )
+            .unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn host_capture_retires_staging_only_after_adoption_and_reconciles_original_key() {
+        exercise_capture("workspace").await;
+    }
+
+    #[tokio::test]
+    async fn whole_root_capture_binds_version_and_replays_the_durable_receipt() {
+        exercise_capture(WHOLE_ROOT_SCOPE).await;
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "trace one original physical capture through lost retirement, reopen and Destroy"
+    )]
+    async fn exercise_capture(scope: &str) {
+        use sandproof_controller_service::{
+            CheckpointMaterialFormat, CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+        };
+        use sandproof_protocol::checkpoint::host::WholeRootSaveMaterial;
+
+        let fixture = Fixture::new().await;
+        let root = material_root(&fixture);
+        let dispatch = dispatch(&fixture, scope);
+        let expected = (scope == WHOLE_ROOT_SCOPE).then(|| WholeRootSaveMaterial {
+            template: ContentDigest::from_sha256(local::template().digest),
+            tool: ContentDigest::from_sha256([2; 32]),
+            base: ContentDigest::from_sha256([3; 32]),
+            writer_runtime: ContentDigest::from_sha256([4; 32]),
+            mount_rules: ContentDigest::from_sha256([5; 32]),
+            capture_policy: ContentDigest::from_sha256([6; 32]),
+        });
+        if let Some(material) = expected {
+            fixture
+                .app
+                .register_checkpoint_material_version(
+                    &root,
+                    &CheckpointMaterialVersion {
+                        key: CheckpointMaterialVersionKey {
+                            template_revision: dispatch.intent.template_revision.clone(),
+                            scope: dispatch.intent.scope.clone(),
+                            template: material.template,
+                            tool: material.tool,
+                        },
+                        format: CheckpointMaterialFormat::WholeRootV1,
+                        base: material.base,
+                        writer_runtime: material.writer_runtime,
+                        mount_rules: material.mount_rules,
+                        capture_policy: material.capture_policy,
+                        verified_readers: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        assert_ne!(dispatch.parent.incarnation.get(), 1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let retirement = Arc::new(Mutex::new(None));
+        let digest = ContentDigest::from_sha256(local::template().digest);
+        let wrong_template = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                false,
+                ContentDigest::from_sha256([1; 32]),
+                |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
+                    panic!("replaced descriptor must be rejected before preparing the guest")
+                },
+            )
+            .await;
+        assert!(matches!(wrong_template, Err(ApplicationError::Conflict)));
+        let first = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                false,
+                digest,
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
+            )
+            .await;
+        assert!(matches!(first, Err(ApplicationError::OutcomeUnknown)));
+        let replay = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                false,
+                digest,
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(replay.is_none());
+        let wrong = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                true,
+                digest,
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
+            )
+            .await;
+        if expected.is_some() {
+            assert!(matches!(wrong, Err(ApplicationError::OutcomeUnknown)));
+            assert!(
+                fixture
+                    .app
+                    .checkpoint_capture_plan(&fixture.context, &dispatch, &root)
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(matches!(wrong, Err(ApplicationError::Conflict)));
+        }
+        let lost_retirement = fixture
+            .lifecycle
+            .drive_checkpoint_capture(
+                fixture.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                true,
+                digest,
+                prepare(
+                    &fixture,
+                    &dispatch,
+                    &root,
+                    Arc::clone(&calls),
+                    Arc::clone(&retirement),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(lost_retirement.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        let reopened = fixture.restarted();
+        let mut receipts = Vec::new();
+        for _ in 0..3 {
+            receipts.push(
+                reopened
+                    .observe_staging(
+                        &dispatch,
+                        &root,
+                        digest,
+                        Arc::clone(&calls),
+                        Arc::clone(&retirement),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(receipts[0].is_none());
+        assert!(receipts[1].is_none());
+        let receipt = receipts.pop().unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(receipt.reserved_bytes.get(), 23);
+        assert_eq!(receipt.whole_root_material, expected);
+
+        let stop = local::destroy(&local::request());
+        reopened
+            .lifecycle
+            .record_lifecycle(stop.clone(), reopened.context.clone())
+            .await
+            .unwrap();
+        let pending = reopened
+            .lifecycle
+            .drive_checkpoint_capture(
+                reopened.context.clone(),
+                dispatch.clone(),
+                root.clone(),
+                true,
+                digest,
+                |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
+                    panic!("an unconfirmed terminal intent cannot reopen the guest")
+                },
+            )
+            .await;
+        assert!(matches!(pending, Err(ApplicationError::OutcomeUnknown)));
+        local::drive(&reopened.lifecycle).await;
+        assert_eq!(
+            reopened
+                .lifecycle
+                .observe_terminal(stop, reopened.context.clone())
+                .await
+                .unwrap()
+                .status,
+            sandproof_protocol::lifecycle::TerminalStatus::Cleaned
+        );
+        let observed = reopened
+            .lifecycle
+            .drive_checkpoint_capture(
+                reopened.context.clone(),
+                dispatch,
+                root,
+                true,
+                digest,
+                |_, _| -> Result<(Guest, CheckpointGuestBinding), ApplicationError> {
+                    panic!("durable source release must not prepare another guest")
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, receipt);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+    }
+
+    impl Fixture {
+        async fn observe_staging(
+            &self,
+            dispatch: &SaveDispatch,
+            root: &std::path::Path,
+            digest: ContentDigest,
+            calls: Arc<AtomicUsize>,
+            retirement: Arc<Mutex<Option<Value>>>,
+        ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ApplicationError>
+        {
+            self.lifecycle
+                .drive_checkpoint_capture(
+                    self.context.clone(),
+                    dispatch.clone(),
+                    root.to_owned(),
+                    true,
+                    digest,
+                    prepare(self, dispatch, root, calls, retirement),
+                )
+                .await
+        }
+    }
 }

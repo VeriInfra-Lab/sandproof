@@ -18,11 +18,13 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 sandproof-controller-service = { path = "../controller-service", features = ["durable"] }
 sandproof-internal = { path = "../sandbox-internal" }
+sandproof-node = { path = "../sandbox-node" }
 sandproof-protocol = { path = "../sandbox-protocol" }
 tokio = { version = "=1.49.0", features = ["rt-multi-thread", "sync", "macros", "time", "process", "io-std", "io-util"] }
 
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.142"
+sha2 = "=0.10.9"
 
 [dev-dependencies]
 rusqlite = { version = "=0.40.2", features = ["bundled"] }

@@ -150,7 +150,7 @@ fn old_unverified_adoption_is_not_a_whole_root_public_result() {
     );
 }
 
-fn assert_wrong_adoption_is_rejected(
+fn assert_foreign_save_identity_rejected(
     authority: &SharedBusinessAuthority,
     receipt: &CheckpointReceipt,
 ) {
@@ -189,7 +189,7 @@ fn lost_save_confirmation_and_upgrade_keep_the_original_workspace_restore_identi
         .claim_checkpoint_dispatch(&accepted.operation)
         .unwrap();
     let receipt = adopted(plan);
-    assert_wrong_adoption_is_rejected(&authority, &receipt);
+    assert_foreign_save_identity_rejected(&authority, &receipt);
     proxy.lose_after(1);
     assert_eq!(
         authority.observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW),

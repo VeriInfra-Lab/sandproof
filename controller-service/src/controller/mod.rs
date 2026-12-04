@@ -23,6 +23,8 @@ mod branching;
 mod capture;
 mod checkpoint;
 #[cfg(unix)]
+mod checkpoint_handoff;
+#[cfg(unix)]
 mod checkpoint_material;
 mod identity;
 mod internal_inbox;
@@ -54,16 +56,18 @@ pub use checkpoint::{
     CheckpointInfo, CheckpointProgress, HostReleaseWitness, MaintenanceConfig, RetirementCandidate,
 };
 #[cfg(unix)]
-pub(crate) use checkpoint_material::PreparationBinding;
+pub use checkpoint_material::RestoreSdkAssignment;
 #[cfg(unix)]
 pub use checkpoint_material::{
-    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
-    CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
-    CheckpointMaterialWork, CheckpointPreparation, CheckpointPreparationStatus,
-    CheckpointReadMaterial, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    CheckpointHistoryRetirement, CheckpointMaterialBinding, CheckpointMaterialFile,
+    CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialSource,
+    CheckpointMaterialTarget, CheckpointMaterialWork, CheckpointPreparation,
+    CheckpointPreparationDomain, CheckpointPreparationStatus, CheckpointReadMaterial,
+    HostCheckpointAdoption, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
+    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
+#[cfg(unix)]
+pub(crate) use checkpoint_material::{PreparationBinding, RestoreBranchScope, RestoreFenceStatus};
 
 #[cfg(test)]
 use crate::{AdmissionError, AdmissionLimits};
@@ -1145,3 +1149,9 @@ fn apply_outcome<E: HostEvidence>(
     )?
     .next)
 }
+
+#[cfg(unix)]
+pub use checkpoint_material::{
+    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
+    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+};

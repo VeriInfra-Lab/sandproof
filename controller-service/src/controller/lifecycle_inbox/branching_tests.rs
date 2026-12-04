@@ -116,6 +116,92 @@ fn target(id: &str, port: u16) -> BranchTarget {
 }
 
 #[test]
+fn restore_branch_source_resolves_only_its_original_native_selector_and_sdk_port() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut journal, parent, context) = running(&directory.path().join("db"));
+    let key = key(&parent, "batch-a", 10);
+    let planned = [target("branch-c", 31_001), target("sibling", 31_002)];
+    journal.configure_host_branching(LIMITS).unwrap();
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &planned, NOW)
+        .unwrap();
+    let original = journal
+        .pending_host_branch_guest_plan(&parent, &context, &key, NOW)
+        .unwrap();
+    let carrier = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &planned, NOW)
+        .unwrap();
+    let (selector, route) = journal
+        .resolve_checkpoint_restore_branch(&parent, &context, NOW, &carrier, &planned[0].sandbox)
+        .unwrap();
+    assert_eq!(
+        selector,
+        access(&parent, &key, &planned[0].sandbox).selector
+    );
+    assert_eq!(route.port().nonzero(), planned[0].port);
+    assert!(route.token() == original[0].token());
+    assert!(route.token() != original[1].token());
+    let mut foreign = parent.clone();
+    foreign.session = "foreign-session".try_into().unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &foreign,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &key,
+            NOW,
+            HostBranchClose::Begin(Some(&planned[0].sandbox)),
+        )
+        .unwrap();
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[0].sandbox,
+            )
+            .is_err()
+    );
+    assert!(
+        journal
+            .resolve_checkpoint_restore_branch(
+                &parent,
+                &context,
+                NOW,
+                &carrier,
+                &planned[1].sandbox,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn host_branch_reservation_replays_exact_private_plan_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");
@@ -361,6 +447,227 @@ fn pending_and_closing_guest_work_both_block_native_parent_unload() {
     );
 }
 
+fn material_plan(
+    parent: &LifecycleAccessIdentity,
+) -> crate::controller::checkpoint_material::HostCheckpointMaterialPlan {
+    let mut plan = crate::controller::checkpoint_material::tests::plan("capture-b", 20);
+    plan.operation.deployment = parent.node.deployment_id.clone();
+    plan.operation.owner = parent.operation.owner.clone();
+    plan.source.node = parent.node.clone();
+    plan.source.session = parent.session.clone();
+    plan.source.incarnation = parent.incarnation;
+    plan
+}
+
+fn material_root(directory: &Path, journal: &mut ControllerJournal) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let root = directory.canonicalize().unwrap().join("materials");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    journal
+        .configure_checkpoint_materials(
+            &root,
+            crate::controller::checkpoint_material::HostCheckpointMaterialLimits {
+                max_checkpoints: 4,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    root
+}
+
+#[test]
+fn concurrent_checkpoint_capture_and_native_unload_commit_only_one_original_request() {
+    use std::sync::{Arc, Barrier, Mutex};
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    let root = material_root(directory.path(), &mut journal);
+    let unload = unload_parent(&parent);
+    let plan = material_plan(&parent);
+    let journal = Arc::new(Mutex::new(journal));
+    let barrier = Arc::new(Barrier::new(3));
+    let (capture_result, unload_result) = std::thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            barrier.wait();
+            journal
+                .lock()
+                .unwrap()
+                .reserve_checkpoint_materials(&root, &plan)
+        });
+        let pause = scope.spawn(|| {
+            barrier.wait();
+            journal
+                .lock()
+                .unwrap()
+                .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        });
+        barrier.wait();
+        (capture.join().unwrap(), pause.join().unwrap())
+    });
+    assert!(matches!(
+        (&capture_result, &unload_result),
+        (Ok(_), Err(JournalError::Conflict)) | (Err(JournalError::Conflict), Ok(_))
+    ));
+    drop(journal);
+    let mut reopened = fixture::open(&db);
+    assert_eq!(
+        reopened
+            .checkpoint_material_status(&root, &plan)
+            .unwrap()
+            .is_some(),
+        capture_result.is_ok(),
+    );
+    assert_eq!(
+        reopened.lifecycle_work_state(&unload, &context).is_ok(),
+        unload_result.is_ok()
+    );
+    // No second winner can appear on retry after reopening.
+    if capture_result.is_ok() {
+        assert!(matches!(
+            reopened.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+            Err(JournalError::Conflict)
+        ));
+    } else {
+        assert!(matches!(
+            reopened.reserve_checkpoint_materials(&root, &plan),
+            Err(JournalError::Conflict)
+        ));
+    }
+}
+
+#[test]
+fn adopted_material_allows_unload_after_exact_pending_reader_is_settled() {
+    use crate::controller::checkpoint_material::{
+        CheckpointMaterialBinding, CheckpointMaterialWork,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    let root = material_root(directory.path(), &mut journal);
+    let unload = unload_parent(&parent);
+    let plan = material_plan(&parent);
+    journal.reserve_checkpoint_materials(&root, &plan).unwrap();
+    journal
+        .stage_checkpoint_materials(
+            &root,
+            &plan,
+            &mut [&mut &b"process image"[..], &mut &b"delta file layer"[..]],
+        )
+        .unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    let saved = journal.adopt_checkpoint_materials(&root, &plan).unwrap();
+
+    let mut work = CheckpointMaterialWork {
+        operation: plan.operation.clone(),
+        node: plan.source.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: plan.checkpoint.clone(),
+            manifest: saved.manifest_sha256,
+            adoption: saved.digest().unwrap(),
+        },
+        destination: Some(parent),
+    };
+    work.operation.sequence = 21.try_into().unwrap();
+    let pending =
+        journal.with_checkpoint_reader::<()>(&root, &work, |_| Err(JournalError::Conflict));
+    assert!(matches!(pending, Err(JournalError::Conflict)));
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    journal.finish_checkpoint_reader(&root, &work).unwrap();
+    journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    work.operation.sequence = 22.try_into().unwrap();
+    assert!(matches!(
+        journal.with_checkpoint_reader(&root, &work, |_| Ok(())),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal.checkpoint_material_status(&root, &plan).unwrap(),
+        Some(
+            crate::controller::checkpoint_material::HostCheckpointMaterialStatus::Adopted(
+                Box::new(saved)
+            )
+        ),
+    );
+}
+
+#[test]
+fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
+    use crate::controller::checkpoint_material::{
+        CheckpointMaterialBinding, CheckpointMaterialWork,
+    };
+    use crate::{CheckpointMaterialCutoff, CheckpointMaterialRetirement};
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    let root = material_root(directory.path(), &mut journal);
+    let unload = unload_parent(&parent);
+    let plan = material_plan(&parent);
+    journal.reserve_checkpoint_materials(&root, &plan).unwrap();
+    journal
+        .stage_checkpoint_materials(
+            &root,
+            &plan,
+            &mut [&mut &b"process image"[..], &mut &b"delta file layer"[..]],
+        )
+        .unwrap();
+    let saved = journal.adopt_checkpoint_materials(&root, &plan).unwrap();
+    let mut operation = plan.operation.clone();
+    operation.sequence = 21.try_into().unwrap();
+    let reader = CheckpointMaterialWork {
+        operation,
+        node: plan.source.node.clone(),
+        material: CheckpointMaterialBinding {
+            checkpoint: plan.checkpoint.clone(),
+            manifest: saved.manifest_sha256,
+            adoption: saved.digest().unwrap(),
+        },
+        destination: Some(parent),
+    };
+    journal
+        .with_checkpoint_reader(&root, &reader, |_| Ok(()))
+        .unwrap();
+    let retirement = CheckpointMaterialRetirement {
+        saving_operation: plan.operation,
+        host: plan.source.node,
+        checkpoint: plan.checkpoint,
+        manifest: saved.manifest_sha256,
+        adoption: saved.digest().unwrap(),
+        cutoff: CheckpointMaterialCutoff::Expired {
+            at_ms: NOW.unsigned_abs(),
+        },
+    };
+    assert!(
+        journal
+            .retire_checkpoint_materials(&root, &retirement, NOW)
+            .unwrap()
+            .is_none()
+    );
+    journal.finish_checkpoint_reader(&root, &reader).unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert!(
+        journal
+            .retire_checkpoint_materials(&root, &retirement, NOW)
+            .unwrap()
+            .is_some()
+    );
+    journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+}
+
 #[test]
 fn native_unload_preserves_original_errors_and_replay_with_damaged_branch_ledger() {
     let directory = tempfile::tempdir().unwrap();
@@ -420,6 +727,85 @@ fn native_unload_preserves_original_errors_and_replay_with_damaged_branch_ledger
         .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
         .unwrap();
     set_limit(&journal, 0);
+    assert_eq!(
+        journal
+            .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+            .unwrap(),
+        accepted,
+    );
+}
+
+#[test]
+fn first_unload_preserves_branch_guard_then_exact_material_sql_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let (mut journal, parent, context) = running(&path);
+    journal.configure_host_branching(LIMITS).unwrap();
+    material_root(directory.path(), &mut journal);
+    let branch = key(&parent, "batch-a", 10);
+    journal
+        .reserve_host_branch_batch(&parent, &context, &branch, &[target("a", 31_000)], NOW)
+        .unwrap();
+
+    let unload = unload_parent(&parent);
+    let observer =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let before = crate::controller::tests_support::unload_watch::read_inbox(&observer);
+    let set_config = |journal: &ControllerJournal, missing| {
+        let change = if missing {
+            "DELETE FROM host_checkpoint_material_config"
+        } else {
+            "INSERT INTO host_checkpoint_material_config SELECT * FROM original_material_config"
+        };
+        journal.journal.connection.execute_batch(change).unwrap();
+    };
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "CREATE TEMP TABLE original_material_config AS
+             SELECT * FROM host_checkpoint_material_config",
+        )
+        .unwrap();
+
+    set_config(&journal, true);
+    let result = journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash);
+    assert!(
+        matches!(result, Err(JournalError::Conflict)),
+        "old branch rejection must precede the material SQL error: {result:?}",
+    );
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+
+    set_config(&journal, false);
+    for action in [
+        HostBranchClose::Begin(None),
+        HostBranchClose::ConfirmGone(None),
+    ] {
+        journal
+            .change_host_branch_close(&parent, &context, &branch, NOW, action)
+            .unwrap();
+    }
+    set_config(&journal, true);
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+
+    set_config(&journal, false);
+    let accepted = journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    set_config(&journal, true);
     assert_eq!(
         journal
             .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
@@ -758,159 +1144,71 @@ fn branch_inbox_row(journal: &ControllerJournal) -> (Vec<u8>, Vec<u8>, i64) {
         .unwrap()
 }
 
-#[cfg(unix)]
-fn material_plan(
-    parent: &LifecycleAccessIdentity,
-) -> crate::controller::checkpoint_material::HostCheckpointMaterialPlan {
-    let mut plan = crate::controller::checkpoint_material::tests::plan("capture-b", 20);
-    plan.operation.deployment = parent.node.deployment_id.clone();
-    plan.operation.owner = parent.operation.owner.clone();
-    plan.source.node = parent.node.clone();
-    plan.source.session = parent.session.clone();
-    plan.source.incarnation = parent.incarnation;
-    plan
-}
-
-#[cfg(unix)]
-fn material_root(directory: &Path, journal: &mut ControllerJournal) -> std::path::PathBuf {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let root = directory.canonicalize().unwrap().join("materials");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .unwrap();
-    journal
-        .configure_checkpoint_materials(
-            &root,
-            crate::controller::checkpoint_material::HostCheckpointMaterialLimits {
-                max_checkpoints: 4,
-                max_bytes: 1024 * 1024,
+#[test]
+fn original_save_claim_and_unload_exclude_each_other_before_any_capture_bytes() {
+    use sandproof_protocol::checkpoint::{
+        Action, Request, TargetExecution, TargetId, TargetPrecondition, host::SaveIntent,
+    };
+    use std::num::NonZeroU64;
+    for capture_first in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("db");
+        let (mut journal, parent, context) = running(&db);
+        let root = material_root(directory.path(), &mut journal);
+        let unload = unload_parent(&parent);
+        let material = material_plan(&parent);
+        let intent = SaveIntent {
+            operation: material.operation.clone(),
+            request: Request {
+                protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+                window: material.operation.window,
+                sequence: material.operation.sequence,
+                action: Action::Checkpoint {
+                    expected: TargetPrecondition {
+                        execution: TargetExecution {
+                            target: TargetId::Original {
+                                session: parent.session.clone(),
+                            },
+                            session: parent.session.clone(),
+                            incarnation: parent.incarnation,
+                            generation: material.source.generation,
+                        },
+                        version: 1,
+                    },
+                    retention_ms: None,
+                },
             },
-        )
-        .unwrap();
-    root
-}
-
-#[cfg(unix)]
-#[test]
-fn concurrent_checkpoint_capture_and_native_unload_commit_only_one_original_request() {
-    use std::sync::{Arc, Barrier, Mutex};
-    let directory = tempfile::tempdir().unwrap();
-    let db = directory.path().join("db");
-    let (mut journal, parent, context) = running(&db);
-    let root = material_root(directory.path(), &mut journal);
-    let unload = unload_parent(&parent);
-    let plan = material_plan(&parent);
-    let journal = Arc::new(Mutex::new(journal));
-    let barrier = Arc::new(Barrier::new(3));
-    let (capture_result, unload_result) = std::thread::scope(|scope| {
-        let capture = scope.spawn(|| {
-            barrier.wait();
+            node: parent.node.clone(),
+            checkpoint: material.checkpoint.as_str().try_into().unwrap(),
+            template_revision: material.template_revision,
+            scope: material.scope,
+            storage_bytes: NonZeroU64::new(1024).unwrap(),
+            lifecycle_version: parent.accepted_version,
+            checkpoint_expires_at_ms: 360_000,
+            physical_parents: vec![],
+        };
+        if capture_first {
+            assert!(
+                journal
+                    .admit_checkpoint_capture(&root, &intent, None)
+                    .unwrap()
+            );
+            drop(journal);
+            let mut journal = fixture::open(&db);
+            assert!(journal.checkpoint_capture_started(&root, &intent).unwrap());
+            assert!(matches!(
+                journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+                Err(JournalError::Conflict)
+            ));
+        } else {
             journal
-                .lock()
-                .unwrap()
-                .reserve_checkpoint_materials(&root, &plan)
-        });
-        let pause = scope.spawn(|| {
-            barrier.wait();
-            journal
-                .lock()
-                .unwrap()
                 .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
-        });
-        barrier.wait();
-        (capture.join().unwrap(), pause.join().unwrap())
-    });
-    assert!(matches!(
-        (&capture_result, &unload_result),
-        (Ok(_), Err(JournalError::Conflict)) | (Err(JournalError::Conflict), Ok(_))
-    ));
-    drop(journal);
-    let mut reopened = fixture::open(&db);
-    assert_eq!(
-        reopened
-            .checkpoint_material_status(&root, &plan)
-            .unwrap()
-            .is_some(),
-        capture_result.is_ok(),
-    );
-    assert_eq!(
-        reopened.lifecycle_work_state(&unload, &context).is_ok(),
-        unload_result.is_ok()
-    );
-    // No second winner can appear on retry after reopening.
-    if capture_result.is_ok() {
-        assert!(matches!(
-            reopened.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
-            Err(JournalError::Conflict)
-        ));
-    } else {
-        assert!(matches!(
-            reopened.reserve_checkpoint_materials(&root, &plan),
-            Err(JournalError::Conflict)
-        ));
+                .unwrap();
+            assert!(matches!(
+                journal.admit_checkpoint_capture(&root, &intent, None),
+                Err(JournalError::Conflict)
+            ));
+            assert!(!journal.checkpoint_capture_started(&root, &intent).unwrap());
+        }
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn adopted_material_allows_unload_after_exact_pending_reader_is_settled() {
-    use crate::controller::checkpoint_material::{
-        CheckpointMaterialBinding, CheckpointMaterialWork,
-    };
-    let directory = tempfile::tempdir().unwrap();
-    let db = directory.path().join("db");
-    let (mut journal, parent, context) = running(&db);
-    let root = material_root(directory.path(), &mut journal);
-    let unload = unload_parent(&parent);
-    let plan = material_plan(&parent);
-    journal.reserve_checkpoint_materials(&root, &plan).unwrap();
-    journal
-        .stage_checkpoint_materials(
-            &root,
-            &plan,
-            &mut [&mut &b"process image"[..], &mut &b"delta file layer"[..]],
-        )
-        .unwrap();
-    assert!(matches!(
-        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
-        Err(JournalError::Conflict)
-    ));
-    let saved = journal.adopt_checkpoint_materials(&root, &plan).unwrap();
-
-    let mut work = CheckpointMaterialWork {
-        operation: plan.operation.clone(),
-        node: plan.source.node.clone(),
-        material: CheckpointMaterialBinding {
-            checkpoint: plan.checkpoint.clone(),
-            manifest: saved.manifest_sha256,
-            adoption: saved.digest().unwrap(),
-        },
-        destination: Some(parent),
-    };
-    work.operation.sequence = 21.try_into().unwrap();
-    let pending =
-        journal.with_checkpoint_reader::<()>(&root, &work, |_| Err(JournalError::Conflict));
-    assert!(matches!(pending, Err(JournalError::Conflict)));
-    assert!(matches!(
-        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
-        Err(JournalError::Conflict)
-    ));
-    journal.finish_checkpoint_reader(&root, &work).unwrap();
-    journal
-        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
-        .unwrap();
-    work.operation.sequence = 22.try_into().unwrap();
-    assert!(matches!(
-        journal.with_checkpoint_reader(&root, &work, |_| Ok(())),
-        Err(JournalError::Conflict)
-    ));
-    assert_eq!(
-        journal.checkpoint_material_status(&root, &plan).unwrap(),
-        Some(
-            crate::controller::checkpoint_material::HostCheckpointMaterialStatus::Adopted(
-                Box::new(saved)
-            )
-        ),
-    );
 }

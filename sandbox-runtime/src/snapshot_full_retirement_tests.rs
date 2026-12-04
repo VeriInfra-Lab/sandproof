@@ -23,6 +23,8 @@ impl Fixture {
         let layout = SnapshotLayout::initialize_for_owner(root.path(), [6; 32], owner).unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,

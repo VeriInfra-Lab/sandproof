@@ -23,7 +23,7 @@ noncomputable section
 namespace SandproofActualRecordRust
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::record_transaction_using]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 65:0-89:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 68:0-92:1 -/
 def controller.lifecycle_inbox.recording.record_transaction_using
   {R : Type} {T : Type} {N : Type} {U : Type} {B : Type} {E : Type} {C : Type}
   (native_retirementRetirementEncodingInst :
@@ -108,7 +108,7 @@ def controller.lifecycle_inbox.recording.record_transaction_using
     ok (r1, crashes)
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::checkpoint::config::ReadConfigEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 180:0-197:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 183:0-200:1 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerCheckpointConfigReadConfigEffects
@@ -128,7 +128,7 @@ def
 }
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::codec::InboxLoadEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 199:0-234:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 202:0-237:1 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxCodecInboxLoadEffects
@@ -160,7 +160,7 @@ def
 }
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::codec::InboxSaveEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 236:0-257:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 239:0-260:1 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxCodecInboxSaveEffects
@@ -180,7 +180,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{impl core::ops::function::FnOnce<(sandbox_controller_core::model::Operation,), sandbox_controller_core::ids::OperationId> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{closure#1}<'_0, '_1, D>}::call_once]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 276:17-276:41 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 279:17-279:41 -/
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.current_operation.closure_1.Insts.CoreOpsFunctionFnOnceTupleOperationOperationId.call_once
   {D : Type} (RecordCodecInst :
@@ -193,7 +193,7 @@ def
   ok tupled_args.id
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{impl core::ops::function::FnOnce<(sandbox_controller_core::model::Operation,), sandbox_controller_core::ids::OperationId> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{closure#1}<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 276:17-276:41 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 279:17-279:41 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.current_operation.closure_1.Insts.CoreOpsFunctionFnOnceTupleOperationOperationId
@@ -209,7 +209,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{impl core::ops::function::FnOnce<(&'_ sandbox_controller_core::model::SandboxRecord,), core::option::Option<sandbox_controller_core::model::Operation>> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{closure}<'_0, '_1, D>}::call_once]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 275:22-275:55 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 278:22-278:55 -/
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.current_operation.closure.Insts.CoreOpsFunctionFnOnceTupleSharedSandboxRecordOptionOperation.call_once
   {D : Type} (RecordCodecInst :
@@ -222,7 +222,7 @@ def
   ok tupled_args.current_operation
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{impl core::ops::function::FnOnce<(&'_ sandbox_controller_core::model::SandboxRecord,), core::option::Option<sandbox_controller_core::model::Operation>> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation::{closure}<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 275:22-275:55 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 278:22-278:55 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.current_operation.closure.Insts.CoreOpsFunctionFnOnceTupleSharedSandboxRecordOptionOperation
@@ -238,7 +238,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::current_operation]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 271:4-277:5 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 274:4-280:5 -/
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordEffects.current_operation
   {D : Type} (RecordCodecInst :
@@ -261,7 +261,7 @@ def
   ok (o2, self)
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::terminate_local]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 268:4-270:5 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 271:4-273:5 -/
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordEffects.terminate_local
   {D : Type} (RecordCodecInst :
@@ -277,7 +277,7 @@ def
   ok (r, self)
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{impl core::ops::function::FnMut<(&'_ (sandbox_controller_core::maintenance::slots::HostSlotId, sandbox_controller_core::maintenance::slots::HostSlotRecord),), bool> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{closure}<'_0, '_1, '_2, D>}::call_mut]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 262:42-265:13 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 265:42-268:13 -/
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnMutTupleSharedPairHostSlotIdHostSlotRecordBool.call_mut
   {D : Type} (RecordCodecInst :
@@ -305,7 +305,7 @@ def
   else ok (false, c)
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{impl core::ops::function::FnOnce<(&'_ (sandbox_controller_core::maintenance::slots::HostSlotId, sandbox_controller_core::maintenance::slots::HostSlotRecord),), bool> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{closure}<'_0, '_1, '_2, D>}::call_once]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 262:42-265:13 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 265:42-268:13 -/
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnOnceTupleSharedPairHostSlotIdHostSlotRecordBool.call_once
   {D : Type} (RecordCodecInst :
@@ -323,7 +323,7 @@ def
   ok b
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{impl core::ops::function::FnOnce<(&'_ (sandbox_controller_core::maintenance::slots::HostSlotId, sandbox_controller_core::maintenance::slots::HostSlotRecord),), bool> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{closure}<'_0, '_1, '_2, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 262:42-265:13 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 265:42-268:13 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnOnceTupleSharedPairHostSlotIdHostSlotRecordBool
@@ -339,7 +339,7 @@ def
 }
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{impl core::ops::function::FnMut<(&'_ (sandbox_controller_core::maintenance::slots::HostSlotId, sandbox_controller_core::maintenance::slots::HostSlotRecord),), bool> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}::{closure}<'_0, '_1, '_2, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 262:42-265:13 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 265:42-268:13 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnMutTupleSharedPairHostSlotIdHostSlotRecordBool
@@ -357,7 +357,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{impl core::ops::function::FnOnce<(&'_ sandbox_controller_core::maintenance::MaintenanceState,), bool> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}<'_0, '_1, '_2, D>}::call_once]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 261:56-266:9 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 264:56-269:9 -/
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.Insts.CoreOpsFunctionFnOnceTupleSharedMaintenanceStateBool.call_once
   {D : Type} (RecordCodecInst :
@@ -377,7 +377,7 @@ def
   ok b
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{impl core::ops::function::FnOnce<(&'_ sandbox_controller_core::maintenance::MaintenanceState,), bool> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing::{closure}<'_0, '_1, '_2, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 261:56-266:9 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 264:56-269:9 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.RecordEffectsStandardRecord.releasing.closure.Insts.CoreOpsFunctionFnOnceTupleSharedMaintenanceStateBool
@@ -392,7 +392,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::releasing]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 260:4-267:5 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 263:4-270:5 -/
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordEffects.releasing
   {D : Type} (RecordCodecInst :
@@ -410,7 +410,7 @@ def
   ok (b, self)
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 259:0-278:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 262:0-281:1 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordEffects
@@ -436,7 +436,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::commit]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 295:4-297:5 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 303:4-305:5 -/
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordTransaction.commit
   {D : Type} (RecordCodecInst :
@@ -446,8 +446,85 @@ def
   := do
   controller.transaction.WorldTransaction.commit self.tx
 
+/-- [sandproof_controller_service::controller::lifecycle_inbox::recording::unload_guards::branch_then_material]:
+    Source: 'controller-service/src/controller/lifecycle_inbox/unload_guards.rs', lines 3:0-9:1 -/
+def controller.lifecycle_inbox.recording.unload_guards.branch_then_material
+  {E : Type} {T1 : Type} {T2 : Type}
+  (coreopsfunctionFnOnceT1TupleResultTupleEInst : core.ops.function.FnOnce T1
+  Unit (core.result.Result Unit E))
+  (coreopsfunctionFnOnceT2TupleResultTupleEInst : core.ops.function.FnOnce T2
+  Unit (core.result.Result Unit E)) (branch : T1) (material : T2) :
+  Result (core.result.Result Unit E)
+  := do
+  let r ← coreopsfunctionFnOnceT1TupleResultTupleEInst.call_once branch ()
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    coreopsfunctionFnOnceT2TupleResultTupleEInst.call_once material ()
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
+      Unit (core.convert.FromSame E) residual
+
+/-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{impl core::ops::function::FnOnce<(), core::result::Result<(), sandproof_controller_service::JournalError>> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, D>}::call_once]:
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 293:16-297:17 -/
+def
+  controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once
+  {D : Type} (RecordCodecInst :
+  controller.lifecycle_inbox.recording.RecordCodec D)
+  (c :
+  controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1
+  D) (_ : Unit) :
+  Result (core.result.Result Unit JournalError)
+  := do
+  let (wt, ob, ii) := c
+  controller.checkpoint_material.check_parent_unload wt ob ii
+
+/-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{impl core::ops::function::FnOnce<(), core::result::Result<(), sandproof_controller_service::JournalError>> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{closure#1}<'_0, '_1, '_2, '_3, '_4, '_5, D>}]
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 293:16-297:17 -/
+@[reducible]
+def
+  controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError
+  {D : Type} (RecordCodecInst :
+  controller.lifecycle_inbox.recording.RecordCodec D) :
+  core.ops.function.FnOnce
+  (controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1
+  D) Unit (core.result.Result Unit JournalError) := {
+  call_once :=
+    controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once
+    RecordCodecInst
+}
+
+/-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{impl core::ops::function::FnOnce<(), core::result::Result<(), sandproof_controller_service::JournalError>> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, D>}::call_once]:
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 292:16-292:90 -/
+def
+  controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once
+  {D : Type} (RecordCodecInst :
+  controller.lifecycle_inbox.recording.RecordCodec D)
+  (c :
+  controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure
+  D) (_ : Unit) :
+  Result (core.result.Result Unit JournalError)
+  := do
+  let (wt, ob, ii) := c
+  controller.branching.check_parent_unload wt ob ii
+
+/-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{impl core::ops::function::FnOnce<(), core::result::Result<(), sandproof_controller_service::JournalError>> for sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit::{closure}<'_0, '_1, '_2, '_3, '_4, '_5, D>}]
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 292:16-292:90 -/
+@[reducible]
+def
+  controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError
+  {D : Type} (RecordCodecInst :
+  controller.lifecycle_inbox.recording.RecordCodec D) :
+  core.ops.function.FnOnce
+  (controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure
+  D) Unit (core.result.Result Unit JournalError) := {
+  call_once :=
+    controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError.call_once
+    RecordCodecInst
+}
+
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}::check_before_commit]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 281:4-293:5 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 284:4-301:5 -/
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordTransaction.check_before_commit
   {D : Type} (RecordCodecInst :
@@ -462,11 +539,16 @@ def
   | none => ok (core.result.Result.Ok (), self)
   | some p =>
     let (binding, source) := p
-    let r ← controller.branching.check_parent_unload self.tx binding source
+    let r ←
+      controller.lifecycle_inbox.recording.unload_guards.branch_then_material
+        (controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError
+        RecordCodecInst)
+        (controller.lifecycle_inbox.recording.RecordTransactionStandardRecord.check_before_commit.closure_1.Insts.CoreOpsFunctionFnOnceTupleResultTupleJournalError
+        RecordCodecInst) (self.tx, binding, source) (self.tx, binding, source)
     ok (r, self)
 
 /-- Trait implementation: [sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord<'_0, '_1, D>}]
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 280:0-298:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 283:0-306:1 -/
 @[reducible]
 def
   controller.lifecycle_inbox.recording.StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordTransaction
@@ -486,7 +568,7 @@ def
 }
 
 /-- [sandproof_controller_service::controller::lifecycle_inbox::recording::proof_record_actual_parent]:
-    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 313:0-332:1 -/
+    Source: 'controller-service/src/controller/lifecycle_inbox/recording.rs', lines 321:0-340:1 -/
 def controller.lifecycle_inbox.recording.proof_record_actual_parent
   {R : Type} {T : Type} {N : Type} {U : Type} {B : Type} {D : Type} {C : Type}
   (native_retirementRetirementEncodingInst :

@@ -10,6 +10,8 @@
 mod artifact_client;
 pub mod cache;
 pub mod checkpoint_preparation;
+pub mod checkpoint_restore;
+pub mod checkpoint_retirement;
 mod client;
 pub mod diagnostic;
 pub mod lifecycle;

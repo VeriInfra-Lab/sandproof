@@ -294,9 +294,8 @@ fn actual_private_settlement_precedes_close_and_only_exact_confirmed_retirement_
         retired_through: close.terminal.request.retention.window,
         terminal: close.terminal.clone(),
     };
-    // Current apply_close_ack first reaffirms the original envelope; lose
-    // the subsequent close CAS reply, not that preceding fresh-view reply.
-    proxy.lose_after(1);
+    // Reaffirm the Save pin view and original envelope before losing the close CAS reply.
+    proxy.lose_after(2);
     assert_eq!(
         business.apply_close_ack(&acknowledgement, 200),
         Err(PortError::OutcomeUnknown)

@@ -11,7 +11,7 @@
     "Option/Result/ControlFlow/tuple": "plain payloads or transaction/callback disposal under the stated A4/B2/B4 frame; original pure backend erasure remains explicit"
   },
   "core": {
-    "llbc_digest": "d2e4b238758b9ff6de95cdb8730c649484eab4e500f19f286508a8372fc6607f",
+    "llbc_digest": "a709d109bdcf7b4eac573cc7aae45355f2972a378ac2b72b4ef3e7da5c77bf44",
     "charon_options": {
       "ullbc": false,
       "precise_drops": false,
@@ -3227,7 +3227,7 @@
     }
   },
   "wrapper": {
-    "llbc_digest": "4cc78e363f9fc79ccf6cc1584b7005be9621a81f25c282fd0086fa48e492bfc8",
+    "llbc_digest": "34f467662fabab583dc1f180ec1578ae5078088db274abdf88810915f2d2a0c7",
     "charon_options": {
       "ullbc": false,
       "precise_drops": false,

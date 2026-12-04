@@ -1033,6 +1033,7 @@ dependencies = [
  "sandproof-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tower",
@@ -1158,9 +1159,11 @@ dependencies = [
  "sandproof-controller-service",
  "sandproof-data-transport",
  "sandproof-internal",
+ "sandproof-node",
  "sandproof-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
 ]
@@ -1215,6 +1218,7 @@ name = "sandproof-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "http-body-util",
  "hyper",
  "rcgen",

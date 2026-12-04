@@ -1,13 +1,18 @@
+mod restore_detail;
+
 use super::RegisteredHost;
+use sandproof_controller_service::application::branching::historical::{
+    HistoricalPrepareResult, historical_guest_reply_digest,
+};
 use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial, JournalError,
     application::{
         ApplicationError, CheckpointPreparation, CheckpointPreparationAction,
-        CheckpointPreparationIo, CheckpointPreparationStatus,
+        CheckpointPreparationDomain, CheckpointPreparationIo, CheckpointPreparationStatus,
     },
 };
 use sandproof_host_service::checkpoint_material::{
-    import_guest_request, verify_guest_import, write_guest_import,
+    CheckpointPreparationJob, import_guest_request, verify_guest_import, write_guest_import,
 };
 use sandproof_internal::{
     ReceiveError,
@@ -21,9 +26,12 @@ use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, ContentDigest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::ops::ControlFlow;
 use std::{
+    io::Write,
     num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -33,6 +41,10 @@ impl RegisteredHost {
         call: PreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<PreparationReply, ReceiveError> {
+        // Dispatch and advancement belong to the original Restore/Fork domain routes.
+        if call.action != PreparationAction::Read {
+            return Err(ReceiveError::Unavailable);
+        }
         let config = self
             .checkpoint_preparation
             .as_ref()
@@ -54,6 +66,15 @@ impl RegisteredHost {
             })
             .collect::<Result<_, ReceiveError>>()?;
         let plan = CheckpointPreparation {
+            domain: match original.kind {
+                sandproof_internal::checkpoint_preparation::PreparationKind::Fork => {
+                    CheckpointPreparationDomain::Fork
+                }
+                sandproof_internal::checkpoint_preparation::PreparationKind::Restore => {
+                    CheckpointPreparationDomain::Restore
+                }
+            },
+            restore_branch: None,
             reader: CheckpointMaterialWork {
                 operation: original.operation.clone(),
                 node: original.carrier.node.clone(),
@@ -69,19 +90,13 @@ impl RegisteredHost {
             runtime_generation: original.runtime_generation,
             candidate_plans,
         };
-        let timeout = Duration::from_millis(config.stream_timeout_ms.get());
-        let action = match call.action {
-            PreparationAction::Prepare => CheckpointPreparationAction::Prepare,
-            PreparationAction::Observe => CheckpointPreparationAction::Observe,
-            PreparationAction::Read => CheckpointPreparationAction::Read,
-        };
         let result = self
             .checkpoint_preparation(
                 context,
                 config.root.clone(),
                 plan,
-                action,
-                move |driver, _, permission| run_candidates(driver, &plans, timeout, permission),
+                CheckpointPreparationAction::Read,
+                |_, _, _| Err(JournalError::Conflict),
             )
             .await
             .map_err(|error| match error {
@@ -95,11 +110,104 @@ impl RegisteredHost {
             CheckpointPreparationStatus::Absent => PreparationStatus::Absent,
             CheckpointPreparationStatus::Unknown(slots) => PreparationStatus::Unknown(slots),
             CheckpointPreparationStatus::Prepared(slots) => PreparationStatus::Prepared(slots),
+            CheckpointPreparationStatus::RestoreRefused(_) => return Err(ReceiveError::Conflict),
         };
         Ok(PreparationReply {
             original: call,
             result,
         })
+    }
+
+    pub(super) async fn historical_preparation_state(
+        &self,
+        context: &AuthenticatedCenterContext,
+        call: &sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
+        root: &std::path::Path,
+        binding: &sandproof_host_service::HistoricalPrepareBinding,
+    ) -> Result<(CheckpointPreparationStatus, Option<HistoricalPrepareResult>), ReceiveError> {
+        use sandproof_controller_service::application::branching::BranchControlAction;
+        use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+        let config = self
+            .checkpoint_preparation
+            .as_ref()
+            .filter(|configuration| configuration.root == root)
+            .ok_or(ReceiveError::Unavailable)?;
+        let guest_plans = binding
+            .guest_plans(call)
+            .map_err(|_| ReceiveError::Conflict)?;
+        let candidate_plans = guest_plans
+            .iter()
+            .map(|plan| {
+                let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
+                Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
+            })
+            .collect::<Result<_, ReceiveError>>()?;
+        let original = CheckpointPreparation {
+            domain: CheckpointPreparationDomain::Fork,
+            restore_branch: None,
+            reader: historical_fork_reader_work(&call.material)
+                .map_err(|_| ReceiveError::Conflict)?,
+            original_prepare: call.original_prepare,
+            runtime_id: binding.runtime.clone(),
+            runtime_generation: binding.runtime_generation,
+            candidate_plans,
+        };
+        let action = match (&call.branches.action, call.selected.is_empty()) {
+            (BranchControlAction::Start {}, true) => CheckpointPreparationAction::Prepare,
+            (BranchControlAction::Observe {}, true) => CheckpointPreparationAction::Observe,
+            (BranchControlAction::Start {}, false) => CheckpointPreparationAction::Read,
+            _ => return Err(ReceiveError::Conflict),
+        };
+        let timeout = Duration::from_millis(config.stream_timeout_ms.get());
+        let claim = call.material.clone();
+        let diagnostics = self
+            .checkpoint_save
+            .as_ref()
+            .filter(|save| {
+                permits_historical_restore_detail(
+                    save.revision.as_str(),
+                    call.material.template_revision.as_str(),
+                    call.material.scope.as_str(),
+                    save.root == root
+                        && save.scope == call.material.scope
+                        && binding.descriptor == save.isolated_validation.descriptor_digest,
+                )
+            })
+            .and_then(|_| root.parent())
+            .map(|parent| parent.join("fork-restore-raw"));
+        let failure = Arc::new(Mutex::new(None));
+        let recorded_failure = Arc::clone(&failure);
+        let status = self
+            .checkpoint_preparation(
+                context.clone(),
+                root.to_owned(),
+                original,
+                action,
+                move |driver, _, permission| {
+                    run_historical_candidates(
+                        driver,
+                        &guest_plans,
+                        timeout,
+                        permission,
+                        (&claim, &recorded_failure),
+                        diagnostics.as_deref(),
+                    )
+                    .map(ControlFlow::Continue)
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                ApplicationError::Conflict
+                | ApplicationError::Invalid
+                | ApplicationError::NotFound => ReceiveError::Conflict,
+                ApplicationError::QuotaExceeded => ReceiveError::Capacity,
+                _ => ReceiveError::Unavailable,
+            })?;
+        let failure = failure
+            .lock()
+            .map_err(|_| ReceiveError::Unavailable)?
+            .take();
+        Ok((status, failure))
     }
 
     // Restore and fork orchestration can call the same host authority after
@@ -114,21 +222,31 @@ impl RegisteredHost {
             &NativeBranchControl,
             u64,
             CheckpointPreparationIo<'_>,
-        ) -> Result<Vec<Option<ContentDigest>>, JournalError>
-        + Send
+        ) -> Result<
+            ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>,
+            JournalError,
+        > + Send
         + 'static,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
         if plan.reader.node != self.node {
             return Err(ApplicationError::Conflict);
         }
         let runtime = plan.runtime_id.clone();
+        let readers = self
+            .checkpoint_preparation
+            .as_ref()
+            .map(|config| config.readers.clone())
+            .unwrap_or_default();
         self.facade
             .lifecycle()
             .drive_checkpoint_preparation(
-                context,
-                root,
-                plan,
-                action,
+                CheckpointPreparationJob {
+                    context,
+                    root,
+                    original: plan,
+                    action,
+                    reader_profiles: readers,
+                },
                 move |host: &NodeHost, carrier, source| {
                     let driver = host.checkpoint_candidate_control(carrier, source)?;
                     if driver.runtime_id() != runtime.as_str() {
@@ -142,40 +260,184 @@ impl RegisteredHost {
     }
 }
 
-fn run_candidates(
+fn permits_historical_restore_detail(
+    registered_revision: &str,
+    claim_revision: &str,
+    claim_scope: &str,
+    exact_reader: bool,
+) -> bool {
+    if !exact_reader || claim_revision != registered_revision {
+        return false;
+    }
+    match registered_revision {
+        "workcheckpoint-memcg-restore-detail-v1" | "workcheckpoint-memcg-work-mode-v1" => {
+            matches!(
+                claim_scope,
+                "workspace" | "training-workspace" | "training-workspace-v1"
+            )
+        }
+        "wholecheckpoint-stable-memcg-capture-diag-v5"
+        | "wholecheckpoint-stable-memcg-capture-diag-v6"
+        | "wholecheckpoint-stable-memcg-b-only-v7" => {
+            claim_scope == sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+        }
+        _ => false,
+    }
+}
+
+fn run_historical_candidates(
     guest: &NativeBranchControl,
     plans: &[Value],
     timeout: Duration,
     permission: CheckpointPreparationIo<'_>,
+    (claim, failure): (
+        &sandproof_protocol::checkpoint::host::ForkReadIntent,
+        &Mutex<Option<HistoricalPrepareResult>>,
+    ),
+    diagnostics: Option<&Path>,
 ) -> Result<Vec<Option<ContentDigest>>, JournalError> {
+    let (mut source, permit) = match permission {
+        CheckpointPreparationIo::Prepare(materials, permit) => (
+            Some(
+                sandproof_host_service::checkpoint_material::checked_fork_material(
+                    materials, claim,
+                )?,
+            ),
+            permit,
+        ),
+        CheckpointPreparationIo::Observe(_, permit) => (None, permit),
+    };
     let deadline = Instant::now() + timeout;
-    match permission {
-        CheckpointPreparationIo::Prepare(materials) => {
-            let [source] = materials else {
-                return Err(JournalError::UnsupportedInput);
-            };
-            Ok(plans
-                .iter()
-                .map(|plan| {
-                    remaining(deadline)
-                        .and_then(|timeout| import(guest, source, plan, timeout))
-                        .and_then(|()| {
-                            candidate_result(guest, plan, "checkpoint_prepare", deadline)
-                        })
-                        .ok()
-                        .flatten()
-                })
-                .collect())
+    let mut evidence = vec![None; plans.len()];
+    for (ordinal, plan) in plans.iter().enumerate() {
+        let imported = if let Some(material) = source.as_deref_mut() {
+            remaining(deadline)
+                .and_then(|time| import(guest, material, plan, time))
+                .is_ok()
+        } else {
+            observe_import(guest, plan, deadline).is_ok()
+        };
+        let plan_hash = Sha256::digest(serde_json::to_vec(plan)?);
+        let hash = ContentDigest::from_sha256(plan_hash.into());
+        let command = if imported && permit(ordinal, &hash)? {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "checkpoint_fork_prepare plan={plan_hash:x} ordinal={ordinal} state=dispatch_permitted"
+            );
+            "checkpoint_prepare"
+        } else {
+            "checkpoint_observe"
+        };
+        match candidate_observation(guest, plan, command, deadline) {
+            Ok(CandidateObservation::Prepared(digest)) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "checkpoint_fork_prepare plan={plan_hash:x} ordinal={ordinal} state=observed_prepared command={command}"
+                );
+                evidence[ordinal] = Some(digest);
+            }
+            Ok(CandidateObservation::Unavailable(receipt)) => {
+                let reason = remaining(deadline).ok().and_then(|timeout| {
+                    observe_prepare_failure(guest, plan, timeout.min(Duration::from_secs(1)))
+                });
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "checkpoint_fork_prepare plan={plan_hash:x} ordinal={ordinal} state=observed_unavailable command={command} stage={:?} errno={:?} exit_status={:?}",
+                    reason.as_ref().map(|reason| &reason.stage),
+                    reason.as_ref().and_then(|reason| reason.errno),
+                    reason.as_ref().and_then(|reason| reason.exit_status),
+                );
+                if let Some(directory) = diagnostics {
+                    restore_detail::record_restore_detail(
+                        guest, plan, hash, ordinal, deadline, directory,
+                    );
+                }
+                *failure.lock().map_err(|_| JournalError::UnresolvedAction)? =
+                    Some(HistoricalPrepareResult::Unavailable { ordinal, receipt });
+                break;
+            }
+            Ok(CandidateObservation::Unknown) | Err(_) if command == "checkpoint_prepare" => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "checkpoint_fork_prepare plan={plan_hash:x} ordinal={ordinal} state=dispatch_unconfirmed"
+                );
+            }
+            Ok(CandidateObservation::Unknown) | Err(_) => {}
         }
-        CheckpointPreparationIo::Observe(_) => Ok(plans
-            .iter()
-            .map(|plan| {
-                candidate_result(guest, plan, "checkpoint_observe", deadline)
-                    .ok()
-                    .flatten()
-            })
-            .collect()),
     }
+    Ok(evidence)
+}
+
+fn observe_prepare_failure(
+    guest: &NativeBranchControl,
+    plan: &Value,
+    timeout: Duration,
+) -> Option<GuestPrepareFailure> {
+    let request = serde_json::to_vec(&json!({
+        "version": 1, "operation": "checkpoint_observe_fork_prepare_failure", "plan": plan,
+    }))
+    .ok()?;
+    let reply = guest.exchange_checkpoint(&request, timeout).ok()?;
+    verified_prepare_failure(&reply, plan)
+}
+
+fn verified_prepare_failure(reply: &[u8], plan: &Value) -> Option<GuestPrepareFailure> {
+    let reply: GuestPrepareFailureReply = serde_json::from_slice(reply).ok()?;
+    let failure = reply.failure?;
+    (reply.version == 1
+        && reply.plan == *plan
+        && failure
+            .errno
+            .is_none_or(|errno| (1..=4095).contains(&errno))
+        && failure
+            .exit_status
+            .is_none_or(|status| (-255..=255).contains(&status)))
+    .then_some(failure)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestPrepareFailureReply {
+    version: u16,
+    plan: Value,
+    failure: Option<GuestPrepareFailure>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestPrepareFailure {
+    stage: PrepareFailureStage,
+    errno: Option<u16>,
+    exit_status: Option<i16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PrepareFailureStage {
+    ImportCapability,
+    ImportMaterial,
+    PrepareCapability,
+    PrepareImportRead,
+    PrepareMaterialMount,
+    PrepareCandidateScope,
+    PrepareCriuRestore,
+    PrepareCandidateObserve,
+    PrepareReceiptStore,
+    PrepareExecution,
+}
+
+fn observe_import(
+    guest: &NativeBranchControl,
+    plan: &Value,
+    deadline: Instant,
+) -> Result<(), JournalError> {
+    let request = serde_json::to_vec(&json!({
+        "version":1, "operation":"checkpoint_material_observe", "plan":plan
+    }))?;
+    let reply = guest
+        .exchange_checkpoint(&request, remaining(deadline)?.min(Duration::from_secs(8)))
+        .map_err(|_| JournalError::UnresolvedAction)?;
+    verify_guest_import(&reply, plan)
 }
 
 fn import(
@@ -199,18 +461,24 @@ fn remaining(deadline: Instant) -> Result<Duration, JournalError> {
         .ok_or(JournalError::UnresolvedAction)
 }
 
-fn candidate_result(
+fn candidate_observation(
     guest: &NativeBranchControl,
     plan: &Value,
     command: &'static str,
     deadline: Instant,
-) -> Result<Option<ContentDigest>, JournalError> {
+) -> Result<CandidateObservation, JournalError> {
     let request = serde_json::to_vec(&json!({"version":1, "operation":command, "plan":plan}))?;
     let timeout = remaining(deadline)?.min(Duration::from_secs(8));
     let reply = guest
         .exchange_checkpoint(&request, timeout)
         .map_err(|_| JournalError::UnresolvedAction)?;
-    verify_candidate_result(&reply, plan)
+    verify_candidate_observation(&reply, plan)
+}
+
+enum CandidateObservation {
+    Prepared(ContentDigest),
+    Unavailable(ContentDigest),
+    Unknown,
 }
 
 #[derive(Deserialize)]
@@ -260,10 +528,10 @@ struct PreparedReceipt {
     material_occupancy: Vec<Value>,
 }
 
-fn verify_candidate_result(
+fn verify_candidate_observation(
     reply: &[u8],
     plan: &Value,
-) -> Result<Option<ContentDigest>, JournalError> {
+) -> Result<CandidateObservation, JournalError> {
     let reply: GuestReply = serde_json::from_slice(reply)?;
     if reply.version != 1 || reply.plan != *plan {
         return Err(JournalError::InvalidHostEvidence);
@@ -271,7 +539,12 @@ fn verify_candidate_result(
     match (reply.status, reply.receipt) {
         (GuestStatus::Prepared, Some(receipt)) => {
             let fact: PreparedReceipt = serde_json::from_value(receipt.clone())?;
-            if fact.workspace != "/work"
+            let workspace = match plan["scope"].as_str() {
+                Some(sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE) => "/",
+                Some("workspace" | "training-workspace" | "training-workspace-v1") => "/work",
+                _ => return Err(JournalError::InvalidHostEvidence),
+            };
+            if fact.workspace != workspace
                 || plan["material_sha256"].as_str() != Some(fact.material_sha256.as_str())
                 || fact.process.pid == fact.keeper.pid
                 || fact.process.pid_namespace != fact.keeper.pid_namespace
@@ -281,9 +554,16 @@ fn verify_candidate_result(
             }
             // This is the same complete, canonical guest reply fingerprint
             // used by the historical fork dispatcher.
-            Ok(Some(prepared_guest_reply_digest(plan, &receipt)?))
+            Ok(CandidateObservation::Prepared(prepared_guest_reply_digest(
+                plan, &receipt,
+            )?))
         }
-        (GuestStatus::Unknown | GuestStatus::Unavailable, None) => Ok(None),
+        (GuestStatus::Unknown, None) => Ok(CandidateObservation::Unknown),
+        (GuestStatus::Unavailable, None) => Ok(CandidateObservation::Unavailable(
+            historical_guest_reply_digest(&serde_json::to_vec(
+                &json!({"version":1, "plan":plan, "status":"unavailable"}),
+            )?),
+        )),
         _ => Err(JournalError::InvalidHostEvidence),
     }
 }
@@ -293,8 +573,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fork_restore_diagnostics_require_the_exact_whole_root_reader() {
+        let v5 = "wholecheckpoint-stable-memcg-capture-diag-v5";
+        let v6 = "wholecheckpoint-stable-memcg-capture-diag-v6";
+        let v7 = "wholecheckpoint-stable-memcg-b-only-v7";
+        let v4 = "wholecheckpoint-stable-memcg-capture-diag-v4";
+        let scope = sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
+        assert!(permits_historical_restore_detail(v5, v5, scope, true));
+        assert!(permits_historical_restore_detail(v6, v6, scope, true));
+        assert!(permits_historical_restore_detail(v7, v7, scope, true));
+        assert!(!permits_historical_restore_detail(v6, v7, scope, true));
+        assert!(!permits_historical_restore_detail(v7, v6, scope, true));
+        assert!(!permits_historical_restore_detail(v7, v7, scope, false));
+        assert!(!permits_historical_restore_detail(v6, v5, scope, true));
+        assert!(!permits_historical_restore_detail(v5, v6, scope, true));
+        assert!(!permits_historical_restore_detail(v6, v6, scope, false));
+        assert!(!permits_historical_restore_detail(v5, v4, scope, true));
+        assert!(!permits_historical_restore_detail(v4, v5, scope, true));
+        assert!(!permits_historical_restore_detail(
+            v5,
+            v5,
+            "training-workspace",
+            true
+        ));
+        assert!(!permits_historical_restore_detail(v5, v5, scope, false));
+        assert!(!permits_historical_restore_detail(
+            "ordinary", v5, scope, true
+        ));
+    }
+
+    #[test]
+    fn fork_restore_diagnostics_require_the_exact_legacy_reader() {
+        let detail = "workcheckpoint-memcg-restore-detail-v1";
+        let work_mode = "workcheckpoint-memcg-work-mode-v1";
+        for (revision, other_revision) in [(detail, work_mode), (work_mode, detail)] {
+            for scope in ["workspace", "training-workspace", "training-workspace-v1"] {
+                assert!(permits_historical_restore_detail(
+                    revision, revision, scope, true
+                ));
+                assert!(!permits_historical_restore_detail(
+                    revision, revision, scope, false
+                ));
+                assert!(!permits_historical_restore_detail(
+                    revision,
+                    other_revision,
+                    scope,
+                    true
+                ));
+            }
+            assert!(!permits_historical_restore_detail(
+                revision,
+                revision,
+                sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn fork_prepare_failure_observation_is_exact_and_bounded() {
+        let plan = json!({"kind": "prepare", "operation_id": "original"});
+        let mut reply = json!({
+            "version": 1, "plan": plan,
+            "failure": {"stage": "prepare_criu_restore", "errno": null, "exit_status": 1},
+        });
+        let read = |response: &Value| {
+            verified_prepare_failure(&serde_json::to_vec(response).unwrap(), &plan)
+        };
+        let failure = read(&reply).unwrap();
+        assert!(matches!(
+            failure.stage,
+            PrepareFailureStage::PrepareCriuRestore
+        ));
+        assert_eq!(failure.exit_status, Some(1));
+
+        reply["failure"]["exit_status"] = json!(256);
+        assert!(read(&reply).is_none());
+        reply["failure"]["exit_status"] = json!(1);
+        reply["failure"]["message"] = json!("private error text");
+        assert!(read(&reply).is_none());
+        reply["failure"].as_object_mut().unwrap().remove("message");
+        reply["plan"]["operation_id"] = json!("other");
+        assert!(read(&reply).is_none());
+    }
+
+    #[test]
     fn prepared_fact_requires_the_complete_guest_plan_and_process_identity() {
-        let plan = json!({"kind":"prepare", "operation_id":"original", "material_sha256":"digest"});
+        let plan = json!({"kind":"prepare", "operation_id":"original", "material_sha256":"digest", "scope":"training-workspace"});
         let mut reply = json!({
             "version":1,"plan":plan,"status":"prepared",
             "receipt":{
@@ -305,11 +670,34 @@ mod tests {
                 "material_occupancy":[{"mount_id":20}]
             }
         });
-        let check =
-            |reply: &Value| verify_candidate_result(&serde_json::to_vec(reply).unwrap(), &plan);
+        let inspect = |reply: &Value| {
+            verify_candidate_observation(&serde_json::to_vec(reply).unwrap(), &plan)
+        };
+        let check = |reply: &Value| {
+            inspect(reply).map(|value| match value {
+                CandidateObservation::Prepared(digest) => Some(digest),
+                _ => None,
+            })
+        };
         let full_reply = serde_json::to_vec(&reply).unwrap();
         let expected = ContentDigest::from_sha256(Sha256::digest(full_reply).into());
         assert_eq!(check(&reply).unwrap(), Some(expected));
+        let mut whole = plan.clone();
+        whole["scope"] = json!(sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE);
+        let mut whole_reply = reply.clone();
+        whole_reply["plan"] = whole.clone();
+        let check_whole = |reply: &Value, plan: &Value| {
+            verify_candidate_observation(&serde_json::to_vec(reply).unwrap(), plan)
+        };
+        assert!(check_whole(&whole_reply, &whole).is_err());
+        whole_reply["receipt"]["workspace"] = json!("/");
+        assert!(matches!(
+            check_whole(&whole_reply, &whole),
+            Ok(CandidateObservation::Prepared(_))
+        ));
+        whole["scope"] = json!("whole-root-v1");
+        whole_reply["plan"] = whole.clone();
+        assert!(check_whole(&whole_reply, &whole).is_err());
         reply["receipt"]["process"]["start_ticks"] = json!(0);
         assert!(check(&reply).is_err());
         reply["receipt"]["process"]["start_ticks"] = json!(1200);
@@ -319,6 +707,14 @@ mod tests {
         reply["plan"]["operation_id"] = json!("other");
         assert!(check(&reply).is_err());
         let unknown = json!({"version":1,"plan":plan,"status":"unknown"});
-        assert_eq!(check(&unknown).unwrap(), None);
+        assert!(matches!(
+            inspect(&unknown).unwrap(),
+            CandidateObservation::Unknown
+        ));
+        let refused = json!({"version":1,"plan":plan,"status":"unavailable"});
+        assert!(matches!(
+            inspect(&refused).unwrap(),
+            CandidateObservation::Unavailable(_)
+        ));
     }
 }

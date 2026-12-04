@@ -65,6 +65,7 @@ mod source_process;
 mod terminated_capture;
 use decisions::fence_can_advance;
 pub use execution::ExecutionReport;
+pub(crate) use execution::emit_work_fault;
 pub use readonly::LinuxObservation;
 #[path = "host_lease.rs"]
 mod host_lease;
@@ -91,12 +92,18 @@ pub struct HotFanoutTemplate {
     pub descriptor_digest: [u8; 32],
     pub checkpoint_id: String,
     pub max_branches: u8,
+    /// Require the host-only initial checkpoint runtime binding at cold boot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_bootstrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_scope: Option<sandproof_protocol::ResourceId>,
 }
 
 impl HotFanoutTemplate {
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.descriptor_digest != [0; 32]
+            && self.checkpoint_bootstrap == self.checkpoint_scope.is_some()
             && (1..=MAX_HOT_FANOUT_BRANCHES).contains(&u16::from(self.max_branches))
             && (1..=64).contains(&self.checkpoint_id.len())
             && self.checkpoint_id.as_bytes()[0].is_ascii_alphanumeric()
@@ -129,6 +136,9 @@ pub struct NodeConfig {
     /// Operator approval of one local immutable template descriptor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_fanout_template: Option<HotFanoutTemplate>,
+    /// Independently sealed historical carriers using the same host budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_hot_fanout_templates: Vec<HotFanoutTemplate>,
     /// Opt in to dirty tracking for new snapshot restores. Cold boots and
     /// restores without this setting continue to use Full.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -142,6 +152,23 @@ impl NodeConfig {
             .hot_fanout_template
             .as_ref()
             .is_some_and(|pin| !pin.is_valid())
+            || self.retained_hot_fanout_templates.len() > 31
+            || (!self.retained_hot_fanout_templates.is_empty()
+                && self.hot_fanout_template.as_ref().is_none_or(|primary| {
+                    !primary.checkpoint_bootstrap
+                        || self.retained_hot_fanout_templates.iter().enumerate().any(
+                            |(index, pin)| {
+                                !pin.is_valid()
+                                    || !pin.checkpoint_bootstrap
+                                    || pin.checkpoint_id != primary.checkpoint_id
+                                    || pin.max_branches != primary.max_branches
+                                    || pin.descriptor_digest == primary.descriptor_digest
+                                    || self.retained_hot_fanout_templates[..index].iter().any(
+                                        |other| other.descriptor_digest == pin.descriptor_digest,
+                                    )
+                            },
+                        )
+                }))
         {
             return Err("invalid protected hot fan-out template pin".into());
         }
@@ -202,6 +229,8 @@ struct GuestSecret {
     template: Option<TemplateBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hot_fanout: Option<HotFanoutTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace: Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

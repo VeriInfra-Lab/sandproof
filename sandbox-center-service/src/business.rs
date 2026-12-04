@@ -9,6 +9,7 @@
 mod authority;
 mod evidence_port;
 mod metadata;
+pub(crate) use metadata::validate_static_catalog;
 mod ports;
 mod private_builds;
 mod publication;
@@ -16,7 +17,7 @@ mod query;
 mod templates;
 mod workflow;
 
-pub use authority::SharedBusinessAuthority;
+pub use authority::{HistoricalForkObservation, HistoricalForkProvision, SharedBusinessAuthority};
 pub use metadata::{MetadataBudget, RegistryMetadata, TemplateRegistration};
 pub use ports::{CandidatePort, PreparationError, ProtectedCandidate, ValidationEvidencePort};
 pub use private_builds::{BuildParameters, GlobalBuildAnchor, PrivateBuildConfig};

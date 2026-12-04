@@ -554,8 +554,8 @@ impl ControllerJournal {
                 return Err(AdmissionError::QuotaExceeded);
             }
             // A binary without this feature must not reinterpret these as global base.
-            // Template IDs are immutable after their first accepted use, even
-            // across catalog replacement. Aliases may point at another ID.
+            // Keep the original binding as the immutable local ID anchor.
+            // Authenticated lifecycle Create can also pin an approved revision.
             tx.execute("CREATE TABLE IF NOT EXISTS admitted_templates (template_id TEXT PRIMARY KEY, binding_json BLOB NOT NULL)", [])?;
             // Distributed admission keeps GLOBAL cache authorization immutable
             // across native tenant retirement. Native options remain the exact
@@ -595,10 +595,62 @@ impl ControllerJournal {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if previous.as_ref().is_some_and(|stored| *stored != binding) {
-                return Err(AdmissionError::InvalidCreateOptions);
+            match previous {
+                None => {
+                    tx.execute(
+                        "INSERT INTO admitted_templates (template_id, binding_json) VALUES (?1, ?2)",
+                        params![template.template_id, binding],
+                    )?;
+                }
+                Some(stored) if stored == binding => {}
+                Some(stored) => {
+                    if !matches!(
+                        internal,
+                        Some(super::internal_inbox::AdmissionAttachment::Lifecycle(_))
+                    ) {
+                        return Err(AdmissionError::InvalidCreateOptions);
+                    }
+                    let original: crate::templates::TemplateBinding =
+                        serde_json::from_slice(&stored)
+                            .map_err(|_| AdmissionError::InvalidCreateOptions)?;
+                    if !original.is_valid()
+                        || original.template_id != immutable.template_id
+                        || original.owner != immutable.owner
+                        || original.revision == immutable.revision
+                    {
+                        return Err(AdmissionError::InvalidCreateOptions);
+                    }
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS admitted_lifecycle_template_revisions (
+                            template_id TEXT NOT NULL,
+                            revision TEXT NOT NULL,
+                            binding_json BLOB NOT NULL,
+                            PRIMARY KEY (template_id, revision)
+                        )",
+                    )?;
+                    let accepted: Option<Vec<u8>> = tx
+                        .query_row(
+                            "SELECT binding_json FROM admitted_lifecycle_template_revisions
+                             WHERE template_id=?1 AND revision=?2",
+                            params![immutable.template_id, immutable.revision],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match accepted {
+                        Some(stored) if stored != binding => {
+                            return Err(AdmissionError::InvalidCreateOptions);
+                        }
+                        Some(_) => {}
+                        None => {
+                            tx.execute(
+                                "INSERT INTO admitted_lifecycle_template_revisions
+                                 (template_id, revision, binding_json) VALUES (?1, ?2, ?3)",
+                                params![immutable.template_id, immutable.revision, binding],
+                            )?;
+                        }
+                    }
+                }
             }
-            tx.execute("INSERT OR IGNORE INTO admitted_templates (template_id, binding_json) VALUES (?1, ?2)", params![template.template_id, binding])?;
             // Older binaries must refuse journals containing startup defaults;
             // Admitting another base template must never lower this guard.
             tx.execute(

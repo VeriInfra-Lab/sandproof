@@ -7,10 +7,10 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -49,6 +49,8 @@ pub use snapshot_restore::{
 #[path = "snapshot_layout.rs"]
 mod snapshot_layout;
 pub use snapshot_layout::{FullMaterialRetirement, SnapshotLayout};
+#[path = "checkpoint_socket.rs"]
+mod checkpoint_socket;
 #[path = "staging.rs"]
 mod staging;
 #[path = "uid_retirement.rs"]
@@ -183,11 +185,42 @@ pub enum ConsolePolicy {
     Discard,
 }
 
+/// Kernel admitted for the protected workcheckpoint legacy MMIO boot mode.
+pub const WORKCHECKPOINT_LEGACY_KERNEL_SHA256: &str =
+    "0ba5e9ee744bcb2bac3391e967cf36cfeb10fd3add067055321cb136cd5004c0";
+pub const WORKCHECKPOINT_LEGACY_KERNEL_BYTES: u64 = 45_348_080;
+
+/// Additional kernels for exact protected workcheckpoint revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkcheckpointKernel {
+    MemcgStableV1,
+}
+
+impl WorkcheckpointKernel {
+    /// SHA-256 and length of the exact admitted ELF.
+    #[must_use]
+    pub const fn identity(self) -> (&'static str, u64) {
+        match self {
+            Self::MemcgStableV1 => (
+                "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e",
+                45_435_440,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// Stable logical guest identity, preserved across physical VM incarnations.
     pub guest_instance_id: String,
+    /// Protected launch choice derived from the admitted workcheckpoint template.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workcheckpoint_legacy_mmio: bool,
+    /// Absent for the original workcheckpoint profile and for ordinary launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workcheckpoint_kernel: Option<WorkcheckpointKernel>,
     /// Explicit discard is required by the full bounded deployment policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_policy: Option<ConsolePolicy>,
@@ -213,6 +246,20 @@ pub struct RuntimeConfig {
     /// SHA-512 hex digest of the envd access token. Only used with a private
     /// namespace; the raw token must never enter Firecracker metadata.
     pub access_token_hash: Option<String>,
+}
+
+impl RuntimeConfig {
+    fn workcheckpoint_kernel_identity(&self) -> Option<(&'static str, u64)> {
+        self.workcheckpoint_legacy_mmio.then(|| {
+            self.workcheckpoint_kernel.map_or(
+                (
+                    WORKCHECKPOINT_LEGACY_KERNEL_SHA256,
+                    WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+                ),
+                WorkcheckpointKernel::identity,
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +384,11 @@ impl Runtime {
 
     fn validate_physical_values(config: &RuntimeConfig) -> Result<(), RuntimeError> {
         validate_id(&config.guest_instance_id)?;
+        if config.workcheckpoint_kernel.is_some() && !config.workcheckpoint_legacy_mmio {
+            return Err(RuntimeError::InvalidConfiguration(
+                "workcheckpoint kernel profile requires protected legacy MMIO",
+            ));
+        }
         if config
             .host_slot
             .as_ref()
@@ -424,6 +476,11 @@ impl Runtime {
         id: &str,
         verify_template: impl FnOnce(&File) -> Result<(), RuntimeError>,
     ) -> Result<Observation, RuntimeError> {
+        if self.config.workcheckpoint_legacy_mmio {
+            return Err(RuntimeError::InvalidConfiguration(
+                "workcheckpoint requires the protected hot fan-out launch",
+            ));
+        }
         self.launch_profiled(
             id,
             verify_template,
@@ -649,7 +706,7 @@ impl Runtime {
             ));
         }
         plan.configure(|path, body| self.put(id, path, body))?;
-        if plan.uses_hot_fanout() {
+        if plan.has_checkpoint_device() {
             plan.check_full_configuration(&self.api(id, "GET", "/vm/config", None)?, false)?;
         }
         self.configure_access_metadata(id)?;
@@ -676,12 +733,16 @@ impl Runtime {
 
     fn stage_cold_images(&self, id: &str, disk: &File) -> Result<(), RuntimeError> {
         let directory = self.launch_jail_root(id, 0)?;
-        copy_private_kernel(
+        let mut kernel = copy_private_kernel(
             &self.config.kernel,
             &self.root_path(id).join("vmlinux"),
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
+        if let Some((sha256, bytes)) = self.config.workcheckpoint_kernel_identity() {
+            verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
+            crate::snapshot_store::matches_entry(&directory, OsStr::new("vmlinux"), &kernel)?;
+        }
         clone_private_disk(
             disk,
             &directory,
@@ -1434,12 +1495,56 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "hot fan-out deadline overflow",
                 ))?;
-        let mut stream = self.connect_hot_fanout_before(id, expected, deadline)?;
-        Ok(crate::hot_fanout_wire::exchange(
-            &mut stream,
-            request,
-            deadline,
-        )?)
+        let (original, socket, mut stream) =
+            self.connect_hot_fanout_before(id, expected, deadline)?;
+        let reply = crate::hot_fanout_wire::exchange(&mut stream, request, deadline)?;
+        self.verify_original_source(&original, false)?;
+        socket.require_current()?;
+        Ok(reply)
+    }
+
+    /// Observe the existing checkpoint listener without dispatching branch work.
+    /// # Errors
+    /// Returns uncertainty if the shared slot gate, endpoint or bounded probe
+    /// cannot be verified on the supplied VMM identity.
+    pub fn observe_checkpoint_control(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        self.query_checkpoint_control(id, expected, br#"{"operation":"probe"}"#)
+    }
+
+    /// Read the current management listener under this runtime's shared gate.
+    /// # Errors
+    /// Gate contention, a changed VMM/socket or an unknown exchange refuses.
+    pub fn query_checkpoint_control(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        request: &[u8],
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let _gate = self
+            .config
+            .host_slot
+            .as_ref()
+            .map(|slot| slot.helper_gate.try_acquire_shared(Some(slot)))
+            .transpose()?;
+        self.exchange_hot_fanout_control(id, expected, request, Duration::from_secs(2))
+    }
+
+    /// Initialize a new management identity under the original exclusive gate.
+    /// The caller checks its durable Restore activation permit and exact work.
+    /// # Errors
+    /// An unknown exchange supplies no readiness evidence.
+    pub fn bind_checkpoint_control(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        request: &[u8],
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let _gate = self.acquire_helper_gate()?;
+        self.exchange_hot_fanout_control(id, expected, request, Duration::from_secs(2))
     }
 
     /// Connect to the protected control socket of this exact opted-in VMM.
@@ -1461,7 +1566,8 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "hot fan-out deadline overflow",
                 ))?;
-        self.connect_hot_fanout_before(id, expected, deadline)
+        let (_, _, stream) = self.connect_hot_fanout_before(id, expected, deadline)?;
+        Ok(stream)
     }
 
     /// Start a raw checkpoint exchange on the original verified VMM socket.
@@ -1483,7 +1589,7 @@ impl Runtime {
                 .ok_or(RuntimeError::InvalidConfiguration(
                     "hot fan-out deadline overflow",
                 ))?;
-        let stream = self.connect_hot_fanout_before(id, expected, deadline)?;
+        let (_, _, stream) = self.connect_hot_fanout_before(id, expected, deadline)?;
         Ok(crate::HotFanoutMaterialStream::start(
             stream, request, deadline,
         )?)
@@ -1494,7 +1600,14 @@ impl Runtime {
         id: &str,
         expected: &RuntimeProcessIdentity,
         deadline: Instant,
-    ) -> Result<UnixStream, RuntimeError> {
+    ) -> Result<
+        (
+            snapshot::OriginalVmSource,
+            checkpoint_socket::CheckpointSocket,
+            UnixStream,
+        ),
+        RuntimeError,
+    > {
         crate::hot_fanout_wire::time_left(deadline)?;
         let original = self.open_original_source(id, expected)?;
         let configuration = self.api_with_timeout(
@@ -1505,42 +1618,19 @@ impl Runtime {
             crate::hot_fanout_wire::time_left(deadline)?.min(Duration::from_secs(2)),
         )?;
         boot_plan::BootPlan::for_hot_fanout(&self.config)
-            .check_full_configuration(&configuration, false)?;
-        let path = self.root_path(id).join(HOT_FANOUT_VSOCK);
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.file_type().is_socket()
-            || metadata.uid() != self.config.vm_uid
-            || metadata.gid() != self.config.vm_gid
-        {
-            return Err(RuntimeError::IdentityMismatch(
-                "hot fan-out socket type or owner",
-            ));
-        }
-        let socket = rustix::net::socket_with(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
-            None,
-        )
-        .map_err(errno_to_io)?;
-        let address = rustix::net::SocketAddrUnix::new(path).map_err(errno_to_io)?;
-        rustix::net::connect(&socket, &address).map_err(errno_to_io)?;
-        let stream = UnixStream::from(socket);
-        stream.set_nonblocking(false)?;
-        let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(errno_to_io)?;
-        if u32::try_from(peer.pid.as_raw_nonzero().get()).ok() != Some(expected.pid)
-            || peer.uid.as_raw() != self.config.vm_uid
-            || peer.gid.as_raw() != self.config.vm_gid
-        {
-            return Err(RuntimeError::IdentityMismatch(
-                "hot fan-out socket peer differs from original VMM",
-            ));
-        }
+            .check_full_configuration(&configuration, self.tracked_restore(id)?.is_some())?;
+        let socket = checkpoint_socket::CheckpointSocket::observe(
+            self.root_path(id).join(HOT_FANOUT_VSOCK),
+            self.config.vm_uid,
+            self.config.vm_gid,
+        )?;
+        let stream = socket.connect(expected.pid)?;
         self.verify_original_source(&original, false)?;
+        socket.require_current()?;
         let remaining = crate::hot_fanout_wire::time_left(deadline)?;
         stream.set_read_timeout(Some(remaining))?;
         stream.set_write_timeout(Some(remaining))?;
-        Ok(stream)
+        Ok((original, socket, stream))
     }
 
     fn api_stream(&self, id: &str, timeout: Duration) -> Result<UnixStream, RuntimeError> {
@@ -1683,7 +1773,7 @@ fn copy_private_kernel(
     destination: &Path,
     user_id: u32,
     group_id: u32,
-) -> Result<(), RuntimeError> {
+) -> Result<File, RuntimeError> {
     let mut input = File::from(
         rustix::fs::open(
             source,
@@ -1702,6 +1792,7 @@ fn copy_private_kernel(
     // The cached template remains untouched. A fresh inode avoids following or
     // overwriting a same-name file/link left by interrupted preparation.
     let mut output = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -1734,6 +1825,42 @@ fn copy_private_kernel(
     File::open(destination.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
     // A failed stage remains under the original claim/cleanup responsibility;
     // it is not overwritten on retry or reported as a booted VM.
+    Ok(output)
+}
+
+fn verify_workcheckpoint_legacy_kernel(
+    file: &mut File,
+    sha256: &str,
+    bytes: u64,
+) -> Result<(), RuntimeError> {
+    use sha2::{Digest, Sha256};
+
+    let before = file.metadata()?;
+    if before.len() != bytes {
+        return Err(RuntimeError::IdentityMismatch(
+            "workcheckpoint kernel length",
+        ));
+    }
+    file.rewind()?;
+    let mut reader = file.take(bytes + 1);
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    if reader.limit() != 1
+        || format!("{:x}", hash.finalize()) != sha256
+        || FileStamp::from_metadata(&before)
+            != FileStamp::from_metadata(&reader.get_ref().metadata()?)
+    {
+        return Err(RuntimeError::IdentityMismatch(
+            "workcheckpoint kernel bytes",
+        ));
+    }
     Ok(())
 }
 
@@ -2013,6 +2140,8 @@ mod tests {
             .unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2066,6 +2195,8 @@ mod tests {
             .unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2143,6 +2274,8 @@ mod tests {
             .unwrap();
         let runtime = Runtime {
             config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
                 guest_instance_id: "guest-instance".into(),
                 console_policy: None,
                 host_slot: None,
@@ -2255,6 +2388,33 @@ mod tests {
             .unwrap();
         assert!(released.wait().unwrap().success());
         assert_eq!(fs::read(&marker).unwrap(), b"started");
+    }
+
+    #[test]
+    fn workcheckpoint_kernel_verification_rejects_wrong_copy_even_at_the_right_length() {
+        for (sha256, bytes) in [
+            (
+                WORKCHECKPOINT_LEGACY_KERNEL_SHA256,
+                WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+            ),
+            WorkcheckpointKernel::MemcgStableV1.identity(),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"wrong kernel").unwrap();
+            assert!(matches!(
+                verify_workcheckpoint_legacy_kernel(&mut file, sha256, bytes),
+                Err(RuntimeError::IdentityMismatch(
+                    "workcheckpoint kernel length"
+                ))
+            ));
+            file.set_len(bytes).unwrap();
+            assert!(matches!(
+                verify_workcheckpoint_legacy_kernel(&mut file, sha256, bytes),
+                Err(RuntimeError::IdentityMismatch(
+                    "workcheckpoint kernel bytes"
+                ))
+            ));
+        }
     }
 
     #[test]

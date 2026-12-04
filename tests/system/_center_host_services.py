@@ -99,7 +99,7 @@ def validate_redis_operation_timeout_ms(value):
 def render(native_pools, *, registered_catalogs, deployment, center_root, host_tls_roots, host_addresses,
            public_address, artifact_address, redis_address, password, key, retained_sessions,
            registry, versions, capture_settings, private_builds=None, private_build_boundary=None,extra_credentials=None,
-           redis_operation_timeout_ms=1000):
+           redis_operation_timeout_ms=1000, whole_root_matrix=False):
     """Render one explicit protected product configuration per role.
 
     This function neither computes Rust canonical descriptor digests nor models
@@ -208,7 +208,13 @@ def render(native_pools, *, registered_catalogs, deployment, center_root, host_t
             healthy_until_ms=0, free={name: 0 for name in limits}, templates=[],
             protocol_version=versions['internal_protocol'], retention_slots=max_records), address=address,
             server_name='host.test', peer_certificates_der=[str(center_root / ('tls/host-' + role + '.der'))]))
-    if len({entry['template_id'] for entry in registrations}) != len(registrations):
+    if whole_root_matrix:
+        from _retained_fork_acceptance import REVISIONS
+        if (len(native_pools) != 1 or [entry['revision'] for entry in registrations] != list(REVISIONS)
+                or [binding['owner'] for binding in catalog['templates']] != [1, 1]
+                or private_builds is not None or extra_credentials):
+            raise ValueError('matrix needs exactly two protected revisions of one isolated static template')
+    elif len({entry['template_id'] for entry in registrations}) != len(registrations):
         raise ValueError('static template identities collide across registered hosts')
     runtime = native_pools[0]
     transfers = runtime['data_transfer']['max_transfers']

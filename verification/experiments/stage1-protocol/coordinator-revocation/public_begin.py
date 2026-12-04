@@ -30,11 +30,12 @@ AUDITS = {'SandproofActualRecordRust.PublicBegin.'+n for n in (
     'begin_refusal', 'world_refusal', 'preparation_refusal', 'sqlite_refusal', 'allocator_refusal',
     'changed_version_refusal', 'started_reply', 'first_record_read_refusal')}
 AUDITS.update('SandproofActualRecordRust.PublicReplay.'+n for n in (
-    'hook_return', 'retained', 'conflict', 'mapped_unloads', 'changed_capture', 'journal_error', 'fresh_unload_gate_conflict'))
+    'hook_return', 'retained', 'conflict', 'mapped_unloads', 'changed_capture', 'journal_error', 'fresh_unload_gate_conflict',
+    'fresh_unload_material_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicLoaded.'+n for n in (
     'replay_return', 'retained', 'conflict', 'load_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicUnload.'+n for n in (
-    'append_current', 'record_after_save', 'commit_reply', 'fresh_unload', 'mapped_append_witness',
+    'original_unload_gates_pass', 'append_current', 'record_after_save', 'commit_reply', 'fresh_unload', 'mapped_append_witness',
     'commit_validation_error', 'fresh_sqlite_outcome', 'recorded_commit_dispatch', 'fresh_sqlite_dispatch',
     'save_encode_returned', 'save_encoding_refusals', 'fresh_save_refusal'))
 AUDITS.update('SandproofActualRecordRust.PublicUnloadRefusal.'+n for n in (

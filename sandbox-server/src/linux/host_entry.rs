@@ -204,6 +204,33 @@ fn application(
     Ok(Arc::new(application))
 }
 
+fn register_checkpoint_preparation(
+    config: &HostConfig,
+    application: &ControllerApplication<NodeHost>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(preparation) = &config.checkpoint_preparation {
+        private_root_path(&preparation.root)?;
+        application
+            .upgrade_checkpoint_preparations(&preparation.root)
+            .map_err(|_| "failed to upgrade the registered checkpoint material root")?;
+        let mut revisions = std::collections::HashSet::new();
+        if (!preparation.material_versions.is_empty() && preparation.readers.is_empty())
+            || preparation.readers.len() > 32
+            || preparation.readers.iter().any(|reader| {
+                *reader.runtime.as_bytes() == [0; 32] || !revisions.insert(&reader.revision)
+            })
+        {
+            return Err("invalid trusted checkpoint carrier reader registration".into());
+        }
+        for version in &preparation.material_versions {
+            application
+                .register_checkpoint_material_version(&preparation.root, version)
+                .map_err(|_| "failed to register a protected checkpoint material version")?;
+        }
+    }
+    Ok(())
+}
+
 fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     let config = read_configuration(path)?;
     let (contract, driver) = config.validate_static()?;
@@ -258,12 +285,18 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
             .configure_host_branching(limits)
             .map_err(|_| "failed to establish original host branching budget")?;
     }
-    if let Some(preparation) = &config.checkpoint_preparation {
-        private_root_path(&preparation.root)?;
+    if let Some(saved) = &config.checkpoint_save {
         application
-            .upgrade_checkpoint_preparations(&preparation.root)
-            .map_err(|_| "failed to upgrade the registered checkpoint material root")?;
+            .configure_checkpoint_materials(
+                &saved.root,
+                sandproof_controller_service::HostCheckpointMaterialLimits {
+                    max_checkpoints: saved.max_checkpoints.get(),
+                    max_bytes: saved.max_bytes.get(),
+                },
+            )
+            .map_err(|_| "failed to establish original checkpoint material budget")?;
     }
+    register_checkpoint_preparation(&config, &application)?;
     // Register due termination/revocation in short transactions only. Slow
     // recovery belongs to the bounded per-session driver after assembly; one
     // unknown or large VM must not delay every other session's control path.
@@ -285,6 +318,8 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         compute: driver.compute,
         node: config.inbox.node.clone(),
         retention_slots: config.inbox.max_sessions,
+        native_namespace: config.native.namespace.clone(),
+        checkpoint_save: config.checkpoint_save,
         checkpoint_preparation: config.checkpoint_preparation,
     };
     Ok(ActivatedHost {

@@ -1,7 +1,7 @@
 //! Actual mTLS/JSON value followed by the original Redis authority CAS.
 //! Physical facts are controlled; this is not a deployed center/VM race.
 use super::*;
-use crate::{envelope, wire};
+use crate::{envelope, tls, wire};
 use sandproof_center_service::AuthorityPort;
 use sandproof_internal::{
     ClientTls, InternalClient, InternalServer, LifecycleReceiver, Limits, ReceiveError,
@@ -9,9 +9,6 @@ use sandproof_internal::{
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, CenterIdentity};
 use tokio::{net::TcpListener, sync::oneshot};
-
-#[path = "../../../sandbox-internal/tests/support/tls.rs"]
-mod tls;
 
 struct Reply {
     expected: AcceptedLifecycleIntent,

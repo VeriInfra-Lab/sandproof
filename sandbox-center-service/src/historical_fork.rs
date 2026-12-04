@@ -10,15 +10,18 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{ContentDigest, IncarnationId, OperationKey, SessionId},
 };
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkRequest {
     pub checkpoint: ResourceId,
     pub count: NonZeroU16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkEnvironment {
     pub owner: TenantId,
     pub node: NodeIdentity,
@@ -26,7 +29,8 @@ pub struct ForkEnvironment {
     pub trust_domain: ResourceId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishedSource {
     pub checkpoint: ResourceId,
     pub material_digest: ContentDigest,
@@ -34,7 +38,8 @@ pub struct PublishedSource {
     pub environment: ForkEnvironment,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkExecution {
     pub session: SessionId,
     pub incarnation: IncarnationId,
@@ -50,7 +55,8 @@ pub enum OriginalParent {
     Uncertain,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkPlacement {
     pub execution: ForkExecution,
     pub batch: ResourceId,
@@ -75,7 +81,8 @@ pub enum ForkError {
     InvalidPlan,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoricalForkPlan {
     operation: OperationKey,
     request: ForkRequest,
@@ -331,3 +338,8 @@ pub fn can_reclaim_parent(
 
 #[cfg(test)]
 mod tests;
+
+pub mod guest;
+
+mod dispatch;
+pub use dispatch::{HistoricalForkHost, HistoricalHostReceipt, HistoricalHostWork};

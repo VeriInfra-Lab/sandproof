@@ -186,6 +186,9 @@ impl LinuxWorker {
             .as_ref()
             .ok_or("Full requires original sealed managed-template provenance")?;
         let runtime_config = self.runtime_config(context.binding.sandbox, context.binding.vm)?;
+        if runtime_config.workcheckpoint_legacy_mmio {
+            return Err("workcheckpoint is not eligible for whole-VM snapshots".into());
+        }
         let runtime = Runtime::for_existing(runtime_config.clone())?;
         let tool = provider.original_tool_digest(
             &original.node,

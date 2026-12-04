@@ -3,6 +3,8 @@ use serde_json::json;
 
 fn config() -> RuntimeConfig {
     RuntimeConfig {
+        workcheckpoint_legacy_mmio: false,
+        workcheckpoint_kernel: None,
         guest_instance_id: "guest-instance".into(),
         console_policy: None,
         host_slot: None,
@@ -112,8 +114,8 @@ fn hot_fanout_adds_only_the_exact_private_device_to_an_explicit_boot() {
     let base = config();
     let standard = BootPlan::for_runtime(&base);
     let hot = BootPlan::for_hot_fanout(&base);
-    assert!(!standard.uses_hot_fanout());
-    assert!(hot.uses_hot_fanout());
+    assert!(!standard.has_checkpoint_device());
+    assert!(hot.has_checkpoint_device());
     assert_ne!(standard.digest().unwrap(), hot.digest().unwrap());
     let mut actions = Vec::new();
     hot.configure(|path, body| {

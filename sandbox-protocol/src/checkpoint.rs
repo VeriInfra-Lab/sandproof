@@ -10,6 +10,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU16, NonZeroU64};
 
+pub mod host;
+
 pub const PROTOCOL_VERSION: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,3 +200,5 @@ pub struct CheckpointPage {
     pub items: Vec<Checkpoint>,
     pub next_cursor: Option<String>,
 }
+
+pub mod restore;

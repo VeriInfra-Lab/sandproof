@@ -40,6 +40,23 @@
 - 对照 N 台独立 VM 执行相同任务。分别报告热起点准备时间、开始请求至最后一条分支完成 SDK 文件和命令的时间、
   包含起点准备的总时间、实际内存和磁盘峰值。记清缓存条件、总资源预算、轨迹写入量和热起点复用次数。
 
+#1186 的定向组件检查覆盖零活动路由但仍处于创建或清理的批次，以及重新连接管理 socket 时拒绝旧端点。
+整机恢复实机检查应在同一会话执行 pause/resume，观察新 VMM、真实管理监听和 envd 都就绪，再使用
+原预备起点派生并执行 SDK 命令。待公开保存接通后再增加保存 B 后派生的路径。分别记录两个入口的实际结果。
+
+现有固定 Firecracker 1.16.1 的继续原机切片使用 [hot_fanout_host.py](../tests/system/hot_fanout_host.py)。
+沿用其获批素材和独占 KVM 调度，增加 `--firecracker-sha256 <批准的二进制摘要>`，
+分别以 `--vsock-capture-boundary before-snapshot-create` 和
+`--vsock-capture-boundary after-snapshot-create` 启动两次独立运行，每次使用新的输出目录。
+前者观察 Paused 后未发送快照请求就继续原机，后者观察真实 SnapshotCreate 成功响应和新材料后继续原机。
+每次核对原 VMM 的受保护 socket 对端、原来宾监听身份和新建管理连接，独立记录 Running 与管理探测结果。
+探测失败的结果为不可用并返回非零，仍保留报告、串口和原进程退出证据。这一离线切片使用预置只读监听器，
+产品 envd 授权、来宾运行代换绑和原操作收尾仍由整机组合验收见证。
+同一入口的 `--vsock-capture-boundary restore-new-vmm` 额外在原 VMM 已确认退出后启动独立的
+Firecracker 进程，加载完整快照。新宿主端点和运行状态核对后，来宾只读探针必须读回快照中的监听器身份。
+产品新管理代须通过自己的保护初始化并拒绝旧计划，单凭上述物理读回无法发布。
+
+
 实际隔离范围及 API 见[模块合同](module-contracts.md#单-vm-训练热分支1026开发候选)。
 
 
@@ -50,7 +67,29 @@
 已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
 目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
 `cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
-HTTP、持久化和实机分别按下面的产品路径取证。
+[HTTP 组件用例](../sandbox-api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
+分别验证原键未知、202、pending、ready，未发布对象及跨 owner 不可读。
+[HTTP／Redis／SQLite 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)
+使用原中心权威、原宿主材料接管和真实文件目录。依次注入 Redis 接受丢回复、宿主提交后丢回复及
+错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
+公开逻辑删除用同一 HTTP 入口和原 Redis 账本。用例核对新键版本 400、跨 owner 404、同参重放
+202 和异参 409。原操作查询返回 `Deleted` 及原留存截止，B 立即关闭新读取，存储占额在物理退役前保留。
+[宿主捕获接管回归](../sandbox-host-service/tests/durable_https/branch_control.rs)从原宿主 application
+验证初派丢回复、原捕获观察、两个独立本地 socket 流、 SQLite 重开和原接管重放。
+中心和宿主的装配回归分别核对隔离门 A 描述符与运行 pin，覆盖未配置、同名替换资产、
+外部署、外租户及非回环中心监听。在受保护中心和宿主配置的 `checkpoint_save` 下各设
+`isolated_validation`，包含同一个 `deployment`、数字 `tenant` 及 32 字节 `descriptor_digest`。
+摘要使用已登记的完整 `TemplateBinding::canonical_digest()`。中心模板绑定的 `owner` 使用该租户，
+部署只登记该租户的凭证和预算。宿主 `checkpoint_save.local_descriptor_digest` 与
+`native.hot_fanout.template.descriptor_digest` 使用同一份本地缓存路径及本地 owner 投影的摘要，
+并令启动检查点 ID 与 `checkpoint_save.native_pin` 相等。现有隔离
+[部署装配](../tests/system/_runtime_services.py)以 `hot_fanout` 接收已封存的最终启动镜像回执，
+以 `checkpoint_save` 接收 scope、材料根、工具清单摘要和两端预算。
+[模板配置投影](../tests/system/_hot_fanout_config.py)在原部署配置封存前填充两端配置。
+同一 VMM 先完成原启动探测；首次保存的 `checkpoint_probe` 使用原 VMM ID、本地运行代与
+`available`，中心 incarnation 与目标代按原计划分别核对。
+该配置只用于一次独立租约，产品凭证与批准另行登记。
+来宾字节和宿主传输由组件夹具提供；SDK 跨层文件边界及真实冷恢复按下面的产品路径取证。
 
 - 通过公开入口存 A 后存 B，独立按 ID 查询。移除热副本后以原宿主冷恢复 B，用固定 SDK
   核对内存步数、工作区字节和打开文件偏移属于同一步，并检查后台命令与并发文件写入边界。
@@ -60,6 +99,14 @@ HTTP、持久化和实机分别按下面的产品路径取证。
 - 以同一初始 B/C 分别验证原地回滚与历史派生：核对逻辑目标、父 VM 运行代、目标代、撤销凭据、
   新分支 ID、预留及退额；覆盖父 VM 离线后在同宿主恢复、删除与已有引用竞争、多分支部分失败收尾。
   证据按确切候选记录，原型的本地账本结果与产品实机回执分开。
+
+### 训练检查点宿主材料组件（#1180）
+
+以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。未知或清理未证的候选保留原占额与物理依赖，已接管父本仍可读。另核对只有宿主输出的明确空间失败在原暂存清理并同步后退额，源读同 errno 不退额。
+
+组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_releases_exact_child_after_reopen`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。独立 inode 硬限用例为 `actual_mkdir_inode_limit_releases_exact_child_after_reopen`，在目标暂存目录 mkdir 被内核拒绝时同时读取项目 inode 达限和全盘余量。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像及标准整根文件层，在宿主和中心分别核对原回执。DeltaFS 另按实际受保护组合取证。原型中的探针日志及归档仅作为观测证据。
+
+传输组件通过受保护宿主调用入口核对原父运行代，并以真实 Unix 字节流检查断线后读取仍持久存在。物理回收组件验证 A→B→C 的原先后继、已截止后新引用拒绝、已有读者保留、错位目录继续持额和重开后复用原回收结果。来宾文件层格式与真实 vsock 导入、导出由 #1179 联验。
 
 ### 运行中检查点来宾验收（#1179）
 
@@ -76,23 +123,208 @@ HTTP、持久化和实机分别按下面的产品路径取证。
 
 真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
 
-
 标准整根独立来宾使用[离线构建与逐件读回](whole-root-guest-build.md)。用同一
 原 SDK 命令和文件入口核对私有 `/etc`、包数据库、文件与打开的 FD，保留源和
 兄弟隔离、错代拒绝及退场证据。组件回归记录同一 Save 完整清单清退和丢回复
 后的原键观察。它与实际公开 Save 失败结算分别签收。DeltaFS 切层只用于独立能力试验。
 
-### 训练检查点宿主材料组件（#1180）
-
-以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。未知或清理未证的候选保留原占额与物理依赖，已接管父本仍可读。另核对只有宿主输出的明确空间失败在原暂存清理并同步后退额，源读同 errno 不退额。
-
-组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_releases_exact_child_after_reopen`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。独立 inode 硬限用例为 `actual_mkdir_inode_limit_releases_exact_child_after_reopen`，在目标暂存目录 mkdir 被内核拒绝时同时读取项目 inode 达限和全盘余量。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像及标准整根文件层，在宿主和中心分别核对原回执。DeltaFS 另按实际受保护组合取证。原型中的探针日志及归档仅作为观测证据。
-
-传输组件通过受保护宿主调用入口核对原父运行代，并以真实 Unix 字节流检查断线后读取仍持久存在。物理回收组件验证 A→B→C 的原先后继、已截止后新引用拒绝、已有读者保留、错位目录继续持额和重开后复用原回收结果。来宾文件层格式与真实 vsock 导入、导出由 #1179 联验。
-
 ### 检查点跨库材料退额组件（#1185）
 
 以原 Redis 业务包络、原宿主 SQLite 和一次性材料目录检查同一保存键的截止、已有宿主读者、物理删除、丢回执、宿主重新打开和中心退还原上界。在正常链中宿主只回报原接管的实际字节，中心仍保留完整上界直至 Redis 确认。另拒绝异令牌和不同实际字节。入口为 `sandproof-center-service/test:business_authority checkpoint::original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound`；受控调用替代节点传输，真实产品 mTLS 与 KVM 另验。
+
+## 训练检查点的组合实机验收
+
+[场景选择与收据读回](../tests/system/training_checkpoint_acceptance.py) 使用原版 E2B SDK 2.51.0、
+2 GiB 内存及 10 GiB 盘。B 批覆盖原始和派生目标、选择失败与丢回包、N=1/2/4 历史派生、
+父机退出后冷恢复、删除依赖、真实 ENOSPC、部分启动和并存预算。C 批覆盖无活动分支和有活动
+分支的整机恢复、旧快照与删除或到期竞争，以及 Redis 和 SQLite 各自的提交前后四个独立故障。
+宿主异常重启在部署承诺该恢复能力时另行验收。
+
+历史 Fork 的换版验收在同一次部署先登记新旧两套载体，保存 B，确认原父 VMM 退出，
+再更换默认写入版本。从 B 发起 Fork 后，核对实际启动的 VMM、来宾摘要和宿主持久读者
+均属于 B 原登记，再经原版 SDK 读出原进程的内存、文件内容和偏移。回退默认版本时
+对新 B 做反向检查。错配材料须拒绝产生可连接分支，并保留原 B 和可查询的操作结果。
+第 k 支启动失败的试次须见到先前子项实际启动、整批始终未公开、同键结果和退出后的额度结清。
+
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch B --plan
+bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch C --plan
+```
+
+加 `--case ID` 可选单项或重复选择同批多项。计划和读回入口可独立运行。正式执行还需批准
+候选的公开路由、中心 Redis、宿主 SQLite、真实来宾、精确 fault hook 和宿主监督接线。
+安装原 SDK、镜像与工具前核对候选及批准配置摘要。使用主控持有的隔离 KVM/部署租约；
+每次试次分配独立请求键及受管资源，保留真实关闭与租约释放记录。
+
+主控可在正式启动前运行[只读输入核对](../tests/system/training_checkpoint_inputs.py)。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_inputs.py \
+  --bundle "$PRIVATE_INTAKE" --bundle-sha256 "$APPROVED_INTAKE_SHA256" --commit "$CANDIDATE_COMMIT"
+```
+
+受保护清单包括 `candidate`、`template_id`、`ci_state_root`、
+`kernel_build: {kernel_sha256, config_sha256}` 和 `inputs`。每个输入提供绝对 `path`
+与独立批准的 `sha256`。原始输入分别为 `host`（[宿主前置检查](../tools/check_kvm_host.py)
+输出）、`fixture`（当前受保护运行配置）、`guest`（离线镜像构建回执）、`kernel_config`
+（实际构建配置）、`quota`（本次项目 readback）、`deployment`（原静态准入收据）、`captures`
+（原捕获设置）。实际模板必须与构建回执和宿主检查指纹一致，使用内置 vsock 的固定内核。
+原型 DeltaFS 内核缺 vsock。正式宿主保留有界 `console_policy=discard`，读回使用公开接口、
+SDK、原服务日志和宿主审核。输入核对只读取既有租约标记和原配额输出，产品功能与资源结算
+由正式监督运行提供。
+
+[内容负载](../tests/system/_training_checkpoint_workload.py) 在已登记的捕获范围运行原命令和
+文件调用。B 时计数与打开文件偏移均为 12、文件为 `twelve`；C 为 20、文件为 `twenty`。
+确认准备失败后，C 的原 PID、启动时钟和进程生成的 nonce 保持，下一步为 21。
+从 B 恢复的工作负载有原 nonce、计数及偏移，能走到 13，文件保持 `twelve`。
+有旧写流的试次另取原写者 PID 与启动时钟的退出读回，并核对旧授权明确拒绝和新代文件未污染。
+命令超时只代表未知。请求使用[公开操作查询](../tests/system/_training_checkpoint_routes.py)
+关联原键，重复请求必须保留原请求。物理材料读回按原检查点和 manifest 登记
+base/rootfs 摘要以及冻结层、CRIU 镜像的对象身份、摘要与字节数，可独立核对持久接管，
+大盘按宿主租约规则回收。资源观察逐项列出进程、VMM、cgroup、端口、槽位、卷、材料引用及
+中心额度；保留初始、活动及收尾观察。记录实际阶段纳秒和覆盖本次试次的内存、磁盘与写入样本。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch B \
+  --verify "$RECEIPT" --raw-evidence "$PRIVATE_EVIDENCE_DIR" \
+  --commit "$CANDIDATE_COMMIT" --tree "$CANDIDATE_TREE" \
+  --configuration-sha256 "$CONFIGURATION_SHA256" --inputs-sha256 "$INPUTS_SHA256"
+```
+
+C 批将 `--batch B` 改为 `--batch C`。私有目录包含 `public-http.json`、
+`e2b-sdk.json`、`center-redis.json`、`host-sqlite.json`、`linux-kvm.json`、
+`closeout.json`，由持有实际运行租约的监督者供应。读回核对摘要与结构，真实性由原监督
+回执和各源共同支持。合成读回测试、原型 SQLite 试验及已有热分支结果各自单独登记。
+
+### 门 A 的单次产品 Save
+
+[门 A 驱动](../tests/system/training_checkpoint_gate_a.py) 使用 #1030 的真实受保护角色
+暂存、原 HostLease、模板登记、独立 Redis 和固定 E2B SDK。主控提供同一整合候选的实际中心及
+宿主程序、批准的热 donor 回执、最终产品 guest 资产和已装好的原配额文件系统。产品模板须在同一
+VMM 的 770 提供原热启动和工作区探测，并让原受保护登记的 B 工作负载接受 SDK 观察。
+运行目录需要空的原 `db`、`state`、`p`，及独立空的 `checkpoint-materials`。材料根须与原配额在同一
+设备，且其目录项目编号和继承标志均从实际文件系统读回。主控在配额凭据中登记 Save 的额外物理上限。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
+  --center "$CENTER" --host "$HOST" --candidate-manifest "$CANDIDATE_MANIFEST" \
+  --redis-material "$REDIS_MATERIAL" --tls-material "$TLS_MATERIAL" \
+  --service-staging-parent "$STAGING_PARENT" --service-cgroup-record "$SERVICE_CGROUP" \
+  --capture-settings "$CAPTURE_SETTINGS" --center-uid "$CENTER_UID" --center-gid "$CENTER_GID" \
+  --redis-uid "$REDIS_UID" --redis-gid "$REDIS_GID" \
+  --quota-receipt "$QUOTA_RECEIPT" --quota-receipt-sha256 "$QUOTA_SHA256" \
+  --deployment-receipt "$DEPLOYMENT_RECEIPT" --deployment-receipt-sha256 "$DEPLOYMENT_SHA256" \
+  --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" --fixture-sha256 "$FIXTURE_SHA256" \
+  --ci-state-root /var/lib/sandproof-ci/supervisor --native-lock "$ORIGINAL_NATIVE_LOCK" \
+  --hot-receipt "$HOT_RECEIPT" --hot-receipt-sha256 "$HOT_SHA256" \
+  --tools-manifest "$SEALED_GUEST_TOOLS_MANIFEST" \
+  --save-profile "$SAVE_PROFILE" --save-profile-sha256 "$SAVE_PROFILE_SHA256"
+```
+
+主控独立核准的 Save profile 记录 `scope`（受保护工作区），`workload`（原 B 工作负载名称的
+32 位十六进制后缀），`root`（材料根），`tool_sha256`（最终工具清单摘要）、
+`storage_bytes`（单次上限），
+`max_checkpoints`、`max_bytes`、`stream_timeout_ms`（宿主上限）及中心 `limits`。
+中心 limits 含 `max_operations`、`max_storage_bytes_per_owner`、`max_executions_per_owner`、
+`default_retention_ms`、`max_retention_ms` 和 `result_retention_ms`。
+
+[静态输入核对](../tests/system/_gate_a_guest_assets.py)读取专用镜像的实际 worker、独立健康
+探针、systemd 单元、静态 profile 和原 donor 归档清单，逐字节绑定原工作负载源。运行 ID 和
+本地代由已授权首次 770 绑定产生，逻辑目标来自原 Create 登记。原中心与宿主 staging 各计算
+完整描述符摘要，仅该隔离部署设 `checkpoint_bootstrap=true`。首次绑定、原 Create 登记和
+双探测的只读观察均匹配同一原 socket inode、VMM PID 与本地代。
+
+[输入渲染器](../tests/system/gate_a_inputs.py) 使用 #1030 原独立 seed、新 donor、实际管理程序和
+Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包含原生命周期重叠下界及额外 Save
+存储。使用原静态核对器独立读回 mount、工具、项目和 lock，再用原配额入口取得本轮 HostLease
+绑定收据。通过原 SDK 读取 B 的内容、
+内存见证和文件偏移后，驱动先保留原 Save 请求及键，再检查 202、原操作 ready、公开 B 查询、
+宿主 SQLite 接管和逐卷 seal/摘要。重启中心并保留同一 Redis 后重查原键和 B，再核对精确重放。
+原运行资源退出和结算后，保留已发布 B 与原部署租约，供主控执行原文件系统收尾。
+本入口的签收范围是 Save，公开恢复、分叉及完整 B/C 各由原场景签收。
+
+### 首个 B 的来宾能力试次
+
+[计划与运行入口](../tests/system/training_checkpoint_guest_probe.py) 只运行一次 B。主控在批准候选整合
+线 2 的 770 协议（含 `checkpoint_material_observe`）后，于独占租约对固定 Firecracker、内核、CRIU、
+envd、10 GiB 镜像及原版 SDK 逐项核对。[暂存入口](../tests/system/training_checkpoint_guest_stage.py)
+从受保护镜像建立一次性副本，写入独立试次的 init 和 Firecracker 配置。示例参数如下。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py --plan --mode stable
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_stage.py \
+  --mode stable \
+  --image "$APPROVED_GUEST_IMAGE" --image-sha256 "$APPROVED_IMAGE_SHA256" \
+  --kernel "$APPROVED_KERNEL" --kernel-sha256 "$APPROVED_KERNEL_SHA256" \
+  --sdk-site "$PINNED_SDK_SITE" --output "$PRIVATE_SHORT_FIXTURE"
+```
+
+已批准以内置方式提供 vsock 时省略 `--modules`，已批准独立模块资产时加该开关。
+主控使用原物理宿主准入与当前实验租约，从 `$PRIVATE_SHORT_FIXTURE` 启动受控 Firecracker
+`--no-api --config-file firecracker.json`，由原监督者持有 VMM 进程并将本次启动独立记录在
+该目录的私有 `serial.log`。Firecracker 和探针均使用持有本轮试次目录的非 root 测试账号。
+运维在受信检出从[只读观察器](../tools/checkpoint_lease_observer.py)安装固定入口：
+
+```sh
+sudo install -d -o root -g root -m 0755 /opt/sandproof-checkpoint-observer
+sudo install -o root -g root -m 0755 tools/checkpoint_lease_observer.py /opt/sandproof-checkpoint-observer/observe
+```
+
+授权测试账号以无交互 sudo 运行这个安装入口。观察器仅接收一个 64 位十六进制 ID，只读取
+`/var/lib/sandproof-ci/supervisor` 下的原标记，并用原准入锁及设备/inode 读回核对。
+试次前后必须返回同一组原身份，测试账号的自建标记不可用于物理回执。
+释放由主控按同一 VMM 和租约身份收尾。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
+  --mode stable \
+  --vsock "$PRIVATE_SHORT_FIXTURE/b.sock" --serial "$PRIVATE_SHORT_FIXTURE/serial.log" \
+  --ci-state-root /var/lib/sandproof-ci/supervisor --lease "$EXISTING_HOST_LEASE" \
+  --image-sha256 "$STAGED_IMAGE_SHA256" --output "$PRIVATE_B_EVIDENCE"
+```
+
+通过真实 770 导出原 CRIU/DeltaFS ext4 材料到宿主，逐件验证长度、EOF 和 SHA-256 并同步；
+在同一 VMM 内确认原 SDK 工作负载、工作区和来宾侧原始材料已经销毁后，只从宿主留存的完整材料
+导入一份全新的私有候选。原版 SDK 核对 B 的 12→13、打开文件偏移、磁盘标记和原进程内 nonce，
+与原 C 的 20 对照。结果区分明确的无 vsock、模块 ABI 拒绝、CRIU check 失败或实际 restore 拒绝、
+DeltaFS 首次失败及连续捕获限制。未读到明确原因时保存未定。一次来宾启动按固定 init 准备 devpts、共享内存和 loopback。原能力路径中的同一次
+`criu check --no-default-config` 记录真实退出码、超时、有限合并输出和启动环境。记录同时写入私有串口及
+`result.json` 的 `criu_check` 字段。另行报告 `criu_restore`，只有实际发出 prepare 后才进入恢复阶段。
+成功的 check 继续原 DeltaFS 和捕获路径。取得原 SDK B 见证和捕获回执时分别立即持久记录
+`source-before.json` 与 `capture-receipt.json`，后续失败保留这两个文件及其摘要。
+源退休未定时按源身份、SDK 推进、第二次捕获、两类 scope 退出、envd 退出和材料去除记录
+有限错误与已确认步骤。原 worker 仅在异常退出时打开来宾串口输出原文件操作、errno 和身份；
+退休侧另读原 PID/start、pidfd、进程状态和原 cgroup。冷导入未定时记录客户端已写字节、
+来宾已读字节、原接收检查点与实际 errno。import v2 写入 `SPC-END\0` 和原清单二进制摘要，
+保持连接直到原 ACK。stable 保持原 `/work` 的挂载，导出两卷。源恢复执行后先用原 SDK
+完成同进程零步并核对 B，再推进到 C/20。冷准备分配新的私有会话，核对 B/12→13。
+DeltaFS 对照片在暂存和探针同时传 `--mode delta`，仅供隔离切层诊断，禁止用于公开捕获。
+若切层后原写者退出，则保持捕获未完成。原写者活着且完成导出时才验证连续捕获拒绝。
+该来宾试次的验收覆盖隔离 770/771、真实材料和原 SDK。
+
+#### 使用原 B 材料的独立冷导入
+
+主控可在同一独占窗口另外暂存一份新磁盘。暂存与探针均选择 `--mode cold-only-v2`，在 init
+中写入独立的来宾运行身份和新运行代。新 VM 使用与原试次相同的批准内核、镜像及 SDK。
+运行探针时使用上面的宿主参数并增加以下三份原始摘要。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
+  --mode cold-only-v2 \
+  --vsock "$PRIVATE_COLD_FIXTURE/b.sock" --serial "$PRIVATE_COLD_FIXTURE/serial.log" \
+  --ci-state-root /var/lib/sandproof-ci/supervisor --lease "$EXISTING_HOST_LEASE" \
+  --image-sha256 "$COLD_STAGED_SHA256" --output "$PRIVATE_COLD_EVIDENCE" \
+  --cold-from "$ORIGINAL_RUN" --source-manifest-sha256 "$ORIGINAL_MANIFEST_SHA256" \
+  --source-readback-sha256 "$ORIGINAL_READBACK_LIST_SHA256" \
+  --source-results-sha256 "$ORIGINAL_RESULTS_LIST_SHA256"
+```
+
+原盘必须保留在其已记录路径和设备/inode，原 VMM 退出回执与三卷固定材料必须可读。入口只读
+复核源盘合成文件、独立 B nonce、PID/启动时钟及原清单和保存键。对目的 VM 先 import、再查询
+原 imported 状态，然后 prepare 和 SDK 验证 B 的 12→13。只有新候选进入清理。此入口
+不重新 capture，不比较 C 的第 20 步，也不签收中心或宿主账本。
+
 
 ## 第一阶段生命周期验收
 

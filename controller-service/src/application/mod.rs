@@ -49,6 +49,10 @@ pub mod diagnostics;
 mod listing;
 mod models;
 pub use clock::{Clock, SystemClock};
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::CheckpointRestoreIngress;
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::RestoredDataPermit;
 #[cfg(feature = "durable")]
 pub use coordinator::recovery::can_install_host_slot_binding;
 #[cfg(feature = "durable")]
@@ -60,8 +64,11 @@ pub use listing::{InstancePage, ListCursor, ListSelection, Order};
 pub use models::*;
 
 #[cfg(all(feature = "durable", unix))]
-pub use crate::controller::{CheckpointPreparation, CheckpointPreparationStatus};
+pub use crate::controller::{
+    CheckpointHistoryRetirement, CheckpointPreparation, CheckpointPreparationDomain,
+    CheckpointPreparationStatus, RestoreSdkAssignment,
+};
 #[cfg(all(feature = "durable", unix))]
 pub use coordinator::checkpoint_preparation::{
-    CheckpointPreparationAction, CheckpointPreparationIo,
+    CheckpointPreparationAction, CheckpointPreparationIo, CheckpointPreparationRequest,
 };

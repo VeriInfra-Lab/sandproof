@@ -26,6 +26,7 @@ fn worker(path: &Path) -> LinuxWorker {
         enable_memory_diff: false,
         file_policy_digest: core::PolicyDigest(1),
         hot_fanout_template: None,
+        retained_hot_fanout_templates: Vec::new(),
         bounded_host: BoundedHostConfig {
             physical_storage: Some(super::test_support::physical_profile(
                 "0123456789abcdef",

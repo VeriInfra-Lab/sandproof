@@ -308,3 +308,120 @@ fn capture_requires_same_original_layout_and_reserved_material_project() {
         );
     }
 }
+
+#[test]
+fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
+    let mut config = host_settings();
+    assert!(check(config.clone()));
+    config["checkpoint_save"] = json!({
+        "root": "/private/checkpoint-materials",
+        "revision": "unapproved-checkpoint-r1",
+        "scope": "workspace",
+        "template": vec![1; 32],
+        "tool": vec![2; 32],
+        "native_pin": "startup",
+        "local_descriptor_digest": vec![9; 32],
+        "max_checkpoints": 8,
+        "max_bytes": 1024,
+        "stream_timeout_ms": 2000,
+    });
+    assert!(!check(config.clone()));
+    config["checkpoint_save"]["isolated_validation"] = json!({
+        "deployment": "deployment-a", "tenant": 1, "descriptor_digest": vec![7; 32],
+    });
+    assert!(!check(config.clone()));
+    config["native"]["hot_fanout"] = json!({
+        "template": {"descriptor_digest": vec![9; 32], "checkpoint_id": "startup", "max_branches": 1,
+                     "checkpoint_bootstrap": true, "checkpoint_scope": "workspace"},
+        "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    assert!(check(config.clone()));
+    config["checkpoint_preparation"] = json!({
+        "root": "/private/checkpoint-materials", "stream_timeout_ms": 2000,
+    });
+    assert!(check(config.clone()));
+    for (path, replacement) in [
+        (
+            "/native/hot_fanout/template/descriptor_digest",
+            json!(vec![8; 32]),
+        ),
+        (
+            "/checkpoint_save/isolated_validation/deployment",
+            json!("another-deployment"),
+        ),
+        ("/checkpoint_save/native_pin", json!("replaced-startup")),
+        (
+            "/checkpoint_preparation/root",
+            json!("/private/different-materials"),
+        ),
+    ] {
+        let mut changed = config.clone();
+        *changed.pointer_mut(path).unwrap() = replacement;
+        assert!(!check(changed));
+    }
+    let scope = sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE;
+    config["checkpoint_save"]["scope"] = json!(scope);
+    config["native"]["hot_fanout"]["template"]["checkpoint_scope"] = json!(scope);
+    config["checkpoint_save"]["template"] = json!(vec![7; 32]);
+    assert!(!check(config.clone()));
+    config["checkpoint_preparation"]["material_versions"] = json!([{
+        "key": {"template_revision": "unapproved-checkpoint-r1", "template": vec![7; 32],
+                "scope": scope, "tool": vec![2; 32]},
+        "format": "whole_root_v1", "writer_runtime": vec![6; 32], "base": vec![3; 32],
+        "mount_rules": vec![4; 32], "capture_policy": vec![5; 32], "verified_readers": [],
+    }]);
+    config["checkpoint_preparation"]["readers"] = json!([{
+        "revision": "unapproved-checkpoint-r1", "descriptor": vec![7; 32], "runtime": vec![6; 32],
+    }]);
+    assert!(check(config.clone()));
+    config["checkpoint_preparation"]["readers"][0]["runtime"] = json!(vec![8; 32]);
+    assert!(!check(config));
+}
+
+#[test]
+fn switching_save_writer_keeps_the_original_node_marker() {
+    let mut original = host_settings();
+    let enrolled = |value| {
+        json!({
+            "descriptor_digest": vec![value; 32], "checkpoint_id": "startup",
+            "max_branches": 1, "checkpoint_bootstrap": true, "checkpoint_scope": "workspace",
+        })
+    };
+    let primary = enrolled(9);
+    let retained = enrolled(10);
+    original["native"]["hot_fanout"] = json!({
+        "template": primary, "retained_templates": [retained],
+        "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    original["checkpoint_save"] = json!({
+        "root": "/private/checkpoint-materials", "revision": "first-writer", "scope": "workspace",
+        "template": vec![7; 32], "tool": vec![2; 32], "native_pin": "startup",
+        "local_descriptor_digest": vec![9; 32], "max_checkpoints": 8, "max_bytes": 1024,
+        "stream_timeout_ms": 2000,
+        "isolated_validation": {
+            "deployment": "deployment-a", "tenant": 1, "descriptor_digest": vec![7; 32],
+        },
+    });
+    let marker = |settings| {
+        let config: HostConfig = serde_json::from_value(settings).unwrap();
+        let (contract, _) = config.validate_static().unwrap();
+        let node = node_configuration(&config.native, contract.bounded);
+        serde_json::to_vec(&(1_u32, node)).unwrap()
+    };
+
+    let mut upgraded = original.clone();
+    let saved = &mut upgraded["checkpoint_save"];
+    saved["revision"] = json!("retained-writer");
+    saved["local_descriptor_digest"] = json!(vec![10; 32]);
+    saved["template"] = json!(vec![8; 32]);
+    saved["isolated_validation"]["descriptor_digest"] = json!(vec![8; 32]);
+    assert_eq!(marker(original.clone()), marker(upgraded.clone()));
+
+    let mut reordered = upgraded.clone();
+    reordered["native"]["hot_fanout"]["template"] = retained;
+    reordered["native"]["hot_fanout"]["retained_templates"] = json!([primary]);
+    assert_ne!(marker(original), marker(reordered));
+
+    upgraded["checkpoint_save"]["local_descriptor_digest"] = json!(vec![11; 32]);
+    assert!(!check(upgraded));
+}

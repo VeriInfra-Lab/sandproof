@@ -154,15 +154,18 @@ fn template_commit_freezes_identity_and_rejects_legacy_writers_after_reopen() {
     );
     let mut changed = options;
     changed.template.as_mut().unwrap().rootfs.sha256 = "c".repeat(64);
-    assert!(matches!(
-        reopened.admit_template_create(
-            request(11, 1),
-            template_admission(changed),
-            compute_limits(),
-            &mut NeverCrash
-        ),
-        Err(AdmissionError::InvalidCreateOptions)
-    ));
+    for revision in ["r1", "r2"] {
+        changed.template.as_mut().unwrap().revision = revision.into();
+        assert!(matches!(
+            reopened.admit_template_create(
+                request(11, 1),
+                template_admission(changed.clone()),
+                compute_limits(),
+                &mut NeverCrash
+            ),
+            Err(AdmissionError::InvalidCreateOptions)
+        ));
+    }
     assert!(matches!(
         reopened.admit_create(request(11, 1), 1_000, 60, 1_000, limits(), &mut NeverCrash),
         Err(AdmissionError::InvalidCreateOptions)

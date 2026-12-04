@@ -30,7 +30,8 @@
     "sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordEffects for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord}::current_operation",
     "sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord}::check_before_commit",
     "sandproof_controller_service::controller::lifecycle_inbox::recording::{impl sandproof_controller_service::controller::lifecycle_inbox::recording::RecordTransaction for sandproof_controller_service::controller::lifecycle_inbox::recording::StandardRecord}::commit",
-    "sandbox_controller_core::maintenance::slots::HostBinding"
+    "sandbox_controller_core::maintenance::slots::HostBinding",
+    "sandproof_controller_service::controller::lifecycle_inbox::recording::unload_guards::branch_then_material"
   ],
   "opaque": [
     "sandproof_controller_service",
@@ -87,18 +88,18 @@
     ],
     "exclude": [],
     "generated_files": {
-      "Funs.lean": "50bb2da0492f0448a84deefd73a62de191a1576c002510e9d08f71beb99dd250",
+      "Funs.lean": "e36abd35261f0077757f958e53925bcca0d5bfe5bfdb0eb2f7bfa9b57d11d414",
       "Types.lean": "052092f0b0cfb7c676106879ab89d09ec9a7b5fa4187e755d11574ca61fc54c9"
     }
   },
   "source_inputs": {
-    "Cargo.lock": "9a396f80ee12c627e488a60fff9ea89d05c50f4ac9c257de076358b9beec1a99",
+    "Cargo.lock": "3ee8638cada7a9ab7ad10c0d9010eddb0c75078dbb18f5071f52d11f7a5fd02a",
     "Cargo.toml": "721acf82b900589418d0671cac6427c9c22e79d9bf77f1c4ba97f7df4667ca82",
     "rust-toolchain.toml": "174a086284d57e79557b62bc627e96257893375dfd37239e3c3e830ce2629b95",
     "controller-service/Cargo.toml": "f9b68a19b7e5d64a3933590a40780a002a9fe26dc97a252552fcdec572ff843d",
-    "controller-service/src/lib.rs": "4e06b4ee670b4d1e0007ca7eb9c81d28906d6feadf98179e4abea824af12cb7e",
-    "controller-service/src/controller/lifecycle_inbox/recording.rs": "dc28175e1f72b6d482b75452d2903b949f3d97dfc0546f77ecc414dd273cedfa",
-    "controller-service/src/controller/branching.rs": "4e0b5d920f77c399b10940420dd874301d5e36c3fca5763676d44839179fcac2",
+    "controller-service/src/lib.rs": "901400ee088beb8eb9a390dc7290c779fbd9d05f7b6ef04db54ff68274d2713d",
+    "controller-service/src/controller/lifecycle_inbox/recording.rs": "763d109127d02606691a084f9bae5e46d5bbe98f039c95062dc58db49e5d90b2",
+    "controller-service/src/controller/branching.rs": "e016ea5a5b6092e6819682b2795ec6a68041838d3af8d7da3aa7929cc8ac0556",
     "controller-service/src/controller/lifecycle_inbox/codec.rs": "42210863535fe581265fedb8a7edd7333ee02dd9b41115c7354acf126530cca2",
     "controller-service/src/controller/internal_inbox/admission.rs": "58647835030f202abb57816d87bf486b8eb424015f493c17cec623a743c2db33",
     "controller-service/src/controller/transaction.rs": "100391ccee63bd0e481ac7828971c2ac8eb97e781330fc6eb92a399c9d5f6bde",
@@ -143,5 +144,10 @@
     "sandbox_controller_core::",
     "sandproof_protocol::"
   ],
-  "kind": "raw headers of exact real StandardRecord construction, concrete dictionaries and recording caller"
+  "kind": "raw headers of exact real StandardRecord construction, concrete dictionaries and recording caller",
+  "generated_external_and_mapping": {
+    "SandproofActualRecord/FunsExternal_Template.lean": "ea2ae94fcb8ac056721fad42725abbb19f650d09c5bf6b0b4e354c075754cbe7",
+    "SandproofActualRecord/TypesExternal_Template.lean": "aa5dd5a4123e516120d084805aae6a8addfdb5d7abda928c37d798dba96ce9ee",
+    "translation.json": "00357139b8444d66ebf75920843096227f1aa46499640ff96ae5518f162ac6c4"
+  }
 }

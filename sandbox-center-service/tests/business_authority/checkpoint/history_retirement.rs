@@ -84,7 +84,7 @@ fn delete_request(save: &Request, window: u64, sequence: u64, checkpoint: Checkp
 fn retired_save_history_recycles_operation_slots_without_reusing_original_id() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (mut authority, limit, owner, expected) = running_with_operation_limit(&fixture, &proxy, 2);
+    let (mut authority, limit, owner, expected) = running_with_limits(&fixture, &proxy, 2, 2);
     let held_host = RetirementHost::default();
     let ready_host = RetirementHost {
         available: true,

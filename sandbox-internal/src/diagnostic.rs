@@ -40,6 +40,71 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         self.0.checkpoint_preparation(call, context).await
     }
 
+    async fn checkpoint_restore(
+        &self,
+        call: crate::checkpoint_restore::RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>,
+        ReceiveError,
+    > {
+        self.0.checkpoint_restore(call, context).await
+    }
+
+    async fn checkpoint_restore_phase(
+        &self,
+        call: crate::checkpoint_restore::RestorePhaseCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<crate::checkpoint_restore::RestorePhaseReceipt>, ReceiveError> {
+        self.0.checkpoint_restore_phase(call, context).await
+    }
+
+    async fn checkpoint_restore_activation(
+        &self,
+        call: crate::checkpoint_restore::RestoreActivationCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        Option<sandproof_protocol::checkpoint::restore::RestoreActivationReceipt>,
+        ReceiveError,
+    > {
+        self.0.checkpoint_restore_activation(call, context).await
+    }
+
+    async fn historical_prepare(
+        &self,
+        call: sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<
+        sandproof_controller_service::application::branching::historical::HistoricalPrepareReply,
+        ReceiveError,
+    > {
+        self.0.historical_prepare(call, context).await
+    }
+
+    async fn checkpoint_retirement(
+        &self,
+        permit: crate::checkpoint_retirement::CheckpointMaterialRetirement,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<crate::checkpoint_retirement::CheckpointMaterialRetired>, ReceiveError> {
+        self.0.checkpoint_retirement(permit, context).await
+    }
+
+    async fn checkpoint_save(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveAdoption>, ReceiveError> {
+        self.0.checkpoint_save(call, context).await
+    }
+
+    async fn checkpoint_save_outcome(
+        &self,
+        call: sandproof_protocol::checkpoint::host::SaveCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveOutcome>, ReceiveError> {
+        self.0.checkpoint_save_outcome(call, context).await
+    }
+
     async fn observe_resume(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
@@ -116,6 +181,18 @@ impl<H: DataReceiver> DataReceiver for RejectTemplateCache<H> {
         request: Request<Body>,
     ) -> Response<Body> {
         self.0.receive_branch_data(identity, context, request).await
+    }
+
+    async fn receive_restored_data(
+        &self,
+        parent: LifecycleAccessIdentity,
+        route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        context: AuthenticatedCenterContext,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        self.0
+            .receive_restored_data(parent, route, context, request)
+            .await
     }
 }
 impl<H: ValidationReceiver> ValidationReceiver for RejectTemplateCache<H> {
