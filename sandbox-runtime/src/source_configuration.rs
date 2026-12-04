@@ -1,7 +1,9 @@
 //! Independent, nonmutating facts for the original accepted source work.
 //! The node still checks the registered epoch/template and constructs the
 //! compatibility profile; these bytes are neither admission nor Stop rights.
-use super::{OriginalVmSource, Runtime, RuntimeError, RuntimeProcessIdentity, error};
+use super::{
+    OriginalVmSource, Runtime, RuntimeConfig, RuntimeError, RuntimeProcessIdentity, error,
+};
 use crate::snapshot_store::{FileStamp, matches_entry};
 use rustix::fs::{self, Mode, OFlags};
 use serde::Deserialize;
@@ -180,6 +182,15 @@ fn private_metadata(
     Ok(())
 }
 
+impl RuntimeConfig {
+    /// Hash the launch device plan before opening any runtime resources.
+    /// # Errors
+    /// An unencodable plan cannot be used as a compatibility identity.
+    pub fn boot_plan_digest(&self) -> Result<[u8; 32], RuntimeError> {
+        super::super::boot_plan::BootPlan::for_runtime(self).digest()
+    }
+}
+
 impl Runtime {
     pub(in crate::linux) fn verify_restored_workcheckpoint_kernel(
         &self,
@@ -199,7 +210,7 @@ impl Runtime {
     /// # Errors
     /// An encoding failure cannot invent a device/profile identity.
     pub fn boot_plan_digest(&self) -> Result<[u8; 32], RuntimeError> {
-        super::super::boot_plan::BootPlan::for_runtime(&self.config).digest()
+        self.config.boot_plan_digest()
     }
 
     /// Inspect the same original source under its already accepted read work.
