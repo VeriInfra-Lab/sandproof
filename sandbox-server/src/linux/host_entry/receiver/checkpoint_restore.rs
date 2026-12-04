@@ -377,49 +377,63 @@ impl RegisteredHost {
                 let progress = selected_position(progress)?;
                 let operation = call.dispatch.operation.clone();
                 let execution = call.dispatch.candidate.clone();
-                self.restore_control_with_route(
-                    context,
-                    root,
-                    original,
-                    CheckpointRestoreIngress::SelectedSdk {
-                        prepared,
-                        port: None,
-                    },
-                    move |plan, mut guest, _, assignment, _, _| {
-                        let Some(assignment) = assignment else {
-                            return Ok((None, None));
-                        };
-                        if port != assignment.port().nonzero() {
-                            return Err(JournalError::ConflictingReceipt);
-                        }
-                        let observed = retire_registered_source(
-                            plan.guest(),
-                            &progress,
-                            assignment,
+                let reader_work = original.preparation().reader.clone();
+                let mut status = self
+                    .restore_control_with_route(
+                        context.clone(),
+                        root.clone(),
+                        original,
+                        CheckpointRestoreIngress::SelectedSdk {
                             prepared,
-                            listener,
-                            observe_only,
-                            &mut guest,
-                        )?;
-                        let proof = match &observed {
-                            Some(RestorePhaseStatus::SourceRetired { evidence, .. }) => {
-                                Some(CheckpointRestoreControlEvidence::SourceRetired {
-                                    selected: RestoreRouteIdentity {
-                                        operation,
-                                        execution,
-                                        port,
-                                        listener,
-                                    },
-                                    evidence: *evidence,
-                                })
+                            port: None,
+                        },
+                        move |plan, mut guest, _, assignment, _, _| {
+                            let Some(assignment) = assignment else {
+                                return Ok((None, None));
+                            };
+                            if port != assignment.port().nonzero() {
+                                return Err(JournalError::ConflictingReceipt);
                             }
-                            _ => None,
-                        };
-                        Ok((observed, proof))
-                    },
-                )
-                .await
-                .map_err(restore_receive_error)?
+                            let observed = retire_registered_source(
+                                plan.guest(),
+                                &progress,
+                                assignment,
+                                prepared,
+                                listener,
+                                observe_only,
+                                &mut guest,
+                            )?;
+                            let proof = match &observed {
+                                Some(RestorePhaseStatus::SourceRetired { evidence, .. }) => {
+                                    Some(CheckpointRestoreControlEvidence::SourceRetired {
+                                        selected: RestoreRouteIdentity {
+                                            operation,
+                                            execution,
+                                            port,
+                                            listener,
+                                        },
+                                        evidence: *evidence,
+                                    })
+                                }
+                                _ => None,
+                            };
+                            Ok((observed, proof))
+                        },
+                    )
+                    .await
+                    .map_err(restore_receive_error)?;
+                // The protected guest confirmed C exited and the selected listener
+                // stayed ready. The original host transaction persisted that proof.
+                if let Some(RestorePhaseStatus::SourceRetired { reader, .. }) = &mut status {
+                    *reader = Some(
+                        self.facade
+                            .lifecycle()
+                            .finish_checkpoint_reader(context, root, reader_work)
+                            .await
+                            .map_err(restore_receive_error)?,
+                    );
+                }
+                status
             }
         };
         Ok(result.map(|status| RestorePhaseReceipt {
@@ -710,6 +724,7 @@ fn retire_registered_source(
         port: route.port,
         listener,
         evidence,
+        reader: None,
     }))
 }
 

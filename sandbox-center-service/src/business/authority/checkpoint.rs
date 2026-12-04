@@ -19,7 +19,7 @@ use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
 use sandproof_controller_service::CheckpointMaterialReaderReleased;
 use sandproof_internal::checkpoint_restore::{
-    RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt,
+    RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt, RestorePhaseStatus,
 };
 use sandproof_protocol::{
     ResourceId, TenantId,
@@ -957,6 +957,87 @@ impl SharedBusinessAuthority {
         Ok(RestorePhaseCall {
             dispatch: crate::checkpoint::restore_dispatch_in(&current.center, plan)?,
             action: RestorePhaseAction::KeepSource { refusal },
+        })
+    }
+
+    pub(crate) fn published_restore_retirement(
+        &self,
+        host: &NodeIdentity,
+        key: &OperationKey,
+        observe_only: bool,
+    ) -> Result<Option<RestorePhaseCall>, PortError> {
+        let current = self.snapshot()?;
+        let record = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(key))
+            .ok_or(PortError::NotFound)?;
+        let work = record.work();
+        if &work.plan.host != host {
+            return Err(PortError::Conflict);
+        }
+        let Some(activation) = record.published_restore_activation() else {
+            return Err(PortError::Conflict);
+        };
+        if !work.restore_source_retirement_pending && !work.material_reader_held {
+            return Ok(None);
+        }
+        RestorePhaseCall::retire_published(activation, observe_only)
+            .map(Some)
+            .ok_or(PortError::Conflict)
+    }
+
+    pub(crate) fn confirm_published_restore_settlement(
+        &self,
+        host: &NodeIdentity,
+        call: &RestorePhaseCall,
+        receipt: &RestorePhaseReceipt,
+    ) -> Result<(), PortError> {
+        let RestorePhaseAction::RetireSource { observe_only, .. } = call.action else {
+            return Err(PortError::Invalid);
+        };
+        if &call.dispatch.carrier.node != host || !call.accepts(receipt) {
+            return Err(PortError::Conflict);
+        }
+        let RestorePhaseStatus::SourceRetired {
+            evidence,
+            reader: Some(reader),
+            ..
+        } = &receipt.status
+        else {
+            return Err(PortError::OutcomeUnknown);
+        };
+        let Action::Restore { expected, .. } = &call.dispatch.request.action else {
+            return Err(PortError::Invalid);
+        };
+        let source_release = RestoreSourceRelease {
+            operation: call.dispatch.operation.clone(),
+            execution: expected.execution.clone(),
+            evidence: *evidence,
+        };
+        let reader_release = crate::checkpoint::ReaderRelease {
+            operation: reader.operation.clone(),
+            checkpoint: CheckpointId::try_from(reader.checkpoint.as_str())
+                .map_err(|_| PortError::Invalid)?,
+            adoption: reader.adoption,
+            manifest: Some(reader.manifest),
+            evidence: reader.digest().map_err(|_| PortError::Invalid)?,
+        };
+        self.change_checkpoints(|ledger| {
+            let record = ledger
+                .find_mut(&call.dispatch.operation)
+                .ok_or(DecisionError::NotFound)?;
+            if record
+                .published_restore_activation()
+                .and_then(|activation| RestorePhaseCall::retire_published(activation, observe_only))
+                .as_ref()
+                != Some(call)
+            {
+                return Err(DecisionError::Conflict);
+            }
+            record.release_restore_source(host, &source_release)?;
+            record.release_reader(host, &reader_release)
         })
     }
 

@@ -1206,15 +1206,16 @@ impl CheckpointLedger {
         self.records
             .iter()
             .filter(|row| {
-                !row.settled()
-                    && matches!(
-                        row.recovery_selection(),
-                        Some(
-                            RecoverySelection::Undecided
-                                | RecoverySelection::UseReplacement
-                                | RecoverySelection::KeepSource
+                row.activated() && (row.source_retirement_pending() || row.reader_held())
+                    || !row.settled()
+                        && matches!(
+                            row.recovery_selection(),
+                            Some(
+                                RecoverySelection::Undecided
+                                    | RecoverySelection::UseReplacement
+                                    | RecoverySelection::KeepSource
+                            )
                         )
-                    )
             })
             .map(|row| (row.plan.operation.clone(), row.plan.host.clone()))
             .collect()

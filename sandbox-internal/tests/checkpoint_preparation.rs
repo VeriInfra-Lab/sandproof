@@ -373,6 +373,7 @@ impl LifecycleReceiver for Receiver {
                 port,
                 listener,
                 evidence: digest(62),
+                reader: None,
             },
         }))
     }
@@ -820,6 +821,7 @@ async fn assert_restore_phase_replays(client: &InternalClient, selected: &Restor
             port: permit.port,
             listener: ready.listener,
             evidence: digest(62),
+            reader: None,
         }
     );
 }
