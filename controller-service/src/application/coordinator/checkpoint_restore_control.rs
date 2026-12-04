@@ -112,18 +112,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
 
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let current = if matches!(
-            ingress,
-            Some(CheckpointRestoreIngress::RetirePublished { .. })
-        ) {
-            inner
-                .journal
-                .checkpoint_restore_retirement_route(destination, context)
-                .map_err(map_journal)?
-                .ok_or(ApplicationError::NotFound)?
-        } else {
-            destination.clone()
-        };
+        let current = current_checkpoint_control_identity(
+            &inner.journal,
+            destination,
+            context,
+            matches!(
+                ingress,
+                Some(CheckpointRestoreIngress::RetirePublished { .. })
+            ),
+        )?;
         let carrier = inner
             .journal
             .require_checkpoint_reader_destination(&current, context, self.clock.now_ms()?)
@@ -186,6 +183,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
             },
         )
     }
+}
+
+fn current_checkpoint_control_identity(
+    journal: &crate::ControllerJournal,
+    original: &LifecycleAccessIdentity,
+    context: &AuthenticatedCenterContext,
+    retiring: bool,
+) -> Result<LifecycleAccessIdentity, ApplicationError> {
+    if !retiring {
+        return Ok(original.clone());
+    }
+    journal
+        .checkpoint_restore_retirement_route(original, context)
+        .map_err(map_journal)?
+        .ok_or(ApplicationError::NotFound)
 }
 
 pub(super) enum RestoreBranchCredential {

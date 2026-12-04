@@ -142,10 +142,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let checkpoint_route = renewal_checkpoint_route(&view, intent)?;
         let before = self.now().map_err(CurrentObservationError::Shared)?;
         let budget = time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
-        let view = self
-            .hosts
-            .observe_lifecycle_create(original, budget)
-            .map_err(CurrentObservationError::Host)?;
+        let view = match &checkpoint_route {
+            Some(selected) => self
+                .hosts
+                .observe_checkpoint_create(original, selected, budget),
+            None => self.hosts.observe_lifecycle_create(original, budget),
+        }
+        .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
         if after < before {
             return Err(CurrentObservationError::Shared(PortError::OutcomeUnknown));

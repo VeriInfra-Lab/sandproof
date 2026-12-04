@@ -205,6 +205,16 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
+    /// Observe Create using only this published checkpoint listener.
+    fn observe_checkpoint_create(
+        &self,
+        _request: crate::lifecycle::CheckpointCreateObservationRequest,
+        _context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> impl std::future::Future<
+        Output = Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError>,
+    > + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
     /// Persist only through the original application. Unsupported receivers
     /// cannot acknowledge an echo; even a successful record is not Ready.
     fn record_lifecycle(

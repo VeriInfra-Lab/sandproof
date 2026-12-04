@@ -183,6 +183,23 @@ impl HostPort for RegisteredHosts {
                 })
         })
     }
+    fn observe_checkpoint_create(
+        &self,
+        original: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        selected: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        deadline: Duration,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
+        let client = self.client(&original.request.binding.node)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                deadline,
+                client.observe_checkpoint_create(original, selected),
+            )
+            .await
+            .map_err(|_| PortError::Busy)?
+            .map_err(|_| PortError::Busy)
+        })
+    }
     fn observe_lifecycle_resume(
         &self,
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,

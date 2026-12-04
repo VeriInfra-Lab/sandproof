@@ -308,11 +308,12 @@ impl ControllerJournal {
     pub(crate) fn checkpoint_original_lifecycle_listener(
         &self,
         identity: &LifecycleAccessIdentity,
+        selected: &RestoreRouteIdentity,
         carrier: &HostBranchParent,
         process: &SourceProcessIdentity,
-    ) -> Result<Option<(RestoreRouteIdentity, RestoreSdkAssignment)>, JournalError> {
+    ) -> Result<RestoreSdkAssignment, JournalError> {
         if !self.checkpoint_restore_ingress_closed(carrier.sandbox(), carrier.generation())? {
-            return Ok(None);
+            return Err(JournalError::Conflict);
         }
         let connection = &self.journal.connection;
         if !schema(connection)? || !exact_schema(connection, ROUTES, ROUTE_SQL)? {
@@ -324,10 +325,11 @@ impl ControllerJournal {
                  JOIN host_checkpoint_restore_sdk s ON s.operation=r.operation
                  JOIN host_checkpoint_restore_fence f ON f.operation=s.operation
                  LEFT JOIN host_checkpoint_restore_branch_fence b ON b.operation=f.operation
-                 WHERE s.sandbox=?1 AND s.generation=?2 AND f.sandbox=s.sandbox
+                 WHERE r.operation=?1 AND s.sandbox=?2 AND s.generation=?3 AND f.sandbox=s.sandbox
                    AND f.generation=s.generation AND f.binding=s.binding AND f.source_open=0
                    AND b.operation IS NULL",
                 params![
+                    serde_json::to_vec(&selected.operation)?,
                     carrier.sandbox().0.to_be_bytes(),
                     carrier.generation().to_be_bytes()
                 ],
@@ -338,7 +340,8 @@ impl ControllerJournal {
         let binding: RouteBinding = serde_json::from_slice(&raw)?;
         let route = binding.route;
         let port = BranchRelayPort::new(port).ok_or(JournalError::Conflict)?;
-        if binding.carrier != *carrier
+        if route != *selected
+            || binding.carrier != *carrier
             || binding.process != *process
             || binding.branch.is_some()
             || !matches!(route.execution.target, TargetId::Original { .. })
@@ -351,7 +354,7 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         self.committed_world.check_identity(connection)?;
-        Ok(Some((route, RestoreSdkAssignment { port, credential })))
+        Ok(RestoreSdkAssignment { port, credential })
     }
 
     /// Persist exact old-source retirement while the caller holds the original

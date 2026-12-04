@@ -74,27 +74,56 @@ fn resume_readiness(
     })
 }
 
-type CheckpointListener = (
-    sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
-    crate::controller::RestoreSdkAssignment,
-);
+use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
+
+enum ObservationCredential {
+    Original,
+    Selected(crate::controller::RestoreSdkAssignment),
+}
+
+impl ObservationCredential {
+    fn agrees(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Original, Self::Original) => true,
+            (Self::Selected(before), Self::Selected(after)) => {
+                before.port() == after.port()
+                    && super::same_secret(
+                        before.credential().as_bytes(),
+                        after.credential().as_bytes(),
+                    )
+            }
+            _ => false,
+        }
+    }
+}
 
 fn observe_checkpoint_listener<H: ControllerHost>(
     inner: &Inner<H>,
     context: &AuthenticatedCenterContext,
     view: &crate::LifecycleCreateObservation,
+    selected: Option<&RestoreRouteIdentity>,
     now: i64,
-) -> Result<Option<CheckpointListener>, JournalError> {
+) -> Result<ObservationCredential, JournalError> {
     let local = view.local.ok_or(JournalError::CorruptStore)?;
     let native = view.native.as_ref().ok_or(JournalError::CorruptStore)?;
-    if !matches!(
+    let original_create = matches!(
         view.request.request.operation,
         LifecycleOperation::Create { .. }
-    ) || !inner
-        .journal
-        .checkpoint_restore_ingress_closed(local.sandbox, native.generation)?
-    {
-        return Ok(None);
+    );
+    let fenced = original_create
+        && inner
+            .journal
+            .checkpoint_restore_ingress_closed(local.sandbox, native.generation)?;
+    let Some(selected) = selected else {
+        if fenced {
+            return Err(JournalError::Conflict);
+        }
+        super::data_credentials::verify_target(inner, local.sandbox, native.generation)
+            .map_err(|_| JournalError::UnresolvedAction)?;
+        return Ok(ObservationCredential::Original);
+    };
+    if !fenced {
+        return Err(JournalError::Conflict);
     }
     let current = &view.current_request;
     let incarnation = match current.request.operation {
@@ -128,7 +157,8 @@ fn observe_checkpoint_listener<H: ControllerHost>(
         .source_for_capture::<H::Evidence>(local.sandbox)?;
     inner
         .journal
-        .checkpoint_original_lifecycle_listener(&identity, &carrier, &process)
+        .checkpoint_original_lifecycle_listener(&identity, selected, &carrier, &process)
+        .map(ObservationCredential::Selected)
 }
 
 enum PreparedCurrentAdmission {
@@ -336,6 +366,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
         self.observe_lifecycle_execution(intent, context)
     }
 
+    /// Observe Create through the exact published Restore identity supplied by the
+    /// authenticated center. The original listener remains fenced.
+    /// # Errors
+    /// A wrong origin or selected listener does not prove physical readiness.
+    pub fn observe_checkpoint_lifecycle_create(
+        &self,
+        origin: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        selected: &RestoreRouteIdentity,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        if !matches!(origin.request.operation, LifecycleOperation::Create { .. }) {
+            return Err(JournalError::UnsupportedInput);
+        }
+        self.observe_lifecycle_execution_using(origin, context, Some(selected))
+    }
+
     /// Observe the original resume candidate with current credentials and the
     /// same persisted material binding before and after lock-free Host I/O.
     /// # Errors
@@ -374,7 +420,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
-        let (candidate, host, before, restore, selected) = {
+        self.observe_lifecycle_execution_using(intent, context, None)
+    }
+
+    fn observe_lifecycle_execution_using(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        selected: Option<&RestoreRouteIdentity>,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        let (candidate, host, credential, restore) = {
             let inner = self
                 .inner
                 .lock()
@@ -389,22 +444,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             if !candidate.can_probe() {
                 return Ok(candidate.view);
             }
-            let local = candidate.view.local.ok_or(JournalError::CorruptStore)?;
-            let generation = candidate
-                .view
-                .native
-                .as_ref()
-                .ok_or(JournalError::CorruptStore)?
-                .generation;
-            let selected = observe_checkpoint_listener(&inner, context, &candidate.view, now);
-            let before = match &selected {
-                Ok(Some(_)) => true,
-                Ok(None) => {
-                    super::data_credentials::verify_target(&inner, local.sandbox, generation)
-                        .is_ok()
-                }
-                Err(_) => false,
-            };
+            let credential =
+                observe_checkpoint_listener(&inner, context, &candidate.view, selected, now).ok();
             let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
                 Some(inner.journal.lifecycle_restore_work(intent, context)?)
             } else {
@@ -413,39 +454,33 @@ impl<H: ControllerHost> ControllerApplication<H> {
             (
                 candidate,
                 std::sync::Arc::clone(&inner.host),
-                before,
+                credential,
                 restore,
-                selected.ok().flatten(),
             )
         };
-        let probes = if before {
+        let probes = if let Some(credential) = &credential {
             candidate
                 .actions
                 .iter()
-                .map(
-                    |action| match (candidate.continuation.as_ref(), restore.as_ref()) {
-                        (Some(work), _) => host.observe_lifecycle_original_continue(action, work),
-                        (None, Some(work))
-                            if !matches!(
-                                action.command.command(),
-                                sandbox_controller_core::Command::InstallFence { .. }
-                            ) =>
-                        {
-                            host.observe_lifecycle_restore_action(action, work)
-                        }
-                        _ => match selected.as_ref() {
-                            Some((_, assignment))
-                                if matches!(
-                                    action.command.command(),
-                                    sandbox_controller_core::Command::ActivateVm { .. }
-                                ) =>
-                            {
-                                host.observe_checkpoint_lifecycle_activation(action, assignment)
-                            }
-                            _ => host.observe(action),
-                        },
-                    },
-                )
+                .map(|action| {
+                    let command = action.command.command();
+                    if let Some(work) = candidate.continuation.as_ref() {
+                        host.observe_lifecycle_original_continue(action, work)
+                    } else if let Some(work) = &restore
+                        && !matches!(
+                            command,
+                            sandbox_controller_core::Command::InstallFence { .. }
+                        )
+                    {
+                        host.observe_lifecycle_restore_action(action, work)
+                    } else if let ObservationCredential::Selected(assignment) = credential
+                        && matches!(command, sandbox_controller_core::Command::ActivateVm { .. })
+                    {
+                        host.observe_checkpoint_lifecycle_activation(action, assignment)
+                    } else {
+                        host.observe(action)
+                    }
+                })
                 .collect()
         } else {
             vec![]
@@ -454,35 +489,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .inner
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let local = candidate.view.local.ok_or(JournalError::CorruptStore)?;
-        let generation = candidate
-            .view
-            .native
-            .as_ref()
-            .ok_or(JournalError::CorruptStore)?
-            .generation;
         let now = self
             .clock
             .now_ms()
             .map_err(|_| JournalError::UnresolvedAction)?;
-        let credentials = before
-            && match (
-                selected.as_ref(),
-                observe_checkpoint_listener(&inner, context, &candidate.view, now),
-            ) {
-                (Some((route, credential)), Ok(Some((same_route, same_credential)))) => {
-                    *route == same_route
-                        && super::same_secret(
-                            credential.credential().as_bytes(),
-                            same_credential.credential().as_bytes(),
-                        )
-                }
-                (None, Ok(None)) => {
-                    super::data_credentials::verify_target(&inner, local.sandbox, generation)
-                        .is_ok()
-                }
-                _ => false,
-            };
+        let credentials = credential.is_some_and(|original| {
+            observe_checkpoint_listener(&inner, context, &candidate.view, selected, now)
+                .is_ok_and(|current| original.agrees(&current))
+        });
         inner
             .journal
             .finish_lifecycle_ready(&candidate, context, &probes, credentials, now)

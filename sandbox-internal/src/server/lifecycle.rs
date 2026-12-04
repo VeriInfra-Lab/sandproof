@@ -110,6 +110,13 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     if matches!(call, Call::Confirm | Call::Close) {
         return terminal_command(&body.to_bytes(), context, handler, call).await;
     }
+    if matches!(call, Call::CreateObservation)
+        && let Ok(selected) = serde_json::from_slice::<
+            crate::lifecycle::CheckpointCreateObservationRequest,
+        >(&body.to_bytes())
+    {
+        return checkpoint_create_observation(selected, context, handler).await;
+    }
     let intent = match crate::lifecycle::decode_accepted_with(&body.to_bytes(), &context, |input| {
         serde_json::from_slice::<AcceptedLifecycleIntent>(input)
     }) {
@@ -152,6 +159,28 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Ok(recorded) => json_response(&recorded, REQUEST_BODY_BYTES),
         Err(RecordReplyError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Err(RecordReplyError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_create_observation(
+    request: crate::lifecycle::CheckpointCreateObservationRequest,
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &impl LifecycleReceiver,
+) -> Response<Full<Bytes>> {
+    if request.original.validate(&context).is_err() {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    let expected = request.original.clone();
+    let selected = request.selected.clone();
+    match handler.observe_checkpoint_create(request, context).await {
+        Ok(view) if view.matches_request(&expected) => json_response(
+            &crate::lifecycle::CheckpointCreateObservationReply { view, selected },
+            CREATE_OBSERVATION_BODY_BYTES,
+        ),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
         }
     }

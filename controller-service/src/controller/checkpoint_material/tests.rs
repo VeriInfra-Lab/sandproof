@@ -2398,9 +2398,12 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
         };
         let credential = "c".repeat(64);
         let read_lifecycle = |journal: &ControllerJournal| {
-            journal.checkpoint_original_lifecycle_listener(parent, &carrier, &process)
+            journal.checkpoint_original_lifecycle_listener(parent, &route, &carrier, &process)
         };
-        assert!(read_lifecycle(&journal).unwrap().is_none());
+        assert!(matches!(
+            read_lifecycle(&journal),
+            Err(JournalError::Conflict)
+        ));
         journal
             .bind_checkpoint_restore_fence(root, &binding, Some(digest(b"reserved")), None)
             .unwrap();
@@ -2416,7 +2419,10 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             Err(JournalError::Conflict)
         ));
         if use_branch {
-            assert!(read_lifecycle(&journal).unwrap().is_none());
+            assert!(matches!(
+                read_lifecycle(&journal),
+                Err(JournalError::Conflict)
+            ));
         } else {
             assert!(matches!(
                 read_lifecycle(&journal),
@@ -2436,10 +2442,12 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
         let confirmed = read(&journal, &route).unwrap();
         assert_eq!(confirmed.port(), port);
         if use_branch {
-            assert!(read_lifecycle(&journal).unwrap().is_none());
+            assert!(matches!(
+                read_lifecycle(&journal),
+                Err(JournalError::Conflict)
+            ));
         } else {
-            let (observed_route, observed_assignment) = read_lifecycle(&journal).unwrap().unwrap();
-            assert_eq!(observed_route, route);
+            let observed_assignment = read_lifecycle(&journal).unwrap();
             assert_eq!(observed_assignment.port(), port);
             assert!(observed_assignment.credential() == credential);
             let foreign = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
@@ -2447,7 +2455,26 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
                 ..parent.clone()
             };
             assert!(matches!(
-                journal.checkpoint_original_lifecycle_listener(&foreign, &carrier, &process),
+                journal
+                    .checkpoint_original_lifecycle_listener(&foreign, &route, &carrier, &process),
+                Err(JournalError::Conflict)
+            ));
+            let mut stale = route.clone();
+            stale.operation.sequence = (route.operation.sequence.get() + 1).try_into().unwrap();
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(parent, &stale, &carrier, &process),
+                Err(JournalError::UnresolvedAction)
+            ));
+            stale.operation = route.operation.clone();
+            stale.execution.generation = 1.try_into().unwrap();
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(parent, &stale, &carrier, &process),
+                Err(JournalError::Conflict)
+            ));
+            stale.execution = route.execution.clone();
+            stale.listener = digest(b"foreign listener");
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(parent, &stale, &carrier, &process),
                 Err(JournalError::Conflict)
             ));
         }
