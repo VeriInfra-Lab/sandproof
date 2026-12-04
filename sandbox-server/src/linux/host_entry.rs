@@ -155,7 +155,7 @@ pub(crate) async fn retire_checkpoint_cache(
     }
     let node_config = node_configuration(&config.native, contract.bounded.clone());
     let _physical = validate_physical_storage(&config.native, &node_config)?;
-    let pins = protected_cache_descriptors(&config, &node_config)?;
+    let protected_descriptors = protected_cache_descriptors(&config, &node_config)?;
     let node = LinuxWorker::new(node_config)?;
     let source = ProtectedHostEpochSource::at(config.protected_bootstrap_path.clone())?;
     if config.inbox.host_epoch.as_ref()
@@ -186,12 +186,14 @@ pub(crate) async fn retire_checkpoint_cache(
         .client(config.inbox.node.clone())?
         .read_cache_cutoff(&item.cache)
         .await?;
+    // The original lease still binds the immutable pin set. An idle host may
+    // retire a copy approved by a historical pin if no active dependency uses it.
     let receipt = cache::retirement::release(
         &config.template_cache,
         &mut journal,
         &preparation.root,
         &item.cache,
-        &pins,
+        &protected_descriptors,
         |journal| {
             journal.retire_checkpoint_material_version(&preparation.root, &item.version)?;
             Ok(())
@@ -205,12 +207,21 @@ fn protected_cache_descriptors(
     config: &HostConfig,
     node_config: &sandproof_node::NodeConfig,
 ) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
-    let mut pins = node_config
-        .hot_fanout_template
-        .iter()
-        .chain(&node_config.retained_hot_fanout_templates)
-        .map(|pin| pin.descriptor_digest)
-        .collect::<Vec<_>>();
+    let mut descriptors = Vec::new();
+    if let Some(save) = &config.checkpoint_save {
+        descriptors.extend([
+            save.template.into_bytes(),
+            save.local_descriptor_digest.into_bytes(),
+        ]);
+    }
+    if let Some(preparation) = &config.checkpoint_preparation {
+        descriptors.extend(
+            preparation
+                .readers
+                .iter()
+                .map(|reader| reader.descriptor.into_bytes()),
+        );
+    }
     if let Some(catalog) = &config.native.templates {
         for template in &catalog.templates {
             if template
@@ -224,7 +235,7 @@ fn protected_cache_descriptors(
             {
                 return Err("a protected native template uses the managed cache".into());
             }
-            pins.push(
+            descriptors.push(
                 template
                     .canonical_digest()
                     .map_err(|_| "invalid protected native template descriptor")?,
@@ -233,10 +244,11 @@ fn protected_cache_descriptors(
     }
     if node_config.rootfs.starts_with(&config.template_cache.root)
         || node_config.kernel.starts_with(&config.template_cache.root)
+        || config.protected_bootstrap_path.starts_with(&config.template_cache.root)
     {
         return Err("the protected host bootstrap uses the managed cache".into());
     }
-    Ok(pins)
+    Ok(descriptors)
 }
 
 /// Explicit provisioning; neither normal service startup nor audit may create
