@@ -29,7 +29,7 @@ fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::Re
     settings["capture"]["layout_parent"] = path("c");
     let native = &mut settings["native"];
     native["namespace"] = json!(namespace);
-    native["database"] = path("db");
+    native["database"] = path("db/controller.db");
     native["node_state_dir"] = path("node");
     native["chroot_base"] = path("c/v");
     native["kernel"] = path("kernel");
@@ -43,7 +43,7 @@ fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::Re
     profile["service_data"][0]["root"] = path("c/s");
     let pool = &mut profile["pools"][0];
     pool["namespace"] = json!(namespace);
-    pool["database"] = path("db");
+    pool["database"] = path("db/controller.db");
     pool["node_state_dir"] = path("node");
     pool["chroot_base"] = path("c/v");
     pool["runtime_copy_bytes"] = json!(1024 * 1024);
@@ -56,6 +56,7 @@ fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::Re
         fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     for name in [
+        "db",
         "node",
         "c",
         "c/v",
@@ -87,7 +88,7 @@ fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::Re
     let disk_bytes = 4096;
     let worker = LinuxWorker::new(node).unwrap();
     let mut journal = ControllerJournal::open_complete(
-        root.join("db"),
+        root.join("db/controller.db"),
         &config.native.namespace,
         contract.bounded,
         contract.maintenance,
@@ -128,6 +129,7 @@ async fn protected_registered_host_dispatches_selected_create_and_rejects_unknow
         .prefix("sp-create-")
         .tempdir_in("/var/lib")
         .unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let certificates = tls::certificates_with_dual_roles();
     let limits = Limits::new(4, Duration::from_secs(2), Duration::from_secs(5)).unwrap();
     let inbox = current::config();
