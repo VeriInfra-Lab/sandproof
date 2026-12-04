@@ -36,8 +36,10 @@ const CONFIG_BYTES: usize = 1024 * 1024;
 const TLS_FILE_BYTES: usize = 64 * 1024;
 mod artifacts;
 mod builds;
+mod carrier_append;
 pub use artifacts::{ArtifactAssembly, ArtifactPeer};
 pub use builds::PrivateBuildBoundary;
+pub use carrier_append::CarrierAppendReceipt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssemblyError {
@@ -117,6 +119,8 @@ struct BranchingFile {
 #[serde(deny_unknown_fields)]
 struct CheckpointSaveFile {
     limits: crate::checkpoint::CheckpointLimits,
+    #[serde(default)]
+    owner_retention: Vec<crate::checkpoint::CheckpointOwnerRetention>,
     revision: sandproof_protocol::ResourceId,
     scope: sandproof_protocol::ResourceId,
     storage_bytes: std::num::NonZeroU64,
@@ -651,7 +655,12 @@ fn checkpoint_registration(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let metadata = metadata
-        .with_registered_checkpoint_versions(saved.limits, templates, registrations)
+        .with_registered_checkpoint_versions(
+            saved.limits,
+            templates,
+            registrations,
+            saved.owner_retention,
+        )
         .map_err(|_| invalid())?;
     Ok((
         metadata,

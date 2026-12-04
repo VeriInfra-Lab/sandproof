@@ -972,6 +972,30 @@ impl CheckpointLedger {
             .map(|binding| binding.material)
     }
 
+    pub(crate) fn append_whole_root_from(
+        &mut self,
+        expected: &Self,
+        revision: &ResourceId,
+    ) -> Result<(), DecisionError> {
+        let prior = self.whole_root.as_ref().ok_or(DecisionError::Conflict)?;
+        let material = expected
+            .whole_root_material(revision)
+            .ok_or(DecisionError::Invalid)?;
+        if self.templates.contains(revision) {
+            return Err(DecisionError::Conflict);
+        }
+        let mut registrations: Vec<_> = prior
+            .entries()
+            .iter()
+            .map(|entry| (entry.revision.clone(), entry.material))
+            .collect();
+        registrations.push((revision.clone(), material));
+        self.templates.push(revision.clone());
+        self.templates
+            .sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+        self.register_whole_roots(registrations)
+    }
+
     fn config_valid(&self) -> bool {
         self.limits.valid()
             && self.whole_root.as_ref().is_none_or(|registration| {

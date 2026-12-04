@@ -38,6 +38,9 @@ async fn run(command: cli::Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve(path) => linux::host_entry::serve(&path).await,
         Command::Audit(path) => linux::host_entry::audit(&path),
         Command::ObserveCenter(path) => linux::host_entry::observe_center(&path).await,
+        Command::RetireCheckpointCache(config, request) => {
+            linux::host_entry::retire_checkpoint_cache(&config, &request).await
+        }
         Command::Relay => sandproof_host_service::data_gateway::relay().await,
         Command::RelayBranch(port) => {
             sandproof_host_service::data_gateway::relay_branch(port).await

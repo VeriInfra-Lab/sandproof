@@ -2824,6 +2824,89 @@ fn whole_root_v7_and_fork4_keep_their_original_save_and_reader() {
 }
 
 #[test]
+fn adopted_capture_allows_retirement_after_original_material_removal() {
+    let (fixture, mut journal) = Fixture::new(4);
+    let install = |journal: &mut ControllerJournal, name: &str, sequence, revision: &str| {
+        let mut plan = plan(name, sequence);
+        plan.template_revision = revision.try_into().unwrap();
+        plan.template = digest(revision.as_bytes());
+        plan.scope = version::WHOLE_ROOT.try_into().unwrap();
+        plan.files[1].name = "layer-00".try_into().unwrap();
+        let intent = save_intent_for_plan(&plan, 64);
+        plan.accepted_request = serde_json::to_vec(&intent).unwrap();
+        let version = material_version(
+            &plan,
+            CheckpointMaterialFormat::WholeRootV1,
+            name.as_bytes(),
+        );
+        journal
+            .register_checkpoint_material_version(&fixture.material, &version)
+            .unwrap();
+        let template = plan.template;
+        journal
+            .bind_captured_whole_root_version(&fixture.material, &mut plan, template)
+            .unwrap();
+        assert!(
+            journal
+                .admit_checkpoint_capture(&fixture.material, &intent, Some(&version.key))
+                .unwrap()
+        );
+        (plan, version)
+    };
+    let (old, old_version) = install(&mut journal, "old-b", 2, "old-v6-carrier");
+    let blocked = |journal: &mut ControllerJournal| {
+        assert!(matches!(
+            journal.retire_checkpoint_material_version(&fixture.material, &old_version.key),
+            Err(JournalError::Conflict)
+        ));
+    };
+    blocked(&mut journal);
+    journal
+        .reserve_checkpoint_materials(&fixture.material, &old)
+        .unwrap();
+    blocked(&mut journal);
+    fixture.stage(&mut journal, &old);
+    blocked(&mut journal);
+    let old_adoption = journal
+        .adopt_checkpoint_materials(&fixture.material, &old)
+        .unwrap();
+    blocked(&mut journal);
+    let (new, new_version) = install(&mut journal, "new-b", 6, "new-v7-carrier");
+    let new_adoption = fixture.save(&mut journal, &new);
+    let retirement = material_retirement(&old_adoption, 9);
+    assert!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &retirement, 50)
+            .unwrap()
+            .is_some()
+    );
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    journal
+        .retire_checkpoint_material_version(&fixture.material, &old_version.key)
+        .unwrap();
+    journal
+        .claim_checkpoint_material_dependency_retirement(
+            &fixture.material,
+            &old_version.key.template,
+        )
+        .unwrap();
+    journal
+        .with_versioned_checkpoint_reader(
+            &fixture.material,
+            &material_work(&new_adoption, 10),
+            &[new_version.writer_runtime],
+            |reader, material| {
+                assert_eq!(reader.version, new_version);
+                assert_eq!(material[0].plan(), &new);
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
 fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
     let (fixture, mut journal) = Fixture::new(4);
     let a = plan("a", 1);
@@ -2954,4 +3037,79 @@ fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
         journal.register_checkpoint_material_version(&fixture.material, &new),
         Err(JournalError::Conflict)
     ));
+}
+
+#[test]
+fn dependency_release_binds_one_replica_across_reopen() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (fixture, mut journal) = Fixture::new(1);
+    let original = plan("original", 1);
+    let version = material_version(&original, CheckpointMaterialFormat::WorkspaceV1, b"writer");
+    let replica = tempfile::tempdir().unwrap();
+    let file = replica.path().join("base");
+    fs::write(&file, version.base.as_bytes()).unwrap();
+    let identity = fs::metadata(&file).unwrap();
+    let binding = CheckpointDependencyRelease {
+        dependency: version.base,
+        object: digest(b"manager-owned replica key"),
+        manifest: digest(b"original immutable manifest"),
+        device: identity.dev(),
+        inode: identity.ino().try_into().unwrap(),
+    };
+    journal
+        .register_checkpoint_material_version(&fixture.material, &version)
+        .unwrap();
+    assert!(matches!(
+        journal.begin_checkpoint_dependency_release(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
+    assert!(file.is_file());
+    journal
+        .retire_checkpoint_material_version(&fixture.material, &version.key)
+        .unwrap();
+    journal
+        .claim_checkpoint_material_dependency_retirement(&fixture.material, &version.base)
+        .unwrap();
+    assert!(matches!(
+        journal.complete_checkpoint_dependency_release(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .begin_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Pending
+    );
+    drop(journal);
+    // Model the manager's synchronized removal followed by a lost receipt.
+    fs::remove_file(&file).unwrap();
+    File::open(replica.path()).unwrap().sync_all().unwrap();
+    let mut journal = fixture.reopen();
+    assert_eq!(
+        journal
+            .begin_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Pending
+    );
+    let mut changed = binding.clone();
+    changed.manifest = digest(b"replacement manifest");
+    assert!(matches!(
+        journal.complete_checkpoint_dependency_release(&fixture.material, &changed),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .complete_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Completed
+    );
+    drop(journal);
+    assert_eq!(
+        fixture
+            .reopen()
+            .begin_checkpoint_dependency_release(&fixture.material, &binding)
+            .unwrap(),
+        CheckpointDependencyReleaseState::Completed
+    );
 }
