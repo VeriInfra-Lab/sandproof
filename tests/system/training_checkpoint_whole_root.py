@@ -307,10 +307,11 @@ def restored_b(sandbox, plan, workload, before_save, *, require_defaults=False):
     defaults = sdk_defaults(sandbox) if require_defaults else None
     system = system_view(sandbox, plan, tree=False, marker='twelve')
     before = workload_witness(workload.observe(sandbox), 12)
+    require(all(before[field]==before_save[field] for field in ('pid','nonce')),
+            'original B worker PID or memory differs before advancing')
     after = workload_witness(workload.observe(sandbox, 1), 13)
-    require(before['pid']==after['pid']==before_save['pid']
-            and before['nonce']==after['nonce']==before_save['nonce']
-            and before['start_ticks']==after['start_ticks'], 'original B worker PID, memory or FD differs')
+    require(all(after[field]==before[field] for field in ('pid','nonce','start_ticks')),
+            'original B worker identity or memory changed while advancing')
     result = dict(before=before, after=after, system=system)
     if defaults is not None:
         result['sdk_defaults'] = defaults
@@ -436,36 +437,65 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
     request, view = submit(routes,client,dict(kind='restore',expected=expected,checkpoint=checkpoint),
                            output,'whole-root-restore',fault=fault)
     key = routes.key(request)
-    report = dict(operation=key,redis=store.center(key,request,view),
-                  host=store.read_work(checkpoint,manifest,key,1))
-    require(report['host']['reader_runtime_sha256']==bytes(bundle['whole_root_material']['writer_runtime']).hex(),
-            'Restore did not use the sealed whole-root self-reader')
-    if fault is not None:
-        verify_failed_session_restore(client,sdk,workload,store,output,report,expected,view,key,
-                                      c['worker'],physical,fault)
-        report['root'] = system_view(sdk,plan,tree=True,marker='twenty')
-    else:
+    report = dict(operation=key)
+    if fault is None:
         outcome = view['outcome']
-        require(outcome['state']=='ready' and outcome['completion']['kind']=='restored'
-                and report['host']['completed']==1 and report['host']['evidence']==report['redis']['prepared'],
-                'original Restore lacks matching physical preparation')
+        require(outcome['state']=='ready' and outcome['completion']['kind']=='restored',
+                'original Restore did not publish restored')
         current = outcome['completion']['current']
         old,new = expected['execution'],current['execution']
-        require(new['session']==old['session'] and new['target']==old['target']
+        require(all(new[field]==old[field] for field in ('session','target','incarnation'))
                 and new['generation']>old['generation'] and current['version']>expected['version'],
                 'actual Restore selected a different target or no new generation')
+
+    report['redis'] = store.center(key,request,view)
+    writer = bytes(bundle['whole_root_material']['writer_runtime']).hex()
+
+    def verify_prepared(host):
+        require(host['reader_runtime_sha256']==writer,
+                'Restore did not use the sealed whole-root self-reader')
+        require(host['completed']==1 and host['evidence']==report['redis']['prepared'],
+                'original Restore lacks matching physical preparation')
+
+    def observe_sdk(host):
+        verify_prepared(host)
+        # Published activation binds the SDK route before the old source and reader settle.
         report['protected_route'] = prove_restore_route(store,key,request,view,manifest,
-                                                        report['host']['evidence'][0],physical['source'])
-        report['source_retirement'] = store.finish_source(key,old)
+                                                        host['evidence'][0],physical['source'])
         original_token = client.data_token
         replacement = connect(client,new['session'])
         require(replacement._envd_access_token!=original_token,'Restore reused the original credential')
         client.sdk()
         require(client.data_token==replacement._envd_access_token,'replacement credential changed during readback')
         report['replacement_connect_running'] = original_running(client, after_sdk_connect=True)
+        require(original_token in client.previous_tokens, 'original Restore credential missing from denial probe')
         client.assert_previous_tokens_closed()
+        write_once(output/'whole-root-restore-authorization.json',
+                   dict(operation=key, execution=new, protected_route=report['protected_route'],
+                        replacement_connect_running=report['replacement_connect_running'],
+                        original_credential_http=401, observed_at_ns=time.time_ns()))
         report['restored'] = restored_b(replacement, plan, workload, bundle['source']['sdk'],
                                         require_defaults=uses_sdk_defaults(saved['template_revision']))
+        write_once(output/'whole-root-restore-sdk.json',
+                   dict(operation=key, execution=new, restored=report['restored'],
+                        observed_at_ns=time.time_ns()))
+
+    report['host'] = store.read_work(checkpoint,manifest,key,1,
+                                    on_prepared=observe_sdk if fault is None else None)
+    if fault is not None:
+        require(report['host']['reader_runtime_sha256']==writer,
+                'Restore did not use the sealed whole-root self-reader')
+        verify_failed_session_restore(client,sdk,workload,store,output,report,expected,view,key,
+                                      c['worker'],physical,fault)
+        report['root'] = system_view(sdk,plan,tree=True,marker='twenty')
+    else:
+        verify_prepared(report['host'])
+        write_once(output/'whole-root-restore-reader-settled.json',
+                   dict(operation=key, host=report['host'], observed_at_ns=time.time_ns()))
+        report['source_retirement'] = store.finish_source(key,old)
+        write_once(output/'whole-root-restore-source-settled.json',
+                   dict(operation=key, execution=old, source_retirement=report['source_retirement'],
+                        observed_at_ns=time.time_ns()))
     replay(routes,client,request,view)
     require(client.read_json('GET',PREFIX+'/checkpoints/'+path_id(checkpoint),key=client.owner_key)==saved,
             'Restore changed original public B')

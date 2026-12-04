@@ -162,7 +162,8 @@ class Stores:
         require((meta.st_dev, meta.st_ino) == self.identity, 'original host database changed')
         return value
 
-    def read_work(self, checkpoint, manifest, key, maximum):
+    def read_work(self, checkpoint, manifest, key, maximum, *, on_prepared=None):
+        """Wait for this reader to finish. Optionally observe its preparation once before that wait."""
         def read(conn):
             rows = conn.execute(
                 'SELECT r.operation,r.binding,r.finished,p.binding,p.evidence '
@@ -172,7 +173,7 @@ class Stores:
             matches = [row for row in rows if json.loads(row[0]) == key]
             if maximum == 0:
                 require(not matches, 'refused operation allocated host work')
-                return dict(readers=0, plans=[])
+                return True, dict(readers=0, plans=[])
             if not matches:
                 return None
             [(original, binding, finished, prep, evidence)] = matches
@@ -188,9 +189,9 @@ class Stores:
                     and current['material']['checkpoint'] == checkpoint
                     and bytes(current['material']['manifest']).hex() == manifest,
                     'host reader names a different node, request or adopted B')
-            if finished == 0:
+            require(finished in (0, 1), 'unexpected original reader state')
+            if finished == 0 and on_prepared is None:
                 return None
-            require(finished == 1, 'unexpected original reader state')
             item = dict(readers=1, reader_binding_sha256=hashlib.sha256(binding).hexdigest(), plans=[])
             if runtime is not None:
                 item['reader_runtime_sha256'] = bytes(runtime).hex()
@@ -205,7 +206,16 @@ class Stores:
                 item.update(plans=[bytes(value).hex() for value in plans],
                             evidence=[evidence[i:i + 32].hex() for i in range(0, len(evidence), 32)],
                             completed=sum(any(evidence[i:i + 32]) for i in range(0, len(evidence), 32)))
-            return item
-        while (value := self.host(read)) is None:
+            return finished, item
+        while True:
+            if (observed := self.host(read)) is not None:
+                finished, value = observed
+                if on_prepared is not None:
+                    # The SQLite snapshot is closed before making any SDK request.
+                    on_prepared(value)
+                    on_prepared = None
+                    # The callback may overlap a change to the original reader.
+                    continue
+                if finished:
+                    return value
             time.sleep(min(.05, remaining(self.deadline)))
-        return value

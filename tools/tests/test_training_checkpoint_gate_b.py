@@ -1,4 +1,5 @@
 """Regression checks for the public Gate B transport and SQLite observer."""
+from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,7 +12,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/system'))
@@ -24,10 +25,125 @@ from training_checkpoint_gate_b import (
     Stores, close_branches, observe_hidden_batch, prove_restore_route, verify_prepare_failure,
     verify_reopened_restore_fence,
 )
-from training_checkpoint_whole_root import check_initial_root, install, read_package_assets
+from training_checkpoint_whole_root import (
+    WHOLE_ROOT_SCOPE, check_initial_root, install, read_package_assets, restored_b, run_restore_slice,
+)
 
 
 class GateBTests(unittest.TestCase):
+    def test_restore_ready_records_sdk_before_settlement(self):
+        key = dict(window=1, sequence=3)
+        old = dict(session='sandbox-1', target={'kind': 'session'}, incarnation=1, generation=1)
+        new = dict(old, generation=2)
+        expected = dict(execution=old, version=2)
+        view = dict(outcome=dict(state='ready', completion=dict(
+            kind='restored', current=dict(execution=new, version=3))))
+        saved = dict(scope=WHOLE_ROOT_SCOPE, checkpoint='b', template_revision='test')
+        bundle = dict(save=dict(result=dict(outcome=dict(completion=dict(checkpoint=saved)))),
+                      adoption=dict(plan=dict(scope=WHOLE_ROOT_SCOPE), manifest_sha256='manifest',
+                                    protected_path='/protected/b'),
+                      whole_root_material=dict(writer_runtime=[1]*32), source=dict(sdk={}))
+        witness = dict(before={'counter': 12}, after={'counter': 13})
+        for blocked in ('target', 'qualification', 'route', 'reader', 'source', None):
+            with self.subTest(blocked=blocked), TemporaryDirectory() as tmp, ExitStack() as stack:
+                output = Path(tmp).resolve()
+                client = Mock(spec=PublicUnloadScenario, owner_key='owner',
+                              data_token='old-token', previous_tokens=[])
+                client.read_json.return_value = saved
+                replacement = SimpleNamespace(_envd_access_token='new-token')
+
+                def refresh_token():
+                    client.previous_tokens.append(client.data_token)
+                    client.data_token = replacement._envd_access_token
+
+                client.sdk.side_effect = refresh_token
+                routes = Mock()
+                routes.key.return_value = key
+                store = Mock()
+                store.center.return_value = dict(prepared=['prepared'])
+
+                def read_work(*args, on_prepared):
+                    host = dict(reader_runtime_sha256='01'*32, completed=1, evidence=['prepared'])
+                    if blocked == 'qualification':
+                        host['reader_runtime_sha256'] = '02'*32
+                    on_prepared(host)
+                    sdk_receipt = json.loads((output/'whole-root-restore-sdk.json').read_text())
+                    self.assertEqual(sdk_receipt['operation'], key)
+                    self.assertEqual(sdk_receipt['restored'], witness)
+                    auth = (output/'whole-root-restore-authorization.json').read_text()
+                    self.assertEqual(json.loads(auth)['original_credential_http'], 401)
+                    self.assertNotIn('old-token', auth)
+                    self.assertNotIn('new-token', auth)
+                    if blocked == 'reader':
+                        raise TimeoutError('reader')
+                    return host
+
+                store.read_work.side_effect = read_work
+                store.finish_source.return_value = {'evidence_sha256': 'retired'}
+                if blocked == 'source':
+                    store.finish_source.side_effect = TimeoutError('source')
+                mocked = {name: stack.enter_context(patch('training_checkpoint_whole_root.'+name))
+                          for name in ('verify_files', 'submit', 'prove_restore_route', 'connect',
+                                       'original_running', 'restored_b', 'replay')}
+                selected = deepcopy(view)
+                if blocked == 'target':
+                    selected['outcome']['completion']['current']['execution']['incarnation'] = 2
+                mocked['submit'].return_value = {'action': 'restore'}, selected
+                mocked['prove_restore_route'].return_value = {'listener_sha256': 'listener'}
+                if blocked == 'route':
+                    mocked['prove_restore_route'].side_effect = TimeoutError('route')
+                mocked['connect'].return_value = replacement
+                mocked['original_running'].return_value = {'phase': 'running'}
+                mocked['restored_b'].return_value = witness
+                error = {
+                    'target': (ValueError, 'different target'),
+                    'qualification': (ValueError, 'sealed whole-root self-reader'),
+                    'route': (TimeoutError, 'route'),
+                    'reader': (TimeoutError, 'reader'),
+                    'source': (TimeoutError, 'source'),
+                }.get(blocked)
+                with ExitStack() as outcome:
+                    if error:
+                        outcome.enter_context(self.assertRaisesRegex(*error))
+                    run_restore_slice(client,None,routes,store,bundle,None,None,None,expected,
+                                      {'source': {}},output,whole_root_scope=WHOLE_ROOT_SCOPE)
+
+                mocked['submit'].assert_called_once()
+                self.assertEqual(mocked['replay'].call_count, int(blocked is None))
+                self.assertEqual((output/'whole-root-restore-source-settled.json').exists(), blocked is None)
+                self.assertEqual((output/'whole-root-restore-result.json').exists(), blocked is None)
+                self.assertEqual((output/'whole-root-restore-reader-settled.json').exists(),
+                                 blocked in ('source', None))
+                if blocked in ('target', 'qualification', 'route'):
+                    mocked['connect'].assert_not_called()
+                    mocked['restored_b'].assert_not_called()
+                else:
+                    mocked['connect'].assert_called_once_with(client, 'sandbox-1')
+                    client.assert_previous_tokens_closed.assert_called_once()
+                    mocked['restored_b'].assert_called_once()
+                self.assertEqual(store.read_work.call_count, int(blocked != 'target'))
+                if blocked in ('source', None):
+                    store.finish_source.assert_called_once_with(key, old)
+                else:
+                    store.finish_source.assert_not_called()
+
+    def test_restored_b_validates_worker_before_advancing_once(self):
+        before = dict(pid=225, start_ticks=42, nonce='ab'*32, counter=12, offset=12, file='twelve')
+        after = dict(before, counter=13, offset=13)
+        sdk = object()
+        with patch('training_checkpoint_whole_root.system_view', return_value={}):
+            workload = Mock()
+            workload.observe.side_effect = [before, after]
+            self.assertEqual(restored_b(sdk,None,workload,before)['after'], after)
+            self.assertEqual(workload.observe.call_args_list, [call(sdk), call(sdk, 1)])
+            for wrong in (dict(before,pid=226), dict(before,nonce='cd'*32)):
+                with self.subTest(wrong=wrong):
+                    workload.reset_mock()
+                    workload.observe.side_effect = [wrong]
+                    with self.assertRaisesRegex(ValueError, 'before advancing'):
+                        restored_b(sdk,None,workload,before)
+                    workload.observe.assert_called_once_with(sdk)
+
     def test_training_pause_refusal_uses_one_request_and_checks_original_source(self):
         client = Mock(window=1, sequence=6, owner_key="isolated-owner")
         client.path.return_value = "/protected/sessions/original"
@@ -242,6 +358,18 @@ class GateBTests(unittest.TestCase):
                 conn.execute('UPDATE host_checkpoint_material_reader SET binding=?',
                              (json.dumps(dict(work=reader,runtime=[9]*32)).encode(),))
             self.assertEqual(store.read_work('B','01'*32,key,1)['reader_runtime_sha256'],'09'*32)
+            with sqlite3.connect(store.database) as conn:
+                conn.execute('UPDATE host_checkpoint_material_reader SET finished=0')
+            early = []
+            def observe_prepared(value):
+                with sqlite3.connect(store.database) as conn:
+                    self.assertEqual(conn.execute(
+                        'SELECT finished FROM host_checkpoint_material_reader').fetchone(), (0,))
+                    conn.execute('UPDATE host_checkpoint_material_reader SET finished=1')
+                early.append(value)
+            settled = store.read_work('B','01'*32,key,1,on_prepared=observe_prepared)
+            self.assertEqual(early, [settled])
+            self.assertEqual(settled['reader_runtime_sha256'], '09'*32)
             with sqlite3.connect(store.database) as conn:
                 conn.execute('UPDATE host_checkpoint_material_reader SET binding=?',
                              (json.dumps(dict(work=reader,runtime=[0]*32)).encode(),))
