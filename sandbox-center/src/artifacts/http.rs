@@ -132,6 +132,64 @@ impl ArtifactHttp {
             .body(Body::from(bytes))
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
+    async fn cache_cutoff(
+        &self,
+        peer: CertificatePin,
+        request: Request<Incoming>,
+    ) -> Result<Response<Body>, StatusCode> {
+        use sandproof_internal::cache::{CACHE_RESPONSE_BYTES, CacheAvailability};
+        if request.method() != Method::POST
+            || request.uri().query().is_some()
+            || request.headers().contains_key(header::CONTENT_ENCODING)
+            || request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(hyper::header::HeaderValue::as_bytes)
+                != Some(b"application/json")
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let known = self
+            .peers
+            .iter()
+            .find(|known| known.pins.contains(&peer))
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let bytes = Limited::new(request.into_body(), CACHE_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
+            .to_bytes();
+        let item: CacheAvailability =
+            serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if item.node != known.node {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let permit = Arc::clone(&self.observations)
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let authority = self.authority.clone();
+        let bytes = self
+            .runtime
+            .spawn_blocking(move || {
+                let _permit = permit;
+                let original = authority
+                    .snapshot()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if !original.metadata.cache_cutoff(&item) {
+                    return Err(StatusCode::CONFLICT);
+                }
+                serde_json::to_vec(&item).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            })
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .body(Body::from(bytes))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
     async fn artifact(
         &self,
         peer: CertificatePin,
@@ -185,6 +243,12 @@ impl ArtifactHttp {
                 let original = authority
                     .snapshot()
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if original
+                    .metadata
+                    .cache_is_cut_off(&request.node, &request.revision)
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
                 if !original
                     .center
                     .nodes()
@@ -234,6 +298,8 @@ impl ProtectedHttp for ArtifactHttp {
     ) -> Result<Response<Body>, Infallible> {
         let result = if request.uri().path() == sandproof_internal::cache::READINESS_PATH {
             self.readiness(peer, request).await
+        } else if request.uri().path() == sandproof_internal::cache::CACHE_CUTOFF_PATH {
+            self.cache_cutoff(peer, request).await
         } else {
             self.artifact(peer, request, streaming).await
         };

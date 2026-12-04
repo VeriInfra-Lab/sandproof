@@ -176,6 +176,14 @@ impl SharedBusinessAuthority {
         if writer_revision.is_some_and(|revision| revision != &plan.template_revision) {
             return Err(PortError::Conflict);
         }
+        if current
+            .metadata
+            .cache_cutoffs
+            .iter()
+            .any(|cache| ledger.uses_cutoff_cache(&current.center, &current.metadata, cache, &plan))
+        {
+            return Err(PortError::Conflict);
+        }
         authority
             .decide(|confirmed| {
                 let mut next = confirmed.clone();

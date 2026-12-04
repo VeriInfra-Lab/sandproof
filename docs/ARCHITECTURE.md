@@ -135,6 +135,39 @@ sudo /var/lib/sandproof-host/control/bin/sandproof-host audit --config /var/lib/
 sudo systemctl start sandproof-host.service sandproof-center.service
 ```
 
+已有整根部署追加保留冷载体时，安排中心短暂停服，让 `serve` 退出并交还原 `WriterLease`。原 Redis 继续运行，宿主和在运行的 VM 按原生命周期管理。保留实际旧配置及其摘要，另制备受保护的扩展配置。扩展配置保持原 writer、旧登记、信任域及额度，增加同一模板的新修订与保留载体。
+
+```sh
+sudo -u sandproof-center /var/lib/sandproof-services/center/control/bin/sandproof-center append-checkpoint-carrier --config /var/lib/sandproof-services/center/control/center.json --new-config /var/lib/sandproof-services/center/control/center-expanded.json
+```
+
+命令使用同一个 `WriterLease`、Redis 实例和部署键做整包络 CAS。丢失提交或输出回执时，用原两份配置重复同一条命令。已提交的同参重放会持久确认原包络，推进 `revision` 并返回 `already_registered=true`。登记集合、B、业务操作和占额保持原值。
+
+收到成功回执后，用扩展配置执行 `audit` 并核对结果。核验新旧宿主载体、既有 B 及在途物理引用后，才用保留两套登记的配置切换默认写者。宿主未就绪时可用扩展配置继续以 v6 为默认，前提是原 v6 载体和材料仍可服务。切换后回退也使用该扩展配置。
+
+追加明确拒绝且原配置的 `audit` 成功时，保留失败回执及两份配置，按原配置恢复中心。提交状态未知时保持中心停服，用原输入取得耐久回执。若始终无法确定归属或两份配置皆无法审计，保留原 Redis、配置和材料，交由原部署负责人恢复。已经提交的扩展账本使用与之匹配的配置恢复。
+
+清退旧冷载体的受管本地副本时，先确认默认写者已经切换，并保留全局模板原件。
+中心短暂停服交还原 `WriterLease`，Redis 继续运行。用中心账号读取受保护的
+请求文件，按同一部署、节点代际、修订和描述符摘要建立耐久 cutoff。
+
+```sh
+sandproof-center cutoff-checkpoint-cache --config "$center_config" --request "$center_cutoff_request"
+```
+
+保留中心 cutoff 回执，再启动中心以便原宿主经节点 mTLS 读回。等原宿主的
+VM、槽位和未决动作按生命周期结清后退出宿主服务，保留原 `HostLease` 与
+缓存的受保护配置。宿主运维请求包含同一 `cache` 和绑定的原 `version`，
+由原宿主运维入口核对真实目录、原清单和原 SQLite，再删除和同步具体本地副本。
+
+```sh
+sandproof-host retire-checkpoint-cache --config "$host_config" --request "$host_retirement_request"
+```
+
+任一阶段回复未知时用同一请求读回或续办。中心 cutoff 关闭新资格，宿主回执
+持久确认本地物理释放。宿主保留原租约登记的模板 pin。活跃 Save 写者和读者按修订及
+描述摘要继续阻止清退，静态模板、宿主引导和有效材料依赖也继续受保护。
+
 普通 CI 检查解析、组件与工具，不启动产品 VM。两级晋升采用同一个监督器、同一候选双产物/版本清单和固定两题原解答/评分，SDK 只指向中心。成功、失败、取消均核对原全局→本地映射与真实残留，不能用旧单服务报告满足新链路。DK 与两题范围见[验收清单](testing-plan.md)，部署与离线缓存见[CI 运行环境](ci.md)。
 
 证明和工程验收按实际输入版本分别复用；覆盖范围及未完成连接见[覆盖记录](proof-coverage.md#current-status)。并发义务、锁范围和有限工作槽以模块合同及实际实现为准；相关设计背景见 [#284](https://github.com/VeriInfra-Lab/sandproof/issues/284)，不从历史实现推导当前吞吐保证。
