@@ -113,6 +113,50 @@ impl RestoreWorkRequest {
     }
 }
 
+/// Exact new-generation credential preparation from the original Resume claim.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreLaunchTarget {
+    original_workspace: sandproof_protocol::checkpoint::host::InitialWorkspaceTarget,
+    generation: Generation,
+    work_binding: ContentDigest,
+}
+
+impl RestoreLaunchTarget {
+    #[cfg(feature = "durable")]
+    pub(crate) fn from_work(
+        original_workspace: sandproof_protocol::checkpoint::host::InitialWorkspaceTarget,
+        work: &RestoreWorkRequest,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            original_workspace,
+            generation: work.generation(),
+            work_binding: work.binding_digest()?,
+        })
+    }
+
+    #[must_use]
+    pub const fn original_workspace(
+        &self,
+    ) -> &sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
+        &self.original_workspace
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// Compare a later physical dispatch with the original immutable work.
+    /// # Errors
+    /// An unencodable work identity cannot match.
+    pub fn matches_work(&self, work: &RestoreWorkRequest) -> serde_json::Result<bool> {
+        Ok(self.generation == work.generation()
+            && self.original_workspace.session == work.intent().request.binding.session
+            && self.work_binding == work.binding_digest()?)
+    }
+}
+
 /// Constructed only after the original dispatch transaction has recorded the
 /// irreversible `MayHaveExecuted` state for this exact candidate and action.
 /// Losing the reply does not authorize a second load from the source bundle.

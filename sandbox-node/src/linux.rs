@@ -231,6 +231,8 @@ struct GuestSecret {
     hot_fanout: Option<HotFanoutTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_target: Option<sandproof_controller_service::capture::RestoreLaunchTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

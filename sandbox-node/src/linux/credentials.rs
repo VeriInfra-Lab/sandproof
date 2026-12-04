@@ -134,6 +134,50 @@ fn initial_workspace<'a>(
     }
 }
 
+fn launch_targets<'a>(
+    pin: Option<&HotFanoutTemplate>,
+    target: &'a sandproof_controller_service::application::LifecycleLaunchTarget,
+    generation: core::Generation,
+) -> NodeResult<(
+    Option<&'a InitialWorkspaceTarget>,
+    Option<&'a sandproof_controller_service::capture::RestoreLaunchTarget>,
+)> {
+    use sandproof_controller_service::application::LifecycleLaunchTarget;
+    match target {
+        LifecycleLaunchTarget::Unmanaged => Ok((initial_workspace(pin, None)?, None)),
+        LifecycleLaunchTarget::Create(workspace) => {
+            Ok((initial_workspace(pin, Some(workspace))?, None))
+        }
+        LifecycleLaunchTarget::Resume(restore) => {
+            if restore.generation() != generation {
+                return Err("restore launch target belongs to another generation".into());
+            }
+            let restored = pin.is_some_and(|pin| pin.checkpoint_bootstrap);
+            Ok((None, restored.then_some(restore)))
+        }
+    }
+}
+
+fn launch_secret(
+    pin: Option<&HotFanoutTemplate>,
+    target: &sandproof_controller_service::application::LifecycleLaunchTarget,
+    generation: core::Generation,
+    token: &str,
+    options: &CreateOptions,
+) -> NodeResult<GuestSecret> {
+    let (workspace, restore_target) = launch_targets(pin, target, generation)?;
+    Ok(GuestSecret {
+        generation,
+        token: token.to_owned(),
+        sha512: hash_token(token),
+        env_vars: options.env_vars.clone(),
+        template: options.template.clone(),
+        hot_fanout: pin.cloned(),
+        workspace: workspace.cloned(),
+        restore_target: restore_target.cloned(),
+    })
+}
+
 pub(super) fn secret_file_name(
     namespace: &str,
     sandbox: core::SandboxId,
@@ -378,7 +422,13 @@ impl LinuxWorker {
         token: &str,
         options: &CreateOptions,
     ) -> NodeResult<()> {
-        self.put_lifecycle_launch_secret(sandbox, generation, token, options, None)
+        self.put_lifecycle_launch_secret(
+            sandbox,
+            generation,
+            token,
+            options,
+            &sandproof_controller_service::application::LifecycleLaunchTarget::Unmanaged,
+        )
     }
 
     pub(crate) fn put_lifecycle_launch_secret(
@@ -387,7 +437,7 @@ impl LinuxWorker {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> NodeResult<()> {
         self.credential_context(sandbox, generation)?;
         options.validate()?;
@@ -408,22 +458,12 @@ impl LinuxWorker {
         }) {
             return Err("invalid guest initialization variable".into());
         }
-        let sha512 = hash_token(token);
         let hot_fanout = approved_deployment_template(
             self.config.hot_fanout_template.as_ref(),
             &self.config.retained_hot_fanout_templates,
             options.template.as_ref(),
         )?;
-        let workspace = initial_workspace(hot_fanout, workspace)?;
-        let value = GuestSecret {
-            generation,
-            token: token.to_owned(),
-            sha512,
-            env_vars: env_vars.clone(),
-            template: options.template.clone(),
-            hot_fanout: hot_fanout.cloned(),
-            workspace: workspace.cloned(),
-        };
+        let value = launch_secret(hot_fanout, target, generation, token, options)?;
         let path = self.secret_path(sandbox, generation);
         self.write_node_json(&path, &value)
     }
@@ -506,15 +546,15 @@ impl LinuxWorker {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> NodeResult<bool> {
         let Some(stored) = self.bound_launch_secret(sandbox, generation, options)? else {
             return Ok(false);
         };
-        if initial_workspace(self.require_hot_fanout_pin(&stored)?, workspace)?
-            != stored.workspace.as_ref()
-        {
-            return Err("stored workspace target differs from accepted Create".into());
+        let (workspace, restore) =
+            launch_targets(self.require_hot_fanout_pin(&stored)?, target, generation)?;
+        if workspace != stored.workspace.as_ref() || restore != stored.restore_target.as_ref() {
+            return Err("stored credential differs from the original launch target".into());
         }
         Ok(true)
     }
@@ -720,6 +760,9 @@ impl LinuxWorker {
         if generation == 0
             || value.generation != generation
             || value.token.len() < 32
+            || value.restore_target.as_ref().is_some_and(|restore| {
+                restore.generation() != generation || value.workspace.is_some()
+            })
             || value.sha512.len() != 128
             || hash_token(&value.token) != value.sha512
             || value
@@ -1394,3 +1437,7 @@ mod hot_fanout_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "credentials_restore_tests.rs"]
+mod restore_tests;
