@@ -286,8 +286,19 @@ impl LinuxWorker {
     ) -> NodeResult<(sandbox_runtime::Runtime, Option<[u8; 32]>)> {
         let runtime_config = self.runtime_config(sandbox, vm)?;
         let launch = self.secret(sandbox, generation)?;
-        if self.persistent_unload_parent(&launch)? != work.branch_install().is_some() {
+        let protected = self.persistent_unload_parent(&launch)?;
+        if protected != work.branch_install().is_some() {
             return Err("whole-VM restore requires the original protected installation".into());
+        }
+        if protected
+            && !launch
+                .restore_target
+                .as_ref()
+                .map(|target| target.matches_work(work))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Err("restore credential lacks the original persisted source and target".into());
         }
         let check_boot_pin = runtime_config.workcheckpoint_legacy_mmio
             || self

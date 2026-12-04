@@ -186,10 +186,10 @@ fn full(source: &SourceWorkRecord) -> FullCaptureWorkRequest {
     }
 }
 
-pub(super) fn terminal(
+pub(super) fn unloaded(
     path: &Path,
     state: &Arc<Mutex<local::State>>,
-) -> (AcceptedLifecycleIntent, MaterialRetirementObservation) {
+) -> (ControllerJournal, SourceWorkRecord, AcceptedLifecycleIntent) {
     let app = current::application(path, state.clone(), true);
     app.establish_lifecycle_host_epoch().unwrap();
     let mut unload = current::request();
@@ -246,6 +246,20 @@ pub(super) fn terminal(
     journal
         .release_host_slot(context, |_| Ok(()), &mut NeverCrash)
         .unwrap();
+    (journal, source, unload)
+}
+
+pub(super) fn terminal(
+    path: &Path,
+    state: &Arc<Mutex<local::State>>,
+) -> (AcceptedLifecycleIntent, MaterialRetirementObservation) {
+    let (mut journal, source, unload) = unloaded(path, state);
+    let sandbox = journal
+        .lifecycle_work_state(&unload, &current::context())
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
     let mut destroy = unload;
     destroy.accepted_version = 3;
     destroy.request.binding.expected = ExpectedSession::Version(2);

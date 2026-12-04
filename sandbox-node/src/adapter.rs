@@ -1340,10 +1340,10 @@ impl LaunchConfiguration for NodeHost {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> Result<(), ApplicationError> {
         self.worker
-            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, target)
             .map_err(|error| {
                 busy(
                     error.as_ref(),
@@ -1358,10 +1358,10 @@ impl LaunchConfiguration for NodeHost {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> Result<bool, ApplicationError> {
         self.worker
-            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
+            .has_lifecycle_launch_secret(sandbox, generation, options, target)
             .map_err(|error| {
                 busy(
                     error.as_ref(),

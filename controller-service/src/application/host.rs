@@ -9,6 +9,14 @@ use sandproof_protocol::{WorkAction, WorkReceipt};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
+/// Original authority for the host's new-generation credential record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleLaunchTarget {
+    Unmanaged,
+    Create(sandproof_protocol::checkpoint::host::InitialWorkspaceTarget),
+    Resume(crate::capture::RestoreLaunchTarget),
+}
+
 /// Shared receipt evidence type; this grants neither execution nor observation.
 pub trait WorkEvidence {
     type Evidence: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send;
@@ -621,7 +629,7 @@ pub trait LaunchConfiguration {
         self.has_launch_config(sandbox, generation, &options.env_vars)
     }
 
-    /// Store the exact trusted Create target with the native launch credential.
+    /// Store the native launch credential for the exact trusted launch target.
     /// # Errors
     /// Refuses an invalid or conflicting original launch configuration.
     fn put_lifecycle_launch_config(
@@ -630,7 +638,7 @@ pub trait LaunchConfiguration {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        _target: &LifecycleLaunchTarget,
     ) -> Result<(), ApplicationError> {
         self.put_bound_launch_config(sandbox, generation, token, options)
     }
@@ -642,7 +650,7 @@ pub trait LaunchConfiguration {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        _target: &LifecycleLaunchTarget,
     ) -> Result<bool, ApplicationError> {
         self.has_bound_launch_config(sandbox, generation, options)
     }

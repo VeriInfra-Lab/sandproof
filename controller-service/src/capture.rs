@@ -24,7 +24,10 @@ pub use continuation::{
 pub use launch::{
     CaptureWorkerBinding, FullCaptureLaunchPermit, FullCaptureResult, PreparedFullCapture,
 };
-pub use restore::{RestoreActivationPermit, RestoreCandidateExitObservation, RestoreWorkRequest};
+pub use restore::{
+    RestoreActivationPermit, RestoreCandidateExitObservation, RestoreLaunchTarget,
+    RestoreWorkRequest,
+};
 pub use retirement::{
     CaptureMaterialRetirementRequest, MATERIAL_RETIREMENT_PLAN_MAX_BYTES,
     MaterialRetirementObservation, MaterialRetirementPermit,

@@ -81,6 +81,31 @@ fn work(record: &SourceWorkRecord) -> Result<RestoreWorkRequest, JournalError> {
     .with_branch_revocations(claim.branch_revocations()))
 }
 
+/// Read the exact current Resume authority from the enclosing inbox transaction.
+pub(in crate::controller::lifecycle_inbox) fn launch_target(
+    connection: &rusqlite::Connection,
+    world: &core::World,
+    intent: &AcceptedLifecycleIntent,
+    key: core::OperationKey,
+    workspace: sandproof_protocol::checkpoint::host::InitialWorkspaceTarget,
+) -> Result<crate::capture::RestoreLaunchTarget, JournalError> {
+    let sources = codec::load(connection)?.ok_or(JournalError::UnsupportedStore)?;
+    let record = sources
+        .records
+        .iter()
+        .find(|record| {
+            record.restore.as_ref().is_some_and(|claim| {
+                claim.intent == *intent
+                    && claim.local.sandbox == key.sandbox
+                    && claim.local.operation == key.operation
+            })
+        })
+        .ok_or(JournalError::UnresolvedAction)?;
+    validate_record(record, world)?;
+    crate::capture::RestoreLaunchTarget::from_work(workspace, &work(record)?)
+        .map_err(|_| JournalError::CorruptStore)
+}
+
 pub(super) fn validate_record(
     record: &SourceWorkRecord,
     world: &core::World,

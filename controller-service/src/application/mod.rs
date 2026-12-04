@@ -21,8 +21,8 @@ pub use data::{DataAccessPort, DataAuthorization, DataKind, DataTarget};
 pub use data_drain::DataLease;
 #[cfg(feature = "host-artifacts")]
 pub use host::{
-    ControllerHost, DataRelay, HostCapacity, HostSlots, LaunchConfiguration, TemplateArtifacts,
-    WorkEvidence, WorkExecution, WorkRecovery,
+    ControllerHost, DataRelay, HostCapacity, HostSlots, LaunchConfiguration, LifecycleLaunchTarget,
+    TemplateArtifacts, WorkEvidence, WorkExecution, WorkRecovery,
 };
 #[cfg(feature = "durable")]
 pub use relay_child::{RelayReaper, TrackedRelayChild};
