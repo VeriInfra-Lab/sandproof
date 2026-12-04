@@ -487,6 +487,9 @@ def exercise(runtime, deadline, report):
         return run_combined(runtime, runtime.root, deadline, report, upgraded_center=center, upgraded_host=host,
                             fault_directory=runtime.args.whole_root_matrix_fault_directory,
                             normal_fork4=runtime.args.whole_root_matrix_normal_fork4)
+    if getattr(runtime.args, 'gate_a_save_cleanup_exit', False):
+        from training_checkpoint_save_cleanup import exercise_save_cleanup_exit
+        return exercise_save_cleanup_exit(runtime, deadline, report, runtime.args.gate_a_save_cleanup_directory)
     fault_directory = getattr(runtime.args, "whole_root_fork_fault_directory", None)
     if fault_directory is not None:
         from training_checkpoint_fork_fault import exercise_whole_root_fault
@@ -610,6 +613,9 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--whole-root-fork-fault-directory', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal-sha256')
+    parser.add_argument('--gate-a-save-cleanup-directory', type=Path)
+    parser.add_argument('--gate-a-save-cleanup-exit', action='store_true',
+                        help='Destroy the original VM after host-only failed Save cleanup')
     parser.add_argument('--whole-root-packages-manifest', type=Path)
     parser.add_argument('--whole-root-packages-sha256')
     parser.add_argument('--whole-root-packages-source', type=Path)
@@ -642,6 +648,12 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     validate_delete_shared_selection(
         args.gate_b_delete_shared, gate_b=args.gate_b, cold_fork=args.cold_fork,
         package_inputs=package_inputs, matrix=matrix_configure, fault_inputs=fault)
+    need(args.gate_a_save_cleanup_exit == (args.gate_a_save_cleanup_directory is not None)
+         and (not args.gate_a_save_cleanup_exit or
+              args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None
+              and not any(fault) and not any((args.gate_c, args.gate_b_delete_shared, args.gate_b_branch_restore,
+                                             args.gate_b_live_restore, args.gate_b_prepare_failure_directory))),
+         'TargetEnded requires a separate approved whole-root Save cleanup deployment')
     admission = nullcontext()
     if all(fault):
         from training_checkpoint_fork_fault_config import admit_fault_media
@@ -655,7 +667,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
          'fixed original SDK is required')
     original_json(private_path(args.fixture), 1024**2, expected_sha256=args.fixture_sha256)
     root = private_path(args.run_root, directory=True)
-    scenario = ('whole-root-fork-partial-start' if all(fault) else
+    scenario = ('whole-root-save-cleanup-exit' if args.gate_a_save_cleanup_exit else
+                'whole-root-fork-partial-start' if all(fault) else
                 'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
                 'delete-shared' if args.gate_b_delete_shared else
                 'branch-restore' if args.gate_b_branch_restore else
