@@ -357,6 +357,7 @@ impl SharedBusinessAuthority {
                 BranchControlStatus::Released {},
             ) => self.change_branch_batch_observing_release(
                 &request.operation,
+                Some(branch),
                 Some(request),
                 |_, record| {
                     record
@@ -509,12 +510,13 @@ impl SharedBusinessAuthority {
             &mut crate::branch_batch::BranchBatchRecord,
         ) -> Result<(), PortError>,
     ) -> Result<(), PortError> {
-        self.change_branch_batch_observing_release(operation, None, change)
+        self.change_branch_batch_observing_release(operation, branch, None, change)
     }
 
     fn change_branch_batch_observing_release(
         &self,
         operation: &OperationKey,
+        branch: Option<&SandboxId>,
         release: Option<&BranchControlRequest>,
         change: impl FnOnce(
             &Envelope,

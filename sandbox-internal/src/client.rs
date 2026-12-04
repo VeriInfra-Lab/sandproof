@@ -21,12 +21,14 @@ use std::{net::SocketAddr, sync::Arc};
 use tokio::{net::TcpStream, sync::Semaphore, time::timeout};
 use tokio_rustls::TlsConnector;
 
+mod branch_resume_cleanup;
 mod branching;
 mod cache;
 mod checkpoint_preparation;
 mod checkpoint_restore;
 mod checkpoint_retirement;
 mod data;
+mod frozen_lifecycle;
 mod lifecycle;
 mod status;
 

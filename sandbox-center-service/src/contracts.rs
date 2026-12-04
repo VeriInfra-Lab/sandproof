@@ -237,6 +237,28 @@ pub trait CommittedDriver: Send + Sync {
 /// Called from bounded blocking work, with NO center decision lock held.
 pub trait HostPort: Send + Sync + 'static {
     /// # Errors
+    /// An unavailable or changed result leaves the original frozen operation pending.
+    fn frozen_lifecycle(
+        &self,
+        _call: &sandproof_internal::frozen_lifecycle::FrozenLifecycleCall,
+        _deadline: Duration,
+    ) -> Result<sandproof_internal::frozen_lifecycle::FrozenLifecycleReply, PortError> {
+        Err(PortError::Busy)
+    }
+    /// # Errors
+    /// Absence or transport failure cannot settle the original close.
+    fn branch_resume_cleanup(
+        &self,
+        _work: &sandproof_controller_service::application::branching::BranchResumeCleanup,
+        _deadline: Duration,
+    ) -> Result<
+        Option<sandproof_controller_service::application::branching::BranchResumeCleanupReceipt>,
+        PortError,
+    > {
+        Err(PortError::Busy)
+    }
+
+    /// # Errors
     /// A current original candidate must be observed; missing replies do not
     /// certify readiness, loss, cleanup or permission to reload old material.
     fn observe_lifecycle_resume(
@@ -316,6 +338,11 @@ pub trait HostPort: Send + Sync + 'static {
 /// Tests inject storage faults while using the same pure `CenterState`
 /// decisions, not a second model.
 pub trait AuthorityPort: Send + 'static {
+    /// Borrow the production branch authority for detached calls on the original envelope.
+    fn frozen_lifecycle_authority(&self) -> Option<crate::business::SharedBusinessAuthority> {
+        None
+    }
+
     /// Fence this branch in the common authority. Resource retirement has
     /// independent work and remains charged until the original host confirms.
     /// # Errors

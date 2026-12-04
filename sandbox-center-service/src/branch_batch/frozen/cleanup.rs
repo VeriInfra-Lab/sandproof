@@ -91,7 +91,22 @@ impl ResumeInstall {
             .filter_map(|row| self.member(&row.branch))
     }
 
-    fn request(&self, member: &BranchSnapshotMember) -> BranchResumeCleanup {
+    pub(crate) fn cleanup_permit(&self, snapshot: &BranchSnapshot) -> BranchResumePermit {
+        let mut permit = self.permit.clone();
+        permit
+            .selection
+            .retained
+            .retain(|member| !self.has_close(member));
+        permit.selection.discard = snapshot
+            .members()
+            .iter()
+            .filter(|member| !permit.selection.retained.contains(member))
+            .cloned()
+            .collect();
+        permit
+    }
+
+    pub(crate) fn request(&self, member: &BranchSnapshotMember) -> BranchResumeCleanup {
         BranchResumeCleanup {
             resume: self.permit.resume.clone(),
             frozen_members: self.permit.frozen_members,

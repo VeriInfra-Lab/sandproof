@@ -189,8 +189,8 @@ impl<H: HostPort, T: TemplateProvider>
         owner: &sandproof_protocol::TenantId,
         session: &sandproof_protocol::lifecycle::SessionId,
         intent: &AcceptedLifecycleIntent,
+        deadline: Instant,
     ) -> Result<sandproof_protocol::lifecycle::PublicSessionView, PortError> {
-        let deadline = self.reply_deadline()?;
         let observation = match self.current_resume_observation_before(intent, deadline) {
             Ok(view) => Some(view),
             Err(CurrentObservationError::Shared(error)) => return Err(error),

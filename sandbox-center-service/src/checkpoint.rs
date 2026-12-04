@@ -1311,10 +1311,10 @@ impl CheckpointLedger {
         &self,
         batch: &crate::branch_batch::BranchBatchRecord,
     ) -> bool {
-        let (operation, identity, targets) = batch.recorded_plan();
+        let (operation, _, targets) = batch.recorded_plan();
         self.find(operation).is_some_and(|record| {
             record.plan.historical.as_ref().is_some_and(|history| {
-                history.batch.batch_identity() == *identity
+                batch.matches_original_identity(&history.batch.batch_identity())
                     && history.batch.placement().targets == targets
             })
         })

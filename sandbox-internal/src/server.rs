@@ -4,6 +4,7 @@ use crate::cache::{
 };
 use crate::checkpoint_preparation::{PreparationCall, PreparationReply};
 use crate::checkpoint_retirement::{CheckpointMaterialRetired, CheckpointMaterialRetirement};
+use crate::frozen_lifecycle::{FrozenLifecycleCall, FrozenLifecycleReply};
 use crate::status::{
     HostStatus, STATUS_PATH, STATUS_REQUEST_BYTES, STATUS_RESPONSE_BYTES, StatusReceiver,
     StatusRequest,
@@ -22,6 +23,9 @@ use hyper::{
 use sandproof_controller_service::application::branching::{
     BRANCH_CONTROL_PATH, BRANCH_DATA_PATH_PREFIX, BRANCH_DATA_SELECTOR_HEADER,
     BranchAccessIdentity, BranchAccessSelector, BranchControlReply, BranchControlRequest,
+};
+use sandproof_controller_service::application::branching::{
+    BranchResumeCleanup, BranchResumeCleanupReceipt,
 };
 use sandproof_protocol::internal::{
     DATA_IDENTITY_BYTES, DATA_IDENTITY_HEADER, DATA_PATH_PREFIX, NodeIdentity, PROBE_BODY_BYTES,
@@ -125,6 +129,25 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
                 .await
                 .map(|reply| reply.map(sandproof_protocol::checkpoint::host::SaveOutcome::Adopted))
         }
+    }
+
+    /// Advance the original admitted branch-bearing Unload or Resume.
+    fn frozen_lifecycle(
+        &self,
+        _call: FrozenLifecycleCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<FrozenLifecycleReply, ReceiveError>> + Send {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    /// Reconfirm an already recorded appended close on the original restored target.
+    fn branch_resume_cleanup(
+        &self,
+        _work: BranchResumeCleanup,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<Option<BranchResumeCleanupReceipt>, ReceiveError>> + Send
+    {
+        std::future::ready(Err(ReceiveError::Unavailable))
     }
 
     /// The original prepare declaration and read-only reconciliation are private.
@@ -399,14 +422,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
         request: Request<Incoming>,
         streaming: watch::Sender<bool>,
     ) -> Result<Response<Body>, Infallible> {
-        let data_prefix = [
-            DATA_PATH_PREFIX,
-            BRANCH_DATA_PATH_PREFIX,
-            crate::checkpoint_restore::RESTORED_DATA_PATH,
-        ]
-        .into_iter()
-        .find(|prefix| request.uri().path().starts_with(prefix));
-        if let Some(prefix) = data_prefix {
+        if let Some(prefix) = data_path_prefix(request.uri().path()) {
             let Some(registration) = self.lifecycle.as_ref() else {
                 return Ok(sandproof_data_transport::response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -430,6 +446,8 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
             || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
             || request.uri().path() == crate::checkpoint_retirement::PATH
+            || request.uri().path() == crate::frozen_lifecycle::PATH
+            || request.uri().path() == crate::branch_resume_cleanup::PATH
             || request.uri().path() == crate::checkpoint_preparation::PATH
             || request.uri().path() == crate::checkpoint_restore::PHASE_PATH
             || request.uri().path() == crate::checkpoint_restore::PATH
@@ -471,6 +489,10 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
                 lifecycle::Call::ActivateRestore
             } else if request.uri().path() == crate::checkpoint_retirement::PATH {
                 lifecycle::Call::CheckpointRetirement
+            } else if request.uri().path() == crate::frozen_lifecycle::PATH {
+                lifecycle::Call::FrozenLifecycle
+            } else if request.uri().path() == crate::branch_resume_cleanup::PATH {
+                lifecycle::Call::BranchResumeCleanup
             } else if request.uri().path() == crate::checkpoint_preparation::PATH {
                 lifecycle::Call::CheckpointPreparation
             } else if request.uri().path() == BRANCH_CONTROL_PATH {
@@ -510,6 +532,16 @@ async fn route<
         .await
         .unwrap_or_else(|_| response(StatusCode::REQUEST_TIMEOUT, Bytes::new()))
         .map(Body::new))
+}
+
+fn data_path_prefix(path: &str) -> Option<&'static str> {
+    [
+        DATA_PATH_PREFIX,
+        BRANCH_DATA_PATH_PREFIX,
+        crate::checkpoint_restore::RESTORED_DATA_PATH,
+    ]
+    .into_iter()
+    .find(|prefix| path.starts_with(prefix))
 }
 
 async fn receive_data<H: DataReceiver>(

@@ -192,6 +192,8 @@ impl BranchBatchLedger {
                 .ok_or(BatchError::Identity)?;
             if row.identity.incarnation != selection.target_incarnation {
                 row.require_identity(&member.selector.batch)?;
+                row.original_incarnation
+                    .get_or_insert(row.identity.incarnation);
                 row.identity.incarnation = selection.target_incarnation;
             }
         }

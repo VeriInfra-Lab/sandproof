@@ -63,7 +63,8 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         )
         .map_err(|_| "center application assembly rejected")?
         .with_lifecycle_observation_policy(inputs.node_observation)
-        .map_err(|_| "center lifecycle observation policy rejected")?,
+        .map_err(|_| "center lifecycle observation policy rejected")?
+        .with_whole_machine_branch_lifecycle(inputs.whole_machine_branch_lifecycle),
     );
     let checkpoint_save = inputs.checkpoint_save.is_some();
     let boundaries = crate::boundaries::bind(

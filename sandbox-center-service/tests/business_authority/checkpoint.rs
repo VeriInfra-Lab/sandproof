@@ -78,6 +78,28 @@ fn checkpoint_authority(
     owner_retention: Vec<CheckpointOwnerRetention>,
     native_fanout: bool,
 ) -> (SharedBusinessAuthority, usize) {
+    checkpoint_authority_sized(
+        fixture,
+        proxy,
+        max_operations,
+        fanout,
+        owners,
+        owner_retention,
+        native_fanout,
+        0,
+    )
+}
+
+fn checkpoint_authority_sized(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    max_operations: u16,
+    fanout: u16,
+    owners: &[&str],
+    owner_retention: Vec<CheckpointOwnerRetention>,
+    native_fanout: bool,
+    freeze_budget: usize,
+) -> (SharedBusinessAuthority, usize) {
     let mut state = envelope_with_owners(owners);
     state.metadata = state
         .metadata
@@ -107,7 +129,7 @@ fn checkpoint_authority(
             )
             .unwrap();
     }
-    let limit = state.required_block_bytes();
+    let limit = state.required_block_bytes() + freeze_budget;
     let (ledger, _) = RedisLedger::initialize(
         engine::endpoint(proxy.address),
         Engine::config(limit),

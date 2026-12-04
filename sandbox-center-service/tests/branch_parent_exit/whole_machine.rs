@@ -698,3 +698,64 @@ fn appended_close_can_finish_before_publication_without_reinstalling_member() {
     assert_eq!(routes.len(), 1);
     assert_ne!(&routes[0].branch, closed);
 }
+
+#[test]
+fn revised_host_partition_confirms_same_appended_close_before_or_after_publication() {
+    for publish_parent_first in [false, true] {
+        let engine = engine::Engine::new();
+        let (mut authority, create) = support::authority(&engine);
+        let (original, install) = pending_resume(&mut authority, create, false);
+        let node = &original.parent.node;
+        let resume = &install.permit.resume;
+        let closed = &original.targets[0].sandbox;
+        authority
+            .revoke_branch(&original.operation.owner, closed)
+            .unwrap();
+        let reduced = authority
+            .branch_resume_cleanup_permit(node, resume)
+            .unwrap();
+        assert_eq!(reduced.resume, *resume);
+        assert_eq!(&reduced.selection.discard[0].target.sandbox, closed);
+        let work = authority.branch_resume_cleanup_work(node, resume).unwrap();
+        let reconciled = answer(reduced.clone(), install.observation.clone());
+        let mut old_partition = reconciled.clone();
+        old_partition.permit.frozen_members = digest(67);
+        assert_eq!(
+            authority.confirm_branch_resume(node, &old_partition, || Ok(31)),
+            Err(PortError::Conflict)
+        );
+        if publish_parent_first {
+            authority
+                .confirm_branch_resume(node, &install, || Ok(31))
+                .unwrap();
+            authority
+                .confirm_branch_resume(node, &reconciled, || panic!("no second publication"))
+                .unwrap();
+        } else {
+            authority
+                .confirm_branch_resume(node, &reconciled, || Ok(31))
+                .unwrap();
+        }
+        assert_eq!(
+            authority.branch_resume_cleanup_permit(node, resume),
+            Ok(reduced)
+        );
+        assert_eq!(authority.public_snapshot().unwrap().branch_routes.len(), 1);
+        assert!(
+            authority
+                .branch_resume_cleanup_work(node, resume)
+                .unwrap()
+                .is_empty()
+        );
+        let exact = BranchResumeCleanupReceipt {
+            cleanup: work[0].clone(),
+            removed: reconciled.discard_receipts[0].durable_outcome,
+        };
+        authority
+            .confirm_branch_resume_cleanup(node, &exact)
+            .unwrap();
+    }
+}
+
+#[path = "whole_machine/product.rs"]
+mod product;

@@ -1134,3 +1134,209 @@ fn assert_checkpoint_close_reuses_release_work(
         *view
     );
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original historical allocation through Full Resume and close"
+)]
+fn historical_fork_resume_preserves_original_reader_and_releases_exact_branch_charges() {
+    use sandproof_controller_service::application::branching::{
+        BranchFreezeReceipt, BranchResumeMemberReceipt, BranchResumeReceipt,
+    };
+    use sandproof_protocol::lifecycle::{
+        CurrentCreateReadiness, CurrentReadyFacts, CurrentResumeReadiness, PublicResumeRequest,
+        PublicUnloadRequest, ResumeObservation, UnloadObservation, UnloadOutcome, UnloadedFacts,
+    };
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, _) =
+        checkpoint_authority_sized(&fixture, &proxy, 8, 4, &["8"], vec![], true, 32 * 1024);
+    let owner = "8".try_into().unwrap();
+    let expected = running_target(&mut authority, &owner);
+    let session = &expected.execution.session;
+    let create = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .lifecycle_session(&owner, session)
+        .unwrap()
+        .operations()[0]
+        .intent()
+        .clone();
+    let create = observed_ready(&create);
+
+    let request = adopt(&authority, &owner, &expected);
+    let fork = authority
+        .accept_historical_fork(&owner, &request, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&fork.operation, NOW)
+        .unwrap();
+    authority
+        .observe_historical_fork(
+            &plan.host,
+            &plan,
+            &HistoricalForkObservation::Prepared(candidates(&plan)),
+            NOW,
+        )
+        .unwrap();
+    authority
+        .observe_historical_fork(&plan.host, &plan, &activated(&plan), NOW)
+        .unwrap();
+    let history = &plan.historical.as_ref().unwrap().batch;
+    let targets = &history.placement().targets;
+    let original = history.batch_identity();
+    authority
+        .confirm_checkpoint_reader_release(
+            &plan.host,
+            &sandproof_controller_service::CheckpointMaterialReaderReleased {
+                operation: fork.operation.clone(),
+                node: plan.host.clone(),
+                checkpoint: "history-b".try_into().unwrap(),
+                manifest: plan.input_manifest.unwrap(),
+                adoption: plan.input_adoption.unwrap(),
+            },
+        )
+        .unwrap();
+    let charges = |authority: &SharedBusinessAuthority| {
+        let state = serde_json::to_value(authority.snapshot().unwrap()).unwrap();
+        let rows = state["metadata"]["checkpoints"]["records"]
+            .as_array()
+            .unwrap();
+        rows.iter()
+            .find_map(|row| row["historical_executions"].as_u64())
+            .unwrap_or(2)
+    };
+    assert_eq!(charges(&authority), 2);
+
+    let unload = authority
+        .accept_frozen_branch_unload(
+            &owner,
+            session,
+            &PublicUnloadRequest {
+                window: request.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: create.request.accepted_version,
+            },
+            &create,
+            NOW,
+        )
+        .unwrap();
+    let roster = authority
+        .observe_lifecycle_branch_snapshot(&unload)
+        .unwrap();
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = unload.request.operation
+    else {
+        panic!("original Unload required");
+    };
+    let CurrentCreateReadiness::Observed { facts } = create.readiness else {
+        panic!("original readiness required");
+    };
+    let manifest_digest = ContentDigest::from_sha256([22; 32]);
+    authority
+        .confirm_frozen_branch_unload(
+            &plan.host,
+            &BranchFreezeReceipt {
+                frozen_members: roster.digest().unwrap(),
+                drained: ContentDigest::from_sha256([21; 32]),
+                observation: UnloadObservation {
+                    request: unload.clone(),
+                    outcome: UnloadOutcome::Unloaded {
+                        facts: UnloadedFacts {
+                            source_incarnation,
+                            capture,
+                            manifest_digest,
+                            material_bytes: 5,
+                            started_at_ms: facts.started_at_ms,
+                            end_at_ms: facts.end_at_ms,
+                            max_end_at_ms: facts.max_end_at_ms,
+                            startup_deadline_ms: facts.startup_deadline_ms,
+                        },
+                    },
+                },
+            },
+            NOW + 1,
+        )
+        .unwrap();
+    authority
+        .revoke_branch(&owner, &targets[0].sandbox)
+        .unwrap();
+    assert_eq!(charges(&authority), 2);
+    let resume = authority
+        .accept_public_resume(
+            &owner,
+            session,
+            &PublicResumeRequest {
+                window: request.window,
+                sequence: 4.try_into().unwrap(),
+                expected_version: unload.accepted_version,
+            },
+            || Ok(NOW + 2),
+        )
+        .unwrap();
+    let permit = authority
+        .branch_resume_permit(&plan.host, &resume, NOW + 3)
+        .unwrap();
+    assert_eq!(permit.selection.retained[0].target, targets[1]);
+    assert_eq!(permit.selection.discard[0].target, targets[0]);
+    let evidence = |member| BranchResumeMemberReceipt {
+        member,
+        durable_outcome: ContentDigest::from_sha256([23; 32]),
+    };
+    authority
+        .confirm_branch_resume(
+            &plan.host,
+            &BranchResumeReceipt {
+                retained_receipts: vec![evidence(permit.selection.retained[0].clone())],
+                discard_receipts: vec![evidence(permit.selection.discard[0].clone())],
+                permit,
+                observation: ResumeObservation {
+                    request: resume.clone(),
+                    current_request: resume,
+                    readiness: CurrentResumeReadiness::Observed {
+                        facts: CurrentReadyFacts {
+                            observed_at_ms: NOW + 3,
+                            ..facts
+                        },
+                    },
+                },
+            },
+            || Ok(NOW + 3),
+        )
+        .unwrap();
+    let routes = authority.public_snapshot().unwrap().branch_routes;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].branch, targets[1].sandbox);
+    assert_ne!(routes[0].batch.incarnation, original.incarnation);
+    assert_eq!(charges(&authority), 1);
+    assert_eq!(
+        authority.authorized_branch_target(
+            &fork.operation,
+            &original,
+            &targets[1].sandbox,
+            NOW + 3
+        ),
+        Err(PortError::Conflict)
+    );
+    authority
+        .revoke_branch(&owner, &targets[1].sandbox)
+        .unwrap();
+    assert_eq!(
+        authority.confirm_branch_release(&fork.operation, &original, &targets[1].sandbox),
+        Err(PortError::Conflict)
+    );
+    authority
+        .confirm_branch_release(&fork.operation, &routes[0].batch, &targets[1].sandbox)
+        .unwrap();
+    assert_eq!(charges(&authority), 0);
+    assert!(
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW + 4)
+            .is_ok()
+    );
+}

@@ -648,17 +648,22 @@ impl RegistryMetadata {
         Ok(next)
     }
 }
+impl RegistryMetadata {
+    pub(super) fn reconcile_historical_branch_executions(&mut self) {
+        if let (Some(batches), Some(checkpoints)) = (&self.branch_batches, &mut self.checkpoints) {
+            for batch in batches.batches() {
+                checkpoints.reconcile_historical_executions(batch);
+            }
+        }
+    }
+}
 impl BusinessMetadata for RegistryMetadata {
     fn with_center(&self, center: &CenterState) -> Self {
         let mut next = self.clone();
         if let Some(batches) = &mut next.branch_batches {
             batches.retire_cleaned_parents(center);
-            if let Some(checkpoints) = &mut next.checkpoints {
-                for batch in batches.batches() {
-                    checkpoints.reconcile_historical_executions(batch);
-                }
-            }
         }
+        next.reconcile_historical_branch_executions();
         next.private_builds = self
             .private_builds
             .as_ref()

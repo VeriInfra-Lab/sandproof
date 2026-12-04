@@ -25,6 +25,8 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     pub(crate) config: CenterConfig,
     pub(crate) tokens: Tokens,
     clock: Arc<dyn Clock>,
+    pub(crate) whole_machine_branch_lifecycle:
+        Vec<sandproof_protocol::checkpoint::host::IsolatedSaveValidation>,
     pub(crate) lifecycle_observation_policy: Option<crate::NodeObservationPolicy>,
     /// Execution-only budget, never an authoritative pending-work queue.
     pub(crate) lifecycle_dispatch_slots: Arc<tokio::sync::Semaphore>,
@@ -50,6 +52,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             config,
             tokens: Tokens::new(token_key)?,
             clock: Arc::new(SystemClock),
+            whole_machine_branch_lifecycle: Vec::new(),
             lifecycle_observation_policy: None,
             lifecycle_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         })
@@ -59,6 +62,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         self.clock = clock;
         self
     }
+    /// Opt the validated isolated descriptor into branch-bearing lifecycle admission.
+    #[must_use]
+    pub fn with_whole_machine_branch_lifecycle(
+        mut self,
+        scope: impl IntoIterator<Item = sandproof_protocol::checkpoint::host::IsolatedSaveValidation>,
+    ) -> Self {
+        self.whole_machine_branch_lifecycle = scope.into_iter().collect();
+        self
+    }
+
     pub(crate) fn now(&self) -> Result<u64, PortError> {
         u64::try_from(self.clock.now_ms()?).map_err(|_| PortError::Busy)
     }
