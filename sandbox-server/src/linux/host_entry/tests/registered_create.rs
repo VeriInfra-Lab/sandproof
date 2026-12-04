@@ -11,15 +11,6 @@ use sandproof_protocol::{
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 use tokio::net::TcpListener;
 
-#[allow(
-    dead_code,
-    reason = "original lifecycle fixture exposes other operations"
-)]
-#[path = "../../../../../controller-service/tests/support/lifecycle_application.rs"]
-mod current;
-#[path = "../../../../../sandbox-internal/tests/support/tls.rs"]
-mod tls;
-
 fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::RegisteredHost {
     let mut settings = host_settings();
     let path = |name: &str| json!(root.join(name));
