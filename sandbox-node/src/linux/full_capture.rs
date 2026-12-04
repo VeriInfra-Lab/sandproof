@@ -81,6 +81,7 @@ struct ExpectedColdWork {
     runtime: Runtime,
     runtime_config: sandbox_runtime::RuntimeConfig,
     template: TemplateBinding,
+    template_pin: Option<super::HotFanoutTemplate>,
     protected_parent: bool,
     request: FullCaptureWorkRequest,
 }
@@ -229,6 +230,7 @@ impl LinuxWorker {
             runtime,
             runtime_config,
             template: template.clone(),
+            template_pin: secret.hot_fanout.clone(),
             protected_parent,
             request,
         })
@@ -325,6 +327,7 @@ impl LinuxWorker {
                 source: original.clone(),
                 runtime: expected.runtime_config,
                 template: expected.template,
+                template_pin: expected.template_pin,
                 namespace: self.config.namespace.clone(),
                 bootstrap_path: provider.original_path().to_path_buf(),
                 layout_parent: profile.layout_parent.clone(),

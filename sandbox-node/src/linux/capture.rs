@@ -169,4 +169,4 @@ pub(super) fn require_source_binding(
 
 #[cfg(test)]
 #[path = "capture_tests.rs"]
-mod tests;
+pub(super) mod tests;
