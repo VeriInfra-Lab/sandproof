@@ -12,10 +12,10 @@ set_option autoImplicit false
 /-- The original BEGIN-to-recording representation supplies a value for the success
 continuation for every source owner and every permitted commit, V5, termination and Unload gate observation. -/
 def enrichOwner (commit : JournalStartedHeader.CommitReply) (v5 : SandproofParentCommitRust.V5CallObservations)
-    (terminate : TerminateObservation) (gate : UnloadGateObservation) (source : SandproofParentCommitRust.CurrentViews.SourceOwner) :
+    (terminate : TerminateObservation) (gate material : UnloadGateObservation) (source : SandproofParentCommitRust.CurrentViews.SourceOwner) :
     { value : CallerOwnerView // ownerToSource value.parent = source } :=
-  ⟨JournalStartedHeader.callerOwner source commit v5 terminate gate,
-    JournalStartedHeader.erases_to_entire_owner source commit v5 terminate gate⟩
+  ⟨JournalStartedHeader.callerOwner source commit v5 terminate gate material,
+    JournalStartedHeader.erases_to_entire_owner source commit v5 terminate gate material⟩
 
 variable [FileHandle] [env : PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
 variable {C : Type} (crash : CrashInjector C) (journal : controller.ControllerJournal)

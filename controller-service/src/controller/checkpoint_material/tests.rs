@@ -2550,6 +2550,9 @@ fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
     let old = plan("old-b", 1);
     let adopted = fixture.save(&mut journal, &old);
     let mut whole = plan("whole-b", 2);
+    whole.template_revision = "wholecheckpoint-stable-memcg-a-save-cleanup-r3"
+        .try_into()
+        .unwrap();
     whole.scope = version::WHOLE_ROOT.try_into().unwrap();
     whole.files[0].name = "process".try_into().unwrap();
     whole.files[1].name = "layer-00".try_into().unwrap();
@@ -2575,8 +2578,22 @@ fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
     let version = material_version(
         &whole,
         CheckpointMaterialFormat::WholeRootV1,
-        b"whole runtime",
+        b"r3 whole-root runtime",
     );
+    let mut v7 = whole.clone();
+    v7.template_revision = "wholecheckpoint-stable-memcg-b-only-v7"
+        .try_into()
+        .unwrap();
+    v7.template = digest(b"v7 descriptor");
+    v7.tool = digest(b"v7 tools");
+    let v7_version = material_version(
+        &v7,
+        CheckpointMaterialFormat::WholeRootV1,
+        b"v7 whole-root runtime",
+    );
+    journal
+        .register_checkpoint_material_version(&fixture.material, &v7_version)
+        .unwrap();
     assert!(matches!(
         journal.reserve_checkpoint_materials(&fixture.material, &whole),
         Err(JournalError::UnsupportedInput)
@@ -2649,13 +2666,23 @@ fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
         Some(original_adoption),
     );
     let work = material_work(&whole_receipt, 3);
+    assert!(matches!(
+        journal.with_versioned_checkpoint_reader(
+            &fixture.material,
+            &work,
+            &[v7_version.writer_runtime],
+            |_, _| Ok(()),
+        ),
+        Err(JournalError::UnsupportedInput)
+    ));
     journal
         .with_versioned_checkpoint_reader(
             &fixture.material,
             &work,
-            &[version.writer_runtime],
+            &[v7_version.writer_runtime, version.writer_runtime],
             |selected, material| {
                 assert_eq!(selected.version, version);
+                assert_eq!(selected.reader_runtime, version.writer_runtime);
                 assert_eq!(material[0].plan(), &whole);
                 assert!(matches!(
                     material[0].write_import_payload(Vec::new()),

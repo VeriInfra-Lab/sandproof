@@ -60,6 +60,10 @@ const MEMCG_WHOLE_ROOT_GATE_C_REVISION: &str = "stable-memcg-gate-c-v2";
 const MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256: &str =
     "7d85af4251c3a3c6420e58aed76751903e441c81f800f7fa491b06ba507aff48";
 
+const MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION: &str = "stable-memcg-a-save-cleanup-r3";
+const MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256: &str =
+    "8e540288a4b8299f984892b8a322b941e8c403e666d9a7ddb781125a7e7ed486";
+
 fn is_whole_root_revision(revision: &str) -> bool {
     matches!(
         revision,
@@ -71,6 +75,7 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_REVISION
+            | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
     )
 }
@@ -78,6 +83,9 @@ fn is_whole_root_revision(revision: &str) -> bool {
 fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
         MEMCG_WHOLE_ROOT_GATE_C_REVISION => Some(MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256),
+        MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
+            Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
+        }
         MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION => Some(MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256),
         MEMCG_STABLE_REVISION => Some(MEMCG_STABLE_ROOTFS_SHA256),
         MEMCG_PREPARE_OBSERVE_REVISION => Some(MEMCG_PREPARE_OBSERVE_ROOTFS_SHA256),
@@ -202,6 +210,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_REVISION
+            | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
         startup.user == "ubuntu"
@@ -859,6 +868,66 @@ mod hot_fanout_tests {
     }
 
     #[test]
+    fn save_writer_rejects_another_approved_generation_with_the_same_checkpoint_pin() {
+        use super::super::branch_control::BranchPinRequirement;
+
+        let whole_root = |revision: &str, rootfs: &str| {
+            let mut template = descriptor();
+            template.template_id = MEMCG_WHOLE_ROOT_TEMPLATE.into();
+            template.revision = revision.into();
+            let (kernel, bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+            template.kernel.sha256 = kernel.into();
+            template.kernel.size_bytes = bytes;
+            template.rootfs.sha256 = rootfs.into();
+            template.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+            template.resources = ResourceShape {
+                cpu_count: 2,
+                memory_mib: 2048,
+                disk_bytes: MEMCG_STABLE_ROOTFS_BYTES,
+                host_memory_bytes: 3072 * 1024 * 1024,
+            };
+            template.startup = Some(sandproof_controller_service::templates::TemplateStartup {
+                env_vars: Default::default(),
+                user: "ubuntu".into(),
+                workdir: "/home/ubuntu".into(),
+                argv: Vec::new(),
+            });
+            template
+        };
+        let v6 = whole_root(
+            MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
+            MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_ROOTFS_SHA256,
+        );
+        let v7 = whole_root(
+            MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION,
+            MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256,
+        );
+        let checkpoint: sandproof_protocol::ResourceId = "workspace-start".try_into().unwrap();
+        let protected_pin = |template: &TemplateBinding| HotFanoutTemplate {
+            descriptor_digest: template.canonical_digest().unwrap(),
+            checkpoint_id: checkpoint.as_str().into(),
+            max_branches: 4,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-whole-root-v1".try_into().unwrap()),
+        };
+        let (birth, retained) = (protected_pin(&v6), protected_pin(&v7));
+        let writer = BranchPinRequirement::save(&checkpoint, retained.descriptor_digest);
+        for (original_template, expected) in [(&v6, false), (&v7, true)] {
+            let original_pin = approved_deployment_template(
+                Some(&birth),
+                std::slice::from_ref(&retained),
+                Some(original_template),
+            )
+            .unwrap();
+            assert_eq!(original_pin.unwrap().checkpoint_id, checkpoint.as_str());
+            assert_eq!(
+                original_pin.filter(|pin| writer.matches(pin)).is_some(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn memcg_legacy_mmio_requires_the_registered_stable_revision_and_assets() {
         let mut template = descriptor();
         template.template_id = "workcheckpoint".into();
@@ -1033,6 +1102,32 @@ mod hot_fanout_tests {
         assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_ok());
         gate_c.startup = None;
         assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_err());
+        let mut r3 = v7.clone();
+        r3.revision = MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&r3)), Some(&r3)).is_err());
+        r3.rootfs.sha256 = MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&r3)), Some(&r3)).is_ok());
+        let mut gate_c_with_r3_assets = r3.clone();
+        gate_c_with_r3_assets.revision = MEMCG_WHOLE_ROOT_GATE_C_REVISION.into();
+        assert!(
+            approved_hot_template(
+                Some(&fixed_pin(&gate_c_with_r3_assets)),
+                Some(&gate_c_with_r3_assets)
+            )
+            .is_err()
+        );
+        let mut v7_with_r3_assets = v7.clone();
+        v7_with_r3_assets
+            .rootfs
+            .sha256
+            .clone_from(&r3.rootfs.sha256);
+        assert!(
+            approved_hot_template(
+                Some(&fixed_pin(&v7_with_r3_assets)),
+                Some(&v7_with_r3_assets)
+            )
+            .is_err()
+        );
         let mut v6_with_v7_assets = changed.clone();
         v6_with_v7_assets
             .rootfs
