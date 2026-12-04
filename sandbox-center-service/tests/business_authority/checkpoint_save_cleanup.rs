@@ -428,10 +428,45 @@ fn ended_save_recovers_lost_first_host_cleanup_after_parent_history_retires() {
     assert_ended_save_after_parent_history_retires(false);
 }
 
+fn retire_save_parent_history(
+    authority: &SharedBusinessAuthority,
+    owner: &TenantId,
+    session: &sandproof_protocol::lifecycle::SessionId,
+    terminal: sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+    now: u64,
+) {
+    use sandproof_protocol::lifecycle::{ClosedLifecycleWindow, ConfirmedLifecycleResult};
+
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    authority
+        .confirm_terminal(&ConfirmedLifecycleResult {
+            result: terminal.clone(),
+        })
+        .unwrap();
+    authority.begin_close(&terminal, now).unwrap();
+    authority
+        .apply_close_ack(
+            &ClosedLifecycleWindow {
+                retired_through: terminal.request.retention.window,
+                terminal,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(
+        authority
+            .snapshot()
+            .unwrap()
+            .center
+            .lifecycle_session(owner, session)
+            .is_none()
+    );
+}
+
 fn assert_ended_save_after_parent_history_retires(first_cleanup_confirmed: bool) {
-    use sandproof_protocol::lifecycle::{
-        ClosedLifecycleWindow, ConfirmedLifecycleResult, PublicDestroyRequest,
-    };
+    use sandproof_protocol::lifecycle::PublicDestroyRequest;
 
     struct At(u64);
     impl Clock for At {
@@ -470,33 +505,13 @@ fn assert_ended_save_after_parent_history_retires(first_cleanup_confirmed: bool)
             },
         )
         .unwrap();
-    let terminal = cleaned_observation(&destroy);
-    authority
-        .accept_lifecycle_terminal_observation(&terminal, NOW)
-        .unwrap();
-    authority
-        .confirm_terminal(&ConfirmedLifecycleResult {
-            result: terminal.clone(),
-        })
-        .unwrap();
     let now = NOW + 4_000;
-    authority.begin_close(&terminal, now).unwrap();
-    authority
-        .apply_close_ack(
-            &ClosedLifecycleWindow {
-                retired_through: terminal.request.retention.window,
-                terminal,
-            },
-            now,
-        )
-        .unwrap();
-    assert!(
-        authority
-            .snapshot()
-            .unwrap()
-            .center
-            .lifecycle_session(&owner, &session)
-            .is_none()
+    retire_save_parent_history(
+        &authority,
+        &owner,
+        &session,
+        cleaned_observation(&destroy),
+        now,
     );
     drop((app, authority));
     fixture.stop();
