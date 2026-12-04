@@ -68,7 +68,8 @@ StandardError=null
 """
 
 
-def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False, root_bytes=None):
+def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False,
+                     root_bytes=None, import_slots=2):
     account = [row.split(":") for row in debugfs(disk, "cat /etc/passwd").splitlines()
                if row.startswith("ubuntu:")]
     if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
@@ -116,8 +117,11 @@ Restart=no
                                            "candidate_memory_bytes": 256 * 1024**2,
                                            "disk_bytes": 256 * 1024**2}
         if root_bytes is not None:
+            material_bytes = root_bytes + config["volume_bytes"]
             config.update(scope=whole_root.SCOPE, root_volume_bytes=root_bytes,
-                          max_bytes=2 * (root_bytes + config["volume_bytes"]))
+                          max_bytes=import_slots * material_bytes)
+            if import_slots == 4:
+                config["staging_runtime_reserve_bytes"] = material_bytes
             config["slots"][0].update(workspace=str(whole_root.MERGED),
                                       work_cgroup=str(whole_root.WORKERS), sdk_cgroup=str(whole_root.SDK))
             if restore_resources:
@@ -128,6 +132,27 @@ Restart=no
             (worker, f"{INSTALL}/gate-a-worker.py", 0o444),
             (modules / "gate_a_health.py", f"{INSTALL}/gate-a-health", 0o500),
             (unit, WORKER_UNIT, 0o444)]
+
+
+def _whole_root_staging_capacity(disk, import_slots):
+    profile = json.loads(debugfs(disk, "cat " + PRODUCT_CONFIG + "/workspace.json"))
+    reserve = profile["root_volume_bytes"] + profile["volume_bytes"]
+    expected = import_slots * reserve
+    if profile["max_bytes"] != expected or profile.get("staging_runtime_reserve_bytes") != reserve:
+        raise ValueError("whole-root import staging differs from the protected profile")
+
+    stats = debugfs(disk, "stats")
+    fields = {}
+    for label in ("Block size", "Free blocks", "Reserved block count"):
+        match = re.search(rf"^{label}:[ \t]+([0-9]+)[ \t]*$", stats, re.MULTILINE)
+        if match is None:
+            raise ValueError("cannot verify whole-root ext4 staging capacity")
+        fields[label] = int(match[1])
+    available = (fields["Free blocks"] - fields["Reserved block count"]) * fields["Block size"]
+    if fields["Block size"] <= 0 or available < expected + reserve:
+        raise ValueError("whole-root ext4 cannot stage its approved imports and runtime reserve")
+    return {"import_slots": import_slots, "max_bytes": expected,
+            "runtime_reserve_bytes": reserve, "sealed_available_bytes": available}
 
 
 def _whole_root_template(args, directory, locked_base_sha256, envd_sha256):
@@ -298,6 +323,9 @@ def build(args):
             or (not args.isolated_whole_root
                 and (args.whole_root_template is not None or args.whole_root_volume_mib is not None))):
         raise ValueError("whole-root trial requires its protected BC template and explicit disk geometry")
+    import_slots = 4 if args.isolated_fork4_staging else 2
+    if args.isolated_fork4_staging and (not args.isolated_whole_root or args.max_branches != 4):
+        raise ValueError("four-import staging requires a protected four-branch whole-root image")
     pilot = json.loads(LOCK.read_bytes())
     lock = json.loads(LANE8_LOCK.read_bytes())
     seed_receipt = args.seed / "receipt.json"
@@ -389,7 +417,7 @@ Restart=no
         if args.isolated_gate_a or args.isolated_bc:
             items.extend(_isolated_gate_a(disk, root, historical=args.isolated_bc,
                                           restore_resources=args.isolated_restore_resources,
-                                          root_bytes=root_bytes))
+                                          root_bytes=root_bytes, import_slots=import_slots))
         elif args.profile is not None:
             if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
                 raise ValueError("protected workspace profile requires a pinned bounded file")
@@ -420,6 +448,8 @@ Restart=no
         if digest(readback) != lock["envd"]["sha256"]:
             raise ValueError("product changed the stock envd")
         _command("/usr/sbin/e2fsck", "-fn", disk)
+        staging = (_whole_root_staging_capacity(disk, import_slots)
+                   if args.isolated_fork4_staging else None)
         disk.chmod(0o400)
         disk.rename(output / disk.name)
         kernel.rename(output / kernel.name)
@@ -454,6 +484,8 @@ Restart=no
                          "sha256": "30654a5c08c81a93101a3d53cc78d2d4d2b6709d4c365a283af2308ad11f59f2"},
             "capabilities": {"physical": "requires-kvm-probe", "action_policy": False,
                              "async_incremental": False, "lazy_pages": False}}
+    if staging is not None:
+        payload["whole_root"]["material_staging"] = staging
     if args.isolated_whole_vm:
         payload["isolated_whole_vm"] = True
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
@@ -479,6 +511,8 @@ def main():
     parser.add_argument("--kernel-candidate-receipt-sha256")
     parser.add_argument("--isolated-restore-resources", action="store_true")
     parser.add_argument("--isolated-whole-root", action="store_true")
+    parser.add_argument("--isolated-fork4-staging", action="store_true",
+                        help="seal room for four imports in a protected whole-root file system")
     parser.add_argument("--whole-root-volume-mib", type=int)
     parser.add_argument("--whole-root-template", type=Path)
     parser.add_argument("--whole-root-template-sha256")

@@ -26,6 +26,77 @@ from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_whole_root_builder_requires_explicit_four_import_staging(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(product, "debugfs", return_value="ubuntu:x:1000:1000:\n")):
+            scratch = Path(directory)
+            root_bytes = 1536 * 1024**2
+            process_bytes = 64 * 1024**2
+            for slots in (None, 4):
+                with self.subTest(slots=slots):
+                    options = {} if slots is None else {"import_slots": slots}
+                    [(profile, _, _), *_] = product._isolated_gate_a(
+                        scratch / "disk", scratch, historical=True, root_bytes=root_bytes, **options)
+                    expected = (2 if slots is None else slots) * (root_bytes + process_bytes)
+                    config = json.loads(profile.read_bytes())
+                    self.assertEqual(config["max_bytes"], expected)
+                    self.assertEqual(config.get("staging_runtime_reserve_bytes"),
+                                     root_bytes + process_bytes if slots == 4 else None)
+
+    @unittest.skipUnless(Path("/usr/sbin/mke2fs").is_file()
+                         and Path("/usr/sbin/debugfs").is_file(), "requires e2fsprogs")
+    def test_whole_root_staging_checks_final_ext4_without_reserved_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            profile = scratch / "workspace.json"
+            profile.write_text(json.dumps({
+                "root_volume_bytes": 7 * 1024**2,
+                "volume_bytes": 1024**2,
+                "max_bytes": 32 * 1024**2,
+                "staging_runtime_reserve_bytes": 8 * 1024**2,
+            }))
+            for disk_mib, admitted in ((32, False), (40, False), (56, True)):
+                with self.subTest(disk_mib=disk_mib):
+                    disk = scratch / f"root-{disk_mib}.ext4"
+                    with disk.open("xb") as stream:
+                        stream.truncate(disk_mib * 1024**2)
+                    subprocess.run(["/usr/sbin/mke2fs", "-q", "-F", "-t", "ext4", str(disk)],
+                                   check=True, capture_output=True)
+                    product.debugfs(disk, "mkdir /etc", writable=True)
+                    product.debugfs(disk, "mkdir " + product.PRODUCT_CONFIG, writable=True)
+                    product.put_file(disk, profile, product.PRODUCT_CONFIG + "/workspace.json", 0o400)
+                    with self.assertRaisesRegex(ValueError, "differs from the protected profile"):
+                        product._whole_root_staging_capacity(disk, 2)
+                    if admitted:
+                        result = product._whole_root_staging_capacity(disk, 4)
+                        self.assertEqual(result["max_bytes"], 32 * 1024**2)
+                        self.assertEqual(result["runtime_reserve_bytes"], 8 * 1024**2)
+                        self.assertGreaterEqual(result["sealed_available_bytes"],
+                                                result["max_bytes"] + result["runtime_reserve_bytes"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "cannot stage"):
+                            product._whole_root_staging_capacity(disk, 4)
+
+    def test_fourth_import_preserves_measured_runtime_staging_reserve(self):
+        from tools.hot_fanout.checkpoint_material import CheckpointMaterials
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            materials = CheckpointMaterials(root, max_bytes=32, volume_sizes=None,
+                                            runtime_reserve_bytes=8)
+            for index in range(3):
+                staged = root / str(index)
+                staged.mkdir(mode=0o700)
+                (staged / "original.ext4").write_bytes(b"12345678")
+            plan = SimpleNamespace(max_material_bytes=8)
+            with patch("tools.hot_fanout.checkpoint_material.os.statvfs") as stat:
+                stat.return_value = SimpleNamespace(f_bavail=15, f_frsize=1)
+                with self.assertRaisesRegex(ValueError, "protected runtime reserve"):
+                    materials._check_budget(plan, (1, 7))
+                stat.return_value = SimpleNamespace(f_bavail=4, f_frsize=4)
+                materials._check_budget(plan, (1, 7))
+                stat.assert_called_with(root)
+
     def test_whole_root_members_pin_the_management_cgroup_before_setns(self):
         from tools.hot_fanout import whole_root
 
