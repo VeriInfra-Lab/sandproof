@@ -93,6 +93,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let full = match host.propose_lifecycle_full(
                 &record.work.pause_request().map_err(map_journal)?,
                 record.work.requirement(),
+                roster.is_some(),
             ) {
                 Ok(full) => full,
                 Err(error) => return self.close_failed_unadmitted_unload(intent, &context, error),

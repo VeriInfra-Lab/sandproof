@@ -206,6 +206,10 @@ impl LinuxWorker {
             return Err("whole-VM branch freeze source differs".into());
         }
         let binding = context.binding;
+        let secret = self.secret(binding.sandbox, binding.generation)?;
+        if !self.persistent_unload_parent(&secret)? {
+            return Err("whole-VM branch freeze requires the original protected parent".into());
+        }
         let slot = self.runtime_host_slot(context.position, binding.vm)?;
         let _gate = slot.helper_gate.try_acquire(Some(&slot))?;
         provider.observe_original(

@@ -285,6 +285,10 @@ impl LinuxWorker {
         vm: core::VmId,
     ) -> NodeResult<(sandbox_runtime::Runtime, Option<[u8; 32]>)> {
         let runtime_config = self.runtime_config(sandbox, vm)?;
+        let launch = self.secret(sandbox, generation)?;
+        if self.persistent_unload_parent(&launch)? != work.branch_install().is_some() {
+            return Err("whole-VM restore requires the original protected installation".into());
+        }
         let check_boot_pin = runtime_config.workcheckpoint_legacy_mmio
             || self
                 .config
@@ -293,7 +297,6 @@ impl LinuxWorker {
                 .is_some_and(|pin| pin.checkpoint_bootstrap);
         let runtime = sandbox_runtime::Runtime::for_existing(runtime_config)?;
         let protected_boot_plan = if check_boot_pin {
-            let launch = self.secret(sandbox, generation)?;
             self.require_checkpoint_snapshot_pin(&launch)?
                 .then(|| self.require_restore_compatibility(provider, work, &runtime, &launch))
                 .transpose()?
@@ -360,10 +363,7 @@ impl LinuxWorker {
         let secret = self.secret(sandbox, generation)?;
         self.require_hot_fanout_pin(&secret)?
             .ok_or("missing protected restore branch listener")?;
-        let runtime = self.runtime(sandbox, vm)?;
-        if self.require_checkpoint_snapshot_pin(&secret)? {
-            self.require_restore_compatibility(provider, work, &runtime, &secret)?;
-        }
+        let (runtime, _) = self.restore_runtime(provider, work, sandbox, generation, vm)?;
         let name = self.vm_name(vm);
         let digest = work.binding_digest()?;
         let manifest = *work.committed().manifest_digest().as_bytes();
@@ -562,12 +562,6 @@ impl LinuxWorker {
             )?
         } else {
             let launch = self.secret(context.sandbox, context.generation)?;
-            // Snapshot load can reconnect the device while the restored
-            // guest listener still holds the source generation. Require a
-            // supported generation handoff before admitting this profile.
-            if launch.hot_fanout.is_some() && context.work.branch_install().is_none() {
-                return Err("whole-VM restore is not enabled for hot fan-out parents".into());
-            }
             if context.protected_boot_plan.is_none() {
                 self.require_restore_compatibility(
                     context.provider,
