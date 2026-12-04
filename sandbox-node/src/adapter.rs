@@ -818,6 +818,28 @@ impl WorkRecovery for NodeHost {
 }
 
 impl HostSlots for NodeHost {
+    fn register_checkpoint_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
+        Ok(self.worker.register_checkpoint_save_backing(context).ok())
+    }
+
+    fn release_host_slot_with_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
+        self.worker
+            .release_host_slot_with_save_backing(context)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::ReleaseSlot,
+                    FaultContext::slot(context),
+                )
+            })
+    }
+
     fn release_lifecycle_host_slot(
         &self,
         context: &HostSlotContext,

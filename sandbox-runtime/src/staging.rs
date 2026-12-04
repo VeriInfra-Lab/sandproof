@@ -18,6 +18,8 @@ pub const CLAIM_RECORD_NAMES: &[&str] = &[
     "restore-loaded.json",
     super::snapshot::diff::USED_RECORD,
     "jail.json",
+    super::save_backing::REGISTERED,
+    super::save_backing::REMOVED,
     "aborted.json",
     "failed-prepare.json",
     "network-intent.json",

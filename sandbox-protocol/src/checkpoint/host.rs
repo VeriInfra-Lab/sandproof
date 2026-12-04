@@ -122,6 +122,7 @@ pub struct SaveAdoption {
 pub enum SaveOutcome {
     Adopted(SaveAdoption),
     Cleanup(SaveCleanup),
+    SourceExited(Box<SaveExitCleanup>),
 }
 
 impl SaveOutcome {
@@ -141,6 +142,7 @@ impl SaveOutcome {
                     }
             }
             Self::Cleanup(receipt) => receipt.matches(intent),
+            Self::SourceExited(receipt) => receipt.matches(intent),
         }
     }
 }
@@ -165,6 +167,38 @@ impl SaveCleanup {
             && self.guest.as_ref().is_none_or(|guest| {
                 nonzero(guest.staging_retired) && nonzero(guest.source_continues)
             })
+    }
+}
+
+/// Original host's committed exit cleanup. The three facts bind the same Save
+/// key and execution as the host's exclusive, durable terminal decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveExitCleanup {
+    pub intent: SaveIntent,
+    pub parent: crate::lifecycle::LifecycleAccessIdentity,
+    pub source_exit: ContentDigest,
+    pub storage_released: ContentDigest,
+    pub staging_retired: ContentDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_host_cleanup: Option<SaveCleanup>,
+}
+
+impl SaveExitCleanup {
+    #[must_use]
+    pub fn matches(&self, intent: &SaveIntent) -> bool {
+        self.intent == *intent
+            && [
+                self.source_exit,
+                self.storage_released,
+                self.staging_retired,
+            ]
+            .into_iter()
+            .all(|digest| *digest.as_bytes() != [0; 32])
+            && self
+                .prior_host_cleanup
+                .as_ref()
+                .is_none_or(|cleanup| cleanup.guest.is_none() && cleanup.matches(intent))
     }
 }
 
