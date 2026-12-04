@@ -99,6 +99,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
                        prove_continuity, registry=None, initial_checkpoint_id=None,
                        max_capture_history=None, capture_scratch=None, restore_resources=None,
+                       staging_runtime_reserve_bytes=0,
                        native=None, historical_envd=None, require_deltafs=True, reuse_historical=True):
     """Bind workspace execution at the protected template preparation point.
 
@@ -167,7 +168,8 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
 
     backend = LinuxCheckpoint(root / "capture", capability=available, capture_boundary=exact_capture,
                               materials=CheckpointMaterials(root / "material", max_bytes=max_bytes,
-                                                          volume_sizes=volume_sizes, encode=encode),
+                                                          volume_sizes=volume_sizes, encode=encode,
+                                                          runtime_reserve_bytes=staging_runtime_reserve_bytes),
                               material_mounts=MaterialMounts(root / "mounts"),
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity,

@@ -240,12 +240,16 @@ def write_ext4_volume(root, output, length):
 class CheckpointMaterials:
     """Owner-only stores. Paths are chosen by the adapter, never by the wire."""
 
-    def __init__(self, root, *, max_bytes, volume_sizes, encode=write_ext4_volume):
+    def __init__(self, root, *, max_bytes, volume_sizes, encode=write_ext4_volume,
+                 runtime_reserve_bytes=0):
         self.root = Path(root)
         private_directory(self.root)
         if type(max_bytes) is not int or not 0 < max_bytes < 1 << 63:
             raise ValueError("invalid protected material capacity")
+        if type(runtime_reserve_bytes) is not int or not 0 <= runtime_reserve_bytes <= max_bytes:
+            raise ValueError("invalid protected runtime reserve")
         self.max_bytes = max_bytes
+        self.runtime_reserve_bytes = runtime_reserve_bytes
         self.volume_sizes = volume_sizes
         self.encode = encode
         self.lock = Lock()
@@ -263,6 +267,10 @@ class CheckpointMaterials:
             needed += size
         if needed > self.max_bytes - consumed:
             raise ValueError("material staging capacity unavailable")
+        if self.runtime_reserve_bytes:
+            usage = os.statvfs(self.root)
+            if usage.f_bavail * usage.f_frsize < needed + self.runtime_reserve_bytes:
+                raise ValueError("material staging would consume the protected runtime reserve")
 
     def require_capacity(self, plan, roots):
         with self.lock:

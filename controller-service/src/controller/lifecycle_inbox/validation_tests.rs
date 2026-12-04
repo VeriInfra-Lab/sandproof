@@ -1,7 +1,10 @@
 //! The original six certificate/private-owner regressions on current intents.
 use super::*;
 use crate::controller::{lifecycle_inbox::tests as fixture, tests_support as workflow_fixture};
-use crate::{CrashInjector, CrashPoint, InternalAdmission, NeverCrash, templates::TemplateBinding};
+use crate::{
+    CrashInjector, CrashPoint, InternalAdmission, LifecycleWorkState, NeverCrash,
+    templates::TemplateBinding,
+};
 use sandproof_protocol::lifecycle::{LifecycleWindowClose, TerminalStatus};
 
 struct Stop(CrashPoint);
@@ -594,4 +597,327 @@ fn private_template_global_binding_and_native_projection_commit_together_across_
         );
         assert_eq!(journal.world().unwrap().sandbox_records().len(), 2);
     }
+}
+
+fn whole_root_revision(
+    intent: &mut AcceptedLifecycleIntent,
+    admission: &mut InternalAdmission,
+    revision: &str,
+    rootfs_digest: char,
+) {
+    for binding in [
+        &mut admission.template.local,
+        &mut admission.template.registered,
+    ] {
+        binding.template_id = "wholecheckpoint".into();
+        binding.revision = revision.into();
+        binding.rootfs.sha256 = rootfs_digest.to_string().repeat(64);
+    }
+    admission.template.revision = format!("wholecheckpoint-{revision}").try_into().unwrap();
+    admission.template.digest = admission.template.registered.canonical_digest().unwrap();
+    let LifecycleOperation::Create { create, .. } = &mut intent.request.operation else {
+        panic!()
+    };
+    create.template_revision = admission.template.revision.clone();
+    create.template_digest = admission.template.digest;
+}
+
+#[test]
+fn authenticated_wholecheckpoint_revisions_survive_reopen_and_reject_changed_binding() {
+    for (first_revision, first_digest, next_revision, next_digest) in
+        [("v6", 'b', "v7", 'c'), ("v7", 'c', "v6", 'b')]
+    {
+        for durable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let mut journal = fixture::initialize(&path);
+            let (mut first, mut first_admission, _) = inputs();
+            whole_root_revision(
+                &mut first,
+                &mut first_admission,
+                first_revision,
+                first_digest,
+            );
+            let (first_local, terminal) =
+                finish(&mut journal, &first, first_admission.clone(), true);
+            let first_options = journal.create_options(first_local.sandbox).unwrap();
+            release(&mut journal, first_local, &terminal);
+            retire(&mut journal, &terminal);
+
+            let mut next = successor(&first);
+            let mut next_admission = first_admission;
+            whole_root_revision(&mut next, &mut next_admission, next_revision, next_digest);
+            journal
+                .record_lifecycle_intent(&next, &context(), &mut NeverCrash)
+                .unwrap();
+            crate::controller::transaction::fail_next_commit(durable);
+            assert!(matches!(
+                journal.admit_lifecycle_create(
+                    &next,
+                    &context(),
+                    next_admission.clone(),
+                    &mut NeverCrash
+                ),
+                Err(crate::AdmissionError::Journal(
+                    JournalError::CommitUncertain(_)
+                ))
+            ));
+            drop(journal);
+            let mut journal = fixture::open(&path);
+            fixture::refresh_epoch(&mut journal);
+            let attached = journal
+                .lifecycle_work_state(&next, &context())
+                .unwrap()
+                .local;
+            assert_eq!(attached.is_some(), durable);
+            assert_eq!(has_revision_table(&journal), durable);
+            assert_eq!(
+                journal.create_options(first_local.sandbox).unwrap(),
+                first_options
+            );
+            let (next_local, terminal) = finish(&mut journal, &next, next_admission.clone(), true);
+            if let Some(original) = attached {
+                assert_eq!(next_local, original);
+            }
+            let next_options = journal.create_options(next_local.sandbox).unwrap();
+            assert_eq!(
+                next_options.template.as_ref().unwrap().revision,
+                next_revision
+            );
+            let binding: Vec<u8> = journal
+                .journal
+                .connection
+                .query_row(
+                    "SELECT binding_json FROM admitted_lifecycle_template_revisions
+                 WHERE template_id='wholecheckpoint' AND revision=?1",
+                    [next_revision],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                binding,
+                serde_json::to_vec(&next_admission.template.registered).unwrap()
+            );
+            release(&mut journal, next_local, &terminal);
+            retire(&mut journal, &terminal);
+
+            let mut changed = successor(&next);
+            changed.retention.window = 3.try_into().unwrap();
+            changed.request.binding.session = "changed-revision".try_into().unwrap();
+            changed.request.binding.key.window = 12.try_into().unwrap();
+            whole_root_revision(&mut changed, &mut next_admission, next_revision, 'd');
+            journal
+                .record_lifecycle_intent(&changed, &context(), &mut NeverCrash)
+                .unwrap();
+            let next_id = journal.next_sandbox_id().unwrap();
+            assert!(matches!(
+                journal.admit_lifecycle_create(
+                    &changed,
+                    &context(),
+                    next_admission,
+                    &mut NeverCrash
+                ),
+                Err(crate::AdmissionError::InvalidCreateOptions)
+            ));
+            assert_eq!(journal.next_sandbox_id().unwrap(), next_id);
+            assert_eq!(
+                journal.create_options(next_local.sandbox).unwrap(),
+                next_options
+            );
+        }
+    }
+}
+
+fn record_and_admit(
+    journal: &mut ControllerJournal,
+    intent: &AcceptedLifecycleIntent,
+    admission: InternalAdmission,
+) -> Result<LifecycleWorkState, crate::AdmissionError> {
+    journal
+        .record_lifecycle_intent(intent, &context(), &mut NeverCrash)
+        .unwrap();
+    journal.admit_lifecycle_create(intent, &context(), admission, &mut NeverCrash)
+}
+
+#[test]
+fn registered_wholecheckpoint_revision_preserves_owner_and_trusted_binding() {
+    for (original_owner, new_owner) in [
+        (Some(1), Some(2)),
+        (Some(1), None),
+        (None, Some(2)),
+        (None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = fixture::initialize(&dir.path().join("db"));
+        let mut first = fixture::create("1", "session-a");
+        let mut first_admission = fixture::admission();
+        first_admission.template.local.owner = original_owner;
+        first_admission.template.registered.owner = original_owner;
+        whole_root_revision(&mut first, &mut first_admission, "v6", 'b');
+        assert!(
+            record_and_admit(&mut journal, &first, first_admission)
+                .unwrap()
+                .local
+                .is_some()
+        );
+
+        let mut next = fixture::create("2", "session-b");
+        let mut new = fixture::admission();
+        new.template.local.owner = new_owner;
+        new.template.registered.owner = new_owner;
+        whole_root_revision(&mut next, &mut new, "v7", 'c');
+        assert!(
+            new.validate_create_binding(
+                match &next.request.operation {
+                    LifecycleOperation::Create { create, .. } => create,
+                    _ => panic!(),
+                },
+                &next.request.binding.key.owner
+            )
+            .is_ok()
+        );
+        let next_id = journal.next_sandbox_id().unwrap();
+        let before = journal.world().unwrap();
+        let mut wrong_digest = new.clone();
+        wrong_digest.template.registered.rootfs.sha256 = "d".repeat(64);
+        wrong_digest.template.local.rootfs.sha256 = "d".repeat(64);
+        assert!(matches!(
+            record_and_admit(&mut journal, &next, wrong_digest),
+            Err(crate::AdmissionError::InvalidCreateOptions)
+        ));
+        assert_eq!(journal.next_sandbox_id().unwrap(), next_id);
+        let accepted = journal.admit_lifecycle_create(&next, &context(), new, &mut NeverCrash);
+        if original_owner == new_owner {
+            assert!(accepted.unwrap().local.is_some());
+        } else {
+            assert!(matches!(
+                accepted,
+                Err(crate::AdmissionError::InvalidCreateOptions)
+            ));
+            assert_eq!(journal.next_sandbox_id().unwrap(), next_id);
+            assert_eq!(journal.world().unwrap(), before);
+            assert!(!has_revision_table(&journal));
+        }
+    }
+}
+
+fn has_revision_table(journal: &ControllerJournal) -> bool {
+    journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                           AND name='admitted_lifecycle_template_revisions')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn fill_admission_rows(journal: &ControllerJournal, rows: u64) {
+    let rows = i64::try_from(rows).expect("fixture row count must fit in an SQLite integer");
+    let connection = &journal.journal.connection;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS fixture_capacity_rows(id INTEGER PRIMARY KEY);
+         DELETE FROM fixture_capacity_rows;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "WITH RECURSIVE next(id) AS (
+           SELECT 1 WHERE ?1 > 0 UNION ALL SELECT id+1 FROM next WHERE id < ?1
+         ) INSERT INTO fixture_capacity_rows SELECT id FROM next",
+            [rows],
+        )
+        .unwrap();
+}
+
+#[test]
+fn registered_wholecheckpoint_revision_is_charged_to_sql_capacity_atomically() {
+    use crate::controller::capacity;
+
+    let control_dir = tempfile::tempdir().unwrap();
+    let candidate_dir = tempfile::tempdir().unwrap();
+    let control_path = control_dir.path().join("db");
+    let candidate_path = candidate_dir.path().join("db");
+    let mut control = fixture::initialize(&control_path);
+    let mut candidate = fixture::initialize(&candidate_path);
+    let mut v6 = fixture::create("1", "session-a");
+    let mut v6_admission = fixture::admission();
+    whole_root_revision(&mut v6, &mut v6_admission, "v6", 'b');
+    for journal in [&mut control, &mut candidate] {
+        assert!(
+            record_and_admit(journal, &v6, v6_admission.clone())
+                .unwrap()
+                .local
+                .is_some()
+        );
+    }
+
+    let mut second_v6 = fixture::create("1", "session-b");
+    second_v6.request.binding.key.window = 11.try_into().unwrap();
+    whole_root_revision(&mut second_v6, &mut v6_admission, "v6", 'b');
+    assert!(
+        record_and_admit(&mut control, &second_v6, v6_admission.clone())
+            .unwrap()
+            .local
+            .is_some()
+    );
+    let control_world = control.world().unwrap();
+    let cap = capacity::config(&control.journal.connection)
+        .unwrap()
+        .unwrap();
+    let (mut fits, mut exceeds) = (0, cap.max_sql_rows);
+    while fits + 1 < exceeds {
+        let rows = fits + (exceeds - fits) / 2;
+        fill_admission_rows(&control, rows);
+        match capacity::validate(&control.journal.connection, &control_world) {
+            Ok(()) => fits = rows,
+            Err(JournalError::MaintenanceCapacity) => exceeds = rows,
+            Err(error) => panic!("unexpected capacity error: {error:?}"),
+        }
+    }
+    assert!(fits > 0);
+    fill_admission_rows(&control, fits);
+    capacity::validate(&control.journal.connection, &control_world).unwrap();
+
+    let mut v7 = second_v6;
+    let mut v7_admission = v6_admission;
+    whole_root_revision(&mut v7, &mut v7_admission, "v7", 'c');
+    fill_admission_rows(&candidate, fits);
+    candidate
+        .record_lifecycle_intent(&v7, &context(), &mut NeverCrash)
+        .unwrap();
+    let before = candidate.world().unwrap();
+    let next_id = candidate.next_sandbox_id().unwrap();
+    assert!(matches!(
+        candidate.admit_lifecycle_create(&v7, &context(), v7_admission.clone(), &mut NeverCrash),
+        Err(crate::AdmissionError::Journal(
+            JournalError::MaintenanceCapacity
+        ))
+    ));
+    drop(candidate);
+
+    let mut candidate = fixture::open(&candidate_path);
+    fixture::refresh_epoch(&mut candidate);
+    assert_eq!(candidate.world().unwrap(), before);
+    assert_eq!(candidate.next_sandbox_id().unwrap(), next_id);
+    assert!(!has_revision_table(&candidate));
+    assert!(
+        candidate
+            .lifecycle_work_state(&v7, &context())
+            .unwrap()
+            .local
+            .is_none()
+    );
+    fill_admission_rows(&candidate, fits - 1);
+    assert!(
+        candidate
+            .admit_lifecycle_create(&v7, &context(), v7_admission, &mut NeverCrash)
+            .unwrap()
+            .local
+            .is_some()
+    );
+    assert!(has_revision_table(&candidate));
 }
