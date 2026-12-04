@@ -670,6 +670,23 @@ fn authenticated_wholecheckpoint_revisions_survive_reopen_and_reject_changed_bin
         }
         let v7_options = journal.create_options(v7_local.sandbox).unwrap();
         assert_eq!(v7_options.template.as_ref().unwrap().revision, "v7");
+        let revisions: (i64, Vec<u8>) = journal
+            .journal
+            .connection
+            .query_row(
+                "SELECT count(*), binding_json FROM admitted_lifecycle_template_revisions
+                 WHERE template_id='wholecheckpoint' AND revision='v7'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            revisions,
+            (
+                1,
+                serde_json::to_vec(&v7_admission.template.registered).unwrap()
+            )
+        );
         release(&mut journal, v7_local, &terminal);
         retire(&mut journal, &terminal);
         drop(journal);
@@ -717,4 +734,196 @@ fn authenticated_wholecheckpoint_revisions_survive_reopen_and_reject_changed_bin
             v7_options
         );
     }
+}
+
+fn record_and_admit(
+    journal: &mut ControllerJournal,
+    intent: &AcceptedLifecycleIntent,
+    admission: InternalAdmission,
+) -> Result<LifecycleWorkState, crate::AdmissionError> {
+    journal
+        .record_lifecycle_intent(intent, &context(), &mut NeverCrash)
+        .unwrap();
+    journal.admit_lifecycle_create(intent, &context(), admission, &mut NeverCrash)
+}
+
+#[test]
+fn registered_wholecheckpoint_revision_preserves_owner_and_trusted_binding() {
+    for (original_owner, new_owner) in [
+        (Some(1), Some(2)),
+        (Some(1), None),
+        (None, Some(2)),
+        (None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = fixture::initialize(&dir.path().join("db"));
+        let mut first = fixture::create("1", "session-a");
+        let mut first_admission = fixture::admission();
+        first_admission.template.local.owner = original_owner;
+        first_admission.template.registered.owner = original_owner;
+        whole_root_revision(&mut first, &mut first_admission, "v6", 'b');
+        assert!(
+            record_and_admit(&mut journal, &first, first_admission)
+                .unwrap()
+                .local
+                .is_some()
+        );
+
+        let mut next = fixture::create("2", "session-b");
+        let mut new = fixture::admission();
+        new.template.local.owner = new_owner;
+        new.template.registered.owner = new_owner;
+        whole_root_revision(&mut next, &mut new, "v7", 'c');
+        assert!(
+            new.validate_create_binding(
+                match &next.request.operation {
+                    LifecycleOperation::Create { create, .. } => create,
+                    _ => panic!(),
+                },
+                &next.request.binding.key.owner
+            )
+            .is_ok()
+        );
+        let next_id = journal.next_sandbox_id().unwrap();
+        let before = journal.world().unwrap();
+        let mut wrong_digest = new.clone();
+        wrong_digest.template.registered.rootfs.sha256 = "d".repeat(64);
+        wrong_digest.template.local.rootfs.sha256 = "d".repeat(64);
+        assert!(matches!(
+            record_and_admit(&mut journal, &next, wrong_digest),
+            Err(crate::AdmissionError::InvalidCreateOptions)
+        ));
+        assert_eq!(journal.next_sandbox_id().unwrap(), next_id);
+        let accepted = journal.admit_lifecycle_create(&next, &context(), new, &mut NeverCrash);
+        if original_owner == new_owner {
+            assert!(accepted.unwrap().local.is_some());
+        } else {
+            assert!(matches!(
+                accepted,
+                Err(crate::AdmissionError::InvalidCreateOptions)
+            ));
+            assert_eq!(journal.next_sandbox_id().unwrap(), next_id);
+            assert_eq!(journal.world().unwrap(), before);
+            assert!(!has_revision_table(&journal));
+        }
+    }
+}
+
+fn has_revision_table(journal: &ControllerJournal) -> bool {
+    journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                           AND name='admitted_lifecycle_template_revisions')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn fill_admission_rows(journal: &ControllerJournal, rows: u64) {
+    let connection = &journal.journal.connection;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS fixture_capacity_rows(id INTEGER PRIMARY KEY);
+         DELETE FROM fixture_capacity_rows;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "WITH RECURSIVE next(id) AS (
+           SELECT 1 WHERE ?1 > 0 UNION ALL SELECT id+1 FROM next WHERE id < ?1
+         ) INSERT INTO fixture_capacity_rows SELECT id FROM next",
+            [rows],
+        )
+        .unwrap();
+}
+
+#[test]
+fn registered_wholecheckpoint_revision_is_charged_to_sql_capacity_atomically() {
+    use crate::controller::capacity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let control_path = dir.path().join("control");
+    let candidate_path = dir.path().join("candidate");
+    let mut control = fixture::initialize(&control_path);
+    let mut candidate = fixture::initialize(&candidate_path);
+    let mut v6 = fixture::create("1", "session-a");
+    let mut v6_admission = fixture::admission();
+    whole_root_revision(&mut v6, &mut v6_admission, "v6", 'b');
+    for journal in [&mut control, &mut candidate] {
+        assert!(
+            record_and_admit(journal, &v6, v6_admission.clone())
+                .unwrap()
+                .local
+                .is_some()
+        );
+    }
+
+    let mut second_v6 = fixture::create("1", "session-b");
+    second_v6.request.binding.key.window = 11.try_into().unwrap();
+    whole_root_revision(&mut second_v6, &mut v6_admission, "v6", 'b');
+    assert!(
+        record_and_admit(&mut control, &second_v6, v6_admission.clone())
+            .unwrap()
+            .local
+            .is_some()
+    );
+    let control_world = control.world().unwrap();
+    let cap = capacity::config(&control.journal.connection)
+        .unwrap()
+        .unwrap();
+    let (mut fits, mut exceeds) = (0, cap.max_sql_rows);
+    while fits + 1 < exceeds {
+        let rows = fits + (exceeds - fits) / 2;
+        fill_admission_rows(&control, rows);
+        match capacity::validate(&control.journal.connection, &control_world) {
+            Ok(()) => fits = rows,
+            Err(JournalError::MaintenanceCapacity) => exceeds = rows,
+            Err(error) => panic!("unexpected capacity error: {error:?}"),
+        }
+    }
+    assert!(fits > 0);
+    fill_admission_rows(&control, fits);
+    capacity::validate(&control.journal.connection, &control_world).unwrap();
+
+    let mut v7 = second_v6;
+    let mut v7_admission = v6_admission;
+    whole_root_revision(&mut v7, &mut v7_admission, "v7", 'c');
+    fill_admission_rows(&candidate, fits);
+    candidate
+        .record_lifecycle_intent(&v7, &context(), &mut NeverCrash)
+        .unwrap();
+    let before = candidate.world().unwrap();
+    let next_id = candidate.next_sandbox_id().unwrap();
+    assert!(matches!(
+        candidate.admit_lifecycle_create(&v7, &context(), v7_admission.clone(), &mut NeverCrash),
+        Err(crate::AdmissionError::Journal(
+            JournalError::MaintenanceCapacity
+        ))
+    ));
+    drop(candidate);
+
+    let mut candidate = fixture::open(&candidate_path);
+    fixture::refresh_epoch(&mut candidate);
+    assert_eq!(candidate.world().unwrap(), before);
+    assert_eq!(candidate.next_sandbox_id().unwrap(), next_id);
+    assert!(!has_revision_table(&candidate));
+    assert!(
+        candidate
+            .lifecycle_work_state(&v7, &context())
+            .unwrap()
+            .local
+            .is_none()
+    );
+    fill_admission_rows(&candidate, fits - 1);
+    assert!(
+        candidate
+            .admit_lifecycle_create(&v7, &context(), v7_admission, &mut NeverCrash)
+            .unwrap()
+            .local
+            .is_some()
+    );
+    assert!(has_revision_table(&candidate));
 }
