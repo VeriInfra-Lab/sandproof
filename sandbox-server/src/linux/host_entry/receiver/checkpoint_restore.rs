@@ -76,8 +76,9 @@ impl RegisteredHost {
         if requested == RestorePreparationAction::Observe
             && prior == CheckpointPreparationStatus::Absent
         {
+            let legacy_budget = self.checkpoint_save.as_ref().map(|config| config.max_bytes);
             return self
-                .observe_restore_admission_refusal(context, root, original)
+                .observe_restore_admission_refusal(context, root, original, legacy_budget)
                 .await;
         }
         let action = match (requested, prior) {
@@ -107,7 +108,7 @@ impl RegisteredHost {
                 .await;
             if matches!(result, Err(ApplicationError::QuotaExceeded)) {
                 return self
-                    .observe_restore_admission_refusal(context, root, original)
+                    .observe_restore_admission_refusal(context, root, original, None)
                     .await;
             }
             result.map_err(restore_receive_error)?;
@@ -141,6 +142,7 @@ impl RegisteredHost {
         context: AuthenticatedCenterContext,
         root: PathBuf,
         original: RegisteredRestorePlan,
+        legacy_budget: Option<std::num::NonZeroU64>,
     ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
         let evidence = self
             .restore_control(
@@ -148,11 +150,12 @@ impl RegisteredHost {
                 root,
                 original.clone(),
                 CheckpointRestoreIngress::ObserveAdmissionRefusal,
-                |plan, mut guest, _, _, _, _| {
+                move |plan, mut guest, _, _, _, _| {
                     let Some(source) = plan.guest().observe_source(&mut guest)? else {
                         return Ok(None);
                     };
-                    plan.guest().observe_coexistence_refusal(source, &mut guest)
+                    plan.guest()
+                        .observe_coexistence_refusal(source, legacy_budget, &mut guest)
                 },
             )
             .await

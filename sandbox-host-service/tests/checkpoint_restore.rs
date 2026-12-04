@@ -619,6 +619,8 @@ fn registered_candidate_requires_distinct_listener_and_old_sdk_denial_evidence()
 struct CoexistenceObservation {
     status: &'static str,
     foreign: bool,
+    original_budget: Option<u64>,
+    observed_budgets: Vec<u64>,
 }
 
 impl RestoreGuestTransport for CoexistenceObservation {
@@ -636,6 +638,14 @@ impl RestoreGuestTransport for CoexistenceObservation {
             request["operation"],
             "checkpoint_restore_observe_coexistence"
         );
+        let budget = request["plan"]["max_material_bytes"].as_u64().unwrap();
+        self.observed_budgets.push(budget);
+        if self
+            .original_budget
+            .is_some_and(|original| original != budget)
+        {
+            return Err(JournalError::UnresolvedAction);
+        }
         let mut reply = json!({
             "version": request["version"],
             "plan": request["plan"],
@@ -697,30 +707,56 @@ fn restore_checks_registered_root_and_material_before_fencing_source() {
     let mut reply = CoexistenceObservation {
         status: "rejected",
         foreign: false,
+        original_budget: None,
+        observed_budgets: Vec::new(),
     };
     let first = observer
-        .observe_coexistence_refusal(process, &mut reply)
+        .observe_coexistence_refusal(process, None, &mut reply)
         .unwrap();
     assert!(first.is_some());
     assert_eq!(
         observer
-            .observe_coexistence_refusal(process, &mut reply)
+            .observe_coexistence_refusal(process, None, &mut reply)
             .unwrap(),
         first
     );
     reply.foreign = true;
     assert!(matches!(
-        observer.observe_coexistence_refusal(process, &mut reply),
+        observer.observe_coexistence_refusal(process, None, &mut reply),
         Err(JournalError::InvalidHostEvidence)
     ));
     reply.foreign = false;
     reply.status = "unknown";
     assert!(
         observer
-            .observe_coexistence_refusal(process, &mut reply)
+            .observe_coexistence_refusal(process, None, &mut reply)
             .unwrap()
             .is_none()
     );
+
+    let one = 1_677_721_600;
+    let two = 3_355_443_200;
+    let upgraded = candidate("training-whole-root-v1", one.try_into().unwrap());
+    let mut old = CoexistenceObservation {
+        status: "rejected",
+        foreign: false,
+        original_budget: Some(two),
+        observed_budgets: Vec::new(),
+    };
+    // The guest has an immutable rejection written using the original larger
+    // budget. A modern Observe can read it without issuing any Prepare.
+    assert!(
+        upgraded
+            .observe_coexistence_refusal(process, two.try_into().ok(), &mut old)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(old.observed_budgets, [one, two]);
+    old.status = "unknown";
+    assert!(matches!(
+        upgraded.observe_coexistence_refusal(process, two.try_into().ok(), &mut old),
+        Err(JournalError::UnresolvedAction)
+    ));
 
     let legacy = candidate("workspace", 1024.try_into().unwrap());
     let whole = candidate("training-whole-root-v1", 1024.try_into().unwrap());

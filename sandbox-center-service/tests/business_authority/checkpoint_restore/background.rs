@@ -57,6 +57,7 @@ struct HostState {
     qualified: bool,
     refuse_preparation: bool,
     refuse_admission: bool,
+    admission_refusal_visible: bool,
     keep_source: Option<RestorePhaseCall>,
     data_calls: Vec<RestoreRouteIdentity>,
 }
@@ -154,6 +155,9 @@ impl LifecycleReceiver for Receiver {
                 Err(ReceiveError::Unavailable)
             }
             (Some(original), RestorePreparationAction::Observe) if original == &call.dispatch => {
+                if state.refuse_admission && !state.admission_refusal_visible {
+                    return Ok(None);
+                }
                 Ok(Some(RestorePreparationReceipt {
                     dispatch: call.dispatch,
                     status: if state.refuse_admission {
@@ -589,9 +593,36 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
             .material_reader_held
     );
 
+    let queried = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(queried.operation, key);
+    assert!(matches!(
+        queried.outcome,
+        sandproof_protocol::checkpoint::Outcome::Reconciling {}
+    ));
     app.checkpoint_background_round(&admission, &mut cursor)
         .await
         .unwrap();
+    let unresolved = authority.checkpoint_work(&node, &key).unwrap();
+    assert_eq!(unresolved.position, WorkPosition::Claimed);
+    assert!(unresolved.material_reader_held);
+    assert!(matches!(get(), Err(PortError::Busy)));
+
+    state.lock().unwrap().admission_refusal_visible = true;
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let public_failure = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(public_failure.operation, key);
+    assert!(matches!(
+        public_failure.outcome,
+        sandproof_protocol::checkpoint::Outcome::Failed {
+            reason: Failure::RestoreFailed
+        }
+    ));
     let work = authority.checkpoint_work(&node, &key).unwrap();
     assert_eq!(work.restore_selection, Some(RecoverySelection::KeepSource));
     assert!(!work.material_reader_held);
@@ -616,6 +647,7 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
         observed.calls,
         [
             RestorePreparationAction::Prepare,
+            RestorePreparationAction::Observe,
             RestorePreparationAction::Observe
         ]
     );
