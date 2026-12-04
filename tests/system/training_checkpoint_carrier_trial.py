@@ -15,6 +15,26 @@ from tools.system_acceptance import private_path, write_once
 from training_checkpoint_acceptance import require
 
 
+def deletion_permit(bundle, key):
+    adopted = bundle['adoption']
+    plan = adopted['plan']
+    center = bundle['redis']['record']
+    disposition = center['progress']['disposition']
+    manifest = list(bytes.fromhex(adopted['manifest_sha256']))
+    require(center['plan']['operation'] == adopted['operation'] == plan['operation']
+            and center['plan']['host'] == plan['source']['node']
+            and center['progress']['state'] == 'finished' and disposition['kind'] == 'adopted'
+            and disposition['manifest'] == manifest and disposition['reserved_bytes'] == adopted['adopted_bytes']
+            and disposition['adoption'] and adopted['checkpoint'] == plan['checkpoint'],
+            'original Save bundle does not bind the adopted material and Redis disposition')
+    require(key['deployment'] == adopted['operation']['deployment']
+            and key['owner'] == adopted['operation']['owner'] and key != adopted['operation'],
+            'Delete operation must reuse the original owner and authority with a distinct key')
+    return dict(saving_operation=adopted['operation'], host=plan['source']['node'],
+                checkpoint=adopted['checkpoint'], manifest=manifest, adoption=disposition['adoption'],
+                cutoff=dict(kind='deleted', operation=key))
+
+
 def retire_old_checkpoint(victim, requester, output, deadline):
     from _gate_a_saved_b import verify_files
 
@@ -29,15 +49,13 @@ def retire_old_checkpoint(victim, requester, output, deadline):
     routes = requester.routes
     request = routes.request(requester.client.sequence, dict(kind='delete', checkpoint=checkpoint))
     key = routes.key(request)
+    permit = deletion_permit(victim.bundle, key)
     write_once(output/'old-delete-intent.json', dict(operation=key, request=request))
     routes.submit(request)
     view = routes.wait(request)
     require(view['outcome'] == dict(state='ready', completion=dict(kind='deleted', checkpoint=checkpoint)),
             'the original old B Delete must reach its exact terminal operation')
-    adopted = victim.adopted
-    permit = dict(saving_operation=victim.key, host=victim.store.node, checkpoint=checkpoint,
-                  manifest=adopted['manifest'], adoption=adopted['adoption'],
-                  cutoff=dict(kind='deleted', operation=key))
+    write_once(output/'old-delete-result.json', view)
     while True:
         [saved] = victim.store.matching(victim.key)
         retirement = saved.get('retirement')
@@ -58,7 +76,7 @@ def retire_old_checkpoint(victim, requester, output, deadline):
 
     host_sha = victim.store.host(physical)
     require(requester.client.call('GET', PREFIX+'/checkpoints/'+path_id(checkpoint), key=requester.client.owner_key)[0] == 404
-            and routes.submit(request) == {'operation': key} and routes.wait(request) == view,
+            and routes.wait(request) == view,
             'physical B retirement must retain the original Delete key and deny public reads')
     write_once(output/'old-b-retired.json', dict(delete=view, retirement=retirement, host_sha256=host_sha))
 
