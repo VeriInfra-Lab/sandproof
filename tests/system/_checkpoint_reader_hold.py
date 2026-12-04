@@ -54,7 +54,7 @@ def watchdog(output, host, driver, release, ready):
     deadline = intent['deadline_monotonic']
     pending = select.poll()
     pending.register(driver, select.POLLIN)
-    pending.register(release, select.POLLHUP)
+    pending.register(release, select.POLLIN | select.POLLHUP)
     reason, sent = 'startup-failure', False
     with private_path(output / 'host-hold.lock').open('r+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -73,12 +73,15 @@ def watchdog(output, host, driver, release, ready):
             events = pending.poll(math.ceil(remaining(deadline) * 1000))
             if not events or time.monotonic() >= deadline:
                 reason = 'deadline'
-            elif pidfd_exited(driver):
-                reason = 'driver-exited'
+            elif any(fd == release for fd, _ in events):
+                # An exiting driver may close its pipe before the pidfd is readable.
+                # Only an explicit release byte can acknowledge a normal handoff.
+                message = os.read(release, 1)
+                require(message in (b'R', b''), 'unexpected private hold control message')
+                reason = 'released' if message else 'driver-disconnected'
             else:
-                require(all(fd == release and mask == select.POLLHUP for fd, mask in events),
-                        'private hold control pipe could not be observed')
-                reason = 'released'
+                require(pidfd_exited(driver), 'unexpected private hold notification')
+                reason = 'driver-disconnected'
         finally:
             resumed = False
             if sent and not pidfd_exited(host):
@@ -127,6 +130,7 @@ def hold_original_host(processes, role, client, store, output, *, operation, rea
             require(process_state(role) == 'T' and original_process(role, pidfd=host),
                     'private host hold changed before release')
         finally:
+            release_pipe.write(b'R')
             release_pipe.close()
             client.deadline, store.deadline = original_deadlines
             require(companion.wait(timeout=8) == 0, 'hold watchdog failed, preserve the private trial')

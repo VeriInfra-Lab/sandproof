@@ -98,6 +98,12 @@ class DeleteSharedTests(unittest.TestCase):
                      and hasattr(signal, 'pidfd_send_signal'), 'requires Linux PIDFD')
 class HostHoldTests(unittest.TestCase):
     def test_driver_exit_resumes_the_exact_process(self):
+        self.check_driver_release(abrupt=True)
+
+    def test_explicit_release_resumes_the_exact_process(self):
+        self.check_driver_release(abrupt=False)
+
+    def check_driver_release(self, *, abrupt):
         with TemporaryDirectory() as tmp:
             output = Path(tmp).resolve() / 'gate-b-delete-shared'
             output.mkdir(mode=0o700)
@@ -121,16 +127,18 @@ processes = SimpleNamespace(observe=lambda: {'host-0': role})
 with hold_original_host(processes, role, client, store, Path(sys.argv[3]),
                         operation={'key': 'test'}, reader={'test': True}):
     assert process_state(role) == 'T'
-    os._exit(0)
+    if sys.argv[5] == 'abrupt':
+        os._exit(0)
 """
                 subprocess.run([sys.executable, '-B', '-c', code, str(ROOT), str(SYSTEM),
-                                str(output), json.dumps(role)], check=True, timeout=12)
+                                str(output), json.dumps(role), 'abrupt' if abrupt else 'normal'],
+                               check=True, timeout=12)
                 terminal = output / 'host-hold-terminal.json'
                 deadline = time.monotonic() + 5
                 while not terminal.is_file() and time.monotonic() < deadline:
                     time.sleep(.01)
                 result = json.loads(terminal.read_text())
-                self.assertEqual(result['reason'], 'driver-exited')
+                self.assertEqual(result['reason'], 'driver-disconnected' if abrupt else 'released')
                 self.assertTrue(result['resumed'])
                 self.assertEqual(result['host']['pid'], host.pid)
                 self.assertIsNone(host.poll())
