@@ -241,7 +241,7 @@ impl LinuxWorker {
             sandbox,
             vm,
             generation,
-            BranchPinRequirement {
+            &BranchPinRequirement {
                 checkpoint,
                 scope: checkpoint_scope,
                 descriptor: None,
@@ -262,7 +262,7 @@ impl LinuxWorker {
             sandbox,
             vm,
             generation,
-            BranchPinRequirement::save(checkpoint, descriptor),
+            &BranchPinRequirement::save(checkpoint, descriptor),
             1,
         )
     }
@@ -272,7 +272,7 @@ impl LinuxWorker {
         sandbox: core::SandboxId,
         vm: core::VmId,
         generation: core::Generation,
-        requirement: BranchPinRequirement<'_>,
+        requirement: &BranchPinRequirement<'_>,
         count: usize,
     ) -> Result<Option<NativeBranchControl>, ApplicationError> {
         let template = self

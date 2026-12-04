@@ -2581,9 +2581,7 @@ fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
         b"r3 whole-root runtime",
     );
     let mut v7 = whole.clone();
-    v7.template_revision = "wholecheckpoint-stable-memcg-b-only-v7"
-        .try_into()
-        .unwrap();
+    v7.template_revision = "wholecheckpoint-stable-memcg-b-only-v7".try_into().unwrap();
     v7.template = digest(b"v7 descriptor");
     v7.tool = digest(b"v7 tools");
     let v7_version = material_version(
