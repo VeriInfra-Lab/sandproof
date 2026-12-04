@@ -122,6 +122,27 @@ fn registered_host(root: &Path, artifact_client: ArtifactClient) -> receiver::Re
     }
 }
 
+fn selected_route(
+    origin: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+) -> RestoreRouteIdentity {
+    let session = origin.request.binding.session.clone();
+    let mut operation = origin.request.binding.key.clone();
+    operation.sequence = 2.try_into().unwrap();
+    RestoreRouteIdentity {
+        operation,
+        execution: TargetExecution {
+            incarnation: 101.try_into().unwrap(),
+            generation: 2.try_into().unwrap(),
+            target: TargetId::Original {
+                session: session.clone(),
+            },
+            session,
+        },
+        port: 31000.try_into().unwrap(),
+        listener: ContentDigest::from_sha256([12; 32]),
+    }
+}
+
 #[tokio::test]
 #[ignore = "real protected Linux host assembly requires a private root-owned filesystem"]
 async fn protected_registered_host_dispatches_selected_create_and_rejects_unknown_origin() {
@@ -188,22 +209,7 @@ async fn protected_registered_host_dispatches_selected_create_and_rejects_unknow
 
     let origin = current::request();
     client.record_lifecycle(&origin).await.unwrap();
-    let session = origin.request.binding.session.clone();
-    let mut operation = origin.request.binding.key.clone();
-    operation.sequence = 2.try_into().unwrap();
-    let selected = RestoreRouteIdentity {
-        operation,
-        execution: TargetExecution {
-            incarnation: 101.try_into().unwrap(),
-            generation: 2.try_into().unwrap(),
-            target: TargetId::Original {
-                session: session.clone(),
-            },
-            session,
-        },
-        port: 31000.try_into().unwrap(),
-        listener: ContentDigest::from_sha256([12; 32]),
-    };
+    let selected = selected_route(&origin);
 
     let old = client.observe_lifecycle_create(&origin).await.unwrap();
     assert_eq!(old.readiness, CurrentCreateReadiness::Pending);
