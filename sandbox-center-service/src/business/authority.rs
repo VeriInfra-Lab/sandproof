@@ -722,7 +722,9 @@ impl AuthorityPort for SharedBusinessAuthority {
             .accept_lifecycle_terminal_observation(result, now_ms)?;
         let mut metadata = current.metadata.with_center(&center);
         let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
-            ledger.settle_restore_carrier_exit(&center, result, now_ms)
+            ledger
+                .settle_restore_carrier_exit(&center, result, now_ms)
+                .map(|restore| ledger.retain_save_source_exit(&center, result) || restore)
         })?;
         if !settled && center == current.center {
             return Ok(());
@@ -871,8 +873,8 @@ fn require_reconciled_save_source(
     now_ms: u64,
 ) -> Result<(), AuthorityError> {
     let binding = &terminal.request.request.binding;
-    // The original parent row supplies the authenticated Save Observe route.
-    // Terminal cleanup continues independently from this history pin.
+    // Keep the original Save Observe route during the existing pin period.
+    // A retained Save exit anchor can outlast this lifecycle history.
     if authority
         .snapshot_envelope()?
         .metadata

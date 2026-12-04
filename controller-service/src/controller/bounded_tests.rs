@@ -83,7 +83,7 @@ impl CrashInjector for FailAt {
         }
     }
 }
-fn create(journal: &mut ControllerJournal, id: u64) {
+pub(super) fn create(journal: &mut ControllerJournal, id: u64) {
     admit(journal, id, &mut NeverCrash).unwrap();
     finish_admitted_create(
         journal,
@@ -93,7 +93,7 @@ fn create(journal: &mut ControllerJournal, id: u64) {
     )
     .unwrap();
 }
-fn destroy(journal: &mut ControllerJournal, id: u64) {
+pub(super) fn destroy(journal: &mut ControllerJournal, id: u64) {
     kill(
         journal,
         core::KillRequest {

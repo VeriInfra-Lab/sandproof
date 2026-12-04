@@ -55,7 +55,9 @@ impl InternalClient {
         use sandproof_protocol::checkpoint::host::SaveOutcome;
         match self.checkpoint_save_outcome(call).await? {
             Some(SaveOutcome::Adopted(receipt)) => Ok(Some(receipt)),
-            Some(SaveOutcome::Cleanup(_)) => Err(TransportError::InvalidResponse),
+            Some(SaveOutcome::Cleanup(_) | SaveOutcome::SourceExited(_)) => {
+                Err(TransportError::InvalidResponse)
+            }
             None => Ok(None),
         }
     }

@@ -245,7 +245,7 @@ fn unknown_release_confirmation_recovers_without_rebinding_released_position() {
         TestHost(state.clone()).release_host_slot(&context).unwrap();
         super::super::transaction::fail_next_commit(durable);
         assert!(matches!(
-            journal.confirm_host_slot_release(context, &mut NeverCrash),
+            journal.confirm_host_slot_release(context, None, &mut NeverCrash),
             Err(JournalError::CommitUncertain(_))
         ));
         drop(journal);

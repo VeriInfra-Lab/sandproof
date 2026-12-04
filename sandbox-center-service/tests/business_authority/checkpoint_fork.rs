@@ -1152,7 +1152,7 @@ fn historical_fork_resume_preserves_original_reader_and_releases_exact_branch_ch
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (mut authority, _) =
-        checkpoint_authority_sized(&fixture, &proxy, 8, 4, &["8"], vec![], 32 * 1024);
+        checkpoint_authority_sized(&fixture, &proxy, 8, 4, &["8"], vec![], true, 32 * 1024);
     let owner = "8".try_into().unwrap();
     let expected = running_target(&mut authority, &owner);
     let session = &expected.execution.session;
