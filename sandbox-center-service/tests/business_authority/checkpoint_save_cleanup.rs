@@ -429,7 +429,7 @@ fn ended_save_recovers_lost_first_host_cleanup_after_parent_history_retires() {
 }
 
 fn retire_save_parent_history(
-    authority: &SharedBusinessAuthority,
+    authority: &mut SharedBusinessAuthority,
     owner: &TenantId,
     session: &sandproof_protocol::lifecycle::SessionId,
     terminal: sandproof_protocol::lifecycle::TerminalLifecycleObservation,
@@ -507,7 +507,7 @@ fn assert_ended_save_after_parent_history_retires(first_cleanup_confirmed: bool)
         .unwrap();
     let now = NOW + 4_000;
     retire_save_parent_history(
-        &authority,
+        &mut authority,
         &owner,
         &session,
         cleaned_observation(&destroy),
