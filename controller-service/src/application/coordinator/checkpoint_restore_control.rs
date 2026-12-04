@@ -240,26 +240,7 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
     let binding = plan.binding;
     let carrier = binding.carrier;
     let source_port = plan.source_port;
-    let selected_sdk = match ingress.as_ref() {
-        Some(CheckpointRestoreIngress::SelectedSdk { prepared, port }) => Some((*prepared, *port)),
-        Some(CheckpointRestoreIngress::RetirePublished { prepared, route }) => {
-            if route.operation != binding.original.reader.operation {
-                return Err(ApplicationError::Conflict);
-            }
-            inner
-                .journal
-                .checkpoint_restored_sdk_route(
-                    plan.root,
-                    route,
-                    carrier,
-                    binding.process,
-                    binding.branch.map(|branch| &branch.selector),
-                )
-                .map_err(map_journal)?;
-            Some((*prepared, None))
-        }
-        _ => None,
-    };
+    let selected_sdk = checkpoint_selected_sdk(&inner.journal, plan, ingress.as_ref())?;
     let rollback = match ingress.as_ref() {
         Some(CheckpointRestoreIngress::DiscardCandidate(refusal)) => Some((*refusal, 1)),
         Some(CheckpointRestoreIngress::ContinueSource(refusal)) => Some((*refusal, 2)),
@@ -339,6 +320,35 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
         inner.reopen_branch_restore_pin(carrier.sandbox(), &scope.selector)?;
     }
     Ok(observed)
+}
+
+fn checkpoint_selected_sdk<B>(
+    journal: &crate::ControllerJournal,
+    plan: &RestoreControlPlan<'_>,
+    ingress: Option<&CheckpointRestoreIngress<B>>,
+) -> Result<Option<(ContentDigest, Option<BranchRelayPort>)>, ApplicationError> {
+    let binding = plan.binding;
+    match ingress {
+        Some(CheckpointRestoreIngress::SelectedSdk { prepared, port }) => {
+            Ok(Some((*prepared, *port)))
+        }
+        Some(CheckpointRestoreIngress::RetirePublished { prepared, route }) => {
+            if route.operation != binding.original.reader.operation {
+                return Err(ApplicationError::Conflict);
+            }
+            journal
+                .checkpoint_restored_sdk_route(
+                    plan.root,
+                    route,
+                    binding.carrier,
+                    binding.process,
+                    binding.branch.map(|branch| &branch.selector),
+                )
+                .map_err(map_journal)?;
+            Ok(Some((*prepared, None)))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn bind_restore_exchange_fence<H: ControllerHost, B>(
