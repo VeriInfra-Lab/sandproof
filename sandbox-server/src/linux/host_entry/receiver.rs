@@ -18,6 +18,7 @@ use sandproof_host_service::HostFacade;
 use sandproof_internal::{
     CacheReceiver, DataReceiver, LifecycleReceiver, ReceiveError, ValidationReceiver,
     cache::{CacheAvailability, CacheRequest},
+    lifecycle::CheckpointCreateObservationRequest,
     status::{HostStatus, StatusReceiver, StatusRequest},
     template::{ValidationEvidence, ValidationRequest},
 };
@@ -420,6 +421,15 @@ impl LifecycleReceiver for RegisteredHost {
         context: AuthenticatedCenterContext,
     ) -> Result<CreateObservation, ReceiveError> {
         self.facade.observe_create(intent, context).await
+    }
+    async fn observe_checkpoint_create(
+        &self,
+        request: CheckpointCreateObservationRequest,
+        context: AuthenticatedCenterContext,
+    ) -> Result<CreateObservation, ReceiveError> {
+        self.facade
+            .observe_checkpoint_create(request, context)
+            .await
     }
 }
 impl DataReceiver for RegisteredHost {

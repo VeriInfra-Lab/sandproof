@@ -481,3 +481,6 @@ fn cache_retirement_protects_active_dependencies_across_revision_names() {
         .path = path;
     assert!(protected_cache_descriptors(&config, &node).is_err());
 }
+
+#[path = "tests/registered_create.rs"]
+mod registered_create;
