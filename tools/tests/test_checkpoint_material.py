@@ -278,6 +278,7 @@ class MaterialTests(unittest.TestCase):
         data = self.root / "fanout-data"
         for directory in (legacy, cgroups, data):
             directory.mkdir()
+        (cgroups / "cgroup.procs").touch()
         fanout = SimpleNamespace(state=legacy, backend=SimpleNamespace(cgroups=cgroups, data=data))
         freeze = {"version": 1, "operation": "checkpoint_freeze_whole_vm_branches",
                   "freeze": {"source_runtime_id": plan.runtime_id, "source_generation": plan.generation,

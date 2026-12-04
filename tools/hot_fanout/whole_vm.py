@@ -145,8 +145,13 @@ class WholeVmGuest:
         # In a kernel cgroup v2 directory, regular entries are controller
         # files. Child cgroups are directories. Any unexpected entry or
         # legacy work directory still makes the roster unknown.
-        return (all(stat.S_ISREG(path.lstat().st_mode) for path in self.fanout.backend.cgroups.iterdir())
-                and not any(self.fanout.backend.data.iterdir()))
+        cgroups = self.fanout.backend.cgroups
+        if any(not stat.S_ISREG(path.lstat().st_mode) for path in cgroups.iterdir()):
+            return False
+        if any(self.fanout.backend.data.iterdir()):
+            return False
+        with (cgroups / "cgroup.procs").open("rb") as members:
+            return not members.read(1)
 
     def _settled(self, row):
         settled = {value["plan"]["operation_id"] for value in row["members"].values()}
