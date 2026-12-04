@@ -208,10 +208,12 @@ impl ControllerJournal {
                 || tx.execute(
                     "DELETE FROM host_checkpoint_material_failed WHERE operation=?1 AND plan IS NOT NULL
                      AND (NOT EXISTS(SELECT 1 FROM host_checkpoint_capture WHERE operation=?1)
-                          OR EXISTS(SELECT 1 FROM host_checkpoint_capture_release WHERE operation=?1))",
+                          OR EXISTS(SELECT 1 FROM host_checkpoint_capture_release WHERE operation=?1)
+                          OR EXISTS(SELECT 1 FROM host_checkpoint_save_exit WHERE operation=?1 AND released=1))",
                     [&operation],
                 )? == 1
             {
+                tx.execute("DELETE FROM host_checkpoint_save_exit WHERE operation=?1", [&operation])?;
                 tx.execute("DELETE FROM host_checkpoint_capture_release WHERE operation=?1", [&operation])?;
                 tx.execute(
                     "DELETE FROM host_checkpoint_capture WHERE operation=?1",

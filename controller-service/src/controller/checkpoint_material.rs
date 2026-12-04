@@ -7,6 +7,7 @@ mod ownership;
 mod preparation;
 mod restore_fence;
 mod restore_sdk;
+pub(super) mod save_exit;
 mod version;
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
@@ -564,6 +565,7 @@ impl ControllerJournal {
         bound_root(&tx, root)?;
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(save_exit::SQL)?;
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
@@ -595,6 +597,7 @@ impl ControllerJournal {
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
             tx.execute_batch(capture::RELEASE_SQL)?;
+            tx.execute_batch(save_exit::SQL)?;
             failed::ensure_plan_column(&tx)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
@@ -605,6 +608,7 @@ impl ControllerJournal {
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(save_exit::SQL)?;
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         tx.execute_batch(&format!(

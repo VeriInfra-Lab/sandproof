@@ -559,7 +559,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 None
             }
         };
-        if let Some((record, expected)) = &unloaded {
+        let backing = if let Some((record, expected)) = &unloaded {
             host.release_lifecycle_host_slot(
                 &context,
                 record
@@ -568,16 +568,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 record.work.requirement(),
                 expected,
             )?;
+            None
         } else {
-            host.release_host_slot(&context)?;
-        }
+            host.release_host_slot_with_save_backing(&context)?
+        };
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         if !local_routes_dropped(&inner, sandbox) {
             return Err(ApplicationError::OutcomeUnknown);
         }
         inner
             .journal
-            .confirm_host_slot_release(context, &mut NeverCrash)
+            .confirm_host_slot_release(context, backing.as_ref(), &mut NeverCrash)
             .map_err(map_journal)?;
         inner.data_revocations.remove(&sandbox.0);
         inner.restored_data_revocations.remove(&sandbox.0);

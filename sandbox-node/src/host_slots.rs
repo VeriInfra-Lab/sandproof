@@ -64,6 +64,44 @@ struct FileStamp {
     digest: String,
 }
 
+fn save_backing(
+    context: &HostSlotContext,
+    source: sandbox_runtime::RuntimeProcessIdentity,
+    backing: [u8; 32],
+) -> sandproof_controller_service::HostSaveBacking {
+    sandproof_controller_service::HostSaveBacking {
+        slot: *context,
+        source: sandproof_controller_service::capture::SourceProcessIdentity {
+            pid: source.pid,
+            start_time_ticks: source.start_time_ticks,
+            boot_id: source.boot_id,
+        },
+        backing: sandproof_protocol::lifecycle::ContentDigest::from_sha256(backing),
+    }
+}
+
+fn original_release_position<'a>(
+    positions: &'a [HostPosition],
+    context: &HostSlotContext,
+) -> NodeResult<&'a HostPosition> {
+    let row = positions
+        .iter()
+        .find(|row| row.context.position == context.position)
+        .ok_or("missing host position for release")?;
+    if row.context != *context {
+        return Err("host release context changed".into());
+    }
+    Ok(row)
+}
+
+fn released_node_files_absent(retired: &NodeRetirement) -> NodeResult<()> {
+    for (path, _) in &retired.files {
+        require_absent(path)?;
+        require_absent(&node_staging::path(path)?)?;
+    }
+    Ok(())
+}
+
 impl NodeRetirement {
     fn remove_original_files(&self) -> NodeResult<()> {
         // A fresh run must still own every original. Only replay may
@@ -993,6 +1031,13 @@ impl LinuxWorker {
     }
 
     fn observe_position_free(&self, row: &HostPosition) -> NodeResult<()> {
+        self.observe_position_release(row).map(drop)
+    }
+
+    fn observe_position_release(
+        &self,
+        row: &HostPosition,
+    ) -> NodeResult<Option<sandproof_controller_service::HostSaveBacking>> {
         if row.phase != HostSlotPhase::Free {
             return Err("released observation requires durable Free position".into());
         }
@@ -1001,13 +1046,19 @@ impl LinuxWorker {
             .as_ref()
             .ok_or("free host position lacks retirement manifest")?;
         self.validate_retirement(row, retired)?;
-        for (path, _) in &retired.files {
-            require_absent(path)?;
-            require_absent(&node_staging::path(path)?)?;
-        }
-        Runtime::for_existing(retired.runtime.clone())?
-            .observe_released(&self.vm_name(row.context.binding.vm), &retired.manifest)?;
-        Ok(())
+        released_node_files_absent(retired)?;
+        Runtime::for_existing(retired.runtime.clone())?.with_released_slot(
+            &self.vm_name(row.context.binding.vm),
+            &retired.manifest,
+            || {
+                let Some((source, backing)) = retired.manifest.released_save_backing() else {
+                    return Ok(None);
+                };
+                self.require_release_position(row, retired)?;
+                released_node_files_absent(retired)?;
+                Ok(Some(save_backing(&row.context, source, backing)))
+            },
+        )
     }
 
     fn validate_retirement(&self, row: &HostPosition, retired: &NodeRetirement) -> NodeResult<()> {
@@ -1041,6 +1092,13 @@ impl LinuxWorker {
     /// # Errors
     /// Refuses foreign resources, live VMs and unobservable exact cleanup.
     pub fn release_host_slot(&self, context: &HostSlotContext) -> NodeResult<()> {
+        self.release_host_slot_with_save_backing(context).map(drop)
+    }
+
+    pub(crate) fn release_host_slot_with_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> NodeResult<Option<sandproof_controller_service::HostSaveBacking>> {
         self.release_host_slot_mode(context, None)
     }
 
@@ -1095,27 +1153,20 @@ impl LinuxWorker {
         }
         // Releasing/Free replay uses the original persisted retirement record;
         // it cannot require deleted source claims or relaunch the old VM.
-        self.release_host_slot_mode(context, Some(*epoch))
+        self.release_host_slot_mode(context, Some(*epoch)).map(drop)
     }
 
     fn release_host_slot_mode(
         &self,
         context: &HostSlotContext,
         unload_epoch: Option<core::Epoch>,
-    ) -> NodeResult<()> {
-        let mut row = self
-            .read_host_positions()?
-            .into_iter()
-            .find(|row| row.context.position == context.position)
-            .ok_or("missing host position for release")?;
-        if row.context != *context {
-            return Err("host release context changed".into());
-        }
+    ) -> NodeResult<Option<sandproof_controller_service::HostSaveBacking>> {
+        let mut row = original_release_position(&self.read_host_positions()?, context)?.clone();
         // Before acting on a recovered manifest or acknowledging Free, make
         // a prior uncertain atomic publication durable on this exact parent.
         self.sync_node_record(&self.host_position_path(context.position))?;
         if row.phase == HostSlotPhase::Free {
-            return self.observe_position_free(&row);
+            return self.observe_position_release(&row);
         }
         if row.phase == HostSlotPhase::Occupied {
             let retired = self.capture_retirement(context, unload_epoch)?;
@@ -1131,11 +1182,9 @@ impl LinuxWorker {
             .map_err(|_| "invalid host release")?
             .phase;
             if unload_epoch.is_some() {
-                return self.finish_fresh_unload(
-                    &row,
-                    &releasing,
-                    NodeRetirement::remove_original_files,
-                );
+                return self
+                    .finish_fresh_unload(&row, &releasing, NodeRetirement::remove_original_files)
+                    .map(|()| None);
             }
             self.store_release_position(&releasing)?;
             row = releasing;
@@ -1146,12 +1195,32 @@ impl LinuxWorker {
             .ok_or("missing immutable retirement manifest")?;
         self.validate_retirement(&row, retired)?;
         let runtime = Runtime::for_existing(retired.runtime.clone())?;
-        runtime.retire(&self.vm_name(context.binding.vm), &retired.manifest)?;
-        for (path, expected) in &retired.files {
-            remove_exact(path, expected.as_ref())?;
+        let id = self.vm_name(context.binding.vm);
+        let remove_files = || -> NodeResult<()> {
+            for (path, expected) in &retired.files {
+                remove_exact(path, expected.as_ref())?;
+            }
+            Ok(())
+        };
+        if let Some((source, backing)) = retired.manifest.released_save_backing() {
+            return runtime.with_slot_retirement(
+                &id,
+                &retired.manifest,
+                || self.require_release_position(&row, retired),
+                remove_files,
+                || {
+                    self.require_release_position(&row, retired)?;
+                    released_node_files_absent(retired)?;
+                    self.publish_free(&row)?;
+                    Ok(Some(save_backing(context, source, backing)))
+                },
+            );
         }
-        runtime.observe_retired(&self.vm_name(context.binding.vm), &retired.manifest)?;
-        self.publish_free(&row)
+        runtime.retire(&id, &retired.manifest)?;
+        remove_files()?;
+        runtime.observe_retired(&id, &retired.manifest)?;
+        self.publish_free(&row)?;
+        Ok(None)
     }
 
     fn finish_fresh_unload(
@@ -1166,7 +1235,7 @@ impl LinuxWorker {
             .ok_or("missing original unload manifest")?;
         self.validate_retirement(releasing, retired)?;
         let runtime = Runtime::for_existing(retired.runtime.clone())?;
-        runtime.with_fresh_unload_retirement(
+        runtime.with_slot_retirement(
             &self.vm_name(releasing.context.binding.vm),
             &retired.manifest,
             || {
@@ -1179,10 +1248,7 @@ impl LinuxWorker {
             },
             || {
                 self.require_release_position(releasing, retired)?;
-                for (path, _) in &retired.files {
-                    require_absent(path)?;
-                    require_absent(&node_staging::path(path)?)?;
-                }
+                released_node_files_absent(retired)?;
                 self.publish_free(releasing)
             },
         )
@@ -1195,7 +1261,7 @@ impl LinuxWorker {
     ) -> NodeResult<()> {
         let current = self.read_host_positions()?;
         if !current.iter().any(|row| row == expected) {
-            return Err("original unload position changed".into());
+            return Err("original release position changed".into());
         }
         // Includes the locked gate's device/inode and full slot incarnation.
         self.validate_retirement(expected, retired)
@@ -1332,6 +1398,22 @@ impl LinuxWorker {
             manifest,
             files,
         })
+    }
+
+    pub(crate) fn register_checkpoint_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> NodeResult<sandproof_controller_service::HostSaveBacking> {
+        let binding = context.binding;
+        let row = self
+            .read_host_positions()?
+            .into_iter()
+            .find(|row| row.context == *context)
+            .ok_or("missing original Save host position")?;
+        row.require_occupied(binding)?;
+        let runtime = self.runtime(binding.sandbox, binding.vm)?;
+        let (source, backing) = runtime.register_save_backing(&self.vm_name(binding.vm))?;
+        Ok(save_backing(context, source, backing))
     }
 
     pub(super) fn credential_context(
@@ -1919,6 +2001,31 @@ mod tests {
         let mut ambiguous = rows;
         ambiguous.push(duplicate);
         assert!(select_credential_context(&ambiguous, core::SandboxId(1), 2).is_err());
+    }
+
+    #[test]
+    fn exact_save_release_replay_refuses_reused_position_and_changed_predecessor() {
+        let original = context(10, None);
+        let mut free = HostPosition::bind(None, &original, true).unwrap();
+        free.phase = HostSlotPhase::Free;
+        let rows = [free.clone()];
+        assert_eq!(original_release_position(&rows, &original).unwrap(), &free);
+        let mut wrong = original;
+        wrong.binding.generation += 1;
+        assert!(original_release_position(&rows, &wrong).is_err());
+        wrong = original;
+        wrong.expected_previous = Some(core::VmId(8));
+        assert!(original_release_position(&rows, &wrong).is_err());
+
+        let successor = context(11, Some(10));
+        let rows = [HostPosition::bind(Some(&free), &successor, true).unwrap()];
+        assert!(original_release_position(&rows, &original).is_err());
+        assert_eq!(
+            original_release_position(&rows, &successor)
+                .unwrap()
+                .context,
+            successor
+        );
     }
 
     fn action(command: core::Command) -> WorkAction<core::EffectId> {

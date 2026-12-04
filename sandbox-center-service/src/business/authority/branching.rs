@@ -355,7 +355,15 @@ impl SharedBusinessAuthority {
                     branch: Some(branch),
                 },
                 BranchControlStatus::Released {},
-            ) => self.confirm_branch_release(&request.operation, &request.batch, branch),
+            ) => self.change_branch_batch_observing_release(
+                &request.operation,
+                Some(request),
+                |_, record| {
+                    record
+                        .confirm_release(&request.batch, branch)
+                        .map_err(port_error)
+                },
+            ),
             (BranchControlAction::Release { branch: None }, BranchControlStatus::Released {}) => {
                 self.confirm_branch_batch_cleanup(&request.operation, &request.batch)
             }
@@ -501,6 +509,18 @@ impl SharedBusinessAuthority {
             &mut crate::branch_batch::BranchBatchRecord,
         ) -> Result<(), PortError>,
     ) -> Result<(), PortError> {
+        self.change_branch_batch_observing_release(operation, None, change)
+    }
+
+    fn change_branch_batch_observing_release(
+        &self,
+        operation: &OperationKey,
+        release: Option<&BranchControlRequest>,
+        change: impl FnOnce(
+            &Envelope,
+            &mut crate::branch_batch::BranchBatchRecord,
+        ) -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
@@ -520,6 +540,15 @@ impl SharedBusinessAuthority {
                 change(current, record).map_err(to_authority)?;
                 if let Some(checkpoints) = &mut next.metadata.checkpoints {
                     checkpoints.reconcile_historical_executions(record);
+                    if let Some(request) = release
+                        && record.recorded_plan().2 == request.targets.as_slice()
+                        && current
+                            .center
+                            .lifecycle_session(&operation.owner, &request.batch.parent)
+                            .is_some_and(|parent| require_exit_execution(parent, request).is_ok())
+                    {
+                        checkpoints.retain_save_branch_release(request);
+                    }
                 }
                 Ok((next, ()))
             })
