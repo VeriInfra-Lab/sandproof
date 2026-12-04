@@ -2581,9 +2581,7 @@ fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
         b"r3 whole-root runtime",
     );
     let mut v7 = whole.clone();
-    v7.template_revision = "wholecheckpoint-stable-memcg-b-only-v7"
-        .try_into()
-        .unwrap();
+    v7.template_revision = "wholecheckpoint-stable-memcg-b-only-v7".try_into().unwrap();
     v7.template = digest(b"v7 descriptor");
     v7.tool = digest(b"v7 tools");
     let v7_version = material_version(
@@ -2700,6 +2698,95 @@ fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn whole_root_v7_and_fork4_keep_their_original_save_and_reader() {
+    let (fixture, mut journal) = Fixture::new(4);
+    let mut original = plan("original-v7-b", 1);
+    original.template_revision = "wholecheckpoint-stable-memcg-b-only-v7".try_into().unwrap();
+    original.scope = version::WHOLE_ROOT.try_into().unwrap();
+    original.files[1].name = "layer-00".try_into().unwrap();
+    original.accepted_request = serde_json::to_vec(&save_intent_for_plan(&original, 64)).unwrap();
+    let original_version = material_version(
+        &original,
+        CheckpointMaterialFormat::WholeRootV1,
+        b"original v7 writer and reader runtime",
+    );
+    journal
+        .register_checkpoint_material_version(&fixture.material, &original_version)
+        .unwrap();
+    let template = original.template;
+    journal
+        .bind_captured_whole_root_version(&fixture.material, &mut original, template)
+        .unwrap();
+    let original_adoption = fixture.save(&mut journal, &original);
+
+    let mut fork4 = plan("fork4-v7-b", 2);
+    fork4.template_revision = "wholecheckpoint-stable-memcg-b-only-v7-fork4-v1"
+        .try_into()
+        .unwrap();
+    fork4.template = digest(b"distinct fork4 registered template");
+    fork4.tool = digest(b"distinct fork4 installed tools and reserve profile");
+    fork4.scope = original.scope.clone();
+    fork4.files[1].name = original.files[1].name.clone();
+    fork4.accepted_request = serde_json::to_vec(&save_intent_for_plan(&fork4, 64)).unwrap();
+    let fork4_version = material_version(
+        &fork4,
+        CheckpointMaterialFormat::WholeRootV1,
+        b"fork4 writer and reader runtime",
+    );
+    journal
+        .register_checkpoint_material_version(&fixture.material, &fork4_version)
+        .unwrap();
+    let template = fork4.template;
+    journal
+        .bind_captured_whole_root_version(&fixture.material, &mut fork4, template)
+        .unwrap();
+    let fork4_adoption = fixture.save(&mut journal, &fork4);
+    drop(journal);
+
+    let mut journal = fixture.reopen();
+    for (sequence, adoption, source, selected, unrelated) in [
+        (
+            3,
+            &original_adoption,
+            &original,
+            &original_version,
+            &fork4_version,
+        ),
+        (
+            4,
+            &fork4_adoption,
+            &fork4,
+            &fork4_version,
+            &original_version,
+        ),
+    ] {
+        let work = material_work(adoption, sequence);
+        assert!(matches!(
+            journal.with_versioned_checkpoint_reader(
+                &fixture.material,
+                &work,
+                &[unrelated.writer_runtime],
+                |_, _| Ok(()),
+            ),
+            Err(JournalError::UnsupportedInput)
+        ));
+        journal
+            .with_versioned_checkpoint_reader(
+                &fixture.material,
+                &work,
+                &[unrelated.writer_runtime, selected.writer_runtime],
+                |reader, material| {
+                    assert_eq!(reader.version, *selected);
+                    assert_eq!(reader.reader_runtime, selected.writer_runtime);
+                    assert_eq!(material[0].plan(), source);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
 }
 
 #[test]

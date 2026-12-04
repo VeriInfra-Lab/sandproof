@@ -60,6 +60,10 @@ const MEMCG_WHOLE_ROOT_GATE_C_REVISION: &str = "stable-memcg-gate-c-v2";
 const MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256: &str =
     "7d85af4251c3a3c6420e58aed76751903e441c81f800f7fa491b06ba507aff48";
 
+const MEMCG_WHOLE_ROOT_FORK4_REVISION: &str = "stable-memcg-b-only-v7-fork4-v1";
+const MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256: &str =
+    "271d28af88271f1adfcdd6c829432e219e6c3ab9363075eb0b1df82608e0ea8e";
+
 const MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION: &str = "stable-memcg-a-save-cleanup-r3";
 const MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256: &str =
     "8e540288a4b8299f984892b8a322b941e8c403e666d9a7ddb781125a7e7ed486";
@@ -75,6 +79,7 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_REVISION
+            | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
     )
@@ -87,6 +92,7 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
         MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION => Some(MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256),
+        MEMCG_WHOLE_ROOT_FORK4_REVISION => Some(MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256),
         MEMCG_STABLE_REVISION => Some(MEMCG_STABLE_ROOTFS_SHA256),
         MEMCG_PREPARE_OBSERVE_REVISION => Some(MEMCG_PREPARE_OBSERVE_ROOTFS_SHA256),
         MEMCG_RESTORE_DETAIL_REVISION => Some(MEMCG_RESTORE_DETAIL_ROOTFS_SHA256),
@@ -210,6 +216,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_REVISION
+            | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
@@ -224,6 +231,9 @@ pub(super) fn workcheckpoint_boot(
         let pin = pin
             .filter(|pin| pin.checkpoint_bootstrap && pin.is_valid())
             .ok_or("workcheckpoint MEMCG requires a protected template registration")?;
+        if template.revision == MEMCG_WHOLE_ROOT_FORK4_REVISION && pin.max_branches != 4 {
+            return Err("whole-root Fork(4) requires the sealed four-branch registration".into());
+        }
         if (is_whole_root_revision(&template.revision)
             && pin
                 .checkpoint_scope
@@ -1102,6 +1112,28 @@ mod hot_fanout_tests {
         assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_ok());
         gate_c.startup = None;
         assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_err());
+        let mut fork4 = v7.clone();
+        fork4.revision = MEMCG_WHOLE_ROOT_FORK4_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&fork4)), Some(&fork4)).is_err());
+        fork4.rootfs.sha256 = MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&fork4)), Some(&fork4)).is_ok());
+        let mut wrong_count_pin = fixed_pin(&fork4);
+        wrong_count_pin.max_branches = 5;
+        assert!(approved_hot_template(Some(&wrong_count_pin), Some(&fork4)).is_err());
+        let mut v7_with_fork4_assets = v7.clone();
+        v7_with_fork4_assets
+            .rootfs
+            .sha256
+            .clone_from(&fork4.rootfs.sha256);
+        assert!(
+            approved_hot_template(
+                Some(&fixed_pin(&v7_with_fork4_assets)),
+                Some(&v7_with_fork4_assets)
+            )
+            .is_err()
+        );
+        assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_ok());
+
         let mut r3 = v7.clone();
         r3.revision = MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION.into();
         assert!(approved_hot_template(Some(&fixed_pin(&r3)), Some(&r3)).is_err());
