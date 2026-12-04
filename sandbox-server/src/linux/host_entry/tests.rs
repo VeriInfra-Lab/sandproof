@@ -472,9 +472,12 @@ fn cache_retirement_protects_active_dependencies_across_revision_names() {
     let original_bootstrap = std::mem::replace(&mut node.rootfs, path.clone());
     assert!(protected_cache_descriptors(&config, &node).is_err());
     node.rootfs = original_bootstrap;
-    let original_registration = std::mem::replace(&mut config.protected_bootstrap_path, path.clone());
+    let original_registration =
+        std::mem::replace(&mut config.protected_bootstrap_path, path.clone());
     assert!(protected_cache_descriptors(&config, &node).is_err());
     config.protected_bootstrap_path = original_registration;
-    config.native.templates.as_mut().unwrap().templates[0].rootfs.path = path;
+    config.native.templates.as_mut().unwrap().templates[0]
+        .rootfs
+        .path = path;
     assert!(protected_cache_descriptors(&config, &node).is_err());
 }

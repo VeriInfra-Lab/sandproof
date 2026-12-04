@@ -244,7 +244,9 @@ fn protected_cache_descriptors(
     }
     if node_config.rootfs.starts_with(&config.template_cache.root)
         || node_config.kernel.starts_with(&config.template_cache.root)
-        || config.protected_bootstrap_path.starts_with(&config.template_cache.root)
+        || config
+            .protected_bootstrap_path
+            .starts_with(&config.template_cache.root)
     {
         return Err("the protected host bootstrap uses the managed cache".into());
     }
