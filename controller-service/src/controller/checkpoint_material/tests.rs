@@ -2872,7 +2872,7 @@ fn adopted_capture_allows_retirement_after_original_material_removal() {
             .unwrap();
         assert!(
             journal
-                .admit_checkpoint_capture(&fixture.material, &intent, Some(&version.key))
+                .admit_checkpoint_capture(&fixture.material, &intent, Some(&version.key), None)
                 .unwrap()
         );
         (plan, version)

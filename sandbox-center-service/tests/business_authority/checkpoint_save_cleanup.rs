@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-struct FixedClock;
+pub(super) struct FixedClock;
 impl Clock for FixedClock {
     fn now_ms(&self) -> Result<i64, PortError> {
         Ok(i64::try_from(NOW).unwrap())
@@ -17,8 +17,9 @@ impl Clock for FixedClock {
 }
 
 #[derive(Default)]
-struct CleanupHost<'a> {
+pub(super) struct CleanupHost<'a> {
     original: RefCell<Option<SaveDispatch>>,
+    recovered_claim: bool,
     complete: Cell<bool>,
     source_exited: Cell<bool>,
     lose_commit_reply: Cell<Option<&'a reply_loss::ReplyLoss>>,
@@ -39,8 +40,15 @@ impl CheckpointSaveHost for CleanupHost<'_> {
         initial: bool,
     ) -> Result<Option<SaveOutcome>, PortError> {
         if initial {
+            assert!(
+                !self.recovered_claim,
+                "a recovered claim cannot dispatch again"
+            );
             assert!(self.original.replace(Some(dispatch.clone())).is_none());
             return Err(PortError::OutcomeUnknown);
+        }
+        if self.recovered_claim && self.original.borrow().is_none() {
+            self.original.replace(Some(dispatch.clone()));
         }
         assert_eq!(self.original.borrow().as_ref(), Some(dispatch));
         if let Some(proxy) = self.lose_commit_reply.take() {
@@ -56,6 +64,17 @@ impl CheckpointSaveHost for CleanupHost<'_> {
 }
 
 impl CleanupHost<'_> {
+    pub(super) fn observe_recovered_claim() -> Self {
+        Self {
+            recovered_claim: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn complete_guest_cleanup(&self) {
+        self.complete.set(true);
+    }
+
     fn exit_receipt(&self) -> SaveExitCleanup {
         let dispatch = self.original.borrow();
         let original = dispatch.as_ref().unwrap();
@@ -662,7 +681,10 @@ fn ended_resumed_save_requires_destroy_of_the_resumed_incarnation() {
 
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (mut authority, _, owner, mut expected) = running(&fixture, &proxy);
+    let owner = "8".try_into().unwrap();
+    let (mut authority, _) =
+        checkpoint_authority(&fixture, &proxy, 8, 2, &["8"], Vec::new(), false);
+    let mut expected = running_target(&mut authority, &owner);
     let session = expected.execution.session.clone();
     let binding = authority.snapshot().unwrap();
     let record = binding.center.lifecycle_session(&owner, &session).unwrap();
@@ -729,6 +751,7 @@ fn ended_resumed_save_requires_destroy_of_the_resumed_incarnation() {
     else {
         unreachable!()
     };
+    assert_ne!(source_incarnation, target_incarnation);
     expected.version = resume.accepted_version;
     expected.execution.incarnation = target_incarnation;
     facts.observed_at_ms = NOW;
@@ -767,10 +790,19 @@ fn ended_resumed_save_requires_destroy_of_the_resumed_incarnation() {
         .accept_lifecycle_terminal_observation(&cleaned_observation(&destroy), NOW)
         .unwrap();
     let mut old = host.exit_receipt();
+    assert_eq!(old.parent.incarnation, target_incarnation);
+    assert_eq!(old.parent.operation.sequence.get(), 3);
     old.parent.incarnation = source_incarnation;
     assert_eq!(
         authority.observe_checkpoint_save_exit_cleanup(&old.intent.node, &old, NOW),
         Err(PortError::Conflict)
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+            .unwrap()
+            .outcome,
+        Outcome::CleaningUp {}
     );
     host.source_exited.set(true);
     app.drive_checkpoint_save(&operation, &host).unwrap();
