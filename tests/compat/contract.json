@@ -199,7 +199,7 @@
     "A truncated chunked command response can map to TimeoutException; sync preserves its ConnectError UNAVAILABLE transport cause; async wait can lose the chain, so the probe accepts only the exact pinned chunk-EOF rendering and separately checks smaller output, sandbox health and no Start replay"
   ],
   "not_yet_tested": [
-    "Sandproof whole-root training checkpoints (#1178/#1182), old-workspace readers, and restored-target SDK commands/files for the same pinned whole-root candidate; branch access uses the existing Sandbox.connect and original SDK data requests",
+    "Sandproof whole-root training checkpoints (#1178/#1182), old-workspace readers, and restored-target SDK commands/files for the same pinned whole-root candidate; the management extension reuses the original SDK credentials, and branch access uses the existing Sandbox.connect and original SDK data requests",
     "concurrent lifecycle/query interleavings beyond the selected list, detail and lifetime acceptance",
     "full-service stdin resource boundaries, timeout-parameter, disconnect, failure and unknown-result combinations",
     "final task-derived transfer budgets and path/fault combinations beyond the selected real-VM streaming and host-canary controls",

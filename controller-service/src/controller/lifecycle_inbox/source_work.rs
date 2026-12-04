@@ -44,6 +44,7 @@ pub(in crate::controller) fn retire_unadmitted(
             record,
         )?;
         if record.capture.is_some()
+            || record.pending_branch_freeze.is_some()
             || record.restore.is_some()
             || record.retirement.is_some()
             || record.material_release != retirement::MaterialReleaseFacts::empty()
@@ -102,6 +103,8 @@ impl SourceWork {
 pub struct SourceWorkRecord {
     pub work: SourceWork,
     pub observation: Option<RawSourceObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_branch_freeze: Option<crate::capture::BranchFreezeRequest>,
     #[serde(deserialize_with = "required_option")]
     capture: Option<full::CaptureWork>,
     /// Unique successor and material use are saved beside their original
@@ -305,6 +308,7 @@ impl ControllerJournal {
         let record = SourceWorkRecord {
             work,
             observation: None,
+            pending_branch_freeze: None,
             capture: None,
             restore: None,
             retirement: None,

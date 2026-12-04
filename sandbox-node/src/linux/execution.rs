@@ -275,6 +275,9 @@ impl LinuxWorker {
                     return Err("snapshot restore is outside V1".into());
                 }
                 let secret = self.secret(*sandbox, *generation)?;
+                if secret.restore_target.is_some() {
+                    return Err("restored credential cannot authorize a cold boot".into());
+                }
                 let hot_parent = self.require_hot_fanout_pin(&secret)?;
                 let template = secret.template.as_ref();
                 if let Some(template) = template {
@@ -391,6 +394,7 @@ impl LinuxWorker {
                     boot_id: self
                         .source_boot_id(*sandbox, *vm, &after)
                         .during(ActivationCheck::SourceIdentity)?,
+                    branch_install: None,
                 }
             }
             core::Command::StopVm {
@@ -471,6 +475,9 @@ impl LinuxWorker {
         let secret = self
             .secret_for_vm(binding.sandbox, binding.vm)
             .during(ActivationCheck::GuestCredential)?;
+        if secret.restore_target.is_some() {
+            return Err("restored credential cannot initialize a cold workspace".into());
+        }
         self.initialize_guest_authorization(&name, &secret)?;
         if let Some(pin) = self
             .require_hot_fanout_pin(&secret)

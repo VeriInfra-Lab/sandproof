@@ -51,6 +51,8 @@ pub(super) struct CaptureWork {
     pub(super) completed: Option<ContentDigest>,
     #[serde(deserialize_with = "super::required_option")]
     pub(super) material_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) branch_freeze: Option<crate::capture::BranchFreezeReceipt>,
     #[serde(deserialize_with = "super::required_option")]
     end: Option<end::CaptureEndRecord>,
 }
@@ -108,6 +110,10 @@ impl SourceWorkRecord {
     #[must_use]
     pub fn full_capture(&self) -> Option<&FullCaptureWorkRequest> {
         Some(&self.capture.as_ref()?.full)
+    }
+    #[must_use]
+    pub fn branch_freeze(&self) -> Option<&crate::capture::BranchFreezeReceipt> {
+        self.capture.as_ref()?.branch_freeze.as_ref()
     }
     #[must_use]
     pub fn capture_worker(&self) -> Option<&CaptureWorkerBinding> {
@@ -274,6 +280,7 @@ impl super::ControllerJournal {
                 capture.full.clone(),
                 manifest,
                 capture.action.clone().ok_or(JournalError::CorruptStore)?,
+                capture.branch_freeze.clone(),
             ),
         ))
     }
@@ -304,6 +311,7 @@ impl super::ControllerJournal {
                 capture.full,
                 manifest,
                 action,
+                capture.branch_freeze,
             ),
         ))
     }

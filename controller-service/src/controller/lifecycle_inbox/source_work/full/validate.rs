@@ -33,10 +33,36 @@ pub(in crate::controller) fn validate_record(
     record: &SourceWorkRecord,
     world: &core::World,
 ) -> Result<(), JournalError> {
+    if let Some(pending) = &record.pending_branch_freeze {
+        let original = record
+            .work
+            .pause_request()
+            .map_err(|_| JournalError::CorruptStore)?;
+        if record.capture.is_some()
+            || record.observation.is_none()
+            || pending.capture != original.binding
+            || pending.source_runtime_id != original.source_resource.id
+            || pending.source_work_sha256 != original.source_work_binding
+            || pending.source_generation != record.work.anchor.native.generation
+            || !pending.matches_roster(record.work.request())?
+        {
+            return Err(JournalError::CorruptStore);
+        }
+    }
     let Some(capture) = &record.capture else {
         return Ok(());
     };
     full_binding(record, &capture.full).map_err(|_| JournalError::CorruptStore)?;
+    if let Some(freeze) = &capture.branch_freeze
+        && (!freeze.confirms(freeze.request())
+            || !freeze.request().matches_work(
+                record.work.request(),
+                &capture.full,
+                record.work.anchor.native.generation,
+            )?)
+    {
+        return Err(JournalError::CorruptStore);
+    }
     let key = key(record).ok_or(JournalError::CorruptStore)?;
     let plan = world
         .operation_plan(key)

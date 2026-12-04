@@ -4,14 +4,14 @@ use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
 use sandproof_controller_service::application::branching::{
     BranchBatchIdentity, BranchControlAction, BranchControlReply, BranchControlRequest,
-    BranchControlStatus, BranchStartFailure, BranchTarget, PublicBranchBatch,
-    PublicBranchBatchRequest,
+    BranchControlStatus, BranchResumeSelection, BranchSnapshot, BranchStartFailure, BranchTarget,
+    PublicBranchBatch, PublicBranchBatchRequest,
 };
 use sandproof_protocol::{
     ResourceId, SandboxId, TenantId,
     lifecycle::{
-        ContentDigest, IncarnationId, LifecycleOperation, OperationKey, RequestSequence,
-        RequestWindowId, SessionId,
+        AcceptedLifecycleIntent, ContentDigest, IncarnationId, LifecycleOperation, OperationKey,
+        RequestSequence, RequestWindowId, SessionId,
     },
 };
 
@@ -164,7 +164,7 @@ impl SharedBusinessAuthority {
         targets: &[BranchTarget],
         now_ms: u64,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |current, record| {
+        self.change_branch_batch(operation, None, |current, record| {
             if current
                 .metadata
                 .checkpoints
@@ -186,7 +186,7 @@ impl SharedBusinessAuthority {
         identity: &BranchBatchIdentity,
         reason: BranchStartFailure,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, None, |_, record| {
             record.require_identity(identity).map_err(port_error)?;
             record.begin_cleanup(reason);
             Ok(())
@@ -200,7 +200,7 @@ impl SharedBusinessAuthority {
         operation: &OperationKey,
         identity: &BranchBatchIdentity,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, None, |_, record| {
             record.confirm_cleanup(identity).map_err(port_error)
         })
     }
@@ -213,7 +213,7 @@ impl SharedBusinessAuthority {
         identity: &BranchBatchIdentity,
         sandbox: &SandboxId,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, Some(sandbox), |_, record| {
             record.require_identity(identity).map_err(port_error)?;
             record.begin_release(sandbox).map_err(port_error)
         })
@@ -227,7 +227,7 @@ impl SharedBusinessAuthority {
         identity: &BranchBatchIdentity,
         sandbox: &SandboxId,
     ) -> Result<(), PortError> {
-        self.change_branch_batch(operation, |_, record| {
+        self.change_branch_batch(operation, Some(sandbox), |_, record| {
             record
                 .confirm_release(identity, sandbox)
                 .map_err(port_error)
@@ -243,13 +243,16 @@ impl SharedBusinessAuthority {
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let record = next
+                let batches = next
                     .metadata
                     .branch_batches
                     .as_mut()
-                    .and_then(|ledger| ledger.find_branch_mut(owner, sandbox))
+                    .ok_or(DecisionError::NotFound)?;
+                let record = batches
+                    .find_branch_mut(owner, sandbox)
                     .ok_or(DecisionError::NotFound)?;
                 record.begin_release(sandbox).map_err(map_error)?;
+                batches.append_resume_close(owner, sandbox);
                 Ok((next, ()))
             })
             .map_err(authority_error)
@@ -268,8 +271,10 @@ impl SharedBusinessAuthority {
             .batches()
             .iter()
             .filter_map(|record| {
-                let action = record.next_action()?;
                 let (operation, batch, targets) = record.recorded_plan();
+                let action = record.next_action_except(|branch| {
+                    ledger.shields_resume_close(operation, Some(branch))
+                })?;
                 // Preparing, activating and failure cleanup use the protected
                 // checkpoint driver. Published branches share observation and release.
                 if matches!(
@@ -280,6 +285,11 @@ impl SharedBusinessAuthority {
                     .checkpoints
                     .as_ref()
                     .is_some_and(|ledger| ledger.shares_historical_batch(record))
+                {
+                    return None;
+                }
+                if matches!(action, BranchControlAction::Observe {})
+                    && ledger.shields_resume_close(operation, None)
                 {
                     return None;
                 }
@@ -325,7 +335,7 @@ impl SharedBusinessAuthority {
             (
                 action @ (BranchControlAction::Start {} | BranchControlAction::Observe {}),
                 BranchControlStatus::Failed { reason },
-            ) => self.change_branch_batch(&request.operation, |_, record| {
+            ) => self.change_branch_batch(&request.operation, None, |_, record| {
                 record
                     .require_identity(&request.batch)
                     .map_err(port_error)?;
@@ -433,9 +443,67 @@ impl SharedBusinessAuthority {
         record.target(sandbox).cloned().ok_or(PortError::NotFound)
     }
 
+    /// Observe published branch membership for the exact accepted Unload.
+    /// The original acceptance transaction must still carry any future
+    /// capability to admit active branches. This read cannot supply it.
+    /// # Errors
+    /// Stale, foreign and unfinished work cannot produce a freeze observation.
+    pub fn observe_lifecycle_branch_snapshot(
+        &self,
+        unload: &AcceptedLifecycleIntent,
+    ) -> Result<BranchSnapshot, PortError> {
+        let LifecycleOperation::Unload {
+            source_incarnation, ..
+        } = unload.request.operation
+        else {
+            return Err(PortError::Conflict);
+        };
+        let binding = &unload.request.binding;
+        let current = self.snapshot()?;
+        let parent = current
+            .center
+            .lifecycle_session(&binding.key.owner, &binding.session)
+            .ok_or(PortError::NotFound)?;
+        if parent.phase() != sandproof_center_core::SessionPhase::Unloading
+            || parent
+                .operations()
+                .last()
+                .is_none_or(|row| row.intent() != unload)
+        {
+            return Err(PortError::Conflict);
+        }
+        let ledger = current
+            .metadata
+            .branch_batches
+            .as_ref()
+            .ok_or(PortError::Conflict)?;
+        if let Some(row) = ledger.frozen_unload(unload) {
+            return Ok(row.snapshot.clone());
+        }
+        ledger
+            .observe_branch_snapshot(unload, source_incarnation)
+            .map_err(port_error)
+    }
+
+    /// Recheck captured identities against the original current Resume and
+    /// stored branch revocations. This selection cannot grant a data route.
+    /// # Errors
+    /// Unknown ledger state or a changed source, manifest or destination
+    /// refuse the entire selection.
+    pub fn observe_lifecycle_branch_resume(
+        &self,
+        snapshot: &BranchSnapshot,
+        resume: &AcceptedLifecycleIntent,
+        now_ms: u64,
+    ) -> Result<BranchResumeSelection, PortError> {
+        super::branch_restore::select_branches(&self.snapshot()?, snapshot, resume, now_ms)
+            .map_err(|error| authority_error(error.into()))
+    }
+
     fn change_branch_batch(
         &self,
         operation: &OperationKey,
+        branch: Option<&SandboxId>,
         change: impl FnOnce(
             &Envelope,
             &mut crate::branch_batch::BranchBatchRecord,
@@ -458,12 +526,17 @@ impl SharedBusinessAuthority {
         authority
             .decide(|current| {
                 let mut next = current.clone();
-                let record = next
+                let batches = next
                     .metadata
                     .branch_batches
                     .as_mut()
-                    .and_then(|ledger| ledger.find_mut(operation))
                     .ok_or(DecisionError::NotFound)?;
+                if batches.shields_frozen_batch(operation)
+                    || batches.shields_resume_close(operation, branch)
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let record = batches.find_mut(operation).ok_or(DecisionError::NotFound)?;
                 change(current, record).map_err(to_authority)?;
                 if let Some(checkpoints) = &mut next.metadata.checkpoints {
                     checkpoints.reconcile_historical_executions(record);

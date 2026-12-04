@@ -251,7 +251,9 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    fn workcheckpoint_kernel_identity(&self) -> Option<(&'static str, u64)> {
+    /// Kernel bytes selected by the protected workcheckpoint launch profile.
+    #[must_use]
+    pub fn workcheckpoint_kernel_identity(&self) -> Option<(&'static str, u64)> {
         self.workcheckpoint_legacy_mmio.then(|| {
             self.workcheckpoint_kernel.map_or(
                 (

@@ -548,6 +548,8 @@ class WorkspaceStartupTests(unittest.TestCase):
             state, cgroups, data = tuple(root / name for name in ("legacy", "cgroup", "data"))
             for path in (state, cgroups, data):
                 path.mkdir()
+            for name in ("cgroup.controllers", "cgroup.procs", "cgroup.events", "memory.current"):
+                (cgroups / name).touch()
             backend = SimpleNamespace(cgroups=cgroups, data=data)
             fanout = SimpleNamespace(state=state, backend=backend)
             freeze = {"source_runtime_id": "vm-c", "source_generation": 9, "capture": {"original": "capture"},
@@ -563,6 +565,17 @@ class WorkspaceStartupTests(unittest.TestCase):
                 self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
                 self.assertFalse(guest.blocks_fanout())
                 (data / "unattributed").rmdir()
+                child = cgroups / "legacy-branch"
+                child.mkdir()
+                self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
+                child.rmdir()
+                child.symlink_to(cgroups / "cgroup.procs")
+                self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
+                child.unlink()
+                procs = cgroups / "cgroup.procs"
+                procs.write_text("42\n")
+                self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
+                procs.write_text("")
                 with self.assertRaises(ValueError):
                     guest.dispatch(dict(req, freeze=dict(freeze, members=[{"target": "branch"}])))
                 self.assertEqual(guest.dispatch(req), guest.dispatch(observed))

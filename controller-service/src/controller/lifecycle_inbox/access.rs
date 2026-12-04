@@ -251,57 +251,88 @@ impl ControllerJournal {
         Ok(matches)
     }
 
-    /// Resolve the current native Create back to its original accepted host inbox entry.
-    pub(crate) fn initial_workspace_target(
+    /// Resolve the current native operation and its exact credential purpose.
+    /// # Errors
+    /// Stale work, a mismatched generation or missing RestoreClaim is refused.
+    pub fn lifecycle_launch_target(
         &self,
         key: sandbox_controller_core::OperationKey,
-    ) -> Result<Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>, JournalError>
-    {
+    ) -> Result<crate::application::LifecycleLaunchTarget, JournalError> {
+        use crate::application::LifecycleLaunchTarget;
         let world = self.world()?;
         let tx = self.journal.connection.unchecked_transaction()?;
         self.committed_world.check_identity(&tx)?;
         let Some(inbox) = codec::load(&tx)? else {
-            return Ok(None);
+            return Ok(LifecycleLaunchTarget::Unmanaged);
         };
         codec::validate(&tx, &world)?;
-        let session = inbox.sessions.iter().find(|session| {
-            session.local.is_some_and(|local| {
-                local.sandbox == key.sandbox && local.operation == key.operation
-            })
-        });
-        let Some(session) = session else {
-            return Ok(None);
+        let Some(session) = inbox.sessions.iter().find(|session| {
+            session
+                .local
+                .is_some_and(|local| local.sandbox == key.sandbox)
+        }) else {
+            return Ok(LifecycleLaunchTarget::Unmanaged);
         };
-        let (entry, startup_deadline_ms) = session
+        let entry = session
             .entries
             .iter()
-            .find_map(|entry| {
-                let LifecycleOperation::Create {
-                    create,
-                    target_incarnation,
-                    ..
-                } = &entry.intent.request.operation
-                else {
-                    return None;
-                };
-                (entry.intent.accepted_version == session.current_version
+            .find(|entry| {
+                entry.intent.accepted_version == session.current_version
                     && entry.local_operation == Some(key.operation)
-                    && session.incarnation == Some(*target_incarnation))
-                .then_some((entry, create.startup_deadline_ms))
             })
             .filter(|_| !session.terminal && session.refusal.is_none())
             .ok_or(JournalError::Conflict)?;
-        let target = sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
-            create: entry.intent.request.binding.key.clone(),
-            session: entry.intent.request.binding.session.clone(),
-            startup_deadline_ms: Some(
-                startup_deadline_ms
-                    .try_into()
-                    .map_err(|_| JournalError::CorruptStore)?,
-            ),
+        let target = match &entry.intent.request.operation {
+            LifecycleOperation::Create {
+                target_incarnation, ..
+            } if session.incarnation == Some(*target_incarnation) => {
+                LifecycleLaunchTarget::Create(create_workspace(&entry.intent)?)
+            }
+            LifecycleOperation::Resume {
+                target_incarnation, ..
+            } if session.incarnation == Some(*target_incarnation) => {
+                let original = session
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        matches!(
+                            entry.intent.request.operation,
+                            LifecycleOperation::Create { .. }
+                        )
+                    })
+                    .ok_or(JournalError::CorruptStore)?;
+                LifecycleLaunchTarget::Resume(super::source_work::restore::launch_target(
+                    &tx,
+                    &world,
+                    &entry.intent,
+                    key,
+                    create_workspace(&original.intent)?,
+                )?)
+            }
+            _ => return Err(JournalError::Conflict),
         };
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
-        Ok(Some(target))
+        Ok(target)
     }
+}
+
+fn create_workspace(
+    intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+) -> Result<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget, JournalError> {
+    let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
+        return Err(JournalError::CorruptStore);
+    };
+    Ok(
+        sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
+            create: intent.request.binding.key.clone(),
+            session: intent.request.binding.session.clone(),
+            startup_deadline_ms: Some(
+                create
+                    .startup_deadline_ms
+                    .try_into()
+                    .map_err(|_| JournalError::CorruptStore)?,
+            ),
+        },
+    )
 }

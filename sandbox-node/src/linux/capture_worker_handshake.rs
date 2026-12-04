@@ -199,6 +199,207 @@ pub(super) fn run(expected_job_digest: &str) -> NodeResult<()> {
 mod tests {
     use super::super::digest;
     use super::*;
+    use crate::linux::{
+        capture::tests::{pause, source},
+        core,
+        full_capture::expected_compatibility,
+    };
+    use sandbox_runtime::{
+        MaterialProjectSettings, ProjectTool, RuntimeConfig, RuntimeHelperGate, RuntimeHostSlot,
+        WorkcheckpointKernel,
+    };
+    use sandproof_controller_service::{
+        capture::FullCaptureWorkRequest,
+        templates::{ResourceShape, TemplateArtifact, TemplateBinding, TemplateStartup},
+    };
+    use sandproof_protocol::WorkAction;
+
+    fn worker_job(gate_c: bool) -> CaptureWorkerJob {
+        let mut source = source();
+        let mut template = TemplateBinding {
+            template_id: "workcheckpoint".into(),
+            revision: "legacy".into(),
+            owner: Some(1),
+            kernel: TemplateArtifact {
+                path: "/protected/kernel".into(),
+                sha256: "02".repeat(32),
+                size_bytes: 1024,
+            },
+            rootfs: TemplateArtifact {
+                path: "/protected/rootfs".into(),
+                sha256: "03".repeat(32),
+                size_bytes: 8192,
+            },
+            resources: ResourceShape {
+                cpu_count: 1,
+                memory_mib: 128,
+                disk_bytes: 8192,
+                host_memory_bytes: 256 * 1_048_576,
+            },
+            envd_version: "0.9.0".into(),
+            guest: None,
+            startup: None,
+        };
+        let pin = gate_c.then(|| {
+            let (kernel, bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+            template.template_id = "wholecheckpoint".into();
+            template.revision = "stable-memcg-gate-c-v3".into();
+            template.kernel.sha256 = kernel.into();
+            template.kernel.size_bytes = bytes;
+            template.rootfs.sha256 =
+                "28bad31a2d2ca7697941c6fc1b76442c264b07a801d26bd0574c8f7014e1c721".into();
+            template.rootfs.size_bytes = 10 * 1024 * 1024 * 1024;
+            template.resources = ResourceShape {
+                cpu_count: 2,
+                memory_mib: 2048,
+                disk_bytes: template.rootfs.size_bytes,
+                host_memory_bytes: 3 * 1024 * 1024 * 1024,
+            };
+            template.startup = Some(TemplateStartup {
+                user: "ubuntu".into(),
+                workdir: "/home/ubuntu".into(),
+                env_vars: Default::default(),
+                argv: vec![],
+            });
+            source.limits.max_disk_bytes = template.rootfs.size_bytes;
+            source.limits.max_kernel_bytes = template.kernel.size_bytes;
+            crate::linux::HotFanoutTemplate {
+                descriptor_digest: template.canonical_digest().unwrap(),
+                checkpoint_id: "workspace-start".into(),
+                max_branches: 2,
+                checkpoint_bootstrap: true,
+                checkpoint_scope: Some("training-whole-root-v1".try_into().unwrap()),
+            }
+        });
+        let runtime = RuntimeConfig {
+            guest_instance_id: "guest".into(),
+            workcheckpoint_legacy_mmio: gate_c,
+            workcheckpoint_kernel: gate_c.then_some(WorkcheckpointKernel::MemcgStableV1),
+            console_policy: None,
+            host_slot: Some(RuntimeHostSlot {
+                position: 0,
+                uplink_index: 0,
+                vm: 0,
+                helper_gate: RuntimeHelperGate {
+                    path: "/protected/gate".into(),
+                    device: 1,
+                    inode: 2,
+                    max_data_routes_per_slot: 2,
+                },
+            }),
+            jailer: "/protected/jailer".into(),
+            firecracker: "/protected/firecracker".into(),
+            chroot_base: "/protected/layout/v".into(),
+            kernel: template.kernel.path.clone(),
+            rootfs: template.rootfs.path.clone(),
+            vm_uid: 3100185,
+            vm_gid: 3100185,
+            vcpu_count: template.resources.cpu_count,
+            memory_mib: template.resources.memory_mib,
+            host_resources: None,
+            private_netns: None,
+            access_token_hash: None,
+        };
+        let full = FullCaptureWorkRequest {
+            pause: pause(&source),
+            compatibility: expected_compatibility(
+                &template,
+                runtime.boot_plan_digest().unwrap(),
+                [1; 32],
+                source.host_bootstrap.policy,
+            )
+            .unwrap(),
+            state_bytes: 1024,
+            memory_bytes: u64::from(runtime.memory_mib) * 1_048_576,
+            disk_bytes: template.rootfs.size_bytes,
+            api_timeout_ms: 1000,
+            worker_timeout_ms: 300_000,
+        };
+        let action = WorkAction {
+            identity: serde_json::from_value(serde_json::json!({"protocol_version":sandproof_protocol::PROTOCOL_VERSION,
+                "owner":"tenant-1","sandbox":"sb-0123456789abcdef-1","operation":"op-0123456789abcdef-1-2","epoch":2,"generation":1,
+                "logical_action":"effect-8","attempt":0,"resource":{"kind":"snapshot","id":"snapshot-0123456789abcdef-0"}})).unwrap(),
+            command: core::EffectId::initial(core::Command::SealSnapshot {sandbox: core::SandboxId(1), epoch: 2, generation: 1, vm: core::VmId(0), workspace: core::FsId(1), snapshot: core::SnapshotId(0), manifest: core::SnapshotManifestRef {digest: core::ManifestDigest(0)}}),
+        };
+        CaptureWorkerJob {
+            action,
+            full,
+            source,
+            runtime,
+            template,
+            template_pin: pin,
+            namespace: "0123456789abcdef".into(),
+            bootstrap_path: "/protected/bootstrap".into(),
+            layout_parent: "/protected/layout".into(),
+            layout_binding: digest(b"layout"),
+            material_project: MaterialProjectSettings {
+                project_id: 3477978,
+                hard_bytes: 64 * 1024 * 1024 * 1024,
+                hard_inodes: 8192,
+                chattr: ProjectTool {
+                    path: "/usr/bin/chattr".into(),
+                    sha256: [2; 32],
+                },
+                lsattr: ProjectTool {
+                    path: "/usr/bin/lsattr".into(),
+                    sha256: [3; 32],
+                },
+            },
+            #[cfg(debug_assertions)]
+            measurement_gate: None,
+        }
+    }
+
+    fn read_worker_frame(job: &CaptureWorkerJob) -> NodeResult<ContentDigest> {
+        let body = serde_json::to_vec(job)?;
+        let expected = digest(&body);
+        let frame = job_frame(body)?;
+        read_job(&mut frame.as_slice(), expected)?;
+        Ok(expected)
+    }
+
+    #[test]
+    fn protected_gate_c_and_original_ordinary_worker_reach_exact_ready() {
+        for gate_c in [false, true] {
+            let expected = read_worker_frame(&worker_job(gate_c)).unwrap();
+            let worker = process();
+            let ready = ready_frame(expected, worker.clone()).unwrap();
+            check_ready(&ready, expected, &worker).unwrap();
+        }
+    }
+
+    #[test]
+    fn gate_c_worker_refuses_foreign_template_pin_device_budget_and_source_before_ready() {
+        for change in [
+            "template",
+            "signature",
+            "scope",
+            "kernel",
+            "rootfs",
+            "device",
+            "disk",
+            "source",
+        ] {
+            let mut job = worker_job(true);
+            let pin = job.template_pin.as_mut().unwrap();
+            match change {
+                "template" => job.template.template_id = "other".into(),
+                "signature" => pin.descriptor_digest = [6; 32],
+                "scope" => pin.checkpoint_scope = Some("training-workspace".try_into().unwrap()),
+                "kernel" => job.template.kernel.size_bytes += 1,
+                "rootfs" => job.template.rootfs.sha256 = "ee".repeat(32),
+                "device" => job.full.compatibility.devices = digest(b"other device"),
+                "disk" => job.full.disk_bytes -= 1,
+                "source" => job.source.source.start_time_ticks += 1,
+                _ => unreachable!(),
+            }
+            if matches!(change, "template" | "kernel" | "rootfs") {
+                pin.descriptor_digest = job.template.canonical_digest().unwrap();
+            }
+            assert!(read_worker_frame(&job).is_err(), "accepted {change}");
+        }
+    }
+
     fn process() -> RuntimeProcessIdentity {
         RuntimeProcessIdentity::capture(std::process::id()).unwrap()
     }

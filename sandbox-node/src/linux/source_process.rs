@@ -50,6 +50,7 @@ impl HostObservation {
                     pid,
                     start_ticks,
                     boot_id: boot,
+                    ..
                 },
                 core::Command::ActivateVm { .. },
             ) => (*pid, *start_ticks, boot.clone()),
@@ -96,6 +97,7 @@ mod tests {
                 pid: 71,
                 start_ticks: 93,
                 boot_id: BOOT.into(),
+                branch_install: None,
             }
         } else {
             ObservedResult::Prepared {

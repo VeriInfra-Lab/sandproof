@@ -13,7 +13,7 @@ use sandproof_protocol::{
 };
 
 const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
-fn source() -> SourceObservationRequirement {
+pub(in crate::linux) fn source() -> SourceObservationRequirement {
     SourceObservationRequirement {
         work_binding: ContentDigest::from_sha256([7; 32]),
         node: NodeIdentity {
@@ -45,7 +45,7 @@ fn source() -> SourceObservationRequirement {
         },
     }
 }
-fn pause(source: &SourceObservationRequirement) -> PauseWorkRequest {
+pub(in crate::linux) fn pause(source: &SourceObservationRequirement) -> PauseWorkRequest {
     PauseWorkRequest {
         binding: CaptureBinding {
             operation: OperationBinding {

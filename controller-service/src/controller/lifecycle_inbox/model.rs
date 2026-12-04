@@ -92,6 +92,8 @@ pub struct LifecycleWorkState {
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     pub intent: AcceptedLifecycleIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_snapshot: Option<Box<crate::application::branching::BranchSnapshot>>,
     pub local_operation: Option<sandbox_controller_core::OperationId>,
     /// Exact effective deadline committed in the same transaction as renewal.
     pub applied_deadline: Option<i64>,
@@ -472,6 +474,16 @@ impl Inbox {
         super::unload_resolution::validate_entry_using::<E>(entry)?;
         let intent = &entry.intent;
         let binding = &intent.request.binding;
+        if let Some(roster) = &entry.branch_snapshot
+            && crate::application::branching::BranchSnapshot::from_observation(
+                intent,
+                roster.members().to_vec(),
+            )
+            .as_ref()
+                != Some(roster)
+        {
+            return Err(JournalError::CorruptStore);
+        }
         if intent.validate(context).is_err()
             || intent.retention != session.retention
             || binding.session != session.id
@@ -617,6 +629,7 @@ impl Inbox {
         session.current_version = intent.accepted_version;
         session.terminal = terminal;
         session.entries.push(Entry {
+            branch_snapshot: None,
             intent: intent.clone(),
             local_operation: None,
             applied_deadline: None,
@@ -675,6 +688,7 @@ impl Inbox {
             entries: {
                 let mut entries = Vec::with_capacity(1);
                 entries.push(Entry {
+                    branch_snapshot: None,
                     intent: intent.clone(),
                     local_operation: None,
                     applied_deadline: None,

@@ -3,6 +3,7 @@
 import hashlib
 import http.client
 import json
+import stat
 
 from .checkpoint import Plan, SHA256, VERSION, _binding, _runtime
 from .checkpoint_fork import HistoricalForkGuest, _port_rows
@@ -141,8 +142,16 @@ class WholeVmGuest:
         for path in self.fanout.state.glob("*.json"):
             if json.loads(path.read_bytes()).get("phase") not in {"released", "failed_clean"}:
                 return False
-        return not any(path for root in (self.fanout.backend.cgroups, self.fanout.backend.data)
-                       for path in root.iterdir())
+        # In a kernel cgroup v2 directory, regular entries are controller
+        # files. Child cgroups are directories. Any unexpected entry or
+        # legacy work directory still makes the roster unknown.
+        cgroups = self.fanout.backend.cgroups
+        if any(not stat.S_ISREG(path.lstat().st_mode) for path in cgroups.iterdir()):
+            return False
+        if any(self.fanout.backend.data.iterdir()):
+            return False
+        with (cgroups / "cgroup.procs").open("rb") as members:
+            return not members.read(1)
 
     def _settled(self, row):
         settled = {value["plan"]["operation_id"] for value in row["members"].values()}

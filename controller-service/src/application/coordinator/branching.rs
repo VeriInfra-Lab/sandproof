@@ -67,6 +67,23 @@ pub(super) struct BranchPins {
 }
 
 impl BranchPins {
+    pub(super) fn matches_restored_member(
+        &self,
+        member: &crate::application::branching::BranchSnapshotMember,
+        incarnation: sandproof_protocol::lifecycle::IncarnationId,
+    ) -> bool {
+        let mut selector = member.selector.clone();
+        selector.batch.incarnation = incarnation;
+        self.selector == selector
+    }
+
+    pub(super) fn belongs_to(
+        &self,
+        incarnation: sandproof_protocol::lifecycle::IncarnationId,
+    ) -> bool {
+        self.selector.batch.incarnation == incarnation
+    }
+
     pub(super) fn revoke(&self) {
         self.revoked.send_replace(true);
     }

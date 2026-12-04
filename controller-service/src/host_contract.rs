@@ -292,6 +292,14 @@ impl HostSaveBacking {
 pub trait HostEvidence: ResourceEvidence {
     fn validates(&self, command: &core::Command) -> bool;
 
+    /// Exact protected guest enrollment on the target of an original Resume.
+    fn installed_branches(
+        &self,
+        _command: &core::Command,
+    ) -> Option<&crate::capture::BranchInstallEvidence> {
+        None
+    }
+
     /// Exact immutable material digest checked for this original Seal/Commit.
     /// Ordinary observations and helper exit alone cannot supply this fact.
     fn capture_manifest_digest(

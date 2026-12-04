@@ -2,6 +2,7 @@
 //! The node still checks the registered epoch/template and constructs the
 //! compatibility profile; these bytes are neither admission nor Stop rights.
 use super::{OriginalVmSource, Runtime, RuntimeError, RuntimeProcessIdentity, error};
+use crate::RuntimeConfig;
 use crate::snapshot_store::{FileStamp, matches_entry};
 use rustix::fs::{self, Mode, OFlags};
 use serde::Deserialize;
@@ -180,13 +181,35 @@ fn private_metadata(
     Ok(())
 }
 
+impl RuntimeConfig {
+    /// Hash the launch device plan before opening any runtime resources.
+    /// # Errors
+    /// An unencodable plan cannot be used as a compatibility identity.
+    pub fn boot_plan_digest(&self) -> Result<[u8; 32], RuntimeError> {
+        super::super::boot_plan::BootPlan::for_runtime(self).digest()
+    }
+}
+
 impl Runtime {
+    pub(in crate::linux) fn verify_restored_workcheckpoint_kernel(
+        &self,
+        original: &OriginalVmSource,
+    ) -> Result<(), RuntimeError> {
+        let mut kernel = original_file(original, "vmlinux")?;
+        let (sha256, bytes) = self
+            .config
+            .workcheckpoint_kernel_identity()
+            .ok_or_else(|| error("missing protected restore kernel profile"))?;
+        super::super::verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
+        matches_entry(&original.root, OsStr::new("vmlinux"), &kernel)
+    }
+
     /// Fingerprint the same local plan used by actual cold startup and visible
     /// configuration checks. This does not observe or certify a live VM.
     /// # Errors
     /// An encoding failure cannot invent a device/profile identity.
     pub fn boot_plan_digest(&self) -> Result<[u8; 32], RuntimeError> {
-        super::super::boot_plan::BootPlan::for_runtime(&self.config).digest()
+        self.config.boot_plan_digest()
     }
 
     /// Inspect the same original source under its already accepted read work.

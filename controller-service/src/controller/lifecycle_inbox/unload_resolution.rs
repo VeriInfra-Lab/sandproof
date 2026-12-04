@@ -155,6 +155,7 @@ impl ControllerJournal {
             || state.terminal
             || !matches!(intent.request.operation, LifecycleOperation::Unload { .. })
             || state.local_operation.is_some()
+            || inbox.sessions[s].entries[e].branch_snapshot.is_some()
         {
             return Err(JournalError::Conflict);
         }

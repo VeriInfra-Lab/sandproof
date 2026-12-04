@@ -179,6 +179,7 @@ mod tests {
             template: None,
             hot_fanout: None,
             workspace: None,
+            restore_target: None,
         }
     }
 

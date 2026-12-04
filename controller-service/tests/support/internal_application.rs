@@ -159,6 +159,7 @@ impl WorkExecution for TestHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        _has_frozen_roster: bool,
     ) -> Result<sandproof_controller_service::capture::FullCaptureWorkRequest, ApplicationError>
     {
         let state = self.0.lock().unwrap();

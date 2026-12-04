@@ -1,5 +1,6 @@
 //! One bounded synchronous Full worker. Never assemble a service or spawn here.
 use super::capture::require_source_binding;
+use super::credentials::{check_persistent_unload_parent, workcheckpoint_boot};
 use super::full_capture::{check_measured_source, expected_compatibility};
 use super::{NodeResult, Runtime, WorkAction, core};
 use crate::{
@@ -192,6 +193,9 @@ pub(super) struct CaptureWorkerJob {
     pub(super) source: SourceObservationRequirement,
     pub(super) runtime: RuntimeConfig,
     pub(super) template: TemplateBinding,
+    /// Accepted source pin, rechecked against the deployment by the parent.
+    /// The worker only receives it inside the digest-bound original job.
+    pub(super) template_pin: Option<super::HotFanoutTemplate>,
     pub(super) namespace: String,
     pub(super) bootstrap_path: PathBuf,
     pub(super) layout_parent: PathBuf,
@@ -295,8 +299,24 @@ impl CaptureWorkerJob {
         let core::Command::SealSnapshot { vm, .. } = self.action.command.command() else {
             return Err("capture worker requires its original SealSnapshot".into());
         };
+        let pin = self.template_pin.as_ref();
+        if workcheckpoint_boot(pin, Some(&self.template))?
+            != (
+                self.runtime.workcheckpoint_legacy_mmio,
+                self.runtime.workcheckpoint_kernel,
+            )
+        {
+            return Err("capture worker protected boot template differs".into());
+        }
+        // Source admission already compared the accepted pin with the host
+        // configuration, and stored the original roster beside this Full.
+        // Recheck the same Gate C capability before issuing Ready.
+        if self.template.template_id == "wholecheckpoint"
+            && !check_persistent_unload_parent(pin, &[], pin, Some(&self.template))?
+        {
+            return Err("capture worker lacks its original Gate C template pin".into());
+        }
         if !self.full.valid()
-            || self.runtime.workcheckpoint_legacy_mmio
             || self
                 .runtime
                 .host_slot
@@ -305,9 +325,20 @@ impl CaptureWorkerJob {
             || self.runtime.vcpu_count != self.template.resources.cpu_count
             || self.runtime.memory_mib != self.template.resources.memory_mib
             || self.full.memory_bytes != u64::from(self.runtime.memory_mib) * 1_048_576
-            || self.full.compatibility.cpu != self.source.host_bootstrap.policy
+            || self.template.rootfs.size_bytes > self.full.disk_bytes
+            || self.template.rootfs.size_bytes > self.source.limits.max_disk_bytes
+            || self.template.kernel.size_bytes > self.source.limits.max_kernel_bytes
         {
             return Err("capture worker original machine/work binding differs".into());
+        }
+        let expected = expected_compatibility(
+            &self.template,
+            self.runtime.boot_plan_digest()?,
+            *self.full.compatibility.tool.as_bytes(),
+            self.source.host_bootstrap.policy,
+        )?;
+        if expected != self.full.compatibility {
+            return Err("capture worker original device/profile binding differs".into());
         }
         Ok(())
     }

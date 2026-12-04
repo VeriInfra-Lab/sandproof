@@ -3,7 +3,11 @@
 use super::{SourceWorkRecord, codec, required_option};
 use crate::{
     ControllerJournal, InternalLocalBinding, JournalError,
-    capture::{CommittedCaptureExpectation, RestoreActivationPermit, RestoreWorkRequest},
+    application::branching::BranchResumePermit,
+    capture::{
+        BranchInstallEvidence, BranchInstallPlan, CommittedCaptureExpectation,
+        RestoreActivationPermit, RestoreWorkRequest,
+    },
 };
 use sandbox_controller_core as core;
 use sandproof_protocol::{
@@ -11,6 +15,7 @@ use sandproof_protocol::{
     lifecycle::{AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation},
 };
 use serde::{Deserialize, Serialize};
+mod branch_cleanup;
 mod continued_exit;
 mod exit;
 
@@ -25,6 +30,14 @@ pub(super) struct RestoreClaim {
     /// Some is the durable `MayHaveExecuted` marker and exact original action.
     #[serde(deserialize_with = "required_option")]
     pub(super) activation: Option<WorkAction<core::EffectId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_install: Option<Box<BranchInstallPlan>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_installed: Option<BranchInstallEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_receipt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    branch_cleanup: Vec<branch_cleanup::AppendedClose>,
 }
 
 /// The material transaction closes the original use before any unlink.
@@ -45,6 +58,9 @@ pub(super) fn close_material_use(
 fn work(record: &SourceWorkRecord) -> Result<RestoreWorkRequest, JournalError> {
     let claim = record.restore.as_ref().ok_or(JournalError::Conflict)?;
     let capture = record.capture.as_ref().ok_or(JournalError::CorruptStore)?;
+    if claim.branch_receipt_at_ms.is_some() && claim.branch_installed.is_none() {
+        return Err(JournalError::CorruptStore);
+    }
     if !claim.material_use {
         return Err(JournalError::UnresolvedAction);
     }
@@ -52,6 +68,7 @@ fn work(record: &SourceWorkRecord) -> Result<RestoreWorkRequest, JournalError> {
         capture.full.clone(),
         capture.completed.ok_or(JournalError::CorruptStore)?,
         capture.action.clone().ok_or(JournalError::CorruptStore)?,
+        capture.branch_freeze.clone(),
     );
     Ok(RestoreWorkRequest::from_claim(
         claim.intent.clone(),
@@ -59,7 +76,34 @@ fn work(record: &SourceWorkRecord) -> Result<RestoreWorkRequest, JournalError> {
         committed,
         claim.local.operation,
         claim.generation,
-    ))
+        claim.branch_install.clone(),
+    )
+    .with_branch_revocations(claim.branch_revocations()))
+}
+
+/// Read the exact current Resume authority from the enclosing inbox transaction.
+pub(in crate::controller::lifecycle_inbox) fn launch_target(
+    connection: &rusqlite::Connection,
+    world: &core::World,
+    intent: &AcceptedLifecycleIntent,
+    key: core::OperationKey,
+    workspace: sandproof_protocol::checkpoint::host::InitialWorkspaceTarget,
+) -> Result<crate::capture::RestoreLaunchTarget, JournalError> {
+    let sources = codec::load(connection)?.ok_or(JournalError::UnsupportedStore)?;
+    let record = sources
+        .records
+        .iter()
+        .find(|record| {
+            record.restore.as_ref().is_some_and(|claim| {
+                claim.intent == *intent
+                    && claim.local.sandbox == key.sandbox
+                    && claim.local.operation == key.operation
+            })
+        })
+        .ok_or(JournalError::UnresolvedAction)?;
+    validate_record(record, world)?;
+    crate::capture::RestoreLaunchTarget::from_work(workspace, &work(record)?)
+        .map_err(|_| JournalError::CorruptStore)
 }
 
 pub(super) fn validate_record(
@@ -73,6 +117,21 @@ pub(super) fn validate_record(
         return Err(JournalError::CorruptStore);
     }
     let capture = record.capture.as_ref().ok_or(JournalError::CorruptStore)?;
+    branch_cleanup::validate(claim)?;
+    match (
+        &capture.branch_freeze,
+        &claim.branch_install,
+        &claim.branch_installed,
+    ) {
+        (None, None, None) => {}
+        (Some(freeze), Some(plan), evidence)
+            if plan.matches_freeze(record.work.request(), freeze, &claim.intent)?
+                && match evidence {
+                    Some(evidence) => claim.activation.is_some() && evidence.matches(plan)?,
+                    None => true,
+                } => {}
+        _ => return Err(JournalError::CorruptStore),
+    }
     let LifecycleOperation::Resume {
         source_incarnation,
         capture: id,
@@ -137,6 +196,77 @@ pub(super) fn validate_record(
         return Err(JournalError::CorruptStore);
     }
     Ok(())
+}
+
+pub(in crate::controller) fn save_branch_install<E: crate::HostEvidence>(
+    tx: &crate::controller::transaction::WorldTransaction<'_>,
+    action: &WorkAction<core::EffectId>,
+    receipt: &sandproof_protocol::WorkReceipt<E>,
+) -> Result<(), JournalError> {
+    let sandproof_protocol::WorkOutcome::ObservedSuccess(evidence) = &receipt.outcome else {
+        return Ok(());
+    };
+    let core::Command::ActivateVm {
+        sandbox,
+        generation,
+        vm,
+        ..
+    } = *action.command.command()
+    else {
+        return Ok(());
+    };
+    let observed = evidence.installed_branches(action.command.command());
+    let world = tx.world();
+    if !world.sandbox_record(sandbox).is_some_and(|row| {
+        row.current_operation
+            .is_some_and(|op| op.kind == core::OperationKind::Resume)
+    }) {
+        return if observed.is_none() {
+            Ok(())
+        } else {
+            Err(JournalError::Conflict)
+        };
+    }
+    let Some(mut sources) = codec::load(tx)? else {
+        return if observed.is_none() {
+            Ok(())
+        } else {
+            Err(JournalError::Conflict)
+        };
+    };
+    let Some(record) = sources.records.iter_mut().find(|record| {
+        record
+            .restore
+            .as_ref()
+            .is_some_and(|claim| claim.activation.as_ref() == Some(action))
+    }) else {
+        return if observed.is_none() {
+            Ok(())
+        } else {
+            Err(JournalError::Conflict)
+        };
+    };
+    let claim = record.restore.as_mut().ok_or(JournalError::CorruptStore)?;
+    match (&claim.branch_install, observed) {
+        (None, None) => Ok(()),
+        (Some(plan), Some(observed)) if observed.matches(plan)? => {
+            crate::controller::branching::install_restored_branches(
+                tx,
+                plan,
+                record
+                    .work
+                    .anchor
+                    .native
+                    .current_vm
+                    .ok_or(JournalError::CorruptStore)?,
+                (sandbox, claim.local.owner, generation, vm),
+            )?;
+            claim.branch_installed = Some(observed.clone());
+            branch_cleanup::fence_revocations(tx, claim)?;
+            codec::save(tx, &sources, sources.max_sessions)
+        }
+        _ => Err(JournalError::InvalidHostEvidence),
+    }
 }
 
 /// Runs inside the original ready-to-dispatched transaction. A commit failure
@@ -333,7 +463,90 @@ fn install_original_resume(
     Ok(())
 }
 
+fn confirmed_branch_install(
+    source: &SourceWorkRecord,
+    intent: &AcceptedLifecycleIntent,
+    permit: Option<&BranchResumePermit>,
+) -> Result<Option<Box<BranchInstallPlan>>, JournalError> {
+    Ok(match (source.branch_freeze(), permit) {
+        (None, None) => None,
+        (Some(freeze), Some(permit)) => {
+            if permit.selection.retained.len() > freeze.request().members.len()
+                || permit.selection.discard.len() > freeze.request().members.len()
+            {
+                return Err(JournalError::Conflict);
+            }
+            let tokens = permit
+                .selection
+                .retained
+                .iter()
+                .map(|_| crate::controller::branching::mint_token())
+                .collect::<Result<Vec<_>, _>>()?;
+            let plan = BranchInstallPlan::new(permit.clone(), tokens);
+            if !plan.matches_freeze(source.work.request(), freeze, intent)? {
+                return Err(JournalError::Conflict);
+            }
+            Some(Box::new(plan))
+        }
+        _ => return Err(JournalError::UnresolvedAction),
+    })
+}
+
 impl ControllerJournal {
+    pub(crate) fn lifecycle_branch_install_result(
+        &mut self,
+        permit: &BranchResumePermit,
+        context: &AuthenticatedCenterContext,
+        observed_at_ms: u64,
+    ) -> Result<
+        Option<(
+            BranchInstallEvidence,
+            u64,
+            Vec<crate::application::branching::BranchSnapshotMember>,
+        )>,
+        JournalError,
+    > {
+        let tx = crate::controller::transaction::WorldTransaction::begin(
+            &mut self.journal.connection,
+            &self.committed_world,
+        )?;
+        let world = tx.world();
+        let inbox = super::super::codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        super::super::authenticated(&inbox, &permit.resume, context)?;
+        let (s, e) = inbox.find(&permit.resume)?.ok_or(JournalError::Conflict)?;
+        let state = inbox.state(s, e);
+        if !state.current || state.terminal {
+            return Err(JournalError::Conflict);
+        }
+        let mut sources = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let row = sources.records.iter_mut().find(|record| {
+            record
+                .restore
+                .as_ref()
+                .is_some_and(|claim| claim.intent == permit.resume)
+        });
+        let Some(record) = row else {
+            return Ok(None);
+        };
+        validate_record(record, &world)?;
+        let claim = record.restore.as_mut().ok_or(JournalError::CorruptStore)?;
+        let Some(installed) = claim.branch_result(permit)? else {
+            return Ok(None);
+        };
+        if let Some(saved) = claim.branch_receipt_at_ms {
+            return if saved <= observed_at_ms {
+                Ok(Some((installed, saved, claim.branch_revocations())))
+            } else {
+                Err(JournalError::Conflict)
+            };
+        }
+        claim.branch_receipt_at_ms = Some(observed_at_ms);
+        let revoked = claim.branch_revocations();
+        codec::save(&tx, &sources, sources.max_sessions)?;
+        tx.commit()?;
+        Ok(Some((installed, observed_at_ms, revoked)))
+    }
+
     /// Project original material identity for a readonly physical inventory.
     /// This can include a failed or never-sealed capture and authorizes no GC.
     /// # Errors
@@ -387,6 +600,26 @@ impl ControllerJournal {
         compute: crate::templates::ComputeLimits,
         crashes: &mut impl crate::CrashInjector,
     ) -> Result<crate::LifecycleWorkState, JournalError> {
+        self.admit_lifecycle_resume_with_branches(
+            intent,
+            context,
+            now_ms,
+            (limits, compute),
+            None,
+            crashes,
+        )
+    }
+
+    pub(crate) fn admit_lifecycle_resume_with_branches(
+        &mut self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        now_ms: i64,
+        capacity: (crate::AdmissionLimits, crate::templates::ComputeLimits),
+        permit: Option<&BranchResumePermit>,
+        crashes: &mut impl crate::CrashInjector,
+    ) -> Result<crate::LifecycleWorkState, JournalError> {
+        let (limits, compute) = capacity;
         let state = self.lifecycle_work_state(intent, context)?;
         let local = state.local.ok_or(JournalError::UnresolvedAction)?;
         let tx = crate::controller::transaction::WorldTransaction::begin(
@@ -418,7 +651,13 @@ impl ControllerJournal {
             })
             .ok_or(JournalError::Conflict)?;
         if let Some(original) = &sources.records[index].restore {
-            return if original.intent == *intent {
+            return if original.intent == *intent
+                && original
+                    .branch_install
+                    .as_deref()
+                    .map(BranchInstallPlan::permit)
+                    == permit
+            {
                 Ok(inbox.state(s, e))
             } else {
                 Err(JournalError::Conflict)
@@ -443,6 +682,7 @@ impl ControllerJournal {
             manifest_digest,
             now_ms,
         )?;
+        let install = confirmed_branch_install(&sources.records[index], intent, permit)?;
         check_runtime_capacity(&tx, &self.namespace, &world, local, limits, compute)?;
         // Existing claims replay above even after the allocator is exhausted.
         // A new identity is read and checked under this same write transaction.
@@ -458,6 +698,10 @@ impl ControllerJournal {
             generation,
             material_use: true,
             activation: None,
+            branch_install: install,
+            branch_installed: None,
+            branch_receipt_at_ms: None,
+            branch_cleanup: Vec::new(),
         });
         // The original core profile gate reads this exact saved claim inside
         // this transaction before accepting Resume. Neither write is visible

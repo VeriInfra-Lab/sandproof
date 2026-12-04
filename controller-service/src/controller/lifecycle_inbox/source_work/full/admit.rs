@@ -5,12 +5,87 @@ use super::{
 };
 use crate::{
     CrashInjector, CrashPoint, HostEvidence,
+    capture::{BranchFreezeReceipt, BranchFreezeRequest},
     physical_storage::{CaptureAdmission, CapturePhysicalBytes, PhysicalStorageProfile},
 };
 use sandproof_protocol::lifecycle::AuthenticatedCenterContext;
 use serde::de::DeserializeOwned;
 
 impl ControllerJournal {
+    /// Record the exact freeze dispatch before the protected guest exchange.
+    /// A replay grants observation only, including after a lost commit reply.
+    /// # Errors
+    /// Changed source, request, roster or current authority refuses dispatch.
+    pub fn prepare_lifecycle_branch_freeze<E: HostEvidence + DeserializeOwned>(
+        &mut self,
+        work: &SourceWork,
+        context: &AuthenticatedCenterContext,
+        proposal: (
+            &FullCaptureWorkRequest,
+            &crate::application::branching::BranchSnapshot,
+        ),
+        now_ms: i64,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<(BranchFreezeRequest, bool), JournalError> {
+        let (full, roster) = proposal;
+        let active = self.active_host_epoch.clone();
+        let tx = crate::controller::transaction::WorldTransaction::begin(
+            &mut self.journal.connection,
+            &self.committed_world,
+        )?;
+        let inbox = super::super::super::codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        authenticated(&inbox, work.request(), context)?;
+        let (s, e) = inbox.find(work.request())?.ok_or(JournalError::Conflict)?;
+        if inbox.sessions[s].entries[e].branch_snapshot.as_deref() != Some(roster) {
+            return Err(JournalError::Conflict);
+        }
+        let mut sources = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        if snapshot::current::<E>(
+            &tx,
+            &self.namespace,
+            work.request(),
+            now_ms,
+            snapshot::CurrentSource {
+                world: &tx.world(),
+                inbox: &inbox,
+                limits: &sources.config,
+                active: active.as_ref(),
+            },
+        )? != *work
+        {
+            return Err(JournalError::Conflict);
+        }
+        let record = sources
+            .records
+            .iter_mut()
+            .find(|entry| entry.work == *work)
+            .ok_or(JournalError::Conflict)?;
+        if record.capture.is_some() || record.observation.is_none() {
+            return Err(JournalError::Conflict);
+        }
+        validate::full_binding(record, full)?;
+        let expected = freeze_request(&tx, work, full)?;
+        if BranchFreezeRequest::for_capture(full, work.anchor.native.generation, roster)?.as_ref()
+            != Some(&expected)
+            || roster.unload() != work.request()
+        {
+            return Err(JournalError::Conflict);
+        }
+        if let Some(saved) = &record.pending_branch_freeze {
+            return if saved == &expected {
+                Ok((expected, false))
+            } else {
+                Err(JournalError::Conflict)
+            };
+        }
+        record.pending_branch_freeze = Some(expected.clone());
+        save(&tx, &sources)?;
+        crashes.hit(CrashPoint::BeforeCommit)?;
+        tx.commit()?;
+        crashes.hit(CrashPoint::AfterCommit)?;
+        Ok((expected, true))
+    }
+
     pub(crate) fn lifecycle_capture_profile(
         &self,
     ) -> Result<Option<PhysicalStorageProfile>, JournalError> {
@@ -54,7 +129,31 @@ impl ControllerJournal {
         now_ms: i64,
         crashes: &mut impl CrashInjector,
     ) -> Result<SourceWorkRecord, JournalError> {
-        let (full, physical) = proposal;
+        self.admit_lifecycle_frozen_full_capture::<E>(
+            work,
+            context,
+            (proposal.0, proposal.1, None),
+            now_ms,
+            crashes,
+        )
+    }
+
+    /// Commit the protected freeze receipt beside the original Pause and Full.
+    /// # Errors
+    /// Changed work, roster, physical receipt or original admission all refuse.
+    pub(crate) fn admit_lifecycle_frozen_full_capture<E: HostEvidence + DeserializeOwned>(
+        &mut self,
+        work: &SourceWork,
+        context: &AuthenticatedCenterContext,
+        proposal: (
+            &FullCaptureWorkRequest,
+            Option<CaptureAdmission>,
+            Option<&BranchFreezeReceipt>,
+        ),
+        now_ms: i64,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<SourceWorkRecord, JournalError> {
+        let (full, physical, freeze) = proposal;
         let observation_missing = physical.is_none() && self.lifecycle_capture_profile()?.is_some();
         let local = work.anchor.local;
         let operation = self.next_operation_id(local.sandbox);
@@ -70,6 +169,10 @@ impl ControllerJournal {
         if inbox.sessions[session].entries[entry]
             .unload_resolution
             .is_some()
+            || inbox.sessions[session].entries[entry]
+                .branch_snapshot
+                .is_some()
+                != freeze.is_some()
         {
             return Err(JournalError::Conflict);
         }
@@ -80,7 +183,7 @@ impl ControllerJournal {
             .position(|r| r.work == *work)
             .ok_or(JournalError::Conflict)?;
         if let Some(old) = &sources.records[i].capture {
-            if old.full != *full {
+            if old.full != *full || old.branch_freeze.as_ref() != freeze {
                 return Err(JournalError::Conflict);
             }
             return Ok(sources.records[i].clone());
@@ -104,6 +207,14 @@ impl ControllerJournal {
             return Err(JournalError::UnresolvedAction);
         }
         validate::full_binding(&sources.records[i], full)?;
+        match (freeze, &sources.records[i].pending_branch_freeze) {
+            (None, None) => {}
+            (Some(receipt), Some(saved))
+                if receipt.confirms(saved) && *saved == freeze_request(&tx, work, full)? => {}
+            _ => {
+                return Err(JournalError::Conflict);
+            }
+        }
         let reserved_material_bytes = reserve_material(&sources, full, physical)?;
 
         let operation = operation?;
@@ -119,6 +230,7 @@ impl ControllerJournal {
         )?;
         inbox.sessions[s].entries[e].local_operation = Some(operation);
         super::super::super::codec::save(&tx, &inbox)?;
+        sources.records[i].pending_branch_freeze = None;
         sources.records[i].capture = Some(CaptureWork {
             operation,
             reserved_material_bytes,
@@ -127,6 +239,7 @@ impl ControllerJournal {
             worker: None,
             completed: None,
             material_bytes: None,
+            branch_freeze: freeze.cloned(),
             end: None,
         });
         save(&tx, &sources)?;
@@ -135,6 +248,23 @@ impl ControllerJournal {
         crashes.hit(CrashPoint::AfterCommit)?;
         Ok(sources.records[i].clone())
     }
+}
+
+fn freeze_request(
+    tx: &rusqlite::Connection,
+    work: &SourceWork,
+    full: &FullCaptureWorkRequest,
+) -> Result<BranchFreezeRequest, JournalError> {
+    let native = &work.anchor.native;
+    let snapshot = crate::controller::branching::observe_branch_snapshot(
+        tx,
+        work.request(),
+        work.anchor.local.sandbox,
+        native.current_vm.ok_or(JournalError::CorruptStore)?,
+        native.generation,
+    )?;
+    BranchFreezeRequest::for_capture(full, native.generation, &snapshot)?
+        .ok_or(JournalError::Conflict)
 }
 
 fn reserve_material(

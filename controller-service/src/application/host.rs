@@ -9,6 +9,14 @@ use sandproof_protocol::{WorkAction, WorkReceipt};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
+/// Original authority for the host's new-generation credential record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleLaunchTarget {
+    Unmanaged,
+    Create(sandproof_protocol::checkpoint::host::InitialWorkspaceTarget),
+    Resume(crate::capture::RestoreLaunchTarget),
+}
+
 /// Shared receipt evidence type; this grants neither execution nor observation.
 pub trait WorkEvidence {
     type Evidence: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send;
@@ -16,6 +24,29 @@ pub trait WorkEvidence {
 
 /// Execute only controller-claimed work; transport loss remains unknown.
 pub trait WorkExecution: WorkEvidence {
+    /// Reconfirm exact revoked members on the already activated target.
+    /// # Errors
+    /// Unverifiable transport, process, gate or guest cleanup retains the work.
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        _work: &crate::capture::BranchCleanupWork,
+    ) -> Result<super::branching::BranchResumeMemberReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
+    /// Use the exact protected source and original slot gate for a saved freeze.
+    /// # Errors
+    /// Unknown or unsupported physical work remains owned by the original Unload.
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        _slot: &HostSlotContext,
+        _request: &crate::capture::BranchFreezeRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _observe_only: bool,
+    ) -> Result<crate::capture::BranchFreezeReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
     /// Continue only the same original VM under the exact saved end fact and
     /// confirmed original dispatch. The provider must match the whole action
     /// and work digest, recheck the same PID/boot, policies and authorization,
@@ -57,12 +88,14 @@ pub trait WorkExecution: WorkEvidence {
     }
 
     /// Propose protected local capture parameters; this performs no Pause/Full.
+    /// The caller identifies whether the original Unload has a durable roster.
     /// # Errors
     /// Missing configuration or physical envelope refuses capture admission.
     fn propose_lifecycle_full(
         &self,
         _pause: &crate::capture::PauseWorkRequest,
         _source: &crate::capture::SourceObservationRequirement,
+        _has_frozen_roster: bool,
     ) -> Result<crate::capture::FullCaptureWorkRequest, ApplicationError> {
         Err(ApplicationError::Busy)
     }
@@ -596,7 +629,7 @@ pub trait LaunchConfiguration {
         self.has_launch_config(sandbox, generation, &options.env_vars)
     }
 
-    /// Store the exact trusted Create target with the native launch credential.
+    /// Store the native launch credential for the exact trusted launch target.
     /// # Errors
     /// Refuses an invalid or conflicting original launch configuration.
     fn put_lifecycle_launch_config(
@@ -605,7 +638,7 @@ pub trait LaunchConfiguration {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        _target: &LifecycleLaunchTarget,
     ) -> Result<(), ApplicationError> {
         self.put_bound_launch_config(sandbox, generation, token, options)
     }
@@ -617,7 +650,7 @@ pub trait LaunchConfiguration {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        _target: &LifecycleLaunchTarget,
     ) -> Result<bool, ApplicationError> {
         self.has_bound_launch_config(sandbox, generation, options)
     }

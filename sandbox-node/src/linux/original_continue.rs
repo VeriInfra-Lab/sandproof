@@ -234,6 +234,7 @@ impl LinuxWorker {
             pid: context.expected.pid,
             start_ticks: context.expected.start_time_ticks,
             boot_id: context.expected.boot_id.clone(),
+            branch_install: None,
         })
     }
 
