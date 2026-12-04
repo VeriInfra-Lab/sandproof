@@ -90,6 +90,22 @@ impl LinuxWorker {
     }
 
     pub(super) fn guest_file_status(&self, name: &str, token: &str) -> NodeResult<String> {
+        self.guest_file_status_at(name, ENVD_URL, token)
+    }
+
+    pub(super) fn guest_file_status_on(
+        &self,
+        name: &str,
+        port: u16,
+        token: &str,
+    ) -> NodeResult<String> {
+        let (host, _) = ENVD_URL
+            .rsplit_once(':')
+            .ok_or("invalid trusted guest address")?;
+        self.guest_file_status_at(name, &format!("{host}:{port}"), token)
+    }
+
+    fn guest_file_status_at(&self, name: &str, url: &str, token: &str) -> NodeResult<String> {
         let (gate, mut command) = self.namespace_command(name)?;
         command
             .args([
@@ -114,7 +130,7 @@ impl LinuxWorker {
             .stdout(Stdio::piped());
         let mut child = self.spawn_namespace_command(name, &gate, &mut command)?;
         let config = format!(
-            "url = \"{ENVD_URL}/files?path=%2Fetc%2Fpasswd\"\nheader = \"X-Access-Token: {token}\"\n"
+            "url = \"{url}/files?path=%2Fetc%2Fpasswd\"\nheader = \"X-Access-Token: {token}\"\n"
         );
         let output = child.exchange(config.as_bytes(), HelperLimits::CONTROL)?;
         gate.finish_tracked()?;

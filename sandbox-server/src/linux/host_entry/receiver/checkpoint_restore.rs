@@ -40,7 +40,8 @@ impl RegisteredHost {
         call: RestorePreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
-        let (root, original, progress) = self.registered_restore_plan(&call, &context).await?;
+        let (root, original, progress) =
+            self.registered_restore_plan(&call, &context, false).await?;
         Box::pin(self.drive_restore_preparation(context, root, original, progress, call.action))
             .await
     }
@@ -198,6 +199,7 @@ impl RegisteredHost {
         &self,
         call: &RestorePreparationCall,
         context: &AuthenticatedCenterContext,
+        retiring: bool,
     ) -> Result<(PathBuf, RegisteredRestorePlan, RecoveryProgress), ReceiveError> {
         use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
         use sandproof_node::branch_recovery::RecoveryPlan;
@@ -219,17 +221,27 @@ impl RegisteredHost {
         if !dispatch.valid() {
             return Err(ReceiveError::Conflict);
         }
-        let carrier = self
-            .facade
-            .lifecycle()
-            .checkpoint_preparation_carrier(
-                context.clone(),
-                dispatch.carrier.clone(),
-                dispatch.template_revision.clone(),
-                descriptor,
-            )
-            .await
-            .map_err(restore_receive_error)?;
+        let lifecycle = self.facade.lifecycle();
+        let carrier = if retiring {
+            lifecycle
+                .checkpoint_retirement_carrier(
+                    context.clone(),
+                    dispatch.carrier.clone(),
+                    dispatch.template_revision.clone(),
+                    descriptor,
+                )
+                .await
+        } else {
+            lifecycle
+                .checkpoint_preparation_carrier(
+                    context.clone(),
+                    dispatch.carrier.clone(),
+                    dispatch.template_revision.clone(),
+                    descriptor,
+                )
+                .await
+        }
+        .map_err(restore_receive_error)?;
         let (scope, material_budget) = self
             .facade
             .lifecycle()
@@ -297,7 +309,7 @@ impl RegisteredHost {
             action: RestorePreparationAction::Read,
         };
         let (root, original, progress) = self
-            .registered_restore_plan(&original_call, &context)
+            .registered_restore_plan(&original_call, &context, false)
             .await?;
         let progress = selected_position(progress)?;
         let apply = call.action == RestoreActivationAction::Activate;
@@ -361,7 +373,11 @@ impl RegisteredHost {
             action: RestorePreparationAction::Read,
         };
         let (root, original, progress) = self
-            .registered_restore_plan(&original_call, &context)
+            .registered_restore_plan(
+                &original_call,
+                &context,
+                matches!(&call.action, RestorePhaseAction::RetireSource { .. }),
+            )
             .await?;
         let result = match call.action {
             RestorePhaseAction::KeepSource { refusal } => {
@@ -383,9 +399,14 @@ impl RegisteredHost {
                         context.clone(),
                         root.clone(),
                         original,
-                        CheckpointRestoreIngress::SelectedSdk {
+                        CheckpointRestoreIngress::RetirePublished {
                             prepared,
-                            port: None,
+                            route: RestoreRouteIdentity {
+                                operation: operation.clone(),
+                                execution: execution.clone(),
+                                port,
+                                listener,
+                            },
                         },
                         move |plan, mut guest, _, assignment, _, _| {
                             let Some(assignment) = assignment else {

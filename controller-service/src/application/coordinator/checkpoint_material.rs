@@ -173,12 +173,44 @@ impl<H: ControllerHost> ControllerApplication<H> {
         revision: &sandproof_protocol::ResourceId,
         descriptor: sandproof_protocol::lifecycle::ContentDigest,
     ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.checkpoint_control_carrier(context, destination, revision, descriptor, false)
+    }
+
+    /// Resolve the same published Restore carrier through a newer lifecycle renewal.
+    /// # Errors
+    /// Missing original history, changed incarnation or expired carrier refuses.
+    pub fn require_checkpoint_retirement_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        destination: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.checkpoint_control_carrier(context, destination, revision, descriptor, true)
+    }
+
+    fn checkpoint_control_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        destination: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+        retiring: bool,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
         self.with_checkpoint_journal(context, &destination.node, |journal| {
+            let route = if retiring {
+                journal
+                    .checkpoint_restore_retirement_route(destination, context)
+                    .map_err(map_journal)?
+                    .ok_or(ApplicationError::NotFound)?
+            } else {
+                destination.clone()
+            };
             let carrier = journal
-                .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
+                .require_checkpoint_reader_destination(&route, context, self.clock.now_ms()?)
                 .map_err(map_journal)?;
             if !journal
-                .checkpoint_validation_template_matches(destination, revision, &descriptor)
+                .checkpoint_validation_template_matches(&route, revision, &descriptor)
                 .map_err(map_journal)?
             {
                 return Err(ApplicationError::Conflict);

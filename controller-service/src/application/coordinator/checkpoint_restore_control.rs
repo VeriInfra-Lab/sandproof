@@ -55,6 +55,11 @@ pub enum CheckpointRestoreIngress<B> {
         prepared: ContentDigest,
         port: Option<BranchRelayPort>,
     },
+    /// Retire the source of the exact already selected and published route.
+    RetirePublished {
+        prepared: ContentDigest,
+        route: RestoreRouteIdentity,
+    },
 }
 
 /// An original guest observation that must commit before the host may reply.
@@ -107,9 +112,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
 
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let current = if matches!(
+            ingress,
+            Some(CheckpointRestoreIngress::RetirePublished { .. })
+        ) {
+            inner
+                .journal
+                .checkpoint_restore_retirement_route(destination, context)
+                .map_err(map_journal)?
+                .ok_or(ApplicationError::NotFound)?
+        } else {
+            destination.clone()
+        };
         let carrier = inner
             .journal
-            .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
+            .require_checkpoint_reader_destination(&current, context, self.clock.now_ms()?)
             .map_err(map_journal)?;
         if carrier.generation() != original.runtime_generation.get() {
             return Err(ApplicationError::Conflict);
@@ -124,7 +141,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)?;
         let branch = resolve_restore_branch(
             &inner,
-            destination,
+            &current,
             context,
             self.clock.now_ms()?,
             original,
@@ -213,6 +230,22 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
     let source_port = plan.source_port;
     let selected_sdk = match ingress.as_ref() {
         Some(CheckpointRestoreIngress::SelectedSdk { prepared, port }) => Some((*prepared, *port)),
+        Some(CheckpointRestoreIngress::RetirePublished { prepared, route }) => {
+            if route.operation != binding.original.reader.operation {
+                return Err(ApplicationError::Conflict);
+            }
+            inner
+                .journal
+                .checkpoint_restored_sdk_route(
+                    plan.root,
+                    route,
+                    carrier,
+                    binding.process,
+                    binding.branch.map(|branch| &branch.selector),
+                )
+                .map_err(map_journal)?;
+            Some((*prepared, None))
+        }
         _ => None,
     };
     let rollback = match ingress.as_ref() {

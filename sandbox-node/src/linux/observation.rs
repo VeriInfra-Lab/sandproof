@@ -12,13 +12,32 @@ impl LinuxWorker {
     /// leaves the dispatched outcome unknown.
     /// # Errors
     /// Returns the exact failed observation check for operator diagnosis.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "each V1 command needs its own read-only physical observation without sharing mutating worker paths"
-    )]
     pub fn observe_action(
         &self,
         action: &WorkAction<core::EffectId>,
+    ) -> NodeResult<WorkReceipt<HostObservation>> {
+        self.observe_action_with_listener(action, None)
+    }
+
+    pub(crate) fn observe_checkpoint_activation(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        assignment: &sandproof_controller_service::application::RestoreSdkAssignment,
+    ) -> NodeResult<WorkReceipt<HostObservation>> {
+        if !matches!(action.command.command(), core::Command::ActivateVm { .. }) {
+            return Err("checkpoint listener requires original activation identity".into());
+        }
+        self.observe_action_with_listener(action, Some(assignment))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "readonly physical observation follows the exact command"
+    )]
+    fn observe_action_with_listener(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        selected: Option<&sandproof_controller_service::application::RestoreSdkAssignment>,
     ) -> NodeResult<WorkReceipt<HostObservation>> {
         let command = action.command.command();
         if matches!(command, core::Command::ActivateVm { .. }) {
@@ -129,11 +148,37 @@ impl LinuxWorker {
                 let observed = self
                     .running(*sandbox, *vm)
                     .during(ActivationCheck::RunningVm)?;
-                let secret = self
-                    .secret(*sandbox, *generation)
-                    .during(ActivationCheck::GuestCredential)?;
-                self.require_guest_file_access(&self.vm_name(*vm), &secret.token)?;
-                self.observe_initial_guest_binding(&binding, &secret, &observed)?;
+                let name = self.vm_name(*vm);
+                if let Some(selected) = selected {
+                    let status = self
+                        .guest_file_status_on(
+                            &name,
+                            selected.port().nonzero().get(),
+                            selected.credential(),
+                        )
+                        .during(ActivationCheck::EnvdFileAccess)?;
+                    if status != "200" {
+                        return Err(super::execution::guest_status_error(
+                            ActivationCheck::EnvdFileAccess,
+                            &status,
+                        ));
+                    }
+                    let after = self
+                        .running(*sandbox, *vm)
+                        .during(ActivationCheck::RunningVm)?;
+                    if !super::decisions::process_identity_matches(&observed, &after) {
+                        return Err(activation_error(
+                            ActivationCheck::SourceIdentity,
+                            "VM changed while observing the selected guest listener".into(),
+                        ));
+                    }
+                } else {
+                    let secret = self
+                        .secret(*sandbox, *generation)
+                        .during(ActivationCheck::GuestCredential)?;
+                    self.require_guest_file_access(&name, &secret.token)?;
+                    self.observe_initial_guest_binding(&binding, &secret, &observed)?;
+                }
                 ObservedResult::Activated {
                     pid: observed.pid,
                     start_ticks: observed.start_time_ticks,

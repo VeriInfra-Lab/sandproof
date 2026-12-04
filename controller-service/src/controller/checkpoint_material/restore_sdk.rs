@@ -15,9 +15,9 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sandproof_protocol::{
     checkpoint::{TargetExecution, TargetId, restore::RestoreRouteIdentity},
-    lifecycle::{ContentDigest, OperationKey},
+    lifecycle::{ContentDigest, LifecycleAccessIdentity, OperationKey},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const TABLE: &str = "host_checkpoint_restore_sdk";
@@ -42,7 +42,8 @@ const RETIREMENT_SQL: &str = "CREATE TABLE host_checkpoint_restore_source_retire
     evidence BLOB NOT NULL CHECK(length(evidence)=32)
 )";
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct RouteBinding {
     route: RestoreRouteIdentity,
     carrier: HostBranchParent,
@@ -300,6 +301,57 @@ impl ControllerJournal {
         }
         self.committed_world.check_identity(connection)?;
         Ok(RestoreSdkAssignment { port, credential })
+    }
+
+    /// Select the confirmed replacement listener on this original lifecycle carrier.
+    /// A closed source with no exact replacement is still unobservable.
+    pub(crate) fn checkpoint_original_lifecycle_listener(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        carrier: &HostBranchParent,
+        process: &SourceProcessIdentity,
+    ) -> Result<Option<(RestoreRouteIdentity, RestoreSdkAssignment)>, JournalError> {
+        if !self.checkpoint_restore_ingress_closed(carrier.sandbox(), carrier.generation())? {
+            return Ok(None);
+        }
+        let connection = &self.journal.connection;
+        if !schema(connection)? || !exact_schema(connection, ROUTES, ROUTE_SQL)? {
+            return Err(JournalError::UnresolvedAction);
+        }
+        let (raw, credential, port): (Vec<u8>, String, u16) = connection
+            .query_row(
+                "SELECT r.route,s.credential,s.port FROM host_checkpoint_restore_sdk_route r
+                 JOIN host_checkpoint_restore_sdk s ON s.operation=r.operation
+                 JOIN host_checkpoint_restore_fence f ON f.operation=s.operation
+                 LEFT JOIN host_checkpoint_restore_branch_fence b ON b.operation=f.operation
+                 WHERE s.sandbox=?1 AND s.generation=?2 AND f.sandbox=s.sandbox
+                   AND f.generation=s.generation AND f.binding=s.binding AND f.source_open=0
+                   AND b.operation IS NULL",
+                params![
+                    carrier.sandbox().0.to_be_bytes(),
+                    carrier.generation().to_be_bytes()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(JournalError::UnresolvedAction)?;
+        let binding: RouteBinding = serde_json::from_slice(&raw)?;
+        let route = binding.route;
+        let port = BranchRelayPort::new(port).ok_or(JournalError::Conflict)?;
+        if binding.carrier != *carrier
+            || binding.process != *process
+            || binding.branch.is_some()
+            || !matches!(route.execution.target, TargetId::Original { .. })
+            || !route.matches_parent(identity)
+            || route.port != port.nonzero()
+            || !valid(&credential)
+            || host_branch_port_held(connection, carrier, port)?
+            || self.checkpoint_restored_ingress_closed(&route.operation)?
+        {
+            return Err(JournalError::Conflict);
+        }
+        self.committed_world.check_identity(connection)?;
+        Ok(Some((route, RestoreSdkAssignment { port, credential })))
     }
 
     /// Persist exact old-source retirement while the caller holds the original

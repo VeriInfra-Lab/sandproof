@@ -191,6 +191,15 @@ pub trait WorkRecovery: WorkEvidence {
         None
     }
 
+    /// Observe the native activation through the exact installed checkpoint listener.
+    fn observe_checkpoint_lifecycle_activation(
+        &self,
+        _action: &WorkAction<core::EffectId>,
+        _assignment: &crate::controller::RestoreSdkAssignment,
+    ) -> Option<WorkReceipt<Self::Evidence>> {
+        None
+    }
+
     /// Observe an already dispatched action without performing it again.
     /// `None` means the physical outcome is still unknown and must stay so.
     fn observe(&self, action: &WorkAction<core::EffectId>) -> Option<WorkReceipt<Self::Evidence>>;

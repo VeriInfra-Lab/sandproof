@@ -47,6 +47,23 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
+    /// Resolve a published Restore carrier over the bounded host work lane.
+    /// # Errors
+    /// Changed carrier, expiry, unrecognized template or overload refuses.
+    pub async fn checkpoint_retirement_carrier(
+        &self,
+        context: AuthenticatedCenterContext,
+        destination: LifecycleAccessIdentity,
+        revision: ResourceId,
+        descriptor: ContentDigest,
+    ) -> Result<HostBranchParent, ApplicationError> {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.require_checkpoint_retirement_carrier(&context, &destination, &revision, descriptor)
+        })
+        .await
+    }
+
     /// Load the scope and single-candidate bytes of the exact adopted material.
     ///
     /// # Errors

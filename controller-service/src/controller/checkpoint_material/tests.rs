@@ -2397,6 +2397,10 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             listener: digest(b"original listener"),
         };
         let credential = "c".repeat(64);
+        let read_lifecycle = |journal: &ControllerJournal| {
+            journal.checkpoint_original_lifecycle_listener(parent, &carrier, &process)
+        };
+        assert!(read_lifecycle(&journal).unwrap().is_none());
         journal
             .bind_checkpoint_restore_fence(root, &binding, Some(digest(b"reserved")), None)
             .unwrap();
@@ -2411,6 +2415,14 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             read(&journal, &route),
             Err(JournalError::Conflict)
         ));
+        if use_branch {
+            assert!(read_lifecycle(&journal).unwrap().is_none());
+        } else {
+            assert!(matches!(
+                read_lifecycle(&journal),
+                Err(JournalError::UnresolvedAction)
+            ));
+        }
         transaction::fail_next_commit(true);
         assert!(matches!(
             journal.confirm_checkpoint_sdk_route(root, &binding, &route),
@@ -2423,6 +2435,22 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             .unwrap();
         let confirmed = read(&journal, &route).unwrap();
         assert_eq!(confirmed.port(), port);
+        if use_branch {
+            assert!(read_lifecycle(&journal).unwrap().is_none());
+        } else {
+            let (observed_route, observed_assignment) = read_lifecycle(&journal).unwrap().unwrap();
+            assert_eq!(observed_route, route);
+            assert_eq!(observed_assignment.port(), port);
+            assert!(observed_assignment.credential() == credential);
+            let foreign = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+                incarnation: (parent.incarnation.get() + 1).try_into().unwrap(),
+                ..parent.clone()
+            };
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(&foreign, &carrier, &process),
+                Err(JournalError::Conflict)
+            ));
+        }
         assert_eq!(
             digest(confirmed.credential().as_bytes()),
             digest(credential.as_bytes())

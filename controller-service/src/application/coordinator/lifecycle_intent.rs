@@ -8,7 +8,8 @@ use crate::{
     templates::ComputeLimits,
 };
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, AuthenticatedCenterContext, CurrentResumeReadiness, LifecycleOperation,
+    AcceptedLifecycleIntent, AuthenticatedCenterContext, CurrentResumeReadiness,
+    LifecycleAccessIdentity, LifecycleOperation,
 };
 use std::{
     io::Write,
@@ -71,6 +72,63 @@ fn resume_readiness(
             },
         },
     })
+}
+
+type CheckpointListener = (
+    sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+    crate::controller::RestoreSdkAssignment,
+);
+
+fn observe_checkpoint_listener<H: ControllerHost>(
+    inner: &Inner<H>,
+    context: &AuthenticatedCenterContext,
+    view: &crate::LifecycleCreateObservation,
+    now: i64,
+) -> Result<Option<CheckpointListener>, JournalError> {
+    let local = view.local.ok_or(JournalError::CorruptStore)?;
+    let native = view.native.as_ref().ok_or(JournalError::CorruptStore)?;
+    if !matches!(
+        view.request.request.operation,
+        LifecycleOperation::Create { .. }
+    ) || !inner
+        .journal
+        .checkpoint_restore_ingress_closed(local.sandbox, native.generation)?
+    {
+        return Ok(None);
+    }
+    let current = &view.current_request;
+    let incarnation = match current.request.operation {
+        LifecycleOperation::Create {
+            target_incarnation, ..
+        } => target_incarnation,
+        LifecycleOperation::Renew { incarnation, .. } => incarnation,
+        _ => return Err(JournalError::Conflict),
+    };
+    let request = &current.request.binding;
+    let identity = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: current.center.clone(),
+        node: request.node.clone(),
+        operation: request.key.clone(),
+        session: request.session.clone(),
+        accepted_version: current.accepted_version,
+        incarnation,
+    };
+    let carrier = inner
+        .journal
+        .current_branch_parent(&identity, context, now)?;
+    if carrier.sandbox() != local.sandbox
+        || carrier.generation() != native.generation
+        || Some(carrier.vm()) != native.current_vm
+    {
+        return Err(JournalError::Conflict);
+    }
+    let process = inner
+        .journal
+        .source_for_capture::<H::Evidence>(local.sandbox)?;
+    inner
+        .journal
+        .checkpoint_original_lifecycle_listener(&identity, &carrier, &process)
 }
 
 enum PreparedCurrentAdmission {
@@ -316,7 +374,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
-        let (candidate, host, before, restore) = {
+        let (candidate, host, before, restore, selected) = {
             let inner = self
                 .inner
                 .lock()
@@ -338,8 +396,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .as_ref()
                 .ok_or(JournalError::CorruptStore)?
                 .generation;
-            let before =
-                super::data_credentials::verify_target(&inner, local.sandbox, generation).is_ok();
+            let selected = observe_checkpoint_listener(&inner, context, &candidate.view, now);
+            let before = match &selected {
+                Ok(Some(_)) => true,
+                Ok(None) => {
+                    super::data_credentials::verify_target(&inner, local.sandbox, generation)
+                        .is_ok()
+                }
+                Err(_) => false,
+            };
             let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
                 Some(inner.journal.lifecycle_restore_work(intent, context)?)
             } else {
@@ -350,6 +415,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 std::sync::Arc::clone(&inner.host),
                 before,
                 restore,
+                selected.ok().flatten(),
             )
         };
         let probes = if before {
@@ -367,7 +433,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         {
                             host.observe_lifecycle_restore_action(action, work)
                         }
-                        _ => host.observe(action),
+                        _ => match selected.as_ref() {
+                            Some((_, assignment))
+                                if matches!(
+                                    action.command.command(),
+                                    sandbox_controller_core::Command::ActivateVm { .. }
+                                ) =>
+                            {
+                                host.observe_checkpoint_lifecycle_activation(action, assignment)
+                            }
+                            _ => host.observe(action),
+                        },
                     },
                 )
                 .collect()
@@ -385,12 +461,28 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .as_ref()
             .ok_or(JournalError::CorruptStore)?
             .generation;
-        let credentials = before
-            && super::data_credentials::verify_target(&inner, local.sandbox, generation).is_ok();
         let now = self
             .clock
             .now_ms()
             .map_err(|_| JournalError::UnresolvedAction)?;
+        let credentials = before
+            && match (
+                selected.as_ref(),
+                observe_checkpoint_listener(&inner, context, &candidate.view, now),
+            ) {
+                (Some((route, credential)), Ok(Some((same_route, same_credential)))) => {
+                    *route == same_route
+                        && super::same_secret(
+                            credential.credential().as_bytes(),
+                            same_credential.credential().as_bytes(),
+                        )
+                }
+                (None, Ok(None)) => {
+                    super::data_credentials::verify_target(&inner, local.sandbox, generation)
+                        .is_ok()
+                }
+                _ => false,
+            };
         inner
             .journal
             .finish_lifecycle_ready(&candidate, context, &probes, credentials, now)
