@@ -689,6 +689,19 @@ class WorkspaceRegistry:
     def prove_continuity(self, plan, source):
         return self._prove(plan, source, plan.target)
 
+    def prove_cleanup_continuity(self, plan, source):
+        target = plan.target
+        entry = self._entry(target)
+
+        def exact():
+            return (entry.source == source and not self.held(target)
+                    and source_matches(source) and entry.sdk.current()
+                    and _pids(entry.gate) == {entry.sdk.pid}
+                    and self._sdk_matches(source, entry.sdk)
+                    and _owns_tcp_listener(entry.gate, entry.port, observe=True))
+
+        return exact() and self._application_health(entry.health, source) and exact()
+
     def _prove(self, plan, source, target):
         entry = self._entry(target)
         if source != entry.source or not self.fenced(plan, target) or not source_matches(source):

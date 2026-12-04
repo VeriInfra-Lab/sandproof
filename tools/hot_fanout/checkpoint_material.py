@@ -14,7 +14,7 @@ from threading import Lock
 
 from .checkpoint import CaptureFailure
 from .control import private_directory, sync_directory
-from .linux import OVERLAY_PATH, _decode
+from .linux import OVERLAY_PATH, WHOLE_ROOT_SCOPE, _decode
 
 MAX_FILES = 32
 MAX_HOST_PLAN_BYTES = 32_768
@@ -31,14 +31,18 @@ def _record(index, length, digest):
             "bytes": length, "sha256": list(digest)}
 
 
+def _digest_bytes(value):
+    return (type(value) is list and len(value) == 32
+            and all(type(byte) is int and 0 <= byte <= 255 for byte in value))
+
+
 def _size(records, budget):
     if type(records) is not list or not 2 <= len(records) <= MAX_FILES:
         raise ValueError("material requires a process volume and ordered file layers")
     used = 0
     for index, row in enumerate(records):
         digest = row.get("sha256") if type(row) is dict else None
-        if (type(digest) is not list or len(digest) != 32
-                or any(type(value) is not int or not 0 <= value <= 255 for value in digest)):
+        if not _digest_bytes(digest):
             raise ValueError("invalid material digest")
         length = row.get("bytes")
         if (type(length) is not int or length <= 0
@@ -134,6 +138,85 @@ def _host_records(plan, host_manifest, original_operation, original_source):
     records = data.get("files")
     _size(records, plan.max_material_bytes)
     return records
+
+
+def capture_failure_manifest(plan, raw, digest):
+    from .checkpoint import SHA256, _generation, _public_id
+
+    if (plan.kind != "capture" or type(raw) is not str or type(digest) is not str
+            or not SHA256.fullmatch(digest)):
+        raise ValueError("invalid failed capture manifest")
+    encoded = raw.encode()
+    if (not 0 < len(encoded) <= MAX_HOST_PLAN_BYTES
+            or hashlib.sha256(encoded).hexdigest() != digest):
+        raise ValueError("failed capture manifest digest mismatch")
+    manifest = _decode(encoded)
+    fields = {"operation", "accepted_request", "checkpoint", "source", "template_revision",
+              "template", "scope", "tool", "logical_parent", "physical_parents", "files"}
+    if plan.scope == WHOLE_ROOT_SCOPE:
+        fields.add("whole_root_material")
+    if type(manifest) is not dict or manifest.keys() != fields:
+        raise ValueError("invalid complete host capture manifest")
+    if plan.scope == WHOLE_ROOT_SCOPE:
+        material = manifest["whole_root_material"]
+        if (type(material) is not dict
+                or material.keys() != {"template", "base", "tool", "writer_runtime", "mount_rules", "capture_policy"}
+                or not all(_digest_bytes(value) and any(value) for value in material.values())
+                or not _same_json(material["template"], manifest["template"])
+                or not _same_json(material["tool"], manifest["tool"])
+                or type(manifest["files"]) is not list or len(manifest["files"]) != 2):
+            raise ValueError("invalid captured whole-root material version")
+    try:
+        operation = manifest["operation"]
+        if type(operation) is not dict or operation.keys() != {"deployment", "owner", "window", "sequence"}:
+            raise ValueError("invalid original Save operation")
+        for key in ("deployment", "owner"):
+            _public_id(operation[key])
+        for key in ("window", "sequence"):
+            _generation(operation[key])
+        # The public Save allocator derives its private writer/checkpoint
+        # identity from this exact owner, window and request sequence.
+        checkpoint = f"cp-{operation['owner']}-{operation['window']:016x}-{operation['sequence']:016x}"
+        if plan.operation_id != checkpoint or plan.checkpoint_id != checkpoint:
+            raise ValueError("failed manifest belongs to another accepted Save")
+        accepted = manifest["accepted_request"]
+        if (type(accepted) is not list or not accepted
+                or any(type(byte) is not int or not 0 <= byte <= 255 for byte in accepted)):
+            raise ValueError("invalid original accepted request bytes")
+        intent = _decode(bytes(accepted))
+        wire = intent["request"]
+        action = wire["action"]
+        execution = action["expected"]["execution"]
+        target = plan.target
+        public_target, stored_target = (
+            ({"kind": "original", "session": target.session_id}, {"kind": "root"})
+            if target.kind == "session" else
+            ({"kind": "branch", "branch": target.target_id},
+             {"kind": "branch", "sandbox": target.target_id})
+        )
+        expected_source = {"node": intent["node"], "session": target.session_id, "target": stored_target,
+                           "incarnation": _generation(execution["incarnation"]), "generation": target.generation,
+                           "capture": operation["sequence"], "writer": plan.operation_id}
+        if (not _same_json(manifest["source"], expected_source)
+                or not _same_json(intent["operation"], operation)
+                or intent["node"]["deployment_id"] != operation["deployment"]
+                or not _same_json({"window": wire["window"], "sequence": wire["sequence"]},
+                                  {key: operation[key] for key in ("window", "sequence")})
+                or type(wire["protocol_version"]) is not int or wire["protocol_version"] != 1
+                or action["kind"] != "checkpoint" or execution["target"] != public_target
+                or execution["session"] != target.session_id
+                or _generation(execution["generation"]) != target.generation
+                or manifest["checkpoint"] != plan.checkpoint_id or intent["checkpoint"] != plan.checkpoint_id
+                or manifest["scope"] != plan.scope or intent["scope"] != plan.scope
+                or manifest["template_revision"] != intent["template_revision"]
+                or _generation(intent["storage_bytes"]) != plan.max_material_bytes
+                or manifest["physical_parents"] != [] or intent.get("physical_parents", []) != []
+                or manifest["logical_parent"] is not None):
+            raise ValueError("failed manifest differs from the original Save")
+    except (IndexError, KeyError, TypeError) as error:
+        raise ValueError("incomplete failed Save identity") from error
+    _size(manifest["files"], plan.max_material_bytes)
+    return operation, manifest["files"]
 
 
 def write_ext4_volume(root, output, length):
