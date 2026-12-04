@@ -3,6 +3,9 @@ from copy import deepcopy
 
 from pathlib import Path
 
+from _gate_c_history_retirement import (
+    GATE_C_MODES, HISTORY_MODES, confirm_after_resume, retire_while_unloaded, start_history_case,
+)
 from _training_checkpoint_routes import original_running, path_id
 from lifecycle_unload_runtime import checked_source_records, original_process
 from lifecycle_unload_scenario import PREFIX
@@ -218,15 +221,16 @@ def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, package
 def exercise_gate_c(runtime, saved, mode, deadline, probe):
     client, workload, stores = saved.client, saved.workload, saved.store
     packages = runtime.whole_root_packages
-    require(mode in ('idle', 'retain-both', 'revoke-one') and packages is not None
+    require(mode in GATE_C_MODES and packages is not None
             and runtime.services.center_config['whole_machine_branch_lifecycle'] is True
             and stores.state()['limits']['max_executions_per_owner'] == 3,
             'original isolated whole-root Gate C assembly required')
+    victim = start_history_case(runtime, saved, mode) if mode in HISTORY_MODES else None
     source = saved.source_sdk
     c = prepare_c(source, packages, workload, saved.root_b)
     home = saved.root_b['home_content']
     home_view(source, home)
-    fork, members = (None, {}) if mode == 'idle' else fork_members(saved, packages)
+    fork, members = (None, {}) if mode == 'idle' or victim is not None else fork_members(saved, packages)
     before = deepcopy(runtime.runs[client.session])
     require(original_process(before['source']), 'original source VMM was not live before Unload')
     unload = client.unload(client.query(), concurrent_duplicate=True)
@@ -246,6 +250,7 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     revoked = list(members)[:1] if mode == 'revoke-one' else []
     for branch in revoked:
         require(members[branch]['sdk'].kill() is True, 'suspended member Close did not commit')
+    retired = None if victim is None else retire_while_unloaded(runtime, saved, victim, mode, unloaded)
     restart = runtime.restart_managers(deadline, original_unload=(unload, unloaded))
     require(client.query() == unloaded and client.read_json(
             'POST', client.path() + '/unload', key=client.owner_key, body=client.unload_request, status=202) == unload,
@@ -277,7 +282,10 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
                     parent=dict(management=management, original_source_exited=True, old_credential_closed=True,
                                 before=parent_before, after=parent_after, defaults=defaults,
                                 system=system, home=home, home_path=parent_home, sdk_execution=sdk_execution))
-    if mode == 'idle':
+    if victim is not None:
+        evidence['history'] = dict(victim=victim, retired=retired,
+                                  resumed=confirm_after_resume(runtime, saved, victim, retired))
+    elif mode == 'idle':
         expected = resumed_execution(runtime, saved, resume, recovered, deadline)
         evidence['unloaded_branch_operations'] = 0
         evidence['new_branch'] = idle_new_checkpoint(runtime, saved, parent, parent_after, expected, packages, recovered)
@@ -286,6 +294,6 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
         evidence.update(fork=fork, retained_members=retained, revoked_members=revoked,
                         old_credentials_closed=True, member_witnesses=witnesses,
                         branch_settlement=stores.finish_branches(fork))
-    name = 'idle' if mode == 'idle' else 'branch'
+    name = 'history' if victim is not None else ('idle' if mode == 'idle' else 'branch')
     write_once(runtime.root / f'gate-c-{name}-recovery.json', evidence)
     return evidence

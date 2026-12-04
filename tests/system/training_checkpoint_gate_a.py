@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _center_host_services import role_facts
 from _gate_a_guest_assets import verify_assets
 from _gate_a_save_diagnostic import SaveDiagnostic
+from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, consume_survivor
 from _gate_a_saved_b import consume, match_saved_b, verify_material_version, workload_witness
 from _gate_a_startup_evidence import CreateStartupFailure, failure_logs, ready_host_log, wait_running
 from _gate_a_save_config import (
@@ -551,6 +552,11 @@ def exercise(runtime, deadline, report):
         output.mkdir(mode=0o700)
         report['delete_shared'] = exercise_delete_shared(runtime, saved, output)
     retire_parent(runtime, saved, deadline, report)
+    if gate_c in HISTORY_MODES:
+        report['phase'] = 'history-survivor-cold-fork'
+        survivor = consume_survivor(runtime, saved, deadline)
+        write_once(runtime.root/'gate-c-history-survivor.json', survivor)
+        report['gate_c_history_survivor'] = survivor
     cold = runtime.args.cold_fork and not delete_shared
     whole_root_cold = cold and runtime.whole_root_packages is not None
     if cold:
@@ -593,7 +599,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--tools-manifest', type=Path, required=True)
     parser.add_argument('--scenario-timeout', type=int, default=600)
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
-    parser.add_argument('--gate-c', choices=('idle', 'retain-both', 'revoke-one'))
+    parser.add_argument('--gate-c', choices=GATE_C_MODES)
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
     parser.add_argument('--gate-b-delete-shared', action='store_true',
                         help='logically delete B while its original historical reader is held')

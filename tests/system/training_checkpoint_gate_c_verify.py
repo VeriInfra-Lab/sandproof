@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, verify_history
 from tools.system_acceptance import digest, json_file, private_path
 from lifecycle_unload_runtime import checked_file
 from training_checkpoint_acceptance import content, require
@@ -84,8 +85,8 @@ def verify_idle_new_branch(run, recovery, summary):
 def verify(run, stopped, candidate, lease, mode):
     run = private_path(run, directory=True)
     summary_path = private_path(run/'gate-c-result.json')
-    recovery_path = private_path(run/('gate-c-idle-recovery.json' if mode == 'idle'
-                                     else 'gate-c-branch-recovery.json'))
+    kind = 'history' if mode in HISTORY_MODES else ('idle' if mode == 'idle' else 'branch')
+    recovery_path = private_path(run/f'gate-c-{kind}-recovery.json')
     stopped_path = private_path(stopped)
     summary, recovery, terminal = (json_file(path, limit=4*1024**2)
                                    for path in (summary_path, recovery_path, stopped_path))
@@ -125,6 +126,8 @@ def verify(run, stopped, candidate, lease, mode):
     paths = [summary_path, recovery_path, stopped_path]
     if mode == 'idle':
         paths.extend(verify_idle_new_branch(run, recovery, summary))
+    elif mode in HISTORY_MODES:
+        paths.extend(verify_history(run, recovery, summary))
     else:
         retained, revoked, members = (recovery[field] for field in
                                       ('retained_members', 'revoked_members', 'member_witnesses'))
@@ -155,7 +158,7 @@ def main(argv=None):
     parser.add_argument('--stopped', type=Path, required=True)
     parser.add_argument('--candidate', required=True)
     parser.add_argument('--lease', required=True)
-    parser.add_argument('--mode', choices=('idle', 'retain-both', 'revoke-one'), required=True)
+    parser.add_argument('--mode', choices=GATE_C_MODES, required=True)
     args = parser.parse_args(argv)
     print(json.dumps(verify(args.run, args.stopped, args.candidate, args.lease, args.mode), sort_keys=True))
     return 0
