@@ -87,8 +87,8 @@ pub(super) struct HotFanoutSettings {
 }
 
 impl HotFanoutSettings {
-    pub(super) const fn template(&self) -> &HotFanoutTemplate {
-        &self.template
+    pub(super) fn templates(&self) -> impl Iterator<Item = &HotFanoutTemplate> {
+        std::iter::once(&self.template).chain(&self.retained_templates)
     }
 
     fn limits(&self) -> Result<HostBranchLimits, Box<dyn Error>> {
