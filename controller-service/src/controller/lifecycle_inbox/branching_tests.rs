@@ -447,6 +447,94 @@ fn pending_and_closing_guest_work_both_block_native_parent_unload() {
     );
 }
 
+#[test]
+fn branch_snapshot_contains_only_published_routes_and_rejects_partial_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut journal, parent, context) = running(&directory.path().join("db"));
+    journal.configure_host_branching(LIMITS).unwrap();
+    let native = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let original = key(&parent, "batch-a", 10);
+    let planned = [target("a", 31_000), target("b", 31_001)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &original, &planned, NOW)
+        .unwrap();
+    let unload = unload_parent(&parent);
+    assert!(matches!(
+        journal.observe_lifecycle_branch_snapshot(&unload, &context, NOW),
+        Err(JournalError::Conflict)
+    ));
+    let inspect = |journal: &ControllerJournal| {
+        crate::controller::branching::observe_branch_snapshot(
+            &journal.journal.connection,
+            &unload,
+            native.sandbox(),
+            native.vm(),
+            native.generation(),
+        )
+    };
+    assert!(matches!(inspect(&journal), Err(JournalError::Conflict)));
+    journal
+        .publish_host_branch_batch(&parent, &context, &original, &planned, NOW)
+        .unwrap();
+    let frozen = inspect(&journal).unwrap();
+    assert_eq!(frozen.members().len(), 2);
+    assert!(
+        serde_json::to_value(&frozen).unwrap()["members"][0]
+            .get("token")
+            .is_none()
+    );
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    let branch = Some(&planned[0].sandbox);
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &original,
+            NOW,
+            HostBranchClose::Begin(branch),
+        )
+        .unwrap();
+    assert!(matches!(inspect(&journal), Err(JournalError::Conflict)));
+    journal
+        .change_host_branch_close(
+            &parent,
+            &context,
+            &original,
+            NOW,
+            HostBranchClose::ConfirmGone(branch),
+        )
+        .unwrap();
+    assert_eq!(inspect(&journal).unwrap().members(), &frozen.members()[1..]);
+    let remaining = Some(&planned[1].sandbox);
+    for close in [
+        HostBranchClose::Begin(remaining),
+        HostBranchClose::ConfirmGone(remaining),
+    ] {
+        journal
+            .change_host_branch_close(&parent, &context, &original, NOW, close)
+            .unwrap();
+    }
+    journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    assert!(
+        journal
+            .observe_lifecycle_branch_snapshot(&unload, &context, NOW)
+            .unwrap()
+            .members()
+            .is_empty()
+    );
+    assert!(matches!(
+        journal.observe_lifecycle_branch_snapshot(&unload, &context, i64::MAX),
+        Err(JournalError::Conflict)
+    ));
+}
+
 fn material_plan(
     parent: &LifecycleAccessIdentity,
 ) -> crate::controller::checkpoint_material::HostCheckpointMaterialPlan {
@@ -636,13 +724,13 @@ fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
     journal
         .with_checkpoint_reader(&root, &reader, |_| Ok(()))
         .unwrap();
-    let retirement = CheckpointMaterialRetirement {
+    let retirement = crate::CheckpointMaterialRetirement {
         saving_operation: plan.operation,
         host: plan.source.node,
         checkpoint: plan.checkpoint,
         manifest: saved.manifest_sha256,
         adoption: saved.digest().unwrap(),
-        cutoff: CheckpointMaterialCutoff::Expired {
+        cutoff: crate::CheckpointMaterialCutoff::Expired {
             at_ms: NOW.unsigned_abs(),
         },
     };
@@ -666,6 +754,342 @@ fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
     journal
         .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
         .unwrap();
+}
+
+#[test]
+fn material_unload_gate_follows_auth_replay_and_original_sql_and_branch_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut journal, parent, context) = running(&directory.path().join("db"));
+    let _root = material_root(directory.path(), &mut journal);
+    journal.configure_host_branching(LIMITS).unwrap();
+    let original = key(&parent, "batch-a", 10);
+    let planned = [target("a", 31_000)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &original, &planned, NOW)
+        .unwrap();
+    let unload = unload_parent(&parent);
+    let config: (Vec<u8>, u32, i64) = journal
+        .journal
+        .connection
+        .query_row(
+            "SELECT root,max_checkpoints,max_bytes FROM host_checkpoint_material_config WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let damage_material = |journal: &ControllerJournal| {
+        assert_eq!(
+            journal
+                .journal
+                .connection
+                .execute("DELETE FROM host_checkpoint_material_config WHERE id=1", [],)
+                .unwrap(),
+            1
+        );
+    };
+    damage_material(&journal);
+    let mut foreign_center = unload.center.clone();
+    foreign_center.center = "other-center".try_into().unwrap();
+    let foreign = AuthenticatedCenterContext::from_verified_peer_registration(
+        foreign_center,
+        unload.request.binding.node.clone(),
+    );
+    journal.journal.connection.execute_batch(
+        "CREATE TEMP TRIGGER fail_original_material_order BEFORE UPDATE ON controller_lifecycle_inbox
+         BEGIN SELECT RAISE(ABORT, 'original inbox update before material'); END;",
+    ).unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &foreign, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(message))))
+            if message == "original inbox update before material"
+    ));
+    journal
+        .journal
+        .connection
+        .execute_batch("DROP TRIGGER fail_original_material_order")
+        .unwrap();
+    // The old branch check reports the live reservation before the material
+    // check can report the damaged registration.
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    for close in [
+        HostBranchClose::Begin(None),
+        HostBranchClose::ConfirmGone(None),
+    ] {
+        journal
+            .change_host_branch_close(&parent, &context, &original, NOW, close)
+            .unwrap();
+    }
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    journal
+        .journal
+        .connection
+        .execute(
+            "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
+            rusqlite::params![config.0, config.1, config.2],
+        )
+        .unwrap();
+    let accepted = journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    damage_material(&journal);
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_replay_save BEFORE UPDATE ON controller_lifecycle_inbox
+         BEGIN SELECT RAISE(ABORT, 'replay must skip the write'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &foreign, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+            .unwrap(),
+        accepted
+    );
+}
+
+#[test]
+fn material_unload_gate_refusal_rolls_back_original_inbox_on_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    let root = material_root(directory.path(), &mut journal);
+    let unload = unload_parent(&parent);
+    let plan = material_plan(&parent);
+    journal.reserve_checkpoint_materials(&root, &plan).unwrap();
+    let inbox_bytes = |journal: &ControllerJournal| {
+        journal
+            .journal
+            .connection
+            .query_row(
+                "SELECT state_json,sha256 FROM controller_lifecycle_inbox WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .unwrap()
+    };
+    let inbox = inbox_bytes(&journal);
+    let world = journal.world().unwrap();
+    let undecided_material = journal.checkpoint_material_status(&root, &plan).unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    drop(journal);
+    let mut journal = fixture::open(&db);
+    assert_eq!(inbox_bytes(&journal), inbox);
+    assert_eq!(journal.world().unwrap(), world);
+    assert_eq!(
+        journal.checkpoint_material_status(&root, &plan).unwrap(),
+        undecided_material
+    );
+    assert!(matches!(
+        journal.lifecycle_work_state(&unload, &context),
+        Err(JournalError::Conflict)
+    ));
+    journal
+        .stage_checkpoint_materials(
+            &root,
+            &plan,
+            &mut [&mut &b"process image"[..], &mut &b"delta file layer"[..]],
+        )
+        .unwrap();
+    journal.adopt_checkpoint_materials(&root, &plan).unwrap();
+    let accepted = journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    assert_eq!(
+        journal.lifecycle_work_state(&unload, &context).unwrap(),
+        accepted
+    );
+}
+
+#[test]
+fn material_unload_gate_preserves_unregistered_legacy_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    journal.configure_host_branching(LIMITS).unwrap();
+    let material_schema_count =
+        |journal: &ControllerJournal| {
+            journal.journal.connection.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name GLOB 'host_checkpoint_material*'",
+            [],
+            |row| row.get::<_, u32>(0),
+        ).unwrap()
+        };
+    assert_eq!(material_schema_count(&journal), 0);
+    let unload = unload_parent(&parent);
+    let accepted = journal
+        .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let reopened = fixture::open(&db);
+    assert_eq!(material_schema_count(&reopened), 0);
+    assert_eq!(
+        reopened.lifecycle_work_state(&unload, &context).unwrap(),
+        accepted
+    );
+}
+
+#[test]
+fn protected_branch_unload_records_exact_active_roster_and_rejects_changed_replay() {
+    use crate::application::branching::BranchSnapshot;
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    journal.configure_host_branching(LIMITS).unwrap();
+    let native = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let key = key(&parent, "batch-a", 10);
+    let targets = [target("a", 31_000)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &targets, NOW)
+        .unwrap();
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &targets, NOW)
+        .unwrap();
+    let unload = unload_parent(&parent);
+    let full = crate::controller::branching::observe_branch_snapshot(
+        &journal.journal.connection,
+        &unload,
+        native.sandbox(),
+        native.vm(),
+        native.generation(),
+    )
+    .unwrap();
+    let empty = BranchSnapshot::from_observation(&unload, Vec::new()).unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&unload, &context, &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    let accepted = journal
+        .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = fixture::open(&db);
+    assert_eq!(
+        journal.recorded_branch_roster(&unload, &context).unwrap(),
+        Some(full.clone())
+    );
+    assert_eq!(
+        journal
+            .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+            .unwrap(),
+        accepted
+    );
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+}
+
+#[test]
+fn protected_unload_checks_roster_before_material_and_rolls_back_tentative_roster() {
+    use crate::application::branching::BranchSnapshot;
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("db");
+    let (mut journal, parent, context) = running(&db);
+    journal.configure_host_branching(LIMITS).unwrap();
+    material_root(directory.path(), &mut journal);
+    let native = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let branch = key(&parent, "batch-a", 10);
+    let targets = [target("a", 31_000)];
+    journal
+        .reserve_host_branch_batch(&parent, &context, &branch, &targets, NOW)
+        .unwrap();
+    journal
+        .publish_host_branch_batch(&parent, &context, &branch, &targets, NOW)
+        .unwrap();
+
+    let unload = unload_parent(&parent);
+    let full = crate::controller::branching::observe_branch_snapshot(
+        &journal.journal.connection,
+        &unload,
+        native.sandbox(),
+        native.vm(),
+        native.generation(),
+    )
+    .unwrap();
+    let empty = BranchSnapshot::from_observation(&unload, Vec::new()).unwrap();
+    let observer =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let before = crate::controller::tests_support::unload_watch::read_inbox(&observer);
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "CREATE TEMP TABLE original_material_config AS
+             SELECT * FROM host_checkpoint_material_config;
+             DELETE FROM host_checkpoint_material_config;",
+        )
+        .unwrap();
+
+    let wrong =
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&empty), &mut NeverCrash);
+    assert!(
+        matches!(wrong, Err(JournalError::Conflict)),
+        "protected roster rejection must precede material SQL: {wrong:?}",
+    );
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash),
+        Err(JournalError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    ));
+    assert!(journal.journal.connection.is_autocommit());
+    assert_eq!(
+        crate::controller::tests_support::unload_watch::read_inbox(&observer),
+        before
+    );
+
+    journal
+        .journal
+        .connection
+        .execute_batch(
+            "INSERT INTO host_checkpoint_material_config SELECT * FROM original_material_config;",
+        )
+        .unwrap();
+    let accepted = journal
+        .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+        .unwrap();
+    drop(journal);
+    let mut journal = fixture::open(&db);
+    assert_eq!(
+        journal.recorded_branch_roster(&unload, &context).unwrap(),
+        Some(full.clone())
+    );
+    assert_eq!(
+        journal
+            .record_lifecycle_with_roster(&unload, &context, Some(&full), &mut NeverCrash)
+            .unwrap(),
+        accepted
+    );
 }
 
 #[test]

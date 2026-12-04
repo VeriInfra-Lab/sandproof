@@ -156,6 +156,7 @@ fn record_codec_keeps_full_inputs_state_and_first_error_on_the_original_connecti
             tx,
             namespace: NS,
             codec,
+            roster: None,
         };
         let result = recording::record_using::<
             native_retirement::StandardRetirementEncoding,

@@ -16,6 +16,29 @@ pub trait WorkEvidence {
 
 /// Execute only controller-claimed work; transport loss remains unknown.
 pub trait WorkExecution: WorkEvidence {
+    /// Reconfirm exact revoked members on the already activated target.
+    /// # Errors
+    /// Unverifiable transport, process, gate or guest cleanup retains the work.
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        _work: &crate::capture::BranchCleanupWork,
+    ) -> Result<super::branching::BranchResumeMemberReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
+    /// Use the exact protected source and original slot gate for a saved freeze.
+    /// # Errors
+    /// Unknown or unsupported physical work remains owned by the original Unload.
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        _slot: &HostSlotContext,
+        _request: &crate::capture::BranchFreezeRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _observe_only: bool,
+    ) -> Result<crate::capture::BranchFreezeReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
     /// Continue only the same original VM under the exact saved end fact and
     /// confirmed original dispatch. The provider must match the whole action
     /// and work digest, recheck the same PID/boot, policies and authorization,
@@ -57,12 +80,14 @@ pub trait WorkExecution: WorkEvidence {
     }
 
     /// Propose protected local capture parameters; this performs no Pause/Full.
+    /// The caller identifies whether the original Unload has a durable roster.
     /// # Errors
     /// Missing configuration or physical envelope refuses capture admission.
     fn propose_lifecycle_full(
         &self,
         _pause: &crate::capture::PauseWorkRequest,
         _source: &crate::capture::SourceObservationRequirement,
+        _has_frozen_roster: bool,
     ) -> Result<crate::capture::FullCaptureWorkRequest, ApplicationError> {
         Err(ApplicationError::Busy)
     }

@@ -1,6 +1,10 @@
 //! Values derived from the original persisted restore claim. These are not
 //! public request DTOs, and deserialization cannot mint an activation permit.
-use super::{CommittedCaptureExpectation, SourceObservationRequirement, SourceProcessIdentity};
+use super::{
+    BranchInstallPlan, CommittedCaptureExpectation, SourceObservationRequirement,
+    SourceProcessIdentity,
+};
+use crate::application::branching::BranchSnapshotMember;
 use sandbox_controller_core::{EffectId, Generation, OperationId};
 use sandproof_protocol::{
     WorkAction,
@@ -27,6 +31,8 @@ pub struct RestoreWorkRequest {
     committed: CommittedCaptureExpectation,
     operation: OperationId,
     generation: Generation,
+    branch_install: Option<Box<BranchInstallPlan>>,
+    branch_revoked: Vec<BranchSnapshotMember>,
 }
 
 impl RestoreWorkRequest {
@@ -37,6 +43,7 @@ impl RestoreWorkRequest {
         committed: CommittedCaptureExpectation,
         operation: OperationId,
         generation: Generation,
+        branch_install: Option<Box<BranchInstallPlan>>,
     ) -> Self {
         Self {
             intent,
@@ -44,6 +51,8 @@ impl RestoreWorkRequest {
             committed,
             operation,
             generation,
+            branch_install,
+            branch_revoked: Vec::new(),
         }
     }
 
@@ -67,6 +76,19 @@ impl RestoreWorkRequest {
     pub const fn generation(&self) -> Generation {
         self.generation
     }
+    #[must_use]
+    pub fn branch_install(&self) -> Option<&BranchInstallPlan> {
+        self.branch_install.as_deref()
+    }
+    #[cfg(feature = "durable")]
+    pub(crate) fn with_branch_revocations(mut self, members: Vec<BranchSnapshotMember>) -> Self {
+        self.branch_revoked = members;
+        self
+    }
+    #[must_use]
+    pub fn branch_revocations(&self) -> &[BranchSnapshotMember] {
+        &self.branch_revoked
+    }
 
     /// Bind every original source and target field without manufacturing a
     /// physical observation or confusing a native ID with a protocol counter.
@@ -82,6 +104,11 @@ impl RestoreWorkRequest {
             self.operation,
             self.generation,
         ))?;
+        let bytes = if let Some(freeze) = self.committed.branch_freeze() {
+            serde_json::to_vec(&(bytes, freeze))?
+        } else {
+            bytes
+        };
         Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
     }
 }

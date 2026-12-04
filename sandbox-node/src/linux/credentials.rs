@@ -56,6 +56,14 @@ const MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION: &str = "stable-memcg-b-only-v7";
 const MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256: &str =
     "c9605880ff1734725da2342b8ed6daea7c0dfbc10ffcfb0ca030b753965dfb11";
 
+const MEMCG_WHOLE_ROOT_GATE_C_REVISION: &str = "stable-memcg-gate-c-v2";
+const MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256: &str =
+    "7d85af4251c3a3c6420e58aed76751903e441c81f800f7fa491b06ba507aff48";
+
+const MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION: &str = "stable-memcg-gate-c-v3";
+const MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256: &str =
+    "28bad31a2d2ca7697941c6fc1b76442c264b07a801d26bd0574c8f7014e1c721";
+
 const MEMCG_WHOLE_ROOT_FORK4_REVISION: &str = "stable-memcg-b-only-v7-fork4-v1";
 const MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256: &str =
     "271d28af88271f1adfcdd6c829432e219e6c3ab9363075eb0b1df82608e0ea8e";
@@ -74,6 +82,8 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
             | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
@@ -82,6 +92,8 @@ fn is_whole_root_revision(revision: &str) -> bool {
 
 fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
+        MEMCG_WHOLE_ROOT_GATE_C_REVISION => Some(MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256),
+        MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION => Some(MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
@@ -181,6 +193,33 @@ fn approved_deployment_template<'a>(
     approved_hot_template(approved, template)
 }
 
+// Only the sealed Gate C parent implements the original-listener freeze and
+// rebind protocol. The launch pin must still be the deployed approval for the
+// same descriptor. This check alone supplies no freeze or capture authority.
+pub(super) fn check_persistent_unload_parent(
+    primary: Option<&HotFanoutTemplate>,
+    retained: &[HotFanoutTemplate],
+    accepted: Option<&HotFanoutTemplate>,
+    template: Option<&TemplateBinding>,
+) -> NodeResult<bool> {
+    let Some(accepted) = accepted else {
+        return Ok(false);
+    };
+    if !template.is_some_and(|template| {
+        template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE
+            && matches!(
+                template.revision.as_str(),
+                MEMCG_WHOLE_ROOT_GATE_C_REVISION | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
+            )
+    }) {
+        return Err("persistent unload is not enabled for hot fan-out parents".into());
+    }
+    if approved_deployment_template(primary, retained, template)? != Some(accepted) {
+        return Err("original Gate C persistent-unload approval changed".into());
+    }
+    Ok(true)
+}
+
 pub(super) fn workcheckpoint_boot(
     pin: Option<&HotFanoutTemplate>,
     template: Option<&TemplateBinding>,
@@ -209,6 +248,8 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION
             | MEMCG_WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
             | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
@@ -259,6 +300,38 @@ pub(super) fn workcheckpoint_boot(
 }
 
 impl LinuxWorker {
+    pub(super) fn persistent_unload_parent(&self, secret: &GuestSecret) -> NodeResult<bool> {
+        check_persistent_unload_parent(
+            self.config.hot_fanout_template.as_ref(),
+            &self.config.retained_hot_fanout_templates,
+            secret.hot_fanout.as_ref(),
+            secret.template.as_ref(),
+        )
+    }
+
+    /// Revalidate the accepted generation against the current protected
+    /// `workcheckpoint` approval before deriving snapshot compatibility.
+    pub(super) fn require_checkpoint_snapshot_pin(&self, secret: &GuestSecret) -> NodeResult<bool> {
+        let template = secret.template.as_ref();
+        let accepted = workcheckpoint_boot(secret.hot_fanout.as_ref(), template)?;
+        let protected = template.is_some_and(|binding| binding.template_id == "workcheckpoint")
+            && self
+                .config
+                .hot_fanout_template
+                .as_ref()
+                .is_some_and(|pin| pin.checkpoint_bootstrap);
+        if !accepted.0 && !protected {
+            return Ok(false);
+        }
+        let pin = self
+            .require_hot_fanout_pin(secret)?
+            .ok_or("workcheckpoint snapshot lacks its original protected template")?;
+        if !accepted.0 || workcheckpoint_boot(Some(pin), template)? != accepted {
+            return Err("workcheckpoint snapshot boot approval changed".into());
+        }
+        Ok(true)
+    }
+
     /// Create the root-only credential for one already bound native generation.
     /// The caller must use a CSPRNG and not log or pass the token in argv.
     /// # Errors
@@ -800,6 +873,132 @@ mod hot_fanout_tests {
     }
 
     #[test]
+    fn persistent_unload_requires_the_original_gate_c_approval_for_hot_parents() {
+        let mut gate_c = descriptor();
+        gate_c.template_id = MEMCG_WHOLE_ROOT_TEMPLATE.into();
+        gate_c.revision = MEMCG_WHOLE_ROOT_GATE_C_REVISION.into();
+        let (kernel, bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+        gate_c.kernel.sha256 = kernel.into();
+        gate_c.kernel.size_bytes = bytes;
+        gate_c.rootfs.sha256 = MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256.into();
+        gate_c.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        gate_c.resources = ResourceShape {
+            cpu_count: 2,
+            memory_mib: 2048,
+            disk_bytes: MEMCG_STABLE_ROOTFS_BYTES,
+            host_memory_bytes: 3072 * 1024 * 1024,
+        };
+        gate_c.startup = Some(sandproof_controller_service::templates::TemplateStartup {
+            env_vars: Default::default(),
+            user: "ubuntu".into(),
+            workdir: "/home/ubuntu".into(),
+            argv: Vec::new(),
+        });
+        let pin_for = |template: &TemplateBinding| HotFanoutTemplate {
+            descriptor_digest: template.canonical_digest().unwrap(),
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 2,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-whole-root-v1".try_into().unwrap()),
+        };
+        let gate_c_pin = pin_for(&gate_c);
+        assert!(!check_persistent_unload_parent(Some(&gate_c_pin), &[], None, None).unwrap());
+        assert!(
+            check_persistent_unload_parent(
+                Some(&gate_c_pin),
+                &[],
+                Some(&gate_c_pin),
+                Some(&gate_c)
+            )
+            .unwrap()
+        );
+
+        let mut new_gate_c = gate_c.clone();
+        new_gate_c.revision = MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION.into();
+        let wrong_image = pin_for(&new_gate_c);
+        assert!(
+            check_persistent_unload_parent(
+                Some(&wrong_image),
+                &[],
+                Some(&wrong_image),
+                Some(&new_gate_c)
+            )
+            .is_err()
+        );
+        new_gate_c.rootfs.sha256 = MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256.into();
+        let new_pin = pin_for(&new_gate_c);
+        assert!(
+            check_persistent_unload_parent(Some(&new_pin), &[], Some(&new_pin), Some(&new_gate_c))
+                .unwrap()
+        );
+        assert!(
+            check_persistent_unload_parent(
+                Some(&new_pin),
+                std::slice::from_ref(&gate_c_pin),
+                Some(&gate_c_pin),
+                Some(&gate_c)
+            )
+            .unwrap()
+        );
+        assert!(
+            check_persistent_unload_parent(
+                Some(&new_pin),
+                &[],
+                Some(&gate_c_pin),
+                Some(&new_gate_c)
+            )
+            .is_err()
+        );
+        assert!(
+            check_persistent_unload_parent(Some(&new_pin), &[], Some(&gate_c_pin), Some(&gate_c))
+                .is_err()
+        );
+
+        let mut b_only = gate_c.clone();
+        b_only.revision = MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION.into();
+        b_only.rootfs.sha256 = MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256.into();
+        let b_pin = pin_for(&b_only);
+        assert!(approved_hot_template(Some(&b_pin), Some(&b_only)).is_ok());
+        assert!(
+            check_persistent_unload_parent(
+                Some(&b_pin),
+                std::slice::from_ref(&gate_c_pin),
+                Some(&gate_c_pin),
+                Some(&gate_c),
+            )
+            .unwrap()
+        );
+        assert!(
+            check_persistent_unload_parent(Some(&b_pin), &[], Some(&b_pin), Some(&b_only)).is_err()
+        );
+        assert!(
+            check_persistent_unload_parent(Some(&b_pin), &[], Some(&gate_c_pin), Some(&gate_c))
+                .is_err()
+        );
+
+        assert!(
+            check_persistent_unload_parent(None, &[], Some(&gate_c_pin), Some(&gate_c)).is_err()
+        );
+        let changed_pin = HotFanoutTemplate {
+            checkpoint_id: "another-start".into(),
+            ..gate_c_pin.clone()
+        };
+        assert!(
+            check_persistent_unload_parent(
+                Some(&changed_pin),
+                &[],
+                Some(&gate_c_pin),
+                Some(&gate_c)
+            )
+            .is_err()
+        );
+        assert!(
+            check_persistent_unload_parent(Some(&gate_c_pin), &[], Some(&gate_c_pin), None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn retained_boot_pin_selects_the_exact_original_descriptor() {
         let mut original = descriptor();
         original.template_id = "workcheckpoint".into();
@@ -1075,6 +1274,13 @@ mod hot_fanout_tests {
         assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_err());
         v7.rootfs.sha256 = MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256.into();
         assert!(approved_hot_template(Some(&fixed_pin(&v7)), Some(&v7)).is_ok());
+        let mut gate_c = v7.clone();
+        gate_c.revision = MEMCG_WHOLE_ROOT_GATE_C_REVISION.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_err());
+        gate_c.rootfs.sha256 = MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256.into();
+        assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_ok());
+        gate_c.startup = None;
+        assert!(approved_hot_template(Some(&fixed_pin(&gate_c)), Some(&gate_c)).is_err());
         let mut fork4 = v7.clone();
         fork4.revision = MEMCG_WHOLE_ROOT_FORK4_REVISION.into();
         assert!(approved_hot_template(Some(&fixed_pin(&fork4)), Some(&fork4)).is_err());
@@ -1102,6 +1308,15 @@ mod hot_fanout_tests {
         assert!(approved_hot_template(Some(&fixed_pin(&r3)), Some(&r3)).is_err());
         r3.rootfs.sha256 = MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256.into();
         assert!(approved_hot_template(Some(&fixed_pin(&r3)), Some(&r3)).is_ok());
+        let mut gate_c_with_r3_assets = r3.clone();
+        gate_c_with_r3_assets.revision = MEMCG_WHOLE_ROOT_GATE_C_REVISION.into();
+        assert!(
+            approved_hot_template(
+                Some(&fixed_pin(&gate_c_with_r3_assets)),
+                Some(&gate_c_with_r3_assets)
+            )
+            .is_err()
+        );
         let mut v7_with_r3_assets = v7.clone();
         v7_with_r3_assets
             .rootfs

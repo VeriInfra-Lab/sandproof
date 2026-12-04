@@ -391,6 +391,7 @@ impl LinuxWorker {
                     boot_id: self
                         .source_boot_id(*sandbox, *vm, &after)
                         .during(ActivationCheck::SourceIdentity)?,
+                    branch_install: None,
                 }
             }
             core::Command::StopVm {

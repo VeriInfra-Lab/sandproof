@@ -178,6 +178,7 @@ pub(super) struct StandardRecord<'a, 'journal, D = StandardRecordCodec> {
     pub(super) tx: WorldTransaction<'journal>,
     pub(super) namespace: &'a str,
     pub(super) codec: D,
+    pub(super) roster: Option<&'a crate::application::branching::BranchSnapshot>,
 }
 
 impl<D: RecordCodec> ReadConfigEffects for StandardRecord<'_, '_, D> {
@@ -289,7 +290,13 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
         // Rejection drops the transaction before any new intent can be observed.
         match unload_branch_scope(intent) {
             Some((binding, source)) => unload_guards::branch_then_material(
-                || super::super::branching::check_parent_unload(&self.tx, binding, source),
+                || {
+                    if let Some(roster) = self.roster {
+                        super::save_frozen_branch_roster(&self.tx, intent, roster)
+                    } else {
+                        super::super::branching::check_parent_unload(&self.tx, binding, source)
+                    }
+                },
                 || {
                     super::super::checkpoint_material::check_parent_unload(
                         &self.tx, binding, source,
