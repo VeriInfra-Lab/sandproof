@@ -3,6 +3,8 @@
 import errno
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -25,6 +27,20 @@ class PartialStartFixtureTests(unittest.TestCase):
                 self.assertIn(b"def fail_third_once(", trial.read("__main__.py"))
                 for name in original.namelist()[1:]:
                     self.assertEqual(original.read(name), trial.read(name))
+
+    def test_legacy_archives_import_the_prepared_entry_without_workspace_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, fault_case in (("ordinary", None), ("fault", fixture.PARTIAL_START)):
+                with self.subTest(archive=name):
+                    archive = Path(directory) / f"{name}.pyz"
+                    fixture.install_archive(archive, "warm", 4, 3, fault_case=fault_case)
+                    subprocess.run(
+                        [sys.executable, "-I", "-B", "-c",
+                         "import sys; sys.path.insert(0, sys.argv[1]); "
+                         "from tools.hot_fanout.prepared import serve_prepared_checkpoint",
+                         str(archive)],
+                        cwd=directory, capture_output=True, text=True, check=True, timeout=10,
+                    )
 
     def test_only_the_first_third_spawn_is_stopped_after_two_live_children(self):
         with tempfile.TemporaryDirectory() as directory:
