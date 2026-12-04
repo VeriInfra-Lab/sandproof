@@ -429,7 +429,7 @@ fn ended_save_recovers_lost_first_host_cleanup_after_parent_history_retires() {
 }
 
 fn retire_save_parent_history(
-    authority: &mut SharedBusinessAuthority,
+    authority: &SharedBusinessAuthority,
     owner: &TenantId,
     session: &sandproof_protocol::lifecycle::SessionId,
     terminal: sandproof_protocol::lifecycle::TerminalLifecycleObservation,
@@ -437,9 +437,6 @@ fn retire_save_parent_history(
 ) {
     use sandproof_protocol::lifecycle::{ClosedLifecycleWindow, ConfirmedLifecycleResult};
 
-    authority
-        .accept_lifecycle_terminal_observation(&terminal, NOW)
-        .unwrap();
     authority
         .confirm_terminal(&ConfirmedLifecycleResult {
             result: terminal.clone(),
@@ -505,14 +502,12 @@ fn assert_ended_save_after_parent_history_retires(first_cleanup_confirmed: bool)
             },
         )
         .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
     let now = NOW + 4_000;
-    retire_save_parent_history(
-        &mut authority,
-        &owner,
-        &session,
-        cleaned_observation(&destroy),
-        now,
-    );
+    retire_save_parent_history(&authority, &owner, &session, terminal, now);
     drop((app, authority));
     fixture.stop();
     fixture.start();
