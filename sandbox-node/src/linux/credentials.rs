@@ -1071,7 +1071,10 @@ mod hot_fanout_tests {
         r3.rootfs.sha256 = MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256.into();
         assert!(approved_hot_template(Some(&fixed_pin(&r3)), Some(&r3)).is_ok());
         let mut v7_with_r3_assets = v7.clone();
-        v7_with_r3_assets.rootfs.sha256.clone_from(&r3.rootfs.sha256);
+        v7_with_r3_assets
+            .rootfs
+            .sha256
+            .clone_from(&r3.rootfs.sha256);
         assert!(
             approved_hot_template(
                 Some(&fixed_pin(&v7_with_r3_assets)),
