@@ -31,6 +31,9 @@ type Admission<B> = Box<
 pub enum CheckpointRestoreIngress<B> {
     /// Source or admission observation before affecting ingress.
     Read,
+    /// Observe a durable guest refusal only while this exact source has no
+    /// host reader, admission fence, or prepared work for the operation.
+    ObserveAdmissionRefusal,
     /// Confirm a physical coexistence reservation before first closing C.
     Close {
         reader_profiles: Vec<crate::CheckpointCarrierReader>,
@@ -220,7 +223,18 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
     };
     let reopen_source = rollback.is_some_and(|(_, step)| step == 3);
     let mut send_rollback = false;
-    if !matches!(ingress, Some(CheckpointRestoreIngress::Read)) {
+    if matches!(
+        ingress,
+        Some(CheckpointRestoreIngress::ObserveAdmissionRefusal)
+    ) {
+        if prior != CheckpointPreparationStatus::Absent {
+            return Err(ApplicationError::Conflict);
+        }
+        inner
+            .journal
+            .require_unstarted_checkpoint_restore(plan.root, binding)
+            .map_err(map_journal)?;
+    } else if !matches!(ingress, Some(CheckpointRestoreIngress::Read)) {
         let mut fence = inner
             .journal
             .bind_checkpoint_restore_fence(plan.root, binding, None, None)

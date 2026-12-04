@@ -69,7 +69,8 @@ pub enum RestorePoll {
     Observe,
 }
 
-/// A host projects this only from the confirmed original preparation row.
+/// A host projects this from confirmed original preparation or a durable
+/// guest capacity refusal observed before opening the host reader and fence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestorePreparationReceipt {
@@ -82,6 +83,11 @@ pub struct RestorePreparationReceipt {
 pub enum RestorePreparationStatus {
     Prepared {
         prepared: ContentDigest,
+    },
+    /// The original guest durably rejected coexistence and the host verified
+    /// that no reader, fence, or preparation was established for this key.
+    AdmissionRefused {
+        evidence: ContentDigest,
     },
     /// Original host has durably fenced preparation after a known failure.
     /// Final cleanup and source readiness are reported independently.

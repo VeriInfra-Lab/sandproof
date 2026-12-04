@@ -616,6 +616,41 @@ fn registered_candidate_requires_distinct_listener_and_old_sdk_denial_evidence()
     assert_ne!(changed.source_revoked, ready.source_revoked);
 }
 
+struct CoexistenceObservation {
+    status: &'static str,
+    foreign: bool,
+}
+
+impl RestoreGuestTransport for CoexistenceObservation {
+    fn import(
+        &mut self,
+        _request: &[u8],
+        _material: &mut CheckpointReadMaterial,
+    ) -> Result<Vec<u8>, JournalError> {
+        panic!("admission observation cannot import material")
+    }
+
+    fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, JournalError> {
+        let request: Value = serde_json::from_slice(request)?;
+        assert_eq!(
+            request["operation"],
+            "checkpoint_restore_observe_coexistence"
+        );
+        let mut reply = json!({
+            "version": request["version"],
+            "plan": request["plan"],
+            "source": request["source"],
+            "process": request["process"],
+            "status": self.status,
+            "reservation": null
+        });
+        if self.foreign {
+            reply["process"]["start_ticks"] = json!(900);
+        }
+        Ok(serde_json::to_vec(&reply)?)
+    }
+}
+
 #[test]
 fn restore_checks_registered_root_and_material_before_fencing_source() {
     let temporary = tempfile::tempdir().unwrap();
@@ -653,6 +688,40 @@ fn restore_checks_registered_root_and_material_before_fencing_source() {
         )
         .unwrap()
     };
+    let process = RestoreGuestProcess {
+        pid: 12.try_into().unwrap(),
+        start_ticks: 34.try_into().unwrap(),
+        pid_namespace: 56.try_into().unwrap(),
+    };
+    let observer = candidate("training-whole-root-v1", 1024.try_into().unwrap());
+    let mut reply = CoexistenceObservation {
+        status: "rejected",
+        foreign: false,
+    };
+    let first = observer
+        .observe_coexistence_refusal(process, &mut reply)
+        .unwrap();
+    assert!(first.is_some());
+    assert_eq!(
+        observer
+            .observe_coexistence_refusal(process, &mut reply)
+            .unwrap(),
+        first
+    );
+    reply.foreign = true;
+    assert!(matches!(
+        observer.observe_coexistence_refusal(process, &mut reply),
+        Err(JournalError::InvalidHostEvidence)
+    ));
+    reply.foreign = false;
+    reply.status = "unknown";
+    assert!(
+        observer
+            .observe_coexistence_refusal(process, &mut reply)
+            .unwrap()
+            .is_none()
+    );
+
     let legacy = candidate("workspace", 1024.try_into().unwrap());
     let whole = candidate("training-whole-root-v1", 1024.try_into().unwrap());
     let over = candidate("training-whole-root-v1", 1.try_into().unwrap());

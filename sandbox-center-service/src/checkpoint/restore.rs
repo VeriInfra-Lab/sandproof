@@ -277,6 +277,15 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             return Err(PortError::Conflict);
         }
         let disposition = match receipt.status {
+            RestorePreparationStatus::AdmissionRefused { evidence } => {
+                authority.confirm_checkpoint_restore_admission_refusal(
+                    host,
+                    &dispatch,
+                    evidence,
+                    self.now()?,
+                )?;
+                return authority.checkpoint_restore_selection(&work.plan);
+            }
             RestorePreparationStatus::Prepared { prepared } if *prepared.as_bytes() != [0; 32] => {
                 HostDisposition::Prepared {
                     candidates: vec![CandidateEvidence {

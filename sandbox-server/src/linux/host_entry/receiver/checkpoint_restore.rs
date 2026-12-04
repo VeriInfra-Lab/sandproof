@@ -73,6 +73,13 @@ impl RegisteredHost {
         {
             return original.receipt(prior).map_err(|_| ReceiveError::Conflict);
         }
+        if requested == RestorePreparationAction::Observe
+            && prior == CheckpointPreparationStatus::Absent
+        {
+            return self
+                .observe_restore_admission_refusal(context, root, original)
+                .await;
+        }
         let action = match (requested, prior) {
             (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => {
                 CheckpointPreparationAction::Prepare
@@ -88,16 +95,22 @@ impl RegisteredHost {
         let close = confirmed_position(&progress, RecoveryAction::VerifyAndReserve)?;
         let initial = action == CheckpointPreparationAction::Prepare;
         if initial {
-            self.checkpoint_restore_close_ingress(
-                context.clone(),
-                root.clone(),
-                original.clone(),
-                close.clone(),
-                source,
-                false,
-            )
-            .await
-            .map_err(restore_receive_error)?;
+            let result = self
+                .checkpoint_restore_close_ingress(
+                    context.clone(),
+                    root.clone(),
+                    original.clone(),
+                    close.clone(),
+                    source,
+                    false,
+                )
+                .await;
+            if matches!(result, Err(ApplicationError::QuotaExceeded)) {
+                return self
+                    .observe_restore_admission_refusal(context, root, original)
+                    .await;
+            }
+            result.map_err(restore_receive_error)?;
         }
         // Observations never establish the first fence or send Freeze. The
         // drained ingress guard independently checks the exact durable host
@@ -121,6 +134,30 @@ impl RegisteredHost {
         self.checkpoint_restore_prepare(context, root, original, prepare, action)
             .await
             .map_err(restore_receive_error)
+    }
+
+    async fn observe_restore_admission_refusal(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        original: RegisteredRestorePlan,
+    ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
+        let evidence = self
+            .restore_control(
+                context,
+                root,
+                original.clone(),
+                CheckpointRestoreIngress::ObserveAdmissionRefusal,
+                |plan, mut guest, _, _, _, _| {
+                    let Some(source) = plan.guest().observe_source(&mut guest)? else {
+                        return Ok(None);
+                    };
+                    plan.guest().observe_coexistence_refusal(source, &mut guest)
+                },
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        Ok(evidence.map(|evidence| original.admission_refusal_receipt(evidence)))
     }
 
     fn restore_registration(

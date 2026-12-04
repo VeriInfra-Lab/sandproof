@@ -80,6 +80,7 @@ impl RestorePreparationCall {
         reply.dispatch == self.dispatch
             && match reply.status {
                 RestorePreparationStatus::Prepared { prepared }
+                | RestorePreparationStatus::AdmissionRefused { evidence: prepared }
                 | RestorePreparationStatus::CleaningUp { evidence: prepared } => {
                     *prepared.as_bytes() != [0; 32]
                 }

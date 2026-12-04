@@ -56,6 +56,7 @@ struct HostState {
     activation_calls: Vec<RestoreActivationAction>,
     qualified: bool,
     refuse_preparation: bool,
+    refuse_admission: bool,
     keep_source: Option<RestorePhaseCall>,
     data_calls: Vec<RestoreRouteIdentity>,
 }
@@ -155,7 +156,11 @@ impl LifecycleReceiver for Receiver {
             (Some(original), RestorePreparationAction::Observe) if original == &call.dispatch => {
                 Ok(Some(RestorePreparationReceipt {
                     dispatch: call.dispatch,
-                    status: if state.refuse_preparation {
+                    status: if state.refuse_admission {
+                        RestorePreparationStatus::AdmissionRefused {
+                            evidence: evidence(),
+                        }
+                    } else if state.refuse_preparation {
                         RestorePreparationStatus::CleaningUp {
                             evidence: evidence(),
                         }
@@ -540,6 +545,83 @@ async fn background_failed_prepare_reopens_only_original_after_registered_ack() 
         0
     );
     assert!(state.lock().unwrap().activation_calls.is_empty());
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let center = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .center_identity()
+        .clone();
+    let state = Arc::new(Mutex::new(HostState {
+        refuse_admission: true,
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    let app = application(&authority, hosts);
+
+    assert_eq!(
+        app.checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let dispatch = state.lock().unwrap().original.clone().unwrap();
+    let get = || {
+        app.get(
+            key.owner.as_str(),
+            dispatch.carrier.session.as_protocol_id().as_str(),
+        )
+    };
+    assert!(matches!(get(), Err(PortError::Busy)));
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let work = authority.checkpoint_work(&node, &key).unwrap();
+    assert_eq!(work.restore_selection, Some(RecoverySelection::KeepSource));
+    assert!(!work.material_reader_held);
+    assert!(matches!(work.position, WorkPosition::Completed {
+        disposition: HostDisposition::Cleaned { reason: Failure::RestoreFailed, evidence: actual }
+    } if actual == evidence()));
+    let original = get().unwrap();
+    assert!(
+        app.resolve_data_route(&original.envd_access_token)
+            .unwrap()
+            .restored
+            .is_none()
+    );
+    let snapshot = authority.public_snapshot().unwrap();
+    assert!(snapshot.checkpoint_fences.is_empty());
+    assert!(snapshot.restored_routes.is_empty());
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let observed = state.lock().unwrap();
+    assert_eq!(
+        observed.calls,
+        [
+            RestorePreparationAction::Prepare,
+            RestorePreparationAction::Observe
+        ]
+    );
+    assert!(observed.keep_source.is_none());
+    assert!(observed.activation_calls.is_empty());
+    drop(observed);
     stop.send(()).unwrap();
     server.await.unwrap();
 }

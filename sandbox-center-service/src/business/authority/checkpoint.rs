@@ -960,6 +960,68 @@ impl SharedBusinessAuthority {
         })
     }
 
+    pub(crate) fn confirm_checkpoint_restore_admission_refusal(
+        &self,
+        host: &NodeIdentity,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        evidence: sandproof_protocol::lifecycle::ContentDigest,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        if &dispatch.carrier.node != host || *evidence.as_bytes() == [0; 32] {
+            return Err(PortError::Conflict);
+        }
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let current = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .ok_or(PortError::NotFound)?;
+        let record = ledger
+            .find(&dispatch.operation)
+            .ok_or(PortError::NotFound)?;
+        let plan = record.plan();
+        if &plan.host != host
+            || crate::checkpoint::restore_dispatch_in(&current.center, plan)? != *dispatch
+        {
+            return Err(PortError::Conflict);
+        }
+        let receipt = CheckpointReceipt {
+            plan: plan.clone(),
+            disposition: HostDisposition::Cleaned {
+                reason: sandproof_protocol::checkpoint::Failure::RestoreFailed,
+                evidence,
+            },
+        };
+        if record
+            .is_duplicate(&receipt)
+            .map_err(|error| authority_error(error.into()))?
+        {
+            return Ok(());
+        }
+        if record.work().position != crate::checkpoint::WorkPosition::Claimed
+            || record.recovery_selection() != Some(RecoverySelection::Undecided)
+        {
+            return Err(PortError::Conflict);
+        }
+        require_current_restore_target(&current, plan, now_ms)?;
+        let expires = now_ms
+            .checked_add(ledger.limits().result_retention_ms)
+            .ok_or(PortError::Invalid)?;
+        authority
+            .decide(|confirmed| {
+                let mut next = confirmed.clone();
+                next.metadata
+                    .checkpoints
+                    .as_mut()
+                    .and_then(|ledger| ledger.find_mut(&dispatch.operation))
+                    .ok_or(DecisionError::NotFound)?
+                    .observe(&receipt, expires);
+                Ok((next, ()))
+            })
+            .map_err(authority_error)
+    }
+
     /// Publish failure and release only the original C fence, after the host
     /// proves B clean, C live and its authenticated listener reopened, and the
     /// original host reader durably closed.

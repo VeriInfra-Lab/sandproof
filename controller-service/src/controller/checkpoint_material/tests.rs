@@ -1902,6 +1902,9 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
             .unwrap(),
         RestoreFenceStatus::Absent
     );
+    journal
+        .require_unstarted_checkpoint_restore(&fixture.material, &binding)
+        .unwrap();
     assert!(!closed(&journal, carrier.generation()));
     assert!(matches!(
         journal.claim_checkpoint_preparation(&fixture.material, &binding, readers),
@@ -1925,6 +1928,10 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
         RestoreFenceStatus::Closed
     );
     assert!(closed(&journal, carrier.generation()));
+    assert!(matches!(
+        journal.require_unstarted_checkpoint_restore(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
     assert!(!closed(&journal, carrier.generation() + 1));
     drop(journal);
 

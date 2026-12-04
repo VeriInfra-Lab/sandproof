@@ -131,6 +131,15 @@ impl RegisteredRestorePlan {
         }
     }
 
+    /// Bind the already observed pre-fence refusal to the authenticated dispatch.
+    #[must_use]
+    pub fn admission_refusal_receipt(&self, evidence: ContentDigest) -> RestorePreparationReceipt {
+        RestorePreparationReceipt {
+            dispatch: self.dispatch.clone(),
+            status: RestorePreparationStatus::AdmissionRefused { evidence },
+        }
+    }
+
     /// Validate the stage before the host is allowed to commit a first claim.
     ///
     /// # Errors

@@ -312,6 +312,20 @@ impl ControllerJournal {
         Ok(closed)
     }
 
+    pub(crate) fn require_unstarted_checkpoint_restore(
+        &mut self,
+        root: &std::path::Path,
+        binding: &PreparationBinding<'_>,
+    ) -> Result<(), JournalError> {
+        if self.bind_checkpoint_restore_fence(root, binding, None, None)?
+            != RestoreFenceStatus::Absent
+            || ownership::reader(&self.journal.connection, &binding.original.reader)?.is_some()
+        {
+            return Err(JournalError::Conflict);
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_checkpoint_restore_fence(
         &mut self,
         root: &std::path::Path,

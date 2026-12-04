@@ -281,6 +281,41 @@ impl RestoreGuestPlan {
         observe_only: bool,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<Option<ContentDigest>, JournalError> {
+        let (reply, _) = self.coexistence_reply(process, observe_only, guest)?;
+        match (reply.status.as_str(), reply.reservation) {
+            ("reserved", Some(reservation)) if *reservation.as_bytes() != [0; 32] => {
+                Ok(Some(reservation))
+            }
+            ("rejected", None) => Err(JournalError::CaptureMaterialQuotaExceeded),
+            ("unknown", None) => Ok(None),
+            _ => Err(JournalError::InvalidHostEvidence),
+        }
+    }
+
+    /// Read the original, durable capacity rejection without issuing Reserve.
+    ///
+    /// # Errors
+    /// Wrong or malformed guest replies cannot demonstrate refusal.
+    pub fn observe_coexistence_refusal(
+        &self,
+        process: RestoreGuestProcess,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<ContentDigest>, JournalError> {
+        let (reply, raw) = self.coexistence_reply(process, true, guest)?;
+        match (reply.status.as_str(), reply.reservation) {
+            ("rejected", None) => Ok(Some(ContentDigest::from_sha256(Sha256::digest(raw).into()))),
+            ("unknown", None) => Ok(None),
+            ("reserved", Some(reservation)) if *reservation.as_bytes() != [0; 32] => Ok(None),
+            _ => Err(JournalError::InvalidHostEvidence),
+        }
+    }
+
+    fn coexistence_reply(
+        &self,
+        process: RestoreGuestProcess,
+        observe_only: bool,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<(CoexistenceReply, Vec<u8>), JournalError> {
         let source = self.source_target();
         let operation = if observe_only {
             "checkpoint_restore_observe_coexistence"
@@ -291,7 +326,8 @@ impl RestoreGuestPlan {
             "operation": operation,
             "version": VERSION, "plan": self.wire, "source": source, "process": process,
         }))?;
-        let reply: CoexistenceReply = serde_json::from_slice(&guest.exchange(&request)?)?;
+        let raw = guest.exchange(&request)?;
+        let reply: CoexistenceReply = serde_json::from_slice(&raw)?;
         if reply.version != VERSION
             || reply.plan != self.wire
             || reply.source != source
@@ -299,14 +335,7 @@ impl RestoreGuestPlan {
         {
             return Err(JournalError::InvalidHostEvidence);
         }
-        match (reply.status.as_str(), reply.reservation) {
-            ("reserved", Some(reservation)) if *reservation.as_bytes() != [0; 32] => {
-                Ok(Some(reservation))
-            }
-            ("rejected", None) => Err(JournalError::CaptureMaterialQuotaExceeded),
-            ("unknown", None) => Ok(None),
-            _ => Err(JournalError::InvalidHostEvidence),
-        }
+        Ok((reply, raw))
     }
 
     /// Observe an authenticated application listener tied to the exact selected
