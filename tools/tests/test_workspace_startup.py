@@ -572,6 +572,10 @@ class WorkspaceStartupTests(unittest.TestCase):
                 child.symlink_to(cgroups / "cgroup.procs")
                 self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
                 child.unlink()
+                procs = cgroups / "cgroup.procs"
+                procs.write_text("42\n")
+                self.assertEqual(guest.dispatch(req)["fault"]["code"], "legacy-roster-not-attributed")
+                procs.write_text("")
                 with self.assertRaises(ValueError):
                     guest.dispatch(dict(req, freeze=dict(freeze, members=[{"target": "branch"}])))
                 self.assertEqual(guest.dispatch(req), guest.dispatch(observed))
