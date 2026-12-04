@@ -4,6 +4,7 @@ use super::{
     to_authority,
 };
 use crate::business::LifecycleQuery;
+use crate::lifecycle_frozen::matches_frozen_create;
 use crate::{LifecyclePolicy, application::authority_error};
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, DecisionError, LifecycleSubmission, SessionPhase};
@@ -14,6 +15,7 @@ use sandproof_controller_service::{
 };
 use sandproof_protocol::{
     TenantId,
+    checkpoint::host::IsolatedSaveValidation,
     lifecycle::{
         AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
         OperationKey, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
@@ -392,6 +394,16 @@ impl SharedBusinessAuthority {
         session: &SessionId,
         request: &PublicUnloadRequest,
     ) -> Result<Option<AcceptedLifecycleIntent>, PortError> {
+        self.replay_public_unload_in_scope(owner, session, request, &[])
+    }
+
+    pub(crate) fn replay_public_unload_in_scope(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+        scope: &[IsolatedSaveValidation],
+    ) -> Result<Option<AcceptedLifecycleIntent>, PortError> {
         check_public_window(request.window)?;
         let current = self.snapshot()?;
         if current
@@ -412,10 +424,25 @@ impl SharedBusinessAuthority {
                 },
             )
             .map_err(|error| authority_error(error.into()))?;
-        if replay.is_none() && blocks_public_unload(&current, owner, session) {
+        if replay.is_some() {
+            return Ok(replay);
+        }
+        let freeze_branches = scope.iter().any(|scope| {
+            current
+                .center
+                .lifecycle_session(owner, session)
+                .and_then(|record| record.operations().first())
+                .is_some_and(|record| matches_frozen_create(scope, owner, record.intent()))
+        });
+        let blocked = if freeze_branches {
+            current.metadata.checkpoint_blocks_session(owner, session)
+        } else {
+            blocks_public_unload(&current, owner, session)
+        };
+        if blocked {
             return Err(PortError::Conflict);
         }
-        Ok(replay)
+        Ok(None)
     }
 
     /// # Errors
