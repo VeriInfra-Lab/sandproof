@@ -3146,6 +3146,14 @@ JSON/SHA 及事务持久性沿各自接口继续验证。适用版本、三份�
 两个错误版。原中心守卫对应完整父载体的同节点／沙箱／owner／VM／原生代比较。
 合取资格依真实持久路由来源、管理锁、原凭据、可信 listener 观察和时钟采样。
 
+QEDup 在提交 `abe386f87c37d67a23e3b24f48e2b524746d7796` 上验证了这个守卫中的布尔判断。
+Rust 用例穷举请求、中心、操作种类、父 VM 和端口是否匹配的 32 种组合。
+[业务定理](../verification/qedup/sandproof-controller-service/application/branching/authorization/observation_guard/Refines.lean)
+证明实际 Rust 抽取函数对每种输入都返回规格的结果。固定上游 `dffb0fc`，原四页 Lean 已通过内核和注册服务核验。
+在真实 Rust 中移除父 VM 比较，原用例与使用错误生成函数的原定理分别失败。
+五个比较值的来源、请求时序和实际派发仍由本节的调用方核对、mTLS 和 SQLite 回归覆盖。
+[原始结果、错误版及适用提交](https://github.com/VeriInfra-Lab/sandproof/pull/1216#issuecomment-7351800832)
+
 原 Tokio 边界的源码核对覆盖 join 结果进入同步决策、先授权后正文、唯一转发入口，
 以及只有明确在启动前受阻的 `DataGateBusy` 才能重取原资格。新的确定性组件检查
 把真实阻塞检查留在飞行中，覆盖调用者取消、截止后实际取得迟到资格、原额度在工作

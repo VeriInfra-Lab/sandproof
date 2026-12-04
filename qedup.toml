@@ -1,0 +1,2 @@
+proof_root = "verification/qedup"
+rust_toolchain = "nightly-2026-08-18"

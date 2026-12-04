@@ -1,0 +1,10 @@
+[extract]
+roots = ["sandproof_controller_service::application::branching::authorization::observation_guard::metadata_matches"]
+
+[proof]
+theorem = "Qc99e54f69f80d5e4.recheck_exact"
+spec = "Qc99e54f69f80d5e4.expected"
+
+[[test]]
+target = "sandproof-controller-service/test:branching_contract"
+case = "observation_guard_contract::exact_metadata_including_parent_generation"
