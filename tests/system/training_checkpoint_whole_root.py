@@ -179,6 +179,46 @@ def sdk_defaults(sandbox):
     return parse_sdk_defaults(run_command(sandbox, SDK_DEFAULTS_COMMAND).splitlines())
 
 
+def guest_space(sandbox, phase):
+    """Use the default SDK account to observe this guest's visible merged root."""
+    fields = run_command(sandbox, "stat -f -c '%T %S %b %f %a %c %d' -- /").split()
+    require(len(fields) == 7 and fields[0] == 'overlayfs'
+            and all(re.fullmatch(r'[0-9]{1,20}', field) for field in fields[1:]),
+            'expected bounded statfs output from the whole-root overlay')
+    fragment, total, free, available, inodes, free_inodes = map(int, fields[1:])
+    require(fragment > 0 and 0 <= available <= free <= total and 0 <= free_inodes <= inodes,
+            'whole-root overlay returned inconsistent statfs counters')
+    return dict(phase=phase, mount_scope='sdk-visible-root', mountpoint='/', filesystem=fields[0],
+                fragment_bytes=fragment, total_bytes=total * fragment, free_bytes=free * fragment,
+                available_bytes=available * fragment, total_inodes=inodes, free_inodes=free_inodes)
+
+
+def separate_sdk_writes(sandboxes, home_content):
+    """Every branch writes, reads its own content, and checks all peer paths."""
+    home = WHOLE_ROOT_SDK_DEFAULTS['workdir']
+    paths = [f'{HOME_MARKER}.branch-{ordinal}' for ordinal in range(len(sandboxes))]
+    values = [f'{home_content}:{ordinal}' for ordinal in range(len(sandboxes))]
+    for sandbox, path, value in zip(sandboxes, paths, values, strict=True):
+        absolute = home + '/' + path
+        require(not sandbox.files.exists(absolute, request_timeout=TIMEOUT), 'branch probe exists before its write')
+        sandbox.files.write(absolute, value, request_timeout=TIMEOUT)
+        require(run_command(sandbox, f'cat -- {path}') == value, 'SDK command could not read its own SDK file write')
+        run_command(sandbox, f'printf %s {shlex.quote(value + ":command")} > {path}')
+        require(sandbox.files.read(absolute, request_timeout=TIMEOUT) == value + ':command',
+                'SDK Files could not read its own command write')
+    witnesses = []
+    for ordinal, sandbox in enumerate(sandboxes):
+        missing = [other for other in range(len(paths)) if other != ordinal
+                   and not sandbox.files.exists(home + '/' + paths[other], request_timeout=TIMEOUT)]
+        require(len(missing) == len(paths) - 1, 'ordinary SDK write appeared in a sibling root')
+        content = sandbox.files.read(home + '/' + paths[ordinal], request_timeout=TIMEOUT)
+        require(content == values[ordinal] + ':command', 'an isolated SDK file changed after peer writes')
+        witnesses.append(dict(ordinal=ordinal, path=home + '/' + paths[ordinal],
+                              final_sha256=hashlib.sha256(content.encode()).hexdigest(),
+                              peer_ordinals_absent=missing))
+    return witnesses
+
+
 def uses_sdk_defaults(template_revision):
     return template_revision in {f'{WHOLE_ROOT_TEMPLATE_ID}-{revision}' for revision in WHOLE_ROOT_DEFAULTS_REVISIONS}
 
@@ -235,7 +275,7 @@ def prepare_b(sandbox, plan, workload, initial_checks, *, require_defaults=False
     if defaults is not None:
         result['sdk_defaults'] = defaults
     if home_content is not None:
-        require(defaults is not None and re.fullmatch(r'(v6|v7|gate-c)-[a-f0-9]{32}', home_content),
+        require(defaults is not None and re.fullmatch(r'(v6|v7|fork4|gate-c)-[a-f0-9]{32}', home_content),
                 'matrix home witness requires a distinct ordinary-user payload')
         path = WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/' + HOME_MARKER
         require(not sandbox.files.exists(path, request_timeout=TIMEOUT), 'home witness already exists')
@@ -278,7 +318,7 @@ def restored_b(sandbox, plan, workload, before_save, *, require_defaults=False):
 
 
 def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrier, whole_root_scope,
-                         count=2, home_content=None):
+                         count=2, home_content=None, normal_fork4=False):
     """Run once after product Ready and native evidence on the exact carrier."""
     require(whole_root_scope==WHOLE_ROOT_SCOPE
             and bundle['adoption']['plan']['scope']==whole_root_scope,
@@ -296,10 +336,17 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
     require(len(set(ids))==count, 'duplicate public branch')
     sandboxes = tuple(connect(client, ident) for ident in ids)
     first, *siblings = sandboxes
+    require(not normal_fork4 or home_content is not None, 'ordinary four-route scenario requires the saved home witness')
+    if normal_fork4:
+        # Material is imported and all branches are Ready, before any SDK progress or write.
+        for ordinal, sandbox in enumerate(sandboxes):
+            write_once(output/f'branch-{ordinal}-root-space.json', guest_space(sandbox, 'ready-before-sdk-writes'))
     for ordinal, sandbox in enumerate(sandboxes):
         witness = restored_b(sandbox, plan, workload, bundle['source']['sdk'],
                              require_defaults=(home_content is not None or
                                                uses_sdk_defaults(bundle['adoption']['plan']['template_revision'])))
+        if normal_fork4:
+            require(witness['sdk_defaults']['uid'] == 1000, 'stock SDK did not use the sealed Ubuntu uid')
         if home_content is not None:
             witness['home_path'] = home_view(sandbox, home_content)
             witness['home_content'] = home_content
@@ -326,12 +373,15 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
                     'ordinary-user rename leaked across sibling homes')
             readback['home_content'] = home_content
         readbacks.append(readback)
+    sdk_writes = separate_sdk_writes(sandboxes, home_content) if normal_fork4 and count == 4 else None
     saved = bundle['save']['result']['outcome']['completion']['checkpoint']
     require(client.read_json('GET', PREFIX+'/checkpoints/'+path_id(saved['checkpoint']),
                              key=client.owner_key)==saved, 'branch mutation changed the public B')
     verify_files(bundle, Path(bundle['adoption']['protected_path']), original=True)
     evidence = dict(operation=view['operation'], branches=ids,
                     saved_manifest_sha256=bundle['adoption']['manifest_sha256'])
+    if sdk_writes is not None:
+        evidence['sdk_writes'] = sdk_writes
     if count == 2:
         evidence['sibling'] = readbacks[0]
     else:

@@ -16,7 +16,8 @@ from _center_host_services import identities
 from _complete_runtime import complete_runtime
 from _gate_a_save_config import WHOLE_ROOT_SCOPE, checkpoint_geometry, validate_gate_selection, value_or_error as need
 from _hot_fanout_config import (
-    WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_TEMPLATE_ID,
+    WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
+    WHOLE_ROOT_NORMAL_FORK4_REVISION, WHOLE_ROOT_TEMPLATE_ID,
     descriptor_digest,
 )
 from _gate_a_guest_assets import WORKLOAD, verify_assets
@@ -64,7 +65,7 @@ def retained_artifact_length(artifact):
         return info.st_size
 
 
-def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False, branch_restore=False):
+def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, *, cold_fork=False, gate_b=False, live_restore=False, planning_backing=None, matrix_peer=None, fork_fault=False, gate_c=False, branch_restore=False, normal_fork4=False):
     validate_gate_selection(gate_b=gate_b, cold_fork=cold_fork, live_restore=live_restore,
                             revision=donor['binding']['revision'], gate_c=gate_c, branch_restore=branch_restore)
     if fork_fault:
@@ -95,17 +96,19 @@ def render(seed, donor, directory, binary_paths, redis, role_ids, host_reserve, 
          and all(type(value) is int and value > 0 for value in request.values()),
          'fresh original settings seed and explicit request deadlines required')
     bindings = [binding]
+    need(not normal_fork4 or matrix_peer is not None, 'ordinary Fork(4) requires a separately approved peer')
     if matrix_peer is not None:
+        matrix_revisions = ((WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_NORMAL_FORK4_REVISION)
+                            if normal_fork4 else (WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_B_ONLY_V7_REVISION))
         need(gate_b and cold_fork and not live_restore
-             and binding['revision'] == WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION
+             and (binding['revision'], matrix_peer['revision']) == matrix_revisions
              and matrix_peer['template_id'] == WHOLE_ROOT_TEMPLATE_ID
-             and matrix_peer['revision'] == WHOLE_ROOT_B_ONLY_V7_REVISION
              and matrix_peer['owner'] == 1 and matrix_peer['resources'] == shape
              and matrix_peer['kernel']['sha256'] == kernel['sha256']
              and matrix_peer['rootfs']['sha256'] != disk['sha256']
              and matrix_peer['rootfs']['size_bytes'] == disk['size_bytes']
              and all(matrix_peer[kind]['path'] != binding[kind]['path'] for kind in ('kernel', 'rootfs')),
-             'matrix capacity requires its independently reviewed v7 projection beside the original v6')
+             'matrix capacity requires its independently reviewed and distinct original and peer descriptors')
         descriptor_digest(matrix_peer)
         bindings.append(matrix_peer)
     asset_bytes = 0

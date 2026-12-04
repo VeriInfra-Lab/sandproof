@@ -48,7 +48,7 @@ class GateARuntime(UnloadRuntime):
         gate_c = bool(getattr(args, 'gate_c', None))
         branch_restore = getattr(args, 'gate_b_branch_restore', False)
         if matrix is not None:
-            from _retained_fork_acceptance import REVISIONS
+            from _retained_fork_acceptance import matrix_revisions
         native, catalog = self.inputs['native'], self.inputs['catalog']
         self.scope_profile = original_json(private_path(args.save_profile), 65536,
                                            expected_sha256=args.save_profile_sha256)
@@ -80,7 +80,7 @@ class GateARuntime(UnloadRuntime):
         shape = receipt['binding']['resources']
         if matrix is not None:
             need(callable(matrix) and args.gate_b and args.cold_fork and not args.gate_b_live_restore
-                 and [f"{row['template_id']}-{row['revision']}" for row in catalog['templates']] == list(REVISIONS)
+                 and [f"{row['template_id']}-{row['revision']}" for row in catalog['templates']] == list(matrix_revisions(args.whole_root_matrix_normal_fork4))
                  and catalog['templates'][0] == receipt['binding']
                  and native['templates']['templates'] == [receipt['binding']]
                  and (args.whole_root_matrix_positive_only or
@@ -457,6 +457,8 @@ def save_parent(runtime, client, parameters, output, deadline, report, *, sequen
     # Exercise idempotency only after the original accepted Save was verified.
     need(routes.submit(request) == report['acceptance'] and routes.wait(request) == view,
          'original exact Save replay differs')
+    if getattr(runtime.args, 'whole_root_matrix_normal_fork4', False):
+        write_once(output/'original-save-replay.json', dict(request=request, acceptance=report['acceptance'], result=view))
     return SimpleNamespace(client=client, routes=routes, store=store, bundle=bundle, workload=workload,
                            source_sdk=source_sdk, b=b, root_b=None if runtime.whole_root_packages is None else root_b,
                            checkpoint=checkpoint, expected=expected, adopted=adopted,
@@ -479,7 +481,8 @@ def exercise(runtime, deadline, report):
         center, host = runtime.services.checkpoint_matrix_next
         report.update(kind='production-whole-root-version-matrix', scope=WHOLE_ROOT_SCOPE)
         return run_combined(runtime, runtime.root, deadline, report, upgraded_center=center, upgraded_host=host,
-                            fault_directory=runtime.args.whole_root_matrix_fault_directory)
+                            fault_directory=runtime.args.whole_root_matrix_fault_directory,
+                            normal_fork4=runtime.args.whole_root_matrix_normal_fork4)
     fault_directory = getattr(runtime.args, "whole_root_fork_fault_directory", None)
     if fault_directory is not None:
         from training_checkpoint_fork_fault import exercise_whole_root_fault
@@ -576,7 +579,8 @@ def exercise(runtime, deadline, report):
     report['complete'] = True
 
 
-def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_only=False):
+def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_only=False,
+         matrix_normal_fork4=False):
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
     for name in ('save-profile', 'hot-receipt'):
@@ -606,6 +610,9 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
             parser.error('protected matrix role preparation is required')
     elif matrix_positive_only == (matrix_fault_directory is not None):
         parser.error('select separately approved matrix-positive or the real fault supervisor')
+    if matrix_normal_fork4 and (matrix_configure is None or not matrix_positive_only):
+        parser.error('ordinary Fork(4) requires its approved positive matrix configuration')
+    args.whole_root_matrix_normal_fork4 = matrix_normal_fork4
     args.whole_root_matrix_positive_only = matrix_positive_only
     args.whole_root_matrix_configure = matrix_configure
     args.whole_root_matrix_fault_directory = matrix_fault_directory
