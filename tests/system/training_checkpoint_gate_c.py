@@ -233,6 +233,8 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     fork, members = (None, {}) if mode == 'idle' or victim is not None else fork_members(saved, packages)
     before = deepcopy(runtime.runs[client.session])
     require(original_process(before['source']), 'original source VMM was not live before Unload')
+    sdk_renewal = (None if client.current_acceptance == client.create_acceptance
+                   else deepcopy(client.current_acceptance))
     unload = client.unload(client.query(), concurrent_duplicate=True)
     unloaded = client.wait_unloaded()
     physical = runtime.unload_evidence(client.session, deadline, unload['key'])
@@ -251,7 +253,7 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     for branch in revoked:
         require(members[branch]['sdk'].kill() is True, 'suspended member Close did not commit')
     retired = None if victim is None else retire_while_unloaded(runtime, saved, victim, mode, unloaded)
-    restart = runtime.restart_managers(deadline, original_unload=(unload, unloaded))
+    restart = runtime.restart_managers(deadline, original_unload=(unload, unloaded), sdk_renewal=sdk_renewal)
     require(client.query() == unloaded and client.read_json(
             'POST', client.path() + '/unload', key=client.owner_key, body=client.unload_request, status=202) == unload,
             'rolling manager restart changed original Unload')
