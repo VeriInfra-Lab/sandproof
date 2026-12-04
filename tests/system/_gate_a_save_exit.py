@@ -10,6 +10,7 @@ import time
 
 from _training_checkpoint_routes import original_running
 from lifecycle_unload_runtime import open_original_candidate_pidfd, original_json, original_process, pidfd_exited, remaining
+from tools.runtime_create_recovery import LIFECYCLE_PROTOCOL_VERSION
 from training_checkpoint_acceptance import require
 
 
@@ -66,7 +67,7 @@ def terminal_disposition(rows):
                 evidence=digest(("save-source-exit-closure-v1", receipt)))
 
 
-def original_save_parent(record, request, key, original_operation):
+def original_save_parent(record, request, key, original_acceptance):
     plan, progress = record["plan"], record["progress"]
     require(plan["operation"] == key and plan["request"] == request,
             "original Redis Save plan changed")
@@ -77,12 +78,13 @@ def original_save_parent(record, request, key, original_operation):
     execution = request["action"]["expected"]["execution"]
     require(set(parent) == {"protocol_version", "center", "node", "session", "operation",
                             "accepted_version", "incarnation"}
-            and parent["protocol_version"] == request["protocol_version"]
-            and parent["operation"] == original_operation
-            and parent["session"] == execution["session"]
+            and type(parent["protocol_version"]) is int
+            and parent["protocol_version"] == LIFECYCLE_PROTOCOL_VERSION
+            and parent["operation"] == original_acceptance["key"]
+            and parent["session"] == original_acceptance["session"] == execution["session"]
             and execution["target"] == dict(kind="original", session=parent["session"])
             and parent["incarnation"] == execution["incarnation"]
-            and parent["accepted_version"] == plan["lifecycle_version"]
+            and parent["accepted_version"] == original_acceptance["accepted_version"] == plan["lifecycle_version"]
             == request["action"]["expected"]["version"]
             and parent["node"] == plan["host"],
             "original Redis Save retained a different lifecycle identity")
@@ -91,7 +93,7 @@ def original_save_parent(record, request, key, original_operation):
 
 def observe_host_only(client, routes, store, request, key, deadline):
     claimed = None
-    original_operation = client.current_acceptance["key"]
+    original_acceptance = client.current_acceptance
     while True:
         view = client.read_json("GET", routes.query_path(request), key=client.owner_key)
         require(view["operation"] == key, "pre-exit query changed original Save identity")
@@ -104,7 +106,7 @@ def observe_host_only(client, routes, store, request, key, deadline):
         require(durable in ("queued", "claimed", "save_cleaning_up"),
                 "unknown original Redis Save progress before exit")
         if durable != "queued":
-            parent = original_save_parent(record, request, key, original_operation)
+            parent = original_save_parent(record, request, key, original_acceptance)
             require(claimed is None or claimed["exit_anchor"]["parent"] == parent,
                     "host cleanup changed the originally claimed Save parent")
             if durable == "claimed":
@@ -119,7 +121,7 @@ def destroy_after_host_cleanup(runtime, saved, root, request, key, pending, mani
     source, slot = (saved.physical[name] for name in ("source", "context"))
     view, record, claimed = pending
     before = store.host(lambda conn: exit_rows(conn, key, request, source, slot, released=False))
-    parent = original_save_parent(record, request, key, client.current_acceptance["key"])
+    parent = original_save_parent(record, request, key, client.current_acceptance)
     cleanup = before["cleanup"]
     require(before["manifest_sha256"] == manifest_pin
             and parent == before["dispatch"]["parent"]

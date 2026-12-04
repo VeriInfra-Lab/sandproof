@@ -50,16 +50,16 @@ class SaveExitTests(unittest.TestCase):
 
     def test_public_or_redis_terminal_before_exit_is_rejected(self):
         client, routes, store = Mock(), Mock(), Mock()
-        key = dict(deployment="d", owner="1", window=1, sequence=4)
-        original = dict(key, window=2, sequence=1)
-        node = dict(deployment_id="d", node_id="host")
+        key = dict(deployment="d", owner="1", window=1, sequence=3)
+        original = dict(key, window=2, sequence=2)
+        node = dict(deployment_id="d", node_id="host", node_generation=1)
         execution = dict(session="original", incarnation=7, generation=1,
                          target=dict(kind="original", session="original"))
         request = dict(protocol_version=1, action=dict(kind="checkpoint",
                        expected=dict(execution=execution, version=2)))
-        parent = dict(protocol_version=1, center=dict(center_id="center"), node=node,
+        parent = dict(protocol_version=4, center=dict(deployment="d", center="center"), node=node,
                       session="original", operation=original, accepted_version=2, incarnation=7)
-        client.current_acceptance = dict(key=original)
+        client.current_acceptance = dict(key=original, session="original", accepted_version=2)
         view = dict(operation=key, outcome=dict(state="cleaning_up"))
         row = dict(plan=dict(operation=key, request=request, lifecycle_version=2, host=node),
                    progress=dict(state="save_cleaning_up", evidence=[1] * 32,
@@ -73,9 +73,19 @@ class SaveExitTests(unittest.TestCase):
 
         client.read_json.side_effect = store.matching.side_effect = None
         client.read_json.return_value = view
-        for invalid in (dict(state="claimed"), dict(state="save_cleaning_up", exit_anchor=dict(
-                        parent=dict(parent, operation=dict(original, sequence=2)))),
-                        dict(state="save_cleaning_up", exit_anchor=dict(parent=parent, destroy=None))):
+        wrong_parents = (
+            dict(parent, protocol_version=1),
+            dict(parent, operation=dict(original, window=1, sequence=1)),
+            dict(parent, incarnation=8),
+            dict(parent, node=dict(node, node_generation=2)),
+            dict(parent, accepted_version=3),
+        )
+        invalid_anchors = [dict(parent=value) for value in wrong_parents]
+        invalid_anchors.append(dict(parent=parent, destroy=None))
+        invalid_progress = [dict(state="claimed")]
+        invalid_progress.extend(dict(state="save_cleaning_up", exit_anchor=anchor)
+                                for anchor in invalid_anchors)
+        for invalid in invalid_progress:
             with self.subTest(invalid=invalid):
                 store.matching.return_value = [dict(row, progress=invalid)]
                 with self.assertRaisesRegex(ValueError, "original Redis Save"):
