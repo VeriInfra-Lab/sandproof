@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -26,11 +27,22 @@ from training_checkpoint_gate_b import (
     verify_reopened_restore_fence,
 )
 from training_checkpoint_whole_root import (
-    WHOLE_ROOT_SCOPE, check_initial_root, install, read_package_assets, restored_b, run_restore_slice,
+    WHOLE_ROOT_SCOPE, check_initial_root, connect_error_facts, install, read_package_assets, restored_b, run_restore_slice,
 )
 
 
 class GateBTests(unittest.TestCase):
+    def test_connect_error_facts_only_preserve_standard_status_and_public_message(self):
+        error = RuntimeError('409: Conflict')
+        error.status_code = HTTPStatus.CONFLICT
+        self.assertEqual(connect_error_facts(error), dict(http_status=409, public_message='Conflict'))
+        error.args = ('409: Conflict with private-cookie',)
+        self.assertEqual(connect_error_facts(error), dict(http_status=409))
+        for status in (True, 200, 399, 499, 600, '409', None):
+            error.status_code = status
+            with self.subTest(status=status):
+                self.assertEqual(connect_error_facts(error), {})
+
     def test_restore_ready_records_sdk_before_settlement(self):
         key = dict(window=1, sequence=3)
         old = dict(session='sandbox-1', target={'kind': 'session'}, incarnation=1, generation=1)
@@ -44,7 +56,7 @@ class GateBTests(unittest.TestCase):
                                     protected_path='/protected/b'),
                       whole_root_material=dict(writer_runtime=[1]*32), source=dict(sdk={}))
         witness = dict(before={'counter': 12}, after={'counter': 13})
-        for blocked in ('target', 'qualification', 'route', 'reader', 'source', None):
+        for blocked in ('target', 'qualification', 'route', 'connect', 'connect-receipt', 'reader', 'source', None):
             with self.subTest(blocked=blocked), TemporaryDirectory() as tmp, ExitStack() as stack:
                 output = Path(tmp).resolve()
                 client = Mock(spec=PublicUnloadScenario, owner_key='owner',
@@ -93,21 +105,47 @@ class GateBTests(unittest.TestCase):
                 if blocked == 'route':
                     mocked['prove_restore_route'].side_effect = TimeoutError('route')
                 mocked['connect'].return_value = replacement
+                original_error = RuntimeError('409: private-cookie')
+                original_error.status_code = 409
+                if blocked in ('connect', 'connect-receipt'):
+                    mocked['connect'].side_effect = original_error
+                if blocked == 'connect-receipt':
+                    stack.enter_context(patch('training_checkpoint_whole_root.write_once',
+                                              side_effect=OSError('receipt filesystem unavailable')))
                 mocked['original_running'].return_value = {'phase': 'running'}
                 mocked['restored_b'].return_value = witness
                 error = {
                     'target': (ValueError, 'different target'),
                     'qualification': (ValueError, 'sealed whole-root self-reader'),
                     'route': (TimeoutError, 'route'),
+                    'connect': (RuntimeError, '409'),
+                    'connect-receipt': (RuntimeError, '409'),
                     'reader': (TimeoutError, 'reader'),
                     'source': (TimeoutError, 'source'),
                 }.get(blocked)
+                failure_report = {}
                 with ExitStack() as outcome:
                     if error:
-                        outcome.enter_context(self.assertRaisesRegex(*error))
+                        caught = outcome.enter_context(self.assertRaisesRegex(*error))
                     run_restore_slice(client,None,routes,store,bundle,None,None,None,expected,
-                                      {'source': {}},output,whole_root_scope=WHOLE_ROOT_SCOPE)
+                                      {'source': {}},output,whole_root_scope=WHOLE_ROOT_SCOPE,
+                                      failure_report=failure_report)
 
+                receipt = output/'whole-root-restore-connect-failure.json'
+                if blocked in ('connect', 'connect-receipt'):
+                    self.assertIs(caught.exception, original_error)
+                    facts = failure_report['sdk_connect_failure']
+                    self.assertEqual(facts['connect'], {'http_status': 409})
+                    self.assertEqual(facts['operation'], key)
+                    self.assertEqual(facts['execution'], new)
+                    if blocked == 'connect':
+                        self.assertEqual(json.loads(receipt.read_text()), facts)
+                    else:
+                        self.assertFalse(receipt.exists())
+                    client.sdk.assert_not_called()
+                else:
+                    self.assertFalse(receipt.exists())
+                    self.assertEqual(failure_report, {})
                 mocked['submit'].assert_called_once()
                 self.assertEqual(mocked['replay'].call_count, int(blocked is None))
                 self.assertEqual((output/'whole-root-restore-source-settled.json').exists(), blocked is None)
@@ -119,8 +157,12 @@ class GateBTests(unittest.TestCase):
                     mocked['restored_b'].assert_not_called()
                 else:
                     mocked['connect'].assert_called_once_with(client, 'sandbox-1')
-                    client.assert_previous_tokens_closed.assert_called_once()
-                    mocked['restored_b'].assert_called_once()
+                    if blocked in ('connect', 'connect-receipt'):
+                        client.assert_previous_tokens_closed.assert_not_called()
+                        mocked['restored_b'].assert_not_called()
+                    else:
+                        client.assert_previous_tokens_closed.assert_called_once()
+                        mocked['restored_b'].assert_called_once()
                 self.assertEqual(store.read_work.call_count, int(blocked != 'target'))
                 if blocked in ('source', None):
                     store.finish_source.assert_called_once_with(key, old)

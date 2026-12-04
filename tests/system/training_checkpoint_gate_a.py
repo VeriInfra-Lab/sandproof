@@ -582,7 +582,7 @@ def exercise(runtime, deadline, report):
             write_once(output/'whole-root-c.json', c)
             run_restore_slice(client, source_sdk, routes, store, bundle, runtime.whole_root_packages,
                               workload, c, expected, physical, output, whole_root_scope=WHOLE_ROOT_SCOPE,
-                              fault_directory=runtime.args.gate_b_prepare_failure_directory)
+                              fault_directory=runtime.args.gate_b_prepare_failure_directory, failure_report=report)
             report['session_restore'] = dict(complete=True, scope=WHOLE_ROOT_SCOPE,
                 evidence='gate-b-live-restore/whole-root-restore-result.json')
         report['same_vmm_after_restore'] = runtime.confirm_running(client.session, physical, deadline)

@@ -1,6 +1,7 @@
 """Whole-root workload and cold Fork verification for the checkpoint product trial."""
 import argparse
 import hashlib
+from http import HTTPStatus
 import importlib.metadata
 import json
 from pathlib import Path
@@ -92,6 +93,21 @@ def connect(client, ident):
     sandbox = Sandbox.connect(ident, **options(client.owner_key, client.base_url, client.base_url))
     require(sandbox.sandbox_id == ident, 'SDK connected a different execution')
     return sandbox
+
+
+def connect_error_facts(error):
+    """Keep only approved HTTP error facts from the stock SDK exception."""
+    value = getattr(error, 'status_code', None)
+    if not (type(value) is int or isinstance(value, HTTPStatus)) or not 400 <= value <= 599:
+        return {}
+    try:
+        status = HTTPStatus(value)
+    except ValueError:
+        return {}
+    facts = dict(http_status=status.value)
+    if error.args == (f'{status.value}: {status.phrase}',):
+        facts['public_message'] = status.phrase
+    return facts
 
 
 def install(sandbox, plan, target):
@@ -424,7 +440,7 @@ def close_cold_branches(client, workload, view, sandboxes, output):
 
 
 def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, expected, physical, output,
-                      *, whole_root_scope, fault_directory=None):
+                      *, whole_root_scope, fault_directory=None, failure_report=None):
     """Use one real Restore from C, optionally with the existing physical Prepare barrier."""
     output = private_path(output, directory=True)
     saved = bundle['save']['result']['outcome']['completion']['checkpoint']
@@ -463,7 +479,18 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
         report['protected_route'] = prove_restore_route(store,key,request,view,manifest,
                                                         host['evidence'][0],physical['source'])
         original_token = client.data_token
-        replacement = connect(client,new['session'])
+        try:
+            replacement = connect(client,new['session'])
+        except Exception as error:
+            receipt = dict(operation=key, execution=new, observed_at_ns=time.time_ns(),
+                           connect=connect_error_facts(error))
+            if failure_report is not None:
+                failure_report['sdk_connect_failure'] = receipt
+            try:
+                write_once(output/'whole-root-restore-connect-failure.json', receipt)
+            except (OSError, ValueError):
+                pass  # Preserve the original exception and the outer report facts.
+            raise
         require(replacement._envd_access_token!=original_token,'Restore reused the original credential')
         client.sdk()
         require(client.data_token==replacement._envd_access_token,'replacement credential changed during readback')

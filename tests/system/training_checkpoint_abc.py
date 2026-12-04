@@ -196,7 +196,7 @@ def run_abc(runtime, deadline, report):
     home_view(c.source_sdk, c.bundle['source']['home_content'])
     run_restore_slice(client, c.source_sdk, b.routes, b.store, b.bundle, runtime.whole_root_packages,
                       b.workload, live_c, c.expected, c.physical, directories['restore-b'],
-                      whole_root_scope=WHOLE_ROOT_SCOPE)
+                      whole_root_scope=WHOLE_ROOT_SCOPE, failure_report=report)
     caller = connect(client, client.session)
     content = b.bundle['source']['home_content']
     write_once(directories['restore-b']/'restored-home.json', dict(path=home_view(caller, content), content=content))
