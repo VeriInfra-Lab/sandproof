@@ -254,6 +254,7 @@ impl NodeHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         original: &sandproof_controller_service::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
     ) -> Result<
         sandproof_controller_service::capture::FullCaptureWorkRequest,
         Box<dyn std::error::Error>,
@@ -267,6 +268,7 @@ impl NodeHost {
                 .ok_or("protected Full profile not assembled")?,
             pause,
             original,
+            Some(has_frozen_roster),
         )
     }
 
@@ -523,9 +525,10 @@ impl WorkExecution for NodeHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
     ) -> Result<sandproof_controller_service::capture::FullCaptureWorkRequest, ApplicationError>
     {
-        self.prepare_full_capture(pause, source)
+        self.prepare_full_capture(pause, source, has_frozen_roster)
             .map_err(|_| ApplicationError::Busy)
     }
 

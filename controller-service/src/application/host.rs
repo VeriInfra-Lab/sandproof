@@ -80,12 +80,14 @@ pub trait WorkExecution: WorkEvidence {
     }
 
     /// Propose protected local capture parameters; this performs no Pause/Full.
+    /// The caller identifies whether the original Unload has a durable roster.
     /// # Errors
     /// Missing configuration or physical envelope refuses capture admission.
     fn propose_lifecycle_full(
         &self,
         _pause: &crate::capture::PauseWorkRequest,
         _source: &crate::capture::SourceObservationRequirement,
+        _has_frozen_roster: bool,
     ) -> Result<crate::capture::FullCaptureWorkRequest, ApplicationError> {
         Err(ApplicationError::Busy)
     }

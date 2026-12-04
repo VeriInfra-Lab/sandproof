@@ -11,14 +11,9 @@ impl LinuxWorker {
         allowed_cpus: &[u32],
     ) -> NodeResult<RawSourceObservation> {
         let context = self.original_source_context(&requirement.resource)?;
-        if let Some(primary) = self.config.hot_fanout_template.as_ref() {
+        if self.config.hot_fanout_template.is_some() {
             let secret = self.secret(context.binding.sandbox, context.binding.generation)?;
-            super::credentials::check_persistent_unload_parent(
-                primary,
-                &self.config.retained_hot_fanout_templates,
-                secret.hot_fanout.as_ref(),
-                secret.template.as_ref(),
-            )?;
+            self.persistent_unload_parent(&secret)?;
         }
         let expected = crate::source_observation::expected_source(requirement)?;
         let limits = crate::source_observation::runtime_limits(&requirement.limits)?;

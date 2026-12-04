@@ -191,13 +191,13 @@ fn approved_deployment_template<'a>(
 // rebind protocol. The launch pin must still be the deployed approval for the
 // same descriptor. This check alone supplies no freeze or capture authority.
 pub(super) fn check_persistent_unload_parent(
-    primary: &HotFanoutTemplate,
+    primary: Option<&HotFanoutTemplate>,
     retained: &[HotFanoutTemplate],
     accepted: Option<&HotFanoutTemplate>,
     template: Option<&TemplateBinding>,
-) -> NodeResult<()> {
+) -> NodeResult<bool> {
     let Some(accepted) = accepted else {
-        return Ok(());
+        return Ok(false);
     };
     if !template.is_some_and(|template| {
         template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE
@@ -205,10 +205,10 @@ pub(super) fn check_persistent_unload_parent(
     }) {
         return Err("persistent unload is not enabled for hot fan-out parents".into());
     }
-    if approved_deployment_template(Some(primary), retained, template)? != Some(accepted) {
+    if approved_deployment_template(primary, retained, template)? != Some(accepted) {
         return Err("original Gate C persistent-unload approval changed".into());
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn workcheckpoint_boot(
@@ -290,6 +290,15 @@ pub(super) fn workcheckpoint_boot(
 }
 
 impl LinuxWorker {
+    pub(super) fn persistent_unload_parent(&self, secret: &GuestSecret) -> NodeResult<bool> {
+        check_persistent_unload_parent(
+            self.config.hot_fanout_template.as_ref(),
+            &self.config.retained_hot_fanout_templates,
+            secret.hot_fanout.as_ref(),
+            secret.template.as_ref(),
+        )
+    }
+
     /// Revalidate the accepted generation against the current protected
     /// `workcheckpoint` approval before deriving snapshot compatibility.
     pub(super) fn require_checkpoint_snapshot_pin(&self, secret: &GuestSecret) -> NodeResult<bool> {
@@ -883,10 +892,15 @@ mod hot_fanout_tests {
             checkpoint_scope: Some("training-whole-root-v1".try_into().unwrap()),
         };
         let gate_c_pin = pin_for(&gate_c);
-        assert!(check_persistent_unload_parent(&gate_c_pin, &[], None, None).is_ok());
+        assert!(!check_persistent_unload_parent(Some(&gate_c_pin), &[], None, None).unwrap());
         assert!(
-            check_persistent_unload_parent(&gate_c_pin, &[], Some(&gate_c_pin), Some(&gate_c))
-                .is_ok()
+            check_persistent_unload_parent(
+                Some(&gate_c_pin),
+                &[],
+                Some(&gate_c_pin),
+                Some(&gate_c)
+            )
+            .unwrap()
         );
 
         let mut b_only = gate_c.clone();
@@ -896,27 +910,41 @@ mod hot_fanout_tests {
         assert!(approved_hot_template(Some(&b_pin), Some(&b_only)).is_ok());
         assert!(
             check_persistent_unload_parent(
-                &b_pin,
+                Some(&b_pin),
                 std::slice::from_ref(&gate_c_pin),
                 Some(&gate_c_pin),
                 Some(&gate_c),
             )
-            .is_ok()
+            .unwrap()
         );
-        assert!(check_persistent_unload_parent(&b_pin, &[], Some(&b_pin), Some(&b_only)).is_err());
         assert!(
-            check_persistent_unload_parent(&b_pin, &[], Some(&gate_c_pin), Some(&gate_c)).is_err()
+            check_persistent_unload_parent(Some(&b_pin), &[], Some(&b_pin), Some(&b_only)).is_err()
+        );
+        assert!(
+            check_persistent_unload_parent(Some(&b_pin), &[], Some(&gate_c_pin), Some(&gate_c))
+                .is_err()
         );
 
+        assert!(
+            check_persistent_unload_parent(None, &[], Some(&gate_c_pin), Some(&gate_c)).is_err()
+        );
         let changed_pin = HotFanoutTemplate {
             checkpoint_id: "another-start".into(),
             ..gate_c_pin.clone()
         };
         assert!(
-            check_persistent_unload_parent(&changed_pin, &[], Some(&gate_c_pin), Some(&gate_c))
+            check_persistent_unload_parent(
+                Some(&changed_pin),
+                &[],
+                Some(&gate_c_pin),
+                Some(&gate_c)
+            )
+            .is_err()
+        );
+        assert!(
+            check_persistent_unload_parent(Some(&gate_c_pin), &[], Some(&gate_c_pin), None)
                 .is_err()
         );
-        assert!(check_persistent_unload_parent(&gate_c_pin, &[], Some(&gate_c_pin), None).is_err());
     }
 
     #[test]

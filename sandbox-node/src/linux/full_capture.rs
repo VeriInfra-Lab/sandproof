@@ -81,6 +81,7 @@ struct ExpectedColdWork {
     runtime: Runtime,
     runtime_config: sandbox_runtime::RuntimeConfig,
     template: TemplateBinding,
+    protected_parent: bool,
     request: FullCaptureWorkRequest,
 }
 
@@ -181,6 +182,7 @@ impl LinuxWorker {
         profile.require_original_source(original)?;
         let context = self.original_source_context(&pause.source_resource)?;
         let secret = self.secret(context.binding.sandbox, context.binding.generation)?;
+        let protected_parent = self.persistent_unload_parent(&secret)?;
         let template = secret
             .template
             .as_ref()
@@ -227,6 +229,7 @@ impl LinuxWorker {
             runtime,
             runtime_config,
             template: template.clone(),
+            protected_parent,
             request,
         })
     }
@@ -237,8 +240,13 @@ impl LinuxWorker {
         profile: &ProtectedCaptureProfile,
         pause: &PauseWorkRequest,
         original: &SourceObservationRequirement,
+        proposed_roster: Option<bool>,
     ) -> NodeResult<FullCaptureWorkRequest> {
         let expected = self.expected_cold_work(provider, profile, pause, original)?;
+        // Workers use the original Full already admitted beside its freeze receipt.
+        if proposed_roster.is_some_and(|present| present != expected.protected_parent) {
+            return Err("Full proposal and protected original roster differ".into());
+        }
         let raw = crate::source_observation::observe(self, Some(provider), original)?;
         check_measured_source(&expected.template, &raw, &expected.request.compatibility)?;
         let current = self.secret(
@@ -247,6 +255,7 @@ impl LinuxWorker {
         )?;
         if self.original_source_context(&pause.source_resource)? != expected.context
             || current.template.as_ref() != Some(&expected.template)
+            || self.persistent_unload_parent(&current)? != expected.protected_parent
             || self.require_checkpoint_snapshot_pin(&current)?
                 != expected.runtime_config.workcheckpoint_legacy_mmio
         {
@@ -296,7 +305,8 @@ impl LinuxWorker {
         let context = self.require_full_action(action, request)?;
         let slot = self.runtime_host_slot(context.position, context.binding.vm)?;
         let gate = slot.helper_gate.try_acquire(Some(&slot))?;
-        let actual = self.prepare_full_capture(provider, profile, &request.pause, original)?;
+        let actual =
+            self.prepare_full_capture(provider, profile, &request.pause, original, None)?;
         require_expected_request(request, &actual)?;
         let expected = self.expected_cold_work(provider, profile, &request.pause, original)?;
         if expected.context != context
@@ -431,6 +441,7 @@ impl LinuxWorker {
             profile,
             &prepared.job.full.pause,
             &prepared.job.source,
+            None,
         )?;
         require_expected_request(&prepared.job.full, &expected)?;
         let worker = prepared.worker_binding()?;
