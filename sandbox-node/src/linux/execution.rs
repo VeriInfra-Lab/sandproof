@@ -75,7 +75,7 @@ pub(super) fn activation_error(check: ActivationCheck, source: Box<dyn Error>) -
     })
 }
 
-fn guest_status_error(check: ActivationCheck, status: &str) -> Box<dyn Error> {
+pub(super) fn guest_status_error(check: ActivationCheck, status: &str) -> Box<dyn Error> {
     let guest_http_status = status
         .parse::<u16>()
         .ok()

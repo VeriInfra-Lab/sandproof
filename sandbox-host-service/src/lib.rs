@@ -83,6 +83,45 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
     }
 }
 impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
+    async fn observe_create_using(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+        selected: Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        let permit = status_admission::observe(&self.observations, &self.observation_waiters)
+            .await
+            .map_err(|_| {
+                create_observation_failure("AdmissionCapacity");
+                ReceiveError::Capacity
+            })?;
+        let app = Arc::clone(&self.application);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let view = match &selected {
+                Some(route) => app.observe_checkpoint_lifecycle_create(&intent, &context, route),
+                None => app.observe_lifecycle_create(&intent, &context),
+            }
+            .map_err(|error| match error {
+                JournalError::Conflict => {
+                    create_observation_failure("JournalConflict");
+                    ReceiveError::Conflict
+                }
+                JournalError::MaintenanceCapacity => {
+                    create_observation_failure("JournalCapacity");
+                    ReceiveError::Capacity
+                }
+                _ => {
+                    create_observation_failure("JournalUnavailable");
+                    ReceiveError::Unavailable
+                }
+            })?;
+            Ok(observation::project(view))
+        })
+        .await
+        .map_err(|_| ReceiveError::Unavailable)?
+    }
+
     /// Trusted assembly supplies the original fully configured application.
     #[must_use]
     pub fn new(application: Arc<ControllerApplication<H>>) -> Self {
@@ -377,35 +416,16 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
-        let permit = status_admission::observe(&self.observations, &self.observation_waiters)
+        self.observe_create_using(intent, context, None).await
+    }
+
+    async fn observe_checkpoint_create(
+        &self,
+        request: sandproof_internal::lifecycle::CheckpointCreateObservationRequest,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        self.observe_create_using(request.original, context, Some(request.selected))
             .await
-            .map_err(|_| {
-                create_observation_failure("AdmissionCapacity");
-                ReceiveError::Capacity
-            })?;
-        let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let view =
-                app.observe_lifecycle_create(&intent, &context)
-                    .map_err(|error| match error {
-                        JournalError::Conflict => {
-                            create_observation_failure("JournalConflict");
-                            ReceiveError::Conflict
-                        }
-                        JournalError::MaintenanceCapacity => {
-                            create_observation_failure("JournalCapacity");
-                            ReceiveError::Capacity
-                        }
-                        _ => {
-                            create_observation_failure("JournalUnavailable");
-                            ReceiveError::Unavailable
-                        }
-                    })?;
-            Ok(observation::project(view))
-        })
-        .await
-        .map_err(|_| ReceiveError::Unavailable)?
     }
     async fn observe_resume(
         &self,

@@ -13,6 +13,7 @@ path = "src/main.rs"
 # Compiles only the test harness; never exposes an unauthenticated server mode.
 sdk-contract-tests = ["sandproof-host-service/sdk-contract-tests"]
 fork-acceptance-fault = ["sandproof-node/fork-acceptance-fault"]
+repeat-restore-acceptance = ["sandproof-node/repeat-restore-acceptance"]
 
 [dependencies]
 sandproof-protocol = { path = "../sandbox-protocol" }

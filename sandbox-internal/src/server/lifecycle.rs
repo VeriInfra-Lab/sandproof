@@ -110,33 +110,19 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     if matches!(call, Call::Confirm | Call::Close) {
         return terminal_command(&body.to_bytes(), context, handler, call).await;
     }
-    let intent = match crate::lifecycle::decode_accepted_with(&body.to_bytes(), &context, |input| {
-        serde_json::from_slice::<AcceptedLifecycleIntent>(input)
-    }) {
+    let body = body.to_bytes();
+    if matches!(call, Call::CreateObservation) {
+        return create_observation(&body, context, handler).await;
+    }
+    let intent = match decode_intent(&body, &context) {
         Ok(intent) => intent,
-        Err(crate::lifecycle::AcceptedBodyError::InvalidJson) => {
-            return response(StatusCode::BAD_REQUEST, Bytes::new());
-        }
-        Err(crate::lifecycle::AcceptedBodyError::InvalidIntent) => {
-            return response(StatusCode::CONFLICT, Bytes::new());
-        }
+        Err(status) => return response(status, Bytes::new()),
     };
     if matches!(call, Call::ResumeObservation) {
         return resume_observation(intent, context, handler).await;
     }
     if matches!(call, Call::UnloadObservation) {
         return unload_observation(intent, context, handler).await;
-    }
-    if matches!(call, Call::CreateObservation) {
-        return match handler.observe_create(intent.clone(), context).await {
-            Ok(view) if view.matches_request(&intent) => {
-                json_response(&view, CREATE_OBSERVATION_BODY_BYTES)
-            }
-            Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
-            Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
-                response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
-            }
-        };
     }
     if matches!(call, Call::TerminalObservation) {
         return match handler.observe_terminal(intent.clone(), context).await {
@@ -152,6 +138,67 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
         Ok(recorded) => json_response(&recorded, REQUEST_BODY_BYTES),
         Err(RecordReplyError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Err(RecordReplyError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+fn decode_intent(
+    body: &[u8],
+    context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+) -> Result<AcceptedLifecycleIntent, StatusCode> {
+    use crate::lifecycle::AcceptedBodyError;
+    crate::lifecycle::decode_accepted_with(body, context, |input| {
+        serde_json::from_slice::<AcceptedLifecycleIntent>(input)
+    })
+    .map_err(|error| match error {
+        AcceptedBodyError::InvalidJson => StatusCode::BAD_REQUEST,
+        AcceptedBodyError::InvalidIntent => StatusCode::CONFLICT,
+    })
+}
+
+async fn create_observation(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &impl LifecycleReceiver,
+) -> Response<Full<Bytes>> {
+    if let Ok(request) =
+        serde_json::from_slice::<crate::lifecycle::CheckpointCreateObservationRequest>(body)
+    {
+        return checkpoint_create_observation(request, context, handler).await;
+    }
+    let intent = match decode_intent(body, &context) {
+        Ok(intent) => intent,
+        Err(status) => return response(status, Bytes::new()),
+    };
+    match handler.observe_create(intent.clone(), context).await {
+        Ok(view) if view.matches_request(&intent) => {
+            json_response(&view, CREATE_OBSERVATION_BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn checkpoint_create_observation(
+    request: crate::lifecycle::CheckpointCreateObservationRequest,
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &impl LifecycleReceiver,
+) -> Response<Full<Bytes>> {
+    if request.original.validate(&context).is_err() {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    let expected = request.original.clone();
+    let selected = request.selected.clone();
+    match handler.observe_checkpoint_create(request, context).await {
+        Ok(view) if view.matches_request(&expected) => json_response(
+            &crate::lifecycle::CheckpointCreateObservationReply { view, selected },
+            CREATE_OBSERVATION_BODY_BYTES,
+        ),
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
             response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
         }
     }

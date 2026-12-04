@@ -57,7 +57,7 @@ mod checkpoint_restore_control;
 mod checkpoint_sdk_data;
 pub use branching::{HostBranchControl, HostBranchPermit};
 #[cfg(unix)]
-pub use checkpoint_restore_control::CheckpointRestoreIngress;
+pub use checkpoint_restore_control::{CheckpointRestoreControlEvidence, CheckpointRestoreIngress};
 #[cfg(unix)]
 pub use checkpoint_sdk_data::RestoredDataPermit;
 mod data_access;
@@ -144,7 +144,7 @@ struct Inner<H: ControllerHost> {
     active_sandboxes: BTreeSet<core::SandboxId>,
     active_sessions: BTreeSet<String>,
     data_revocations: BTreeMap<u64, Vec<watch::Sender<bool>>>,
-    restored_data_revocations: BTreeMap<u64, Vec<watch::Sender<bool>>>,
+    restored_data_revocations: BTreeMap<u64, BTreeMap<u16, checkpoint_sdk_data::RestoredDataPins>>,
     data_drains: BTreeMap<u64, DataLease>,
     original_data_drains: BTreeMap<u64, DataLease>,
     branch_data_pins: BTreeMap<u64, BTreeMap<String, branching::BranchPins>>,
@@ -160,14 +160,15 @@ impl<H: ControllerHost> Inner<H> {
     }
 
     fn revoke_all_data(&self) {
-        for signals in self
-            .data_revocations
+        for signal in self.data_revocations.values().flatten() {
+            signal.send_replace(true);
+        }
+        for pin in self
+            .restored_data_revocations
             .values()
-            .chain(self.restored_data_revocations.values())
+            .flat_map(BTreeMap::values)
         {
-            for signal in signals {
-                signal.send_replace(true);
-            }
+            pin.revoke();
         }
         for handles in self.branch_data_pins.values() {
             for branch in handles.values() {
@@ -178,14 +179,14 @@ impl<H: ControllerHost> Inner<H> {
 
     fn revoke_data(&mut self, sandbox: core::SandboxId) {
         self.revoke_branch_data(sandbox);
-        for signals in self
-            .data_revocations
-            .get(&sandbox.0)
-            .into_iter()
-            .chain(self.restored_data_revocations.get(&sandbox.0))
-        {
+        if let Some(signals) = self.data_revocations.get(&sandbox.0) {
             for signal in signals {
                 signal.send_replace(true);
+            }
+        }
+        if let Some(routes) = self.restored_data_revocations.get(&sandbox.0) {
+            for pin in routes.values() {
+                pin.revoke();
             }
         }
     }

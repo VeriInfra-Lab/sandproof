@@ -288,8 +288,8 @@ def verify_prepare_failure(raw, key, source, c):
     require(raw['key'] == key, 'failure producer changed the original operation')
     cuts = (
         ('freeze', ('checkpoint_freeze_source', 'checkpoint_restore_observe'), 'source_frozen'),
-        ('prepare', ('checkpoint_prepare',), 'unavailable'),
-        ('discard', ('checkpoint_discard', 'checkpoint_observe'), 'discarded'),
+        ('prepare', ('checkpoint_prepare', 'checkpoint_observe'), 'unavailable'),
+        ('discard', ('checkpoint_discard', 'checkpoint_restore_observe_discarded'), 'discarded'),
         ('continue_source', ('checkpoint_continue_source', 'checkpoint_restore_observe'), 'source_continuing'),
     )
     plan = raw['freeze']['request']['plan']
@@ -312,27 +312,36 @@ def verify_prepare_failure(raw, key, source, c):
             and prior['receipt']['source_scope'] == after['receipt']['source_scope']
             and 'candidate' not in after['receipt'] and 'prepared' not in after['receipt'],
             'original C process or scope changed during definitive Restore failure')
-    return dict(guest_plan_sha256=fingerprint(plan), original_c_process=process,
-                discarded=True, c_continuing=True, observed_unix_ns=times)
+    require(prepare['reply'].get('receipt') is None and discard['reply'].get('receipt') is None,
+            'definitive Restore failure or discard claimed unexpected preparation evidence')
+    # The Rust host hashes this canonical tuple, not the guest reply envelope.
+    return dict(guest_plan_sha256=fingerprint(plan),
+                refusal_sha256=fingerprint(['restore_prepare_unavailable', plan]),
+                original_c_process=process, discarded=True, c_continuing=True, observed_unix_ns=times)
 
 
-def verify_reopened_restore_fence(stores, key, physical):
+def verify_reopened_restore_fence(stores, key, physical, refusal_sha256):
     def read(conn):
         rows = conn.execute(
-            """SELECT f.operation,f.sandbox,f.generation,f.reservation,f.source_open,r.finished,s.port
+            """SELECT f.operation,f.sandbox,f.generation,f.reservation,f.source_open,r.finished,s.port,
+                      b.evidence,b.issued
                FROM host_checkpoint_restore_fence f JOIN host_checkpoint_material_reader r
                ON r.operation=f.operation LEFT JOIN host_checkpoint_restore_sdk s
-               ON s.operation=f.operation LIMIT 3""").fetchall()
+               ON s.operation=f.operation LEFT JOIN host_checkpoint_restore_rollback b
+               ON b.operation=f.operation LIMIT 3""").fetchall()
         [original] = [row for row in rows if json.loads(row[0]) == key]
         return original[1:]
 
-    sandbox, generation, reservation, opened, finished, port = stores.host(read)
+    sandbox, generation, reservation, opened, finished, port, refusal, issued = stores.host(read)
     binding = physical['context']['binding']
     require(int.from_bytes(sandbox, 'big') == binding['sandbox']
             and int.from_bytes(generation, 'big') == binding['generation']
             and len(reservation) == 32 and any(reservation) and opened == finished == 1 and port is None,
             'original C fence or B reader remains held, or a replacement SDK route was assigned')
-    return dict(c_reopened=True, b_reader_finished=True, reservation_sha256=bytes(reservation).hex())
+    require(refusal == bytes.fromhex(refusal_sha256) and issued == 2,
+            'SQLite rollback does not attest the same refusal and issued Continue')
+    return dict(c_reopened=True, b_reader_finished=True, reservation_sha256=bytes(reservation).hex(),
+                refusal_sha256=bytes(refusal).hex(), rollback_issued=issued)
 
 
 def verify_failed_session_restore(client, sdk, workload, stores, output, report, expected, view, key, c,
@@ -346,14 +355,16 @@ def verify_failed_session_restore(client, sdk, workload, stores, output, report,
     report['physical_failure'] = verify_prepare_failure(raw, key, physical['source'], c)
     require(report['host']['plans'] == [report['physical_failure']['guest_plan_sha256']],
             'physical failure refers to another original host preparation plan')
-    report['source_reopened'] = verify_reopened_restore_fence(stores, key, physical)
+    report['source_reopened'] = verify_reopened_restore_fence(
+        stores, key, physical, report['physical_failure']['refusal_sha256'])
     [row] = stores.matching(key)
     require(row.get('restore_activation') is None and not row.get('source_release')
             and report['host']['completed'] == 0,
             'definitive preparation failure left replacement activation or retired C')
     original_token = client.data_token
-    original_view = client.check_view(client.query(), client.create_acceptance)
-    require(original_view['phase'] == 'running', 'original C public session is not Running')
+    original_view = client.check_view(client.query(), client.current_acceptance)
+    require(original_view['phase'] == 'running' and original_view['current_version'] == expected['version'],
+            'original C public session or version changed')
     continued = workload.observe(sdk, 1)
     require(content(continued, 21, 'twenty') == content(c, 20, 'twenty')
             and client.sdk()._envd_access_token == original_token

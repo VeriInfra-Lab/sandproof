@@ -10,6 +10,7 @@ use sandproof_protocol::{
     ResourceId,
     lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity},
 };
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -46,20 +47,37 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
-    /// Load the read-only scope of the exact adopted material.
+    /// Resolve a published Restore carrier over the bounded host work lane.
+    /// # Errors
+    /// Changed carrier, expiry, unrecognized template or overload refuses.
+    pub async fn checkpoint_retirement_carrier(
+        &self,
+        context: AuthenticatedCenterContext,
+        destination: LifecycleAccessIdentity,
+        revision: ResourceId,
+        descriptor: ContentDigest,
+    ) -> Result<HostBranchParent, ApplicationError> {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.require_checkpoint_retirement_carrier(&context, &destination, &revision, descriptor)
+        })
+        .await
+    }
+
+    /// Load the scope and single-candidate bytes of the exact adopted material.
     ///
     /// # Errors
     /// Refuses unavailable or foreign original material.
-    pub async fn checkpoint_material_scope(
+    pub async fn checkpoint_restore_material_bounds(
         &self,
         context: AuthenticatedCenterContext,
         root: PathBuf,
         work: sandproof_controller_service::CheckpointMaterialWork,
         revision: ResourceId,
-    ) -> Result<ResourceId, ApplicationError> {
+    ) -> Result<(ResourceId, NonZeroU64), ApplicationError> {
         let permit = self.work_permit(true)?;
         self.execute_blocking(permit, move |app| {
-            app.checkpoint_material_scope(&context, &root, &work, &revision)
+            app.checkpoint_restore_material_bounds(&context, &root, &work, &revision)
         })
         .await
     }

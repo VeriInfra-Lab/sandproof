@@ -291,9 +291,16 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
             Some((binding, source)) => unload_guards::branch_then_material(
                 || super::super::branching::check_parent_unload(&self.tx, binding, source),
                 || {
-                    super::super::checkpoint_material::check_parent_unload(
-                        &self.tx, binding, source,
-                    )
+                    #[cfg(unix)]
+                    {
+                        super::super::checkpoint_material::check_parent_unload(
+                            &self.tx, binding, source,
+                        )
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(())
+                    }
                 },
             ),
             None => Ok(()),

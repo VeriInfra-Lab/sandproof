@@ -67,6 +67,10 @@ class RestoreRoutes:
         return (row is not None and row["prepared"] == prepared and row["source"] == asdict(source)
                 and self._candidate_ready(plan, row, _credential(self.source_credential(source))))
 
+    def reuses_source(self, plan):
+        return (plan.scope == WHOLE_ROOT_SCOPE and plan.target.kind == "branch"
+                and getattr(self.listeners, "reusable", False))
+
     def require_assignment(self, assignment, source):
         if (type(assignment) is not dict or assignment.keys() != {"port", "access_token"}
                 or type(assignment["port"]) is not int or assignment["port"] not in self.ports
@@ -120,6 +124,8 @@ class RestoreRoutes:
                 binding = self.listeners.launch(plan, prepared, port, token)
                 row = dict(original, binding=binding, phase="ready")
                 if self._candidate_ready(plan, row, old_token):
+                    if self.reuses_source(plan):
+                        self.registry.prepare_selected(plan, candidate, prepared, binding, port)
                     self._store(plan, row)
                     return True
             except (OSError, ValueError, http.client.HTTPException):

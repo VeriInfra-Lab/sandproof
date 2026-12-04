@@ -10,7 +10,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sandbox_controller_core::{Generation, SandboxId};
 use sandproof_protocol::SandboxId as BranchId;
-use sandproof_protocol::lifecycle::ContentDigest;
+use sandproof_protocol::lifecycle::{ContentDigest, OperationKey};
 
 const TABLE: &str = "host_checkpoint_restore_fence";
 const SQL: &str = "CREATE TABLE host_checkpoint_restore_fence (
@@ -22,8 +22,27 @@ const SQL: &str = "CREATE TABLE host_checkpoint_restore_fence (
     source_open INTEGER NOT NULL DEFAULT 0 CHECK(source_open IN (0,1))
 )";
 const ACTIVE: &str = "host_checkpoint_restore_fence_active";
-const ACTIVE_SQL: &str = "CREATE UNIQUE INDEX host_checkpoint_restore_fence_active
+const LEGACY_ACTIVE_SQL: &str = "CREATE UNIQUE INDEX host_checkpoint_restore_fence_active
     ON host_checkpoint_restore_fence(sandbox,generation) WHERE source_open=0";
+
+// Admission evaluates confirmed retirements under BEGIN IMMEDIATE. The index
+// still covers both active fences and permanent denials.
+const ACTIVE_SQL: &str = "CREATE INDEX host_checkpoint_restore_fence_active
+    ON host_checkpoint_restore_fence(sandbox,generation) WHERE source_open=0";
+const ACTIVE_TRIGGER: &str = "host_checkpoint_restore_one_in_progress";
+const ACTIVE_TRIGGER_SQL: &str = "CREATE TRIGGER host_checkpoint_restore_one_in_progress
+    BEFORE INSERT ON host_checkpoint_restore_fence
+    WHEN NEW.source_open=0 AND EXISTS (
+        SELECT 1 FROM host_checkpoint_restore_fence f
+        WHERE f.sandbox=NEW.sandbox AND f.generation=NEW.generation AND f.source_open=0
+        AND NOT EXISTS (SELECT 1 FROM host_checkpoint_restore_source_retired r
+                        WHERE r.operation=f.operation AND r.evidence!=zeroblob(32))
+    ) BEGIN SELECT RAISE(ABORT,'restore already in progress'); END";
+const SUCCESSORS: &str = "host_checkpoint_restore_successor_source";
+const SUCCESSOR_SQL: &str = "CREATE TABLE host_checkpoint_restore_successor_source (
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_restore_fence(operation) ON DELETE CASCADE,
+    source BLOB NOT NULL REFERENCES host_checkpoint_restore_sdk_route(operation)
+)";
 
 const BRANCH_TABLE: &str = "host_checkpoint_restore_branch_fence";
 const BRANCH_SQL: &str = "CREATE TABLE host_checkpoint_restore_branch_fence (
@@ -42,8 +61,11 @@ pub(crate) enum RestoreFenceStatus {
 pub(super) fn configure(connection: &Connection) -> Result<bool, JournalError> {
     let main = has_schema(connection)?;
     let branch = branch_schema(connection)?;
+    let successor = successor_schema(connection)?;
+    let trigger = exact_definition(connection, ACTIVE_TRIGGER, ACTIVE_TRIGGER_SQL)?;
+    let legacy = index_sql(connection)?.as_deref() == Some(LEGACY_ACTIVE_SQL);
     if !main {
-        if branch {
+        if branch || successor || trigger {
             return Err(JournalError::CorruptStore);
         }
         connection.execute_batch(SQL)?;
@@ -52,7 +74,21 @@ pub(super) fn configure(connection: &Connection) -> Result<bool, JournalError> {
     if !branch {
         connection.execute_batch(BRANCH_SQL)?;
     }
-    Ok(!main || !branch)
+    if legacy {
+        if successor || trigger {
+            return Err(JournalError::CorruptStore);
+        }
+        connection.execute_batch("DROP INDEX host_checkpoint_restore_fence_active")?;
+        connection.execute_batch(ACTIVE_SQL)?;
+    }
+    if successor != trigger || (main && !legacy && !successor) {
+        return Err(JournalError::CorruptStore);
+    }
+    if !successor {
+        connection.execute_batch(SUCCESSOR_SQL)?;
+        connection.execute_batch(ACTIVE_TRIGGER_SQL)?;
+    }
+    Ok(!main || !branch || !successor || legacy)
 }
 
 fn has_schema(connection: &Connection) -> Result<bool, JournalError> {
@@ -66,7 +102,9 @@ fn has_schema(connection: &Connection) -> Result<bool, JournalError> {
             )
             .optional()?;
         match schema.as_deref() {
-            Some(actual) if actual == sql => found += 1,
+            Some(actual) if actual == sql || (name == ACTIVE && actual == LEGACY_ACTIVE_SQL) => {
+                found += 1;
+            }
             Some(_) => return Err(JournalError::CorruptStore),
             None => {}
         }
@@ -76,6 +114,52 @@ fn has_schema(connection: &Connection) -> Result<bool, JournalError> {
         2 => Ok(true),
         _ => Err(JournalError::CorruptStore),
     }
+}
+
+fn index_sql(connection: &Connection) -> Result<Option<String>, JournalError> {
+    Ok(connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1",
+            [ACTIVE],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn successor_schema(connection: &Connection) -> Result<bool, JournalError> {
+    exact_definition(connection, SUCCESSORS, SUCCESSOR_SQL)
+}
+
+fn exact_definition(
+    connection: &Connection,
+    name: &str,
+    expected: &str,
+) -> Result<bool, JournalError> {
+    let sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match sql.as_deref() {
+        Some(actual) if actual == expected => Ok(true),
+        Some(_) => Err(JournalError::CorruptStore),
+        None => Ok(false),
+    }
+}
+
+fn restored_ingress_closed(connection: &Connection, source: &[u8]) -> Result<bool, JournalError> {
+    if !successor_schema(connection)? {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_successor_source s
+         JOIN host_checkpoint_restore_fence f ON f.operation=s.operation
+         WHERE s.source=?1 AND f.source_open=0)",
+        [source],
+        |row| row.get(0),
+    )?)
 }
 
 fn branch_schema(connection: &Connection) -> Result<bool, JournalError> {
@@ -134,6 +218,16 @@ pub(in crate::controller) fn branch_ingress_closed(
 ) -> Result<bool, JournalError> {
     if !branch_schema(connection)? {
         return Ok(false);
+    }
+    if successor_schema(connection)? {
+        return Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_branch_fence b
+             JOIN host_checkpoint_restore_fence f ON f.operation=b.operation
+             WHERE b.batch=?1 AND (?2 IS NULL OR b.branch=?2) AND f.source_open=0
+             AND NOT EXISTS(SELECT 1 FROM host_checkpoint_restore_successor_source s WHERE s.operation=f.operation))",
+            params![serde_json::to_vec(key)?, branch.map(BranchId::as_str)],
+            |row| row.get(0),
+        )?);
     }
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_branch_fence b
@@ -207,6 +301,31 @@ impl ControllerJournal {
         original_ingress_closed(connection, sandbox, generation)
     }
 
+    pub(crate) fn checkpoint_restored_ingress_closed(
+        &self,
+        operation: &OperationKey,
+    ) -> Result<bool, JournalError> {
+        let connection = &self.journal.connection;
+        self.committed_world.ensure_ready(connection)?;
+        let closed = restored_ingress_closed(connection, &serde_json::to_vec(operation)?)?;
+        self.committed_world.check_identity(connection)?;
+        Ok(closed)
+    }
+
+    pub(crate) fn require_unstarted_checkpoint_restore(
+        &mut self,
+        root: &std::path::Path,
+        binding: &PreparationBinding<'_>,
+    ) -> Result<(), JournalError> {
+        if self.bind_checkpoint_restore_fence(root, binding, None, None)?
+            != RestoreFenceStatus::Absent
+            || ownership::reader(&self.journal.connection, &binding.original.reader)?.is_some()
+        {
+            return Err(JournalError::Conflict);
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_checkpoint_restore_fence(
         &mut self,
         root: &std::path::Path,
@@ -222,6 +341,19 @@ impl ControllerJournal {
         if !has_schema(&tx)? || (binding.branch.is_some() && !branch_schema(&tx)?) {
             return Err(JournalError::UnsupportedStore);
         }
+        let source = binding
+            .original
+            .source_route
+            .as_ref()
+            .map(|route| serde_json::to_vec(&route.operation))
+            .transpose()?;
+        if source.is_some()
+            && (!successor_schema(&tx)?
+                || !exact_definition(&tx, ACTIVE_TRIGGER, ACTIVE_TRIGGER_SQL)?
+                || index_sql(&tx)?.as_deref() != Some(ACTIVE_SQL))
+        {
+            return Err(JournalError::UnsupportedStore);
+        }
         let previous: Option<(Vec<u8>, bool)> = tx
             .query_row(
                 "SELECT binding,source_open FROM host_checkpoint_restore_fence WHERE operation=?1",
@@ -231,27 +363,40 @@ impl ControllerJournal {
             .optional()?;
         match previous {
             Some((original, source_open)) if original == exact => {
-                let active = match binding.branch {
-                    Some(branch) => branch_ingress_closed(
+                if !source_open {
+                    return Ok(RestoreFenceStatus::Closed);
+                }
+                let active = match (source.as_deref(), binding.branch) {
+                    (Some(source), _) => restored_ingress_closed(&tx, source)?,
+                    (None, Some(branch)) => branch_ingress_closed(
                         &tx,
                         &batch_key(&branch.selector),
                         Some(&branch.selector.branch),
                     )?,
-                    None => original_ingress_closed(&tx, sandbox, generation)?,
+                    (None, None) => original_ingress_closed(&tx, sandbox, generation)?,
                 };
                 if source_open && active {
                     return Err(JournalError::Conflict);
                 }
-                return Ok(if source_open {
-                    RestoreFenceStatus::SourceOpen
-                } else {
-                    RestoreFenceStatus::Closed
-                });
+                return Ok(RestoreFenceStatus::SourceOpen);
             }
             Some(_) => return Err(JournalError::Conflict),
             None => {}
         }
-        if carrier_has_closed_fence(&tx, sandbox, generation)? {
+        if let Some(source) = source.as_deref() {
+            if restored_ingress_closed(&tx, source)?
+                || !super::restore_sdk::matches_retired_branch_binding(&tx, binding)?
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_fence f
+                     WHERE f.sandbox=?1 AND f.generation=?2 AND f.source_open=0 AND NOT EXISTS(
+                        SELECT 1 FROM host_checkpoint_restore_source_retired r WHERE r.operation=f.operation AND r.evidence!=zeroblob(32)))",
+                    params![sandbox.0.to_be_bytes(), generation.to_be_bytes()],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(JournalError::Conflict);
+            }
+        } else if carrier_has_closed_fence(&tx, sandbox, generation)? {
             return Err(JournalError::Conflict);
         }
         let Some(reservation) = reservation.filter(|digest| *digest.as_bytes() != [0; 32]) else {
@@ -270,6 +415,12 @@ impl ControllerJournal {
             tx.execute(
                 "INSERT INTO host_checkpoint_restore_branch_fence (operation,batch,branch) VALUES (?1,?2,?3)",
                 params![operation, serde_json::to_vec(&batch_key(&branch.selector))?, branch.selector.branch.as_str()],
+            )?;
+        }
+        if let Some(source) = source {
+            tx.execute(
+                "INSERT INTO host_checkpoint_restore_successor_source (operation,source) VALUES (?1,?2)",
+                params![operation, source],
             )?;
         }
         tx.commit()?;

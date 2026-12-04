@@ -418,6 +418,7 @@ fn registered_restore_fixture(
     let recovery = progress.plan();
     RegisteredRestorePlan::new(
         &RestoreDispatch {
+            source_route: None,
             operation: recovery.key.clone(),
             request: Request {
                 protocol_version: PROTOCOL_VERSION,
@@ -615,6 +616,115 @@ fn registered_candidate_requires_distinct_listener_and_old_sdk_denial_evidence()
     assert_ne!(changed.source_revoked, ready.source_revoked);
 }
 
+struct CoexistenceObservation {
+    status: &'static str,
+    foreign: bool,
+    original_budget: Option<u64>,
+    observed_budgets: Vec<u64>,
+}
+
+impl RestoreGuestTransport for CoexistenceObservation {
+    fn import(
+        &mut self,
+        _request: &[u8],
+        _material: &mut CheckpointReadMaterial,
+    ) -> Result<Vec<u8>, JournalError> {
+        panic!("admission observation cannot import material")
+    }
+
+    fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, JournalError> {
+        let request: Value = serde_json::from_slice(request)?;
+        assert_eq!(
+            request["operation"],
+            "checkpoint_restore_observe_coexistence"
+        );
+        let budget = request["plan"]["max_material_bytes"].as_u64().unwrap();
+        self.observed_budgets.push(budget);
+        if self
+            .original_budget
+            .is_some_and(|original| original != budget)
+        {
+            return Err(JournalError::UnresolvedAction);
+        }
+        let mut reply = json!({
+            "version": request["version"],
+            "plan": request["plan"],
+            "source": request["source"],
+            "process": request["process"],
+            "status": self.status,
+            "reservation": null
+        });
+        if self.foreign {
+            reply["process"]["start_ticks"] = json!(900);
+        }
+        Ok(serde_json::to_vec(&reply)?)
+    }
+}
+
+fn assert_restore_coexistence_observation(
+    candidate: &impl Fn(&str, std::num::NonZeroU64) -> RestoreGuestPlan,
+) {
+    let process = RestoreGuestProcess {
+        pid: 12.try_into().unwrap(),
+        start_ticks: 34.try_into().unwrap(),
+        pid_namespace: 56.try_into().unwrap(),
+    };
+    let observer = candidate("training-whole-root-v1", 1024.try_into().unwrap());
+    let mut reply = CoexistenceObservation {
+        status: "rejected",
+        foreign: false,
+        original_budget: None,
+        observed_budgets: Vec::new(),
+    };
+    let first = observer
+        .observe_coexistence_refusal(process, None, &mut reply)
+        .unwrap();
+    assert!(first.is_some());
+    assert_eq!(
+        observer
+            .observe_coexistence_refusal(process, None, &mut reply)
+            .unwrap(),
+        first
+    );
+    reply.foreign = true;
+    assert!(matches!(
+        observer.observe_coexistence_refusal(process, None, &mut reply),
+        Err(JournalError::InvalidHostEvidence)
+    ));
+    reply.foreign = false;
+    reply.status = "unknown";
+    assert!(
+        observer
+            .observe_coexistence_refusal(process, None, &mut reply)
+            .unwrap()
+            .is_none()
+    );
+
+    let one = 1_677_721_600;
+    let two = 3_355_443_200;
+    let upgraded = candidate("training-whole-root-v1", one.try_into().unwrap());
+    let mut old = CoexistenceObservation {
+        status: "rejected",
+        foreign: false,
+        original_budget: Some(two),
+        observed_budgets: Vec::new(),
+    };
+    // The guest has an immutable rejection written using the original larger
+    // budget. A modern Observe can read it without issuing any Prepare.
+    assert!(
+        upgraded
+            .observe_coexistence_refusal(process, two.try_into().ok(), &mut old)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(old.observed_budgets, [one, two]);
+    old.status = "unknown";
+    assert!(matches!(
+        upgraded.observe_coexistence_refusal(process, two.try_into().ok(), &mut old),
+        Err(JournalError::UnresolvedAction)
+    ));
+}
+
 #[test]
 fn restore_checks_registered_root_and_material_before_fencing_source() {
     let temporary = tempfile::tempdir().unwrap();
@@ -652,6 +762,8 @@ fn restore_checks_registered_root_and_material_before_fencing_source() {
         )
         .unwrap()
     };
+    assert_restore_coexistence_observation(&candidate);
+
     let legacy = candidate("workspace", 1024.try_into().unwrap());
     let whole = candidate("training-whole-root-v1", 1024.try_into().unwrap());
     let over = candidate("training-whole-root-v1", 1.try_into().unwrap());

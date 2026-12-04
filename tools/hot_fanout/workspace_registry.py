@@ -11,7 +11,7 @@ from pathlib import Path
 import stat
 import subprocess
 
-from .checkpoint import CaptureFailure, Target, VERSION, _generation, _public_id, _runtime
+from .checkpoint import CaptureFailure, Plan, Target, VERSION, _generation, _public_id, _runtime
 from .checkpoint_linux import Process, Source, _pids, _wait, _workspace_matches, source_matches
 from . import whole_root
 from .control import identifier, private_directory, sync_directory
@@ -84,6 +84,7 @@ class Registration:
     port: int
     health: Path
     identities: tuple
+    retirement_keeper: Process | None = None
 
 
 class WorkspaceRegistry:
@@ -304,10 +305,133 @@ class WorkspaceRegistry:
             ready = False
         return dict(reply, status="registered" if ready else "unknown")
 
+    @staticmethod
+    def _selected_key(target):
+        identity = json.dumps(vars(target), sort_keys=True, separators=(",", ":")).encode()
+        return "selected-" + hashlib.sha256(identity).hexdigest()
+
+    def _selected(self, target):
+        row = self._record(self._selected_key(target))
+        if row is None:
+            return None
+        if (row["target"] != vars(target) or Plan.parse(row["plan"]).target != target
+                or row["phase"] not in {"pending", "available", "retiring", "retired"}):
+            raise ValueError("original selected source registration changed")
+        return row
+
+    def _selected_entry(self, row):
+        process, sdk = (Process(**row[key]) for key in ("worker", "sdk"))
+        scope, root = Path(row["scope"]), Path(row["root"])
+        health = Path(next(iter(self.slots.values()))["health"])
+        # This registration is only for standard whole-root capture, which
+        # copies the exact merged root. It never offers a DeltaFS lower set.
+        # The restored worker provides the exact CRIU dump mount/PID view.
+        # The separately recorded keeper proves the candidate lifetime even
+        # if CRIU rebuilt the worker mount namespace within the candidate.
+        source = Source(process, process, scope / "worker", root, (), root.parent / "upper", "/")
+        return Registration(source, sdk, scope / "sdk", row["port"], health,
+                            tuple(tuple(item) for item in row["identities"]), Process(**row["keeper"]))
+
+    def prepare_selected(self, plan, candidate, prepared, binding, port, *, historical=False):
+        target = plan.target
+        if (not self.whole_root or plan.scope != whole_root.SCOPE or target.kind != "branch"
+                or (target.generation == 1) != historical
+                or historical and plan.candidate_id != target.target_id
+                or target in self.entries):
+            raise ValueError("selected source has no protected logical branch slot")
+        scope = _protected(candidate.scope)
+        gate = _protected(scope / "sdk", cgroup=True)
+        work = _protected(scope / "worker", cgroup=True)
+        merged = _protected(candidate.merged)
+        worker, sdk = Process(**prepared["process"]), Process(**binding["envd"])
+        keeper = Process(**prepared["keeper"])
+        row = {"target": vars(target), "plan": plan.wire(),
+               "worker": vars(worker), "keeper": vars(keeper), "sdk": vars(sdk),
+               "scope": str(scope), "root": str(merged), "port": port,
+               "candidate_scope": list(_identity(scope)),
+               "identities": list(map(list, map(_identity, (work, gate, merged))))}
+        entry = self._selected_entry(row)
+        if (row["candidate_scope"] != [prepared["scope"]["device"], prepared["scope"]["inode"]]
+                or binding.get("source_leaves") != dict(zip(("worker", "sdk"), row["identities"][:2]))
+                or candidate.init != keeper or not keeper.current()
+                or worker.pid_namespace != keeper.pid_namespace or not source_matches(entry.source)
+                or not self._sdk_matches(entry.source, sdk) or not sdk.current()
+                or _pids(gate) != {sdk.pid} or not _sdk_cgroups_readonly(sdk, whole=True)
+                or not _owns_tcp_listener(gate, port, observe=True)):
+            raise ValueError("unconfirmed selected source ownership")
+        saved = self._selected(target)
+        if saved is not None:
+            if any(saved[key] != value for key, value in row.items()):
+                raise ValueError("selected source registration is already bound")
+            return
+        if len(list(self.state.glob("selected-*.registration"))) >= self.profile["max_plans"]:
+            raise ValueError("protected selected source registry is full")
+        self._save(self._selected_key(target), dict(row, phase="available" if historical else "pending"))
+
+    def promote_selected(self, plan):
+        row = self._selected(plan.target)
+        if row is None or row["plan"] != plan.wire() or row["phase"] not in {"pending", "available"}:
+            raise ValueError("selected source is not eligible for promotion")
+        entry = self._selected_entry(row)
+        if (not Process(**row["keeper"]).current() or not source_matches(entry.source) or not entry.sdk.current()
+                or not self._sdk_matches(entry.source, entry.sdk)
+                or _pids(entry.gate) != {entry.sdk.pid}
+                or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
+            raise ValueError("selected source changed before promotion")
+        if row["phase"] == "pending":
+            self._save(self._selected_key(plan.target), dict(row, phase="available"))
+
+    def _selected_retiring(self, plan, target):
+        row = self._selected(target)
+        if row is None or row["phase"] not in {"retiring", "retired"}:
+            return None
+        if row["retirement"] != plan.wire():
+            raise ValueError("selected source retired under another operation")
+        return row
+
+    def retire_selected(self, plan, target, backend, *, apply):
+        row = self._selected(target)
+        if row is None:
+            return True  # Static workspaces retain their existing cleanup.
+        pending = self._selected_retiring(plan, target)
+        entry = self._selected_entry(row)
+        scope = Path(row["scope"])
+        original = Plan.parse(row["plan"])
+        if pending is None:
+            if not apply or row["phase"] != "available":
+                return False
+            if (not self.retired_fenced_sdk(plan, target)
+                    or not self.retired_worker(plan, target, entry.source.worker, {
+                        "cgroup": dict(zip(("device", "inode"), entry.identities[0])),
+                        "workspace": dict(zip(("device", "inode"), entry.identities[2])),
+                    })):
+                return False
+            row = dict(row, phase="retiring", retirement=plan.wire())
+            self._save(self._selected_key(target), row)
+        if entry.source.worker.current() or entry.sdk.current():
+            return False
+        if scope.exists() or scope.is_symlink():
+            if _identity(_protected(scope)) != tuple(row["candidate_scope"]):
+                raise ValueError("retiring candidate scope changed")
+            if not apply:
+                return False
+        if apply and row["phase"] == "retiring" and not backend.discard(original):
+            return False
+        if not backend.discarded(original):
+            return False
+        # Observe can publish the exact completed cleanup, without sending I/O.
+        if row["phase"] == "retiring":
+            self._save(self._selected_key(target), dict(row, phase="retired"))
+        return True
+
     def _entry(self, target):
         entry = self.entries.get(target)
         if entry is None:
-            raise ValueError("workspace target has no protected registration")
+            row = self._selected(target)
+            if (row is None or row["phase"] != "available"
+                    or not Process(**row["keeper"]).current()):
+                raise ValueError("workspace target has no protected registration")
+            entry = self._selected_entry(row)
         paths = (entry.source.scope, entry.gate, entry.source.merged)
         if tuple(map(_identity, paths)) != entry.identities:
             raise ValueError("registered workspace scope changed")
@@ -338,9 +462,13 @@ class WorkspaceRegistry:
 
     @staticmethod
     def _sdk_quiescent(entry):
+        return (WorkspaceRegistry._sdk_matches(entry.source, entry.sdk)
+                and WorkspaceRegistry._sdk_drained(entry))
+
+    @staticmethod
+    def _sdk_drained(entry):
         whole = entry.source.workspace == "/"
-        if (not entry.sdk.current() or not WorkspaceRegistry._sdk_matches(entry.source, entry.sdk)
-                or not _sdk_cgroups_readonly(entry.sdk, whole=whole)
+        if (not entry.sdk.current() or not _sdk_cgroups_readonly(entry.sdk, whole=whole)
                 or _pids(entry.gate) != {entry.sdk.pid}
                 or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
             return False
@@ -383,23 +511,53 @@ class WorkspaceRegistry:
         device, inode = entry.identities[1]
         return self.state / f"{device}-{inode}"
 
+    @staticmethod
+    def _sdk_fence_identity(entry, namespace):
+        keeper = entry.retirement_keeper or entry.source.init
+        return dict(mount_namespace=namespace, keeper=vars(keeper), worker=vars(entry.source.worker),
+                    sdk=vars(entry.sdk), scope=[list(value) for value in entry.identities])
+
+    def _read_fence(self, plan, entry):
+        try:
+            row = _decode(self._fence_path(entry).read_bytes())
+        except FileNotFoundError:
+            return None
+        if row == plan.wire():
+            return row
+        if (type(row) is not dict or row.keys() != {"plan", "retirement"}
+                or row["plan"] != plan.wire() or type(row["retirement"]) is not dict):
+            return None
+        identity = row["retirement"]
+        namespace = identity.get("mount_namespace")
+        if type(namespace) is not int or namespace <= 0 or identity != self._sdk_fence_identity(entry, namespace):
+            return None
+        return row
+
+    def _new_fence(self, plan, entry):
+        if plan.kind != "prepare" or entry.source.workspace != "/":
+            return plan.wire()
+        namespace = whole_root.mount_namespace(entry.source.init, entry.source.worker, entry.sdk)
+        if namespace is None:
+            raise OSError("cannot bind original SDK mount namespace for retirement")
+        return dict(plan=plan.wire(), retirement=self._sdk_fence_identity(entry, namespace))
+
     def fence(self, plan, target, *, diagnose_capture=False):
         stage = "fence-sdk-registration"
         try:
             entry = self._entry(target)
             path = self._fence_path(entry)
-            original = plan.wire()
             stage = "fence-sdk-owner"
             if path.exists():
-                if _decode(path.read_bytes()) != original:
+                if self._read_fence(plan, entry) is None:
                     raise ValueError("workspace ingress is already held for another plan")
             else:
                 stage = "fence-sdk-drain"
                 if self._frozen(entry) or not self._sdk_quiescent(entry):
                     raise OSError("workspace SDK drain has not been confirmed")
                 stage = "fence-sdk-write"
+                binding = self._new_fence(plan, entry)
                 with path.open("x", encoding="utf-8") as stream:
-                    json.dump(original, stream, separators=(",", ":"))
+                    json.dump(binding, stream, separators=(",", ":"))
                     stream.flush()
                     os.fsync(stream.fileno())
                 sync_directory(path.parent)
@@ -416,17 +574,26 @@ class WorkspaceRegistry:
 
     def fenced(self, plan, target):
         entry = self._entry(target)
-        path = self._fence_path(entry)
-        return (path.exists() and _decode(path.read_bytes()) == plan.wire()
-                and self._frozen(entry) and self._sdk_quiescent(entry))
+        fence = self._read_fence(plan, entry)
+        if fence is None or not self._frozen(entry) or not self._sdk_quiescent(entry):
+            return False
+        identity = fence.get("retirement")
+        return (identity is None
+                or whole_root.mount_namespace(entry.source.init, entry.source.worker, entry.sdk)
+                == identity["mount_namespace"])
 
     def _retirement_entry(self, plan, target):
         entry = self.entries.get(target)
         if entry is None:
-            raise ValueError("workspace target has no protected registration")
-        path = self._fence_path(entry)
-        if (not path.exists() or _decode(path.read_bytes()) != plan.wire()
-                or _identity(entry.source.merged) != entry.identities[2]):
+            row = self._selected(target)
+            if row is None or row["phase"] not in {"available", "retiring", "retired"}:
+                raise ValueError("workspace target has no protected registration")
+            if row["phase"] in {"retiring", "retired"}:
+                self._selected_retiring(plan, target)
+            entry = self._selected_entry(row)
+        if (self._read_fence(plan, entry) is None
+                or (not self._selected_retiring(plan, target)
+                    and _identity(entry.source.merged) != entry.identities[2])):
             raise OSError("original SDK scope has no exact retirement fence")
         return entry
 
@@ -460,6 +627,10 @@ class WorkspaceRegistry:
                     "workspace": {"device": entry.identities[2][0], "inode": entry.identities[2][1]},
                 }):
             return False
+        if self._selected_retiring(plan, target):
+            parent = entry.source.scope.parent
+            if not parent.exists() and not parent.is_symlink():
+                return True
         gate = self._retirement_gate(entry.source.scope, entry.identities[0])
         return self._retirement_empty(gate)
 
@@ -491,10 +662,46 @@ class WorkspaceRegistry:
 
     def retired_fenced_sdk(self, plan, target):
         entry = self._retirement_entry(plan, target)
+        if self._selected_retiring(plan, target):
+            parent = entry.gate.parent
+            if not parent.exists() and not parent.is_symlink():
+                return not entry.sdk.current()
         gate = self._retirement_gate(entry.gate, entry.identities[1])
         unit = self._managed_sdk_unit(entry)
         return (not entry.sdk.current() and self._retirement_empty(gate, frozen=unit is None)
                 and (unit is None or self._managed_sdk_stopped(unit)))
+
+    def _retiring_sdk_quiescent(self, plan, target, entry):
+        if not self._frozen(entry):
+            return False
+        source = entry.source
+        if source.workspace != "/":
+            return self._sdk_quiescent(entry)
+        fence = self._read_fence(plan, entry)
+        saved = fence.get("retirement") if fence is not None else None
+        if fence is None or (saved is None and entry.retirement_keeper is not None):
+            return False
+        work, merged = entry.identities[0], entry.identities[2]
+        scope = dict(cgroup=dict(zip(("device", "inode"), work)),
+                     workspace=dict(zip(("device", "inode"), merged)))
+        if not self.retired_worker(plan, target, source.worker, scope):
+            return False
+        keeper = entry.retirement_keeper or source.init
+        if (not keeper.current() or entry.sdk.pid_namespace != keeper.pid_namespace
+                or not whole_root.matches(entry.sdk, source.merged)):
+            return False
+        # CRIU can leave a branch keeper in a different mount namespace from
+        # its restored worker. The original static keeper and SDK share one.
+        static = entry.retirement_keeper is None
+        if static and (keeper == source.worker or not whole_root.matches(keeper, source.merged)):
+            return False
+        live = (keeper, entry.sdk) if static else (entry.sdk,)
+        namespace = whole_root.mount_namespace(*live)
+        # A legacy static fence can use its original independent keeper as
+        # the surviving witness. A selected branch requires the saved inode.
+        return (namespace is not None and (saved is None or namespace == saved["mount_namespace"])
+                and self._sdk_drained(entry) and keeper.current()
+                and whole_root.mount_namespace(*live) == namespace)
 
     def retire_fenced_sdk(self, plan, target):
         if self.retired_fenced_sdk(plan, target):
@@ -504,7 +711,7 @@ class WorkspaceRegistry:
         unit = self._managed_sdk_unit(entry)
         live = gate is not None and not self._retirement_empty(gate)
         # A replaced or shared leaf is never a cleanup target.
-        if live and (not self._frozen(entry) or not self._sdk_quiescent(entry)):
+        if live and not self._retiring_sdk_quiescent(plan, target, entry):
             raise OSError("original SDK writers are still uncertain")
         if unit is not None:
             # Prevent Restart=on-failure from recreating C after cgroup.kill.
@@ -519,7 +726,7 @@ class WorkspaceRegistry:
             # systemd may have deleted the cgroup after accepting the stop.
             gate = self._retirement_gate(entry.gate, entry.identities[1])
             if gate is not None and not self._retirement_empty(gate):
-                if not self._frozen(entry) or not self._sdk_quiescent(entry):
+                if not self._retiring_sdk_quiescent(plan, target, entry):
                     raise OSError("original SDK writers changed while stopping")
                 _write_control(gate / "cgroup.kill", b"1")
         _wait(lambda: self.retired_fenced_sdk(plan, target))

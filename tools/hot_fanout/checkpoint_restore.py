@@ -9,7 +9,7 @@ import signal
 import stat
 
 from .checkpoint import Plan, Target, VERSION
-from .checkpoint_linux import Process, _pids, _state, _wait, _workspace_matches, source_matches
+from .checkpoint_linux import Process, _pids, _state, _wait, _workspace_matches, source_matches, candidate_members
 from .control import private_directory, sync_directory
 from .linux import WHOLE_ROOT_SCOPE, _whole_root_matches
 from .workspace_registry import OBSERVE, REGISTER
@@ -114,7 +114,7 @@ class LinuxRestoreEffects:
         worker = _process(receipt["process"])
         keeper = _process(receipt["keeper"])
         info = _scope(candidate.scope, candidate.merged)
-        pids = _pids(candidate.scope)
+        pids = candidate_members(candidate.scope)
         whole = plan.scope == WHOLE_ROOT_SCOPE
         workspace = "/" if whole else "/work"
         matches = _whole_root_matches if whole else _workspace_matches
@@ -124,7 +124,7 @@ class LinuxRestoreEffects:
                 or not {keeper.pid, worker.pid} <= pids or not _single_worker(worker)
                 or not matches(keeper, candidate.merged)
                 or not matches(worker, candidate.merged)
-                or pids != _pids(candidate.scope) or info != _scope(candidate.scope, candidate.merged)):
+                or pids != candidate_members(candidate.scope) or info != _scope(candidate.scope, candidate.merged)):
             return None
         return _state(worker.pid)
 
@@ -319,6 +319,9 @@ class RestoreGuest:
                     self.ingress.retire_fenced_sdk(plan, target)
                 if not self.ingress.retired_fenced_sdk(plan, target):
                     return dict(reply, status="unknown")
+                if self.product[1].reuses_source(plan):
+                    if not self.ingress.retire_selected(plan, target, self.backend, apply=action == _EXIT):
+                        return dict(reply, status="unknown")
             if self.product is not None and status in {"source_continuing", "source_exited"}:
                 resources = self.product[0]
                 if action in {_CONTINUE, _EXIT}:
@@ -326,6 +329,8 @@ class RestoreGuest:
                 if not resources.released(plan):
                     return dict(reply, status="unknown")
             if status == "source_exited" and registered and not row.get("registered_retired"):
+                if self.product[1].reuses_source(plan):
+                    self.ingress.promote_selected(plan)
                 row["registered_retired"] = True
                 self._store(plan, row)
             return dict(reply, status=status, receipt=self._receipt(row))
@@ -427,7 +432,7 @@ class RestoreGuest:
     def _retirement_worker_state(self, plan, target, worker, row):
         try:
             return self.effects.source_state(target, worker, row["scope"])
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             if (row.get("registered_retirement") and row["phase"] in {"exiting", "source_exited"}
                     and self.ingress.retired_worker(plan, target, worker, row["scope"])):
                 return "exited"

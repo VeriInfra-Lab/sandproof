@@ -281,24 +281,7 @@ impl RestoreGuestPlan {
         observe_only: bool,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<Option<ContentDigest>, JournalError> {
-        let source = self.source_target();
-        let operation = if observe_only {
-            "checkpoint_restore_observe_coexistence"
-        } else {
-            "checkpoint_restore_reserve_coexistence"
-        };
-        let request = serde_json::to_vec(&json!({
-            "operation": operation,
-            "version": VERSION, "plan": self.wire, "source": source, "process": process,
-        }))?;
-        let reply: CoexistenceReply = serde_json::from_slice(&guest.exchange(&request)?)?;
-        if reply.version != VERSION
-            || reply.plan != self.wire
-            || reply.source != source
-            || reply.process != process
-        {
-            return Err(JournalError::InvalidHostEvidence);
-        }
+        let (reply, _) = self.coexistence_reply(&self.wire, process, observe_only, guest)?;
         match (reply.status.as_str(), reply.reservation) {
             ("reserved", Some(reservation)) if *reservation.as_bytes() != [0; 32] => {
                 Ok(Some(reservation))
@@ -307,6 +290,80 @@ impl RestoreGuestPlan {
             ("unknown", None) => Ok(None),
             _ => Err(JournalError::InvalidHostEvidence),
         }
+    }
+
+    /// Read the original, durable capacity rejection without issuing Reserve.
+    ///
+    /// # Errors
+    /// Wrong or malformed guest replies cannot demonstrate refusal.
+    pub fn observe_coexistence_refusal(
+        &self,
+        process: RestoreGuestProcess,
+        legacy_budget: Option<NonZeroU64>,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<ContentDigest>, JournalError> {
+        let current = self.refusal_in_plan(&self.wire, process, guest);
+        if matches!(current, Ok(Some(_))) {
+            return current;
+        }
+        let Some(budget) = legacy_budget.filter(|budget| {
+            *budget > self.material_budget && budget.get() <= i64::MAX.unsigned_abs()
+        }) else {
+            return current;
+        };
+        // Compatibility is confined to Observe: a legacy guest with an
+        // existing rejection will match this exact immutable body, while an
+        // absent, reserved, or changed row supplies no failure receipt.
+        let mut legacy = self.wire.clone();
+        legacy["max_material_bytes"] = json!(budget);
+        if let Ok(Some(evidence)) = self.refusal_in_plan(&legacy, process, guest) {
+            return Ok(Some(evidence));
+        }
+        current
+    }
+
+    fn refusal_in_plan(
+        &self,
+        plan: &Value,
+        process: RestoreGuestProcess,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<ContentDigest>, JournalError> {
+        let (reply, raw) = self.coexistence_reply(plan, process, true, guest)?;
+        match (reply.status.as_str(), reply.reservation) {
+            ("rejected", None) => Ok(Some(ContentDigest::from_sha256(Sha256::digest(raw).into()))),
+            ("unknown", None) => Ok(None),
+            ("reserved", Some(reservation)) if *reservation.as_bytes() != [0; 32] => Ok(None),
+            _ => Err(JournalError::InvalidHostEvidence),
+        }
+    }
+
+    fn coexistence_reply(
+        &self,
+        plan: &Value,
+        process: RestoreGuestProcess,
+        observe_only: bool,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<(CoexistenceReply, Vec<u8>), JournalError> {
+        let source = self.source_target();
+        let operation = if observe_only {
+            "checkpoint_restore_observe_coexistence"
+        } else {
+            "checkpoint_restore_reserve_coexistence"
+        };
+        let request = serde_json::to_vec(&json!({
+            "operation": operation,
+            "version": VERSION, "plan": plan, "source": source, "process": process,
+        }))?;
+        let raw = guest.exchange(&request)?;
+        let reply: CoexistenceReply = serde_json::from_slice(&raw)?;
+        if reply.version != VERSION
+            || &reply.plan != plan
+            || reply.source != source
+            || reply.process != process
+        {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        Ok((reply, raw))
     }
 
     /// Observe an authenticated application listener tied to the exact selected

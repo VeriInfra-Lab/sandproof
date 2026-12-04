@@ -10,7 +10,7 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
 };
-use std::{io::Read, path::Path};
+use std::{io::Read, num::NonZeroU64, path::Path};
 
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Retire terminal replay rows after the registered center closes its
@@ -173,12 +173,44 @@ impl<H: ControllerHost> ControllerApplication<H> {
         revision: &sandproof_protocol::ResourceId,
         descriptor: sandproof_protocol::lifecycle::ContentDigest,
     ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.checkpoint_control_carrier(context, destination, revision, descriptor, false)
+    }
+
+    /// Resolve the same published Restore carrier through a newer lifecycle renewal.
+    /// # Errors
+    /// Missing original history, changed incarnation or expired carrier refuses.
+    pub fn require_checkpoint_retirement_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        destination: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
+        self.checkpoint_control_carrier(context, destination, revision, descriptor, true)
+    }
+
+    fn checkpoint_control_carrier(
+        &self,
+        context: &AuthenticatedCenterContext,
+        destination: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        descriptor: sandproof_protocol::lifecycle::ContentDigest,
+        retiring: bool,
+    ) -> Result<crate::application::HostBranchParent, ApplicationError> {
         self.with_checkpoint_journal(context, &destination.node, |journal| {
+            let route = if retiring {
+                journal
+                    .checkpoint_restore_retirement_route(destination, context)
+                    .map_err(map_journal)?
+                    .ok_or(ApplicationError::NotFound)?
+            } else {
+                destination.clone()
+            };
             let carrier = journal
-                .require_checkpoint_reader_destination(destination, context, self.clock.now_ms()?)
+                .require_checkpoint_reader_destination(&route, context, self.clock.now_ms()?)
                 .map_err(map_journal)?;
             if !journal
-                .checkpoint_validation_template_matches(destination, revision, &descriptor)
+                .checkpoint_validation_template_matches(&route, revision, &descriptor)
                 .map_err(map_journal)?
             {
                 return Err(ApplicationError::Conflict);
@@ -373,6 +405,36 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .host
             .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
             .ok_or(ApplicationError::Busy)?;
+        // For a replacement, reject an old or unresolved host route before
+        // any guest command or capture reservation enters the journal.
+        if let Some(route) = &dispatch.source_route {
+            let sandproof_protocol::checkpoint::Action::Checkpoint { expected, .. } =
+                &dispatch.intent.request.action
+            else {
+                return Err(ApplicationError::Conflict);
+            };
+            if inner
+                .journal
+                .checkpoint_restored_ingress_closed(&route.operation)
+                .map_err(map_journal)?
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            let process = inner
+                .journal
+                .source_for_capture::<H::Evidence>(native.sandbox())
+                .map_err(map_journal)?;
+            inner
+                .journal
+                .checkpoint_restored_branch_source(
+                    root,
+                    (&expected.execution, &dispatch.intent.operation),
+                    route,
+                    &native,
+                    &process,
+                )
+                .map_err(map_journal)?;
+        }
         let (driver, version) = prepare(&inner.host, &native)?;
         let backing = if observe {
             None
@@ -553,20 +615,20 @@ fn require_validation_template(
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
-    /// Read the original scope from the exact adopted manifest for this reader.
+    /// Read the scope and single-candidate bytes from the exact adopted manifest.
     ///
     /// # Errors
     /// Refuses a different owner, adoption, revision or registered node.
-    pub fn checkpoint_material_scope(
+    pub fn checkpoint_restore_material_bounds(
         &self,
         context: &AuthenticatedCenterContext,
         root: &Path,
         work: &CheckpointMaterialWork,
         revision: &sandproof_protocol::ResourceId,
-    ) -> Result<sandproof_protocol::ResourceId, ApplicationError> {
+    ) -> Result<(sandproof_protocol::ResourceId, NonZeroU64), ApplicationError> {
         self.with_checkpoint_journal(context, &work.node, |journal| {
             journal
-                .checkpoint_material_scope(root, work, revision)
+                .checkpoint_restore_material_bounds(root, work, revision)
                 .map_err(map_journal)
         })
     }

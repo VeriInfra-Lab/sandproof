@@ -10,9 +10,10 @@ use sandproof_center_core::{DecisionError, Sandbox, SessionPhase};
 use sandproof_center_store::authority::AuthorityError;
 use sandproof_protocol::{
     TenantId,
+    checkpoint::{TargetId, restore::RestoreRouteIdentity},
     lifecycle::{
-        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
-        SessionId,
+        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness,
+        LifecycleAccessIdentity, LifecycleOperation, SessionId,
     },
 };
 use std::sync::{
@@ -50,6 +51,35 @@ impl CurrentObservationError {
     }
 }
 
+fn renewal_checkpoint_route(
+    view: &crate::PublicSnapshot,
+    current: &AcceptedLifecycleIntent,
+) -> Result<Option<RestoreRouteIdentity>, CurrentObservationError> {
+    let LifecycleOperation::Renew { incarnation, .. } = current.request.operation else {
+        return Ok(None);
+    };
+    let binding = &current.request.binding;
+    let identity = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: current.center.clone(),
+        node: binding.node.clone(),
+        session: binding.session.clone(),
+        operation: binding.key.clone(),
+        accepted_version: current.accepted_version,
+        incarnation,
+    };
+    let mut candidates = view.restored_routes.iter().filter(|route| {
+        matches!(route.execution.target, TargetId::Original { .. })
+            && route.matches_parent(&identity)
+            && !view.restored_fenced(route)
+    });
+    let route = candidates.next().cloned();
+    if candidates.next().is_some() || (route.is_none() && view.checkpoint_fenced(&identity, None)) {
+        return Err(CurrentObservationError::Pending);
+    }
+    Ok(route)
+}
+
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
     /// The protected existing node clock/freshness policy is reused; setting it
     /// does not provision a profile or install a public route.
@@ -85,8 +115,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         // A Renew changes the current key/version, not the execution's Create
         // source. Query that original source and retain the real current value
         // in the response; never relabel Renew as another Create.
-        let state = self.snapshot().map_err(CurrentObservationError::Shared)?;
-        let session = state
+        let view = self
+            .public_snapshot()
+            .map_err(CurrentObservationError::Shared)?;
+        let session = view
+            .state
             .lifecycle_session(
                 &intent.request.binding.key.owner,
                 &intent.request.binding.session,
@@ -106,12 +139,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .first()
             .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?
             .intent();
+        let checkpoint_route = renewal_checkpoint_route(&view, intent)?;
         let before = self.now().map_err(CurrentObservationError::Shared)?;
         let budget = time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
-        let view = self
-            .hosts
-            .observe_lifecycle_create(original, budget)
-            .map_err(CurrentObservationError::Host)?;
+        let view = match &checkpoint_route {
+            Some(selected) => self
+                .hosts
+                .observe_checkpoint_create(original, selected, budget),
+            None => self.hosts.observe_lifecycle_create(original, budget),
+        }
+        .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
         if after < before {
             return Err(CurrentObservationError::Shared(PortError::OutcomeUnknown));
@@ -139,6 +176,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 },
             );
         };
+        if matches!(intent.request.operation, LifecycleOperation::Renew { .. }) {
+            let current = self
+                .public_snapshot()
+                .map_err(CurrentObservationError::Shared)?;
+            if renewal_checkpoint_route(&current, intent)? != checkpoint_route {
+                return Err(CurrentObservationError::Superseded);
+            }
+            time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
+        }
         if policy
             .healthy_until(before, after, facts.observed_at_ms)
             .is_none()

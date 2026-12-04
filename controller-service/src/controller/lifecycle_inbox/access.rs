@@ -108,6 +108,26 @@ impl ControllerJournal {
         original: &LifecycleAccessIdentity,
         context: &AuthenticatedCenterContext,
     ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        self.checkpoint_management_route(original, context, false)
+    }
+
+    // Only published retirement may use a compacted Renew as a lookup hint.
+    // Its caller also compares the full original Restore fence, preparation
+    // and selected listener under the native gate before any guest action.
+    pub(crate) fn checkpoint_restore_retirement_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        self.checkpoint_management_route(original, context, true)
+    }
+
+    fn checkpoint_management_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        allow_compacted_renew: bool,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
         use sandproof_protocol::lifecycle::TerminalStatus;
 
         original
@@ -137,12 +157,24 @@ impl ControllerJournal {
             }
             return Err(JournalError::UnresolvedAction);
         };
-        if !session.entries.iter().any(|entry| {
-            let binding = &entry.intent.request.binding;
-            entry.intent.accepted_version == original.accepted_version
-                && binding.key == original.operation
-                && binding.node == original.node
-        }) {
+        let retained = session
+            .entries
+            .iter()
+            .find(|entry| entry.intent.accepted_version == original.accepted_version);
+        let readback = match retained {
+            Some(entry) => {
+                entry.intent.request.binding.key == original.operation
+                    && entry.intent.request.binding.node == original.node
+            }
+            None => {
+                allow_compacted_renew
+                    && original.operation.window.get() == 2
+                    && session
+                        .compacted_sdk_through
+                        .is_some_and(|through| original.accepted_version <= through)
+            }
+        };
+        if !readback {
             return Err(JournalError::Conflict);
         }
         let current = &session

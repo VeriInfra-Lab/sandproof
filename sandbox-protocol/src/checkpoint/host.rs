@@ -215,6 +215,8 @@ pub struct SaveGuestCleanup {
 #[serde(deny_unknown_fields)]
 pub struct SaveDispatch {
     pub intent: SaveIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<super::restore::RestoreRouteIdentity>,
     pub parent: crate::lifecycle::LifecycleAccessIdentity,
 }
 
@@ -231,6 +233,15 @@ impl SaveDispatch {
             && self.parent.operation.owner == self.intent.operation.owner
             && self.parent.operation != self.intent.operation
             && self.parent.accepted_version == self.intent.lifecycle_version
+            && match self.source_route.as_ref() {
+                Some(route) => {
+                    route.matches_branch_source(&expected.execution, &self.intent.operation)
+                }
+                None => {
+                    !matches!(expected.execution.target, super::TargetId::Branch { .. })
+                        || expected.execution.generation.get() == 1
+                }
+            }
     }
 }
 

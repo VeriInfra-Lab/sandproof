@@ -1389,6 +1389,7 @@ mod checkpoint_save {
         let mut operation = fixture.request.operation.clone();
         operation.sequence = 8.try_into().unwrap();
         SaveDispatch {
+            source_route: None,
             intent: SaveIntent {
                 node: parent.node.clone(),
                 checkpoint: "cp-host-streams".try_into().unwrap(),

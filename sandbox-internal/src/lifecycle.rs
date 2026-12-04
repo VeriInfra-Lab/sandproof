@@ -24,6 +24,22 @@ pub const RESUME_OBSERVATION_BODY_BYTES: usize = 2 * REQUEST_BODY_BYTES + 16 * 1
 /// It bounds encoded bytes, not allocator capacity or whole-process memory.
 pub const MANIFEST_BODY_BYTES: usize = MAX_WRITABLE_DRIVES * 4096 * 6 + 64 * 1024;
 
+/// Authenticated name of the already-published replacement to observe.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointCreateObservationRequest {
+    pub original: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+    pub selected: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+}
+
+/// A protected observation bound to the requested physical listener identity.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointCreateObservationReply {
+    pub view: sandproof_protocol::lifecycle::CreateObservation,
+    pub selected: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+}
+
 #[derive(Debug)]
 pub enum CodecError {
     BodyTooLarge,

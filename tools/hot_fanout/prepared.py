@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from .control import identifier
-from .linux import ENVD_SHA256, LinuxGuest, _write_control
+from .linux import ENVD_SHA256, WHOLE_ROOT_SCOPE, LinuxGuest, _write_control
 from .service import serve_from_checkpoint
 
 WORK = Path("/run/sandproof-hot-fanout")
@@ -17,7 +17,7 @@ PORTS = range(31000, 31100)
 MOUNTINFO_LIMIT = 1024 * 1024
 LOGGER = logging.getLogger(__name__)
 
-def _configure_restore(restore, candidates, limits, native, envd):
+def _configure_restore(restore, candidates, limits, native, envd, *, reuse_historical=True):
     from .checkpoint_fork import BranchListeners
     from .checkpoint_restore_resources import RestoreCgroupBudget, RestoreResources
     from .checkpoint_restore_routes import RestoreRoutes, RestoreSourceCredentials
@@ -38,7 +38,8 @@ def _configure_restore(restore, candidates, limits, native, envd):
         root = restore.owner.state.parent
         resources = RestoreResources(restore, root / "restore-allocations", budget, limits["disk_bytes"])
         credentials = RestoreSourceCredentials(restore.owner, restore.ingress)
-        listeners = BranchListeners(restore.backend, native, root / "restore-listeners", workspace_envd=envd)
+        listeners = BranchListeners(restore.backend, native, root / "restore-listeners",
+                                    workspace_envd=envd, reusable=True)
         routes = RestoreRoutes(restore, resources, restore.ingress, listeners, credentials.lookup, PORTS)
     except (OSError, ValueError) as error:
         LOGGER.warning("protected Restore resources unavailable (%s, errno=%s)",
@@ -49,6 +50,9 @@ def _configure_restore(restore, candidates, limits, native, envd):
     def limit(plan, scope):
         if restore._load(plan) is not None:
             resources.limit_candidate(plan, scope)
+        elif (reuse_historical and plan.scope == restore.owner.scope == WHOLE_ROOT_SCOPE
+              and plan.target.kind == "branch" and plan.target.generation == 1):
+            budget.limit_initial_candidate(plan, scope)
 
     candidates.limit_candidate = limit
 
@@ -96,7 +100,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                        prove_continuity, registry=None, initial_checkpoint_id=None,
                        max_capture_history=None, capture_scratch=None, restore_resources=None,
                        staging_runtime_reserve_bytes=0,
-                       native=None, historical_envd=None, require_deltafs=True):
+                       native=None, historical_envd=None, require_deltafs=True, reuse_historical=True):
     """Bind workspace execution at the protected template preparation point.
 
     The caller owns the placement, the original runtime/incarnation and the
@@ -183,7 +187,8 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
             from .checkpoint_restore import RestoreGuest
             restore = RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry)
             if restore_resources is not None:
-                _configure_restore(restore, candidates, restore_resources, native, historical_envd)
+                _configure_restore(restore, candidates, restore_resources, native, historical_envd,
+                                   reuse_historical=reuse_historical)
             yield restore, start_probe, wait_for_tools
 
 
@@ -253,13 +258,16 @@ def serve_prepared_checkpoint(
                          envd_sha256=envd_sha256)
     context = (nullcontext((None, None, None)) if workspace is None else
                prepared_workspace(**workspace, native=backend, historical_envd=historical_envd,
-                                  require_deltafs=require_deltafs))
+                                  require_deltafs=require_deltafs, reuse_historical=not whole_vm))
     with context as (checkpoint, start_probe, wait_for_tools):
         if historical_fork and checkpoint is not None:
             from .checkpoint_fork import BranchListeners, HistoricalForkGuest
+            # Whole-VM rekey owns a separate guest lifecycle and retains its
+            # original listener layout. The same-VM product owns this registry.
+            registry = None if whole_vm or getattr(checkpoint, "product", None) is None else checkpoint.ingress
             listeners = BranchListeners(checkpoint.backend, backend, WORK / "historical-listeners",
-                                        workspace_envd=historical_envd)
-            checkpoint = HistoricalForkGuest(checkpoint, listeners, wait_for_tools=wait_for_tools)
+                                        workspace_envd=historical_envd, reusable=registry is not None)
+            checkpoint = HistoricalForkGuest(checkpoint, listeners, wait_for_tools=wait_for_tools, registry=registry)
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches, ports=PORTS,
                               workload=workload, checkpoint=checkpoint, whole_vm=whole_vm,

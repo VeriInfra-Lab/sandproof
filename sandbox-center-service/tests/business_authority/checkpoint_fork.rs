@@ -173,7 +173,7 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
         action: Action::Restore {
             expected: TargetPrecondition {
                 execution: placement.branches[1].clone(),
-                ..source
+                ..source.clone()
             },
             checkpoint: "history-b".try_into().unwrap(),
         },
@@ -298,6 +298,134 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
             .branch,
         placement.targets[1].sandbox
     );
+    finish_followup_restore(
+        &authority,
+        &restore_plan.host,
+        &request,
+        &source.execution,
+        &route,
+    );
+    assert!(
+        app.resolve_data_route(&replacement.envd_access_token)
+            .is_err()
+    );
+    assert_eq!(connect(1), Ok(sibling));
+}
+
+fn finish_followup_restore(
+    authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
+    request: &Request,
+    retired: &sandproof_protocol::checkpoint::TargetExecution,
+    previous: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+) {
+    use sandproof_center_service::checkpoint::RestoreSourceRelease;
+    use sandproof_protocol::checkpoint::restore::{RestoreActivationReceipt, RestorePoll};
+
+    let owner = &previous.operation.owner;
+    let Action::Restore {
+        expected,
+        checkpoint,
+    } = &request.action
+    else {
+        unreachable!();
+    };
+    let followup = Request {
+        sequence: 4.try_into().unwrap(),
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: previous.execution.clone(),
+                version: expected.version + 1,
+            },
+            checkpoint: checkpoint.clone(),
+        },
+        ..request.clone()
+    };
+
+    assert!(matches!(
+        authority.accept_checkpoint_restore(owner, &followup, NOW + 2),
+        Err(PortError::Busy)
+    ));
+    assert!(matches!(
+        authority.confirm_checkpoint_restore_source_release(
+            host,
+            &RestoreSourceRelease {
+                operation: previous.operation.clone(),
+                execution: previous.execution.clone(),
+                evidence: digest(91),
+            }
+        ),
+        Err(PortError::Conflict)
+    ));
+    authority
+        .confirm_checkpoint_restore_source_release(
+            host,
+            &RestoreSourceRelease {
+                operation: previous.operation.clone(),
+                execution: retired.clone(),
+                evidence: digest(91),
+            },
+        )
+        .unwrap();
+
+    let stale = Request {
+        action: request.action.clone(),
+        ..followup.clone()
+    };
+    assert!(matches!(
+        authority.accept_checkpoint_restore(owner, &stale, NOW + 2),
+        Err(PortError::Conflict)
+    ));
+    let accepted = authority
+        .accept_checkpoint_restore(owner, &followup, NOW + 2)
+        .unwrap();
+    let (dispatch, poll) = authority
+        .checkpoint_restore_dispatch(host, &accepted.operation)
+        .unwrap();
+    assert_eq!(poll, RestorePoll::Start);
+    assert_eq!(dispatch.source_route.as_ref(), Some(previous));
+    assert_eq!(dispatch.candidate.generation.get(), 3);
+    let mut foreign = dispatch.clone();
+    foreign.source_route.as_mut().unwrap().execution.generation = retired.generation;
+    assert!(!foreign.valid());
+    let prepared = digest(92);
+    let plan = authority
+        .checkpoint_reconciliation(&accepted.operation)
+        .unwrap();
+    authority
+        .reconcile_restore_selection(
+            host,
+            &CheckpointReceipt {
+                plan,
+                disposition: HostDisposition::Prepared {
+                    candidates: vec![CandidateEvidence {
+                        execution: dispatch.candidate.clone(),
+                        port: None,
+                        prepared,
+                    }],
+                },
+            },
+            NOW + 2,
+        )
+        .unwrap();
+    let (permit, poll) = authority
+        .checkpoint_restore_activation_dispatch(host, &accepted.operation, NOW + 2)
+        .unwrap();
+    assert_eq!(poll, RestorePoll::Start);
+    assert_ne!(permit.port, previous.port);
+    assert_eq!(permit.dispatch, dispatch);
+    authority
+        .publish_checkpoint_restore_activation(
+            host,
+            &RestoreActivationReceipt {
+                permit,
+                activated: digest(93),
+                listener: digest(94),
+                source_revoked: digest(95),
+            },
+            NOW + 2,
+        )
+        .unwrap();
 }
 
 #[test]

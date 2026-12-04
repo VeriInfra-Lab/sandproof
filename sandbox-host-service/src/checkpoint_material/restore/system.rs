@@ -79,6 +79,7 @@ impl RegisteredRestorePlan {
                     TargetId::Original { .. } => None,
                     TargetId::Branch { branch } => Some(branch.clone()),
                 },
+                source_route: original.source_route.clone(),
                 reader,
                 original_prepare: original.original_prepare,
                 runtime_id: runtime,
@@ -127,6 +128,15 @@ impl RegisteredRestorePlan {
             CheckpointPreparationStatus::Absent | CheckpointPreparationStatus::Unknown(_) => {
                 Ok(None)
             }
+        }
+    }
+
+    /// Bind the already observed pre-fence refusal to the authenticated dispatch.
+    #[must_use]
+    pub fn admission_refusal_receipt(&self, evidence: ContentDigest) -> RestorePreparationReceipt {
+        RestorePreparationReceipt {
+            dispatch: self.dispatch.clone(),
+            status: RestorePreparationStatus::AdmissionRefused { evidence },
         }
     }
 
@@ -226,7 +236,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         ) -> Result<
             (
                 T,
-                Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
+                Option<sandproof_controller_service::application::CheckpointRestoreControlEvidence>,
             ),
             JournalError,
         > + Send

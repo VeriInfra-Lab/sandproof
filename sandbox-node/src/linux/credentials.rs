@@ -63,6 +63,14 @@ const MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256: &str =
 const MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION: &str = "stable-memcg-a-save-cleanup-r3";
 const MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256: &str =
     "8e540288a4b8299f984892b8a322b941e8c403e666d9a7ddb781125a7e7ed486";
+const MEMCG_SESSION_RESTORE_REVISION: &str = "stable-memcg-session-restore-v1";
+const MEMCG_SESSION_RESTORE_ROOTFS_SHA256: &str =
+    "5881b496d332c4889b7698f0f7838e1bb55d7513ea9e7fc7092f364ac8d4bf42";
+const MEMCG_SESSION_RETIRE_SDK_REVISION: &str = "stable-memcg-session-retire-sdk-v1";
+const MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256: &str =
+    "18424a2259afbb00eaeda487abbd30123fe0b4e5bcabbb4393697c29b421efcf";
+const MEMCG_REPEAT_RESTORE_REVISION: &str = "stable-memcg-repeat-restore-v1";
+const MEMCG_REPEAT_KEEP_TWO_REVISION: &str = "stable-memcg-repeat-keep2-v1";
 
 fn is_whole_root_revision(revision: &str) -> bool {
     matches!(
@@ -77,14 +85,24 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
+            | MEMCG_SESSION_RESTORE_REVISION
+            | MEMCG_SESSION_RETIRE_SDK_REVISION
+            | MEMCG_REPEAT_RESTORE_REVISION
+            | MEMCG_REPEAT_KEEP_TWO_REVISION
     )
 }
 
 fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
+        MEMCG_SESSION_RESTORE_REVISION => Some(MEMCG_SESSION_RESTORE_ROOTFS_SHA256),
+        MEMCG_SESSION_RETIRE_SDK_REVISION => Some(MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
+        #[cfg(feature = "repeat-restore-acceptance")]
+        MEMCG_REPEAT_RESTORE_REVISION => option_env!("SANDPROOF_REPEAT_RESTORE_ROOTFS_SHA256"),
+        #[cfg(feature = "repeat-restore-acceptance")]
+        MEMCG_REPEAT_KEEP_TWO_REVISION => option_env!("SANDPROOF_REPEAT_KEEP2_ROOTFS_SHA256"),
         MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION => Some(MEMCG_WHOLE_ROOT_B_ONLY_V7_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_FORK4_REVISION => Some(MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256),
         MEMCG_STABLE_REVISION => Some(MEMCG_STABLE_ROOTFS_SHA256),
@@ -197,6 +215,13 @@ pub(super) fn workcheckpoint_boot(
     {
         return Err("partial-start requires its separately pinned acceptance runner".into());
     }
+    if matches!(
+        template.revision.as_str(),
+        MEMCG_REPEAT_RESTORE_REVISION | MEMCG_REPEAT_KEEP_TWO_REVISION
+    ) && memcg_rootfs(&template.revision).is_none()
+    {
+        return Err("repeat Restore trials require their separately pinned acceptance host".into());
+    }
     if (template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE)
         != (is_whole_root_revision(&template.revision))
     {
@@ -212,6 +237,10 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
+            | MEMCG_SESSION_RESTORE_REVISION
+            | MEMCG_SESSION_RETIRE_SDK_REVISION
+            | MEMCG_REPEAT_RESTORE_REVISION
+            | MEMCG_REPEAT_KEEP_TWO_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
         startup.user == "ubuntu"
             && startup.workdir == "/home/ubuntu"
@@ -709,6 +738,65 @@ mod hot_fanout_tests {
     }
 
     #[test]
+    fn ordinary_restore_guest_revisions_keep_distinct_exact_boot_pins() {
+        let mut template = descriptor();
+        template.template_id = MEMCG_WHOLE_ROOT_TEMPLATE.into();
+        let (kernel, kernel_bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+        template.kernel.sha256 = kernel.into();
+        template.kernel.size_bytes = kernel_bytes;
+        template.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        template.resources.disk_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        template.resources.memory_mib = 2048;
+        template.resources.host_memory_bytes = 3072 * 1024 * 1024;
+        template.startup = Some(sandproof_controller_service::templates::TemplateStartup {
+            env_vars: Default::default(),
+            user: "ubuntu".into(),
+            workdir: "/home/ubuntu".into(),
+            argv: Vec::new(),
+        });
+        let pin_for = |template: &TemplateBinding| HotFanoutTemplate {
+            descriptor_digest: template.canonical_digest().unwrap(),
+            checkpoint_id: "trained".into(),
+            max_branches: 2,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-whole-root-v1".try_into().unwrap()),
+        };
+        for (revision, expected, foreign) in [
+            (
+                MEMCG_SESSION_RESTORE_REVISION,
+                MEMCG_SESSION_RESTORE_ROOTFS_SHA256,
+                MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_RETIRE_SDK_REVISION,
+                MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
+                MEMCG_SESSION_RESTORE_ROOTFS_SHA256,
+            ),
+        ] {
+            template.revision = revision.into();
+            template.rootfs.sha256 = expected.into();
+            let pin = pin_for(&template);
+            assert_eq!(
+                workcheckpoint_boot(Some(&pin), Some(&template)).unwrap(),
+                (true, Some(WorkcheckpointKernel::MemcgStableV1))
+            );
+            assert!(workcheckpoint_boot(None, Some(&template)).is_err());
+            let mut wrong = template.clone();
+            wrong.rootfs.sha256 = foreign.into();
+            assert!(workcheckpoint_boot(Some(&pin_for(&wrong)), Some(&wrong)).is_err());
+            wrong = template.clone();
+            wrong.startup.as_mut().unwrap().user = "root".into();
+            assert!(workcheckpoint_boot(Some(&pin_for(&wrong)), Some(&wrong)).is_err());
+            wrong = template.clone();
+            wrong.startup.as_mut().unwrap().workdir = "/root".into();
+            assert!(workcheckpoint_boot(Some(&pin_for(&wrong)), Some(&wrong)).is_err());
+            wrong = template.clone();
+            wrong.owner = Some(190);
+            assert!(workcheckpoint_boot(Some(&pin), Some(&wrong)).is_err());
+        }
+    }
+
+    #[test]
     fn pin_checks_exact_local_owner_artifacts_and_revision() {
         let mut template = descriptor();
         let pin = HotFanoutTemplate {
@@ -1114,6 +1202,23 @@ mod hot_fanout_tests {
             )
             .is_err()
         );
+        for revision in [
+            MEMCG_REPEAT_RESTORE_REVISION,
+            MEMCG_REPEAT_KEEP_TWO_REVISION,
+        ] {
+            let mut repeated = v7.clone();
+            repeated.revision = revision.into();
+            // Neither revision inherits the published v7 rootfs or the
+            // other trial's pin. The acceptance binary may enable one.
+            assert!(approved_hot_template(Some(&fixed_pin(&repeated)), Some(&repeated)).is_err());
+            if let Some(rootfs) = memcg_rootfs(revision) {
+                repeated.rootfs.sha256 = rootfs.into();
+                assert!(
+                    approved_hot_template(Some(&fixed_pin(&repeated)), Some(&repeated)).is_ok()
+                );
+                assert!(approved_hot_template(Some(&pin_for(&repeated)), Some(&repeated)).is_err());
+            }
+        }
         let mut v6_with_v7_assets = changed.clone();
         v6_with_v7_assets
             .rootfs

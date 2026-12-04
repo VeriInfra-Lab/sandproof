@@ -2,11 +2,14 @@ use super::{Allocation, CheckpointLedger, Failure, HostDisposition, Progress, Re
 use sandproof_center_core::{CenterState, DecisionError};
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use sandproof_protocol::{
-    checkpoint::restore::{
-        RestoreActivationPermit, RestoreActivationReceipt, RestoreRouteIdentity,
+    checkpoint::{
+        TargetExecution,
+        restore::{RestoreActivationPermit, RestoreActivationReceipt, RestoreRouteIdentity},
     },
+    internal::NodeIdentity,
     lifecycle::{
-        ContentDigest, LifecycleOperation, SessionId, TerminalLifecycleObservation, TerminalStatus,
+        ContentDigest, LifecycleOperation, OperationKey, SessionId, TerminalLifecycleObservation,
+        TerminalStatus,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -103,6 +106,7 @@ impl Record {
                 && dispatch.operation == plan.operation && dispatch.request == plan.request
                 && dispatch.carrier.node == plan.host
                 && Some(dispatch.carrier.accepted_version) == plan.lifecycle_version
+                && dispatch.source_route == plan.source_route
                 && dispatch.template_revision == plan.template_revision
                 && Some(dispatch.manifest) == plan.input_manifest && Some(dispatch.adoption) == plan.input_adoption
                 && super::restore::prepare_digest(plan) == Ok(dispatch.original_prepare)
@@ -215,6 +219,33 @@ impl CheckpointLedger {
             settled |= row.settle_carrier_exit(terminal, incarnation, expires)?;
         }
         Ok(settled)
+    }
+
+    /// Snapshot the prior published route only after its old writer was retired.
+    pub(crate) fn released_branch_source_route(
+        &self,
+        operation: &OperationKey,
+        source: &TargetExecution,
+        host: &NodeIdentity,
+    ) -> Option<RestoreRouteIdentity> {
+        let mut matching = self.records.iter().filter_map(|row| {
+            let receipt = row.published_restore_activation()?;
+            let dispatch = &receipt.permit.dispatch;
+            let route = RestoreRouteIdentity {
+                operation: dispatch.operation.clone(),
+                execution: dispatch.candidate.clone(),
+                port: receipt.permit.port,
+                listener: receipt.listener,
+            };
+            (row.source_release
+                .as_ref()
+                .is_some_and(|release| row.valid_source_release(release))
+                && dispatch.carrier.node == *host
+                && route.matches_branch_source(source, operation))
+            .then_some(route)
+        });
+        let original = matching.next()?;
+        matching.next().is_none().then_some(original)
     }
 
     pub(crate) fn restored_routes(&self, center: &CenterState) -> Vec<RestoreRouteIdentity> {

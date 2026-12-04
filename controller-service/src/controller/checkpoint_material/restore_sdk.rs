@@ -13,8 +13,11 @@ use crate::{
     controller::branching::host_branch_port_held,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
-use serde::Serialize;
+use sandproof_protocol::{
+    checkpoint::{TargetExecution, TargetId, restore::RestoreRouteIdentity},
+    lifecycle::{ContentDigest, LifecycleAccessIdentity, OperationKey},
+};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const TABLE: &str = "host_checkpoint_restore_sdk";
@@ -33,7 +36,14 @@ const ROUTE_SQL: &str = "CREATE TABLE host_checkpoint_restore_sdk_route (
     route BLOB NOT NULL CHECK(length(route) BETWEEN 1 AND 16384)
 )";
 
-#[derive(Serialize)]
+const RETIREMENTS: &str = "host_checkpoint_restore_source_retired";
+const RETIREMENT_SQL: &str = "CREATE TABLE host_checkpoint_restore_source_retired (
+    operation BLOB PRIMARY KEY NOT NULL REFERENCES host_checkpoint_restore_sdk_route(operation),
+    evidence BLOB NOT NULL CHECK(length(evidence)=32)
+)";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct RouteBinding {
     route: RestoreRouteIdentity,
     carrier: HostBranchParent,
@@ -86,6 +96,10 @@ fn exact_schema(
 pub(super) fn configure(connection: &Connection) -> Result<bool, JournalError> {
     let sdk = schema(connection)?;
     let routes = exact_schema(connection, ROUTES, ROUTE_SQL)?;
+    let retired = exact_schema(connection, RETIREMENTS, RETIREMENT_SQL)?;
+    if retired && !routes {
+        return Err(JournalError::CorruptStore);
+    }
     if !sdk {
         if routes {
             return Err(JournalError::CorruptStore);
@@ -95,7 +109,52 @@ pub(super) fn configure(connection: &Connection) -> Result<bool, JournalError> {
     if !routes {
         connection.execute_batch(ROUTE_SQL)?;
     }
-    Ok(!sdk || !routes)
+    if !retired {
+        connection.execute_batch(RETIREMENT_SQL)?;
+    }
+    Ok(!sdk || !routes || !retired)
+}
+
+pub(super) fn matches_retired_source(
+    connection: &Connection,
+    operation: &[u8],
+) -> Result<bool, JournalError> {
+    if !exact_schema(connection, RETIREMENTS, RETIREMENT_SQL)? {
+        return Err(JournalError::UnsupportedStore);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_source_retired WHERE operation=?1 AND evidence!=zeroblob(32))",
+        [operation],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn matches_retired_branch_binding(
+    connection: &Connection,
+    binding: &PreparationBinding<'_>,
+) -> Result<bool, JournalError> {
+    let (Some(route), Some(branch)) = (&binding.original.source_route, binding.branch) else {
+        return Err(JournalError::Conflict);
+    };
+    let operation = serde_json::to_vec(&route.operation)?;
+    if !matches_retired_source(connection, &operation)? {
+        return Ok(false);
+    }
+    let expected = serde_json::to_vec(&RouteBinding {
+        route: route.clone(),
+        carrier: binding.carrier.clone(),
+        process: binding.process.clone(),
+        branch: Some(branch.selector.clone()),
+    })?;
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk_route r
+         JOIN host_checkpoint_restore_sdk sdk ON sdk.operation=r.operation
+         JOIN host_checkpoint_restore_fence f ON f.operation=r.operation
+         WHERE r.operation=?1 AND r.route=?2 AND sdk.binding=f.binding
+         AND sdk.sandbox=f.sandbox AND sdk.generation=f.generation AND sdk.port=?3 AND f.source_open=0)",
+        params![operation, expected, route.port.get()],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn has_assignment(
@@ -242,6 +301,144 @@ impl ControllerJournal {
         }
         self.committed_world.check_identity(connection)?;
         Ok(RestoreSdkAssignment { port, credential })
+    }
+
+    /// Select the confirmed replacement listener on this original lifecycle carrier.
+    /// A closed source with no exact replacement is still unobservable.
+    pub(crate) fn checkpoint_original_lifecycle_listener(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        selected: &RestoreRouteIdentity,
+        carrier: &HostBranchParent,
+        process: &SourceProcessIdentity,
+    ) -> Result<RestoreSdkAssignment, JournalError> {
+        if !self.checkpoint_restore_ingress_closed(carrier.sandbox(), carrier.generation())? {
+            return Err(JournalError::Conflict);
+        }
+        let connection = &self.journal.connection;
+        if !schema(connection)? || !exact_schema(connection, ROUTES, ROUTE_SQL)? {
+            return Err(JournalError::UnresolvedAction);
+        }
+        let (raw, credential, port): (Vec<u8>, String, u16) = connection
+            .query_row(
+                "SELECT r.route,s.credential,s.port FROM host_checkpoint_restore_sdk_route r
+                 JOIN host_checkpoint_restore_sdk s ON s.operation=r.operation
+                 JOIN host_checkpoint_restore_fence f ON f.operation=s.operation
+                 LEFT JOIN host_checkpoint_restore_branch_fence b ON b.operation=f.operation
+                 WHERE r.operation=?1 AND s.sandbox=?2 AND s.generation=?3 AND f.sandbox=s.sandbox
+                   AND f.generation=s.generation AND f.binding=s.binding AND f.source_open=0
+                   AND b.operation IS NULL",
+                params![
+                    serde_json::to_vec(&selected.operation)?,
+                    carrier.sandbox().0.to_be_bytes(),
+                    carrier.generation().to_be_bytes()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(JournalError::UnresolvedAction)?;
+        let binding: RouteBinding = serde_json::from_slice(&raw)?;
+        let route = binding.route;
+        let port = BranchRelayPort::new(port).ok_or(JournalError::Conflict)?;
+        if route != *selected
+            || binding.carrier != *carrier
+            || binding.process != *process
+            || binding.branch.is_some()
+            || !matches!(route.execution.target, TargetId::Original { .. })
+            || !route.matches_parent(identity)
+            || route.port != port.nonzero()
+            || !valid(&credential)
+            || host_branch_port_held(connection, carrier, port)?
+            || self.checkpoint_restored_ingress_closed(&route.operation)?
+        {
+            return Err(JournalError::Conflict);
+        }
+        self.committed_world.check_identity(connection)?;
+        Ok(RestoreSdkAssignment { port, credential })
+    }
+
+    /// Persist exact old-source retirement while the caller holds the original
+    /// recovery gate. A repeated observation returns the original proof.
+    pub(crate) fn confirm_checkpoint_source_retirement(
+        &mut self,
+        root: &Path,
+        original: &PreparationBinding<'_>,
+        route: &RestoreRouteIdentity,
+        evidence: ContentDigest,
+    ) -> Result<(), JournalError> {
+        if route.operation != original.original.reader.operation || *evidence.as_bytes() == [0; 32]
+        {
+            return Err(JournalError::ConflictingReceipt);
+        }
+        let (operation, binding) = original.key_and_bytes()?;
+        let exact_route = serde_json::to_vec(&RouteBinding {
+            route: route.clone(),
+            carrier: original.carrier.clone(),
+            process: original.process.clone(),
+            branch: original.branch.map(|scope| scope.selector.clone()),
+        })?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        if !exact_schema(&tx, RETIREMENTS, RETIREMENT_SQL)? {
+            return Err(JournalError::UnsupportedStore);
+        }
+        let stored: Option<Option<Vec<u8>>> = tx.query_row(
+            "SELECT retired.evidence FROM host_checkpoint_restore_sdk_route r
+             JOIN host_checkpoint_restore_sdk s ON s.operation=r.operation
+             JOIN host_checkpoint_restore_fence f ON f.operation=s.operation
+             LEFT JOIN host_checkpoint_restore_source_retired retired ON retired.operation=r.operation
+             WHERE r.operation=?1 AND r.route=?2 AND s.binding=?3 AND f.binding=s.binding
+             AND f.source_open=0 AND s.port=?4",
+            params![operation, exact_route, binding, route.port.get()],
+            |row| row.get(0),
+        ).optional()?;
+        match stored {
+            None => return Err(JournalError::Conflict),
+            Some(Some(prior)) => {
+                return if prior == evidence.as_bytes().as_slice() {
+                    Ok(())
+                } else {
+                    Err(JournalError::ConflictingReceipt)
+                };
+            }
+            Some(None) => {}
+        }
+        tx.execute(
+            "INSERT INTO host_checkpoint_restore_source_retired(operation,evidence) VALUES (?1,?2)",
+            params![operation, evidence.as_bytes()],
+        )?;
+        tx.commit()
+    }
+
+    /// Resolve the selected execution as a new original branch source.
+    ///
+    /// Callers hold the current carrier and original management gate. The
+    /// branch selector is re-read from the active batch, while the assignment
+    /// is served only from the confirmed replacement row for this generation.
+    pub(crate) fn checkpoint_restored_branch_source(
+        &self,
+        root: &Path,
+        source: (&TargetExecution, &OperationKey),
+        route: &RestoreRouteIdentity,
+        carrier: &HostBranchParent,
+        process: &SourceProcessIdentity,
+    ) -> Result<RestoreSdkAssignment, JournalError> {
+        let (source, operation) = source;
+        let TargetId::Branch { branch } = &source.target else {
+            return Err(JournalError::Conflict);
+        };
+        if !route.matches_branch_source(source, operation) {
+            return Err(JournalError::Conflict);
+        }
+        let selector = self.checkpoint_restore_branch_selector(carrier, branch)?;
+        let assignment =
+            self.checkpoint_restored_sdk_route(root, route, carrier, process, Some(&selector))?;
+        let connection = &self.journal.connection;
+        if !matches_retired_source(connection, &serde_json::to_vec(&route.operation)?)? {
+            return Err(JournalError::Conflict);
+        }
+        self.committed_world.check_identity(connection)?;
+        Ok(assignment)
     }
 
     pub(crate) fn checkpoint_restore_sdk(

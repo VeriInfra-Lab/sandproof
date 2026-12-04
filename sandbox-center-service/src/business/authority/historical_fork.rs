@@ -260,6 +260,7 @@ impl SharedBusinessAuthority {
                 host: node.clone(),
                 allocation,
                 lifecycle_version: None,
+                source_route: None,
                 template_revision: saved.template_revision,
                 input_manifest: Some(manifest),
                 input_adoption: Some(adoption),

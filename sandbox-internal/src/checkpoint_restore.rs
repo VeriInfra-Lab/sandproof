@@ -80,6 +80,7 @@ impl RestorePreparationCall {
         reply.dispatch == self.dispatch
             && match reply.status {
                 RestorePreparationStatus::Prepared { prepared }
+                | RestorePreparationStatus::AdmissionRefused { evidence: prepared }
                 | RestorePreparationStatus::CleaningUp { evidence: prepared } => {
                     *prepared.as_bytes() != [0; 32]
                 }
@@ -131,6 +132,8 @@ pub enum RestorePhaseStatus {
         port: NonZeroU16,
         listener: ContentDigest,
         evidence: ContentDigest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reader: Option<sandproof_controller_service::CheckpointMaterialReaderReleased>,
     },
 }
 
@@ -180,7 +183,6 @@ impl RestorePhaseCall {
     /// The protected response must acknowledge this exact operation and cut.
     #[must_use]
     pub fn accepts(&self, reply: &RestorePhaseReceipt) -> bool {
-        use sandproof_protocol::checkpoint::Action;
         if reply.dispatch != self.dispatch {
             return false;
         }
@@ -193,17 +195,10 @@ impl RestorePhaseCall {
                     reader,
                 },
             ) => {
-                let Action::Restore { checkpoint, .. } = &self.dispatch.request.action else {
-                    return false;
-                };
                 refusal == original
                     && present(*refusal)
                     && present(*listener)
-                    && reader.operation == self.dispatch.operation
-                    && reader.node == self.dispatch.carrier.node
-                    && reader.checkpoint.as_str() == checkpoint.as_str()
-                    && reader.manifest == self.dispatch.manifest
-                    && reader.adoption == self.dispatch.adoption
+                    && self.matches_reader_release(reader)
             }
             (
                 RestorePhaseAction::RetireSource {
@@ -217,10 +212,35 @@ impl RestorePhaseCall {
                     port: actual,
                     listener: active,
                     evidence,
+                    reader,
                 },
-            ) => prepared == observed && port == actual && listener == active && present(*evidence),
+            ) => {
+                prepared == observed
+                    && port == actual
+                    && listener == active
+                    && present(*evidence)
+                    && reader
+                        .as_ref()
+                        .is_none_or(|reader| self.matches_reader_release(reader))
+            }
             _ => false,
         }
+    }
+
+    fn matches_reader_release(
+        &self,
+        reader: &sandproof_controller_service::CheckpointMaterialReaderReleased,
+    ) -> bool {
+        let sandproof_protocol::checkpoint::Action::Restore { checkpoint, .. } =
+            &self.dispatch.request.action
+        else {
+            return false;
+        };
+        reader.operation == self.dispatch.operation
+            && reader.node == self.dispatch.carrier.node
+            && reader.checkpoint.as_str() == checkpoint.as_str()
+            && reader.manifest == self.dispatch.manifest
+            && reader.adoption == self.dispatch.adoption
     }
 }
 

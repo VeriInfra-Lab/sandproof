@@ -25,6 +25,7 @@ use sandproof_protocol::{
         Action, Checkpoint, CheckpointId, Completion, Failure, ForkSource, OperationView, Outcome,
         Request, TargetExecution, TargetId, TargetPrecondition,
         host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial},
+        restore::RestoreRouteIdentity,
     },
     internal::NodeIdentity,
     lifecycle::{ContentDigest, OperationKey, SessionId},
@@ -141,6 +142,8 @@ pub struct CheckpointPlan {
     pub host: NodeIdentity,
     pub allocation: Allocation,
     pub lifecycle_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<RestoreRouteIdentity>,
     pub template_revision: ResourceId,
     pub input_manifest: Option<ContentDigest>,
     pub input_adoption: Option<ContentDigest>,
@@ -403,6 +406,11 @@ impl CheckpointPlan {
             || self.lifecycle_version.is_some() != target(&self.request.action).is_some()
             || self.input_manifest.is_some() != source(&self.request.action).is_some()
             || self.input_adoption.is_some() != self.input_manifest.is_some()
+            || self.source_route.as_ref().is_some_and(|route| {
+                !matches!(&self.request.action,
+                    Action::Checkpoint { expected, .. } | Action::Restore { expected, .. }
+                    if route.matches_branch_source(&expected.execution, &self.operation))
+            })
             || !material::valid_parents(&self.physical_parents)
             || (!matches!(self.allocation, Allocation::Save { .. })
                 && !self.physical_parents.is_empty())
@@ -1242,15 +1250,16 @@ impl CheckpointLedger {
         self.records
             .iter()
             .filter(|row| {
-                !row.settled()
-                    && matches!(
-                        row.recovery_selection(),
-                        Some(
-                            RecoverySelection::Undecided
-                                | RecoverySelection::UseReplacement
-                                | RecoverySelection::KeepSource
+                row.activated() && (row.source_retirement_pending() || row.reader_held())
+                    || !row.settled()
+                        && matches!(
+                            row.recovery_selection(),
+                            Some(
+                                RecoverySelection::Undecided
+                                    | RecoverySelection::UseReplacement
+                                    | RecoverySelection::KeepSource
+                            )
                         )
-                    )
             })
             .map(|row| (row.plan.operation.clone(), row.plan.host.clone()))
             .collect()

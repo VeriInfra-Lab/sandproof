@@ -670,6 +670,27 @@ impl WorkRecovery for NodeHost {
             })
     }
 
+    fn observe_checkpoint_lifecycle_activation(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        assignment: &sandproof_controller_service::application::RestoreSdkAssignment,
+    ) -> Option<WorkReceipt<Self::Evidence>> {
+        match self
+            .worker
+            .observe_checkpoint_activation(action, assignment)
+        {
+            Ok(receipt) => Some(receipt),
+            Err(error) => {
+                crate::linux::emit_work_fault(
+                    FaultStage::Observe,
+                    FaultContext::action(action),
+                    error.as_ref(),
+                );
+                None
+            }
+        }
+    }
+
     fn observe(&self, action: &WorkAction<core::EffectId>) -> Option<WorkReceipt<Self::Evidence>> {
         match self.worker.observe_action(action) {
             Ok(receipt) => Some(receipt),

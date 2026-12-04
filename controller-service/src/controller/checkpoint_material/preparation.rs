@@ -6,6 +6,7 @@ use crate::{
     capture::SourceProcessIdentity,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use sandproof_protocol::checkpoint::{TargetId, restore::RestoreRouteIdentity};
 use sandproof_protocol::{ResourceId, SandboxId, lifecycle::ContentDigest};
 use serde::Serialize;
 use std::{collections::HashSet, num::NonZeroU64, path::Path};
@@ -52,6 +53,9 @@ pub struct CheckpointPreparation {
     /// Branch identity from the accepted Restore, when C is a derived branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_branch: Option<SandboxId>,
+    /// A previously selected and retired branch is identified by its exact installed route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<RestoreRouteIdentity>,
     pub reader: CheckpointMaterialWork,
     /// Digest of the immutable accepted key, inputs and allocation before dispatch.
     pub original_prepare: ContentDigest,
@@ -94,6 +98,21 @@ impl PreparationBinding<'_> {
         let plans = &work.candidate_plans;
         if self.branch.map(|branch| &branch.selector.branch) != work.restore_branch.as_ref()
             || (self.branch.is_some() && work.domain != CheckpointPreparationDomain::Restore)
+            || work.source_route.as_ref().is_some_and(|route| {
+                self.branch.is_none_or(|scope| {
+                    route.execution.target
+                        != (TargetId::Branch {
+                            branch: scope.selector.branch.clone(),
+                        })
+                        || route.port.get() != scope.port
+                        || !route.matches_branch_source(&route.execution, &work.reader.operation)
+                        || work
+                            .reader
+                            .destination
+                            .as_ref()
+                            .is_none_or(|parent| !route.matches_parent(parent))
+                })
+            })
             || !present(&work.original_prepare)
             || !(1..=usize::from(crate::application::branching::MAX_HOT_FANOUT_BRANCHES))
                 .contains(&plans.len())

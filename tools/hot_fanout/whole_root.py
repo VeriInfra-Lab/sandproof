@@ -139,11 +139,18 @@ def matches(process, merged):
         return False
 
 
-def same_mount_namespace(*processes):
+def mount_namespace(*processes):
+    """Read the common mount namespace of the exact live processes."""
     if not all(process.current() for process in processes):
-        return False
+        return None
     namespaces = {Path(f"/proc/{process.pid}/ns/mnt").stat().st_ino for process in processes}
-    return len(namespaces) == 1 and all(process.current() for process in processes)
+    if len(namespaces) == 1 and all(process.current() for process in processes):
+        return namespaces.pop()
+    return None
+
+
+def same_mount_namespace(*processes):
+    return mount_namespace(*processes) is not None
 
 
 def validate_view(init, merged):

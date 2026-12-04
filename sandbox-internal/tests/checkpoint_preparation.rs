@@ -122,6 +122,7 @@ fn save_call(preparation: &PreparationCall) -> SaveCall {
     SaveCall {
         observe: false,
         dispatch: SaveDispatch {
+            source_route: None,
             intent: SaveIntent {
                 request: CheckpointRequest {
                     protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
@@ -168,6 +169,7 @@ fn followups(save: &SaveCall) -> (RestorePreparationCall, HistoricalPrepareCall)
     let restore = RestorePreparationCall {
         action: RestorePreparationAction::Observe,
         dispatch: RestoreDispatch {
+            source_route: None,
             request: CheckpointRequest {
                 sequence: restore_operation.sequence,
                 action: Action::Restore {
@@ -371,6 +373,7 @@ impl LifecycleReceiver for Receiver {
                 port,
                 listener,
                 evidence: digest(62),
+                reader: None,
             },
         }))
     }
@@ -818,6 +821,7 @@ async fn assert_restore_phase_replays(client: &InternalClient, selected: &Restor
             port: permit.port,
             listener: ready.listener,
             evidence: digest(62),
+            reader: None,
         }
     );
 }

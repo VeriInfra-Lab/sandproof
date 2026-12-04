@@ -56,7 +56,12 @@ struct HostState {
     activation_calls: Vec<RestoreActivationAction>,
     qualified: bool,
     refuse_preparation: bool,
+    refuse_admission: bool,
+    admission_refusal_visible: bool,
     keep_source: Option<RestorePhaseCall>,
+    retirement_polls: Vec<bool>,
+    source_retired: bool,
+    return_reader_release: bool,
     data_calls: Vec<RestoreRouteIdentity>,
 }
 
@@ -98,6 +103,52 @@ impl LifecycleReceiver for Receiver {
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePhaseReceipt>, ReceiveError> {
         assert_eq!(context, self.context);
+        if let RestorePhaseAction::RetireSource {
+            prepared,
+            port,
+            listener,
+            observe_only,
+        } = call.action
+        {
+            let mut state = self.state.lock().unwrap();
+            let activation = state.activation.as_ref().unwrap();
+            assert!(state.qualified);
+            assert_eq!(activation.dispatch, call.dispatch);
+            assert_eq!(activation.prepared, prepared);
+            assert_eq!(activation.port, port);
+            assert_eq!(listener, ContentDigest::from_sha256([32; 32]));
+            state.retirement_polls.push(observe_only);
+            if !observe_only {
+                assert!(!state.source_retired, "lost reply redispatched retirement");
+                state.source_retired = true;
+                return Err(ReceiveError::Unavailable);
+            }
+            if !state.source_retired {
+                return Ok(None);
+            }
+            let Action::Restore { checkpoint, .. } = &call.dispatch.request.action else {
+                panic!("expected Restore");
+            };
+            let reader = state.return_reader_release.then(|| {
+                sandproof_controller_service::CheckpointMaterialReaderReleased {
+                    operation: call.dispatch.operation.clone(),
+                    node: call.dispatch.carrier.node.clone(),
+                    checkpoint: checkpoint.as_str().try_into().unwrap(),
+                    adoption: call.dispatch.adoption,
+                    manifest: call.dispatch.manifest,
+                }
+            });
+            return Ok(Some(RestorePhaseReceipt {
+                dispatch: call.dispatch,
+                status: RestorePhaseStatus::SourceRetired {
+                    prepared,
+                    port,
+                    listener,
+                    evidence: ContentDigest::from_sha256([34; 32]),
+                    reader,
+                },
+            }));
+        }
         let RestorePhaseAction::KeepSource { refusal } = call.action else {
             return Err(ReceiveError::Conflict);
         };
@@ -153,9 +204,16 @@ impl LifecycleReceiver for Receiver {
                 Err(ReceiveError::Unavailable)
             }
             (Some(original), RestorePreparationAction::Observe) if original == &call.dispatch => {
+                if state.refuse_admission && !state.admission_refusal_visible {
+                    return Ok(None);
+                }
                 Ok(Some(RestorePreparationReceipt {
                     dispatch: call.dispatch,
-                    status: if state.refuse_preparation {
+                    status: if state.refuse_admission {
+                        RestorePreparationStatus::AdmissionRefused {
+                            evidence: evidence(),
+                        }
+                    } else if state.refuse_preparation {
                         RestorePreparationStatus::CleaningUp {
                             evidence: evidence(),
                         }
@@ -449,10 +507,43 @@ async fn background_restore_uses_registered_original_after_ack_loss_and_redis_re
             .restored,
         Some(route)
     );
+    assert_eq!(
+        restarted
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let pending = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(pending.restore_source_retirement_pending && pending.material_reader_held);
+    assert_eq!(state.lock().unwrap().retirement_polls, [true, false]);
+
+    // An older host that can prove source exit but cannot confirm closure of
+    // this material reader supplies neither release to the center.
+    assert_eq!(
+        restarted
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let pending = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(pending.restore_source_retirement_pending && pending.material_reader_held);
+
+    state.lock().unwrap().return_reader_release = true;
     restarted
         .checkpoint_background_round(&admission, &mut cursor)
         .await
         .unwrap();
+    let complete = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(!complete.restore_source_retirement_pending && !complete.material_reader_held);
+    assert_eq!(complete.position, pending.position);
+    restarted
+        .checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().retirement_polls,
+        [true, false, true, true]
+    );
     assert_eq!(
         state.lock().unwrap().activation_calls,
         [
@@ -540,6 +631,111 @@ async fn background_failed_prepare_reopens_only_original_after_registered_ack() 
         0
     );
     assert!(state.lock().unwrap().activation_calls.is_empty());
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let center = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .center_identity()
+        .clone();
+    let state = Arc::new(Mutex::new(HostState {
+        refuse_admission: true,
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    let app = application(&authority, hosts);
+
+    assert_eq!(
+        app.checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let dispatch = state.lock().unwrap().original.clone().unwrap();
+    let get = || {
+        app.get(
+            key.owner.as_str(),
+            dispatch.carrier.session.as_protocol_id().as_str(),
+        )
+    };
+    assert!(matches!(get(), Err(PortError::Busy)));
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    let queried = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(queried.operation, key);
+    assert!(matches!(
+        queried.outcome,
+        sandproof_protocol::checkpoint::Outcome::Reconciling {}
+    ));
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let unresolved = authority.checkpoint_work(&node, &key).unwrap();
+    assert_eq!(unresolved.position, WorkPosition::Claimed);
+    assert!(unresolved.material_reader_held);
+    assert!(matches!(get(), Err(PortError::Busy)));
+
+    state.lock().unwrap().admission_refusal_visible = true;
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let public_failure = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(public_failure.operation, key);
+    assert!(matches!(
+        public_failure.outcome,
+        sandproof_protocol::checkpoint::Outcome::Failed {
+            reason: Failure::RestoreFailed
+        }
+    ));
+    let work = authority.checkpoint_work(&node, &key).unwrap();
+    assert_eq!(work.restore_selection, Some(RecoverySelection::KeepSource));
+    assert!(!work.material_reader_held);
+    assert!(matches!(work.position, WorkPosition::Completed {
+        disposition: HostDisposition::Cleaned { reason: Failure::RestoreFailed, evidence: actual }
+    } if actual == evidence()));
+    let original = get().unwrap();
+    assert!(
+        app.resolve_data_route(&original.envd_access_token)
+            .unwrap()
+            .restored
+            .is_none()
+    );
+    let snapshot = authority.public_snapshot().unwrap();
+    assert!(snapshot.checkpoint_fences.is_empty());
+    assert!(snapshot.restored_routes.is_empty());
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let observed = state.lock().unwrap();
+    assert_eq!(
+        observed.calls,
+        [
+            RestorePreparationAction::Prepare,
+            RestorePreparationAction::Observe,
+            RestorePreparationAction::Observe
+        ]
+    );
+    assert!(observed.keep_source.is_none());
+    assert!(observed.activation_calls.is_empty());
+    drop(observed);
     stop.send(()).unwrap();
     server.await.unwrap();
 }

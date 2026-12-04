@@ -401,6 +401,12 @@ class CheckpointMaterials:
             raise ValueError("only a private candidate's import can be retired here")
         self._retire(plan)
 
+    def import_absent(self, plan):
+        if plan.kind != "prepare":
+            raise ValueError("only a private candidate import can be checked")
+        return all(not (self.root / name).exists() and not (self.root / name).is_symlink()
+                   for name in (plan.operation_id, ".retire-" + plan.operation_id))
+
     def retire_capture(self, plan):
         if plan.kind != "capture":
             raise ValueError("only an adopted capture can be retired here")
@@ -487,6 +493,10 @@ class MaterialMounts:
             _mount_occupancy(slot / _label(index), volume, length, mountinfo, Path("/sys/dev/block"))
             for index, (volume, length) in enumerate(zip(imported.volumes, imported.sizes, strict=True))
         )
+
+    def absent(self, plan):
+        slot = self.directory / plan.operation_id
+        return not slot.exists() and not slot.is_symlink()
 
     def retire(self, plan):
         slot = self.directory / plan.operation_id

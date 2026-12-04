@@ -30,11 +30,11 @@ WHOLE_ROOT_REVISIONS = ("stable-memcg-v1", "stable-memcg-boot-v2", *WHOLE_ROOT_D
 WHOLE_ROOT_SDK_DEFAULTS = dict(env_vars={}, user="ubuntu", workdir="/home/ubuntu", argv=[])
 
 
-def descriptor_digest(binding):
+def descriptor_digest(binding, *, additional_defaults=()):
     """Exact TemplateBinding serialization for this fixed Go fixture."""
     fields = ("template_id", "revision", "owner", "kernel", "rootfs", "resources", "envd_version")
     defaults = (binding.get("template_id") == WHOLE_ROOT_TEMPLATE_ID
-                and binding.get("revision") in WHOLE_ROOT_DEFAULTS_REVISIONS)
+                and binding.get("revision") in (*WHOLE_ROOT_DEFAULTS_REVISIONS, *additional_defaults))
     expected = set(fields) | ({"startup"} if defaults else set())
     if set(binding) != expected:
         raise ValueError("fixed Go binding does not match its registered descriptor shape")

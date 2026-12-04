@@ -114,6 +114,21 @@ impl Fixture {
     }
 }
 
+pub(in crate::controller) fn stage_test_inputs(
+    journal: &mut ControllerJournal,
+    root: &Path,
+    plan: &HostCheckpointMaterialPlan,
+) {
+    let mut image = IMAGE;
+    let mut layer = LAYER;
+    assert_eq!(
+        journal
+            .stage_checkpoint_materials(root, plan, &mut [&mut image, &mut layer])
+            .unwrap(),
+        HostCheckpointMaterialStatus::Sealed,
+    );
+}
+
 pub(in crate::controller) fn plan(id: &str, sequence: u64) -> HostCheckpointMaterialPlan {
     let deployment = sandproof_protocol::DeploymentId::try_from("deployment").unwrap();
     HostCheckpointMaterialPlan {
@@ -1562,7 +1577,7 @@ fn interrupted_removal_resumes_under_the_original_sealed_directory() {
     assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
 }
 
-fn preparation_fixture(
+pub(in crate::controller) fn preparation_fixture(
     saved: &HostCheckpointAdoption,
     candidate_plans: Vec<ContentDigest>,
 ) -> (
@@ -1598,6 +1613,7 @@ fn preparation_fixture(
     let original = CheckpointPreparation {
         domain: CheckpointPreparationDomain::Fork,
         restore_branch: None,
+        source_route: None,
         reader,
         original_prepare: digest(b"original prepare"),
         runtime_id: "vm-fixture".try_into().unwrap(),
@@ -1886,14 +1902,25 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
     };
     assert_eq!(
         journal
-            .checkpoint_material_scope(
+            .checkpoint_restore_material_bounds(
                 &fixture.material,
                 &original.reader,
                 &historical.template_revision
             )
             .unwrap(),
-        historical.scope,
+        (
+            historical.scope.clone(),
+            NonZeroU64::new(saved.reserved_bytes).unwrap()
+        ),
     );
+    assert!(matches!(
+        journal.checkpoint_restore_material_bounds(
+            &fixture.material,
+            &original.reader,
+            &"foreign".try_into().unwrap()
+        ),
+        Err(JournalError::Conflict)
+    ));
     assert!(matches!(
         journal.verify_checkpoint_restore_material(
             &fixture.material,
@@ -1920,6 +1947,9 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
             .unwrap(),
         RestoreFenceStatus::Absent
     );
+    journal
+        .require_unstarted_checkpoint_restore(&fixture.material, &binding)
+        .unwrap();
     assert!(!closed(&journal, carrier.generation()));
     assert!(matches!(
         journal.claim_checkpoint_preparation(&fixture.material, &binding, readers),
@@ -1943,6 +1973,10 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
         RestoreFenceStatus::Closed
     );
     assert!(closed(&journal, carrier.generation()));
+    assert!(matches!(
+        journal.require_unstarted_checkpoint_restore(&fixture.material, &binding),
+        Err(JournalError::Conflict)
+    ));
     assert!(!closed(&journal, carrier.generation() + 1));
     drop(journal);
 
@@ -2408,6 +2442,13 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             listener: digest(b"original listener"),
         };
         let credential = "c".repeat(64);
+        let read_lifecycle = |journal: &ControllerJournal| {
+            journal.checkpoint_original_lifecycle_listener(parent, &route, &carrier, &process)
+        };
+        assert!(matches!(
+            read_lifecycle(&journal),
+            Err(JournalError::Conflict)
+        ));
         journal
             .bind_checkpoint_restore_fence(root, &binding, Some(digest(b"reserved")), None)
             .unwrap();
@@ -2422,6 +2463,17 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             read(&journal, &route),
             Err(JournalError::Conflict)
         ));
+        if use_branch {
+            assert!(matches!(
+                read_lifecycle(&journal),
+                Err(JournalError::Conflict)
+            ));
+        } else {
+            assert!(matches!(
+                read_lifecycle(&journal),
+                Err(JournalError::UnresolvedAction)
+            ));
+        }
         transaction::fail_next_commit(true);
         assert!(matches!(
             journal.confirm_checkpoint_sdk_route(root, &binding, &route),
@@ -2434,6 +2486,43 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
             .unwrap();
         let confirmed = read(&journal, &route).unwrap();
         assert_eq!(confirmed.port(), port);
+        if use_branch {
+            assert!(matches!(
+                read_lifecycle(&journal),
+                Err(JournalError::Conflict)
+            ));
+        } else {
+            let observed_assignment = read_lifecycle(&journal).unwrap();
+            assert_eq!(observed_assignment.port(), port);
+            assert!(observed_assignment.credential() == credential);
+            let foreign = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+                incarnation: (parent.incarnation.get() + 1).try_into().unwrap(),
+                ..parent.clone()
+            };
+            assert!(matches!(
+                journal
+                    .checkpoint_original_lifecycle_listener(&foreign, &route, &carrier, &process),
+                Err(JournalError::Conflict)
+            ));
+            let mut stale = route.clone();
+            stale.operation.sequence = (route.operation.sequence.get() + 1).try_into().unwrap();
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(parent, &stale, &carrier, &process),
+                Err(JournalError::UnresolvedAction)
+            ));
+            stale.operation = route.operation.clone();
+            stale.execution.generation = 1.try_into().unwrap();
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(parent, &stale, &carrier, &process),
+                Err(JournalError::Conflict)
+            ));
+            stale.execution = route.execution.clone();
+            stale.listener = digest(b"foreign listener");
+            assert!(matches!(
+                journal.checkpoint_original_lifecycle_listener(parent, &stale, &carrier, &process),
+                Err(JournalError::Conflict)
+            ));
+        }
         assert_eq!(
             digest(confirmed.credential().as_bytes()),
             digest(credential.as_bytes())
@@ -3098,6 +3187,7 @@ fn save_exit_release_commit(durable: bool) {
     let mut parent_key = intent.operation.clone();
     parent_key.sequence = 1.try_into().unwrap();
     let dispatch = SaveDispatch {
+        source_route: None,
         parent: LifecycleAccessIdentity {
             protocol_version: PROTOCOL_VERSION,
             center: CenterIdentity {

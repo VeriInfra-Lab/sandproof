@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [features]
 fork-acceptance-fault = []
+repeat-restore-acceptance = []
 
 [dependencies]
 sandbox-controller-core = { path = "../controller-core", features = ["serde"] }

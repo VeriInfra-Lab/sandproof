@@ -156,6 +156,13 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
         self.0.observe_create(intent, context).await
     }
+    async fn observe_checkpoint_create(
+        &self,
+        request: crate::lifecycle::CheckpointCreateObservationRequest,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        self.0.observe_checkpoint_create(request, context).await
+    }
     async fn record_lifecycle(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,

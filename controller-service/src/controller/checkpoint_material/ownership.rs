@@ -19,6 +19,7 @@ use std::{
     collections::HashSet,
     fs::File,
     io::{Read, Seek},
+    num::NonZeroU64,
     path::Path,
 };
 
@@ -405,12 +406,12 @@ pub(super) fn pin_reader(
 }
 
 impl ControllerJournal {
-    pub(crate) fn checkpoint_material_scope(
+    pub(crate) fn checkpoint_restore_material_bounds(
         &self,
         root: &Path,
         work: &CheckpointMaterialWork,
         revision: &ResourceId,
-    ) -> Result<ResourceId, JournalError> {
+    ) -> Result<(ResourceId, NonZeroU64), JournalError> {
         let connection = &self.journal.connection;
         self.committed_world.ensure_ready(connection)?;
         bound_root(connection, root)?;
@@ -420,7 +421,14 @@ impl ControllerJournal {
         if saved.plan.template_revision != *revision {
             return Err(JournalError::Conflict);
         }
-        Ok(saved.plan.scope)
+        // The adopted row has already verified that reserved equals the sum
+        // of this manifest's files. The deployment-wide quota also holds other
+        // checkpoints.
+        let bytes = u64::try_from(saved.reserved)
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or(JournalError::CorruptStore)?;
+        Ok((saved.plan.scope, bytes))
     }
 
     pub(crate) fn verify_checkpoint_restore_material(

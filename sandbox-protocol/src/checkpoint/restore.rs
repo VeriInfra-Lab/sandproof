@@ -14,6 +14,8 @@ pub struct RestoreDispatch {
     pub operation: OperationKey,
     pub request: Request,
     pub carrier: LifecycleAccessIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<RestoreRouteIdentity>,
     pub candidate: TargetExecution,
     pub template_revision: ResourceId,
     pub manifest: ContentDigest,
@@ -41,6 +43,13 @@ impl RestoreDispatch {
             && self.operation != self.carrier.operation
             && source.session == self.carrier.session
             && source.incarnation == self.carrier.incarnation
+            && match self.source_route.as_ref() {
+                Some(route) => route.matches_branch_source(source, &self.operation),
+                None => {
+                    !matches!(source.target, TargetId::Branch { .. })
+                        || source.generation.get() == 1
+                }
+            }
             && self.candidate.session == source.session
             && self.candidate.incarnation == source.incarnation
             && self.candidate.target == source.target
@@ -60,7 +69,8 @@ pub enum RestorePoll {
     Observe,
 }
 
-/// A host projects this only from the confirmed original preparation row.
+/// A host projects this from confirmed original preparation or a durable
+/// guest capacity refusal observed before opening the host reader and fence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestorePreparationReceipt {
@@ -73,6 +83,11 @@ pub struct RestorePreparationReceipt {
 pub enum RestorePreparationStatus {
     Prepared {
         prepared: ContentDigest,
+    },
+    /// The original guest durably rejected coexistence and the host verified
+    /// that no reader, fence, or preparation was established for this key.
+    AdmissionRefused {
+        evidence: ContentDigest,
     },
     /// Original host has durably fenced preparation after a known failure.
     /// Final cleanup and source readiness are reported independently.
@@ -128,6 +143,18 @@ pub struct RestoreRouteIdentity {
 }
 
 impl RestoreRouteIdentity {
+    /// Match the earlier selected listener to a new operation on this exact branch.
+    #[must_use]
+    pub fn matches_branch_source(&self, source: &TargetExecution, next: &OperationKey) -> bool {
+        matches!(source.target, TargetId::Branch { .. })
+            && source.generation.get() > 1
+            && self.execution == *source
+            && self.operation != *next
+            && self.operation.owner == next.owner
+            && self.operation.deployment == next.deployment
+            && *self.listener.as_bytes() != [0; 32]
+    }
+
     #[must_use]
     pub fn matches_parent(&self, parent: &LifecycleAccessIdentity) -> bool {
         self.operation.owner == parent.operation.owner

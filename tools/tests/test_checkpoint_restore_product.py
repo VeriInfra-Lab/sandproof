@@ -1,7 +1,12 @@
 """Restore resources and route evidence through the original guest owner."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import errno
+import json
+import os
+import shutil
+import socket
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,9 +14,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, Target
-from tools.hot_fanout.checkpoint_linux import Process
+from tools.hot_fanout.checkpoint_linux import Candidate, Process
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
-from tools.hot_fanout.checkpoint_restore_resources import OBSERVE, RESERVE, RestoreResources
+from tools.hot_fanout.checkpoint_restore_resources import OBSERVE, RESERVE, RestoreCgroupBudget, RestoreResources
 from tools.hot_fanout.checkpoint_restore_routes import (
     BIND_SOURCE, OBSERVE as OBSERVE_ROUTE, RestoreRoutes, RestoreSourceCredentials,
 )
@@ -409,6 +414,8 @@ class ProductRestore(unittest.TestCase):
         from tools.hot_fanout.workspace_registry import CGROUP, WorkspaceRegistry
 
         registry = object.__new__(WorkspaceRegistry)
+        registry.state = self.root / "registry-state"
+        registry.state.mkdir()
         entry = SimpleNamespace(gate=CGROUP / "system.slice/sandproof-envd.service",
                                 source=SimpleNamespace(workspace="/work"),
                                 sdk=SimpleNamespace(current=lambda: False), identities=[None, (1, 2)])
@@ -433,6 +440,106 @@ class ProductRestore(unittest.TestCase):
             registry.retire_fenced_sdk(self.plan, self.source)
             self.assertEqual(sum("stop" in call.args[0] for call in service.call_args_list), 1)
             kill.assert_not_called()
+
+    @unittest.skipUnless(Path("/proc/self/ns/mnt").exists(), "Linux process namespaces required")
+    def test_whole_root_retirement_after_original_worker_exits(self):
+        from tools.hot_fanout.workspace_registry import Registration, WorkspaceRegistry, _identity
+
+        def process():
+            child = subprocess.Popen(
+                ["/usr/bin/sleep", "30"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self.addCleanup(child.wait, timeout=3)
+            self.addCleanup(child.kill)
+            return child
+
+        worker, sdk = process(), process()
+        work, gate, state = (self.root / name for name in ("work-leaf", "sdk-leaf", "registry-state"))
+        for path in (work, gate, state):
+            path.mkdir()
+        (work / "cgroup.procs").write_text(f"{worker.pid}\n")
+        (work / "cgroup.events").write_text("populated 1\n")
+        members = gate / "cgroup.procs"
+        members.write_text(f"{sdk.pid}\n")
+        (gate / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+        merged = Path("/")
+        source = SimpleNamespace(
+            workspace="/", merged=merged, scope=work,
+            init=Process.read(os.getpid()), worker=Process.read(worker.pid),
+        )
+        registry = object.__new__(WorkspaceRegistry)
+        registry.state = state
+        # Reserve an otherwise unused TCP port throughout the drain check.
+        with socket.socket() as port_pin:
+            port_pin.bind(("127.0.0.1", 0))
+            entry = Registration(source, Process.read(sdk.pid), gate, port_pin.getsockname()[1],
+                                 self.root / "health", tuple(map(_identity, (work, gate, merged))))
+            registry.entries = {self.source: entry}
+            registry._fence_path(entry).write_text(json.dumps(self.plan.wire()))
+            stopped = False
+
+            def systemctl(args, **_):
+                nonlocal stopped
+                if "stop" in args:
+                    stopped = True
+                return SimpleNamespace(returncode=0, stdout=(
+                    "ActiveState=inactive\nSubState=dead\n" if stopped else "ActiveState=active\nSubState=running\n"
+                ))
+
+            def kill_original(path, content):
+                self.assertEqual((path, content), (gate / "cgroup.kill", b"1"))
+                sdk.kill()
+                sdk.wait(timeout=3)
+                members.write_text("")
+                (gate / "cgroup.events").write_text("populated 0\nfrozen 1\n")
+
+            module = "tools.hot_fanout.workspace_registry"
+            with (patch(module + "._protected", side_effect=lambda path, **_: path),
+                  patch(module + "._sdk_cgroups_readonly", return_value=True),
+                  patch(module + "._owns_tcp_listener", return_value=True),
+                  patch.object(registry, "_managed_sdk_unit", return_value="sandproof-envd.service"),
+                  patch(module + ".subprocess.run", side_effect=systemctl) as service,
+                  patch(module + "._write_control", side_effect=kill_original) as control):
+                self.assertTrue(registry._sdk_quiescent(entry))
+                selected_source = SimpleNamespace(**vars(source))
+                selected_source.init = source.worker
+                selected = replace(entry, source=selected_source, retirement_keeper=source.init)
+                selected_fence = registry._new_fence(self.plan, selected)
+                self.assertGreater(selected_fence["retirement"]["mount_namespace"], 0)
+                worker.terminate()
+                worker.wait(timeout=3)
+                (work / "cgroup.procs").write_text("")
+                (work / "cgroup.events").write_text("populated 0\n")
+                self.assertFalse(registry._sdk_quiescent(entry))
+                self.assertTrue(entry.sdk.current())
+                registry.entries[self.source] = selected
+                self.assertFalse(registry._retiring_sdk_quiescent(self.plan, self.source, selected))
+                fence = registry._fence_path(selected)
+                fence.write_text(json.dumps(selected_fence))
+                self.assertTrue(registry._retiring_sdk_quiescent(self.plan, self.source, selected))
+                wrong_sdk = replace(selected, sdk=replace(selected.sdk, start_ticks=selected.sdk.start_ticks + 1))
+                self.assertIsNone(registry._read_fence(self.plan, wrong_sdk))
+                with patch(module + ".whole_root.mount_namespace",
+                           return_value=selected_fence["retirement"]["mount_namespace"] + 1):
+                    with self.assertRaisesRegex(OSError, "writers are still uncertain"):
+                        registry.retire_fenced_sdk(self.plan, self.source)
+                with patch(module + "._sdk_cgroups_readonly", return_value=False):
+                    with self.assertRaisesRegex(OSError, "writers are still uncertain"):
+                        registry.retire_fenced_sdk(self.plan, self.source)
+                registry.entries[self.source] = entry
+                fence.write_text(json.dumps(self.plan.wire()))
+                members.write_text(f"{sdk.pid}\n{os.getpid()}\n")
+                with self.assertRaisesRegex(OSError, "writers are still uncertain"):
+                    registry.retire_fenced_sdk(self.plan, self.source)
+                service.assert_not_called()
+                control.assert_not_called()
+                members.write_text(f"{sdk.pid}\n")
+                registry.retire_fenced_sdk(self.plan, self.source)
+                self.assertTrue(registry.retired_fenced_sdk(self.plan, self.source))
+                registry.retire_fenced_sdk(self.plan, self.source)
+                self.assertEqual(sum("stop" in call.args[0] for call in service.call_args_list), 1)
+                control.assert_called_once()
 
     def test_whole_root_sdk_retirement_requires_its_protected_leaf(self):
         from tools.hot_fanout import whole_root
@@ -495,3 +602,93 @@ class ProductRestore(unittest.TestCase):
             finally:
                 endpoint.shutdown()
                 worker.join()
+
+
+class RepeatedRestoreRegistration(unittest.TestCase):
+    def test_promoted_source_is_exact_after_restart_and_only_original_can_retire(self):
+        from tools.hot_fanout import whole_root
+        from tools.hot_fanout import workspace_registry as implementation
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            state = root / "registrations"
+            scope, merged = root / "cgroup", root / "root"
+            work, gate = scope / "worker", scope / "sdk"
+            for path in (scope, work, gate, merged):
+                path.mkdir()
+            keeper, worker, sdk = Process(21, 31, 41), Process(22, 32, 41), Process(23, 33, 41)
+            candidate = Candidate(keeper, scope, merged, "/")
+            target = Target("session", "branch", "same-branch", 2)
+            original = Plan("prepare", "first-restore", "runtime", 1, "saved", target,
+                            whole_root.SCOPE, 65536, "first-candidate", "a" * 64)
+            replacement = Plan("prepare", "second-restore", "runtime", 1, "saved",
+                               Target("session", "branch", "same-branch", 3),
+                               whole_root.SCOPE, 65536, "second-candidate", "a" * 64)
+            prepared = {"keeper": asdict(keeper), "process": asdict(worker),
+                        "scope": dict(zip(("device", "inode"), implementation._identity(scope)))}
+            binding = {"envd": asdict(sdk), "source_leaves": {
+                "worker": list(implementation._identity(work)), "sdk": list(implementation._identity(gate)),
+            }}
+            profile = {"scope": whole_root.SCOPE, "max_plans": 10, "max_bytes": 8 * 1024**2,
+                       "volume_bytes": 1024**2, "root_volume_bytes": 1024**2,
+                       "slots": [{"slot": "initial", "kind": "session", "work_cgroup": str(whole_root.WORKERS),
+                                  "sdk_cgroup": str(whole_root.SDK), "workspace": str(whole_root.MERGED),
+                                  "port": 49983, "health": str(root / "health"),
+                                  "worker_unit": "sandproof-checkpoint-worker.service"}]}
+            registry_class = implementation.WorkspaceRegistry
+            with (patch.object(implementation, "_protected", side_effect=lambda path, **_: path),
+                  patch.object(implementation, "source_matches", return_value=True),
+                  patch.object(implementation, "_pids", return_value={sdk.pid}),
+                  patch.object(implementation, "_sdk_cgroups_readonly", return_value=True),
+                  patch.object(implementation, "_owns_tcp_listener", return_value=True),
+                  patch.object(registry_class, "_sdk_matches", return_value=True),
+                  patch.object(Process, "current", return_value=True)):
+                registry = registry_class(state, profile)
+                registry.prepare_selected(original, candidate, prepared, binding, 31007)
+                with self.assertRaises(ValueError):
+                    registry.source_for(target)
+                registry.promote_selected(original)
+                registry = registry_class(state, profile)
+                self.assertEqual(registry.source_for(target).worker, worker)
+                with self.assertRaises(ValueError):
+                    registry.source_for(Target("session", "branch", "sibling", 2))
+                with self.assertRaises(ValueError):
+                    registry.source_for(Target("session", "branch", "same-branch", 1))
+                with self.assertRaises(ValueError):
+                    registry.prepare_selected(original, candidate, prepared, binding, 31008)
+                entry = registry._entry(target)
+                registry._fence_path(entry).write_text(json.dumps(replacement.wire()))
+
+            cleanup = SimpleNamespace(discard=Mock(side_effect=lambda _: shutil.rmtree(scope) is None),
+                                      discarded=Mock(side_effect=lambda _: not scope.exists()))
+            with (patch.object(registry, "retired_fenced_sdk", return_value=True),
+                  patch.object(registry, "retired_worker", return_value=True),
+                  patch.object(implementation, "_protected", side_effect=lambda path, **_: path),
+                  patch.object(Process, "current", return_value=False)):
+                self.assertFalse(registry.retire_selected(replacement, target, cleanup, apply=False))
+                self.assertTrue(registry.retire_selected(replacement, target, cleanup, apply=True))
+                self.assertTrue(registry.retire_selected(replacement, target, cleanup, apply=False))
+                foreign = Plan(**{**vars(replacement), "operation_id": "other-operation"})
+                with self.assertRaises(ValueError):
+                    registry.retire_selected(foreign, target, cleanup, apply=False)
+                cleanup.discard.assert_called_once_with(original)
+
+    def test_selected_source_headroom_is_charged_in_the_same_finite_pool(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            pool = Path(scratch).resolve()
+            scope = pool / "old-candidate"
+            leaf = scope / "worker"
+            leaf.mkdir(parents=True)
+            for path, value in ((pool / "memory.max", 4096), (pool / "memory.current", 1600),
+                                (scope / "memory.max", 1024), (scope / "memory.current", 600),
+                                (leaf / "memory.current", 400)):
+                path.write_text(str(value))
+            budget = object.__new__(RestoreCgroupBudget)
+            budget.pool = pool
+            info = pool.stat()
+            budget.identity = {"device": info.st_dev, "inode": info.st_ino}
+            budget.memory_bytes = 1024
+            source = SimpleNamespace(scope=leaf, workspace="/")
+            self.assertEqual(budget.sample(source)["source_headroom"], 424)
+            with self.assertRaises(ValueError):
+                budget.sample(SimpleNamespace(scope=scope, workspace="/"))

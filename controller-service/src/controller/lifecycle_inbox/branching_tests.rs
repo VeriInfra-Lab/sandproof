@@ -202,6 +202,234 @@ fn restore_branch_source_resolves_only_its_original_native_selector_and_sdk_port
 }
 
 #[test]
+fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
+    use crate::HostCheckpointMaterialLimits;
+    use crate::controller::checkpoint_material::{
+        CheckpointPreparationDomain, PreparationBinding, RestoreBranchScope, tests,
+    };
+    use sandproof_protocol::{
+        checkpoint::{TargetExecution, TargetId, restore::RestoreRouteIdentity},
+        lifecycle::ContentDigest,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap().join("materials");
+    std::fs::create_dir(&root).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.path().join("db");
+    let (mut journal, parent, context) = running(&path);
+    journal
+        .configure_checkpoint_materials(
+            &root,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 1,
+                max_bytes: 1_048_576,
+            },
+        )
+        .unwrap();
+    let key = key(&parent, "batch-restored", 10);
+    let targets = [target("restored-c", 31_001), target("sibling", 31_002)];
+    journal.configure_host_branching(LIMITS).unwrap();
+    journal
+        .reserve_host_branch_batch(&parent, &context, &key, &targets, NOW)
+        .unwrap();
+    journal
+        .pending_host_branch_guest_plan(&parent, &context, &key, NOW)
+        .unwrap();
+    journal
+        .publish_host_branch_batch(&parent, &context, &key, &targets, NOW)
+        .unwrap();
+    let carrier = journal
+        .current_branch_parent(&parent, &context, NOW)
+        .unwrap();
+    let mut plan = tests::plan("checkpoint-a", 1);
+    plan.operation = parent.operation.clone();
+    plan.operation.sequence = 11.try_into().unwrap();
+    plan.source.node = parent.node.clone();
+    plan.source.session = parent.session.clone();
+    plan.source.incarnation = parent.incarnation;
+    journal.reserve_checkpoint_materials(&root, &plan).unwrap();
+    tests::stage_test_inputs(&mut journal, &root, &plan);
+    let saved = journal.adopt_checkpoint_materials(&root, &plan).unwrap();
+    let (mut restore, _, process) =
+        tests::preparation_fixture(&saved, vec![ContentDigest::from_sha256([8; 32])]);
+    restore.reader.operation = parent.operation.clone();
+    restore.reader.operation.sequence = 12.try_into().unwrap();
+    restore.reader.destination = Some(parent.clone());
+    restore.runtime_generation = carrier.generation().try_into().unwrap();
+    restore.domain = CheckpointPreparationDomain::Restore;
+    restore.restore_branch = Some(targets[0].sandbox.clone());
+    let scope = RestoreBranchScope {
+        selector: access(&parent, &key, &targets[0].sandbox).selector,
+        port: targets[0].port.get(),
+    };
+    let binding = PreparationBinding {
+        original: &restore,
+        carrier: &carrier,
+        process: &process,
+        branch: Some(&scope),
+    };
+    let port = crate::application::branching::BranchRelayPort::new(31_003).unwrap();
+    let route = RestoreRouteIdentity {
+        operation: restore.reader.operation.clone(),
+        execution: TargetExecution {
+            target: TargetId::Branch {
+                branch: targets[0].sandbox.clone(),
+            },
+            session: parent.session.clone(),
+            incarnation: parent.incarnation,
+            generation: 2.try_into().unwrap(),
+        },
+        port: port.nonzero(),
+        listener: ContentDigest::from_sha256([9; 32]),
+    };
+    let mut next = route.operation.clone();
+    next.sequence = 13.try_into().unwrap();
+    let read = |journal: &ControllerJournal, execution: &TargetExecution| {
+        journal.checkpoint_restored_branch_source(
+            &root,
+            (execution, &next),
+            &route,
+            &carrier,
+            &process,
+        )
+    };
+    journal
+        .bind_checkpoint_restore_fence(
+            &root,
+            &binding,
+            Some(ContentDigest::from_sha256([7; 32])),
+            None,
+        )
+        .unwrap();
+    journal
+        .checkpoint_restore_sdk(&root, &binding, Some((port, "c".repeat(64))))
+        .unwrap();
+    assert!(read(&journal, &route.execution).is_err());
+    journal
+        .confirm_checkpoint_sdk_route(&root, &binding, &route)
+        .unwrap();
+    assert!(read(&journal, &route.execution).is_err());
+    let evidence = ContentDigest::from_sha256([10; 32]);
+    let mut changed = route.clone();
+    changed.listener = ContentDigest::from_sha256([11; 32]);
+    assert!(
+        journal
+            .confirm_checkpoint_source_retirement(&root, &binding, &changed, evidence)
+            .is_err()
+    );
+    crate::controller::transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.confirm_checkpoint_source_retirement(&root, &binding, &route, evidence),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+    let mut journal = fixture::open(&path);
+    fixture::refresh_epoch(&mut journal);
+    journal
+        .confirm_checkpoint_source_retirement(&root, &binding, &route, evidence)
+        .unwrap();
+    assert!(
+        journal
+            .confirm_checkpoint_source_retirement(
+                &root,
+                &binding,
+                &route,
+                ContentDigest::from_sha256([12; 32]),
+            )
+            .is_err()
+    );
+    let assignment = read(&journal, &route.execution).unwrap();
+    assert_eq!(assignment.port(), port);
+    assert!(assignment.credential() == "c".repeat(64));
+
+    let mut wrong = route.execution.clone();
+    wrong.generation = 1.try_into().unwrap();
+    assert!(read(&journal, &wrong).is_err());
+    wrong = route.execution.clone();
+    wrong.target = TargetId::Branch {
+        branch: targets[1].sandbox.clone(),
+    };
+    assert!(read(&journal, &wrong).is_err());
+
+    // Keep the exact first operation permanently closed while moving the
+    // same physical VM into a new original reservation for generation 2.
+    let mut second = restore.clone();
+    second.reader.operation = next.clone();
+    second.source_route = Some(route.clone());
+    let next_scope = RestoreBranchScope {
+        selector: scope.selector.clone(),
+        port: port.get(),
+    };
+    let second_binding = PreparationBinding {
+        original: &second,
+        branch: Some(&next_scope),
+        ..binding
+    };
+    let hold = ContentDigest::from_sha256([13; 32]);
+    journal
+        .bind_checkpoint_restore_fence(&root, &second_binding, Some(hold), None)
+        .unwrap();
+    assert!(
+        journal
+            .checkpoint_restored_ingress_closed(&route.operation)
+            .unwrap()
+    );
+    let mut conflicting = second.clone();
+    conflicting.reader.operation.sequence = 14.try_into().unwrap();
+    let conflicting = PreparationBinding {
+        original: &conflicting,
+        ..second_binding
+    };
+    assert!(
+        journal
+            .bind_checkpoint_restore_fence(&root, &conflicting, Some(hold), None)
+            .is_err()
+    );
+    assert!(
+        journal
+            .checkpoint_restore_branch_ingress_closed(&scope.selector)
+            .unwrap()
+    );
+    let sibling = access(&parent, &key, &targets[1].sandbox).selector;
+    assert!(
+        !journal
+            .checkpoint_restore_branch_ingress_closed(&sibling)
+            .unwrap()
+    );
+    let second_port = crate::application::branching::BranchRelayPort::new(31_004).unwrap();
+    let second_route = RestoreRouteIdentity {
+        operation: second.reader.operation.clone(),
+        execution: TargetExecution {
+            generation: 3.try_into().unwrap(),
+            ..route.execution.clone()
+        },
+        port: second_port.nonzero(),
+        listener: ContentDigest::from_sha256([14; 32]),
+    };
+    journal
+        .checkpoint_restore_sdk(&root, &second_binding, Some((second_port, "d".repeat(64))))
+        .unwrap();
+    journal
+        .confirm_checkpoint_sdk_route(&root, &second_binding, &second_route)
+        .unwrap();
+    journal
+        .confirm_checkpoint_source_retirement(&root, &second_binding, &second_route, hold)
+        .unwrap();
+    assert!(
+        journal
+            .checkpoint_restored_ingress_closed(&route.operation)
+            .unwrap()
+    );
+    assert!(
+        !journal
+            .checkpoint_restored_ingress_closed(&second_route.operation)
+            .unwrap()
+    );
+}
+
+#[test]
 fn host_branch_reservation_replays_exact_private_plan_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("db");

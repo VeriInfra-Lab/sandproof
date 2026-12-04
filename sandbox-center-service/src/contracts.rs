@@ -302,6 +302,18 @@ pub trait HostPort: Send + Sync + 'static {
         Err(PortError::Busy)
     }
     /// # Errors
+    /// Observe only the exact published in-place Restore listener.
+    /// # Errors
+    /// A provider without route-bound observation leaves the result pending.
+    fn observe_checkpoint_create(
+        &self,
+        _original: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _selected: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        _deadline: Duration,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
+        Err(PortError::Busy)
+    }
+    /// # Errors
     /// One bounded recording call only. Default/unknown never acknowledges work.
     fn record_lifecycle(
         &self,

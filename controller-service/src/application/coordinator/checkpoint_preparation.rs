@@ -112,7 +112,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             context,
             self.clock.now_ms()?,
             original,
-            &carrier,
+            (root, &carrier, &process),
         )?;
         let binding = PreparationBinding {
             branch: branch.as_ref().map(|(scope, _)| scope),
@@ -145,7 +145,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            require_restore_drain(&inner, &carrier, binding.branch)?;
+            require_restore_drain(&inner, &binding)?;
         }
         let driver = connect(&inner.host, &carrier, &process)?;
         let generation = carrier.generation();

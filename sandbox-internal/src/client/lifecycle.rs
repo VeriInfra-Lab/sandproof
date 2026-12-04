@@ -4,6 +4,56 @@ use crate::lifecycle::REQUEST_BODY_BYTES;
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, RecordedLifecycleIntent};
 
 impl InternalClient {
+    /// Observe the named selected SDK listener over the original authenticated connection.
+    /// # Errors
+    /// A foreign, unavailable or different listener receipt stays unconfirmed.
+    pub async fn observe_checkpoint_create(
+        &self,
+        original: &AcceptedLifecycleIntent,
+        selected: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, TransportError> {
+        use crate::lifecycle::{
+            CheckpointCreateObservationReply, CheckpointCreateObservationRequest,
+        };
+        original
+            .request
+            .validate(&self.endpoint.node)
+            .map_err(|_| TransportError::Rejected)?;
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        let request = CheckpointCreateObservationRequest {
+            original: original.clone(),
+            selected: selected.clone(),
+        };
+        let work = async {
+            let encoded =
+                sandproof_controller_service::template_registry::evidence::encode_bounded(
+                    &request,
+                    REQUEST_BODY_BYTES,
+                )
+                .map_err(|_| TransportError::Rejected)?;
+            let bytes = self
+                .exchange_bytes(
+                    sandproof_protocol::lifecycle::CREATE_OBSERVATION_PATH,
+                    encoded,
+                    REQUEST_BODY_BYTES,
+                    crate::lifecycle::CREATE_OBSERVATION_BODY_BYTES,
+                )
+                .await?;
+            let reply: CheckpointCreateObservationReply =
+                serde_json::from_slice(&bytes).map_err(|_| TransportError::InvalidResponse)?;
+            if reply.selected != *selected || !reply.view.matches_request(original) {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(reply.view)
+        };
+        timeout(self.limits.request_timeout, work)
+            .await
+            .map_err(|_| TransportError::Deadline)?
+    }
+
     /// Observe the same retained Resume through the original registered peer.
     /// # Errors
     /// Rejects wrong nodes, other operation kinds, excess bytes and changed

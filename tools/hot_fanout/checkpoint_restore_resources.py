@@ -54,17 +54,30 @@ class RestoreCgroupBudget:
             raise ValueError("restore memory controller unavailable")
 
     def sample(self, source):
-        if (_identity(self.pool) != self.identity or source.scope.is_relative_to(self.pool)
+        if (_identity(self.pool) != self.identity
+                or self.pool.is_relative_to(source.scope)
                 or not (source.scope / "memory.current").is_file()):
             raise ValueError("candidate pool overlaps or lost the original source scope")
-        # The host owns physical VM admission. The kernel limit and the record
-        # below constrain the *guest pool*; they cannot guarantee free RAM.
+        # A selected whole-root worker is an exact isolated leaf beneath a
+        # previously reserved candidate. Keep that candidate's full headroom
+        # charged while both generations share the finite pool.
+        source_headroom = 0
+        if source.scope.is_relative_to(self.pool):
+            parent = source.scope.parent
+            if (source.workspace != "/" or source.scope.name != "worker"
+                    or parent.parent != self.pool
+                    or source.scope.resolve(strict=True) != source.scope
+                    or _memory(parent, "memory.max") != self.memory_bytes):
+                raise ValueError("candidate pool source is not a reserved worker leaf")
+            source_headroom = max(0, self.memory_bytes - _memory(parent, "memory.current"))
+        # The host owns physical VM admission. These bounds cover the guest.
         source_memory = _memory(source.scope, "memory.current")
         limit = _memory(self.pool, "memory.max")
         current = _memory(self.pool, "memory.current")
         if limit <= 0:
             raise ValueError("invalid candidate pool memory limit")
-        return {"pool": self.identity, "limit": limit, "current": current, "source_current": source_memory}
+        return {"pool": self.identity, "limit": limit, "current": current,
+                "source_current": source_memory, "source_headroom": source_headroom}
 
     def valid_scope(self, plan, scope, witness):
         return (_identity(self.pool) == self.identity == witness["pool"]
@@ -79,6 +92,10 @@ class RestoreCgroupBudget:
         _write_control(scope / "memory.max", str(self.memory_bytes).encode())
         if _memory(scope, "memory.max") != self.memory_bytes:
             raise OSError("guest candidate kernel limit changed")
+
+    def limit_initial_candidate(self, plan, scope):
+        witness = {"pool": self.identity, "limit": _memory(self.pool, "memory.max")}
+        self.limit_candidate(plan, scope, witness)
 
     def verify_candidate(self, plan, candidate, witness):
         return (self.valid_scope(plan, candidate.scope, witness)
@@ -152,7 +169,7 @@ class RestoreResources:
         disk_held = sum(row["disk_bytes"] for row in active)
         disk = plan.max_material_bytes
         if (disk > self.max_disk_bytes - disk_held
-                or memory > sample["limit"] - sample["current"] - mem_held):
+                or memory > sample["limit"] - sample["current"] - mem_held - sample.get("source_headroom", 0)):
             row = dict(original, scope=scope, phase="rejected")
             self._store(plan, row)
             return row

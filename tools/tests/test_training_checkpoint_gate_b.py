@@ -20,7 +20,9 @@ from _gate_a_save_config import validate_gate_selection
 from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
 from training_checkpoint_fork_fault import verify_training_pause_refused
-from training_checkpoint_gate_b import Stores, prove_restore_route, verify_prepare_failure, verify_reopened_restore_fence
+from training_checkpoint_gate_b import (
+    Stores, prove_restore_route, verify_failed_session_restore, verify_prepare_failure, verify_reopened_restore_fence,
+)
 from training_checkpoint_whole_root import check_initial_root, install, read_package_assets
 
 
@@ -313,7 +315,21 @@ class GateBTests(unittest.TestCase):
                 request.update(source=source, process=process)
                 reply.update(source=source, process=process, receipt=dict(source_scope=dict(inode=14)))
             raw[label] = dict(request=request, reply=reply, observed_unix_ns=index)
-        self.assertTrue(verify_prepare_failure(raw, key, native, c)['c_continuing'])
+        verified = verify_prepare_failure(raw, key, native, c)
+        self.assertTrue(verified['c_continuing'])
+        exact = b'["restore_prepare_unavailable",{"operation_id":"original","runtime_id":"vm-x-4"}]'
+        self.assertEqual(verified['refusal_sha256'], hashlib.sha256(exact).hexdigest())
+        observed = deepcopy(raw)
+        observed['prepare']['request']['operation'] = 'checkpoint_observe'
+        observed['discard']['request']['operation'] = 'checkpoint_restore_observe_discarded'
+        self.assertEqual(verify_prepare_failure(observed, key, native, c), verified)
+        observed['discard']['request']['operation'] = 'checkpoint_observe'
+        with self.assertRaisesRegex(ValueError, 'uncertain'):
+            verify_prepare_failure(observed, key, native, c)
+        bad = deepcopy(raw)
+        bad['prepare']['reply']['receipt'] = {'candidate': 'not-a-refusal'}
+        with self.assertRaisesRegex(ValueError, 'unexpected preparation evidence'):
+            verify_prepare_failure(bad, key, native, c)
         for label in ('prepare', 'discard', 'continue_source'):
             uncertain = deepcopy(raw)
             uncertain[label]['reply']['status'] = 'unknown'
@@ -323,6 +339,37 @@ class GateBTests(unittest.TestCase):
         foreign['continue_source']['reply']['receipt']['source_scope']['inode'] = 15
         with self.assertRaisesRegex(ValueError, 'process or scope changed'):
             verify_prepare_failure(foreign, key, native, c)
+
+    def test_failed_restore_keeps_the_current_sdk_lifecycle_version(self):
+        client = Mock(session='s', data_token='same', create_acceptance={'accepted_version': 1},
+                      current_acceptance={'accepted_version': 2})
+        client.sdk.return_value = SimpleNamespace(_envd_access_token='same')
+        c = dict(pid=11, start_ticks=12, nonce='a' * 64, counter=20, offset=20, file='twenty')
+        workload = Mock()
+        workload.observe.return_value = dict(c, counter=21, offset=21)
+        stores, fault = Mock(), Mock()
+        stores.matching.return_value = [{}]
+        fault.finish.return_value = {'raw_sha256': 'a' * 64}
+        expected = dict(version=2, execution={'session': 's'})
+        view = dict(outcome=dict(state='failed', reason='restore_failed'))
+        with TemporaryDirectory() as tmp, patch('training_checkpoint_gate_b.private_path'), patch(
+                'training_checkpoint_gate_b.original_json'), patch(
+                'training_checkpoint_gate_b.verify_prepare_failure', return_value={'guest_plan_sha256': 'p', 'refusal_sha256': '01' * 32}), patch(
+                'training_checkpoint_gate_b.verify_reopened_restore_fence'):
+            fault.root = Path(tmp)
+            for version in (3, 2):
+                client.check_view.return_value = dict(phase='running', current_version=version)
+                report = {'host': {'plans': ['p'], 'completed': 0}}
+                args = (client, client.sdk.return_value, workload, stores, Path(tmp), report,
+                        expected, view, {'sequence': 3}, c, {'source': {}}, fault)
+                if version == 3:
+                    with self.assertRaisesRegex(ValueError, 'session or version changed'):
+                        verify_failed_session_restore(*args)
+                else:
+                    verify_failed_session_restore(*args)
+                    self.assertEqual(report['original_sdk_steps'], [20, 21])
+                client.check_view.assert_called_with(client.query.return_value, client.current_acceptance)
+            workload.observe.assert_called_once()
 
     def test_failed_restore_requires_the_same_reopened_sqlite_fence(self):
         key = dict(deployment='d', owner='1', window=1, sequence=3)
@@ -336,14 +383,29 @@ class GateBTests(unittest.TestCase):
                 conn.execute('CREATE TABLE host_checkpoint_restore_fence (operation, sandbox, generation, reservation, source_open)')
                 conn.execute('CREATE TABLE host_checkpoint_material_reader (operation, finished)')
                 conn.execute('CREATE TABLE host_checkpoint_restore_sdk (operation, port)')
+                conn.execute('CREATE TABLE host_checkpoint_restore_rollback (operation, evidence, issued)')
                 operation = json.dumps(key).encode()
                 conn.execute('INSERT INTO host_checkpoint_restore_fence VALUES (?,?,?,?,?)',
                              (operation, (31).to_bytes(8, 'big'), (42).to_bytes(8, 'big'), bytes([2]*32), 1))
                 conn.execute('INSERT INTO host_checkpoint_material_reader VALUES (?,?)', (operation, 1))
             meta = store.database.stat()
             store.identity = meta.st_dev, meta.st_ino
-            self.assertTrue(verify_reopened_restore_fence(store, key, physical)['c_reopened'])
+            refusal = '09' * 32
+            with self.assertRaisesRegex(ValueError, 'same refusal and issued Continue'):
+                verify_reopened_restore_fence(store, key, physical, refusal)
+            with sqlite3.connect(store.database) as conn:
+                conn.execute('INSERT INTO host_checkpoint_restore_rollback VALUES (?,?,?)',
+                             (operation, bytes.fromhex(refusal), 1))
+            with self.assertRaisesRegex(ValueError, 'same refusal and issued Continue'):
+                verify_reopened_restore_fence(store, key, physical, refusal)
+            with sqlite3.connect(store.database) as conn:
+                conn.execute('UPDATE host_checkpoint_restore_rollback SET issued=2')
+            with self.assertRaisesRegex(ValueError, 'same refusal and issued Continue'):
+                verify_reopened_restore_fence(store, key, physical, '08' * 32)
+            confirmed = verify_reopened_restore_fence(store, key, physical, refusal)
+            self.assertTrue(confirmed['c_reopened'])
+            self.assertEqual((confirmed['refusal_sha256'], confirmed['rollback_issued']), (refusal, 2))
             with sqlite3.connect(store.database) as conn:
                 conn.execute('INSERT INTO host_checkpoint_restore_sdk VALUES (?,?)', (operation, 31000))
             with self.assertRaisesRegex(ValueError, 'replacement SDK route'):
-                verify_reopened_restore_fence(store, key, physical)
+                verify_reopened_restore_fence(store, key, physical, refusal)

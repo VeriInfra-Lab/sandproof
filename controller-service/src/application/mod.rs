@@ -50,8 +50,6 @@ mod listing;
 mod models;
 pub use clock::{Clock, SystemClock};
 #[cfg(all(feature = "durable", unix))]
-pub use coordinator::CheckpointRestoreIngress;
-#[cfg(all(feature = "durable", unix))]
 pub use coordinator::RestoredDataPermit;
 #[cfg(feature = "durable")]
 pub use coordinator::recovery::can_install_host_slot_binding;
@@ -60,6 +58,8 @@ pub use coordinator::{
     ApplicationConfig, ControllerApplication, DataPermit, ExpiryReport, HostBranchControl,
     HostBranchPermit, MaintenanceReport, RecoveryReport,
 };
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::{CheckpointRestoreControlEvidence, CheckpointRestoreIngress};
 pub use listing::{InstancePage, ListCursor, ListSelection, Order};
 pub use models::*;
 

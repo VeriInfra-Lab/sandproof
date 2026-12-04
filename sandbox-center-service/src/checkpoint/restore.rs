@@ -113,6 +113,7 @@ pub(crate) fn restore_dispatch_in(
         })
         .ok_or(PortError::NotFound)?;
     let dispatch = RestoreDispatch {
+        source_route: plan.source_route.clone(),
         operation: plan.operation.clone(),
         request: plan.request.clone(),
         carrier: LifecycleAccessIdentity {
@@ -173,18 +174,18 @@ pub trait CheckpointRestoreHost {
     ) -> Result<Option<RestorePreparationReceipt>, PortError>;
 }
 
-/// Protected reconciliation of a confirmed `KeepSource` decision.
+/// Protected reconciliation of a confirmed Restore decision.
 pub trait CheckpointRestoreRecoveryHost {
     /// # Errors
     /// No authenticated confirmation means the public route stays fenced.
-    fn restore_keep_source(
+    fn restore_phase(
         &self,
         call: &RestorePhaseCall,
     ) -> Result<Option<RestorePhaseReceipt>, PortError>;
 }
 
 impl CheckpointRestoreRecoveryHost for crate::RegisteredHosts {
-    fn restore_keep_source(
+    fn restore_phase(
         &self,
         call: &RestorePhaseCall,
     ) -> Result<Option<RestorePhaseReceipt>, PortError> {
@@ -225,6 +226,26 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 }
                 authority.publish_checkpoint_restore_activation(host, &receipt, self.now()?)
             }
+            (Some(RecoverySelection::UseReplacement), WorkPosition::Completed { .. })
+                if work.restore_source_retirement_pending || work.material_reader_held =>
+            {
+                let Some(observe) = authority.published_restore_retirement(host, key, true)? else {
+                    return Ok(());
+                };
+                if let Some(receipt) = receiver.restore_phase(&observe)? {
+                    return authority
+                        .confirm_published_restore_settlement(host, &observe, &receipt);
+                }
+                // Resume the same idempotent guest retirement. Its durable
+                // exiting/source_exited phases fence repeated physical effects.
+                let Some(resume) = authority.published_restore_retirement(host, key, false)? else {
+                    return Ok(());
+                };
+                let Some(receipt) = receiver.restore_phase(&resume)? else {
+                    return Ok(());
+                };
+                authority.confirm_published_restore_settlement(host, &resume, &receipt)
+            }
             (Some(RecoverySelection::KeepSource), WorkPosition::CleaningUp { evidence }) => {
                 let call = authority.checkpoint_restore_keep_source_call(
                     host,
@@ -232,7 +253,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     evidence,
                     self.now()?,
                 )?;
-                let Some(receipt) = receiver.restore_keep_source(&call)? else {
+                let Some(receipt) = receiver.restore_phase(&call)? else {
                     return Ok(());
                 };
                 authority.confirm_checkpoint_restore_keep_source(host, &call, &receipt, self.now()?)
@@ -276,6 +297,15 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             return Err(PortError::Conflict);
         }
         let disposition = match receipt.status {
+            RestorePreparationStatus::AdmissionRefused { evidence } => {
+                authority.confirm_checkpoint_restore_admission_refusal(
+                    host,
+                    &dispatch,
+                    evidence,
+                    self.now()?,
+                )?;
+                return authority.checkpoint_restore_selection(&work.plan);
+            }
             RestorePreparationStatus::Prepared { prepared } if *prepared.as_bytes() != [0; 32] => {
                 HostDisposition::Prepared {
                     candidates: vec![CandidateEvidence {

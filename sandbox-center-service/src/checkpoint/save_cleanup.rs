@@ -205,6 +205,7 @@ impl SaveExitAnchor {
         };
         let dispatch = SaveDispatch {
             intent,
+            source_route: plan.source_route.clone(),
             parent: self.parent.clone(),
         };
         correct_target
@@ -232,6 +233,7 @@ impl Record {
         }
         Some(SaveDispatch {
             intent: crate::checkpoint_dispatch::save_intent(&self.plan).ok()?,
+            source_route: self.plan.source_route.clone(),
             parent: anchor.parent.clone(),
         })
     }
