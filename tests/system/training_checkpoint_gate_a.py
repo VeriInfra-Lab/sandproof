@@ -47,8 +47,10 @@ class GateARuntime(UnloadRuntime):
         matrix = getattr(args, 'whole_root_matrix_configure', None)
         gate_c = bool(getattr(args, 'gate_c', None))
         branch_restore = getattr(args, 'gate_b_branch_restore', False)
+        revisions = None
         if matrix is not None:
             from _retained_fork_acceptance import matrix_revisions
+            revisions = matrix_revisions(args.whole_root_matrix_normal_fork4)
         native, catalog = self.inputs['native'], self.inputs['catalog']
         self.scope_profile = original_json(private_path(args.save_profile), 65536,
                                            expected_sha256=args.save_profile_sha256)
@@ -80,7 +82,7 @@ class GateARuntime(UnloadRuntime):
         shape = receipt['binding']['resources']
         if matrix is not None:
             need(callable(matrix) and args.gate_b and args.cold_fork and not args.gate_b_live_restore
-                 and [f"{row['template_id']}-{row['revision']}" for row in catalog['templates']] == list(matrix_revisions(args.whole_root_matrix_normal_fork4))
+                 and [f"{row['template_id']}-{row['revision']}" for row in catalog['templates']] == list(revisions)
                  and catalog['templates'][0] == receipt['binding']
                  and native['templates']['templates'] == [receipt['binding']]
                  and (args.whole_root_matrix_positive_only or
@@ -134,7 +136,8 @@ class GateARuntime(UnloadRuntime):
             checkpoint_cold=cold if matrix is None else None,
             checkpoint_restore=args.gate_b_live_restore,
             checkpoint_tools=tools if matrix is None and scope == WHOLE_ROOT_SCOPE else None,
-            checkpoint_matrix=matrix)
+            checkpoint_matrix=matrix, checkpoint_matrix_revisions=revisions,
+            checkpoint_product_source=getattr(args, 'whole_root_matrix_product_source', None))
         if branch_restore:
             # The cold-fork setup installed the original host preparation role.
             # Opt the same fresh center into Restore before either role starts.
@@ -580,7 +583,7 @@ def exercise(runtime, deadline, report):
 
 
 def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_only=False,
-         matrix_normal_fork4=False):
+         matrix_normal_fork4=False, matrix_product_source=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
     for name in ('save-profile', 'hot-receipt'):
@@ -606,7 +609,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--whole-root-packages-source', type=Path)
     args = parser.parse_args()
     if matrix_configure is None:
-        if matrix_fault_directory is not None or matrix_positive_only:
+        if matrix_fault_directory is not None or matrix_positive_only or matrix_product_source is not None:
             parser.error('protected matrix role preparation is required')
     elif matrix_positive_only == (matrix_fault_directory is not None):
         parser.error('select separately approved matrix-positive or the real fault supervisor')
@@ -615,6 +618,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     args.whole_root_matrix_normal_fork4 = matrix_normal_fork4
     args.whole_root_matrix_positive_only = matrix_positive_only
     args.whole_root_matrix_configure = matrix_configure
+    args.whole_root_matrix_product_source = matrix_product_source
     args.whole_root_matrix_fault_directory = matrix_fault_directory
     package_inputs = (args.whole_root_packages_manifest, args.whole_root_packages_sha256,
                       args.whole_root_packages_source)
