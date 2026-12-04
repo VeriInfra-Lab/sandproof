@@ -84,6 +84,7 @@ class Registration:
     port: int
     health: Path
     identities: tuple
+    retirement_keeper: Process | None = None
 
 
 class WorkspaceRegistry:
@@ -329,7 +330,7 @@ class WorkspaceRegistry:
         # if CRIU rebuilt the worker mount namespace within the candidate.
         source = Source(process, process, scope / "worker", root, (), root.parent / "upper", "/")
         return Registration(source, sdk, scope / "sdk", row["port"], health,
-                            tuple(tuple(item) for item in row["identities"]))
+                            tuple(tuple(item) for item in row["identities"]), Process(**row["keeper"]))
 
     def prepare_selected(self, plan, candidate, prepared, binding, port, *, historical=False):
         target = plan.target
@@ -461,9 +462,13 @@ class WorkspaceRegistry:
 
     @staticmethod
     def _sdk_quiescent(entry):
+        return (WorkspaceRegistry._sdk_matches(entry.source, entry.sdk)
+                and WorkspaceRegistry._sdk_drained(entry))
+
+    @staticmethod
+    def _sdk_drained(entry):
         whole = entry.source.workspace == "/"
-        if (not entry.sdk.current() or not WorkspaceRegistry._sdk_matches(entry.source, entry.sdk)
-                or not _sdk_cgroups_readonly(entry.sdk, whole=whole)
+        if (not entry.sdk.current() or not _sdk_cgroups_readonly(entry.sdk, whole=whole)
                 or _pids(entry.gate) != {entry.sdk.pid}
                 or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
             return False
@@ -506,23 +511,53 @@ class WorkspaceRegistry:
         device, inode = entry.identities[1]
         return self.state / f"{device}-{inode}"
 
+    @staticmethod
+    def _sdk_fence_identity(entry, namespace):
+        keeper = entry.retirement_keeper or entry.source.init
+        return dict(mount_namespace=namespace, keeper=vars(keeper), worker=vars(entry.source.worker),
+                    sdk=vars(entry.sdk), scope=[list(value) for value in entry.identities])
+
+    def _read_fence(self, plan, entry):
+        try:
+            row = _decode(self._fence_path(entry).read_bytes())
+        except FileNotFoundError:
+            return None
+        if row == plan.wire():
+            return row
+        if (type(row) is not dict or row.keys() != {"plan", "retirement"}
+                or row["plan"] != plan.wire() or type(row["retirement"]) is not dict):
+            return None
+        identity = row["retirement"]
+        namespace = identity.get("mount_namespace")
+        if type(namespace) is not int or namespace <= 0 or identity != self._sdk_fence_identity(entry, namespace):
+            return None
+        return row
+
+    def _new_fence(self, plan, entry):
+        if plan.kind != "prepare" or entry.source.workspace != "/":
+            return plan.wire()
+        namespace = whole_root.mount_namespace(entry.source.init, entry.source.worker, entry.sdk)
+        if namespace is None:
+            raise OSError("cannot bind original SDK mount namespace for retirement")
+        return dict(plan=plan.wire(), retirement=self._sdk_fence_identity(entry, namespace))
+
     def fence(self, plan, target, *, diagnose_capture=False):
         stage = "fence-sdk-registration"
         try:
             entry = self._entry(target)
             path = self._fence_path(entry)
-            original = plan.wire()
             stage = "fence-sdk-owner"
             if path.exists():
-                if _decode(path.read_bytes()) != original:
+                if self._read_fence(plan, entry) is None:
                     raise ValueError("workspace ingress is already held for another plan")
             else:
                 stage = "fence-sdk-drain"
                 if self._frozen(entry) or not self._sdk_quiescent(entry):
                     raise OSError("workspace SDK drain has not been confirmed")
                 stage = "fence-sdk-write"
+                binding = self._new_fence(plan, entry)
                 with path.open("x", encoding="utf-8") as stream:
-                    json.dump(original, stream, separators=(",", ":"))
+                    json.dump(binding, stream, separators=(",", ":"))
                     stream.flush()
                     os.fsync(stream.fileno())
                 sync_directory(path.parent)
@@ -539,9 +574,13 @@ class WorkspaceRegistry:
 
     def fenced(self, plan, target):
         entry = self._entry(target)
-        path = self._fence_path(entry)
-        return (path.exists() and _decode(path.read_bytes()) == plan.wire()
-                and self._frozen(entry) and self._sdk_quiescent(entry))
+        fence = self._read_fence(plan, entry)
+        if fence is None or not self._frozen(entry) or not self._sdk_quiescent(entry):
+            return False
+        identity = fence.get("retirement")
+        return (identity is None
+                or whole_root.mount_namespace(entry.source.init, entry.source.worker, entry.sdk)
+                == identity["mount_namespace"])
 
     def _retirement_entry(self, plan, target):
         entry = self.entries.get(target)
@@ -552,8 +591,7 @@ class WorkspaceRegistry:
             if row["phase"] in {"retiring", "retired"}:
                 self._selected_retiring(plan, target)
             entry = self._selected_entry(row)
-        path = self._fence_path(entry)
-        if (not path.exists() or _decode(path.read_bytes()) != plan.wire()
+        if (self._read_fence(plan, entry) is None
                 or (not self._selected_retiring(plan, target)
                     and _identity(entry.source.merged) != entry.identities[2])):
             raise OSError("original SDK scope has no exact retirement fence")
@@ -633,6 +671,38 @@ class WorkspaceRegistry:
         return (not entry.sdk.current() and self._retirement_empty(gate, frozen=unit is None)
                 and (unit is None or self._managed_sdk_stopped(unit)))
 
+    def _retiring_sdk_quiescent(self, plan, target, entry):
+        if not self._frozen(entry):
+            return False
+        source = entry.source
+        if source.workspace != "/":
+            return self._sdk_quiescent(entry)
+        fence = self._read_fence(plan, entry)
+        saved = fence.get("retirement") if fence is not None else None
+        if fence is None or (saved is None and entry.retirement_keeper is not None):
+            return False
+        work, merged = entry.identities[0], entry.identities[2]
+        scope = dict(cgroup=dict(zip(("device", "inode"), work)),
+                     workspace=dict(zip(("device", "inode"), merged)))
+        if not self.retired_worker(plan, target, source.worker, scope):
+            return False
+        keeper = entry.retirement_keeper or source.init
+        if (not keeper.current() or entry.sdk.pid_namespace != keeper.pid_namespace
+                or not whole_root.matches(entry.sdk, source.merged)):
+            return False
+        # CRIU can leave a branch keeper in a different mount namespace from
+        # its restored worker. The original static keeper and SDK share one.
+        static = entry.retirement_keeper is None
+        if static and (keeper == source.worker or not whole_root.matches(keeper, source.merged)):
+            return False
+        live = (keeper, entry.sdk) if static else (entry.sdk,)
+        namespace = whole_root.mount_namespace(*live)
+        # A legacy static fence can use its original independent keeper as
+        # the surviving witness. A selected branch requires the saved inode.
+        return (namespace is not None and (saved is None or namespace == saved["mount_namespace"])
+                and self._sdk_drained(entry) and keeper.current()
+                and whole_root.mount_namespace(*live) == namespace)
+
     def retire_fenced_sdk(self, plan, target):
         if self.retired_fenced_sdk(plan, target):
             return
@@ -641,7 +711,7 @@ class WorkspaceRegistry:
         unit = self._managed_sdk_unit(entry)
         live = gate is not None and not self._retirement_empty(gate)
         # A replaced or shared leaf is never a cleanup target.
-        if live and (not self._frozen(entry) or not self._sdk_quiescent(entry)):
+        if live and not self._retiring_sdk_quiescent(plan, target, entry):
             raise OSError("original SDK writers are still uncertain")
         if unit is not None:
             # Prevent Restart=on-failure from recreating C after cgroup.kill.
@@ -656,7 +726,7 @@ class WorkspaceRegistry:
             # systemd may have deleted the cgroup after accepting the stop.
             gate = self._retirement_gate(entry.gate, entry.identities[1])
             if gate is not None and not self._retirement_empty(gate):
-                if not self._frozen(entry) or not self._sdk_quiescent(entry):
+                if not self._retiring_sdk_quiescent(plan, target, entry):
                     raise OSError("original SDK writers changed while stopping")
                 _write_control(gate / "cgroup.kill", b"1")
         _wait(lambda: self.retired_fenced_sdk(plan, target))
