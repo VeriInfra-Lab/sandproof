@@ -595,3 +595,126 @@ fn private_template_global_binding_and_native_projection_commit_together_across_
         assert_eq!(journal.world().unwrap().sandbox_records().len(), 2);
     }
 }
+
+fn whole_root_revision(
+    intent: &mut AcceptedLifecycleIntent,
+    admission: &mut InternalAdmission,
+    revision: &str,
+    rootfs_digest: char,
+) {
+    for binding in [
+        &mut admission.template.local,
+        &mut admission.template.registered,
+    ] {
+        binding.template_id = "wholecheckpoint".into();
+        binding.revision = revision.into();
+        binding.rootfs.sha256 = rootfs_digest.to_string().repeat(64);
+    }
+    admission.template.revision = format!("wholecheckpoint-{revision}").try_into().unwrap();
+    admission.template.digest = admission.template.registered.canonical_digest().unwrap();
+    let LifecycleOperation::Create { create, .. } = &mut intent.request.operation else {
+        panic!()
+    };
+    create.template_revision = admission.template.revision.clone();
+    create.template_digest = admission.template.digest;
+}
+
+#[test]
+fn authenticated_wholecheckpoint_revisions_survive_reopen_and_reject_changed_binding() {
+    for point in [CrashPoint::BeforeCommit, CrashPoint::AfterCommit] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut journal = fixture::initialize(&path);
+        let (mut v6, mut v6_admission, _) = inputs();
+        whole_root_revision(&mut v6, &mut v6_admission, "v6", 'b');
+        let (v6_local, terminal) = finish(&mut journal, &v6, v6_admission.clone(), true);
+        let v6_options = journal.create_options(v6_local.sandbox).unwrap();
+        release(&mut journal, v6_local, &terminal);
+        retire(&mut journal, &terminal);
+
+        let mut v7 = successor(&v6);
+        let mut v7_admission = v6_admission.clone();
+        whole_root_revision(&mut v7, &mut v7_admission, "v7", 'c');
+        journal
+            .record_lifecycle_intent(&v7, &context(), &mut NeverCrash)
+            .unwrap();
+        assert!(matches!(
+            journal.admit_lifecycle_create(&v7, &context(), v7_admission.clone(), &mut Stop(point)),
+            Err(crate::AdmissionError::Journal(JournalError::InjectedCrash(
+                _
+            )))
+        ));
+        drop(journal);
+        let mut journal = fixture::open(&path);
+        fixture::refresh_epoch(&mut journal);
+        let attached = journal.lifecycle_work_state(&v7, &context()).unwrap().local;
+        assert_eq!(attached.is_some(), point == CrashPoint::AfterCommit);
+        let revision_table_exists: bool = journal
+            .journal
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                               AND name='admitted_lifecycle_template_revisions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision_table_exists, attached.is_some());
+        assert_eq!(
+            journal.create_options(v6_local.sandbox).unwrap(),
+            v6_options
+        );
+        let (v7_local, terminal) = finish(&mut journal, &v7, v7_admission.clone(), true);
+        if let Some(original) = attached {
+            assert_eq!(v7_local, original);
+        }
+        let v7_options = journal.create_options(v7_local.sandbox).unwrap();
+        assert_eq!(v7_options.template.as_ref().unwrap().revision, "v7");
+        release(&mut journal, v7_local, &terminal);
+        retire(&mut journal, &terminal);
+        drop(journal);
+
+        let mut journal = fixture::open(&path);
+        fixture::refresh_epoch(&mut journal);
+        let mut return_to_v6 = successor(&v7);
+        return_to_v6.retention.window = 3.try_into().unwrap();
+        return_to_v6.request.binding.session = "return-to-v6".try_into().unwrap();
+        return_to_v6.request.binding.key.window = 12.try_into().unwrap();
+        whole_root_revision(&mut return_to_v6, &mut v6_admission, "v6", 'b');
+        let (local, terminal) = finish(&mut journal, &return_to_v6, v6_admission, true);
+        assert_eq!(
+            journal
+                .create_options(local.sandbox)
+                .unwrap()
+                .template
+                .unwrap()
+                .revision,
+            "v6"
+        );
+        assert_eq!(
+            journal.create_options(v7_local.sandbox).unwrap(),
+            v7_options
+        );
+        release(&mut journal, local, &terminal);
+        retire(&mut journal, &terminal);
+
+        let mut changed_v7 = successor(&return_to_v6);
+        changed_v7.retention.window = 4.try_into().unwrap();
+        changed_v7.request.binding.session = "changed-v7".try_into().unwrap();
+        changed_v7.request.binding.key.window = 13.try_into().unwrap();
+        whole_root_revision(&mut changed_v7, &mut v7_admission, "v7", 'd');
+        journal
+            .record_lifecycle_intent(&changed_v7, &context(), &mut NeverCrash)
+            .unwrap();
+        let next_id = journal.next_sandbox_id().unwrap();
+        assert!(matches!(
+            journal.admit_lifecycle_create(&changed_v7, &context(), v7_admission, &mut NeverCrash),
+            Err(crate::AdmissionError::InvalidCreateOptions)
+        ));
+        assert_eq!(journal.next_sandbox_id().unwrap(), next_id);
+        assert_eq!(
+            journal.create_options(v7_local.sandbox).unwrap(),
+            v7_options
+        );
+    }
+}
