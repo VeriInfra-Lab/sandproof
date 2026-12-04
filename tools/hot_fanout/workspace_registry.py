@@ -95,7 +95,8 @@ class WorkspaceRegistry:
         required = {"scope", "max_plans", "max_bytes", "volume_bytes", "slots"}
         if (type(profile) is not dict
                 or not required <= profile.keys() <= required | {"max_capture_history", "capture_scratch",
-                                                                 "restore_resources", "root_volume_bytes"}
+                                                                 "restore_resources", "root_volume_bytes",
+                                                                 "staging_runtime_reserve_bytes"}
                 or type(profile["slots"]) is not list or not 1 <= len(profile["slots"]) <= 64):
             raise ValueError("invalid protected workspace profile")
         _public_id(profile["scope"])
@@ -126,6 +127,12 @@ class WorkspaceRegistry:
                 raise ValueError("invalid whole-root volume geometry")
         elif "root_volume_bytes" in profile:
             raise ValueError("whole-root geometry cannot change the workspace format")
+        if "staging_runtime_reserve_bytes" in profile:
+            reserve = profile["staging_runtime_reserve_bytes"]
+            if (not self.whole_root or type(reserve) is not int
+                    or reserve != profile["root_volume_bytes"] + profile["volume_bytes"]
+                    or profile["max_bytes"] != 4 * reserve):
+                raise ValueError("invalid protected four-import runtime reserve")
         self.slots = {}
         self.entries = {}
         self.reported_startup_failures = set()
