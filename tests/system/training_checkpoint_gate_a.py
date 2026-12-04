@@ -155,6 +155,10 @@ class GateARuntime(UnloadRuntime):
                                                   whole_machine_tool=material['tool'])]
             center['whole_machine_branch_lifecycle'] = True
             self.services.seal_fresh_center_config()
+        if getattr(args, 'whole_root_matrix_carrier_maintenance', False):
+            from _checkpoint_carrier_maintenance import stage_single_carrier
+            self.carrier_expanded = self.services.center_config, self.services.host_configs[0]
+            stage_single_carrier(self.services)
         self.material_binding = self.services.host_configs[0]['checkpoint_save']
         self.template_registration = descriptor_facts(self.services, receipt)
         self.configs = self.role_configuration_facts()
@@ -461,7 +465,8 @@ def save_parent(runtime, client, parameters, output, deadline, report, *, sequen
     # Exercise idempotency only after the original accepted Save was verified.
     need(routes.submit(request) == report['acceptance'] and routes.wait(request) == view,
          'original exact Save replay differs')
-    if getattr(runtime.args, 'whole_root_matrix_normal_fork4', False):
+    if (getattr(runtime.args, 'whole_root_matrix_normal_fork4', False)
+            or getattr(runtime.args, 'whole_root_matrix_carrier_maintenance', False)):
         write_once(output/'original-save-replay.json', dict(request=request, acceptance=report['acceptance'], result=view))
     return SimpleNamespace(client=client, routes=routes, store=store, bundle=bundle, workload=workload,
                            source_sdk=source_sdk, b=b, root_b=None if runtime.whole_root_packages is None else root_b,
@@ -483,6 +488,11 @@ def exercise(runtime, deadline, report):
     if runtime.services.checkpoint_matrix_next is not None:
         from _retained_fork_acceptance import run_combined
         center, host = runtime.services.checkpoint_matrix_next
+        if getattr(runtime.args, 'whole_root_matrix_carrier_maintenance', False):
+            from training_checkpoint_carrier_trial import run_carrier_maintenance
+            report['scope'] = WHOLE_ROOT_SCOPE
+            return run_carrier_maintenance(runtime, runtime.root, deadline, report,
+                                           upgraded_center=center, upgraded_host=host)
         report.update(kind='production-whole-root-version-matrix', scope=WHOLE_ROOT_SCOPE)
         return run_combined(runtime, runtime.root, deadline, report, upgraded_center=center, upgraded_host=host,
                             fault_directory=runtime.args.whole_root_matrix_fault_directory,
@@ -592,7 +602,7 @@ def exercise(runtime, deadline, report):
 
 
 def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_only=False,
-         matrix_normal_fork4=False, matrix_product_source=None):
+         matrix_normal_fork4=False, matrix_product_source=None, matrix_carrier_maintenance=False):
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
     for name in ('save-profile', 'hot-receipt'):
@@ -627,6 +637,10 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
         parser.error('select separately approved matrix-positive or the real fault supervisor')
     if matrix_normal_fork4 and (matrix_configure is None or not matrix_positive_only):
         parser.error('ordinary Fork(4) requires its approved positive matrix configuration')
+    if matrix_carrier_maintenance and (matrix_normal_fork4 or matrix_configure is None
+                                       or not matrix_positive_only or matrix_product_source is None):
+        parser.error('carrier maintenance requires its own protected ordinary two-revision matrix')
+    args.whole_root_matrix_carrier_maintenance = matrix_carrier_maintenance
     args.whole_root_matrix_normal_fork4 = matrix_normal_fork4
     args.whole_root_matrix_positive_only = matrix_positive_only
     args.whole_root_matrix_configure = matrix_configure
