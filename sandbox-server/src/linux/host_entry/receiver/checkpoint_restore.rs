@@ -78,9 +78,13 @@ impl RegisteredHost {
             && prior == CheckpointPreparationStatus::Absent
         {
             let legacy_budget = self.checkpoint_save.as_ref().map(|config| config.max_bytes);
-            return self
-                .observe_restore_admission_refusal(context, root, original, legacy_budget)
-                .await;
+            return Box::pin(self.observe_restore_admission_refusal(
+                context,
+                root,
+                original,
+                legacy_budget,
+            ))
+            .await;
         }
         let action = match (requested, prior) {
             (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => {
@@ -89,28 +93,31 @@ impl RegisteredHost {
             (_, CheckpointPreparationStatus::Unknown(_)) => CheckpointPreparationAction::Observe,
             _ => return Ok(None),
         };
-        let source = self
-            .checkpoint_restore_source(context.clone(), root.clone(), original.clone())
-            .await
-            .map_err(restore_receive_error)?
-            .ok_or(ReceiveError::Unavailable)?;
+        let source = Box::pin(self.checkpoint_restore_source(
+            context.clone(),
+            root.clone(),
+            original.clone(),
+        ))
+        .await
+        .map_err(restore_receive_error)?
+        .ok_or(ReceiveError::Unavailable)?;
         let close = confirmed_position(&progress, RecoveryAction::VerifyAndReserve)?;
         let initial = action == CheckpointPreparationAction::Prepare;
         if initial {
-            let result = self
-                .checkpoint_restore_close_ingress(
-                    context.clone(),
-                    root.clone(),
-                    original.clone(),
-                    close.clone(),
-                    source,
-                    false,
+            let result = Box::pin(self.checkpoint_restore_close_ingress(
+                context.clone(),
+                root.clone(),
+                original.clone(),
+                close.clone(),
+                source,
+                false,
+            ))
+            .await;
+            if matches!(result, Err(ApplicationError::QuotaExceeded)) {
+                return Box::pin(
+                    self.observe_restore_admission_refusal(context, root, original, None),
                 )
                 .await;
-            if matches!(result, Err(ApplicationError::QuotaExceeded)) {
-                return self
-                    .observe_restore_admission_refusal(context, root, original, None)
-                    .await;
             }
             result.map_err(restore_receive_error)?;
         }
@@ -118,22 +125,21 @@ impl RegisteredHost {
         // drained ingress guard independently checks the exact durable host
         // reservation, gate, and relay census on both paths.
         let freeze = confirmed_position(&close, RecoveryAction::CloseRoutes)?;
-        let frozen = self
-            .checkpoint_restore_effect(
-                context.clone(),
-                root.clone(),
-                original.clone(),
-                freeze.clone(),
-                source,
-                !initial,
-            )
-            .await
-            .map_err(restore_receive_error)?;
+        let frozen = Box::pin(self.checkpoint_restore_effect(
+            context.clone(),
+            root.clone(),
+            original.clone(),
+            freeze.clone(),
+            source,
+            !initial,
+        ))
+        .await
+        .map_err(restore_receive_error)?;
         if !frozen.is_some_and(|evidence| evidence.effect == RestoreGuestEffect::SourceFrozen) {
             return Err(ReceiveError::Unavailable);
         }
         let prepare = confirmed_position(&freeze, RecoveryAction::DrainAndFreezeSource)?;
-        self.checkpoint_restore_prepare(context, root, original, prepare, action)
+        Box::pin(self.checkpoint_restore_prepare(context, root, original, prepare, action))
             .await
             .map_err(restore_receive_error)
     }
@@ -488,10 +494,13 @@ impl RegisteredHost {
         if !discarded {
             return Ok(None);
         }
-        let Some(source) = self
-            .checkpoint_restore_source(context.clone(), root.clone(), original.clone())
-            .await
-            .map_err(restore_receive_error)?
+        let Some(source) = Box::pin(self.checkpoint_restore_source(
+            context.clone(),
+            root.clone(),
+            original.clone(),
+        ))
+        .await
+        .map_err(restore_receive_error)?
         else {
             return Ok(None);
         };
@@ -513,28 +522,27 @@ impl RegisteredHost {
             return Ok(None);
         }
         let ready = confirmed_position(&resume, RecoveryAction::ContinueSource)?;
-        let listener = self
-            .restore_control(
-                context.clone(),
-                root.clone(),
-                original.clone(),
-                CheckpointRestoreIngress::ReopenSource(refusal),
-                move |plan, mut guest, _, _, source_port, _| {
-                    if !observe_source_continue(&plan, &resume, source, true, &mut guest)? {
-                        return Err(JournalError::UnresolvedAction);
-                    }
-                    let route = plan
-                        .guest()
-                        .observe_ready_route(&ready, source, &mut guest)?
-                        .ok_or(JournalError::UnresolvedAction)?;
-                    if source_port.is_some_and(|port| route.port != port.nonzero()) {
-                        return Err(JournalError::InvalidHostEvidence);
-                    }
-                    Ok(route.evidence)
-                },
-            )
-            .await
-            .map_err(restore_receive_error)?;
+        let listener = Box::pin(self.restore_control(
+            context.clone(),
+            root.clone(),
+            original.clone(),
+            CheckpointRestoreIngress::ReopenSource(refusal),
+            move |plan, mut guest, _, _, source_port, _| {
+                if !observe_source_continue(&plan, &resume, source, true, &mut guest)? {
+                    return Err(JournalError::UnresolvedAction);
+                }
+                let route = plan
+                    .guest()
+                    .observe_ready_route(&ready, source, &mut guest)?
+                    .ok_or(JournalError::UnresolvedAction)?;
+                if source_port.is_some_and(|port| route.port != port.nonzero()) {
+                    return Err(JournalError::InvalidHostEvidence);
+                }
+                Ok(route.evidence)
+            },
+        ))
+        .await
+        .map_err(restore_receive_error)?;
         let reader = self
             .facade
             .lifecycle()

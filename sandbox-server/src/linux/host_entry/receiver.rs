@@ -237,8 +237,7 @@ impl LifecycleReceiver for RegisteredHost {
         Option<sandproof_protocol::checkpoint::restore::RestoreActivationReceipt>,
         ReceiveError,
     > {
-        self.receive_checkpoint_restore_activation(call, context)
-            .await
+        Box::pin(self.receive_checkpoint_restore_activation(call, context)).await
     }
 
     async fn checkpoint_restore_phase(
@@ -247,7 +246,7 @@ impl LifecycleReceiver for RegisteredHost {
         context: AuthenticatedCenterContext,
     ) -> Result<Option<sandproof_internal::checkpoint_restore::RestorePhaseReceipt>, ReceiveError>
     {
-        self.receive_checkpoint_restore_phase(call, context).await
+        Box::pin(self.receive_checkpoint_restore_phase(call, context)).await
     }
 
     async fn checkpoint_retirement(
