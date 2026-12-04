@@ -1,4 +1,4 @@
-use super::{LinuxWorker, core};
+use super::{HotFanoutTemplate, LinuxWorker, core};
 use sandbox_runtime::{OriginalPauseObservation, Runtime, RuntimeProcessIdentity};
 use sandproof_controller_service::application::{
     ApplicationError,
@@ -87,6 +87,32 @@ impl NativeBranchControl {
     }
 }
 
+pub(super) struct BranchPinRequirement<'a> {
+    checkpoint: &'a ResourceId,
+    scope: Option<&'a ResourceId>,
+    descriptor: Option<[u8; 32]>,
+}
+
+impl<'a> BranchPinRequirement<'a> {
+    pub(super) fn save(checkpoint: &'a ResourceId, descriptor: [u8; 32]) -> Self {
+        Self {
+            checkpoint,
+            scope: None,
+            descriptor: Some(descriptor),
+        }
+    }
+
+    pub(super) fn matches(&self, pin: &HotFanoutTemplate) -> bool {
+        pin.checkpoint_id == self.checkpoint.as_str()
+            && self
+                .scope
+                .is_none_or(|scope| pin.checkpoint_scope.as_ref() == Some(scope))
+            && self
+                .descriptor
+                .is_none_or(|digest| pin.descriptor_digest == digest)
+    }
+}
+
 impl LinuxWorker {
     pub(crate) fn checkpoint_candidate_control(
         &self,
@@ -125,17 +151,48 @@ impl LinuxWorker {
         count: usize,
         checkpoint_scope: Option<&ResourceId>,
     ) -> Result<Option<NativeBranchControl>, ApplicationError> {
+        self.open_branch_control(
+            sandbox,
+            vm,
+            generation,
+            &BranchPinRequirement {
+                checkpoint,
+                scope: checkpoint_scope,
+                descriptor: None,
+            },
+            count,
+        )
+    }
+
+    pub(crate) fn prepare_checkpoint_save_control(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        checkpoint: &ResourceId,
+        descriptor: [u8; 32],
+    ) -> Result<Option<NativeBranchControl>, ApplicationError> {
+        self.open_branch_control(
+            sandbox,
+            vm,
+            generation,
+            &BranchPinRequirement::save(checkpoint, descriptor),
+            1,
+        )
+    }
+
+    fn open_branch_control(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+        requirement: &BranchPinRequirement<'_>,
+        count: usize,
+    ) -> Result<Option<NativeBranchControl>, ApplicationError> {
         let template = self
             .hot_fanout_template_for_generation(sandbox, generation)
             .map_err(|_| ApplicationError::OutcomeUnknown)?;
-        let Some(template) = template.filter(|pin| {
-            pin.checkpoint_id == checkpoint.as_str()
-                && checkpoint_scope.is_none_or(|scope| {
-                    pin.checkpoint_scope
-                        .as_ref()
-                        .is_some_and(|value| value == scope)
-                })
-        }) else {
+        let Some(template) = template.filter(|pin| requirement.matches(pin)) else {
             return Ok(None);
         };
         if count > usize::from(template.max_branches) {

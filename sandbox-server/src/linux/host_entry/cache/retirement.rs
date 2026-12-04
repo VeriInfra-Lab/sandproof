@@ -19,7 +19,7 @@ const COMPLETE: &str = "retirement-complete";
 
 fn directory(path: &Path) -> Result<bool, Box<dyn Error>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0 => {
+        Ok(meta) if meta.is_dir() && meta.uid() == 0 && meta.mode().trailing_zeros() >= 6 => {
             sandbox_runtime::check_trusted_path(path)?;
             Ok(true)
         }
@@ -100,7 +100,7 @@ fn verify_asset(
     Ok(true)
 }
 
-/// The caller holds the original HostLease, an idle host inventory, and the
+/// The caller holds the original `HostLease`, an idle host inventory, and the
 /// original center's authenticated, durable cache cutoff for `item`.
 pub(in crate::linux::host_entry) fn release(
     config: &PhysicalTemplateCache,
@@ -216,14 +216,7 @@ pub(super) fn release_with(
     lease.validate()?;
     File::open(&artifacts)?.sync_all()?;
     File::open(&pending_parent)?.sync_all()?;
-    if kernel {
-        fs::remove_file(pending.join("kernel"))?;
-        after_first_unlink();
-    }
-    if base {
-        fs::remove_file(pending.join("rootfs.ext4"))?;
-    }
-    File::open(&pending)?.sync_all()?;
+    unlink_pending_assets(&pending, kernel, base, after_first_unlink)?;
     File::open(&artifacts)?.sync_all()?;
     File::open(&pending_parent)?.sync_all()?;
     journal.complete_checkpoint_dependency_release(material_root, &binding)?;
@@ -231,4 +224,21 @@ pub(super) fn release_with(
     move_entry(&pending_parent, &complete_parent, &key)?;
     lease.validate()?;
     Ok(binding)
+}
+
+fn unlink_pending_assets(
+    pending: &Path,
+    kernel: bool,
+    base: bool,
+    after_first_unlink: impl FnOnce(),
+) -> Result<(), Box<dyn Error>> {
+    if kernel {
+        fs::remove_file(pending.join("kernel"))?;
+        after_first_unlink();
+    }
+    if base {
+        fs::remove_file(pending.join("rootfs.ext4"))?;
+    }
+    File::open(pending)?.sync_all()?;
+    Ok(())
 }

@@ -795,22 +795,7 @@ fn managed_cache_retirement_reopens_after_first_physical_unlink() {
         digest: request.digest,
     };
     if let Some(case) = std::env::var_os("SANDPROOF_ISOLATED_CACHE_RETIREMENT_CHILD") {
-        let case = std::path::PathBuf::from(case);
-        let config = cache_config(case.join("cache"));
-        let mut journal = cache_journal(&case.join("controller.db"), config.clone());
-        retirement::release_with(
-            &config,
-            &mut journal,
-            &case.join("material"),
-            &item,
-            &[],
-            |_| Ok(()),
-            || {
-                std::process::exit(41);
-            },
-        )
-        .unwrap();
-        panic!("the original physical unlink did not reach the fault boundary");
+        interrupt_retirement_after_unlink(Path::new(&case), &item);
     }
     let root = std::env::var_os("SANDPROOF_ISOLATED_CACHE_RETIREMENT_XFS")
         .expect("set the dedicated isolated XFS project root");
@@ -821,50 +806,8 @@ fn managed_cache_retirement_reopens_after_first_physical_unlink() {
     let case = tempfile::tempdir_in(root).unwrap();
     let root = case.path().join("cache");
     let material = case.path().join("material");
-    for path in [
-        &root,
-        &root.join("inbox"),
-        &root.join("artifacts"),
-        &material,
-    ] {
-        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-    }
-    OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(root.join(".cache.lock"))
-        .unwrap();
+    let ready = install_retirement_cache(&root, &material, &request, &kernel, &base);
     let id = key(&request);
-    let ready = root.join("artifacts").join(&id);
-    fs::DirBuilder::new().mode(0o700).create(&ready).unwrap();
-    let metadata = fs::metadata(&ready).unwrap();
-    let manifest = Manifest {
-        version: 1,
-        request: request.clone(),
-        local: project(&request, &ready),
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    };
-    for (name, bytes) in [("kernel", kernel), ("rootfs.ext4", base)] {
-        let path = ready.join(name);
-        fs::write(&path, bytes).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
-        File::open(path).unwrap().sync_all().unwrap();
-    }
-    let mut stored = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(ready.join("manifest.json"))
-        .unwrap();
-    serde_json::to_writer(&mut stored, &manifest).unwrap();
-    stored.sync_all().unwrap();
-    File::open(&ready).unwrap().sync_all().unwrap();
-    File::open(root.join("artifacts"))
-        .unwrap()
-        .sync_all()
-        .unwrap();
     let config = cache_config(root.clone());
     let database = case.path().join("controller.db");
     let mut journal = cache_journal(&database, config.clone());
@@ -931,6 +874,73 @@ fn managed_cache_retirement_reopens_after_first_physical_unlink() {
     let complete = root.join("retirement-complete").join(id);
     assert!(complete.join("manifest.json").is_file());
     assert!(!complete.join("kernel").exists() && !complete.join("rootfs.ext4").exists());
+}
+
+fn interrupt_retirement_after_unlink(case: &Path, item: &CacheAvailability) -> ! {
+    let config = cache_config(case.join("cache"));
+    let mut journal = cache_journal(&case.join("controller.db"), config.clone());
+    retirement::release_with(
+        &config,
+        &mut journal,
+        &case.join("material"),
+        item,
+        &[],
+        |_| Ok(()),
+        || {
+            std::process::exit(41);
+        },
+    )
+    .unwrap();
+    panic!("the original physical unlink did not reach the fault boundary");
+}
+
+fn install_retirement_cache(
+    root: &Path,
+    material: &Path,
+    request: &CacheRequest,
+    kernel: &[u8],
+    base: &[u8],
+) -> std::path::PathBuf {
+    for path in [root, &root.join("inbox"), &root.join("artifacts"), material] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join(".cache.lock"))
+        .unwrap();
+    let id = key(request);
+    let ready = root.join("artifacts").join(id);
+    fs::DirBuilder::new().mode(0o700).create(&ready).unwrap();
+    let metadata = fs::metadata(&ready).unwrap();
+    let manifest = Manifest {
+        version: 1,
+        request: request.clone(),
+        local: project(request, &ready),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    for (name, bytes) in [("kernel", kernel), ("rootfs.ext4", base)] {
+        let path = ready.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        File::open(path).unwrap().sync_all().unwrap();
+    }
+    let mut stored = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(ready.join("manifest.json"))
+        .unwrap();
+    serde_json::to_writer(&mut stored, &manifest).unwrap();
+    stored.sync_all().unwrap();
+    File::open(&ready).unwrap().sync_all().unwrap();
+    File::open(root.join("artifacts"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    ready
 }
 
 fn cache_create(f: &Fixture) -> AcceptedLifecycleIntent {
