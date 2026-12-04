@@ -1407,40 +1407,69 @@ fn retired_ancestor_remains_pinned_until_last_physical_successor_retires() {
         None
     );
     let reader = material_work(&grandchild, 12);
+    let read_chain = |bundle: &mut [CheckpointReadMaterial]| {
+        assert_eq!(
+            bundle
+                .iter()
+                .map(CheckpointReadMaterial::plan)
+                .collect::<Vec<_>>(),
+            [&c, &b, &a]
+        );
+        for material in bundle {
+            for (input, expected) in material.inputs().zip([IMAGE, LAYER]) {
+                let mut bytes = Vec::new();
+                input.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, expected);
+            }
+        }
+        Ok(())
+    };
     journal
-        .with_checkpoint_reader(&fixture.material, &reader, |bundle| {
-            assert_eq!(
-                bundle
-                    .iter()
-                    .map(CheckpointReadMaterial::plan)
-                    .collect::<Vec<_>>(),
-                [&c, &b, &a]
-            );
-            Ok(())
-        })
+        .with_checkpoint_reader(&fixture.material, &reader, read_chain)
+        .unwrap();
+    let remove_c = material_retirement(&grandchild, 13);
+    assert_eq!(
+        journal
+            .retire_checkpoint_materials(&fixture.material, &remove_c, 50)
+            .unwrap(),
+        None
+    );
+    drop(journal);
+    let mut journal = fixture.reopen();
+    for receipt in [&original, &child, &grandchild] {
+        assert!(matches!(
+            journal.with_checkpoint_reader::<()>(
+                &fixture.material,
+                &material_work(receipt, 14),
+                |_| panic!("cutoff admitted a new reader"),
+            ),
+            Err(JournalError::Conflict)
+        ));
+    }
+    journal
+        .with_checkpoint_reader(&fixture.material, &reader, read_chain)
         .unwrap();
     journal
         .finish_checkpoint_reader(&fixture.material, &reader)
         .unwrap();
-    let remove_c = material_retirement(&grandchild, 13);
-    assert!(
-        journal
-            .retire_checkpoint_materials(&fixture.material, &remove_c, 50)
+    for (permit, adoption) in [
+        (&remove_c, &grandchild),
+        (&remove_b, &child),
+        (&remove_a, &original),
+    ] {
+        let retired = journal
+            .retire_checkpoint_materials(&fixture.material, permit, 50)
             .unwrap()
-            .is_some()
-    );
-    assert!(
-        journal
-            .retire_checkpoint_materials(&fixture.material, &remove_b, 50)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        journal
-            .retire_checkpoint_materials(&fixture.material, &remove_a, 50)
-            .unwrap()
-            .is_some()
-    );
+            .unwrap();
+        assert_eq!(retired.released_bytes, adoption.reserved_bytes);
+        assert_eq!(
+            journal
+                .retire_checkpoint_materials(&fixture.material, permit, 50)
+                .unwrap(),
+            Some(retired)
+        );
+    }
+    assert_eq!(fs::read_dir(&fixture.material).unwrap().count(), 0);
 }
 
 #[test]
@@ -2538,6 +2567,19 @@ fn historical_workspace_selects_only_its_verified_runtime_after_reopen() {
         .unwrap();
     let mut history = material_version(&old, CheckpointMaterialFormat::WorkspaceV1, b"old runtime");
     let upgraded = digest(b"new runtime");
+    let absent = ContentDigest::from_sha256([0; 32]);
+    let mut incomplete = history.clone();
+    incomplete.base = absent;
+    assert!(matches!(
+        journal.register_checkpoint_material_version(&fixture.material, &incomplete),
+        Err(JournalError::InvalidHostEvidence)
+    ));
+    let mut unverified = history.clone();
+    unverified.verified_readers.push(absent);
+    assert!(matches!(
+        journal.register_checkpoint_material_version(&fixture.material, &unverified),
+        Err(JournalError::InvalidHostEvidence)
+    ));
     journal
         .register_checkpoint_material_version(&fixture.material, &history)
         .unwrap();
