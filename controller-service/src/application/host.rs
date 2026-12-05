@@ -192,6 +192,7 @@ pub trait WorkRecovery: WorkEvidence {
     }
 
     /// Observe the native activation through the exact installed checkpoint listener.
+    #[cfg(feature = "durable")]
     fn observe_checkpoint_lifecycle_activation(
         &self,
         _action: &WorkAction<core::EffectId>,
