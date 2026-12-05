@@ -199,9 +199,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .is_none_or(|logical| logical.origin != core::EffectOrigin::Operation(key))
                     || world.effect_status(effect) == Some(core::EffectStatus::Committed)
             });
-            let workspace = inner
+            let launch_target = inner
                 .journal
-                .initial_workspace_target(key)
+                .lifecycle_launch_target(key)
                 .map_err(map_journal)?;
             (
                 options,
@@ -209,14 +209,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 unclaimed,
                 record.generation,
                 key,
-                workspace,
+                launch_target,
             )
         };
-        let (options, registered, unclaimed, generation, key, workspace) = initial;
+        let (options, registered, unclaimed, generation, key, launch_target) = initial;
         if registered.is_none() && !unclaimed {
             return Err(ApplicationError::OutcomeUnknown);
         }
-        if !host.has_lifecycle_launch_config(sandbox, generation, &options, workspace.as_ref())? {
+        if !host.has_lifecycle_launch_config(sandbox, generation, &options, &launch_target)? {
             if registered.is_some() || !unclaimed {
                 return Err(ApplicationError::OutcomeUnknown);
             }
@@ -225,7 +225,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 generation,
                 &token()?,
                 &options,
-                workspace.as_ref(),
+                &launch_target,
             )?;
         }
         let secret = host.token_for(sandbox, generation)?;
@@ -234,7 +234,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             key,
             generation,
             &options,
-            workspace.as_ref(),
+            &launch_target,
             digest,
             unclaimed,
         )
@@ -245,7 +245,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         key: core::OperationKey,
         generation: core::Generation,
         options: &crate::CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        launch_target: &crate::application::LifecycleLaunchTarget,
         digest: [u8; 32],
         unclaimed: bool,
     ) -> Result<(), ApplicationError> {
@@ -267,10 +267,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .is_none_or(|operation| operation.id != key.operation)
         }) || inner
             .journal
-            .initial_workspace_target(key)
+            .lifecycle_launch_target(key)
             .map_err(map_journal)?
-            .as_ref()
-            != workspace
+            != *launch_target
         {
             return Err(ApplicationError::OutcomeUnknown);
         }
@@ -559,7 +558,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 None
             }
         };
-        if let Some((record, expected)) = &unloaded {
+        let backing = if let Some((record, expected)) = &unloaded {
             host.release_lifecycle_host_slot(
                 &context,
                 record
@@ -568,16 +567,17 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 record.work.requirement(),
                 expected,
             )?;
+            None
         } else {
-            host.release_host_slot(&context)?;
-        }
+            host.release_host_slot_with_save_backing(&context)?
+        };
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         if !local_routes_dropped(&inner, sandbox) {
             return Err(ApplicationError::OutcomeUnknown);
         }
         inner
             .journal
-            .confirm_host_slot_release(context, &mut NeverCrash)
+            .confirm_host_slot_release(context, backing.as_ref(), &mut NeverCrash)
             .map_err(map_journal)?;
         inner.data_revocations.remove(&sandbox.0);
         inner.restored_data_revocations.remove(&sandbox.0);

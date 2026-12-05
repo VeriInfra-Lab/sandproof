@@ -262,10 +262,43 @@ pub struct HostSlotContext {
     pub binding: HostBinding,
 }
 
+/// Protected native identity registered before Save and echoed only by the
+/// original physical backing retirement. The slot includes its predecessor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSaveBacking {
+    pub slot: HostSlotContext,
+    pub source: crate::capture::SourceProcessIdentity,
+    pub backing: sandproof_protocol::lifecycle::ContentDigest,
+}
+
+#[cfg(feature = "durable")]
+impl HostSaveBacking {
+    pub(crate) fn valid(&self) -> bool {
+        self.source.pid != 0
+            && self.source.start_time_ticks != 0
+            && (1..=128).contains(&self.source.boot_id.len())
+            && self
+                .source
+                .boot_id
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+            && *self.backing.as_bytes() != [0; 32]
+    }
+}
+
 /// The adapter must establish the command-specific physical result, including
 /// exact identity and readiness. The pure reducer cannot inspect host I/O.
 pub trait HostEvidence: ResourceEvidence {
     fn validates(&self, command: &core::Command) -> bool;
+
+    /// Exact protected guest enrollment on the target of an original Resume.
+    fn installed_branches(
+        &self,
+        _command: &core::Command,
+    ) -> Option<&crate::capture::BranchInstallEvidence> {
+        None
+    }
 
     /// Exact immutable material digest checked for this original Seal/Commit.
     /// Ordinary observations and helper exit alone cannot supply this fact.

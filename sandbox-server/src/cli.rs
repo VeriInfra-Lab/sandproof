@@ -11,6 +11,7 @@ pub(crate) enum Command {
     Serve(PathBuf),
     Audit(PathBuf),
     ObserveCenter(PathBuf),
+    RetireCheckpointCache(PathBuf, PathBuf),
     Relay,
     #[cfg(target_os = "linux")]
     RelayBranch(BranchRelayPort),
@@ -38,6 +39,20 @@ pub(crate) fn parse(
             Command::RelayBranch(port)
         }
         Some("contract-versions") => Command::ContractVersions,
+        Some("retire-checkpoint-cache") => {
+            if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
+                return Err("retirement requires an absolute protected configuration");
+            }
+            let config = PathBuf::from(arguments.next().ok_or("configuration path missing")?);
+            if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--request")) {
+                return Err("retirement requires an absolute protected request");
+            }
+            let request = PathBuf::from(arguments.next().ok_or("request path missing")?);
+            if !config.is_absolute() || !request.is_absolute() {
+                return Err("retirement paths must be absolute");
+            }
+            Command::RetireCheckpointCache(config, request)
+        }
         Some("capture-worker") => {
             let digest = arguments.next().ok_or("capture job digest missing")?;
             let digest = digest
@@ -107,6 +122,17 @@ mod tests {
         assert_eq!(
             parse(arguments(&["contract-versions"])).unwrap(),
             Command::ContractVersions
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            parse(arguments(&[
+                "retire-checkpoint-cache",
+                "--config",
+                "/host",
+                "--request",
+                "/retirement"
+            ]))
+            .is_ok()
         );
         for values in [
             &[][..],

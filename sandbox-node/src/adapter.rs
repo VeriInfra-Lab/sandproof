@@ -6,8 +6,8 @@ use sandbox_controller_core as core;
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use sandproof_controller_service::application::fault::{FaultContext, FaultStage};
 use sandproof_controller_service::application::{
-    ApplicationError, DataRelay, HostCapacity, HostSlots, LaunchConfiguration, TemplateArtifacts,
-    WorkEvidence, WorkExecution, WorkRecovery,
+    ApplicationError, DataRelay, HostBranchParentIdentity, HostCapacity, HostSlots,
+    LaunchConfiguration, TemplateArtifacts, WorkEvidence, WorkExecution, WorkRecovery,
 };
 use sandproof_controller_service::{
     CreateOptions, HostSlotContext, WorkerTransportError, template_registry::CandidateVerification,
@@ -68,12 +68,30 @@ impl NodeHost {
             .prepare_branch_control(sandbox, vm, generation, checkpoint, count, None)
     }
 
+    /// Open a Save transport only for the descriptor approved for the original generation.
+    /// # Errors
+    /// Unavailable provenance or the original host limits refuse preparation.
+    pub fn prepare_checkpoint_save_control(
+        &self,
+        parent: &impl HostBranchParentIdentity,
+        checkpoint: &ResourceId,
+        descriptor: [u8; 32],
+    ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
+        self.worker.prepare_checkpoint_save_control(
+            parent.sandbox(),
+            parent.vm(),
+            parent.generation(),
+            checkpoint,
+            descriptor,
+        )
+    }
+
     /// Bind a historical read to both the approved local pin and B's original scope.
     /// # Errors
     /// An unavailable or mismatched original carrier refuses all branch preparation.
     pub fn prepare_historical_branch_control(
         &self,
-        parent: &sandproof_controller_service::application::HostBranchParent,
+        parent: &impl HostBranchParentIdentity,
         checkpoint: &ResourceId,
         scope: &ResourceId,
         count: usize,
@@ -102,11 +120,15 @@ impl NodeHost {
     /// Refuses an absent, replaced or otherwise unverifiable source process.
     pub fn checkpoint_candidate_control(
         &self,
-        carrier: &sandproof_controller_service::application::HostBranchParent,
+        carrier: &impl HostBranchParentIdentity,
         source: &sandproof_controller_service::capture::SourceProcessIdentity,
     ) -> Result<crate::NativeBranchControl, ApplicationError> {
-        self.worker
-            .checkpoint_candidate_control(carrier.sandbox(), carrier.vm(), source)
+        self.worker.checkpoint_candidate_control(
+            carrier.sandbox(),
+            carrier.vm(),
+            carrier.generation(),
+            source,
+        )
     }
 
     /// Pause only the source of an already committed and claimed `FreezeVm`.
@@ -232,6 +254,7 @@ impl NodeHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         original: &sandproof_controller_service::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
     ) -> Result<
         sandproof_controller_service::capture::FullCaptureWorkRequest,
         Box<dyn std::error::Error>,
@@ -245,6 +268,7 @@ impl NodeHost {
                 .ok_or("protected Full profile not assembled")?,
             pause,
             original,
+            Some(has_frozen_roster),
         )
     }
 
@@ -371,6 +395,58 @@ impl WorkEvidence for NodeHost {
     type Evidence = HostObservation;
 }
 impl WorkExecution for NodeHost {
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        work: &sandproof_controller_service::capture::BranchCleanupWork,
+    ) -> Result<
+        sandproof_controller_service::application::branching::BranchResumeMemberReceipt,
+        ApplicationError,
+    > {
+        self.worker
+            .reconfirm_restore_branch_cleanup(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                self.capture_profile
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                work,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::action(work.action()),
+                )
+            })
+    }
+
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        slot: &HostSlotContext,
+        request: &sandproof_controller_service::capture::BranchFreezeRequest,
+        source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        observe_only: bool,
+    ) -> Result<sandproof_controller_service::capture::BranchFreezeReceipt, ApplicationError> {
+        self.worker
+            .lifecycle_branch_freeze(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                slot,
+                request,
+                source,
+                observe_only,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::slot(slot),
+                )
+            })
+    }
+
     fn retire_lifecycle_material(
         &self,
         request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,
@@ -449,9 +525,10 @@ impl WorkExecution for NodeHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
     ) -> Result<sandproof_controller_service::capture::FullCaptureWorkRequest, ApplicationError>
     {
-        self.prepare_full_capture(pause, source)
+        self.prepare_full_capture(pause, source, has_frozen_roster)
             .map_err(|_| ApplicationError::Busy)
     }
 
@@ -800,6 +877,28 @@ impl WorkRecovery for NodeHost {
 }
 
 impl HostSlots for NodeHost {
+    fn register_checkpoint_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
+        Ok(self.worker.register_checkpoint_save_backing(context).ok())
+    }
+
+    fn release_host_slot_with_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
+        self.worker
+            .release_host_slot_with_save_backing(context)
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::ReleaseSlot,
+                    FaultContext::slot(context),
+                )
+            })
+    }
+
     fn release_lifecycle_host_slot(
         &self,
         context: &HostSlotContext,
@@ -1241,10 +1340,10 @@ impl LaunchConfiguration for NodeHost {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> Result<(), ApplicationError> {
         self.worker
-            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, target)
             .map_err(|error| {
                 busy(
                     error.as_ref(),
@@ -1259,10 +1358,10 @@ impl LaunchConfiguration for NodeHost {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> Result<bool, ApplicationError> {
         self.worker
-            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
+            .has_lifecycle_launch_secret(sandbox, generation, options, target)
             .map_err(|error| {
                 busy(
                     error.as_ref(),

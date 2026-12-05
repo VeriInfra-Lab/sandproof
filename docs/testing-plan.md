@@ -100,11 +100,21 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
   新分支 ID、预留及退额；覆盖父 VM 离线后在同宿主恢复、删除与已有引用竞争、多分支部分失败收尾。
   证据按确切候选记录，原型的本地账本结果与产品实机回执分开。
 
+### 保存失败与原宿主退出清退（#1182）
+
+定向组件核对原打开盘、剩余链接、同名替换、VMM 过程身份，以及 SQLite 的原派发、原槽／启动身份、同键重开和迟到清退拒绝。真实 KVM 需要从正式 Save 前登记起取得原私有根盘和运行代，触发实际宿主材料空间失败，验证原 Destroy 后的同一物理清退和已提交 Observe，并依据中心原键结算。旧实机只有 ENOSPC 或已清除 Sandbox 时仍缺退出证据。
+
+### 整机恢复分支名单组件（#1186/#1187）
+
+原 Redis 组件用 `branch_parent_exit` 的空名单正反例验证重开后仅重用原许可，公开快照中
+同一父会话 Running 且零分支路由。逐成员路径另核对宿主确证名单、错成员及错目标代，
+以及追加关闭在重开或丢答后只释放其原成员，实际新 VMM 和公开产品接线按门 C 组合验收。
+
 ### 训练检查点宿主材料组件（#1180）
 
-以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。失败的候选保留原占额与物理依赖，已接管父本仍可读。
+以原宿主 SQLite 和隔离目录运行 `controller::checkpoint_material::tests` 定向用例。一次性真实文件覆盖封存、原回执重开、原输入撤除后读回和同名同长替换。另测封印、目录发布和接管提交边界，区分结果未落盘、已落盘但未知和同键重放；错误来源代、错误依赖回执及无封印目录不能接管。未知或清理未证的候选保留原占额与物理依赖，已接管父本仍可读。另核对只有宿主输出的明确空间失败在原暂存清理并同步后退额，源读同 errno 不退额。
 
-组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_keeps_previous_checkpoint_and_charge`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像和 DeltaFS 文件层，在宿主和中心分别核对原回执。原型中的探针日志及归档仅作为观测证据。
+组件在三个耐久边界分别退出子进程并重开原库，另用原提交故障点覆盖两种提交未知。实际 ENOSPC 入口为 `cargo test --locked -p sandproof-controller-service --lib -- --ignored --exact controller::checkpoint_material::tests::actual_enospc_releases_exact_child_after_reopen`。宁上仅从受管的专用本地卷为本轮设置 `SANDPROOF_CHECKPOINT_ENOSPC_ROOT`，先核对该卷剩余空间能存放父本且不足以容纳 2 MiB 后继；保留实际内核 ENOSPC 和项目额度记录。独立 inode 硬限用例为 `actual_mkdir_inode_limit_releases_exact_child_after_reopen`，在目标暂存目录 mkdir 被内核拒绝时同时读取项目 inode 达限和全盘余量。产品冷恢复须另用线 2/8 从原运行代产生的 CRIU 镜像及标准整根文件层，在宿主和中心分别核对原回执。DeltaFS 另按实际受保护组合取证。原型中的探针日志及归档仅作为观测证据。
 
 传输组件通过受保护宿主调用入口核对原父运行代，并以真实 Unix 字节流检查断线后读取仍持久存在。物理回收组件验证 A→B→C 的原先后继、已截止后新引用拒绝、已有读者保留、错位目录继续持额和重开后复用原回收结果。来宾文件层格式与真实 vsock 导入、导出由 #1179 联验。
 
@@ -122,6 +132,12 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 原型的 Linux 6.8 内核未内置或配置 vsock。可把固定 Linux v6.8 构建出的完整三件 virtio-vsock 模块集装入禁用镜像作候选，装配器只核对来源清单和安装字节。启用前须核对固定 ELF 导出、模块 ABI 和加载结果，并由实际 Firecracker 经宿主 UDS 发送管理探针。模块装配或内核版本字符串相同仅用于进入后续探测。
 
 真机试次固定源码提交、来宾镜像、工具和内核摘要。原版 SDK 在已登记的 `/work` 写第 12 步内容并启动保留内存计数及打开文件偏移的进程。捕获后原进程继续到 C；私下重建 B，核对候选仍暂停且 C 的 PID、启动时钟、内存与文件独立。丢弃后验证原 C 继续，读取候选精确 cgroup、进程及挂载归属确认收尾。另从已接管材料在原父 VM 退出后尝试冷恢复；保留错误监听器、错误执行代、不支持活动和老预备起点 N 路分叉用例。
+
+标准整根独立来宾使用[离线构建与逐件读回](whole-root-guest-build.md)。用同一
+原 SDK 命令和文件入口核对私有 `/etc`、包数据库、文件与打开的 FD，保留源和
+兄弟隔离、错代拒绝及退场证据。组件回归记录同一 Save 完整清单清退和丢回复
+后的原键观察。它与实际公开 Save 失败结算分别签收。DeltaFS 切层只用于独立能力试验。
+
 ### 检查点跨库材料退额组件（#1185）
 
 以原 Redis 业务包络、原宿主 SQLite 和一次性材料目录检查同一保存键的截止、已有宿主读者、物理删除、丢回执、宿主重新打开和中心退还原上界。在正常链中宿主只回报原接管的实际字节，中心仍保留完整上界直至 Redis 确认。另拒绝异令牌和不同实际字节。入口为 `sandproof-center-service/test:business_authority checkpoint::original_host_retirement_receipt_survives_reply_loss_and_settles_center_upper_bound`；受控调用替代节点传输，真实产品 mTLS 与 KVM 另验。
@@ -236,7 +252,79 @@ Redis 计算单租户单位置的完整物理容量。真实 XFS 项目硬限包
 内存见证和文件偏移后，驱动先保留原 Save 请求及键，再检查 202、原操作 ready、公开 B 查询、
 宿主 SQLite 接管和逐卷 seal/摘要。重启中心并保留同一 Redis 后重查原键和 B，再核对精确重放。
 原运行资源退出和结算后，保留已发布 B 与原部署租约，供主控执行原文件系统收尾。
-本入口的签收范围是 Save，公开恢复、分叉及完整 B/C 各由原场景签收。
+保存完成后，[独立核验入口](../tests/system/training_checkpoint_saved_b_verify.py)可读取受保护
+证据包、原 Save intent、宿主 SQLite 与逐件归档材料。证据包保存原 SDK PID/start ticks、RAM nonce、
+FD 偏移、marker、原 Redis 键和原 SQLite manifest 字节。包、数据库和材料均须保留在私有目录。
+
+门 A 驱动通过受保护回环连接只读核对原 Redis 业务键。主控可让输入渲染器和门 A 驱动同时使用
+`--cold-fork`。该片保留两个顺序会话的额度，物理部署仍只有一个位置。
+原运行物理退出后，由公开历史 Fork 在原登记宿主上创建一个新私有承载 VM。其只读 reader、
+准备摘要、真实 VMM 身份和原 B 摘要与 Redis 相符，固定 SDK 见证原 RAM nonce、marker 及 FD
+12→13，再用 SDK 撤销唯一分支，核对承载 VM 退出和原 B 仍可读。需使用已含正式历史
+Fork 接收器和对应来宾 hook 的精确组合。门 B 的并存、分支独立和故障片仍独立签收。
+
+### 门 B 的公开 Restore 与历史 Fork
+
+[门 B 驱动](../tests/system/training_checkpoint_gate_b.py)在主控已启动的真实隔离部署上
+对同一原键发出公开操作。每片使用单独的原 Create 与请求窗口，先用固定 SDK 观察 B/12、
+公开 Save 并核对 SQLite 接管，随后把同一原进程推进到 C/20。驱动从原 Redis 业务包络和原
+SQLite 只读事务观察同一键、同一材料和有序准备摘要。实机及故障发行由主控持原租约执行。
+
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --plan --case historical-fork-2
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_b.py --case "$CASE" \
+  --profile "$PRIVATE_DEPLOYMENT_PROFILE" --profile-sha256 "$APPROVED_PROFILE_SHA256" \
+  --output "$PRIVATE_RECEIPTS"
+```
+
+成功的 Restore 核对同一逻辑目标、新执行代、原 C 宿主退役回执、旧 SDK 凭据拒绝以及
+新执行从 B/12 到 13。`--case branch-restore` 从同一 B 派生两支，在其中一支写入独有标记并保存。
+该分支推进到 20 后，恢复它自己的检查点；同一分支身份应以新执行代从 12 走到 13。原 SDK 连接
+上的兄弟进程和父进程各自再走一步，关闭两支后检查点仍可查询。此场景使用两个可保留的检查点，
+检查点执行额度至少能容纳两条派生分支和一个恢复候选。由原宿主监督者从零建立试次时，
+为 `gate_a_inputs.py` 和 `training_checkpoint_gate_a.py` 同时选择 `--gate-b --gate-b-branch-restore`，
+并沿用固定整根输入。分支内实际安装的 tree 与 dpkg 记录也须随回滚消失，父机则保留 tree。实际回读写入 `gate-b-branch-restore/branch-restore-result.json`。
+Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读互不影响，
+原 C 继续到 21。逐路用固定 SDK 的 `kill` 关闭原分支，检查路由 404、旧数据凭据 401、
+兄弟仍可访问及原 Redis 执行额度归零。
+读回复后以原键复查；原样重放保持原结果，同键修改须返回 409。
+
+`fork-client-cancel` 发原请求一次后主动关闭 HTTP 连接，随后只查原键。该片验证客户取消
+接收时的原业务连续性。失败片可选择 `selection-abort`、`selection-reply-loss`、
+`coexistence-budget` 或 `fork-partial-start`，传 `--fault-directory` 接原故障生产者。并存不足
+须真实返回 429、原键查询 404、原 Redis 和 SQLite 无原工作，C 继续。部分派生在原屏障
+停住时实际枚举未发布的路由，最终核对原逐路清理和 C 继续。该驱动保持准备、发布和真实
+资源收尾分开取证。完整物理与租约收据由主控归档。
+
+### 标准整根三份完整归档
+
+同一原父 VM 连续保存 A、B、C，并用默认用户 SDK 在三次 Save 之前写入不同的
+`/home/ubuntu` 内容。渲染器与门 A 驱动同时选择 `--gate-b --cold-fork --whole-root-abc`，
+模式分别为 `delete` 和 `expiry`。每种使用独立的两槽部署、三份完整材料的配额和
+固定离线包。原会话从现场 C Restore 到 B。确认原 VM 退出后，核对 A 的公开 Delete 或
+原绝对期限到期、Redis 与 SQLite 退休回执、A 的目录消失。随后由原 B、C 各冷 Fork(1)，
+用默认 SDK 命令、Files、PID、内存与文件偏移核对各自原内容，逐一关闭并确认资源归还。
+最后退休 B、C，检查同一材料根为空、A 仍不可读。原归档逐份记录
+`logical_parent=null` 和 `physical_parents=[]`。存储组件的共享物理父边另外按原
+FileLayer 依赖和物理回收收据验收。
+
+### 门 C 的整根 Unload 与 Resume
+
+使用已封存的 `wholecheckpoint/stable-memcg-gate-c-v2`。先在独立输入渲染器传 `--gate-c`，
+再在门 A 驱动传 `--gate-c idle`、`--gate-c retain-both` 或 `--gate-c revoke-one`，每种使用
+各自的隔离部署与原租约。驱动还要求已核准的 `--whole-root-packages-manifest`、对应
+`--whole-root-packages-sha256` 和 `--whole-root-packages-source`。阶段 C 的角色配置必须在首次
+启动前核对并封存。B-only 媒体保留其原公开行为。
+
+三种模式都要从同一原 Create 和 Save 读回实际 B。确认 Full 捕获的原 VMM 与 helper 退出，
+原位置 Free 后再发原 Resume。重启管理服务后按原键查询和重放，核对新代 770 与旧令牌拒绝。
+父进程通过默认用户 SDK 持续观察 C/20→21、PID、RAM nonce、文件偏移、`/home/ubuntu` 和
+jq/tree。空名单模式在 Unloaded 时独立读回零派生操作。恢复后按原 Resume 的目标代保存新 B，
+核对新 Save、原 Redis、宿主 SQLite 和逐件摘要，公开 Fork 一支。默认用户 SDK 见证该分支
+从新 B 的 21→22，父进程仍为 21。验证关闭后的旧令牌拒绝和额度归还，独立归档新旧两份 B。
+活成员模式分别确认两支或撤销后的单支从原 B/12→13；关闭一支后再读兄弟。
+[独立核验](../tests/system/training_checkpoint_gate_c_verify.py)接受原停止回执和完整候选与租约身份。
+卷、cgroup 和 HostLease 的实际回收由主控按同一试次单独签收。
 
 ### 首个 B 的来宾能力试次
 
@@ -318,6 +406,7 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_guest_probe.py \
 复核源盘合成文件、独立 B nonce、PID/启动时钟及原清单和保存键。对目的 VM 先 import、再查询
 原 imported 状态，然后 prepare 和 SDK 验证 B 的 12→13。只有新候选进入清理。此入口
 不重新 capture，不比较 C 的第 20 步，也不签收中心或宿主账本。
+
 
 ## 第一阶段生命周期验收
 

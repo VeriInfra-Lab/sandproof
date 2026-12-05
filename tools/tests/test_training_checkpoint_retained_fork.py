@@ -76,7 +76,7 @@ def whole_matrix():
         host_save = dict(revision=REVISIONS[ordinal], template=key['template'], scope=key['scope'],
                          tool=key['tool'], local_descriptor_digest=pins[ordinal]['descriptor_digest'],
                          native_pin='workspace-start', root='/material')
-        host = dict(native=dict(hot_fanout=dict(template=pins[ordinal], retained_templates=[pins[1-ordinal]],
+        host = dict(native=dict(hot_fanout=dict(template=pins[0], retained_templates=[pins[1]],
                                                 max_branches_per_vm=4)),
                     checkpoint_save=host_save, template_cache=dict(root='/cache'),
                     checkpoint_preparation=dict(root='/material', readers=readers, material_versions=versions))
@@ -85,6 +85,33 @@ def whole_matrix():
 
 
 class RetainedFork(unittest.TestCase):
+    def test_maintenance_single_registration_preserves_exact_native_and_physical_budget(self):
+        from _checkpoint_carrier_maintenance import single_carrier_configs
+
+        center, host, _, _ = whole_matrix()
+        node = dict(deployment_id='one', node_id='host-runtime', node_generation=1)
+        center['nodes'] = [dict(registration=dict(identity=node, templates=[]))]
+        host['inbox'] = dict(node=node)
+        original_center, original_host = deepcopy(center), deepcopy(host)
+        single_center, single_host = single_carrier_configs(center, host)
+        self.assertEqual((center, host), (original_center, original_host))
+        self.assertEqual(set(carrier_map(single_center)), {REVISIONS[0]})
+        self.assertEqual(single_host['native'], host['native'])
+        self.assertEqual(single_host['template_cache'], host['template_cache'])
+        self.assertEqual(single_host['checkpoint_preparation']['readers'],
+                         host['checkpoint_preparation']['readers'][:1])
+        self.assertEqual(len(single_host['checkpoint_preparation']['material_versions']), 1)
+
+    def test_maintenance_single_registration_rejects_static_retirement_carrier(self):
+        from _checkpoint_carrier_maintenance import single_carrier_configs
+
+        center, host, _, _ = whole_matrix()
+        node = dict(deployment_id='one', node_id='host-runtime', node_generation=1)
+        center['nodes'] = [dict(registration=dict(identity=node, templates=[dict(revision=REVISIONS[0])]))]
+        host['inbox'] = dict(node=node)
+        with self.assertRaisesRegex(ValueError, 'dynamically cached carrier'):
+            single_carrier_configs(center, host)
+
     def test_original_work_moves_to_retained(self):
         original, upgraded = phase()
         self.assertEqual(selection_plan(original, upgraded),
@@ -135,8 +162,20 @@ class RetainedFork(unittest.TestCase):
         configs = whole_matrix()
         self.assertEqual(set(matrix_plan(*configs)), set(REVISIONS))
         v6_center, v6_host, v7_center, v7_host = configs
-        v7_host['native']['hot_fanout']['retained_templates'][0]['descriptor_digest'][0] ^= 1
+        for host in (v6_host, v7_host):
+            host['native']['hot_fanout']['retained_templates'][0]['descriptor_digest'][0] ^= 1
         with self.assertRaisesRegex(ValueError, 'cached descriptor'):
+            matrix_plan(v6_center, v6_host, v7_center, v7_host)
+
+    def test_reject_reordered_native_pins_and_wrong_save_pin(self):
+        v6_center, v6_host, v7_center, v7_host = whole_matrix()
+        reordered = deepcopy(v7_host)
+        hot = reordered['native']['hot_fanout']
+        hot['template'], hot['retained_templates'][0] = hot['retained_templates'][0], hot['template']
+        with self.assertRaisesRegex(ValueError, 'resource envelope'):
+            matrix_plan(v6_center, v6_host, v7_center, reordered)
+        v7_host['checkpoint_save']['local_descriptor_digest'] = v6_host['checkpoint_save']['local_descriptor_digest']
+        with self.assertRaisesRegex(ValueError, 'Save writer differs'):
             matrix_plan(v6_center, v6_host, v7_center, v7_host)
 
     def test_reject_changed_reader_and_insufficient_branch_budget(self):

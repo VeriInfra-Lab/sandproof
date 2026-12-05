@@ -7,6 +7,7 @@ from secrets import token_hex
 from _gate_a_saved_b import match_saved_b, verify_files
 from _hot_fanout_config import (
     WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_SCOPE,
+    WHOLE_ROOT_NORMAL_FORK4_REVISION,
     WHOLE_ROOT_SDK_DEFAULTS, WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
 )
 from _training_checkpoint_routes import path_id
@@ -19,6 +20,12 @@ from tools.system_acceptance import write_once
 
 REVISIONS = tuple(f'{WHOLE_ROOT_TEMPLATE_ID}-{revision}'
                   for revision in (WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_B_ONLY_V7_REVISION))
+
+
+def matrix_revisions(normal_fork4):
+    if normal_fork4:
+        return REVISIONS[1], f'{WHOLE_ROOT_TEMPLATE_ID}-{WHOLE_ROOT_NORMAL_FORK4_REVISION}'
+    return REVISIONS
 
 
 def exact_template(config, revision):
@@ -253,35 +260,35 @@ def original_reader(host, bundle):
     return bytes(reader['runtime']).hex()
 
 
-def matrix_plan(v6_center, v6_host, v7_center, v7_host):
-    """Require the frozen dual registration and complementary exact host defaults."""
+def matrix_plan(v6_center, v6_host, v7_center, v7_host, *, normal_fork4=False):
+    """Require one frozen physical registration and two exact Save writers."""
+    revisions = matrix_revisions(normal_fork4)
     retained = selection_plan(v6_center, v7_center)
-    require(selection_plan(v7_center, v6_center)['template_revision'] == REVISIONS[1]
-            and retained['template_revision'] == REVISIONS[0]
-            and set(carrier_map(v6_center)) == set(REVISIONS),
-            'the matrix requires exactly the v6 and B-only v7 carrier descriptors')
+    require(selection_plan(v7_center, v6_center)['template_revision'] == revisions[1]
+            and retained['template_revision'] == revisions[0]
+            and set(carrier_map(v6_center)) == set(revisions),
+            'the matrix requires its two distinct protected carrier descriptors')
     require({k:v for k,v in v6_center.items() if k != 'checkpoint_save'}
             == {k:v for k,v in v7_center.items() if k != 'checkpoint_save'},
             'center settings outside Save changed across the transition')
-    require({k:v for k,v in v6_host.items() if k not in ('checkpoint_save', 'native')}
-            == {k:v for k,v in v7_host.items() if k not in ('checkpoint_save', 'native')}
-            and {k:v for k,v in v6_host['native'].items() if k != 'hot_fanout'}
-            == {k:v for k,v in v7_host['native'].items() if k != 'hot_fanout'},
+    require({k:v for k,v in v6_host.items() if k != 'checkpoint_save'}
+            == {k:v for k,v in v7_host.items() if k != 'checkpoint_save'},
             'transition changed original host, store, or resource envelope')
     v6_save, v7_save = (center['checkpoint_save'] for center in (v6_center, v7_center))
     registrations = v6_save['registered_whole_roots']
     require(registrations == v7_save['registered_whole_roots'] and len(registrations) == 2
-            and {row['revision'] for row in registrations} == set(REVISIONS)
+            and {row['revision'] for row in registrations} == set(revisions)
             and v6_save['limits'] == v7_save['limits']
             and v6_save['limits']['max_executions_per_owner'] >= 4,
             'the original center must preserve both whole-root materials and admit N=4')
     materials = {item['revision']:item['material'] for item in registrations}
-    require(materials[REVISIONS[0]]['writer_runtime'] != materials[REVISIONS[1]]['writer_runtime'],
+    require(materials[revisions[0]]['writer_runtime'] != materials[revisions[1]]['writer_runtime'],
             'both revisions must retain different exact writer runtimes')
-    for center, host, revision in zip((v6_center, v7_center), (v6_host, v7_host), REVISIONS, strict=True):
+    for center, host, revision in zip((v6_center, v7_center), (v6_host, v7_host), revisions, strict=True):
         save, host_save = center['checkpoint_save'], host['checkpoint_save']
         hot, prep = host['native']['hot_fanout'], host['checkpoint_preparation']
-        require(len(hot['retained_templates']) == 1 and len(prep['readers']) == len(prep['material_versions']) == 2,
+        pins = [hot['template'], *hot['retained_templates']]
+        require(len(pins) == 2 and len(prep['readers']) == len(prep['material_versions']) == 2,
                 'exactly two original native pins and material readers required')
         require(save['scope'] == host_save['scope'] == WHOLE_ROOT_SCOPE
                 and save['revision'] == host_save['revision'] == revision
@@ -289,11 +296,9 @@ def matrix_plan(v6_center, v6_host, v7_center, v7_host):
                 and host_save['root'] == prep['root']
                 and host_save['template'] == materials[revision]['template']
                 and host_save['tool'] == materials[revision]['tool']
-                and hot['template']['descriptor_digest'] == host_save['local_descriptor_digest']
-                and hot['template']['checkpoint_id'] == host_save['native_pin']
                 and hot['max_branches_per_vm'] >= 4
                 and all(pin['checkpoint_bootstrap'] is True and pin['checkpoint_scope'] == WHOLE_ROOT_SCOPE
-                        and pin['max_branches'] >= 4 for pin in (hot['template'], *hot['retained_templates'])),
+                        and pin['max_branches'] >= 4 for pin in pins),
                 'active Save must match the exact retained host mount and native pin')
         for registered, material in materials.items():
             binding = exact_template(center, registered)
@@ -313,9 +318,13 @@ def matrix_plan(v6_center, v6_host, v7_center, v7_host):
             cache_key = hashlib.sha256(registered.encode() + b'\0' + digest).hexdigest()
             directory = Path(host['template_cache']['root'])/'artifacts'/cache_key
             local['kernel']['path'], local['rootfs']['path'] = str(directory/'kernel'), str(directory/'rootfs.ext4')
-            pin = hot['template'] if registered == revision else hot['retained_templates'][0]
-            require(pin['descriptor_digest'] == list(descriptor_digest(local)),
-                    'local staged carrier pin differs from the exact cached descriptor')
+            local_digest = list(descriptor_digest(local))
+            matching = [pin for pin in pins if pin['descriptor_digest'] == local_digest]
+            require(len(matching) == 1, 'local staged carrier pin differs from the exact cached descriptor')
+            if registered == revision:
+                require(host_save['local_descriptor_digest'] == local_digest
+                        and host_save['native_pin'] == matching[0]['checkpoint_id'],
+                        'Save writer differs from its original native approval')
     return carrier_map(v6_center)
 
 
@@ -334,7 +343,7 @@ def verify_selection(runtime, saved, operation, expected, output, deadline):
     write_once(output/'retained-carrier.json', dict(operation=operation, create=selected))
 
 
-def positive_cold(runtime, saved, output, deadline, expected, *, count):
+def positive_cold(runtime, saved, output, deadline, expected, *, count, normal_fork4=False):
     from lifecycle_unload_runtime import original_json
     from training_checkpoint_whole_root import open_cold_slice, settle_cold_slice, verify_cold_branches
 
@@ -352,23 +361,38 @@ def positive_cold(runtime, saved, output, deadline, expected, *, count):
     require(store.matching(view['operation']) == [before],
             'known successful cold Fork replay changed the original allocation')
     verify_selection(runtime, saved, view['operation'], expected, output, deadline)
+    if normal_fork4:
+        write_once(output/'cold-fork-replay.json', dict(request=original['request'], result=view,
+                                                       original_allocation_unchanged=True))
+        write_once(output/'carrier-physical.json', dict(
+            operation=view['operation'], parent=bundle['source']['physical']['source'],
+            parent_exited=not original_process(bundle['source']['physical']['source']),
+            session=carrier['session'], carrier=carrier['source'],
+            revision=expected['template_revision'], reader_runtime_sha256=reader['reader_runtime_sha256']))
     sandboxes = verify_cold_branches(client, view, bundle, runtime.whole_root_packages, workload, output,
                     carrier=carrier, whole_root_scope=WHOLE_ROOT_SCOPE, count=count,
-                    home_content=bundle['source']['home_content'])
+                    home_content=bundle['source']['home_content'], normal_fork4=normal_fork4)
     settle = settle_cold_slice(runtime, client, store, workload, output, deadline, view, carrier, sandboxes)
     original_saved(client, store, bundle)
     return settle
 
 
-def run_combined(runtime, output, deadline, report, *, upgraded_center, upgraded_host, fault_directory):
-    """Exercise v6 -> B-only v7 -> v6 on one already initialized original deployment."""
+def run_combined(runtime, output, deadline, report, *, upgraded_center, upgraded_host, fault_directory,
+                 normal_fork4=False):
+    """Change the writer on one deployment while each B retains its approved self-reader."""
     from lifecycle_unload_scenario import PublicUnloadScenario
     from training_checkpoint_gate_a import retire_parent, save_parent
+    from training_checkpoint_whole_root import guest_space
     from tools.system_acceptance import private_path
 
     output = private_path(output, directory=True)
     original_center, original_host = runtime.services.center_config, runtime.services.host_configs[0]
-    carriers = matrix_plan(original_center, original_host, upgraded_center, upgraded_host)
+    revisions = matrix_revisions(normal_fork4)
+    carriers = matrix_plan(original_center, original_host, upgraded_center, upgraded_host, normal_fork4=normal_fork4)
+    require(not normal_fork4 or fault_directory is None, 'ordinary Fork(4) excludes fault injection')
+    old, new = ('v7', 'fork4') if normal_fork4 else ('v6', 'v7')
+    if normal_fork4:
+        report['normal_fork4_revisions'] = list(revisions)
     require(runtime.whole_root_packages is not None and runtime.args.cold_fork
             and not runtime.args.gate_b_live_restore,
             'the two-version cold Fork deployment needs the fixed offline package inputs')
@@ -376,9 +400,9 @@ def run_combined(runtime, output, deadline, report, *, upgraded_center, upgraded
         fault_directory = private_path(fault_directory, directory=True)
     report['fault_mode'] = 'physical-partial-start' if fault_directory is not None else 'separate-trial'
     report['identity'] = runtime.measurement_identity()
-    report['identity']['workload'] = 'original v6 and B-only v7 via stock E2B SDK'
+    report['identity']['workload'] = f'{revisions[0]} and {revisions[1]} via stock E2B SDK'
     steps = {}
-    step_names = ['save-v6', 'to-v7', 'fork-v6-n1', 'save-v7', 'to-v6', 'fork-v7-n4']
+    step_names = [f'save-{old}', f'to-{new}', f'fork-{old}-n1', f'save-{new}', f'to-{old}', f'fork-{new}-n4']
     if fault_directory is not None:
         step_names.insert(2, 'fail-v6-n4')
     for name in step_names:
@@ -392,34 +416,39 @@ def run_combined(runtime, output, deadline, report, *, upgraded_center, upgraded
                                       original_center['deployment_id'], deadline)
         saved = save_parent(runtime, client, carriers[revision], steps[label], deadline,
                             progress, sequence=sequence, home_content=f'{version}-{token_hex(16)}')
+        if normal_fork4:
+            write_once(steps[label]/'source-root-space.json', guest_space(saved.source_sdk, 'saved-before-parent-exit'))
         retire_parent(runtime, saved, deadline, progress)
         original_saved(saved.client, saved.store, saved.bundle)
         return saved
 
-    report['phase'] = 'save-v6'
-    v6 = capture('v6', REVISIONS[0], 1)
-    report['phase'] = 'to-v7'
-    switch_managers(runtime, v6, steps['to-v7'], deadline, upgraded_center, upgraded_host,
-                    carriers[REVISIONS[0]], phase='to-v7')
+    report['phase'] = f'save-{old}'
+    original = capture(old, revisions[0], 1)
+    report['phase'] = f'to-{new}'
+    switch_managers(runtime, original, steps[f'to-{new}'], deadline, upgraded_center, upgraded_host,
+                    carriers[revisions[0]], phase=f'to-{new}')
     if fault_directory is not None:
         report['phase'] = 'fail-v6-n4'
-        partial_cold(runtime, v6.client, v6.routes, v6.store, v6.bundle, steps['fail-v6-n4'], deadline,
-                     fault_directory, ordinal=2, count=4, runtime_digest=original_reader(upgraded_host, v6.bundle))
-    report['phase'] = 'fork-v6-n1'
-    positive_cold(runtime, v6, steps['fork-v6-n1'], deadline, carriers[REVISIONS[0]], count=1)
-    report['phase'] = 'save-v7'
-    v7 = capture('v7', REVISIONS[1], v6.client.sequence + 1)
-    require(v6.client.session != v7.client.session
-            and v6.checkpoint['checkpoint'] != v7.checkpoint['checkpoint']
-            and v6.store.identity == v7.store.identity and v6.store.node == v7.store.node,
+        partial_cold(runtime, original.client, original.routes, original.store, original.bundle, steps['fail-v6-n4'],
+                     deadline, fault_directory, ordinal=2, count=4,
+                     runtime_digest=original_reader(upgraded_host, original.bundle))
+    report['phase'] = f'fork-{old}-n1'
+    positive_cold(runtime, original, steps[f'fork-{old}-n1'], deadline, carriers[revisions[0]], count=1,
+                  normal_fork4=normal_fork4)
+    report['phase'] = f'save-{new}'
+    upgraded = capture(new, revisions[1], original.client.sequence + 1)
+    require(original.client.session != upgraded.client.session
+            and original.checkpoint['checkpoint'] != upgraded.checkpoint['checkpoint']
+            and original.store.identity == upgraded.store.identity and original.store.node == upgraded.store.node,
             'two independently captured Bs must share one original host and deployment')
-    original_saved(v6.client, v6.store, v6.bundle)
-    report['phase'] = 'to-v6'
-    switch_managers(runtime, v7, steps['to-v6'], deadline, original_center, original_host,
-                    carriers[REVISIONS[1]], phase='to-v6')
-    report['phase'] = 'fork-v7-n4'
-    report['settlement'] = positive_cold(runtime, v7, steps['fork-v7-n4'], deadline, carriers[REVISIONS[1]], count=4)
-    original_saved(v6.client, v6.store, v6.bundle)
-    original_saved(v7.client, v7.store, v7.bundle)
+    original_saved(original.client, original.store, original.bundle)
+    report['phase'] = f'to-{old}'
+    switch_managers(runtime, upgraded, steps[f'to-{old}'], deadline, original_center, original_host,
+                    carriers[revisions[1]], phase=f'to-{old}')
+    report['phase'] = f'fork-{new}-n4'
+    report['settlement'] = positive_cold(runtime, upgraded, steps[f'fork-{new}-n4'], deadline, carriers[revisions[1]],
+                                         count=4, normal_fork4=normal_fork4)
+    original_saved(original.client, original.store, original.bundle)
+    original_saved(upgraded.client, upgraded.store, upgraded.bundle)
     runtime.physical_complete = True
     report.update(saved_material_retained=True, phase='complete', complete=True)

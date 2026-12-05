@@ -377,3 +377,107 @@ fn checkpoint_validation_requires_an_exact_isolated_native_pin() {
     config["checkpoint_preparation"]["readers"][0]["runtime"] = json!(vec![8; 32]);
     assert!(!check(config));
 }
+
+#[test]
+fn switching_save_writer_keeps_the_original_node_marker() {
+    let mut original = host_settings();
+    let enrolled = |value| {
+        json!({
+            "descriptor_digest": vec![value; 32], "checkpoint_id": "startup",
+            "max_branches": 1, "checkpoint_bootstrap": true, "checkpoint_scope": "workspace",
+        })
+    };
+    let primary = enrolled(9);
+    let retained = enrolled(10);
+    original["native"]["hot_fanout"] = json!({
+        "template": primary, "retained_templates": [retained],
+        "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    original["checkpoint_save"] = json!({
+        "root": "/private/checkpoint-materials", "revision": "first-writer", "scope": "workspace",
+        "template": vec![7; 32], "tool": vec![2; 32], "native_pin": "startup",
+        "local_descriptor_digest": vec![9; 32], "max_checkpoints": 8, "max_bytes": 1024,
+        "stream_timeout_ms": 2000,
+        "isolated_validation": {
+            "deployment": "deployment-a", "tenant": 1, "descriptor_digest": vec![7; 32],
+        },
+    });
+    let marker = |settings| {
+        let config: HostConfig = serde_json::from_value(settings).unwrap();
+        let (contract, _) = config.validate_static().unwrap();
+        let node = node_configuration(&config.native, contract.bounded);
+        serde_json::to_vec(&(1_u32, node)).unwrap()
+    };
+
+    let mut upgraded = original.clone();
+    let saved = &mut upgraded["checkpoint_save"];
+    saved["revision"] = json!("retained-writer");
+    saved["local_descriptor_digest"] = json!(vec![10; 32]);
+    saved["template"] = json!(vec![8; 32]);
+    saved["isolated_validation"]["descriptor_digest"] = json!(vec![8; 32]);
+    assert_eq!(marker(original.clone()), marker(upgraded.clone()));
+
+    let mut reordered = upgraded.clone();
+    reordered["native"]["hot_fanout"]["template"] = retained;
+    reordered["native"]["hot_fanout"]["retained_templates"] = json!([primary]);
+    assert_ne!(marker(original), marker(reordered));
+
+    upgraded["checkpoint_save"]["local_descriptor_digest"] = json!(vec![11; 32]);
+    assert!(!check(upgraded));
+}
+
+#[test]
+fn cache_retirement_protects_active_dependencies_across_revision_names() {
+    let mut settings = host_settings();
+    let pin = |digest| {
+        json!({
+            "descriptor_digest": vec![digest; 32], "checkpoint_id": "startup",
+            "max_branches": 1, "checkpoint_bootstrap": true, "checkpoint_scope": "workspace",
+        })
+    };
+    settings["native"]["hot_fanout"] = json!({
+        "template": pin(9), "retained_templates": [pin(10)],
+        "max_batches": 1, "max_branches_per_vm": 1,
+    });
+    settings["checkpoint_save"] = json!({
+        "root": "/private/checkpoint-materials", "revision": "writer-alias", "scope": "workspace",
+        "template": vec![8; 32], "tool": vec![2; 32], "native_pin": "startup",
+        "local_descriptor_digest": vec![10; 32], "max_checkpoints": 8, "max_bytes": 1024,
+        "stream_timeout_ms": 2000,
+        "isolated_validation": {
+            "deployment": "deployment-a", "tenant": 1, "descriptor_digest": vec![8; 32],
+        },
+    });
+    settings["checkpoint_preparation"] = json!({
+        "root": "/private/checkpoint-materials", "stream_timeout_ms": 2000,
+        "readers": [{"revision": "reader-alias", "descriptor": vec![7; 32], "runtime": vec![6; 32]}],
+    });
+    let mut config: HostConfig = serde_json::from_value(settings).unwrap();
+    let (contract, _) = config.validate_static().unwrap();
+    let mut node = node_configuration(&config.native, contract.bounded);
+    let static_digest = config.native.templates.as_ref().unwrap().templates[0]
+        .canonical_digest()
+        .unwrap();
+    let protected = protected_cache_descriptors(&config, &node).unwrap();
+    assert_eq!(protected, [[8; 32], [10; 32], [7; 32], static_digest]);
+    assert_eq!(
+        node.hot_fanout_template.as_ref().unwrap().descriptor_digest,
+        [9; 32]
+    );
+
+    let path = config
+        .template_cache
+        .root
+        .join("artifacts/original/rootfs.ext4");
+    let original_bootstrap = std::mem::replace(&mut node.rootfs, path.clone());
+    assert!(protected_cache_descriptors(&config, &node).is_err());
+    node.rootfs = original_bootstrap;
+    let original_registration =
+        std::mem::replace(&mut config.protected_bootstrap_path, path.clone());
+    assert!(protected_cache_descriptors(&config, &node).is_err());
+    config.protected_bootstrap_path = original_registration;
+    config.native.templates.as_mut().unwrap().templates[0]
+        .rootfs
+        .path = path;
+    assert!(protected_cache_descriptors(&config, &node).is_err());
+}

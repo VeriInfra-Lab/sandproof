@@ -8,7 +8,9 @@ use crate::application::diagnostics::{
 };
 use crate::{AuthorityPort, application::authority_error};
 use sandproof_api::{PortError, TemplateView};
-use sandproof_center_core::{CenterState, DecisionError, LifecycleSubmission};
+use sandproof_center_core::{
+    CenterState, DecisionError, LifecycleOperationRecord, LifecycleSubmission,
+};
 use sandproof_center_store::{
     authority::{AuthorityError, CenterAuthority},
     business::{BusinessEnvelope, BusinessMetadata},
@@ -18,10 +20,11 @@ use sandproof_controller_service::template_registry::{
 };
 use sandproof_internal::template::ValidationRequest;
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, CreateParameters, TerminalLifecycleObservation,
+    AcceptedLifecycleIntent, CreateParameters, LifecycleOperation, TerminalLifecycleObservation,
 };
 use sandproof_protocol::{ResourceId, SandboxId, TenantId, internal::NodeIdentity};
 use std::sync::{Arc, Mutex};
+mod branch_restore;
 mod branching;
 mod checkpoint;
 mod historical_fork;
@@ -30,6 +33,55 @@ mod lifecycle;
 
 type Envelope = BusinessEnvelope<RegistryMetadata>;
 type Authority = CenterAuthority<Envelope>;
+fn cache_has_lifecycle_users(
+    current: &Envelope,
+    item: &sandproof_internal::cache::CacheAvailability,
+) -> bool {
+    let batches = current.metadata.branch_batches.as_ref();
+    if batches.is_some_and(|batches| {
+        batches.batches().iter().any(|batch| {
+            let (key, identity, _) = batch.recorded_plan();
+            batch.reserved() != 0
+                && current
+                    .center
+                    .lifecycle_session(&key.owner, &identity.parent)
+                    .is_none()
+        })
+    }) {
+        // Older branch history may have no recoverable parent placement.
+        return true;
+    }
+    current.center.sandboxes().iter().any(|session| {
+        let mut operations = session.operations().iter();
+        let Some(first) = operations.next().map(LifecycleOperationRecord::intent) else {
+            return true;
+        };
+        if first.request.binding.node != item.node
+            && !operations.any(|operation| operation.intent().request.binding.node == item.node)
+        {
+            return false;
+        }
+        if session.released()
+            && !batches.is_some_and(|batches| {
+                batches.batches().iter().any(|batch| {
+                    let (key, identity, _) = batch.recorded_plan();
+                    key.owner == first.request.binding.key.owner
+                        && identity.parent == first.request.binding.session
+                        && batch.reserved() != 0
+                })
+            })
+        {
+            return false;
+        }
+        match &first.request.operation {
+            LifecycleOperation::Create { create, .. } => {
+                create.template_revision == item.revision || create.template_digest == item.digest
+            }
+            _ => true,
+        }
+    })
+}
+
 /// Both adapters clone one handle; neither owns a business-only cache.
 #[derive(Clone)]
 pub struct SharedBusinessAuthority(pub(super) Arc<Mutex<Authority>>);
@@ -54,6 +106,12 @@ impl SharedBusinessAuthority {
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
+                if current
+                    .metadata
+                    .cache_is_cut_off(&request.node, &request.revision)
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
                 let binding = current
                     .metadata
                     .artifact_binding(&request.revision, &request.digest)
@@ -81,6 +139,57 @@ impl SharedBusinessAuthority {
                     },
                     (),
                 ))
+            })
+            .map_err(authority_error)
+    }
+
+    /// Freeze new placement and cache publication for one original local copy.
+    /// The operator must separately establish that this is a retired writer
+    /// configuration; this transition preserves all global static registrations.
+    ///
+    /// # Errors
+    /// Refuses live or unknown work and changed or unregistered original facts.
+    pub(crate) fn cutoff_checkpoint_cache(
+        &self,
+        item: &sandproof_internal::cache::CacheAvailability,
+    ) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        authority.snapshot_envelope().map_err(authority_error)?;
+        authority
+            .decide(|current| {
+                if current.metadata.cache_cutoff(item) {
+                    return Ok((current.clone(), ()));
+                }
+                let binding = current
+                    .metadata
+                    .artifact_binding(&item.revision, &item.digest)
+                    .map_err(to_authority)?;
+                if current
+                    .metadata
+                    .cache_is_cut_off(&item.node, &item.revision)
+                    || cache_has_lifecycle_users(current, item)
+                    || current.metadata.checkpoints.as_ref().is_none_or(|ledger| {
+                        !ledger.supports_template(&item.revision)
+                            || ledger.cache_retirement_blocked(
+                                &current.center,
+                                &current.metadata,
+                                item,
+                                &binding.rootfs.sha256,
+                            )
+                    })
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
+                let mut next = current.clone();
+                next.center = next.center.withdraw_available_template(
+                    &item.node,
+                    &sandproof_center_core::AvailableTemplate {
+                        revision: item.revision.clone(),
+                        digest: item.digest,
+                    },
+                )?;
+                next.metadata.cache_cutoffs.push(item.clone());
+                Ok((next, ()))
             })
             .map_err(authority_error)
     }
@@ -552,6 +661,10 @@ pub(super) fn to_authority(error: PortError) -> AuthorityError {
     }
 }
 impl AuthorityPort for SharedBusinessAuthority {
+    fn frozen_lifecycle_authority(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+
     fn revoke_training_branch(
         &mut self,
         owner: &TenantId,
@@ -564,10 +677,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         &mut self,
         observation: &sandproof_protocol::lifecycle::ResumeObservation,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .accept_lifecycle_resume_observation(observation)
+        self.commit_resume_observation(observation)
     }
     fn accept_lifecycle_create_refusal(
         &mut self,
@@ -595,10 +705,7 @@ impl AuthorityPort for SharedBusinessAuthority {
         observation: &sandproof_protocol::lifecycle::UnloadObservation,
         now_ms: u64,
     ) -> Result<(), AuthorityError> {
-        self.0
-            .lock()
-            .map_err(|_| AuthorityError::RecoveryRequired)?
-            .accept_lifecycle_unload_observation(observation, now_ms)
+        self.commit_unload_observation(observation, now_ms)
     }
     fn accept_lifecycle_terminal_observation(
         &mut self,
@@ -615,7 +722,9 @@ impl AuthorityPort for SharedBusinessAuthority {
             .accept_lifecycle_terminal_observation(result, now_ms)?;
         let mut metadata = current.metadata.with_center(&center);
         let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
-            ledger.settle_restore_carrier_exit(&center, result, now_ms)
+            ledger
+                .settle_restore_carrier_exit(&center, result, now_ms)
+                .map(|restore| ledger.retain_save_source_exit(&center, result) || restore)
         })?;
         if !settled && center == current.center {
             return Ok(());
@@ -764,8 +873,8 @@ fn require_reconciled_save_source(
     now_ms: u64,
 ) -> Result<(), AuthorityError> {
     let binding = &terminal.request.request.binding;
-    // The original parent row supplies the authenticated Save Observe route.
-    // Terminal cleanup continues independently from this history pin.
+    // Keep the original Save Observe route during the existing pin period.
+    // A retained Save exit anchor can outlast this lifecycle history.
     if authority
         .snapshot_envelope()?
         .metadata

@@ -55,8 +55,15 @@ fn running_with_limits(
     fanout: u16,
     max_operations: u16,
 ) -> (SharedBusinessAuthority, usize, TenantId, TargetPrecondition) {
-    let (mut authority, limit) =
-        checkpoint_authority(fixture, proxy, max_operations, fanout, &["8"], Vec::new());
+    let (mut authority, limit) = checkpoint_authority(
+        fixture,
+        proxy,
+        max_operations,
+        fanout,
+        &["8"],
+        Vec::new(),
+        true,
+    );
     let owner = "8".try_into().unwrap();
     let expected = running_target(&mut authority, &owner);
     (authority, limit, owner, expected)
@@ -69,15 +76,45 @@ fn checkpoint_authority(
     fanout: u16,
     owners: &[&str],
     owner_retention: Vec<CheckpointOwnerRetention>,
+    native_fanout: bool,
+) -> (SharedBusinessAuthority, usize) {
+    checkpoint_authority_sized(
+        fixture,
+        proxy,
+        owners,
+        owner_retention,
+        native_fanout,
+        CheckpointFixtureCapacity {
+            max_operations,
+            fanout,
+            freeze_budget: 0,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointFixtureCapacity {
+    max_operations: u16,
+    fanout: u16,
+    freeze_budget: usize,
+}
+
+fn checkpoint_authority_sized(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    owners: &[&str],
+    owner_retention: Vec<CheckpointOwnerRetention>,
+    native_fanout: bool,
+    capacity: CheckpointFixtureCapacity,
 ) -> (SharedBusinessAuthority, usize) {
     let mut state = envelope_with_owners(owners);
     state.metadata = state
         .metadata
         .with_checkpoint_owner_retention(
             CheckpointLimits {
-                max_operations,
+                max_operations: capacity.max_operations,
                 max_storage_bytes_per_owner: 100,
-                max_executions_per_owner: fanout,
+                max_executions_per_owner: capacity.fanout,
                 default_retention_ms: 3000,
                 max_retention_ms: 4000,
                 result_retention_ms: 2000,
@@ -86,18 +123,20 @@ fn checkpoint_authority(
             owner_retention,
         )
         .unwrap();
-    state.metadata = state
-        .metadata
-        .with_branch_batches(
-            sandproof_center_service::BranchBatchLimits {
-                max_batches: 4,
-                max_branches_per_vm: 4,
-                first_port: 31_000,
-            },
-            vec!["base-r1".try_into().unwrap()],
-        )
-        .unwrap();
-    let limit = state.required_block_bytes();
+    if native_fanout {
+        state.metadata = state
+            .metadata
+            .with_branch_batches(
+                sandproof_center_service::BranchBatchLimits {
+                    max_batches: 4,
+                    max_branches_per_vm: 4,
+                    first_port: 31_000,
+                },
+                vec!["base-r1".try_into().unwrap()],
+            )
+            .unwrap();
+    }
+    let limit = state.required_block_bytes() + capacity.freeze_budget;
     let (ledger, _) = RedisLedger::initialize(
         engine::endpoint(proxy.address),
         Engine::config(limit),
@@ -199,6 +238,7 @@ fn registered_owners_have_independent_checkpoint_retention() {
             default_retention_ms: 300,
             max_retention_ms: 500,
         }],
+        true,
     );
     let expected = running_target(&mut authority, &owner);
     let other_target = running_target(&mut authority, &other);
@@ -423,6 +463,9 @@ fn unconfirmed_accept_either_preserves_absence_or_replays_reserved_original() {
 
 #[test]
 fn claimed_plan_survives_redis_and_authority_restart_without_redispatch() {
+    use save_cleanup::{CleanupHost, FixedClock};
+    use std::sync::Arc;
+
     let mut fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (authority, limit, owner, expected) = running(&fixture, &proxy);
@@ -460,36 +503,49 @@ fn claimed_plan_survives_redis_and_authority_restart_without_redispatch() {
         authority.accept_checkpoint_operation(&owner, &second, proposal.clone(), NOW),
         Err(PortError::QuotaExceeded)
     );
-    let mut receipt = CheckpointReceipt {
-        plan,
-        disposition: HostDisposition::CleaningUp {
-            evidence: digest(3),
-        },
-    };
-    authority
-        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
-        .unwrap();
+    let (_, app, _) = templates::application(&authority, false);
+    let app = app.with_clock(Arc::new(FixedClock));
+    let host = CleanupHost::observe_recovered_claim();
+    app.drive_checkpoint_save(&operation, &host).unwrap();
+    assert_eq!(
+        authority.checkpoint_reconciliation(&operation),
+        Ok(plan.clone())
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+            .unwrap()
+            .outcome,
+        Outcome::CleaningUp {}
+    );
     assert_eq!(
         authority.accept_checkpoint_operation(&owner, &second, proposal.clone(), NOW),
         Err(PortError::QuotaExceeded)
     );
-    receipt.disposition = HostDisposition::Cleaned {
-        reason: Failure::CaptureFailed,
-        evidence: digest(4),
-    };
-    authority
-        .observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW)
-        .unwrap();
+    host.complete_guest_cleanup();
+    app.drive_checkpoint_save(&operation, &host).unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, request.window, request.sequence, NOW)
+            .unwrap()
+            .outcome,
+        Outcome::Failed {
+            reason: Failure::CaptureFailed
+        }
+    );
     assert!(
         authority
             .accept_checkpoint_operation(&owner, &second, proposal, NOW)
             .is_ok()
     );
-    receipt.disposition = HostDisposition::Adopted {
-        manifest: ContentDigest::from_sha256([3; 32]),
-        adoption: ContentDigest::from_sha256([11; 32]),
-        reserved_bytes: 100,
-        physical_parents: Vec::new(),
+    let receipt = CheckpointReceipt {
+        plan,
+        disposition: HostDisposition::Adopted {
+            manifest: ContentDigest::from_sha256([3; 32]),
+            adoption: ContentDigest::from_sha256([11; 32]),
+            reserved_bytes: 100,
+            physical_parents: Vec::new(),
+        },
     };
     assert_eq!(
         authority.observe_checkpoint_operation(&receipt.plan.host, &receipt, NOW),

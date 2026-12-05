@@ -1,13 +1,51 @@
 //! Host capabilities use application errors, never HTTP types.
 use super::{ApplicationError, branching::BranchRelayPort};
 use crate::{
-    CreateOptions, HostEvidence, HostSlotContext, WorkerTransportError,
+    CreateOptions, HostEvidence, HostSaveBacking, HostSlotContext, WorkerTransportError,
     template_registry::CandidateVerification, templates::TemplateBinding,
 };
 use sandbox_controller_core as core;
 use sandproof_protocol::{WorkAction, WorkReceipt};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
+
+mod branch_parent_seal {
+    pub trait Sealed {}
+
+    #[cfg(feature = "durable")]
+    impl Sealed for super::super::HostBranchParent {}
+}
+
+/// Native execution identity already resolved by the authenticated host journal.
+/// The node only reads this identity and cannot supply another implementation.
+pub trait HostBranchParentIdentity: branch_parent_seal::Sealed {
+    fn sandbox(&self) -> core::SandboxId;
+    fn vm(&self) -> core::VmId;
+    fn generation(&self) -> core::Generation;
+}
+
+#[cfg(feature = "durable")]
+impl HostBranchParentIdentity for super::HostBranchParent {
+    fn sandbox(&self) -> core::SandboxId {
+        self.sandbox()
+    }
+
+    fn vm(&self) -> core::VmId {
+        self.vm()
+    }
+
+    fn generation(&self) -> core::Generation {
+        self.generation()
+    }
+}
+
+/// Original authority for the host's new-generation credential record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LifecycleLaunchTarget {
+    Unmanaged,
+    Create(sandproof_protocol::checkpoint::host::InitialWorkspaceTarget),
+    Resume(crate::capture::RestoreLaunchTarget),
+}
 
 /// Shared receipt evidence type; this grants neither execution nor observation.
 pub trait WorkEvidence {
@@ -16,6 +54,29 @@ pub trait WorkEvidence {
 
 /// Execute only controller-claimed work; transport loss remains unknown.
 pub trait WorkExecution: WorkEvidence {
+    /// Reconfirm exact revoked members on the already activated target.
+    /// # Errors
+    /// Unverifiable transport, process, gate or guest cleanup retains the work.
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        _work: &crate::capture::BranchCleanupWork,
+    ) -> Result<super::branching::BranchResumeMemberReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
+    /// Use the exact protected source and original slot gate for a saved freeze.
+    /// # Errors
+    /// Unknown or unsupported physical work remains owned by the original Unload.
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        _slot: &HostSlotContext,
+        _request: &crate::capture::BranchFreezeRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _observe_only: bool,
+    ) -> Result<crate::capture::BranchFreezeReceipt, ApplicationError> {
+        Err(ApplicationError::OutcomeUnknown)
+    }
+
     /// Continue only the same original VM under the exact saved end fact and
     /// confirmed original dispatch. The provider must match the whole action
     /// and work digest, recheck the same PID/boot, policies and authorization,
@@ -57,12 +118,14 @@ pub trait WorkExecution: WorkEvidence {
     }
 
     /// Propose protected local capture parameters; this performs no Pause/Full.
+    /// The caller identifies whether the original Unload has a durable roster.
     /// # Errors
     /// Missing configuration or physical envelope refuses capture admission.
     fn propose_lifecycle_full(
         &self,
         _pause: &crate::capture::PauseWorkRequest,
         _source: &crate::capture::SourceObservationRequirement,
+        _has_frozen_roster: bool,
     ) -> Result<crate::capture::FullCaptureWorkRequest, ApplicationError> {
         Err(ApplicationError::Busy)
     }
@@ -288,6 +351,28 @@ pub trait WorkRecovery: WorkEvidence {
 
 /// Bind and release exact durable physical positions.
 pub trait HostSlots {
+    /// Called under the original exclusive capture gate, before guest I/O.
+    /// # Errors
+    /// Unknown or unsupported evidence does not grant future settlement.
+    fn register_checkpoint_save_backing(
+        &self,
+        _context: &HostSlotContext,
+    ) -> Result<Option<HostSaveBacking>, ApplicationError> {
+        Ok(None)
+    }
+
+    /// Complete the original release and, if available, return the persisted
+    /// exact backing-removal proof for the same slot.
+    /// # Errors
+    /// An unconfirmed original release remains unknown.
+    fn release_host_slot_with_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<HostSaveBacking>, ApplicationError> {
+        self.release_host_slot(context)?;
+        Ok(None)
+    }
+
     /// Retire the original unloaded running position after SQL material custody.
     /// # Errors
     /// Missing exact source exit, worker drain or protected material refuses.
@@ -574,7 +659,7 @@ pub trait LaunchConfiguration {
         self.has_launch_config(sandbox, generation, &options.env_vars)
     }
 
-    /// Store the exact trusted Create target with the native launch credential.
+    /// Store the native launch credential for the exact trusted launch target.
     /// # Errors
     /// Refuses an invalid or conflicting original launch configuration.
     fn put_lifecycle_launch_config(
@@ -583,7 +668,7 @@ pub trait LaunchConfiguration {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        _target: &LifecycleLaunchTarget,
     ) -> Result<(), ApplicationError> {
         self.put_bound_launch_config(sandbox, generation, token, options)
     }
@@ -595,7 +680,7 @@ pub trait LaunchConfiguration {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        _target: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        _target: &LifecycleLaunchTarget,
     ) -> Result<bool, ApplicationError> {
         self.has_bound_launch_config(sandbox, generation, options)
     }

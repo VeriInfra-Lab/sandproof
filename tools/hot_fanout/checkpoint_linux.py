@@ -407,7 +407,7 @@ class LinuxCheckpoint:
     def __init__(self, paths, *, capability, capture_boundary, materials, material_mounts,
                  candidate_scope, candidate_lookup, candidate_retire, prove_continuity=None,
                  capture_mode="stable", candidate_absent=None, capture_source=None,
-                 capture_scratch=None, capture_capability_failure=None):
+                 capture_scratch=None, capture_capability_failure=None, cleanup_continuity=None):
         self.paths = Path(paths)
         private_directory(self.paths)
         self.capability = capability
@@ -421,6 +421,7 @@ class LinuxCheckpoint:
         self.capture_source = capture_source
         self.capture_scratch = capture_scratch
         self.capture_capability_failure = capture_capability_failure
+        self.cleanup_continuity = cleanup_continuity
         if capture_mode not in ("stable", "delta"):
             raise ValueError("invalid protected capture mode")
         self.capture_mode = capture_mode
@@ -671,12 +672,37 @@ class LinuxCheckpoint:
     def retire_capture(self, plan):
         if plan.kind != "capture" or self.capture_mode != "stable":
             return False
-        self.materials.retire_capture(plan)
         slot = self.paths / plan.operation_id
+        # Neither a delta upper nor a foreign mount belongs to stable capture
+        # staging, even if the original journal has a completion receipt.
+        if slot.is_symlink() or any(os.path.lexists(slot / name) for name in ("upper", "work")):
+            return False
+        if slot.exists():
+            with Path("/proc/self/mountinfo").open() as stream:
+                mounts = stream.read(1024**2 + 1)
+            if len(mounts) > 1024**2:
+                return False
+            for line in mounts.splitlines():
+                target = line.split(None, 5)[4]
+                if target == str(slot) or target.startswith(str(slot) + "/"):
+                    return False
+        self.materials.retire_capture(plan)
         if slot.exists():
             shutil.rmtree(slot)
         sync_directory(self.paths)
         return True
+
+    def capture_cleanup_continuity(self, plan, receipt):
+        if self.capture_mode != "stable" or self.capture_source is None or self.cleanup_continuity is None:
+            return False
+        try:
+            source = self.capture_source(plan)
+            return (asdict(source.worker) == receipt["process"] and source_matches(source)
+                    and _state(source.worker.pid) in {"R", "S"}
+                    and self.cleanup_continuity(plan, source) is True
+                    and source_matches(source) and _state(source.worker.pid) in {"R", "S"})
+        except (KeyError, OSError, ValueError, RuntimeError):
+            return False
 
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         self.materials.import_adopted(plan, host_manifest, original_operation, original_source, readers)

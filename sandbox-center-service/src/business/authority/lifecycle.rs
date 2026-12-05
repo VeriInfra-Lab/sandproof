@@ -4,6 +4,7 @@ use super::{
     to_authority,
 };
 use crate::business::LifecycleQuery;
+use crate::lifecycle_frozen::matches_frozen_create;
 use crate::{LifecyclePolicy, application::authority_error};
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, DecisionError, LifecycleSubmission, SessionPhase};
@@ -14,6 +15,7 @@ use sandproof_controller_service::{
 };
 use sandproof_protocol::{
     TenantId,
+    checkpoint::host::IsolatedSaveValidation,
     lifecycle::{
         AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
         OperationKey, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
@@ -392,6 +394,16 @@ impl SharedBusinessAuthority {
         session: &SessionId,
         request: &PublicUnloadRequest,
     ) -> Result<Option<AcceptedLifecycleIntent>, PortError> {
+        self.replay_public_unload_in_scope(owner, session, request, &[])
+    }
+
+    pub(crate) fn replay_public_unload_in_scope(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+        scope: &[IsolatedSaveValidation],
+    ) -> Result<Option<AcceptedLifecycleIntent>, PortError> {
         check_public_window(request.window)?;
         let current = self.snapshot()?;
         if current
@@ -412,10 +424,25 @@ impl SharedBusinessAuthority {
                 },
             )
             .map_err(|error| authority_error(error.into()))?;
-        if replay.is_none() && blocks_public_unload(&current, owner, session) {
+        if replay.is_some() {
+            return Ok(replay);
+        }
+        let freeze_branches = scope.iter().any(|scope| {
+            current
+                .center
+                .lifecycle_session(owner, session)
+                .and_then(|record| record.operations().first())
+                .is_some_and(|record| matches_frozen_create(scope, owner, record.intent()))
+        });
+        let blocked = if freeze_branches {
+            current.metadata.checkpoint_blocks_session(owner, session)
+        } else {
+            blocks_public_unload(&current, owner, session)
+        };
+        if blocked {
             return Err(PortError::Conflict);
         }
-        Ok(replay)
+        Ok(None)
     }
 
     /// # Errors
@@ -428,6 +455,34 @@ impl SharedBusinessAuthority {
         request: &PublicUnloadRequest,
         observation: &CreateObservation,
         now_ms: u64,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
+        self.accept_public_unload_inner(owner, session, request, observation, now_ms, false)
+    }
+
+    /// Accept the original Unload and freeze its exact active members together.
+    ///
+    /// # Errors
+    /// For use by the protected whole-machine adapter. Unfinished branches,
+    /// checkpoint work, changed observations or an unknown CAS keep the gate shut.
+    pub fn accept_frozen_branch_unload(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+        observation: &CreateObservation,
+        now_ms: u64,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
+        self.accept_public_unload_inner(owner, session, request, observation, now_ms, true)
+    }
+
+    fn accept_public_unload_inner(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+        observation: &CreateObservation,
+        now_ms: u64,
+        freeze_branches: bool,
     ) -> Result<AcceptedLifecycleIntent, PortError> {
         check_public_window(request.window)?;
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
@@ -452,7 +507,12 @@ impl SharedBusinessAuthority {
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
                     return Ok((current.clone(), intent));
                 }
-                if blocks_public_unload(current, owner, session) {
+                let blocked = if freeze_branches {
+                    current.metadata.checkpoint_blocks_session(owner, session)
+                } else {
+                    blocks_public_unload(current, owner, session)
+                };
+                if blocked {
                     return Err(DecisionError::Conflict.into());
                 }
                 let CurrentCreateReadiness::Observed { facts } = &observation.readiness else {
@@ -468,7 +528,12 @@ impl SharedBusinessAuthority {
                     .center
                     .accept_lifecycle_create_observation(observation)?;
                 let (next, intent) = observed.accept_lifecycle(owner, &submission, now_ms)?;
-                Ok((current.with_center(next), intent))
+                let next = current.with_center(next);
+                if freeze_branches {
+                    super::branch_restore::freeze_unload(next, intent)
+                } else {
+                    Ok((next, intent))
+                }
             })
             .map_err(authority_error)
     }
@@ -527,6 +592,34 @@ impl SharedBusinessAuthority {
         observation: &sandproof_protocol::lifecycle::ResumeObservation,
         now_ms: u64,
     ) -> Result<AcceptedLifecycleIntent, PortError> {
+        self.accept_public_resumed_unload_inner(owner, session, request, observation, now_ms, false)
+    }
+
+    /// Accept the original Unload and freeze its exact active members together.
+    ///
+    /// # Errors
+    /// For use by the protected whole-machine adapter. Unfinished branches,
+    /// checkpoint work, changed observations or an unknown CAS keep the gate shut.
+    pub fn accept_frozen_branch_resumed_unload(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+        observation: &sandproof_protocol::lifecycle::ResumeObservation,
+        now_ms: u64,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
+        self.accept_public_resumed_unload_inner(owner, session, request, observation, now_ms, true)
+    }
+
+    fn accept_public_resumed_unload_inner(
+        &self,
+        owner: &TenantId,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+        observation: &sandproof_protocol::lifecycle::ResumeObservation,
+        now_ms: u64,
+        freeze_branches: bool,
+    ) -> Result<AcceptedLifecycleIntent, PortError> {
         check_public_window(request.window)?;
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
@@ -550,7 +643,12 @@ impl SharedBusinessAuthority {
                 if let Some(intent) = current.center.replay_lifecycle(owner, &submission)? {
                     return Ok((current.clone(), intent));
                 }
-                if blocks_public_unload(current, owner, session) {
+                let blocked = if freeze_branches {
+                    current.metadata.checkpoint_blocks_session(owner, session)
+                } else {
+                    blocks_public_unload(current, owner, session)
+                };
+                if blocked {
                     return Err(DecisionError::Conflict.into());
                 }
                 let sandproof_protocol::lifecycle::CurrentResumeReadiness::Observed { facts } =
@@ -564,11 +662,17 @@ impl SharedBusinessAuthority {
                 {
                     return Err(DecisionError::Stale.into());
                 }
+                super::branch_restore::guard_resume_publication(current, observation)?;
                 let observed = current
                     .center
                     .accept_lifecycle_resume_observation(observation)?;
                 let (next, intent) = observed.accept_lifecycle(owner, &submission, now_ms)?;
-                Ok((current.with_center(next), intent))
+                let next = current.with_center(next);
+                if freeze_branches {
+                    super::branch_restore::freeze_unload(next, intent)
+                } else {
+                    Ok((next, intent))
+                }
             })
             .map_err(authority_error)
     }

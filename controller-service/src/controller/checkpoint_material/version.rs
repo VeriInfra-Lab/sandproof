@@ -21,6 +21,33 @@ const RETIRED_DEPENDENCY: &str = "host_checkpoint_material_retired_dependency";
 const RETIRED_DEPENDENCY_SQL: &str = "CREATE TABLE host_checkpoint_material_retired_dependency (
     digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest)=32)
 )";
+const RELEASE: &str = "host_checkpoint_material_dependency_release";
+const RELEASE_SQL: &str = "CREATE TABLE host_checkpoint_material_dependency_release (
+    object BLOB PRIMARY KEY NOT NULL CHECK(length(object)=32),
+    binding BLOB NOT NULL CHECK(length(binding)<=1024),
+    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1))
+)";
+const RELEASE_LIMIT: i64 = 256;
+
+/// One manager-owned local replica. This is a journal binding, not an
+/// authorization to choose a path or evidence that filesystem blocks are free.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointDependencyRelease {
+    pub dependency: ContentDigest,
+    pub object: ContentDigest,
+    pub manifest: ContentDigest,
+    pub device: u64,
+    pub inode: std::num::NonZeroU64,
+}
+
+/// The cutoff and original replica binding survive a lost physical reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointDependencyReleaseState {
+    Pending,
+    Completed,
+}
 
 /// The existing plan fields select one immutable version, including for old plans.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,8 +111,8 @@ impl CheckpointMaterialVersion {
         };
         if !scope_matches
             || self
-                .whole_root_material()
-                .is_some_and(|material| !material.valid())
+                .dependencies()
+                .any(|digest| *digest.as_bytes() == [0; 32])
             || self.verified_readers.len() > READER_LIMIT
             || self.verified_readers.contains(&self.writer_runtime)
             || self
@@ -235,7 +262,8 @@ fn capture_may_use(
     let mut query = connection.prepare(
         "SELECT c.operation,c.intent FROM host_checkpoint_capture c
          LEFT JOIN host_checkpoint_capture_release r ON c.operation=r.operation
-         WHERE r.operation IS NULL",
+         LEFT JOIN host_checkpoint_save_exit e ON c.operation=e.operation AND e.released=1
+         WHERE r.operation IS NULL AND e.operation IS NULL",
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -248,9 +276,18 @@ fn capture_may_use(
         {
             return Err(JournalError::CorruptStore);
         }
-        if intent.template_revision == key.template_revision && intent.scope == key.scope {
+        if intent.template_revision != key.template_revision || intent.scope != key.scope {
+            continue;
+        }
+        let Some(saved) = super::load(connection, "operation=?1", [&operation])? else {
+            return Ok(true);
+        };
+        if !saved.adopted {
             return Ok(true);
         }
+        // Adoption transfers the capture's responsibility to the material.
+        // The live-plan check still protects the adopted material and its readers.
+        super::super::checkpoint_handoff::verify_save_plan(&intent, &saved.plan)?;
     }
     Ok(false)
 }
@@ -274,6 +311,27 @@ pub(super) fn resolve(
 }
 
 impl ControllerJournal {
+    /// Read the original replica phase without establishing a new deletion claim.
+    ///
+    /// # Errors
+    /// Refuses changed bindings and unverifiable storage.
+    pub fn checkpoint_dependency_release_state(
+        &self,
+        root: &Path,
+        item: &CheckpointDependencyRelease,
+    ) -> Result<Option<CheckpointDependencyReleaseState>, JournalError> {
+        let connection = &self.journal.connection;
+        self.committed_world.ensure_ready(connection)?;
+        bound_root(connection, root)?;
+        if !strict(connection)?
+            || !dependency_retired(connection, &item.dependency)?
+            || !table_exists(connection, RELEASE, RELEASE_SQL)?
+        {
+            return Ok(None);
+        }
+        release_state(connection, item, &serde_json::to_vec(item)?)
+    }
+
     // Snapshot the verified version into the new manifest. Only the protected
     // capture path can obtain this before creating a whole-root reservation.
     pub(crate) fn bind_captured_whole_root_version(
@@ -373,7 +431,107 @@ fn dependency_retired(
     )?)
 }
 
+fn release_state(
+    connection: &Connection,
+    item: &CheckpointDependencyRelease,
+    binding: &[u8],
+) -> Result<Option<CheckpointDependencyReleaseState>, JournalError> {
+    let stored: Option<(Vec<u8>, bool)> = connection
+        .query_row(
+            "SELECT binding,completed FROM host_checkpoint_material_dependency_release WHERE object=?1",
+            [item.object.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((original, completed)) = stored else {
+        return Ok(None);
+    };
+    if original != binding {
+        return Err(JournalError::Conflict);
+    }
+    Ok(Some(if completed {
+        CheckpointDependencyReleaseState::Completed
+    } else {
+        CheckpointDependencyReleaseState::Pending
+    }))
+}
+
 impl ControllerJournal {
+    /// Journal the identity selected by the trusted physical manager, after the
+    /// original dependency cutoff. No filesystem effect is performed here.
+    ///
+    /// # Errors
+    /// Refuses an unretired dependency, a changed replica, or exhausted history.
+    pub fn begin_checkpoint_dependency_release(
+        &mut self,
+        root: &Path,
+        item: &CheckpointDependencyRelease,
+    ) -> Result<CheckpointDependencyReleaseState, JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        if !strict(&tx)? || !dependency_retired(&tx, &item.dependency)? {
+            return Err(JournalError::Conflict);
+        }
+        if [item.object.as_bytes(), item.manifest.as_bytes()].contains(&&[0; 32]) {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        if !table_exists(&tx, RELEASE, RELEASE_SQL)? {
+            tx.execute_batch(RELEASE_SQL)?;
+        }
+        let binding = serde_json::to_vec(item)?;
+        if let Some(state) = release_state(&tx, item, &binding)? {
+            return Ok(state);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM host_checkpoint_material_dependency_release",
+            [],
+            |row| row.get(0),
+        )?;
+        if count >= RELEASE_LIMIT {
+            return Err(JournalError::MaintenanceCapacity);
+        }
+        tx.execute(
+            "INSERT INTO host_checkpoint_material_dependency_release(object,binding) VALUES (?1,?2)",
+            params![item.object.as_bytes(), binding],
+        )?;
+        tx.commit()?;
+        Ok(CheckpointDependencyReleaseState::Pending)
+    }
+
+    /// Record verified local removal and directory synchronization reported by
+    /// the trusted physical manager while it holds its original exclusive lease.
+    ///
+    /// # Errors
+    /// Refuses unclaimed dependencies, unknown replicas and identity changes.
+    pub fn complete_checkpoint_dependency_release(
+        &mut self,
+        root: &Path,
+        item: &CheckpointDependencyRelease,
+    ) -> Result<CheckpointDependencyReleaseState, JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        if !strict(&tx)?
+            || !dependency_retired(&tx, &item.dependency)?
+            || !table_exists(&tx, RELEASE, RELEASE_SQL)?
+        {
+            return Err(JournalError::Conflict);
+        }
+        match release_state(&tx, item, &serde_json::to_vec(item)?)? {
+            None => Err(JournalError::Conflict),
+            Some(CheckpointDependencyReleaseState::Completed) => {
+                Ok(CheckpointDependencyReleaseState::Completed)
+            }
+            Some(CheckpointDependencyReleaseState::Pending) => {
+                tx.execute(
+                    "UPDATE host_checkpoint_material_dependency_release SET completed=1 WHERE object=?1",
+                    [item.object.as_bytes()],
+                )?;
+                tx.commit()?;
+                Ok(CheckpointDependencyReleaseState::Completed)
+            }
+        }
+    }
+
     /// Install an immutable material version or append verified reader runtimes.
     ///
     /// # Errors

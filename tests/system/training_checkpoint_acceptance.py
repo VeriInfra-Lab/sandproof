@@ -124,6 +124,12 @@ def content(value, counter, marker):
     return value['pid'], value['start_ticks'], value['nonce']
 
 
+def checkpoint_process(value, counter, marker):
+    """Return the identity that survives CRIU while validating the full observation."""
+    pid, _, nonce = content(value, counter, marker)
+    return pid, nonce
+
+
 def resource_snapshot(snapshot):
     fields(snapshot, RESOURCES, 'incomplete native resource readback')
     for name, identities in snapshot.items():

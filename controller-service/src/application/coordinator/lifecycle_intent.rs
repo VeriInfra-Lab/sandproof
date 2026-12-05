@@ -287,6 +287,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
+        self.observe_lifecycle_resume_scoped(intent, context, false)
+    }
+
+    pub(super) fn observe_lifecycle_resume_scoped(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
         use sandproof_protocol::lifecycle::ResumeObservation;
         if !matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
             return Err(JournalError::UnsupportedInput);
@@ -297,7 +306,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(observation) = self.observe_restore_state_lost(intent, context)? {
             return Ok(observation);
         }
-        let view = self.observe_lifecycle_execution(intent, context)?;
+        let view =
+            self.observe_lifecycle_execution_scoped(intent, context, require_branch_readback)?;
         record_resume_pending(
             &view,
             &RESUME_PENDING_EMITTED,
@@ -315,6 +325,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        self.observe_lifecycle_execution_scoped(intent, context, false)
+    }
+
+    fn observe_lifecycle_execution_scoped(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
         let (candidate, host, before, restore) = {
             let inner = self
@@ -341,7 +360,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let before =
                 super::data_credentials::verify_target(&inner, local.sandbox, generation).is_ok();
             let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
-                Some(inner.journal.lifecycle_restore_work(intent, context)?)
+                Some(inner.journal.lifecycle_restore_observation_work(
+                    intent,
+                    context,
+                    require_branch_readback,
+                )?)
             } else {
                 None
             };
@@ -405,13 +428,34 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_frozen_roster(intent, context, None)
+    }
+
+    /// Record the center's authenticated roster on the same original Unload.
+    /// # Errors
+    /// A changed or unobservable roster retains the original conflict semantics.
+    pub fn record_frozen_branch_unload(
+        &self,
+        roster: &crate::application::branching::BranchSnapshot,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_frozen_roster(roster.unload(), context, Some(roster))
+    }
+
+    fn record_lifecycle_with_frozen_roster(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+    ) -> Result<LifecycleWorkState, JournalError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let result = inner
-            .journal
-            .record_lifecycle_intent(intent, context, &mut NeverCrash);
+        let result =
+            inner
+                .journal
+                .record_lifecycle_with_roster(intent, context, roster, &mut NeverCrash);
         match data_revocation(&intent.request.operation, &result) {
             DataRevocation::None => {}
             DataRevocation::Sandbox(sandbox) => inner.revoke_data(sandbox),

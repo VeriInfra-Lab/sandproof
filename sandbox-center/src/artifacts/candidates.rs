@@ -81,9 +81,13 @@ impl ProtectedCandidates {
                 .iter()
                 .filter(|node| node.role == original.metadata.artifact_role(&revision))
                 .all(|node| {
-                    node.templates
-                        .iter()
-                        .any(|known| known.revision == revision && known.digest == digest)
+                    original
+                        .metadata
+                        .cache_is_cut_off(&node.identity, &revision)
+                        || node
+                            .templates
+                            .iter()
+                            .any(|known| known.revision == revision && known.digest == digest)
                 })
             {
                 continue;
@@ -137,6 +141,9 @@ impl ProtectedCandidates {
         for offset in 0..nodes.len() {
             let node = &nodes[(start + offset) % nodes.len()];
             if node.role != current.metadata.artifact_role(revision) {
+                continue;
+            }
+            if current.metadata.cache_is_cut_off(&node.identity, revision) {
                 continue;
             }
             if node

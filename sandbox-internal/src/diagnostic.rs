@@ -9,7 +9,8 @@ use crate::{
 use axum::body::Body;
 use hyper::{Request, Response};
 use sandproof_controller_service::application::branching::{
-    BranchAccessIdentity, BranchControlReply, BranchControlRequest,
+    BranchAccessIdentity, BranchControlReply, BranchControlRequest, BranchResumeCleanup,
+    BranchResumeCleanupReceipt,
 };
 use sandproof_protocol::lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity};
 
@@ -30,6 +31,22 @@ impl<H: LifecycleReceiver> LifecycleReceiver for RejectTemplateCache<H> {
         context: AuthenticatedCenterContext,
     ) -> Result<BranchControlReply, ReceiveError> {
         self.0.branch_control(request, context).await
+    }
+
+    async fn frozen_lifecycle(
+        &self,
+        call: crate::frozen_lifecycle::FrozenLifecycleCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<crate::frozen_lifecycle::FrozenLifecycleReply, ReceiveError> {
+        self.0.frozen_lifecycle(call, context).await
+    }
+
+    async fn branch_resume_cleanup(
+        &self,
+        work: BranchResumeCleanup,
+        context: AuthenticatedCenterContext,
+    ) -> Result<Option<BranchResumeCleanupReceipt>, ReceiveError> {
+        self.0.branch_resume_cleanup(work, context).await
     }
 
     async fn checkpoint_preparation(

@@ -26,6 +26,7 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         inputs.store,
         &inputs.provisioning,
     )?;
+    validate_checkpoint_writer(&authority, inputs.checkpoint_save.as_ref())?;
     let hosts = RegisteredHosts::new(inputs.hosts, tokio::runtime::Handle::current())
         .map_err(|_| "registered host transport rejected")?;
     let prepared = artifacts::assemble(
@@ -62,7 +63,8 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         )
         .map_err(|_| "center application assembly rejected")?
         .with_lifecycle_observation_policy(inputs.node_observation)
-        .map_err(|_| "center lifecycle observation policy rejected")?,
+        .map_err(|_| "center lifecycle observation policy rejected")?
+        .with_whole_machine_branch_lifecycle(inputs.whole_machine_branch_lifecycle),
     );
     let checkpoint_save = inputs.checkpoint_save.is_some();
     let boundaries = crate::boundaries::bind(
@@ -115,6 +117,34 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         &shutdown,
     );
     supervise(tasks, shutdown).await
+}
+
+fn validate_checkpoint_writer(
+    authority: &SharedBusinessAuthority,
+    policy: Option<&sandproof_center_service::CheckpointSavePolicy>,
+) -> Result<(), &'static str> {
+    let Some(writer) = policy.and_then(|policy| policy.writer_revision.as_ref()) else {
+        return Ok(());
+    };
+    let original = authority
+        .snapshot()
+        .map_err(|_| "original checkpoint authority unavailable")?;
+    let role = original.metadata.artifact_role(writer);
+    let matching = original
+        .center
+        .nodes()
+        .iter()
+        .filter(|node| node.role == role);
+    if matching
+        .clone()
+        .any(|node| original.metadata.cache_is_cut_off(&node.identity, writer))
+        && matching
+            .clone()
+            .all(|node| original.metadata.cache_is_cut_off(&node.identity, writer))
+    {
+        return Err("the selected checkpoint writer has no unretired carrier node");
+    }
+    Ok(())
 }
 
 fn open_authority(

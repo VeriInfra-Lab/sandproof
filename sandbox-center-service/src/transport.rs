@@ -93,6 +93,37 @@ impl RegisteredHosts {
     }
 }
 impl HostPort for RegisteredHosts {
+    fn frozen_lifecycle(
+        &self,
+        call: &sandproof_internal::frozen_lifecycle::FrozenLifecycleCall,
+        deadline: Duration,
+    ) -> Result<sandproof_internal::frozen_lifecycle::FrozenLifecycleReply, PortError> {
+        let client = self.client(&call.intent().request.binding.node)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(deadline, client.frozen_lifecycle(call))
+                .await
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .map_err(|_| PortError::OutcomeUnknown)
+        })
+    }
+
+    fn branch_resume_cleanup(
+        &self,
+        work: &sandproof_controller_service::application::branching::BranchResumeCleanup,
+        deadline: Duration,
+    ) -> Result<
+        Option<sandproof_controller_service::application::branching::BranchResumeCleanupReceipt>,
+        PortError,
+    > {
+        let client = self.client(&work.resume.request.binding.node)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(deadline, client.branch_resume_cleanup(work))
+                .await
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .map_err(|_| PortError::OutcomeUnknown)
+        })
+    }
+
     fn confirm_lifecycle_renewal(
         &self,
         result: &sandproof_protocol::lifecycle::RenewalConfirmation,

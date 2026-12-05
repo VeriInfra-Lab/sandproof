@@ -978,6 +978,7 @@ impl ControllerJournal {
             &action,
             receipt,
         )?;
+        lifecycle_inbox::source_work::restore::save_branch_install(&transaction, &action, receipt)?;
         let next = apply_outcome(&transaction, &self.namespace, &action, receipt, id)?;
         let before_receipt = capacity::cursors(&transaction)?;
         let receipt_sequence = allocators::next_sql(&transaction, allocators::SqlId::Receipt)?;
@@ -1152,6 +1153,7 @@ fn apply_outcome<E: HostEvidence>(
 
 #[cfg(unix)]
 pub use checkpoint_material::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };

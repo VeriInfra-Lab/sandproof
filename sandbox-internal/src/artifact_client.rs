@@ -23,6 +23,15 @@ pub struct ArtifactClient {
     idle_timeout: Duration,
 }
 impl ArtifactClient {
+    /// # Errors
+    /// Requires an exact confirmed receipt from the original protected center.
+    pub async fn read_cache_cutoff(
+        &self,
+        item: &crate::cache::CacheAvailability,
+    ) -> Result<(), TransportError> {
+        self.transport.read_cache_cutoff(item).await
+    }
+
     /// Observe the running center through the SAME fixed, pinned source.
     /// This bounded diagnostic JSON is not lifecycle or cache evidence. It
     /// contains only the requested registered node and its protected catalog.

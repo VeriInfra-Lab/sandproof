@@ -1,5 +1,5 @@
 //! Controlled delivery faults around the real Redis engine, never a fake store.
-use crate::engine::connect;
+use super::engine::connect;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},

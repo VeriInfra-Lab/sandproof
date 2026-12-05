@@ -62,11 +62,14 @@ fn legacy_receipt_cannot_publish_an_old_claim_or_admit_a_new_one_as_whole_root()
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (authority, limit, owner, expected) = running(&fixture, &proxy);
-    let (request, whole_root, checkpoint) = scoped_save(&expected, 1, WHOLE_ROOT, "scope-test");
-    assert_eq!(
-        authority.accept_checkpoint_operation(&owner, &request, whole_root, NOW),
-        Err(PortError::Conflict)
-    );
+    let (request, legacy, checkpoint) = scoped_save(&expected, 1, LEGACY, "scope-test");
+    for scope in [WHOLE_ROOT, "whole-root-v1", "whole-root"] {
+        let (_, unverified, _) = scoped_save(&expected, 1, scope, "scope-test");
+        assert_eq!(
+            authority.accept_checkpoint_operation(&owner, &request, unverified, NOW),
+            Err(PortError::Conflict)
+        );
+    }
     assert_eq!(
         authority.query_checkpoint_operation(&owner, request.window, request.sequence, NOW),
         Err(PortError::NotFound)
@@ -74,7 +77,6 @@ fn legacy_receipt_cannot_publish_an_old_claim_or_admit_a_new_one_as_whole_root()
 
     // Reproduce a pending row written by the previous implementation, which
     // accepted an arbitrary protected scope. Use the real Redis CAS and reopen.
-    let (_, legacy, _) = scoped_save(&expected, 1, LEGACY, "scope-test");
     let accepted = authority
         .accept_checkpoint_operation(&owner, &request, legacy, NOW)
         .unwrap();
@@ -109,6 +111,32 @@ fn legacy_receipt_cannot_publish_an_old_claim_or_admit_a_new_one_as_whole_root()
     assert_eq!(
         authority.accept_checkpoint_operation(&owner, &next, proposal, NOW),
         Err(PortError::QuotaExceeded)
+    );
+}
+
+#[test]
+fn unverified_old_save_cannot_claim_its_initial_dispatch() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, limit, owner, expected) = running(&fixture, &proxy);
+    let (request, legacy, _) = scoped_save(&expected, 1, LEGACY, "old-unclaimed");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, legacy, NOW)
+        .unwrap();
+    drop(authority);
+
+    let authority = attach_with_legacy_scope(&fixture, &proxy, limit);
+    assert_eq!(
+        authority
+            .claim_checkpoint_dispatch(&accepted.operation)
+            .unwrap_err(),
+        PortError::Conflict
+    );
+    assert_eq!(
+        authority
+            .checkpoint_reconciliation(&accepted.operation)
+            .unwrap_err(),
+        PortError::NotFound
     );
 }
 

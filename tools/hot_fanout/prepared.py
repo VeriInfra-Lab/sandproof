@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 from threading import Event, Thread
 
-from .checkpoint import CaptureFailure
 from .control import identifier
 from .linux import ENVD_SHA256, LinuxGuest, _write_control
 from .service import serve_from_checkpoint
@@ -55,6 +54,8 @@ def _configure_restore(restore, candidates, limits, native, envd):
 
 
 def _workspace_capability(scratch, probe):
+    from .checkpoint import CaptureFailure
+
     ready = Event()
     failure = None
 
@@ -94,6 +95,7 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
                        max_plans, max_bytes, volume_sizes, current_source, capture_boundary,
                        prove_continuity, registry=None, initial_checkpoint_id=None,
                        max_capture_history=None, capture_scratch=None, restore_resources=None,
+                       staging_runtime_reserve_bytes=0,
                        native=None, historical_envd=None, require_deltafs=True):
     """Bind workspace execution at the protected template preparation point.
 
@@ -162,14 +164,16 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
 
     backend = LinuxCheckpoint(root / "capture", capability=available, capture_boundary=exact_capture,
                               materials=CheckpointMaterials(root / "material", max_bytes=max_bytes,
-                                                          volume_sizes=volume_sizes, encode=encode),
+                                                          volume_sizes=volume_sizes, encode=encode,
+                                                          runtime_reserve_bytes=staging_runtime_reserve_bytes),
                               material_mounts=MaterialMounts(root / "mounts"),
                               candidate_scope=candidates.start, candidate_lookup=candidates.lookup,
                               candidate_retire=candidates.retire, prove_continuity=prove_continuity,
                               candidate_absent=candidates.absent,
                               capture_source=None if registry is None else lambda plan: registry.source_for(plan.target),
                               capture_scratch=capture_scratch,
-                              capture_capability_failure=capture_capability_failure)
+                              capture_capability_failure=capture_capability_failure,
+                              cleanup_continuity=None if registry is None else registry.prove_cleanup_continuity)
     with CheckpointGuest(root / "journal", runtime_id, incarnation, backend,
                          max_plans=max_plans, scope=scope, initial_checkpoint_id=initial_checkpoint_id,
                          max_capture_history=max_capture_history) as owner:

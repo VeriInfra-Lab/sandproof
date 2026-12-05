@@ -7,6 +7,7 @@ mod ownership;
 mod preparation;
 mod restore_fence;
 mod restore_sdk;
+pub(super) mod save_exit;
 mod version;
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
@@ -20,8 +21,9 @@ pub(super) use restore_fence::branch_ingress_closed;
 pub use restore_sdk::RestoreSdkAssignment;
 pub(super) use restore_sdk::restore_sdk_port_held;
 pub use version::{
-    CheckpointCarrierReader, CheckpointMaterialFormat, CheckpointMaterialReadVersion,
-    CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
 };
 #[cfg(test)]
 pub(super) mod tests;
@@ -563,6 +565,7 @@ impl ControllerJournal {
         bound_root(&tx, root)?;
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(save_exit::SQL)?;
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
@@ -594,6 +597,7 @@ impl ControllerJournal {
             }
             tx.execute_batch(capture::CAPTURE_SQL)?;
             tx.execute_batch(capture::RELEASE_SQL)?;
+            tx.execute_batch(save_exit::SQL)?;
             failed::ensure_plan_column(&tx)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
@@ -604,6 +608,7 @@ impl ControllerJournal {
         }
         tx.execute_batch(capture::CAPTURE_SQL)?;
         tx.execute_batch(capture::RELEASE_SQL)?;
+        tx.execute_batch(save_exit::SQL)?;
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         tx.execute_batch(&format!(
@@ -752,27 +757,7 @@ impl ControllerJournal {
             Ok(seal) => seal,
             Err(files::StageError::Unknown(error)) => return Err(error),
             Err(files::StageError::OutputSpace(error)) => {
-                let tx =
-                    WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
-                bound_root(&tx, root)?;
-                let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
-                if original.seal.is_some() || original.digest != saved.digest {
-                    return Err(JournalError::Conflict);
-                }
-                let key = plan.key()?;
-                failed::copy_original(&tx, &key)?;
-                tx.execute(
-                    "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
-                    [plan.checkpoint.as_str()],
-                )?;
-                let removed = tx.execute(
-                    "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
-                    [plan.key()?],
-                )?;
-                if removed != 1 {
-                    return Err(JournalError::Conflict);
-                }
-                tx.commit()?;
+                self.finish_material_space_failure(root, plan, saved.digest)?;
                 return Err(error.into());
             }
         };
@@ -789,6 +774,34 @@ impl ControllerJournal {
         }
         tx.commit()?;
         Ok(HostCheckpointMaterialStatus::Sealed)
+    }
+
+    fn finish_material_space_failure(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        staged_digest: ContentDigest,
+    ) -> Result<(), JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        bound_root(&tx, root)?;
+        let original = load_exact(&tx, plan)?.ok_or(JournalError::Conflict)?;
+        if original.seal.is_some() || original.digest != staged_digest {
+            return Err(JournalError::Conflict);
+        }
+        let key = plan.key()?;
+        failed::copy_original(&tx, &key)?;
+        tx.execute(
+            "DELETE FROM host_checkpoint_material_parent WHERE child=?1",
+            [plan.checkpoint.as_str()],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM host_checkpoint_material WHERE operation=?1 AND phase=0",
+            [key],
+        )?;
+        if removed != 1 {
+            return Err(JournalError::Conflict);
+        }
+        tx.commit()
     }
 
     /// Atomically publish the sealed directory before committing adoption.
