@@ -18,6 +18,7 @@ mod gateway;
 mod lifecycle;
 mod lifecycle_continued;
 mod lifecycle_dispatch;
+mod lifecycle_frozen;
 mod lifecycle_resume;
 mod private_gate;
 mod projection;

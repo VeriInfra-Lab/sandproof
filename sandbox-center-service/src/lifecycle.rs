@@ -13,9 +13,9 @@ use sandproof_api::{PortError, lifecycle::LifecyclePort};
 use sandproof_center_core::SessionPhase;
 use sandproof_protocol::TenantId;
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, CurrentCreateReadiness, LifecycleOperation, PublicAcceptance,
-    PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest, PublicSessionPhase,
-    PublicSessionView, PublicUnloadRequest, SessionId,
+    AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
+    PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicResumeRequest,
+    PublicSessionPhase, PublicSessionView, PublicUnloadRequest, SessionId,
 };
 use std::time::Instant;
 
@@ -84,7 +84,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
-            .replay_public_unload(&owner, session, request)?
+            .replay_public_unload_in_scope(
+                &owner,
+                session,
+                request,
+                &self.whole_machine_branch_lifecycle,
+            )?
         {
             return Ok(acceptance(intent));
         }
@@ -102,7 +107,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                         .authority
                         .lock()
                         .map_err(|_| PortError::OutcomeUnknown)?
-                        .replay_public_unload(&owner, session, request)?;
+                        .replay_public_unload_in_scope(
+                            &owner,
+                            session,
+                            request,
+                            &self.whole_machine_branch_lifecycle,
+                        )?;
                     if let Some(intent) = replay {
                         return Ok(acceptance(intent));
                     }
@@ -144,23 +154,43 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         if !matches!(phase, SessionPhase::Creating | SessionPhase::Running) {
             return Err(PortError::Conflict.into());
         }
+        let freeze_branches = self.uses_frozen_branch_lifecycle(owner, session)?;
         if self.is_resumed_execution(&current)? {
             let observation = self.current_resume_observation_before(&current, deadline)?;
-            let intent = self
+            let authority = self
                 .authority
                 .lock()
-                .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_public_resumed_unload(owner, session, request, &observation, self.now()?)?;
-            return Ok(intent);
+                .map_err(|_| PortError::OutcomeUnknown)?;
+            let now = self.now()?;
+            return Ok(if freeze_branches {
+                authority.accept_frozen_branch_resumed_unload(
+                    owner,
+                    session,
+                    request,
+                    &observation,
+                    now,
+                )?
+            } else {
+                authority.accept_public_resumed_unload(
+                    owner,
+                    session,
+                    request,
+                    &observation,
+                    now,
+                )?
+            });
         }
         let observation = self.current_create_observation_before(&current, deadline)?;
         let now = self.now()?;
-        let intent = self
+        let authority = self
             .authority
             .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_public_unload(owner, session, request, &observation, now)?;
-        Ok(intent)
+            .map_err(|_| PortError::OutcomeUnknown)?;
+        Ok(if freeze_branches {
+            authority.accept_frozen_branch_unload(owner, session, request, &observation, now)?
+        } else {
+            authority.accept_public_unload(owner, session, request, &observation, now)?
+        })
     }
 
     /// # Errors
@@ -212,6 +242,22 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         }
     }
 
+    fn create_projection_observation(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+    ) -> Result<Option<CreateObservation>, PortError> {
+        match self.current_create_observation_attempt(intent) {
+            Ok(observation) => Ok(Some(observation)),
+            Err(CurrentObservationError::Shared(error)) => Err(error),
+            Err(
+                CurrentObservationError::Host(_)
+                | CurrentObservationError::Pending
+                | CurrentObservationError::Superseded
+                | CurrentObservationError::Deadline,
+            ) => Ok(None),
+        }
+    }
+
     fn query_lifecycle_projection(
         &self,
         owner: &sandproof_protocol::TenantId,
@@ -222,6 +268,19 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let _projection = sandproof_center_store::DiagnosticScope::step(
             sandproof_center_store::DiagnosticStep::Projection,
         );
+        if matches!(phase, SessionPhase::Unloading | SessionPhase::Resuming) {
+            let deadline = self.reply_deadline()?;
+            if let Some(completed) = self.reconcile_frozen_lifecycle(intent, deadline)? {
+                if completed && phase == SessionPhase::Resuming {
+                    return self.query_resumed(owner, session, intent, deadline);
+                }
+                return self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?
+                    .query_public_lifecycle(owner, session);
+            }
+        }
         if phase == SessionPhase::Running
             && matches!(intent.request.operation, LifecycleOperation::Unload { .. })
         {
@@ -232,7 +291,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             SessionPhase::Resuming | SessionPhase::Running | SessionPhase::Renewing
         ) && self.is_resumed_execution(intent)?
         {
-            return self.query_resumed(owner, session, intent);
+            return self.query_resumed(owner, session, intent, self.reply_deadline()?);
         }
         if matches!(
             phase,
@@ -244,19 +303,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             // A local Running can already be committed while the center still
             // retains pending Create. Observe that same operation; never issue
             // another create or infer current readiness from saved history.
-            let observation = match self.current_create_observation_attempt(intent) {
-                Ok(observation) => Some(observation),
-                Err(crate::lifecycle_dispatch::CurrentObservationError::Shared(error)) => {
-                    return Err(error);
-                }
-                Err(
-                    crate::lifecycle_dispatch::CurrentObservationError::Host(_)
-                    | crate::lifecycle_dispatch::CurrentObservationError::Pending
-                    | crate::lifecycle_dispatch::CurrentObservationError::Superseded
-                    | crate::lifecycle_dispatch::CurrentObservationError::Deadline,
-                ) => None,
-            };
-            if let Some(observation) = observation {
+            if let Some(observation) = self.create_projection_observation(intent)? {
                 if matches!(
                     observation.readiness,
                     CurrentCreateReadiness::Refused { .. }

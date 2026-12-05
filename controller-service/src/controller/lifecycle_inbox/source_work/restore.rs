@@ -732,6 +732,15 @@ impl ControllerJournal {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<RestoreWorkRequest, JournalError> {
+        self.lifecycle_restore_observation_work(intent, context, true)
+    }
+
+    pub(crate) fn lifecycle_restore_observation_work(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
+    ) -> Result<RestoreWorkRequest, JournalError> {
         let world = self.world()?;
         let tx = self.journal.connection.unchecked_transaction()?;
         self.committed_world.check_identity(&tx)?;
@@ -748,6 +757,18 @@ impl ControllerJournal {
             .ok_or(JournalError::UnresolvedAction)?;
         validate_record(record, &world)?;
         let request = work(record)?;
+        // The original branch receipt remains the publication authority. Once
+        // it exists, ordinary parent queries need current parent facts only.
+        let request = if !require_branch_readback
+            && record
+                .restore
+                .as_ref()
+                .is_some_and(|claim| claim.branch_receipt_at_ms.is_some())
+        {
+            request.for_parent_observation()
+        } else {
+            request
+        };
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(request)

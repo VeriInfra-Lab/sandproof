@@ -661,6 +661,10 @@ pub(super) fn to_authority(error: PortError) -> AuthorityError {
     }
 }
 impl AuthorityPort for SharedBusinessAuthority {
+    fn frozen_lifecycle_authority(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+
     fn revoke_training_branch(
         &mut self,
         owner: &TenantId,

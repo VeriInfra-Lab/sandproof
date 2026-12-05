@@ -122,7 +122,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<Option<BranchResumeReceipt>, crate::JournalError> {
         use sandproof_protocol::lifecycle::CurrentResumeReadiness;
-        let mut observation = self.observe_lifecycle_resume(&permit.resume, context)?;
+        let mut observation =
+            self.observe_lifecycle_resume_scoped(&permit.resume, context, true)?;
         if observation.current_request != permit.resume {
             return Ok(None);
         }

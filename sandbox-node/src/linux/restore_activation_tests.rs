@@ -15,6 +15,39 @@ fn candidate(state: LoadedSnapshotState) -> LoadedSnapshotObservation {
 }
 
 #[test]
+fn closed_members_do_not_replace_current_parent_readiness_or_publish_routes() {
+    let running = candidate(LoadedSnapshotState::Running);
+    let current_parent =
+        || confirm_restore_authorization(&running, || Ok(running.clone()), |_| Ok(()), || Ok(true));
+    let no_member =
+        |_: &LoadedSnapshotObservation| Err("original installed member is absent".into());
+    assert!(finish_restore_activation_observation(false, current_parent, no_member).is_err());
+    assert!(matches!(
+        finish_restore_activation_observation(true, current_parent, |_| {
+            panic!("parent liveness must not read or republish member state")
+        }),
+        Ok(ObservedResult::Activated {
+            branch_install: None,
+            ..
+        })
+    ));
+    let lost_parent = || {
+        confirm_restore_authorization(
+            &running,
+            || Ok(candidate(LoadedSnapshotState::Exited)),
+            |_| panic!("an exited parent cannot supply guest readiness"),
+            || Ok(true),
+        )
+    };
+    assert!(
+        finish_restore_activation_observation(true, lost_parent, |_| {
+            panic!("member evidence cannot replace missing parent readiness")
+        })
+        .is_err()
+    );
+}
+
+#[test]
 fn restore_exit_requires_two_confirmed_observations_of_the_same_process() {
     let original = candidate(LoadedSnapshotState::Exited);
     let calls = Cell::new(0);
