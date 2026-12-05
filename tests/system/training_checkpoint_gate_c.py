@@ -10,7 +10,7 @@ from _training_checkpoint_routes import original_running, path_id
 from lifecycle_unload_runtime import checked_source_records, original_process
 from lifecycle_unload_scenario import PREFIX
 from tools.system_acceptance import write_once
-from training_checkpoint_acceptance import content, require
+from training_checkpoint_acceptance import checkpoint_process, content, require
 from training_checkpoint_whole_root import (
     TIMEOUT, WHOLE_ROOT_SDK_DEFAULTS, connect, home_view, prepare_c, run_command,
     sdk_defaults, system_view,
@@ -202,11 +202,11 @@ def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, package
     home_view(sdk, home)
     system = system_view(sdk, packages, tree=True, marker='twenty')
     b = workload.observe(sdk)
-    require(content(b, 21, 'twenty') == content(before, 21, 'twenty'),
+    require(checkpoint_process(b, 21, 'twenty') == checkpoint_process(before, 21, 'twenty'),
             'new branch did not start from the new B')
     advanced = workload.observe(sdk, 1)
     require(content(advanced, 22, 'twenty') == content(b, 21, 'twenty')
-            == content(workload.observe(parent), 21, 'twenty'),
+            and content(workload.observe(parent), 21, 'twenty') == content(before, 21, 'twenty'),
             'new branch failed to advance independently of the resumed parent')
     require(sdk.kill() is True, 'new branch did not accept its original Close')
     client.confirm_sdk_branch_closed(branch)

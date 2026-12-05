@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, verify_history
 from tools.system_acceptance import digest, json_file, private_path
 from lifecycle_unload_runtime import checked_file
-from training_checkpoint_acceptance import content, require
+from training_checkpoint_acceptance import checkpoint_process, content, require
 
 
 def verify_idle_new_branch(run, recovery, summary):
@@ -54,7 +54,8 @@ def verify_idle_new_branch(run, recovery, summary):
             and route['execution']['session'] == child['execution']['session']
             and route['execution']['incarnation'] == child['execution']['incarnation']
             and content(saved['parent'], 21, 'twenty') == content(parent['after'], 21, 'twenty')
-            == content(child['before'], 21, 'twenty') == content(child['after'], 22, 'twenty')
+            and checkpoint_process(child['before'], 21, 'twenty') == checkpoint_process(saved['parent'], 21, 'twenty')
+            and content(child['before'], 21, 'twenty') == content(child['after'], 22, 'twenty')
             and child['defaults'] == parent['defaults'] and child['system'] == parent['system']
             and child['home'] == parent['home'],
             'new branch did not preserve the resumed parent memory, FD, files and SDK boundary')

@@ -88,6 +88,7 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
             execution = dict(session="sandbox-1", incarnation=2)
             unload, resume, save, fork = (dict(sequence=seq) for seq in range(1, 5))
             worker = dict(pid=7, start_ticks=42, counter=21, offset=21, file="twenty", nonce="c"*64)
+            child_worker = dict(worker, start_ticks=60)
             reader = dict(completed=1, reader_binding_sha256=hashlib.sha256(reader_binding).hexdigest())
             checkpoint = "new-b"
             branch = "new-member"
@@ -100,7 +101,8 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
             recovery["new_branch"] = dict(
                 save=save, fork=fork, manifest=manifest, checkpoint=checkpoint, execution=execution,
                 reader=reader, closed=True, settlement=dict(historical_executions=0), branch=branch,
-                before=worker, after=dict(worker, counter=22, offset=22), defaults={}, system={}, home="home")
+                before=child_worker, after=dict(child_worker, counter=22, offset=22),
+                defaults={}, system={}, home="home")
             adoption = dict(operation=save, checkpoint=checkpoint, manifest_sha256=manifest,
                             manifest_utf8=plan, plan=json.loads(plan))
             summary = dict(host_adoption=dict(checkpoint="old-b", manifest_sha256="b"*64))
@@ -132,6 +134,25 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
                 with patch.object(gate_c_verify, "private_path", side_effect=lambda path, **_: path), \
                         patch.object(gate_c_verify, "checked_file", return_value=child_rows[0]):
                     self.assertEqual(len(gate_c_verify.verify_idle_new_branch(root, recovery, summary)), 5)
+                    child_after = recovery["new_branch"]["after"]
+                    for altered in (dict(start_ticks=61), dict(pid=8), dict(nonce="e"*64),
+                                    dict(counter=21), dict(offset=20), dict(file="twelve")):
+                        with self.subTest(altered=altered):
+                            recovery["new_branch"]["after"] = dict(child_after, **altered)
+                            with self.assertRaises(ValueError):
+                                gate_c_verify.verify_idle_new_branch(root, recovery, summary)
+                    recovery["new_branch"]["after"] = child_after
+                    for changed_identity in (dict(pid=8), dict(nonce="e"*64)):
+                        with self.subTest(changed_identity=changed_identity):
+                            recovery["new_branch"]["before"] = dict(child_worker, **changed_identity)
+                            recovery["new_branch"]["after"] = dict(child_after, **changed_identity)
+                            with self.assertRaisesRegex(ValueError, "preserve the resumed parent"):
+                                gate_c_verify.verify_idle_new_branch(root, recovery, summary)
+                    recovery["new_branch"].update(before=child_worker, after=child_after)
+                    recovery["parent"]["after"] = dict(worker, start_ticks=43)
+                    with self.assertRaisesRegex(ValueError, "preserve the resumed parent"):
+                        gate_c_verify.verify_idle_new_branch(root, recovery, summary)
+                    recovery["parent"]["after"] = worker
                     with self.assertRaisesRegex(ValueError, "new Save/Fork"):
                         gate_c_verify.verify_idle_new_branch(root, recovery, dict(host_adoption=adoption))
                     connection.execute("UPDATE host_checkpoint_material_reader SET finished=0")
