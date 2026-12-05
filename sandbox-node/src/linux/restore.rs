@@ -77,6 +77,28 @@ fn finish_restore_activation_observation(
     })
 }
 
+fn read_restore_branch_install(
+    context: &RestoreContext<'_>,
+    listener: Option<&ListenerBinding>,
+    after: &LoadedSnapshotObservation,
+    confirm: impl FnOnce() -> NodeResult<LoadedSnapshotObservation>,
+) -> NodeResult<Option<BranchInstallEvidence>> {
+    let (Some(listener), Some(plan)) = (listener, context.work.branch_install()) else {
+        return Ok(None);
+    };
+    let evidence =
+        listener.branch_install(plan, true, context.work.branch_revocations(), |request| {
+            context
+                .runtime
+                .query_checkpoint_control(&context.name, &after.process, request)
+                .map_err(Into::into)
+        })?;
+    if confirm()? != *after {
+        return Err("restore candidate changed during branch proof".into());
+    }
+    Ok(Some(evidence))
+}
+
 // The original core queues ApplyFilePolicy AFTER ActivateVm. Observe only that
 // same running candidate; checking the disk neither activates nor pauses it.
 fn observe_running_file_policy(
@@ -761,7 +783,7 @@ impl LinuxWorker {
                         }
                         Ok(())
                     },
-                    &confirm,
+                    confirm,
                 )?
             };
             #[cfg(debug_assertions)]
@@ -773,26 +795,7 @@ impl LinuxWorker {
         finish_restore_activation_observation(
             context.work.observe_parent_only(),
             read_parent,
-            |after| {
-                let (Some(listener), Some(plan)) = (&listener, branch_install) else {
-                    return Ok(None);
-                };
-                let evidence = listener.branch_install(
-                    plan,
-                    true,
-                    context.work.branch_revocations(),
-                    |request| {
-                        context
-                            .runtime
-                            .query_checkpoint_control(&context.name, &after.process, request)
-                            .map_err(Into::into)
-                    },
-                )?;
-                if confirm()? != *after {
-                    return Err("restore candidate changed during branch proof".into());
-                }
-                Ok(Some(evidence))
-            },
+            |after| read_restore_branch_install(context, listener.as_ref(), after, confirm),
         )
     }
 
