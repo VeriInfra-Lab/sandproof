@@ -735,7 +735,9 @@ impl LinuxWorker {
                 if permit.action() != context.action
                     || permit.work_binding() != &context.work_digest
                 {
-                    return Err("restore activation permit differs from original action/work".into());
+                    return Err(
+                        "restore activation permit differs from original action/work".into(),
+                    );
                 }
                 finish_permitted_activation(
                     &before,

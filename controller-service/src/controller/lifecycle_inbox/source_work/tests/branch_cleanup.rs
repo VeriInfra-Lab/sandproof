@@ -336,7 +336,11 @@ fn parent_observation_after_normal_close_keeps_original_installation_for_branch_
         .unwrap();
     assert!(!original_work.observe_parent_only());
     let installed = BranchInstallEvidence {
-        decision: original_work.branch_install().unwrap().decision_digest().unwrap(),
+        decision: original_work
+            .branch_install()
+            .unwrap()
+            .decision_digest()
+            .unwrap(),
         retained: vec![
             ContentDigest::from_sha256([7; 32]),
             ContentDigest::from_sha256([8; 32]),
@@ -377,7 +381,10 @@ fn parent_observation_after_normal_close_keeps_original_installation_for_branch_
         .lifecycle_restore_observation_work(&original.resume, &context, false)
         .unwrap();
     assert!(observed.observe_parent_only());
-    assert_eq!(observed.binding_digest().unwrap(), original_work.binding_digest().unwrap());
+    assert_eq!(
+        observed.binding_digest().unwrap(),
+        original_work.binding_digest().unwrap()
+    );
     assert_eq!(observed.branch_install(), original_work.branch_install());
     assert!(observed.branch_revocations().is_empty());
     assert!(
