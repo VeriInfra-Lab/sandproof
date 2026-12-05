@@ -114,8 +114,9 @@ checkpoint/manifest/adoption 链、原 Create 首绑和分支的父会话检查�
 ## 分支 SDK 监听核对及固定来宾修订（#1185）
 
 历史 Fork 的已选 SDK 监听按原 PID 和网络命名空间核对，保留原准备、故障清退与材料 reader 的线协议。
-标准来宾修订 `stable-memcg-selected-listener-v1` 有独立固定根盘；原修订、boot pin、材料版本和
-读者输入各按原身份核对。新修订触及 `sandbox-node/src/linux/credentials.rs` 的宽冻结输入。
+标准来宾修订 `stable-memcg-selected-listener-v2` 将候选 cgroup 修复装入独立固定根盘。
+原 `stable-memcg-selected-listener-v1` 继续绑定历史根盘及对应材料读者。带采样器的 v3
+校准盘使用独立受保护入口。新修订触及 `sandbox-node/src/linux/credentials.rs` 的宽冻结输入。
 现有局部证明保留原冻结来源；来宾监听及新修订的实体准入由定向组件和实机验证，尚无形式对应。
 
 ## 分布式 Create 的同编号模板修订（#1184）
