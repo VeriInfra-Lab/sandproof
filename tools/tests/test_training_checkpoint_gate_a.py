@@ -8,8 +8,9 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import URLError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +33,67 @@ def profile(root):
 
 
 class GateATests(unittest.TestCase):
+    def test_save_current_reads_and_persists_whole_root_home_content(self):
+        client = Mock(session='sandbox-1', owner_key='owner', sequence=1, create_acceptance={})
+        execution = dict(session=client.session, generation=1)
+        checkpoint = dict(checkpoint='saved-a', captured=execution, save_method='physical',
+                          scope=WHOLE_ROOT_SCOPE)
+        client.read_json.return_value = checkpoint
+        view = dict(outcome=dict(state='ready', completion=dict(kind='saved', checkpoint=checkpoint)))
+        key = dict(window=1, sequence=2)
+        request = {'sequence': 2}
+        routes = Mock()
+        routes.key.return_value = key
+        routes.request.return_value = request
+        routes.wait.return_value = view
+        routes.submit.return_value = {'operation': key}
+
+        content = 'ABC generation A'
+        sdk = Mock()
+        sdk.commands.run.return_value = SimpleNamespace(exit_code=0, stdout=content)
+        sdk.files.read.return_value = content
+        witness = dict(counter=12, offset=12, file='twelve', pid=100, start_ticks=200)
+        source = SimpleNamespace(witness=witness, physical={}, workload=Mock(), sdk=sdk, execution=execution,
+                                 root={'home_content': content}, home_content=content)
+        processes = Mock()
+        redis = Mock(pid=123)
+        redis.poll.return_value = None
+        processes.children = {'redis': redis}
+        processes.observe.return_value = {'redis': {'start_time_ticks': 42}}
+        services = Mock(processes=processes, host_configs=[
+            {'inbox': {'node': 'node'}, 'native': {'database': '/protected/host.db'}}],
+            center_config={'redis': {}, 'checkpoint_save': {'whole_root_material': {}}})
+        runtime = Mock(services=services, args=SimpleNamespace(), whole_root_packages={},
+                       scope_profile={'scope': WHOLE_ROOT_SCOPE})
+        runtime._host_snapshot.return_value = {'plan': {}}
+        store = Mock(last_read={})
+        store.matching.return_value = [{}]
+        store.host.return_value = {'reader': 'sealed'}
+        report = {'identity': {'candidate': {'candidate': 'fixture'}}}
+
+        # The formal launcher owns its receipts as root. Here the test owns the file.
+        def receipt_digest(path, limit):
+            raw = path.read_bytes()
+            self.assertLessEqual(len(raw), limit)
+            return {'sha256': list(hashlib.sha256(raw).digest())}
+
+        with TemporaryDirectory() as tmp, patch.multiple(
+                gate, CheckpointRoutes=Mock(return_value=routes), SaveDiagnostic=Mock(),
+                original_running=Mock(return_value={'current_version': 2}), Stores=Mock(return_value=store),
+                workload_witness=Mock(return_value=witness), match_saved_b=Mock(), checked_file=receipt_digest):
+            output = Path(tmp).resolve()
+            saved = gate.save_current(runtime, client, source, output, time.monotonic()+30, report)
+            raw = saved.saved_b.read_bytes()
+        durable = json.loads(raw)
+        self.assertEqual(report['saved_b_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(durable['source']['home_content'], content)
+        self.assertEqual(durable['source']['sdk_after_save'], witness)
+        self.assertEqual(durable['whole_root_version'], {'reader': 'sealed'})
+        sdk.commands.run.assert_called_once()
+        sdk.files.read.assert_called_once()
+        self.assertEqual(routes.submit.call_args_list[0], routes.submit.call_args_list[1])
+        self.assertEqual(routes.submit.call_count, 2)
+
     def test_first_save_reconciling_observes_only_the_original_read(self):
         client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
                                       time.monotonic() + 10)
@@ -116,6 +178,36 @@ class GateATests(unittest.TestCase):
                     reject.assert_called_once_with('POST', PREFIX + '/checkpoint-operations', key='owner',
                                                    body=save, status=202)
 
+    def test_sdk_renew_sequences_are_ordered_only_within_the_same_window(self):
+        client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
+                                      time.monotonic() + 30)
+        client.session, client.window, client.sequence = 'sandbox-1', 1, 8
+        explicit = dict(session=client.session, key=client.key(8), accepted_version=4)
+        renewed = dict(explicit, key=dict(client.key(5), window=2), accepted_version=5)
+        view = dict(session=client.session, operation=renewed['key'], current_version=5,
+                    phase='running', unload_outcome=None, create_refusal=None)
+        client.current_acceptance = explicit
+        with patch.object(client, 'query', return_value=view):
+            self.assertEqual(original_running(client, after_sdk_connect=True), view)
+        self.assertEqual(client.current_acceptance, renewed)
+        self.assertEqual((client.window, client.sequence), (1, 8))
+
+        second = dict(view, current_version=6, operation=dict(renewed['key'], sequence=6))
+        for changed in (dict(second, operation=dict(renewed['key'], sequence=4)),
+                        dict(second, operation=renewed['key']),
+                        dict(second, operation=dict(second['operation'], window=3)),
+                        dict(second, operation=dict(second['operation'], owner='other')),
+                        dict(second, operation=dict(second['operation'], deployment='other')),
+                        dict(second, operation=dict(second['operation'], sequence=False)),
+                        dict(view, current_version=4, operation=explicit['key'])):
+            with self.subTest(changed=changed), patch.object(client, 'query', return_value=changed):
+                with self.assertRaises(ValueError):
+                    original_running(client, after_sdk_connect=True)
+                self.assertEqual(client.current_acceptance, renewed)
+        with patch.object(client, 'query', return_value=second):
+            self.assertEqual(original_running(client, after_sdk_connect=True), second)
+            self.assertEqual(original_running(client), second)
+
     def test_pre_save_readback_refuses_unexpected_renewal_or_source_change(self):
         client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
                                       time.monotonic() + 30)
@@ -182,11 +274,18 @@ class GateATests(unittest.TestCase):
             validate_profile(whole_profile)
 
     def test_publication_requires_exact_adopted_sql_original_and_sealed_files(self):
+        self.check_publication_target({'kind': 'original', 'session': 'session'}, {'kind': 'root'})
+
+    def test_branch_publication_requires_the_adopted_branch(self):
+        self.check_publication_target({'kind': 'branch', 'branch': 'branch-a'},
+                                      {'kind': 'branch', 'sandbox': 'branch-a'})
+
+    def check_publication_target(self, target, material_target):
         with TemporaryDirectory() as temp, sqlite3.connect(':memory:') as conn:
             root = Path(temp)
             approved = dict(profile(root), template=[1] * 32, tool=[2] * 32)
             key = dict(deployment='deployment', owner='1', window=1, sequence=2)
-            execution = dict(session='session', incarnation=3, generation=1)
+            execution = dict(session='session', incarnation=3, generation=1, target=target)
             request = dict(action=dict(expected=dict(execution=execution)))
             checkpoint = dict(checkpoint='B', template_revision='training-b')
             node = dict(deployment_id='deployment', node_id='runtime')
@@ -199,8 +298,7 @@ class GateATests(unittest.TestCase):
                 files.append(dict(name=name, kind=kind, bytes=len(data),
                                   sha256=list(hashlib.sha256(data).digest())))
             plan = dict(operation=key, accepted_request=list(json.dumps(intent).encode()),
-                        checkpoint='B', source=dict(node=node, capture=2, writer='B',
-                        target={'kind': 'root'}, **execution), template=approved['template'],
+                        checkpoint='B', source=dict(execution, node=node, capture=2, writer='B', target=material_target), template=approved['template'],
                         tool=approved['tool'], scope=approved['scope'],
                         template_revision='training-b', logical_parent=None, physical_parents=[], files=files)
             raw = json.dumps(plan).encode()
@@ -234,6 +332,11 @@ class GateATests(unittest.TestCase):
             with patch.object(gate, 'checked_file', side_effect=[dict(observations[0], inode=0)]):
                 with self.assertRaisesRegex(ValueError, 'original sealed manifest'):
                     gate.adoption(conn, root, key, request, checkpoint, approved)
+            wrong_plan = dict(plan, source=dict(plan['source'], target={'kind': 'branch', 'sandbox': 'branch-other'}))
+            wrong_raw = json.dumps(wrong_plan).encode()
+            conn.execute('UPDATE host_checkpoint_material SET plan=?,digest=?', (wrong_raw, hashlib.sha256(wrong_raw).digest()))
+            with self.assertRaisesRegex(ValueError, 'original Save and source'):
+                gate.adoption(conn, root, key, request, checkpoint, approved)
             conn.execute('UPDATE host_checkpoint_material SET phase=1')
             with self.assertRaisesRegex(ValueError, 'durably adopted'):
                 gate.adoption(conn, root, key, request, checkpoint, approved)
