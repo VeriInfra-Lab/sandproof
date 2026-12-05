@@ -166,6 +166,27 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
   "$SANDPROOF_URL/sandproof/lifecycle/operations/1/4"
 ```
 
+在已配置检查点的隔离部署中，可用以下请求向同一原账本提交 Restore 或历史 Fork。
+示例中的会话、运行代、版本、已发布的 B 和未使用的窗口序号须换为当前 owner 实际值。
+两条写入是独立的用法示例，在选择操作时按该目标和宿主当时的预算执行。
+
+```sh
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" -H 'content-type: application/json' \
+  --data '{"protocol_version":1,"window":1,"sequence":2,"action":{"kind":"restore","expected":{"execution":{"target":{"kind":"original","session":"session-1"},"session":"session-1","incarnation":2,"generation":3},"version":7},"checkpoint":"checkpoint-B"}}' \
+  "$SANDPROOF_URL/sandproof/lifecycle/checkpoint-operations"
+
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" -H 'content-type: application/json' \
+  --data '{"protocol_version":1,"window":1,"sequence":3,"action":{"kind":"fork","source":{"kind":"checkpoint","checkpoint":"checkpoint-B"},"count":2}}' \
+  "$SANDPROOF_URL/sandproof/lifecycle/checkpoints/checkpoint-B/branch-batches"
+
+# 对 Restore 使用原序号 2，对历史 Fork 使用原序号 3。
+curl -sS -i -H "x-api-key: $SANDPROOF_API_KEY" \
+  "$SANDPROOF_URL/sandproof/lifecycle/operations/1/2"
+```
+
+`202` 表示原键已接受。若提交回包丢失或返回 `500`，使用同一窗口和序号查询，
+并在需要重试时重放相同请求。额度不足返回 `429`，该序号下没有新操作。
+
 正常 `202` 携带原 `operation`；训练适配器查原键，直到读到 `ready` 中的 `saved` 才交出 B。
 `pending` 表示已接受，`reconciling` 表示已确认原操作存在而效果或决定待核对，
 `cleaning_up` 表示尚有原责任；`failed` 只用于确认失败且本操作的必要清理已确认。
@@ -178,6 +199,9 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
 覆盖其原登记的单个工作区和一致的受管进程，整根部署按上述版本化范围保存。无法控制的
 后台工作、共享可写映射和范围外可写挂载须拒绝。框架选择保存边界；保留期默认值和最大值
 由受保护的部署策略显式配置，无法满足时拒绝。实例到期、操作结果保留期及存档到期分别计时。
+启用 `checkpoint_save` 时，可在其受保护配置中用 `owner_retention` 为已注册租户设置独立保留期限。
+每项填写 `owner`、`default_retention_ms` 和 `max_retention_ms`，最长保留期限不得超过
+部署上界。省略列表或给空列表时使用原部署默认值。追加冷恢复载体时，原租户保留策略须完全匹配。 现役部署如需更改原策略，须显式迁移。
 父 VM 退出后，B 在保留期内仍可从同宿主的兼容 VM 冷恢复。删除或到期立即拒绝新读者，
 已有读取、后继依赖和写者继续持有引用，归零并确认物理回收后结算存储额度。
 
@@ -191,6 +215,8 @@ curl -H "X-API-Key: $SANDPROOF_API_KEY" \
 恢复与派生的准备回执绑定实际候选及准备指纹，激活必须保留完整原候选集合；派生同时核对承载会话、运行代、版本与每路端口。中心按原键读回选择和待清理责任。完成业务操作后仍持有已接受的材料读取，直至原宿主确认关闭。物理父引用在子材料接受时固定，并保持到子材料精确清理或确认退役。逻辑删除或到期后，中心只对引用归零的原材料持久颁发退役许可。宿主还要独立核对本地读者、写者、后继与被删文件；匹配的宿主退役回执须原样返回许可，且实际释放字节数等于原宿主接管字节数。Redis 以原保存键一起提交回执摘要、宿主字节数和中心上界退额。宿主暂时持有或确认丢失时，沿原保存键重读同一许可并接续。门 B 中心后台经注册 mTLS 发送该许可，宿主在原材料根和本地库中续做。
 历史派生的成功发布同时记下原读者关闭回执。已发布分支的关闭单独撤销路由并排空中继。
 宿主承诺 Released 后，丢失的关闭回复可从原 SQLite 重放。私有代建载体的最后一份分支责任结清后，中心才走原 Destroy。
+
+原目标退出后的保存清退由同一个宿主释放事务确认。标准整根 Save 发出前，宿主在原独占门闩下登记完整派发、原槽及其前代、VMM PID／启动时钟／boot ID、受保护 jail 与独占可写盘身份。正常删除路径核对同一打开盘的链接归零与原 VMM 已退出，再持久确认盘卸除。只有同一原槽完成受保护的物理释放，且原 Save 已有合法本地失败清理记录、没有相反的来宾清理完成或接管，原 Observe 才能从 SQLite 读出 `SaveExitCleanup`。普通 Free、缺见证的旧行和删除中断均保留原 Save 责任。
 
 ### 训练检查点的宿主材料接管（#1180）
 

@@ -47,8 +47,11 @@ impl Release {
     }
 
     fn replay(&self) -> NodeResult<()> {
-        self.worker
-            .release_host_slot_mode(&self.occupied.context, Some(1))
+        let backing = self
+            .worker
+            .release_host_slot_mode(&self.occupied.context, Some(1))?;
+        assert!(backing.is_none());
+        Ok(())
     }
 }
 
@@ -201,7 +204,7 @@ fn exclusive_gate_survives_the_durable_free_write() {
     let runtime = Runtime::for_existing(retired.runtime.clone()).unwrap();
     let id = state.worker.vm_name(state.occupied.context.binding.vm);
     runtime
-        .with_fresh_unload_retirement(
+        .with_slot_retirement(
             &id,
             &retired.manifest,
             || state.worker.store_release_position(&state.releasing),
@@ -222,4 +225,20 @@ fn exclusive_gate_survives_the_durable_free_write() {
         HostSlotPhase::Free
     );
     assert!(slot.helper_gate.try_acquire(Some(slot)).is_ok());
+    let failed = runtime.with_released_slot(&id, &retired.manifest, || {
+        assert_locked();
+        Err::<u32, Box<dyn std::error::Error>>("injected protected record read failure".into())
+    });
+    assert!(failed.is_err());
+    assert_eq!(
+        state.worker.read_host_positions().unwrap()[0].phase,
+        HostSlotPhase::Free
+    );
+    let replay = runtime
+        .with_released_slot(&id, &retired.manifest, || {
+            assert_locked();
+            Ok::<_, Box<dyn std::error::Error>>(17)
+        })
+        .unwrap();
+    assert_eq!(replay, 17);
 }

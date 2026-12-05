@@ -1,7 +1,7 @@
 //! Host capabilities use application errors, never HTTP types.
 use super::{ApplicationError, branching::BranchRelayPort};
 use crate::{
-    CreateOptions, HostEvidence, HostSlotContext, WorkerTransportError,
+    CreateOptions, HostEvidence, HostSaveBacking, HostSlotContext, WorkerTransportError,
     template_registry::CandidateVerification, templates::TemplateBinding,
 };
 use sandbox_controller_core as core;
@@ -288,6 +288,28 @@ pub trait WorkRecovery: WorkEvidence {
 
 /// Bind and release exact durable physical positions.
 pub trait HostSlots {
+    /// Called under the original exclusive capture gate, before guest I/O.
+    /// # Errors
+    /// Unknown or unsupported evidence does not grant future settlement.
+    fn register_checkpoint_save_backing(
+        &self,
+        _context: &HostSlotContext,
+    ) -> Result<Option<HostSaveBacking>, ApplicationError> {
+        Ok(None)
+    }
+
+    /// Complete the original release and, if available, return the persisted
+    /// exact backing-removal proof for the same slot.
+    /// # Errors
+    /// An unconfirmed original release remains unknown.
+    fn release_host_slot_with_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<HostSaveBacking>, ApplicationError> {
+        self.release_host_slot(context)?;
+        Ok(None)
+    }
+
     /// Retire the original unloaded running position after SQL material custody.
     /// # Errors
     /// Missing exact source exit, worker drain or protected material refuses.

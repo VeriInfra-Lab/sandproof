@@ -115,6 +115,32 @@ fn legacy_receipt_cannot_publish_an_old_claim_or_admit_a_new_one_as_whole_root()
 }
 
 #[test]
+fn unverified_old_save_cannot_claim_its_initial_dispatch() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, limit, owner, expected) = running(&fixture, &proxy);
+    let (request, legacy, _) = scoped_save(&expected, 1, LEGACY, "old-unclaimed");
+    let accepted = authority
+        .accept_checkpoint_operation(&owner, &request, legacy, NOW)
+        .unwrap();
+    drop(authority);
+
+    let authority = attach_with_legacy_scope(&fixture, &proxy, limit);
+    assert_eq!(
+        authority
+            .claim_checkpoint_dispatch(&accepted.operation)
+            .unwrap_err(),
+        PortError::Conflict
+    );
+    assert_eq!(
+        authority
+            .checkpoint_reconciliation(&accepted.operation)
+            .unwrap_err(),
+        PortError::NotFound
+    );
+}
+
+#[test]
 fn old_unverified_adoption_is_not_a_whole_root_public_result() {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);

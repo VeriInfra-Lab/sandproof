@@ -4,6 +4,37 @@ use crate::cache::{
     CACHE_PATH, CACHE_REQUEST_BYTES, CACHE_RESPONSE_BYTES, CacheAvailability, CacheRequest,
 };
 impl InternalClient {
+    /// # Errors
+    /// Absence, a mismatched receipt, and unknown authority never confirm a cutoff.
+    pub async fn read_cache_cutoff(&self, item: &CacheAvailability) -> Result<(), TransportError> {
+        if item.node != self.endpoint.node {
+            return Err(TransportError::Rejected);
+        }
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        timeout(self.limits.request_timeout, async {
+            let encoded = serde_json::to_vec(item).map_err(|_| TransportError::Rejected)?;
+            let bytes = self
+                .exchange_bytes(
+                    crate::cache::CACHE_CUTOFF_PATH,
+                    encoded,
+                    CACHE_RESPONSE_BYTES,
+                    CACHE_RESPONSE_BYTES,
+                )
+                .await?;
+            let observed: CacheAvailability =
+                serde_json::from_slice(&bytes).map_err(|_| TransportError::InvalidResponse)?;
+            if observed != *item {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TransportError::Deadline)?
+    }
+
     /// Read-only diagnostic projection, with no retry or work dispatch.
     /// # Errors
     /// Rejects failed authentication, framing, bounds or node correlation.

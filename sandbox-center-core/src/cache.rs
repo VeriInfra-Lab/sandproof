@@ -3,6 +3,32 @@ use crate::{AvailableTemplate, CenterState, DecisionError};
 use sandproof_protocol::internal::NodeIdentity;
 
 impl CenterState {
+    /// Withdraw one exact node-local scheduling fact, leaving other copies intact.
+    ///
+    /// # Errors
+    /// Requires an original exact availability fact and a valid center state.
+    pub fn withdraw_available_template(
+        &self,
+        node: &NodeIdentity,
+        template: &AvailableTemplate,
+    ) -> Result<Self, DecisionError> {
+        let mut next = self.clone();
+        let known = next
+            .nodes
+            .iter_mut()
+            .find(|row| &row.identity == node)
+            .ok_or(DecisionError::NotFound)?;
+        let index = known
+            .templates
+            .iter()
+            .position(|row| row == template)
+            .ok_or(DecisionError::Conflict)?;
+        known.templates.remove(index);
+        next.is_valid()
+            .then_some(next)
+            .ok_or(DecisionError::Invalid)
+    }
+
     /// Register one exact availability fact obtained from the protected host.
     /// The enclosing business envelope must additionally authorize its original
     /// immutable descriptor. No health, capacity, window or VM fact is changed.

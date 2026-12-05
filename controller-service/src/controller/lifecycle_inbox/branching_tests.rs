@@ -1190,7 +1190,7 @@ fn original_save_claim_and_unload_exclude_each_other_before_any_capture_bytes() 
         if capture_first {
             assert!(
                 journal
-                    .admit_checkpoint_capture(&root, &intent, None)
+                    .admit_checkpoint_capture(&root, &intent, None, None)
                     .unwrap()
             );
             drop(journal);
@@ -1205,7 +1205,7 @@ fn original_save_claim_and_unload_exclude_each_other_before_any_capture_bytes() 
                 .record_lifecycle_intent(&unload, &context, &mut NeverCrash)
                 .unwrap();
             assert!(matches!(
-                journal.admit_checkpoint_capture(&root, &intent, None),
+                journal.admit_checkpoint_capture(&root, &intent, None, None),
                 Err(JournalError::Conflict)
             ));
             assert!(!journal.checkpoint_capture_started(&root, &intent).unwrap());

@@ -374,15 +374,46 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .acquire_checkpoint_gate(native.sandbox(), native.vm(), native.generation())?
             .ok_or(ApplicationError::Busy)?;
         let (driver, version) = prepare(&inner.host, &native)?;
+        let backing = if observe {
+            None
+        } else {
+            original_save_backing(&inner, &native, dispatch)?
+        };
         let eligible = observe
             || inner
                 .journal
-                .admit_checkpoint_capture(root, &dispatch.intent, Some(&version))
+                .admit_checkpoint_capture(
+                    root,
+                    &dispatch.intent,
+                    Some(&version),
+                    backing.as_ref().map(|backing| (dispatch, backing)),
+                )
                 .map_err(map_journal)?;
         Ok(eligible.then_some(CheckpointCaptureGate {
             driver,
             _gate: gate,
         }))
+    }
+
+    /// Read the original physical exit decision after committed host release.
+    ///
+    /// # Errors
+    /// Refuses foreign authority, changed dispatch and an inconsistent store.
+    pub fn checkpoint_save_exit(
+        &self,
+        context: &AuthenticatedCenterContext,
+        dispatch: &SaveDispatch,
+        root: &Path,
+    ) -> Result<Option<sandproof_protocol::checkpoint::host::SaveExitCleanup>, ApplicationError>
+    {
+        if !dispatch.valid() || dispatch.parent.validate(context).is_err() {
+            return Err(ApplicationError::Conflict);
+        }
+        self.with_checkpoint_journal(context, &dispatch.intent.node, |journal| {
+            journal
+                .checkpoint_save_exit(root, dispatch)
+                .map_err(map_journal)
+        })
     }
 
     /// Read a material plan reserved for this exact original capture.
@@ -643,7 +674,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)
     }
 
-    /// Record the durable cutoff that authorizes exact local dependency removal.
+    /// Close checkpoint usage of the dependency. This does not establish
+    /// that a template is inactive or that a local replica has been removed.
     ///
     /// # Errors
     /// Refuses unresolved material, active versions and unknown dependencies.
@@ -657,6 +689,40 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(|_| ApplicationError::Busy)?
             .journal
             .claim_checkpoint_material_dependency_retirement(root, dependency)
+            .map_err(map_journal)
+    }
+
+    /// Bind one local replica to its original dependency cutoff.
+    ///
+    /// # Errors
+    /// Refuses pending references, changed identity and unavailable authority.
+    pub fn begin_checkpoint_dependency_release(
+        &self,
+        root: &Path,
+        item: &crate::CheckpointDependencyRelease,
+    ) -> Result<crate::CheckpointDependencyReleaseState, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .begin_checkpoint_dependency_release(root, item)
+            .map_err(map_journal)
+    }
+
+    /// Accept the trusted physical manager's confirmation after directory sync.
+    ///
+    /// # Errors
+    /// Refuses missing, mismatched and unverifiable original bindings.
+    pub fn complete_checkpoint_dependency_release(
+        &self,
+        root: &Path,
+        item: &crate::CheckpointDependencyRelease,
+    ) -> Result<crate::CheckpointDependencyReleaseState, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .complete_checkpoint_dependency_release(root, item)
             .map_err(map_journal)
     }
 }
@@ -682,4 +748,41 @@ pub(super) fn verified_checkpoint_carrier_reader(
         return Ok(None);
     }
     Err(ApplicationError::Conflict)
+}
+
+fn original_save_backing<H: ControllerHost>(
+    inner: &super::Inner<H>,
+    native: &crate::application::HostBranchParent,
+    dispatch: &SaveDispatch,
+) -> Result<Option<crate::HostSaveBacking>, ApplicationError> {
+    use sandproof_protocol::checkpoint::{Action, TargetId, host::WHOLE_ROOT_SCOPE};
+    if dispatch.intent.scope.as_str() != WHOLE_ROOT_SCOPE
+        || !matches!(&dispatch.intent.request.action, Action::Checkpoint { expected, .. }
+            if matches!(expected.execution.target, TargetId::Original { .. }))
+        || inner
+            .journal
+            .bounded_host_config()
+            .map_err(map_journal)?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(slot) = inner
+        .journal
+        .host_slot_context(native.sandbox())
+        .map_err(map_journal)?
+    else {
+        return Ok(None);
+    };
+    if slot.binding.vm != native.vm() || slot.binding.generation != native.generation() {
+        return Err(ApplicationError::Conflict);
+    }
+    let backing = inner.host.register_checkpoint_save_backing(&slot)?;
+    if backing
+        .as_ref()
+        .is_some_and(|backing| backing.slot != slot || !backing.valid())
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(backing)
 }
