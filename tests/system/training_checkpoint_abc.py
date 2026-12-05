@@ -11,7 +11,7 @@ from _gate_a_save_config import ABC_A_RETENTION_MS, ABC_RETAINED_MS, WHOLE_ROOT_
 from _gate_a_saved_b import verify_files, workload_witness
 from _training_checkpoint_routes import path_id
 from lifecycle_unload_runtime import remaining
-from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
+from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario, uint
 from tools.system_acceptance import write_once
 from training_checkpoint_acceptance import require
 from training_checkpoint_gate_b import submit
@@ -130,6 +130,14 @@ def retire_saved(saved, output, deadline, *, expiry_material=None):
     return receipt
 
 
+def refresh_request_window(client):
+    """Read the owner's current window before building a new post-cutoff operation."""
+    current = client.read_json('GET', PREFIX + '/request-window', key=client.owner_key)
+    require(type(current) is dict and set(current) == {'window'}
+            and uint(current['window'], positive=True), 'invalid public request window')
+    client.window = current['window']
+
+
 def cold_fork(runtime, saved, output, deadline):
     client, routes, store, bundle, workload = saved.client, saved.routes, saved.store, saved.bundle, saved.workload
     view, _branches, carrier, reader = open_cold_slice(
@@ -212,14 +220,16 @@ def run_abc(runtime, deadline, report):
     for letter, item in (('b', b), ('c', c)):
         name = f'fork-{letter}'
         report['phase'] = name
+        refresh_request_window(client)
         report[name] = cold_fork(runtime, item, directories[name], deadline)
 
     require(client.call('GET', checkpoint_path(a), key=client.owner_key)[0] == 404
             and not os.path.lexists(a.bundle['adoption']['protected_path']),
             'A reappeared after cold recovery of its independent B and C peers')
     report['phase'] = 'retire-survivors'
-    report['b_retirement'] = retire_saved(b, directories['retire-b'], deadline)
-    report['c_retirement'] = retire_saved(c, directories['retire-c'], deadline)
+    for letter, item in (('b', b), ('c', c)):
+        refresh_request_window(client)
+        report[f'{letter}_retirement'] = retire_saved(item, directories[f'retire-{letter}'], deadline)
     require(not any(Path(runtime.scope_profile['root']).iterdir()), 'A/B/C material root is not empty')
     report['settlement'] = runtime.settlement_evidence(deadline)
     runtime.physical_complete = True
