@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
+from urllib.error import URLError
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tests/system'))
@@ -21,10 +22,11 @@ sys.path.insert(0, str(ROOT / 'tests/system'))
 from _gate_a_save_config import validate_gate_selection
 from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
+from training_checkpoint_acceptance import CASES
 from training_checkpoint_fork_fault import verify_training_pause_refused
 from training_checkpoint_gate_b import (
     Stores, close_branches, observe_hidden_batch, prove_restore_route, verify_prepare_failure,
-    verify_reopened_restore_fence,
+    replay, selection_reply_loss_proof, submit, verify_reopened_restore_fence,
 )
 from training_checkpoint_whole_root import (
     WHOLE_ROOT_SCOPE, check_initial_root, connect_error_facts, install, read_package_assets, restored_b, run_restore_slice,
@@ -32,6 +34,80 @@ from training_checkpoint_whole_root import (
 
 
 class GateBTests(unittest.TestCase):
+    def test_selection_reply_loss_first_send_is_single_and_own_key_is_queried(self):
+        writer = dict(pid=23, start_ticks=44)
+        source = dict(session='sandbox-1', incarnation=1, generation=1)
+        action = dict(kind='restore', expected=dict(execution=source, version=1))
+        request = dict(window=1, sequence=2, action=action)
+        key = dict(window=1, sequence=2)
+        for lost in (False, True):
+            with self.subTest(lost=lost), TemporaryDirectory() as tmp:
+                output = Path(tmp).resolve()
+                root = output/'fault'
+                root.mkdir()
+                routes = Mock()
+                routes.key.return_value = key
+                routes.request.return_value = request
+                routes.wait.return_value = dict(operation=key, outcome=dict(state="ready"))
+                accepted = dict(operation=key)
+                routes.submit.side_effect = [URLError('synthetic reply disconnect'), accepted] if lost else None
+                client = Mock(sequence=1)
+                fault = Mock(root=root, scenario=CASES['selection-reply-loss'])
+                if lost:
+                    result = submit(routes, client, action, output, 'effect',
+                                    fault=fault, reply_loss_writer=writer)
+                    self.assertEqual(result, (routes.request.return_value, routes.wait.return_value))
+                    routes.wait.assert_called_once_with(routes.request.return_value, awaiting_acceptance=True)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'received the original successful reply'):
+                        submit(routes, client, action, output, 'effect',
+                               fault=fault, reply_loss_writer=writer)
+                    routes.wait.assert_not_called()
+                routes.submit.assert_called_once_with(routes.request.return_value)
+                fault.arm.assert_called_once_with(key)
+                for path in (root/'writer-intent.json', output/'effect-writer-intent.json'):
+                    self.assertEqual(json.loads(path.read_text()), dict(key=key, source=source, process=writer))
+                if lost:
+                    client.call.return_value = (409, b'')
+                    replay(routes, client, request, result[1])
+                    self.assertEqual(routes.submit.call_args_list, [call(request), call(request)])
+                    self.assertEqual(client.call.call_args.kwargs['body']['action']['expected']['version'], 2)
+
+    def test_selection_reply_loss_producer_binds_writer_exit_and_unique_candidate(self):
+        key = dict(window=1, sequence=2)
+        writer = dict(pid=23, start_ticks=44)
+        source = dict(session='sandbox-1', incarnation=1, generation=1)
+        point = CASES['selection-reply-loss'].fault
+        raw = dict(key=key, point=point, source=source, reply_dropped=True, candidate_builds=1,
+                   writer_exit=dict(process=writer, gone=True))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            path = root/'producer.json'
+            path.touch(mode=0o600)
+            fault = SimpleNamespace(root=root)
+            for changed in ({}, dict(reply_dropped=False), dict(candidate_builds=2),
+                            dict(source=dict(source, generation=2)),
+                            dict(writer_exit=dict(process=dict(writer, start_ticks=45), gone=True)),
+                            dict(writer_exit=dict(process=writer, gone=False))):
+                data = json.dumps(dict(raw, **changed)).encode()
+                path.write_bytes(data)
+                fingerprint = hashlib.sha256(data).digest()
+                with (self.subTest(changed=changed),
+                      patch('training_checkpoint_gate_b.private_path', side_effect=lambda file: file),
+                      patch('lifecycle_unload_runtime.checked_file',
+                            return_value=dict(bytes=len(data), sha256=list(fingerprint)))):
+                    hit = dict(point=point, raw_sha256=fingerprint.hex())
+                    if changed:
+                        with self.assertRaises(ValueError):
+                            selection_reply_loss_proof(fault, hit, key, source, writer)
+                    else:
+                        proof = selection_reply_loss_proof(fault, hit, key, source, writer)
+                        self.assertEqual(proof['writer_exit'], raw['writer_exit'])
+                        self.assertTrue(proof['reply_dropped'])
+                        with self.assertRaises(ValueError):
+                            selection_reply_loss_proof(fault, dict(hit, raw_sha256='f'*64),
+                                                       key, source, writer)
+
     def test_connect_error_facts_only_preserve_standard_status_and_public_message(self):
         error = RuntimeError('409: Conflict')
         error.status_code = HTTPStatus.CONFLICT

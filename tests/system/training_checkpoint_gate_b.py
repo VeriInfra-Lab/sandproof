@@ -20,7 +20,9 @@ from _training_checkpoint_workload import CheckpointWorkload
 from lifecycle_unload_runtime import checked_file, original_json, original_process, remaining
 from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch, PublicUnloadScenario, failure_details
 from tools.system_acceptance import json_file, private_path, write_once
-from training_checkpoint_acceptance import CASES, SDK_COMMIT, Scenario, check_fault, content, integer, operation_key, require
+from training_checkpoint_acceptance import (
+    CASES, SDK_COMMIT, Scenario, check_fault, content, integer, operation_key, process, require,
+)
 from training_checkpoint_gate_a import adoption
 
 SUPERVISOR = Path('/var/lib/sandproof-ci/supervisor')
@@ -119,11 +121,19 @@ def attach(profile, deadline):
     return client
 
 
-def submit(routes, client, action, output, label, *, detached=False, fault=None, status=202, on_accepted=None):
+def submit(routes, client, action, output, label, *, detached=False, fault=None, status=202,
+           on_accepted=None, reply_loss_writer=None):
     client.sequence += 1
     request = routes.request(client.sequence, action)
     key = routes.key(request)
     write_once(output / (label + '-request.json'), dict(key=key, request=request))
+    if reply_loss_writer is not None:
+        require(fault is not None and not detached and status == 202
+                and fault.scenario == CASES['selection-reply-loss'],
+                'old writer requires the original selection reply fault')
+        intent = dict(key=key, source=action['expected']['execution'], process=reply_loss_writer)
+        write_once(output/'effect-writer-intent.json', intent)
+        write_once(fault.root/'writer-intent.json', intent)
     if fault:
         fault.arm(key)
     submission = dict(key=key, state='accepted', status=202)
@@ -150,6 +160,9 @@ def submit(routes, client, action, output, label, *, detached=False, fault=None,
         write_once(output / (label + '-submission.json'), submission)
         return request, None
     write_once(output / (label + '-submission.json'), submission)
+    if reply_loss_writer is not None:
+        require(submission['state'] == 'reply-unknown',
+                'selection reply-loss case received the original successful reply')
     if on_accepted:
         on_accepted(key)
     view = routes.wait(request, awaiting_acceptance=detached)
@@ -338,7 +351,7 @@ def exercise_branch_restore(profile, client, source, routes, stores, workload, p
                 parent_before=parent_c, parent_after=parent_after)
 
 
-def verify_session_restore(client, workload, stores, output, report, expected, view, key, b):
+def verify_session_restore(client, workload, stores, output, report, expected, view, key, b, *, writer_active=False):
     require(view['outcome']['state'] == 'ready' and view['outcome']['completion']['kind'] == 'restored',
             'restore did not publish the replacement')
     current = view['outcome']['completion']['current']
@@ -353,12 +366,29 @@ def verify_session_restore(client, workload, stores, output, report, expected, v
     restored = client.sdk()
     require(client.data_token != old_token, 'original SDK credential was reused')
     client.assert_previous_tokens_closed()
-    after, first = workload.observe(restored), workload.observe(restored, 1)
-    require(content(after, 12, 'twelve') == content(first, 13, 'twelve') and after['nonce'] == b['nonce'],
+    after = workload.observe(restored)
+    identity = content(after, 12, 'twelve')
+    require(after['nonce'] == b['nonce'] and (not writer_active or after['pid'] == b['pid']),
             'replacement did not restore B RAM/file/FD')
+    first = workload.observe(restored, 1)
+    require(content(first, 13, 'twelve') == identity, 'replacement did not continue the restored process')
     write_once(output/'restored.json', dict(after=after, first=first))
 
     report['old_sdk_http_status'] = 401
+    return restored
+
+
+def selection_reply_loss_proof(fault, hit, key, source, writer):
+    raw = original_json(private_path(fault.root/'producer.json'), 65536,
+                        expected_sha256=hit['raw_sha256'])
+    require(raw['key'] == key and raw['point'] == hit['point'] and raw['source'] == source
+            and raw['reply_dropped'] is True and integer(raw['candidate_builds'], 1, 1),
+            'original committed selection did not lose its reply with one candidate')
+    require(raw['writer_exit'] == dict(process=writer, gone=True)
+            and raw['writer_exit']['gone'] is True,
+            'original SDK writer exit was not observed')
+    return dict(key=key, source=source, fault=hit, candidate_builds=1,
+                writer_exit=raw['writer_exit'], reply_dropped=True)
 
 
 def prove_restore_route(stores, key, request, view, manifest, prepared, source):
@@ -552,13 +582,22 @@ def exercise(profile, case, deadline, output, report, fault_dir):
     cid = saved['checkpoint']
     action = (dict(kind='fork', source=dict(kind='checkpoint', checkpoint=cid), count=count) if fork
               else dict(kind='restore', expected=expected, checkpoint=cid))
+    writer_handle, writer = None, None
+    if case == 'selection-reply-loss':
+        report['phase'] = 'old-writer-start'
+        writer_handle, writer = workload.start_old_writer(source)
+        process(writer)
+        require(writer_handle is not None, 'original SDK writer handle is missing')
+        require(content(workload.observe(source), 20, 'twenty') == content(c, 20, 'twenty'),
+                'original SDK writer changed C before the selection')
     report['phase'] = 'original-effect'
     def observe_partial(key):
         report['partial_unpublished'] = observe_hidden_batch(client, fault, cid, count, key)
 
     request, view = submit(routes, client, action, output, 'effect', detached=case == 'fork-client-cancel',
                            fault=fault, status=429 if denied else 202,
-                           on_accepted=observe_partial if case == 'fork-partial-start' else None)
+                           on_accepted=observe_partial if case == 'fork-partial-start' else None,
+                           reply_loss_writer=writer)
     key = routes.key(request)
     report['effect_key'] = key
     report['redis'] = stores.center(key, request, view)
@@ -566,6 +605,10 @@ def exercise(profile, case, deadline, output, report, fault_dir):
                                       0 if denied else (count if fork else 1))
     if fault:
         report['fault'] = fault.finish(key)
+    if writer_handle is not None:
+        report['selection_reply_loss'] = selection_reply_loss_proof(
+            fault, report['fault'], key, expected['execution'], writer)
+        write_once(output/'effect-selection-reply-loss.json', report['selection_reply_loss'])
 
     report['phase'] = 'original-result'
     if denied or case in ('selection-abort', 'fork-partial-start'):
@@ -599,9 +642,20 @@ def exercise(profile, case, deadline, output, report, fault_dir):
         close_branches(client, workload, branches, output)
         report['branch_settlement'] = stores.finish_branches(key)
     else:
-        verify_session_restore(client, workload, stores, output, report, expected, view, key, b)
+        restored = verify_session_restore(client, workload, stores, output, report, expected, view, key, b,
+                                          writer_active=writer is not None)
+        if writer_handle is not None:
+            require(workload.release_old_writer(restored) == 'twelve',
+                    'old SDK writer contaminated the restored marker')
+            report['selection_reply_loss'].update(restored_marker='twelve', original_sdk_http_status=401)
     if view is not None and not (fork and view['outcome']['state'] == 'ready'):
         replay(routes, client, request, view)
+    if writer_handle is not None:
+        require(stores.center(key, request, view) == report['redis']
+                and stores.read_work(cid, report['material']['manifest_sha256'], key, 1) == report['host'],
+                'same-key replay changed the original selection or host preparation')
+        report['selection_reply_loss']['same_key_replayed'] = True
+        write_once(output/'effect-selection-reply-loss-settled.json', report['selection_reply_loss'])
     require(checkpoint_view(client, cid) == saved, 'original B became unreadable or changed')
     report.update(phase='complete', complete=True)
 
