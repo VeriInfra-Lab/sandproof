@@ -419,9 +419,15 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
         except OSError as error:
             report['first_save_reconciling'] = dict(unavailable=type(error).__name__)
 
+    reply_loss = getattr(runtime, 'save_reply_loss', None)
     report['phase'] = 'save-accept'
     try:
+        if reply_loss is not None:
+            reply_loss.arm(client, request, key)
         report['acceptance'] = routes.submit(request)
+        if reply_loss is not None:
+            report['phase'] = 'save-adopted-reply-loss'
+            reply_loss.lose(routes, request, key)
         report['phase'] = 'redis-visible'
         view = routes.wait(request, first_reconciling=first_reconciling)
         outcome = view['outcome']
@@ -450,13 +456,14 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
     processes = runtime.services.processes
     original_redis = processes.children['redis']
     redis_process = processes.observe()['redis']
-    processes.stop('center')
-    processes.start('center')
-    runtime.services.wait_ready(timeout=min(remaining(deadline), 900), for_admission=False)
+    if reply_loss is None:
+        processes.stop('center')
+        processes.start('center')
+        runtime.services.wait_ready(timeout=min(remaining(deadline), 900), for_admission=False)
     need(processes.children['redis'] is original_redis and original_redis.poll() is None
          and routes.wait(request) == view
          and client.read_json('GET', PREFIX + '/checkpoints/' + path_id(cid), key=client.owner_key) == checkpoint,
-         'original Redis publication was not read back after restarting the center')
+         'original Redis publication was not read back')
     need(processes.observe()['redis'] == redis_process, 'original Redis process identity changed')
     report['redis_original_query'] = dict(redis_pid=original_redis.pid, operation=key, checkpoint=cid)
     redis_observation = dict(pid=original_redis.pid, start_time_ticks=redis_process['start_time_ticks'],
@@ -511,6 +518,10 @@ def retire_parent(runtime, saved, deadline, report):
 
 def exercise(runtime, deadline, report):
     report['phase'] = 'readiness'
+    if getattr(runtime.args, 'gate_a_save_reply_loss', False):
+        from training_checkpoint_save_reply_loss import SaveReplyLoss
+
+        runtime.save_reply_loss = SaveReplyLoss(runtime, deadline)
     runtime.start(deadline)
     if getattr(runtime.args, 'whole_root_abc', None):
         from training_checkpoint_abc import run_abc
@@ -566,7 +577,11 @@ def exercise(runtime, deadline, report):
                                         adopted, c['worker'], output, packages=runtime.whole_root_packages)
         write_once(output / 'branch-restore-result.json', facts)
         report['branch_restore'] = dict(complete=True, evidence='gate-b-branch-restore/branch-restore-result.json')
-    if runtime.args.gate_b_live_restore:
+    reply_loss = getattr(runtime, 'save_reply_loss', None)
+    if reply_loss is not None:
+        report['phase'] = 'save-adopted-reply-readback'
+        report['save_reply_loss'] = reply_loss.finish(saved)
+    if runtime.args.gate_b_live_restore and reply_loss is None:
         from training_checkpoint_gate_b import restore_saved_session
         report['phase'] = 'session-restore'
         report['session_restore'] = dict(complete=False)
@@ -653,6 +668,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--whole-root-fork-fault-directory', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal-sha256')
+    parser.add_argument('--gate-a-save-reply-loss', action='store_true',
+                        help='stop after the original Save and Host mTLS reply-loss verification')
     parser.add_argument('--gate-a-save-cleanup-directory', type=Path)
     parser.add_argument('--gate-a-save-cleanup-exit', action='store_true',
                         help='Destroy the original VM after host-only failed Save cleanup')
@@ -707,6 +724,12 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
               and not any(fault) and not any((args.gate_c, args.gate_b_delete_shared, args.gate_b_branch_restore,
                                              args.gate_b_live_restore, args.gate_b_prepare_failure_directory))),
          'TargetEnded requires a separate approved whole-root Save cleanup deployment')
+    need(not args.gate_a_save_reply_loss or
+         (args.gate_b and args.gate_b_live_restore and all(package_inputs) and matrix_configure is None
+          and not any(fault) and not any((args.gate_c, args.gate_b_branch_restore, args.gate_b_delete_shared,
+                                         args.gate_a_save_cleanup_exit, args.gate_b_prepare_failure_directory,
+                                         args.whole_root_abc))),
+         'Save reply loss requires one ordinary whole-root live deployment')
     admission = nullcontext()
     if all(fault):
         from training_checkpoint_fork_fault_config import admit_fault_media
@@ -720,7 +743,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
          'fixed original SDK is required')
     original_json(private_path(args.fixture), 1024**2, expected_sha256=args.fixture_sha256)
     root = private_path(args.run_root, directory=True)
-    scenario = ('whole-root-save-cleanup-exit' if args.gate_a_save_cleanup_exit else
+    scenario = ('whole-root-save-reply-loss' if args.gate_a_save_reply_loss else
+                'whole-root-save-cleanup-exit' if args.gate_a_save_cleanup_exit else
                 'whole-root-fork-partial-start' if all(fault) else
                 'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
                 'delete-shared' if args.gate_b_delete_shared else
@@ -741,7 +765,12 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     finally:
         try:
             if runtime is not None:
-                runtime.finish(report)
+                try:
+                    runtime.finish(report)
+                finally:
+                    reply_loss = getattr(runtime, 'save_reply_loss', None)
+                    if reply_loss is not None:
+                        reply_loss.close()
         except Exception as error:
             report.update(complete=False, finish_failure=type(error).__name__)
         finally:
