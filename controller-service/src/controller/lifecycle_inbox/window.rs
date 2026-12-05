@@ -202,7 +202,7 @@ mod tests;
 
 impl ControllerJournal {
     /// Project the original authenticated terminal observation and absence of
-    /// Restore preparation in one SQLite snapshot under the management lock.
+    /// Restore preparation in one `SQLite` snapshot under the management lock.
     pub(crate) fn restore_ended_before_prepare(
         &self,
         root: &std::path::Path,

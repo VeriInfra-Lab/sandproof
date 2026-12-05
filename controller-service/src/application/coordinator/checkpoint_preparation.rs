@@ -59,7 +59,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 
     /// Observe the original terminal lifecycle and absence of preparation
-    /// while holding the same authority lock as BeginPrepare.
+    /// while holding the same authority lock as `BeginPrepare`.
     ///
     /// # Errors
     /// Identity or storage errors yield no terminal receipt.
