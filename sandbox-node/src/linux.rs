@@ -231,6 +231,8 @@ struct GuestSecret {
     hot_fanout: Option<HotFanoutTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_target: Option<sandproof_controller_service::capture::RestoreLaunchTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +267,8 @@ enum ObservedResult {
         pid: u32,
         start_ticks: u64,
         boot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_install: Option<Box<sandproof_controller_service::capture::BranchInstallEvidence>>,
     },
     Frozen {
         pid: u32,
@@ -310,6 +314,19 @@ impl ResourceEvidence for HostObservation {
 impl HostEvidence for HostObservation {
     fn validates(&self, command: &core::Command) -> bool {
         decisions::evidence_matches(self, command)
+    }
+
+    fn installed_branches(
+        &self,
+        command: &core::Command,
+    ) -> Option<&sandproof_controller_service::capture::BranchInstallEvidence> {
+        if !decisions::evidence_matches(self, command) {
+            return None;
+        }
+        match &self.result {
+            ObservedResult::Activated { branch_install, .. } => branch_install.as_deref(),
+            _ => None,
+        }
     }
 
     fn capture_manifest_digest(

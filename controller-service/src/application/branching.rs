@@ -8,6 +8,14 @@ pub(crate) use authorization::observation_guard;
 #[cfg(feature = "durable")]
 pub use authorization::{HostBranchAuthorizationError, HostBranchObservation};
 
+#[path = "branch_snapshot.rs"]
+mod branch_snapshot;
+pub use branch_snapshot::{
+    BranchFreezeReceipt, BranchResumeCleanup, BranchResumeCleanupReceipt,
+    BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt, BranchResumeSelection,
+    BranchSnapshot, BranchSnapshotMember,
+};
+
 use sandproof_protocol::{
     ResourceId, SandboxId,
     internal::NodeIdentity,

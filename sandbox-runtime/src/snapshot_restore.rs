@@ -3,14 +3,16 @@
 //! from a path, this physical record, or a paused response.
 use super::{
     OriginalPauseObservation, Runtime, RuntimeConfig, RuntimeError, RuntimeProcessIdentity,
-    SnapshotLayout, copy_private_kernel, read_trusted_record, validate_id, validate_socket_path,
+    SnapshotLayout, boot_plan::BootPlan, copy_private_kernel, read_trusted_record, validate_id,
+    validate_socket_path, verify_workcheckpoint_legacy_kernel,
 };
-use crate::snapshot_store::{FileStamp, SnapshotArtifact, SnapshotBundle};
+use crate::snapshot_store::{FileStamp, SnapshotArtifact, SnapshotBundle, matches_entry};
 use rustix::fs::{self, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
     fs::File,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -41,6 +43,8 @@ pub(super) struct RestoreIntent {
     directory_key: [u8; 32],
     manifest_sha256: [u8; 32],
     work_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected_boot_plan: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     track_dirty_pages: bool,
 }
@@ -58,13 +62,30 @@ struct LoadedRecord {
 pub struct SnapshotRestoreOptions {
     pub timeout: Duration,
     pub track_dirty_pages: bool,
+    /// Protected compatibility digest from the committed Full work. Required
+    /// for the legacy `workcheckpoint` profile and absent for ordinary restore.
+    pub protected_boot_plan: Option<[u8; 32]>,
 }
 
 fn invalid(message: &'static str) -> RuntimeError {
     RuntimeError::IdentityMismatch(message)
 }
 
-fn require_dirty_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
+pub(super) fn require_snapshot_boot_plan(
+    config: &RuntimeConfig,
+    protected: Option<[u8; 32]>,
+) -> Result<(), RuntimeError> {
+    if config.workcheckpoint_legacy_mmio {
+        if protected == Some(BootPlan::for_runtime(config).digest()?) {
+            return Ok(());
+        }
+    } else if protected.is_none() {
+        return Ok(());
+    }
+    Err(invalid("restore requested boot plan differs"))
+}
+
+fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Version {
@@ -73,7 +94,7 @@ fn require_dirty_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
     let version: Version = serde_json::from_slice(response)?;
     if version.firecracker_version != "1.16.1" {
         return Err(invalid(
-            "dirty capture requires the Firecracker 1.16.1 interface",
+            "snapshot requires the Firecracker 1.16.1 interface",
         ));
     }
     Ok(())
@@ -132,7 +153,7 @@ impl RestoreIntent {
         {
             return Err(invalid("restore candidate intent differs"));
         }
-        Ok(())
+        require_snapshot_boot_plan(&runtime.config, self.protected_boot_plan)
     }
 }
 
@@ -147,7 +168,10 @@ impl Runtime {
             Ok(intent) if intent.version != 1 || intent.resource_id != id => {
                 Err(invalid("tracked restore intent differs"))
             }
-            Ok(intent) => Ok(intent.track_dirty_pages.then_some((claim, intent))),
+            Ok(intent) => {
+                require_snapshot_boot_plan(&self.config, intent.protected_boot_plan)?;
+                Ok(intent.track_dirty_pages.then_some((claim, intent)))
+            }
             Err(RuntimeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(None)
             }
@@ -191,15 +215,12 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        if self.config.workcheckpoint_legacy_mmio {
-            return Err(invalid(
-                "workcheckpoint is not eligible for whole-VM snapshot restore",
-            ));
-        }
         let SnapshotRestoreOptions {
             timeout,
             track_dirty_pages,
+            protected_boot_plan,
         } = options;
+        require_snapshot_boot_plan(&self.config, protected_boot_plan)?;
         if timeout < Duration::from_secs(1) || timeout > Duration::from_mins(5) {
             return Err(invalid("restore API timeout"));
         }
@@ -221,6 +242,7 @@ impl Runtime {
             directory_key: *bundle.directory_key(),
             manifest_sha256,
             work_sha256,
+            protected_boot_plan,
             track_dirty_pages,
         };
         let claim = self.claim_resource(id)?;
@@ -236,19 +258,15 @@ impl Runtime {
         let record = self.spawn_jailer(id, &claim)?;
         self.wait_api_socket(id, record.pid)?;
         self.require_launch_jail(id, 0)?;
-        let root = fs::open(
-            self.root_path(id).as_path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(std::io::Error::from)?;
-        copy_private_kernel(
-            &self.config.kernel,
-            &self.root_path(id).join("vmlinux"),
-            self.config.vm_uid,
-            self.config.vm_gid,
-        )?;
+        let root = File::from(
+            fs::open(
+                self.root_path(id).as_path(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        self.stage_restore_kernel(id, &root, protected_boot_plan.is_some())?;
         let backing = self.stage_restore_backing(&root, layout, bundle)?;
         let diff_parent = if track_dirty_pages {
             Some(self.restored_memory_backing(&backing)?)
@@ -264,8 +282,8 @@ impl Runtime {
         )?;
         self.require_launch_jail(id, 0)?;
         bundle.verify_unchanged()?;
-        if track_dirty_pages {
-            require_dirty_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
+        if track_dirty_pages || protected_boot_plan.is_some() {
+            require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
         }
         self.api_with_timeout(
             id,
@@ -279,7 +297,6 @@ impl Runtime {
             return Err(invalid("load did not leave exact candidate paused"));
         }
         if let Some((memory, stamp)) = &diff_parent {
-            use crate::snapshot_store::matches_entry;
             matches_entry(&root, std::ffi::OsStr::new("restore"), &backing)?;
             matches_entry(&backing, std::ffi::OsStr::new("restore-memory.bin"), memory)?;
             if FileStamp::from_metadata(&memory.metadata()?) != *stamp {
@@ -295,6 +312,29 @@ impl Runtime {
         };
         self.write_new_record(&claim.join("restore-loaded.json"), &loaded)?;
         Ok(observed)
+    }
+
+    fn stage_restore_kernel(
+        &self,
+        id: &str,
+        root: &File,
+        protected: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut kernel = copy_private_kernel(
+            &self.config.kernel,
+            &self.root_path(id).join("vmlinux"),
+            self.config.vm_uid,
+            self.config.vm_gid,
+        )?;
+        if protected {
+            let (sha256, bytes) = self
+                .config
+                .workcheckpoint_kernel_identity()
+                .ok_or_else(|| invalid("missing protected restore kernel profile"))?;
+            verify_workcheckpoint_legacy_kernel(&mut kernel, sha256, bytes)?;
+            matches_entry(root, OsStr::new("vmlinux"), &kernel)?;
+        }
+        Ok(())
     }
 
     fn stage_restore_backing(
@@ -359,6 +399,15 @@ impl Runtime {
             OriginalPauseObservation::Running => LoadedSnapshotState::Running,
             OriginalPauseObservation::Exited => LoadedSnapshotState::Exited,
         };
+        if intent.protected_boot_plan.is_some() && state != LoadedSnapshotState::Exited {
+            let source = self.open_original_source(id, &process)?;
+            BootPlan::for_runtime(&self.config).check_full_configuration(
+                &self.api(id, "GET", "/vm/config", None)?,
+                intent.track_dirty_pages,
+            )?;
+            self.verify_restored_workcheckpoint_kernel(&source)?;
+            self.verify_original_source(&source, state == LoadedSnapshotState::Paused)?;
+        }
         Ok(LoadedSnapshotObservation { process, state })
     }
 
@@ -442,6 +491,7 @@ pub(super) fn write_tracked_restore_fixture(
         directory_key: [42; 32],
         manifest_sha256: [43; 32],
         work_sha256: [44; 32],
+        protected_boot_plan: None,
         track_dirty_pages: true,
     };
     runtime
@@ -525,9 +575,9 @@ mod tests {
     }
     #[test]
     fn experimental_dirty_capture_is_bound_to_the_reviewed_firecracker_release() {
-        assert!(require_dirty_snapshot_version(br#"{"firecracker_version":"1.16.1"}"#).is_ok());
-        assert!(require_dirty_snapshot_version(br#"{"firecracker_version":"1.16.2"}"#).is_err());
-        assert!(require_dirty_snapshot_version(br#"{"version":"1.16.1"}"#).is_err());
+        assert!(require_snapshot_version(br#"{"firecracker_version":"1.16.1"}"#).is_ok());
+        assert!(require_snapshot_version(br#"{"firecracker_version":"1.16.2"}"#).is_err());
+        assert!(require_snapshot_version(br#"{"version":"1.16.1"}"#).is_err());
     }
 
     #[test]

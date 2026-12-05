@@ -648,6 +648,20 @@ impl RegistryMetadata {
         Ok(next)
     }
 }
+impl RegistryMetadata {
+    fn has_conflicting_branch_close_keys(&self, center: &CenterState) -> bool {
+        self.branch_batches.as_ref().is_some_and(|batches| {
+            batches.close_keys().any(|key| {
+                &key.deployment != center.deployment()
+                    || center.has_lifecycle_key(&key)
+                    || self
+                        .checkpoints
+                        .as_ref()
+                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
+            })
+        })
+    }
+}
 impl BusinessMetadata for RegistryMetadata {
     fn with_center(&self, center: &CenterState) -> Self {
         let mut next = self.clone();
@@ -696,6 +710,13 @@ impl BusinessMetadata for RegistryMetadata {
         {
             return false;
         }
+        if self
+            .branch_batches
+            .as_ref()
+            .is_some_and(|batches| !batches.valid_frozen_for(center))
+        {
+            return false;
+        }
         if self.checkpoints.as_ref().is_some_and(|ledger| {
             !ledger.valid_for(center)
                 || self.branch_batches.as_ref().is_some_and(|batches| {
@@ -707,16 +728,7 @@ impl BusinessMetadata for RegistryMetadata {
         }) {
             return false;
         }
-        if self.branch_batches.as_ref().is_some_and(|batches| {
-            batches.close_keys().any(|key| {
-                &key.deployment != center.deployment()
-                    || center.has_lifecycle_key(&key)
-                    || self
-                        .checkpoints
-                        .as_ref()
-                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
-            })
-        }) {
+        if self.has_conflicting_branch_close_keys(center) {
             return false;
         }
         if center.nodes().iter().any(|node| {
