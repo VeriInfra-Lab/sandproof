@@ -364,8 +364,12 @@ class ReusableCandidateScope(unittest.TestCase):
                 self.assertEqual(effects.candidate_state(plan, receipt), "T")
                 group(scope / "worker")
                 group(scope / "sdk")
-                self.assertEqual(effects.candidate_state(plan, receipt), "T")
+                self.assertIsNone(effects.candidate_state(plan, receipt))
                 (scope / "cgroup.procs").write_text("70\n")
+                (scope / "worker/cgroup.procs").write_text("72\n")
+                (scope / "sdk/cgroup.procs").write_text("71\n")
+                self.assertIsNone(effects.candidate_state(plan, receipt))
+                (scope / "sdk/cgroup.procs").write_text("")
                 (scope / "worker/cgroup.procs").write_text("71\n")
                 self.assertEqual(effects.candidate_state(plan, receipt), "T")
                 with self.assertRaisesRegex(ValueError, "protected leaf"):

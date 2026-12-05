@@ -316,18 +316,19 @@ class BranchListeners:
         worker = _process(receipt["process"])
         if candidate_leaves(candidate.scope) or worker.pid not in _pids(candidate.scope):
             raise ValueError("candidate source leaves already exist or worker moved")
-        work = candidate.scope / "worker"
-        work.mkdir()
-        (candidate.scope / "sdk").mkdir()
         fd = os.pidfd_open(worker.pid)
         try:
             poll = select.poll()
             poll.register(fd, select.POLLIN)
             if poll.poll(0) or self.effects.candidate_state(plan, receipt) != "T":
                 raise OSError("candidate worker changed before source isolation")
+            work = candidate.scope / "worker"
+            work.mkdir()
+            (candidate.scope / "sdk").mkdir()
+            if poll.poll(0):
+                raise OSError("candidate worker exited before source isolation")
             _write_control(work / "cgroup.procs", str(worker.pid).encode())
-            if (poll.poll(0) or _pids(work) != {worker.pid}
-                    or self.effects.candidate_state(plan, receipt) != "T"):
+            if poll.poll(0) or self.effects.candidate_state(plan, receipt) != "T":
                 raise OSError("candidate worker source isolation unconfirmed")
         finally:
             os.close(fd)

@@ -130,7 +130,9 @@ class LinuxRestoreEffects:
         if (candidate.workspace != workspace or (whole and receipt.get("workspace") != workspace)
                 or receipt["scope"] != info["cgroup"] or candidate.init != keeper
                 or worker.pid_namespace != keeper.pid_namespace
+                or keeper.pid not in _pids(candidate.scope)
                 or not {keeper.pid, worker.pid} <= pids or not _single_worker(worker)
+                or info.get("leaves") and _pids(candidate.scope / "worker") != {worker.pid}
                 or not matches(keeper, candidate.merged)
                 or not matches(worker, candidate.merged)
                 or pids != candidate_members(candidate.scope)
