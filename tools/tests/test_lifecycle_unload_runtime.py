@@ -930,9 +930,12 @@ class DuplicateUnloadHistoryTests(unittest.TestCase):
             observed=deepcopy(audit)
             observed['sandboxes'][0]['operations'][1]['binding']['key']=observed_key
             with self.subTest(renewal_sequence=sequence):
+                predecessor=dict(renewal,key=observed_key)
                 result=runtime.original_unload_operation(
-                    observed, accepted, saved, sdk_renewal=dict(renewal,key=observed_key))
+                    observed, accepted, saved, sdk_renewal=predecessor)
                 self.assertEqual((result['matching_operations'], result['original_session_operations']), (1, 3))
+                self.assertEqual(result['sdk_renewal'], predecessor)
+                self.assertIsNot(result['sdk_renewal'], predecessor)
         with self.assertRaises(ValueError):
             runtime.original_unload_operation(audit, accepted, saved)
         for change in ('extra', 'duplicate-unload', 'incarnation', 'authored-shortening', 'version', 'owner',

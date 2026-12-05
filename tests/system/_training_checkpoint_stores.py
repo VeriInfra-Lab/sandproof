@@ -90,10 +90,13 @@ class Stores:
                         and hashlib.file_digest(stream, 'sha256').hexdigest() == redis['cli_sha256'],
                         'Redis readback binary differs from the approved original')
 
-    def state(self):
+    def authority(self):
         value, self.last_read = original_redis_read(self.address, self.password, self.key, self.limit,
                                                    min(10, remaining(self.deadline)))
-        return value['metadata']['checkpoints']
+        return value
+
+    def state(self):
+        return self.authority()['metadata']['checkpoints']
 
     def matching(self, key):
         return [row for row in self.state()['records'] if row['plan']['operation'] == key]

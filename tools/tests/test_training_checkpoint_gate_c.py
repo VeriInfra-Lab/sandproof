@@ -92,6 +92,48 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
         self.assertEqual(client.current_acceptance["key"], view["operation"])
         self.assertEqual(client.sequence, 5)
 
+    def test_redis_renew_ack_requires_original_session_and_sdk_window_order(self):
+        key = dict(deployment="deployment", owner="1", window=1, sequence=5)
+        session = "sandbox-1"
+        resume = dict(key=key, session=session)
+        prior = dict(session=session, key=dict(key, window=2, sequence=2), accepted_version=2)
+        sdk = dict(operation=dict(key, window=2), current_version=5)
+
+        def row(operation_key, accepted_version, operation):
+            return dict(running={"end_at_ms": 1_200}, intent=dict(accepted_version=accepted_version,
+                request=dict(binding=dict(key=operation_key, session=session,
+                                          expected=dict(state="version", version=accepted_version - 1)),
+                             operation=operation)))
+
+        original = row(key, 4, dict(kind="resume", target_incarnation=2))
+        renew = row(sdk["operation"], 5, dict(kind="renew", extend_only=True, incarnation=2, end_at_ms=1_000))
+        authority = {"sha256": "a"*64}
+        operations = [original, renew]
+        stores = SimpleNamespace(last_read=authority, authority=lambda: dict(center=dict(sandboxes=[
+            dict(operations=operations)])))
+        ack = gate_c.sdk_resume_ack(stores, resume, 4, sdk)
+        self.assertEqual(ack, dict(resume=original, renew=renew, authority=authority))
+        gate_c.verify_sdk_resume_ack(sdk, resume, 4, prior, ack)
+
+        for invalid in (dict(key, window=2, sequence=2), dict(key, window=2, sequence=0),
+                        dict(key, window=2, owner="2"), dict(key, sequence=6)):
+            with self.subTest(key=invalid), self.assertRaisesRegex(ValueError, "next original renewal"):
+                gate_c.verify_sdk_resume_ack(dict(sdk, operation=invalid), resume, 4, prior, ack)
+        with self.assertRaisesRegex(ValueError, "next original renewal"):
+            gate_c.verify_sdk_resume_ack(dict(sdk, current_version=6), resume, 4, prior, ack)
+        with patch.dict(ack["renew"], {"running": None}), self.assertRaisesRegex(ValueError, "running acknowledgement"):
+            gate_c.verify_sdk_resume_ack(sdk, resume, 4, prior, ack)
+        binding = renew["intent"]["request"]["binding"]
+        with patch.dict(binding, {"session": "sibling"}), self.assertRaisesRegex(ValueError, "original operation key"):
+            gate_c.verify_sdk_resume_ack(sdk, resume, 4, prior, ack)
+        command = renew["intent"]["request"]["operation"]
+        with patch.dict(command, {"incarnation": 1}), self.assertRaisesRegex(ValueError, "resumed execution"):
+            gate_c.verify_sdk_resume_ack(sdk, resume, 4, prior, ack)
+        operations.append(row(dict(key, window=2, sequence=7), 6, dict(kind="renew")))
+        with self.assertRaisesRegex(ValueError, "final running operation"):
+            gate_c.sdk_resume_ack(stores, resume, 4, sdk)
+        gate_c.verify_sdk_resume_ack(dict(operation=key, current_version=4), resume, 4, prior, None)
+
     def test_idle_archive_requires_new_b_and_original_finished_reader(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -14,6 +14,7 @@ from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, verify_histo
 from tools.system_acceptance import digest, json_file, private_path
 from lifecycle_unload_runtime import checked_file
 from training_checkpoint_acceptance import checkpoint_process, content, require
+from training_checkpoint_gate_c import verify_sdk_resume_ack
 
 
 def verify_idle_new_branch(run, recovery, summary):
@@ -117,13 +118,9 @@ def verify(run, stopped, candidate, lease, mode):
             and parent['system']['tree_installed'] is True and parent['system']['sdk_read_write_agreed'] is True
             and content(parent['before'], 20, 'twenty') == content(parent['after'], 21, 'twenty'),
             'missing clean old VMM exit, new 770 generation or parent SDK continuation')
-    sdk = parent['sdk_execution']
-    resume_key, sdk_key = recovery['resume']['key'], sdk['operation']
-    require((sdk['current_version'] == recovery['resumed_version'] and sdk_key == resume_key)
-            or (sdk['current_version'] == recovery['resumed_version'] + 1
-                and sdk_key == dict(resume_key, window=2, sequence=sdk_key['sequence'])
-                and sdk_key['sequence'] > resume_key['sequence']),
-            'parent SDK connection did not preserve the original operation or its exact renewal')
+    prior = recovery['manager_restart']['original_unload_operation']['sdk_renewal']
+    verify_sdk_resume_ack(parent['sdk_execution'], recovery['resume'], recovery['resumed_version'],
+                          prior, parent['sdk_ack'])
     paths = [summary_path, recovery_path, stopped_path]
     if mode == 'idle':
         paths.extend(verify_idle_new_branch(run, recovery, summary))

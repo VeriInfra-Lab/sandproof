@@ -531,7 +531,8 @@ def original_unload_operation(audit, acceptance, unloaded, *, sdk_renewal=None):
             raise ValueError('original SDK renewal differs from the observed pre-Unload execution')
     return dict(session=acceptance['session'],key=acceptance['key'],
         accepted_version=acceptance['accepted_version'],matching_operations=1,
-        original_session_operations=len(operations),capture=matches[0]['operation']['capture'])
+        original_session_operations=len(operations),capture=matches[0]['operation']['capture'],
+        sdk_renewal=copy.deepcopy(sdk_renewal))
 
 
 def assert_same_restore_candidate(running, receipt):

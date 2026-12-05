@@ -6,11 +6,11 @@ from pathlib import Path
 from _gate_c_history_retirement import (
     GATE_C_MODES, HISTORY_MODES, confirm_after_resume, retire_while_unloaded, start_history_case,
 )
-from _training_checkpoint_routes import original_running, path_id
+from _training_checkpoint_routes import original_running, path_id, sdk_renewal_advances
 from lifecycle_unload_runtime import checked_source_records, original_process
 from lifecycle_unload_scenario import PREFIX
 from tools.system_acceptance import write_once
-from training_checkpoint_acceptance import checkpoint_process, content, require
+from training_checkpoint_acceptance import checkpoint_process, content, digest, require
 from training_checkpoint_whole_root import (
     TIMEOUT, WHOLE_ROOT_SDK_DEFAULTS, connect, home_view, prepare_c, run_command,
     sdk_defaults, system_view,
@@ -118,6 +118,50 @@ def connect_resumed_parent(client, old_token, last_sdk_key=None):
     # another lifecycle request uses its version.
     current = original_running(client, after_sdk_connect=True, last_sdk_key=last_sdk_key)
     return parent, dict(operation=current['operation'], current_version=current['current_version'])
+
+
+def verify_sdk_resume_ack(sdk, resume, resume_version, prior, ack):
+    if sdk['operation'] == resume['key']:
+        require(sdk['current_version'] == resume_version and ack is None,
+                'unchanged SDK connection differs from the original Resume')
+        return
+    last_sdk_key = None if prior is None else prior['key']
+    require((prior is None or prior['session'] == resume['session'])
+            and sdk['current_version'] == resume_version + 1
+            and sdk_renewal_advances(resume['key'], sdk['operation'], last_sdk_key)
+            and type(ack) is dict and digest(ack['authority']['sha256']),
+            'SDK successor is not the next original renewal')
+    original, renew = ack['resume'], ack['renew']
+    for row, key, version in ((original, resume['key'], resume_version),
+                              (renew, sdk['operation'], sdk['current_version'])):
+        intent = row['intent']
+        require(intent['request']['binding']['session'] == resume['session']
+                and intent['request']['binding']['key'] == key
+                and intent['accepted_version'] == version and bool(row['running']),
+                'Redis running acknowledgement differs from its original operation key')
+    resumed = original['intent']['request']['operation']
+    renewal = renew['intent']['request']
+    renewed = renewal['operation']
+    require(resumed['kind'] == 'resume' and renewed['kind'] == 'renew'
+            and renewed['extend_only'] is True
+            and renewed['incarnation'] == resumed['target_incarnation']
+            and renewal['binding']['expected'] == dict(state='version', version=resume_version)
+            and renew['running']['end_at_ms'] >= renewed['end_at_ms'],
+            'Redis acknowledgement is not an extension of the resumed execution')
+
+
+def sdk_resume_ack(stores, resume, resume_version, sdk):
+    if sdk['operation'] == resume['key']:
+        return None
+    [operations] = [row['operations'] for row in stores.authority()['center']['sandboxes']
+                    if any(op['intent']['request']['binding']['session'] == resume['session']
+                           for op in row['operations'])]
+    [original] = [row for row in operations if row['intent']['accepted_version'] == resume_version]
+    [renew] = [row for row in operations if row['intent']['accepted_version'] == sdk['current_version']]
+    require(operations[-1] == renew, 'Redis successor is not the final running operation')
+    return dict(authority=stores.last_read,
+                resume=dict(intent=original['intent'], running=original['running']),
+                renew=dict(intent=renew['intent'], running=renew['running']))
 
 
 def resumed_execution(runtime, saved, resume, recovered, deadline):
@@ -266,8 +310,11 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     [management] = probe(runtime, recovered, client.create_acceptance['key'], deadline, initial_boot=False)
     client.assert_resume_replay(client.resume_request, resume, resumed)
 
-    last_sdk_key = None if sdk_renewal is None else sdk_renewal['key']
+    prior_renewal = restart['original_unload_operation']['sdk_renewal']
+    last_sdk_key = None if prior_renewal is None else prior_renewal['key']
     parent, sdk_execution = connect_resumed_parent(client, source._envd_access_token, last_sdk_key)
+    sdk_ack = sdk_resume_ack(stores, resume, resumed['current_version'], sdk_execution)
+    verify_sdk_resume_ack(sdk_execution, resume, resumed['current_version'], prior_renewal, sdk_ack)
     defaults = sdk_defaults(parent)
     parent_home = home_view(parent, home)
     parent_before = workload.observe(parent)
@@ -284,7 +331,7 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
                     resume=resume, resumed_version=resumed['current_version'], running=recovered,
                     parent=dict(management=management, original_source_exited=True, old_credential_closed=True,
                                 before=parent_before, after=parent_after, defaults=defaults,
-                                system=system, home=home, home_path=parent_home, sdk_execution=sdk_execution))
+                                system=system, home=home, home_path=parent_home, sdk_execution=sdk_execution, sdk_ack=sdk_ack))
     if victim is not None:
         evidence['history'] = dict(victim=victim, retired=retired,
                                   resumed=confirm_after_resume(runtime, saved, victim, retired))
