@@ -227,6 +227,7 @@ struct MemoryAuthority {
     unknown_create: Arc<AtomicBool>,
     projection_steps: std::collections::VecDeque<ProjectionStep>,
     projection_reads: u64,
+    renewal_views: std::collections::VecDeque<RenewalCheckpointView>,
     fence_after_stale: bool,
     retirement_step: Option<retired_destroy::RetirementStep>,
 }
@@ -323,6 +324,11 @@ impl AuthorityPort for MemoryAuthority {
             return Err(AuthorityError::RecoveryRequired);
         }
         Ok(self.state.clone())
+    }
+    fn renewal_observation_snapshot(
+        &mut self,
+    ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError> {
+        Ok((self.snapshot()?, self.renewal_views.pop_front()))
     }
     fn public_snapshot(&mut self) -> Result<PublicSnapshot, AuthorityError> {
         self.projection_reads += 1;
@@ -922,6 +928,7 @@ fn fixture() -> Fixture {
                 unknown_create: Arc::clone(&unknown_create),
                 projection_steps: std::collections::VecDeque::new(),
                 projection_reads: 0,
+                renewal_views: std::collections::VecDeque::new(),
                 fence_after_stale: false,
                 retirement_step: None,
             },

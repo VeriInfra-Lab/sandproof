@@ -791,6 +791,25 @@ impl AuthorityPort for SharedBusinessAuthority {
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .snapshot()
     }
+    fn renewal_observation_snapshot(
+        &mut self,
+    ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError> {
+        let envelope = self
+            .0
+            .lock()
+            .map_err(|_| AuthorityError::RecoveryRequired)?
+            .snapshot_envelope()?;
+        let checkpoint =
+            envelope
+                .metadata
+                .checkpoints
+                .as_ref()
+                .map(|ledger| crate::RenewalCheckpointView {
+                    fences: ledger.route_fences(),
+                    routes: ledger.restored_routes(&envelope.center),
+                });
+        Ok((envelope.center, checkpoint))
+    }
     fn public_snapshot(&mut self) -> Result<crate::PublicSnapshot, AuthorityError> {
         let value = self
             .0
