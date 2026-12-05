@@ -115,10 +115,13 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
         self.assertEqual(ack, dict(resume=original, renew=renew, authority=authority))
         gate_c.verify_sdk_resume_ack(sdk, resume, 4, prior, ack)
 
-        for invalid in (dict(key, window=2, sequence=2), dict(key, window=2, sequence=0),
+        for invalid in (dict(key, window=2, sequence=2),
                         dict(key, window=2, owner="2"), dict(key, sequence=6)):
             with self.subTest(key=invalid), self.assertRaisesRegex(ValueError, "next original renewal"):
                 gate_c.verify_sdk_resume_ack(dict(sdk, operation=invalid), resume, 4, prior, ack)
+        with self.assertRaisesRegex(ValueError, "invalid original operation key"):
+            gate_c.verify_sdk_resume_ack(dict(sdk, operation=dict(key, window=2, sequence=0)),
+                                         resume, 4, prior, ack)
         with self.assertRaisesRegex(ValueError, "next original renewal"):
             gate_c.verify_sdk_resume_ack(dict(sdk, current_version=6), resume, 4, prior, ack)
         with patch.dict(ack["renew"], {"running": None}), self.assertRaisesRegex(ValueError, "running acknowledgement"):
