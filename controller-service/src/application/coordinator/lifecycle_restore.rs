@@ -3,6 +3,9 @@
 use super::{
     ApplicationError, ControllerApplication, ControllerHost, NeverCrash, core, map_journal,
 };
+use crate::application::branching::{
+    BranchResumeMemberReceipt, BranchResumePermit, BranchResumeReceipt,
+};
 use crate::capture::{RestoreActivationPermit, RestoreWorkRequest};
 use sandproof_protocol::{WorkAction, internal::NodeIdentity, lifecycle::AcceptedLifecycleIntent};
 
@@ -39,6 +42,28 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
         compute: crate::templates::ComputeLimits,
     ) -> Result<bool, ApplicationError> {
+        self.advance_lifecycle_resume(intent, node, compute, None)
+    }
+
+    /// Advance an authenticated original Resume under the center's exact selection.
+    /// # Errors
+    /// Old pins, altered decisions and unknown physical installation retain the work.
+    pub fn advance_recorded_branch_resume(
+        &self,
+        permit: &BranchResumePermit,
+        node: &NodeIdentity,
+        compute: crate::templates::ComputeLimits,
+    ) -> Result<bool, ApplicationError> {
+        self.advance_lifecycle_resume(&permit.resume, node, compute, Some(permit))
+    }
+
+    fn advance_lifecycle_resume(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        node: &NodeIdentity,
+        compute: crate::templates::ComputeLimits,
+        permit: Option<&BranchResumePermit>,
+    ) -> Result<bool, ApplicationError> {
         let context = {
             let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             inner
@@ -52,22 +77,118 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let sandbox = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let now_ms = self.clock.now_ms()?;
+            let mut revoke = true;
+            if let Some(permit) = permit {
+                let state = inner
+                    .journal
+                    .lifecycle_work_state(intent, &context)
+                    .map_err(map_journal)?;
+                let sandbox = state.local.ok_or(ApplicationError::OutcomeUnknown)?.sandbox;
+                revoke = state.local_operation.is_none();
+                if inner.branch_data_pins.get(&sandbox.0).is_some_and(|pins| {
+                    pins.values()
+                        .any(|pin| !pin.belongs_to(permit.selection.target_incarnation))
+                }) {
+                    return Err(ApplicationError::Busy);
+                }
+            }
             let state = inner
                 .journal
-                .admit_lifecycle_resume(
+                .admit_lifecycle_resume_with_branches(
                     intent,
                     &context,
                     now_ms,
-                    self.config.limits,
-                    compute,
+                    (self.config.limits, compute),
+                    permit,
                     &mut NeverCrash,
                 )
                 .map_err(map_journal)?;
             let local = state.local.ok_or(ApplicationError::OutcomeUnknown)?;
-            inner.revoke_data(local.sandbox);
+            if revoke {
+                inner.revoke_data(local.sandbox);
+            }
             local.sandbox
         };
         self.advance_current_workflow(sandbox)
+    }
+
+    /// Read back the exact committed per-member installation and original
+    /// live Resume observation for the authenticated center.
+    /// # Errors
+    /// Unknown physical work, stale intent or changed permit produces no receipt.
+    pub fn observe_branch_resume_receipt(
+        &self,
+        permit: &BranchResumePermit,
+        context: &sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<Option<BranchResumeReceipt>, crate::JournalError> {
+        use sandproof_protocol::lifecycle::CurrentResumeReadiness;
+        let mut observation = self.observe_lifecycle_resume(&permit.resume, context)?;
+        if observation.current_request != permit.resume {
+            return Ok(None);
+        }
+        let CurrentResumeReadiness::Observed { facts } = &mut observation.readiness else {
+            return Ok(None);
+        };
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| crate::JournalError::ControllerBusy)?;
+        let Some((installed, observed_at_ms, revoked)) = inner
+            .journal
+            .lifecycle_branch_install_result(permit, context, facts.observed_at_ms)?
+        else {
+            return Ok(None);
+        };
+        facts.observed_at_ms = observed_at_ms;
+        drop(inner);
+        let resume = &permit.resume;
+        let binding = &resume.request.binding;
+        let parent = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
+            protocol_version: binding.protocol_version,
+            center: resume.center.clone(),
+            node: binding.node.clone(),
+            session: binding.session.clone(),
+            operation: binding.key.clone(),
+            accepted_version: resume.accepted_version,
+            incarnation: permit.selection.target_incarnation,
+        };
+        for member in permit
+            .selection
+            .retained
+            .iter()
+            .filter(|member| !revoked.contains(member))
+        {
+            let mut selector = member.selector.clone();
+            selector.batch.incarnation = parent.incarnation;
+            let identity = crate::application::branching::BranchAccessIdentity {
+                parent: parent.clone(),
+                selector,
+            };
+            self.observe_host_branch_data_ready(&identity, context, &member.target)
+                .map_err(|_| crate::JournalError::UnresolvedAction)?;
+        }
+        let receipts = |members: &[crate::application::branching::BranchSnapshotMember],
+                        outcomes: Vec<_>|
+         -> Vec<BranchResumeMemberReceipt> {
+            members
+                .iter()
+                .cloned()
+                .zip(outcomes)
+                .map(|(member, durable_outcome)| BranchResumeMemberReceipt {
+                    member,
+                    durable_outcome,
+                })
+                .collect()
+        };
+        Ok(Some(BranchResumeReceipt {
+            permit: permit.clone(),
+            observation,
+            retained_receipts: receipts(&permit.selection.retained, installed.retained)
+                .into_iter()
+                .filter(|entry| !revoked.contains(&entry.member))
+                .collect(),
+            discard_receipts: receipts(&permit.selection.discard, installed.discard),
+        }))
     }
 
     pub(super) fn restore_execution_context(

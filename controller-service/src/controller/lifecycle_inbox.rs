@@ -126,6 +126,41 @@ pub(super) fn require_checkpoint_work_compatible(
     Ok(())
 }
 
+fn save_frozen_branch_roster(
+    tx: &WorldTransaction<'_>,
+    intent: &AcceptedLifecycleIntent,
+    roster: &crate::application::branching::BranchSnapshot,
+) -> Result<(), JournalError> {
+    let mut inbox = codec::load(tx)?.ok_or(JournalError::UnsupportedStore)?;
+    let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+    let state = inbox.state(s, e);
+    let local = state
+        .local
+        .filter(|_| state.current && !state.terminal)
+        .ok_or(JournalError::Conflict)?;
+    let world = tx.world();
+    let row = world
+        .sandbox_record(local.sandbox)
+        .filter(|row| {
+            !row.terminal
+                && row.owner == local.owner
+                && row.phase == sandbox_controller_core::Phase::Running
+        })
+        .ok_or(JournalError::Conflict)?;
+    let observed = super::branching::observe_branch_snapshot(
+        tx,
+        intent,
+        local.sandbox,
+        row.current_vm.ok_or(JournalError::Conflict)?,
+        row.generation,
+    )?;
+    if &observed != roster {
+        return Err(JournalError::Conflict);
+    }
+    inbox.sessions[s].entries[e].branch_snapshot = Some(Box::new(observed));
+    codec::save(tx, &inbox)
+}
+
 fn authenticated(
     inbox: &Inbox,
     intent: &AcceptedLifecycleIntent,
@@ -298,11 +333,36 @@ impl ControllerJournal {
         context: &AuthenticatedCenterContext,
         crashes: &mut impl CrashInjector,
     ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_roster(intent, context, None, crashes)
+    }
+
+    pub(crate) fn record_lifecycle_with_roster(
+        &mut self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<LifecycleWorkState, JournalError> {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        if let Some(roster) = roster {
+            let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+            authenticated(&inbox, intent, context)?;
+            if roster.unload() != intent
+                || !matches!(intent.request.operation, LifecycleOperation::Unload { .. })
+            {
+                return Err(JournalError::Conflict);
+            }
+            if let Some((s, e)) = inbox.find(intent)?
+                && inbox.sessions[s].entries[e].branch_snapshot.as_deref() != Some(roster)
+            {
+                return Err(JournalError::Conflict);
+            }
+        }
         let transaction = recording::StandardRecord {
             tx,
             namespace: &self.namespace,
             codec: recording::StandardRecordCodec,
+            roster,
         };
         recording::record_transaction_using::<
             native_retirement::StandardRetirementEncoding,
@@ -313,6 +373,88 @@ impl ControllerJournal {
             _,
             _,
         >(transaction, intent, context, crashes)
+    }
+
+    pub(crate) fn recorded_branch_roster(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<crate::application::branching::BranchSnapshot>, JournalError> {
+        self.world()?;
+        let inbox = codec::load(&self.journal.connection)?.ok_or(JournalError::UnsupportedStore)?;
+        authenticated(&inbox, intent, context)?;
+        let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+        self.committed_world
+            .check_identity(&self.journal.connection)?;
+        Ok(inbox.sessions[s].entries[e]
+            .branch_snapshot
+            .as_deref()
+            .cloned())
+    }
+
+    /// Observe branch identities for the exact current accepted Unload, under
+    /// the same original `SQLite` read snapshot. The caller still must bind the
+    /// result to its capture work and cross-check the center and drained routes.
+    /// # Errors
+    /// Missing, stale or changed authority and unfinished branch work refuse.
+    pub fn observe_lifecycle_branch_snapshot(
+        &self,
+        unload: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        now_ms: i64,
+    ) -> Result<crate::application::branching::BranchSnapshot, JournalError> {
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        authenticated(&inbox, unload, context)?;
+        if self
+            .active_host_epoch
+            .as_ref()
+            .is_none_or(|epoch| epoch.node != unload.request.binding.node)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let (session, entry) = inbox.find(unload)?.ok_or(JournalError::Conflict)?;
+        if inbox.sessions[session].entries[entry]
+            .unload_resolution
+            .as_ref()
+            .and_then(unload_resolution::UnloadResolution::result)
+            .is_some()
+        {
+            return Err(JournalError::Conflict);
+        }
+        let state = inbox.state(session, entry);
+        let local = state
+            .local
+            .filter(|_| state.current && !state.terminal)
+            .ok_or(JournalError::Conflict)?;
+        let row = world
+            .sandbox_record(local.sandbox)
+            .filter(|row| {
+                !row.terminal
+                    && row.owner == local.owner
+                    && matches!(row.phase, core::Phase::Running | core::Phase::Pausing)
+            })
+            .ok_or(JournalError::Conflict)?;
+        let lifetime =
+            super::admission::read_lifetime(&tx, &self.namespace, local.sandbox, local.owner)
+                .map_err(|_| JournalError::CorruptStore)?
+                .ok_or(JournalError::Conflict)?;
+        if now_ms < 0 || now_ms >= lifetime.deadline_ms {
+            return Err(JournalError::Conflict);
+        }
+        let vm = row.current_vm.ok_or(JournalError::Conflict)?;
+        let frozen = super::branching::observe_branch_snapshot(
+            &tx,
+            unload,
+            local.sandbox,
+            vm,
+            row.generation,
+        )?;
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(frozen)
     }
 
     /// Exact original canonical request and current order. Returned local IDs

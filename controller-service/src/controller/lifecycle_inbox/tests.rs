@@ -156,6 +156,7 @@ fn record_codec_keeps_full_inputs_state_and_first_error_on_the_original_connecti
             tx,
             namespace: NS,
             codec,
+            roster: None,
         };
         let result = recording::record_using::<
             native_retirement::StandardRetirementEncoding,
@@ -446,12 +447,14 @@ fn initial_workspace_deadline_is_bound_to_the_original_accepted_create() {
     drop(journal);
     let journal = open(&path);
     let original = journal
-        .initial_workspace_target(sandbox_controller_core::OperationKey {
+        .lifecycle_launch_target(sandbox_controller_core::OperationKey {
             sandbox: local.sandbox,
             operation: local.operation,
         })
-        .unwrap()
         .unwrap();
+    let crate::application::LifecycleLaunchTarget::Create(original) = original else {
+        panic!("original Create must keep its workspace");
+    };
     assert_eq!(original.create, request.request.binding.key);
     assert_eq!(original.session, request.request.binding.session);
     assert_eq!(
