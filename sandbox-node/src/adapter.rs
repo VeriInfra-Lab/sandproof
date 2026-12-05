@@ -6,8 +6,8 @@ use sandbox_controller_core as core;
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use sandproof_controller_service::application::fault::{FaultContext, FaultStage};
 use sandproof_controller_service::application::{
-    ApplicationError, DataRelay, HostCapacity, HostSlots, LaunchConfiguration, TemplateArtifacts,
-    WorkEvidence, WorkExecution, WorkRecovery,
+    ApplicationError, DataRelay, HostBranchParentIdentity, HostCapacity, HostSlots,
+    LaunchConfiguration, TemplateArtifacts, WorkEvidence, WorkExecution, WorkRecovery,
 };
 use sandproof_controller_service::{
     CreateOptions, HostSlotContext, WorkerTransportError, template_registry::CandidateVerification,
@@ -73,7 +73,7 @@ impl NodeHost {
     /// Unavailable provenance or the original host limits refuse preparation.
     pub fn prepare_checkpoint_save_control(
         &self,
-        parent: &sandproof_controller_service::application::HostBranchParent,
+        parent: &impl HostBranchParentIdentity,
         checkpoint: &ResourceId,
         descriptor: [u8; 32],
     ) -> Result<Option<crate::NativeBranchControl>, ApplicationError> {
@@ -91,7 +91,7 @@ impl NodeHost {
     /// An unavailable or mismatched original carrier refuses all branch preparation.
     pub fn prepare_historical_branch_control(
         &self,
-        parent: &sandproof_controller_service::application::HostBranchParent,
+        parent: &impl HostBranchParentIdentity,
         checkpoint: &ResourceId,
         scope: &ResourceId,
         count: usize,
@@ -120,7 +120,7 @@ impl NodeHost {
     /// Refuses an absent, replaced or otherwise unverifiable source process.
     pub fn checkpoint_candidate_control(
         &self,
-        carrier: &sandproof_controller_service::application::HostBranchParent,
+        carrier: &impl HostBranchParentIdentity,
         source: &sandproof_controller_service::capture::SourceProcessIdentity,
     ) -> Result<crate::NativeBranchControl, ApplicationError> {
         self.worker.checkpoint_candidate_control(
