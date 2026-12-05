@@ -10,8 +10,8 @@ use sandbox_runtime::{LoadedSnapshotObservation, LoadedSnapshotState};
 mod restore_listener;
 use restore_listener::ListenerBinding;
 use sandproof_controller_service::capture::{
-    RestoreActivationPermit, RestoreCandidateExitObservation, RestoreWorkRequest,
-    SourceProcessIdentity,
+    BranchInstallEvidence, RestoreActivationPermit, RestoreCandidateExitObservation,
+    RestoreWorkRequest, SourceProcessIdentity,
 };
 
 // Called only after checking the original private activation permission. It
@@ -55,6 +55,26 @@ fn confirm_restore_authorization(
         return Err("restore candidate or credential changed while checking guest services".into());
     }
     Ok(running)
+}
+
+// A published parent's observation is never a branch installation receipt.
+fn finish_restore_activation_observation(
+    observe_parent_only: bool,
+    parent: impl FnOnce() -> NodeResult<LoadedSnapshotObservation>,
+    branches: impl FnOnce(&LoadedSnapshotObservation) -> NodeResult<Option<BranchInstallEvidence>>,
+) -> NodeResult<ObservedResult> {
+    let observed = parent()?;
+    let branch_install = if observe_parent_only {
+        None
+    } else {
+        branches(&observed)?.map(Box::new)
+    };
+    Ok(ObservedResult::Activated {
+        pid: observed.process.pid,
+        start_ticks: observed.process.start_time_ticks,
+        boot_id: observed.process.boot_id,
+        branch_install,
+    })
 }
 
 // The original core queues ApplyFilePolicy AFTER ActivateVm. Observe only that
@@ -706,70 +726,72 @@ impl LinuxWorker {
                 || Ok(self.secret(context.sandbox, context.generation)? == secret),
             )
         };
-        let after = if observe_only {
-            confirm()?
-        } else {
-            let permit =
-                activation.ok_or("restore activation lacks durable MayHaveExecuted permit")?;
-            if permit.action() != context.action || permit.work_binding() != &context.work_digest {
-                return Err("restore activation permit differs from original action/work".into());
+        let read_parent = || {
+            let after = if observe_only {
+                confirm()?
+            } else {
+                let permit =
+                    activation.ok_or("restore activation lacks durable MayHaveExecuted permit")?;
+                if permit.action() != context.action
+                    || permit.work_binding() != &context.work_digest
+                {
+                    return Err("restore activation permit differs from original action/work".into());
+                }
+                finish_permitted_activation(
+                    &before,
+                    || {
+                        context
+                            .runtime
+                            .activate_loaded_snapshot(
+                                &context.name,
+                                context.manifest,
+                                *context.work_digest.as_bytes(),
+                                &before.process,
+                            )
+                            .map_err(Into::into)
+                    },
+                    // RAM already contains the template process. Only rotate
+                    // authorization; never dispatch startup a second time.
+                    || {
+                        self.initialize_guest_authorization(&context.name, &secret)?;
+                        if let Some(listener) = &listener {
+                            bind_restored_listener(context, &before.process, listener)?;
+                        }
+                        Ok(())
+                    },
+                    &confirm,
+                )?
+            };
+            #[cfg(debug_assertions)]
+            if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
+                confirm()?;
             }
-            finish_permitted_activation(
-                &before,
-                || {
-                    context
-                        .runtime
-                        .activate_loaded_snapshot(
-                            &context.name,
-                            context.manifest,
-                            *context.work_digest.as_bytes(),
-                            &before.process,
-                        )
-                        .map_err(Into::into)
-                },
-                // RAM already contains the template process. Only rotate
-                // authorization; never dispatch startup a second time.
-                || {
-                    self.initialize_guest_authorization(&context.name, &secret)?;
-                    if let Some(listener) = &listener {
-                        bind_restored_listener(context, &before.process, listener)?;
-                    }
-                    Ok(())
-                },
-                confirm,
-            )?
+            Ok(after)
         };
-        #[cfg(debug_assertions)]
-        if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
-            confirm()?;
-        }
-        let installed = if let (Some(listener), Some(plan)) = (&listener, branch_install)
-            && !context.work.observe_parent_only()
-        {
-            let evidence = listener.branch_install(
-                plan,
-                true,
-                context.work.branch_revocations(),
-                |request| {
-                    context
-                        .runtime
-                        .query_checkpoint_control(&context.name, &after.process, request)
-                        .map_err(Into::into)
-                },
-            )?;
-            if confirm()? != after {
-                return Err("restore candidate changed during branch proof".into());
-            }
-            Some(Box::new(evidence))
-        } else {
-            None
-        };
-        Ok(ObservedResult::Activated {
-            pid: after.process.pid,
-            start_ticks: after.process.start_time_ticks,
-            boot_id: after.process.boot_id,
-            branch_install: installed,
-        })
+        finish_restore_activation_observation(
+            context.work.observe_parent_only(),
+            read_parent,
+            |after| {
+                let (Some(listener), Some(plan)) = (&listener, branch_install) else {
+                    return Ok(None);
+                };
+                let evidence = listener.branch_install(
+                    plan,
+                    true,
+                    context.work.branch_revocations(),
+                    |request| {
+                        context
+                            .runtime
+                            .query_checkpoint_control(&context.name, &after.process, request)
+                            .map_err(Into::into)
+                    },
+                )?;
+                if confirm()? != *after {
+                    return Err("restore candidate changed during branch proof".into());
+                }
+                Ok(Some(evidence))
+            },
+        )
     }
 
     #[cfg(debug_assertions)]
