@@ -441,7 +441,7 @@ def close_cold_branches(client, workload, view, sandboxes, output):
 
 def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, expected, physical, output,
                       *, whole_root_scope, fault_directory=None, failure_report=None):
-    """Use one real Restore from C, optionally with the existing physical Prepare barrier."""
+    """Restore from C and return the confirmed SDK for a successful Restore."""
     output = private_path(output, directory=True)
     saved = bundle['save']['result']['outcome']['completion']['checkpoint']
     require(whole_root_scope==WHOLE_ROOT_SCOPE
@@ -473,7 +473,10 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
         require(host['completed']==1 and host['evidence']==report['redis']['prepared'],
                 'original Restore lacks matching physical preparation')
 
+    replacement = None
+
     def observe_sdk(host):
+        nonlocal replacement
         verify_prepared(host)
         # Published activation binds the SDK route before the old source and reader settle.
         report['protected_route'] = prove_restore_route(store,key,request,view,manifest,
@@ -528,6 +531,7 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
             'Restore changed original public B')
     verify_files(bundle,Path(bundle['adoption']['protected_path']),original=True)
     write_once(output/'whole-root-restore-result.json', report)
+    return replacement
 
 
 

@@ -16,7 +16,7 @@ from tools.system_acceptance import write_once
 from training_checkpoint_acceptance import require
 from training_checkpoint_gate_b import submit
 from training_checkpoint_whole_root import (
-    TIMEOUT, connect, home_view, open_cold_slice, prepare_c, run_restore_slice,
+    TIMEOUT, home_view, open_cold_slice, prepare_c, run_restore_slice,
     settle_cold_slice, verify_cold_branches,
 )
 
@@ -194,10 +194,9 @@ def run_abc(runtime, deadline, report):
     write_once(directories['restore-b']/'live-before-restore.json', dict(
         workload=live_c, home_content=c.bundle['source']['home_content']))
     home_view(c.source_sdk, c.bundle['source']['home_content'])
-    run_restore_slice(client, c.source_sdk, b.routes, b.store, b.bundle, runtime.whole_root_packages,
-                      b.workload, live_c, c.expected, c.physical, directories['restore-b'],
-                      whole_root_scope=WHOLE_ROOT_SCOPE, failure_report=report)
-    caller = connect(client, client.session)
+    caller = run_restore_slice(client, c.source_sdk, b.routes, b.store, b.bundle, runtime.whole_root_packages,
+                               b.workload, live_c, c.expected, c.physical, directories['restore-b'],
+                               whole_root_scope=WHOLE_ROOT_SCOPE, failure_report=report)
     content = b.bundle['source']['home_content']
     write_once(directories['restore-b']/'restored-home.json', dict(path=home_view(caller, content), content=content))
     report['same_vmm_after_restore'] = runtime.confirm_running(client.session, c.physical, deadline)
