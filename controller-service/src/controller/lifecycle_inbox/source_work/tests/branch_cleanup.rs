@@ -370,6 +370,16 @@ fn parent_observation_after_normal_close_keeps_original_installation_for_branch_
                 &context,
                 &key,
                 10,
+                HostBranchClose::Begin(Some(&member.target.sandbox)),
+            )
+            .unwrap();
+        assert!(route(&journal, &parent, &context, member).is_err());
+        journal
+            .change_host_branch_close(
+                &parent,
+                &context,
+                &key,
+                10,
                 HostBranchClose::ConfirmGone(Some(&member.target.sandbox)),
             )
             .unwrap();
