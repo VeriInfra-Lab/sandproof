@@ -649,6 +649,19 @@ impl RegistryMetadata {
     }
 }
 impl RegistryMetadata {
+    fn has_conflicting_branch_close_keys(&self, center: &CenterState) -> bool {
+        self.branch_batches.as_ref().is_some_and(|batches| {
+            batches.close_keys().any(|key| {
+                &key.deployment != center.deployment()
+                    || center.has_lifecycle_key(&key)
+                    || self
+                        .checkpoints
+                        .as_ref()
+                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
+            })
+        })
+    }
+
     pub(super) fn reconcile_historical_branch_executions(&mut self) {
         if let (Some(batches), Some(checkpoints)) = (&self.branch_batches, &mut self.checkpoints) {
             for batch in batches.batches() {
@@ -719,16 +732,7 @@ impl BusinessMetadata for RegistryMetadata {
         }) {
             return false;
         }
-        if self.branch_batches.as_ref().is_some_and(|batches| {
-            batches.close_keys().any(|key| {
-                &key.deployment != center.deployment()
-                    || center.has_lifecycle_key(&key)
-                    || self
-                        .checkpoints
-                        .as_ref()
-                        .is_none_or(|checkpoints| checkpoints.has_key(&key))
-            })
-        }) {
+        if self.has_conflicting_branch_close_keys(center) {
             return false;
         }
         if center.nodes().iter().any(|node| {
