@@ -9,6 +9,36 @@ use sandproof_protocol::{WorkAction, WorkReceipt};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
+mod branch_parent_seal {
+    pub trait Sealed {}
+
+    #[cfg(feature = "durable")]
+    impl Sealed for super::super::HostBranchParent {}
+}
+
+/// Native execution identity already resolved by the authenticated host journal.
+/// The node only reads this identity and cannot supply another implementation.
+pub trait HostBranchParentIdentity: branch_parent_seal::Sealed {
+    fn sandbox(&self) -> core::SandboxId;
+    fn vm(&self) -> core::VmId;
+    fn generation(&self) -> core::Generation;
+}
+
+#[cfg(feature = "durable")]
+impl HostBranchParentIdentity for super::HostBranchParent {
+    fn sandbox(&self) -> core::SandboxId {
+        self.sandbox()
+    }
+
+    fn vm(&self) -> core::VmId {
+        self.vm()
+    }
+
+    fn generation(&self) -> core::Generation {
+        self.generation()
+    }
+}
+
 /// Original authority for the host's new-generation credential record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LifecycleLaunchTarget {
