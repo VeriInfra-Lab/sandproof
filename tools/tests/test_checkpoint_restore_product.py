@@ -24,6 +24,7 @@ from tools.hot_fanout.checkpoint_restore_routes import (
 )
 from tools.hot_fanout.prepared import _configure_restore
 from tools.hot_fanout.service import _dispatch
+from tools.hot_fanout.workspace_registry import Registration, WorkspaceRegistry, _identity
 
 
 class ScopeBudget:
@@ -326,9 +327,15 @@ class ProductRestore(unittest.TestCase):
             server = Thread(target=endpoint.serve_forever, daemon=True)
             server.start()
             child = Process.read(writer.pid)
-            entry = SimpleNamespace(source=self.witnesses.source, port=endpoint.server_port, sdk=envd, gate=gate)
-            self.registry._entry = lambda _: entry
-            self.registry._sdk_matches = lambda source, sdk: source == entry.source and sdk == entry.sdk
+            work, merged = self.root / "work", self.root / "merged"
+            work.mkdir()
+            merged.mkdir()
+            source = SimpleNamespace(scope=work, merged=merged)
+            entry = Registration(source, envd, gate, endpoint.server_port, self.root / "health",
+                                 tuple(map(_identity, (work, gate, merged))))
+            self.registry.entries = {self.source: entry}
+            self.registry._entry = lambda target: WorkspaceRegistry._entry(self.registry, target)
+            self.registry._sdk_matches = lambda *_: True
 
             def bind(*pids):
                 credentials._path(self.source).unlink(missing_ok=True)
@@ -339,16 +346,18 @@ class ProductRestore(unittest.TestCase):
                 self.assertEqual(bind(envd.pid), "bound")
                 self.assertEqual(bind(envd.pid, child.pid), "bound")
                 self.assertEqual(bind(child.pid), "unknown")
-                entry.sdk = replace(envd, start_ticks=envd.start_ticks + 1)
+                self.registry.entries[self.source] = replace(entry, sdk=replace(envd, start_ticks=envd.start_ticks + 1))
                 self.assertEqual(bind(envd.pid, child.pid), "unknown")
-                entry.sdk = envd
-                foreign = replace(child, pid_namespace=envd.pid_namespace + 1)
-                with patch.object(Process, "read", side_effect=lambda pid: envd if pid == envd.pid else foreign):
-                    self.assertEqual(bind(envd.pid, child.pid), "unknown")
-                entry.sdk = child
+                self.registry.entries[self.source] = replace(entry, sdk=child)
                 # The leaf has a listener, but the PID registered as envd does
                 # not hold its listening fd. Another member cannot prove it.
                 with self.assertRaisesRegex(OSError, "listener ownership"):
+                    bind(envd.pid, child.pid)
+                self.assertFalse(credentials._path(self.source).exists())
+                self.registry.entries[self.source] = entry
+                gate.rename(gate.with_name("old-sdk"))
+                gate.mkdir()
+                with self.assertRaisesRegex(ValueError, "registered workspace scope changed"):
                     bind(envd.pid, child.pid)
                 self.assertFalse(credentials._path(self.source).exists())
             finally:

@@ -4,12 +4,9 @@ from dataclasses import asdict
 import hashlib
 import http.client
 import json
-import os
-from pathlib import Path
 
-from . import whole_root
 from .checkpoint import Plan, Target, VERSION, _runtime
-from .checkpoint_linux import Process, _pids, _workspace_matches
+from .checkpoint_linux import _pids, _workspace_matches
 from .checkpoint_restore import _process
 from .checkpoint_restore_resources import digest, original_pair
 from .control import private_directory, sync_directory
@@ -256,29 +253,6 @@ class RestoreSourceCredentials:
             raise ValueError("restore source credential has no original branch port")
         return _credential(row["token"])
 
-    @staticmethod
-    def _running_session_listener(entry):
-        # A running SDK leaf can contain commands before the host closes
-        # ingress. The registered envd itself must own the listener.
-        sdk = entry.sdk
-        pids = _pids(entry.gate)
-        if sdk.pid not in pids:
-            return False
-        try:
-            members = tuple(Process.read(pid) for pid in pids - {sdk.pid})
-            if any(member.pid_namespace != sdk.pid_namespace for member in members):
-                return False
-            cgroup_ns = Path(f"/proc/{sdk.pid}/ns/cgroup").stat()
-            if any(not os.path.samestat(cgroup_ns, Path(f"/proc/{member.pid}/ns/cgroup").stat())
-                   for member in members):
-                return False
-            return (whole_root.same_mount_namespace(sdk, *members)
-                    and _owns_tcp_listener(entry.gate, entry.port, observe=True, listener_pid=sdk.pid)
-                    and _pids(entry.gate) == pids
-                    and all(process.current() for process in (sdk, *members)))
-        except (FileNotFoundError, ProcessLookupError):
-            return False
-
     def bind(self, request):
         fields = {"operation", "version", "runtime", "target", "access_token"}
         if (request.keys() not in (fields, fields | {"source_port"})
@@ -313,8 +287,12 @@ class RestoreSourceCredentials:
                         or not entry.sdk.current()):
                     return False
                 if whole_sdk and target.kind == "session":
+                    # Commands can still occupy the trusted leaf before the
+                    # host closes ingress. Only envd proves socket ownership.
                     return (self.registry._sdk_matches(entry.source, entry.sdk)
-                            and self._running_session_listener(entry))
+                            and _owns_tcp_listener(entry.gate, entry.port, observe=True,
+                                                   listener_pid=entry.sdk.pid)
+                            and entry.sdk.current())
                 return (_pids(entry.gate) == {entry.sdk.pid}
                         and _owns_tcp_listener(entry.gate, entry.port, observe=True)
                         and (self.registry._sdk_matches(entry.source, entry.sdk) if whole_sdk
