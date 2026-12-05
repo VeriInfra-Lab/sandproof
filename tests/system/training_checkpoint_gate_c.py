@@ -111,12 +111,12 @@ def resume_members(saved, packages, members, revoked):
     return retained, evidence
 
 
-def connect_resumed_parent(client, old_token):
+def connect_resumed_parent(client, old_token, last_sdk_key=None):
     parent = connect(client, client.session)
     require(parent._envd_access_token != old_token, 'resumed parent reused captured authority')
     # Stock session Connect may renew. Read the original successor before
     # another lifecycle request uses its version.
-    current = original_running(client, after_sdk_connect=True)
+    current = original_running(client, after_sdk_connect=True, last_sdk_key=last_sdk_key)
     return parent, dict(operation=current['operation'], current_version=current['current_version'])
 
 
@@ -266,7 +266,8 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     [management] = probe(runtime, recovered, client.create_acceptance['key'], deadline, initial_boot=False)
     client.assert_resume_replay(client.resume_request, resume, resumed)
 
-    parent, sdk_execution = connect_resumed_parent(client, source._envd_access_token)
+    last_sdk_key = None if sdk_renewal is None else sdk_renewal['key']
+    parent, sdk_execution = connect_resumed_parent(client, source._envd_access_token, last_sdk_key)
     defaults = sdk_defaults(parent)
     parent_home = home_view(parent, home)
     parent_before = workload.observe(parent)

@@ -64,13 +64,27 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
         client = PublicUnloadScenario("http://127.0.0.1:1234", "owner", "foreign", "deployment",
                                       time.monotonic() + 10)
         client.session, client.window, client.sequence = "sandbox-1", 1, 5
-        client.current_acceptance = dict(session=client.session, key=client.key(5), accepted_version=4)
+        resumed = dict(session=client.session, key=client.key(5), accepted_version=4)
+        client.current_acceptance = resumed
+        last_sdk_key = dict(client.key(2), window=2)
         parent = SimpleNamespace(_envd_access_token="successor")
         view = dict(session=client.session, operation=dict(client.key(5), window=2),
                     current_version=5, phase="running", unload_outcome=None, create_refusal=None)
+        for key, known in (
+            (last_sdk_key, last_sdk_key),
+            (dict(last_sdk_key, sequence=1), last_sdk_key),
+            (view["operation"], dict(last_sdk_key, owner="foreign")),
+            (view["operation"], dict(last_sdk_key, window=1)),
+        ):
+            with (self.subTest(key=key, known=known),
+                  patch.object(gate_c, "connect", return_value=parent),
+                  patch.object(client, "query", return_value=dict(view, operation=key)),
+                  self.assertRaisesRegex(ValueError, "unexpected original checkpoint lifecycle change")):
+                gate_c.connect_resumed_parent(client, "captured", known)
+            self.assertEqual(client.current_acceptance, resumed)
         with patch.object(gate_c, "connect", return_value=parent) as connect, \
                 patch.object(client, "query", return_value=view) as query:
-            self.assertEqual(gate_c.connect_resumed_parent(client, "captured"),
+            self.assertEqual(gate_c.connect_resumed_parent(client, "captured", last_sdk_key),
                              (parent, dict(operation=view["operation"], current_version=5)))
             connect.assert_called_once_with(client, client.session)
             query.assert_called_once_with()
