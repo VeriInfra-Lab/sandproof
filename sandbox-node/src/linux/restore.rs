@@ -677,6 +677,9 @@ impl LinuxWorker {
             })
             .transpose()?;
         let branch_install = context.work.branch_install();
+        if context.work.observe_parent_only() && !observe_only {
+            return Err("parent observation does not authorize restore activation".into());
+        }
         if branch_install.is_some() && listener.is_none() {
             return Err("branch restore requires the protected target listener".into());
         }
@@ -740,7 +743,9 @@ impl LinuxWorker {
         if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
             confirm()?;
         }
-        let installed = if let (Some(listener), Some(plan)) = (&listener, branch_install) {
+        let installed = if let (Some(listener), Some(plan)) = (&listener, branch_install)
+            && !context.work.observe_parent_only()
+        {
             let evidence = listener.branch_install(
                 plan,
                 true,
