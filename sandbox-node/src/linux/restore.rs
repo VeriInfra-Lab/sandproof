@@ -237,6 +237,7 @@ struct RestoreContext<'a> {
     generation: core::Generation,
     vm: core::VmId,
     manifest: [u8; 32],
+    protected_boot_plan: Option<[u8; 32]>,
     work_digest: sandproof_protocol::lifecycle::ContentDigest,
     action: &'a WorkAction<core::EffectId>,
     work: &'a RestoreWorkRequest,
@@ -256,7 +257,178 @@ impl RestoreContext<'_> {
     }
 }
 
+fn bind_restored_listener(
+    context: &RestoreContext<'_>,
+    process: &sandbox_runtime::RuntimeProcessIdentity,
+    listener: &ListenerBinding,
+) -> NodeResult<()> {
+    let exchange = |request: &[u8]| {
+        context
+            .runtime
+            .bind_checkpoint_control(&context.name, process, request)
+            .map_err(Into::into)
+    };
+    listener.bind(exchange)?;
+    if let Some(plan) = context.work.branch_install() {
+        listener.branch_install(plan, false, &[], exchange)?;
+    }
+    Ok(())
+}
+
 impl LinuxWorker {
+    fn restore_runtime(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        work: &RestoreWorkRequest,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+    ) -> NodeResult<(sandbox_runtime::Runtime, Option<[u8; 32]>)> {
+        let runtime_config = self.runtime_config(sandbox, vm)?;
+        let launch = self.secret(sandbox, generation)?;
+        let protected = self.persistent_unload_parent(&launch)?;
+        if protected != work.branch_install().is_some() {
+            return Err("whole-VM restore requires the original protected installation".into());
+        }
+        if protected
+            && !launch
+                .restore_target
+                .as_ref()
+                .map(|target| target.matches_work(work))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Err("restore credential lacks the original persisted source and target".into());
+        }
+        let check_boot_pin = runtime_config.workcheckpoint_legacy_mmio
+            || self
+                .config
+                .hot_fanout_template
+                .as_ref()
+                .is_some_and(|pin| pin.checkpoint_bootstrap);
+        let runtime = sandbox_runtime::Runtime::for_existing(runtime_config)?;
+        let protected_boot_plan = if check_boot_pin {
+            self.require_checkpoint_snapshot_pin(&launch)?
+                .then(|| self.require_restore_compatibility(provider, work, &runtime, &launch))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok((runtime, protected_boot_plan))
+    }
+
+    fn require_restore_compatibility(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        work: &RestoreWorkRequest,
+        runtime: &sandbox_runtime::Runtime,
+        launch: &super::GuestSecret,
+    ) -> NodeResult<[u8; 32]> {
+        let template = launch
+            .template
+            .as_ref()
+            .ok_or("restore lacks original sealed template")?;
+        self.validate_template(template)?;
+        let source = work.source();
+        let boot = runtime.boot_plan_digest()?;
+        let expected = super::full_capture::expected_compatibility(
+            template,
+            boot,
+            provider.original_tool_digest(
+                &source.node,
+                &source.host_bootstrap,
+                self.host_bootstrap_inputs(),
+            )?,
+            source.host_bootstrap.policy,
+        )?;
+        if work.committed().work().compatibility != expected {
+            return Err("restore full profile differs from protected current runtime".into());
+        }
+        Ok(boot)
+    }
+
+    pub(crate) fn reconfirm_restore_branch_cleanup(
+        &self,
+        provider: &ProtectedHostEpochSource,
+        profile: &ProtectedCaptureProfile,
+        cleanup: &sandproof_controller_service::capture::BranchCleanupWork,
+    ) -> NodeResult<sandproof_controller_service::application::branching::BranchResumeMemberReceipt>
+    {
+        let action = cleanup.action();
+        let work = cleanup.restore();
+        self.validate_action(action)?;
+        let (sandbox, epoch, generation, vm) = scope(action, work, &self.config.namespace, None)?;
+        self.require_fence(sandbox, epoch, false)?;
+        super::capture::require_source_binding(&work.committed().work().pause, work.source())?;
+        profile.require_original_source(work.source())?;
+        provider.observe_original(
+            &work.source().node,
+            &work.source().host_bootstrap,
+            self.host_bootstrap_inputs(),
+        )?;
+        let position = self.physical_slot_for_vm(vm)?;
+        let slot = self.runtime_host_slot(position, vm)?;
+        // A target branch is already fenced in SQL. A shared control gate
+        // keeps sibling streams running while protecting the target process.
+        let _gate = slot.helper_gate.try_acquire_shared(Some(&slot))?;
+        let secret = self.secret(sandbox, generation)?;
+        self.require_hot_fanout_pin(&secret)?
+            .ok_or("missing protected restore branch listener")?;
+        let (runtime, _) = self.restore_runtime(provider, work, sandbox, generation, vm)?;
+        let name = self.vm_name(vm);
+        let digest = work.binding_digest()?;
+        let manifest = *work.committed().manifest_digest().as_bytes();
+        let observe = || runtime.observe_loaded_snapshot(&name, manifest, *digest.as_bytes());
+        let original = observe()?;
+        if original.state != LoadedSnapshotState::Running {
+            return Err("branch cleanup requires the original running target".into());
+        }
+        let plan = work
+            .branch_install()
+            .ok_or("branch cleanup has no original installation")?;
+        let listener = ListenerBinding::for_restore(work, action, &digest)?;
+        let exchange = |request: &[u8]| {
+            runtime
+                .exchange_hot_fanout_control(
+                    &name,
+                    &original.process,
+                    request,
+                    std::time::Duration::from_secs(8),
+                )
+                .map_err(Into::into)
+        };
+        listener.observe(exchange)?;
+        let item = cleanup.item();
+        if !slot
+            .helper_gate
+            .branch_route_drained(&slot, item.member.target.port)?
+        {
+            return Err("revoked branch relay has not drained".into());
+        }
+        let observed = if let Ok(receipt) = listener.reconfirm_branch(plan, item, true, exchange) {
+            receipt
+        } else {
+            let effected = listener.reconfirm_branch(plan, item, false, exchange)?;
+            let observed = listener.reconfirm_branch(plan, item, true, exchange)?;
+            if observed != effected {
+                return Err("branch cleanup evidence changed on readback".into());
+            }
+            observed
+        };
+        listener.observe(exchange)?;
+        if observe()? != original || self.secret(sandbox, generation)? != secret {
+            return Err("branch cleanup target changed during exchange".into());
+        }
+        self.require_fence(sandbox, epoch, false)?;
+        self.validate_action(action)?;
+        provider.observe_original(
+            &work.source().node,
+            &work.source().host_bootstrap,
+            self.host_bootstrap_inputs(),
+        )?;
+        Ok(observed)
+    }
+
     pub(crate) fn observe_restore_exit(
         &self,
         provider: &ProtectedHostEpochSource,
@@ -339,13 +511,16 @@ impl LinuxWorker {
         if !readonly_restore_prepare(action.command.command(), observe_only) {
             self.require_fence(sandbox, epoch, false)?;
         }
+        let (runtime, protected_boot_plan) =
+            self.restore_runtime(provider, work, sandbox, generation, vm)?;
         let context = RestoreContext {
-            runtime: self.runtime(sandbox, vm)?,
+            runtime,
             name: self.vm_name(vm),
             sandbox,
             generation,
             vm,
             manifest: *work.committed().manifest_digest().as_bytes(),
+            protected_boot_plan,
             work_digest: work.binding_digest()?,
             action,
             work,
@@ -398,29 +573,13 @@ impl LinuxWorker {
             )?
         } else {
             let launch = self.secret(context.sandbox, context.generation)?;
-            // Snapshot load can reconnect the device while the restored
-            // guest listener still holds the source generation. Require a
-            // supported generation handoff before admitting this profile.
-            if launch.hot_fanout.is_some() {
-                return Err("whole-VM restore is not enabled for hot fan-out parents".into());
-            }
-            let template = launch
-                .template
-                .ok_or("restore lacks original sealed template")?;
-            self.validate_template(&template)?;
-            let source = context.work.source();
-            let expected = super::full_capture::expected_compatibility(
-                &template,
-                context.runtime.boot_plan_digest()?,
-                context.provider.original_tool_digest(
-                    &source.node,
-                    &source.host_bootstrap,
-                    self.host_bootstrap_inputs(),
-                )?,
-                source.host_bootstrap.policy,
-            )?;
-            if context.work.committed().work().compatibility != expected {
-                return Err("restore full profile differs from protected current runtime".into());
+            if context.protected_boot_plan.is_none() {
+                self.require_restore_compatibility(
+                    context.provider,
+                    context.work,
+                    &context.runtime,
+                    &launch,
+                )?;
             }
             let stored = super::full_capture::observe_committed_capture(
                 context.profile,
@@ -445,6 +604,7 @@ impl LinuxWorker {
                 sandbox_runtime::SnapshotRestoreOptions {
                     timeout: context.profile.api_timeout,
                     track_dirty_pages: self.config.enable_memory_diff,
+                    protected_boot_plan: context.protected_boot_plan,
                 },
             )?
         };
@@ -516,6 +676,10 @@ impl LinuxWorker {
                 ListenerBinding::for_restore(context.work, context.action, &context.work_digest)
             })
             .transpose()?;
+        let branch_install = context.work.branch_install();
+        if branch_install.is_some() && listener.is_none() {
+            return Err("branch restore requires the protected target listener".into());
+        }
         let confirm = || {
             confirm_restore_authorization(
                 &before,
@@ -565,12 +729,7 @@ impl LinuxWorker {
                 || {
                     self.initialize_guest_authorization(&context.name, &secret)?;
                     if let Some(listener) = &listener {
-                        listener.bind(|request| {
-                            context
-                                .runtime
-                                .bind_checkpoint_control(&context.name, &before.process, request)
-                                .map_err(Into::into)
-                        })?;
+                        bind_restored_listener(context, &before.process, listener)?;
                     }
                     Ok(())
                 },
@@ -581,10 +740,30 @@ impl LinuxWorker {
         if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
             confirm()?;
         }
+        let installed = if let (Some(listener), Some(plan)) = (&listener, branch_install) {
+            let evidence = listener.branch_install(
+                plan,
+                true,
+                context.work.branch_revocations(),
+                |request| {
+                    context
+                        .runtime
+                        .query_checkpoint_control(&context.name, &after.process, request)
+                        .map_err(Into::into)
+                },
+            )?;
+            if confirm()? != after {
+                return Err("restore candidate changed during branch proof".into());
+            }
+            Some(Box::new(evidence))
+        } else {
+            None
+        };
         Ok(ObservedResult::Activated {
             pid: after.process.pid,
             start_ticks: after.process.start_time_ticks,
             boot_id: after.process.boot_id,
+            branch_install: installed,
         })
     }
 

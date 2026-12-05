@@ -6,7 +6,7 @@ import time
 from urllib.parse import quote, urlsplit
 
 from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch
-from training_checkpoint_acceptance import require
+from training_checkpoint_acceptance import operation_key, require
 
 
 def path_id(value):
@@ -16,7 +16,19 @@ def path_id(value):
     return quote(value, safe='')
 
 
-def original_running(client, *, after_sdk_connect=False):
+def sdk_renewal_advances(previous, successor, last_sdk_key=None):
+    operation_key(successor)
+    sequence = successor['sequence']
+    if successor != dict(previous, window=2, sequence=sequence):
+        return False
+    if last_sdk_key is not None:
+        operation_key(last_sdk_key)
+        if last_sdk_key != dict(successor, sequence=last_sdk_key['sequence']) or sequence <= last_sdk_key['sequence']:
+            return False
+    return previous['window'] != 2 or sequence > previous['sequence']
+
+
+def original_running(client, *, after_sdk_connect=False, last_sdk_key=None):
     """Refresh the same lifecycle session without allocating an explicit key."""
     previous = client.current_acceptance
     view = client.query()
@@ -25,12 +37,11 @@ def original_running(client, *, after_sdk_connect=False):
     observed = dict(session=view['session'], key=view['operation'], accepted_version=view['current_version'])
     if observed != previous:
         key, old = observed['key'], previous['key']
-        # Only the just-completed stock session Connect may advance the
-        # lifecycle version. SDK keys occupy reserved window 2.
+        # SDK Renew uses the center allocation sequence in reserved window 2.
+        # The explicit operation's sequence only orders requests in its own window.
         require(after_sdk_connect and observed['accepted_version'] == previous['accepted_version'] + 1
-                and key == dict(old, window=2, sequence=key['sequence'])
-                and client.window != 2 and type(key['sequence']) is int
-                and key['sequence'] > old['sequence'], 'unexpected original checkpoint lifecycle change')
+                and client.window != 2 and sdk_renewal_advances(old, key, last_sdk_key),
+                'unexpected original checkpoint lifecycle change')
     client.check_view(view, observed)
     client.current_acceptance = observed
     return view

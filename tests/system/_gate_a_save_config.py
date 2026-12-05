@@ -3,10 +3,25 @@ from pathlib import Path
 import re
 
 from _gate_a_guest_assets import MEMCG_REVISION, MEMCG_SDK_REVISION, WORKLOAD
-from _hot_fanout_config import WHOLE_ROOT_REVISIONS, WHOLE_ROOT_SCOPE, WHOLE_ROOT_TEMPLATE_ID
+from _hot_fanout_config import (WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_REVISIONS,
+                                WHOLE_ROOT_SCOPE, WHOLE_ROOT_TEMPLATE_ID)
 
 
 WORKSPACE_SCOPE = 'training-workspace'
+ABC_COPIES = 3
+ABC_SESSIONS = 3  # One original, two sequential managed cold carriers.
+ABC_OPERATIONS = 12
+ABC_A_RETENTION_MS = 600_000
+ABC_RETAINED_MS = 1_200_000
+
+
+def abc_material_budget(mode, scope, single_save, standard_store, *, gate_b, cold_fork, matrix, fault, other_slice=False):
+    if mode is None:
+        return standard_store
+    value_or_error(mode in ('delete', 'expiry') and scope == WHOLE_ROOT_SCOPE
+                   and gate_b and cold_fork and not (matrix or fault or other_slice),
+                   'A/B/C requires one ordinary protected whole-root Gate B deployment')
+    return ABC_COPIES * single_save
 
 
 POLICY_FIELDS = {'scope', 'storage_bytes', 'limits', 'root', 'tool_sha256',
@@ -20,7 +35,26 @@ def value_or_error(condition, message):
         raise ValueError(message)
 
 
-def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None):
+def validate_delete_shared_selection(enabled, *, gate_b, cold_fork, package_inputs, matrix, fault_inputs):
+    value_or_error(not enabled or (gate_b and cold_fork and all(package_inputs) and matrix is None
+                   and not any(fault_inputs)),
+                   'delete-shared requires the ordinary isolated Gate B whole-root cold configuration')
+
+
+def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None, gate_c=False, branch_restore=False):
+    if branch_restore:
+        value_or_error(gate_b and not (cold_fork or live_restore or gate_c)
+                       and revision != WHOLE_ROOT_GATE_C_REVISION
+                       and (revision is None or revision in WHOLE_ROOT_REVISIONS),
+                       'branch Restore requires a separate Gate B whole-root deployment')
+        return
+    if gate_c:
+        value_or_error(not (gate_b or cold_fork or live_restore)
+                       and revision in (None, WHOLE_ROOT_GATE_C_REVISION),
+                       'Gate C requires its dedicated isolated whole-root donor')
+        return
+    value_or_error(revision != WHOLE_ROOT_GATE_C_REVISION,
+                   'the Gate C donor requires explicit Gate C selection')
     value_or_error(live_restore == (gate_b and not cold_fork),
                    'select exactly one Gate B live Restore or cold Fork slice')
     if gate_b and revision is not None:

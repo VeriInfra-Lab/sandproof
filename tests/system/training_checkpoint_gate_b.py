@@ -20,13 +20,15 @@ from _training_checkpoint_workload import CheckpointWorkload
 from lifecycle_unload_runtime import checked_file, original_json, original_process, remaining
 from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch, PublicUnloadScenario, failure_details
 from tools.system_acceptance import json_file, private_path, write_once
-from training_checkpoint_acceptance import CASES, SDK_COMMIT, Scenario, check_fault, content, integer, operation_key, require
+from training_checkpoint_acceptance import (
+    CASES, SDK_COMMIT, Scenario, check_fault, content, integer, operation_key, process, require,
+)
 from training_checkpoint_gate_a import adoption
 
 SUPERVISOR = Path('/var/lib/sandproof-ci/supervisor')
 PREPARE_FAILURE = Scenario('B', ('b12', 'saved', 'c20', 'fault', 'operation', 'c21'),
                            'restore.prepare.definitive-unavailable', result='failed')
-SCENARIOS = ('session-restore', 'selection-abort', 'selection-reply-loss', 'coexistence-budget',
+SCENARIOS = ('session-restore', 'branch-restore', 'selection-abort', 'selection-reply-loss', 'coexistence-budget',
              'historical-fork-1', 'historical-fork-2', 'historical-fork-4',
              'fork-client-cancel', 'fork-partial-start')
 
@@ -119,11 +121,19 @@ def attach(profile, deadline):
     return client
 
 
-def submit(routes, client, action, output, label, *, detached=False, fault=None, status=202, on_accepted=None):
+def submit(routes, client, action, output, label, *, detached=False, fault=None, status=202,
+           on_accepted=None, reply_loss_writer=None):
     client.sequence += 1
     request = routes.request(client.sequence, action)
     key = routes.key(request)
     write_once(output / (label + '-request.json'), dict(key=key, request=request))
+    if reply_loss_writer is not None:
+        require(fault is not None and not detached and status == 202
+                and fault.scenario == CASES['selection-reply-loss'],
+                'old writer requires the original selection reply fault')
+        intent = dict(key=key, source=action['expected']['execution'], process=reply_loss_writer)
+        write_once(output/'effect-writer-intent.json', intent)
+        write_once(fault.root/'writer-intent.json', intent)
     if fault:
         fault.arm(key)
     submission = dict(key=key, state='accepted', status=202)
@@ -150,6 +160,9 @@ def submit(routes, client, action, output, label, *, detached=False, fault=None,
         write_once(output / (label + '-submission.json'), submission)
         return request, None
     write_once(output / (label + '-submission.json'), submission)
+    if reply_loss_writer is not None:
+        require(submission['state'] == 'reply-unknown',
+                'selection reply-loss case received the original successful reply')
     if on_accepted:
         on_accepted(key)
     view = routes.wait(request, awaiting_acceptance=detached)
@@ -196,35 +209,149 @@ def require_sdk_closed(client, ident):
             'retired or unpublished branch became reachable')
 
 
+def require_unpublished_branches(client, branches):
+    for ident in branches:
+        require_sdk_closed(client, ident)
+        client.confirm_sdk_branch_closed(ident)
+
+
 def observe_hidden_batch(client, fault, checkpoint, count, key):
     during = fault.read('during.json')
     require(during['key'] == key and during['checkpoint'] == checkpoint
             and len(during['branches']) == count and len(set(during['branches'])) == count,
             'partial barrier names another original batch')
-    for ident in during['branches']:
-        require_sdk_closed(client, ident)
+    require_unpublished_branches(client, during['branches'])
     write_once(fault.root/'observed-hidden.json', during)
     return during
 
 
-def close_branches(client, workload, branches, output):
+def require_retired_token(client, workload, token):
     import httpx
 
+    with httpx.Client(base_url=client.base_url, trust_env=False, timeout=min(10, client.remaining())) as http:
+        response = http.get('/files', params={'path': str(workload.root / 'marker')},
+                            headers={'X-Access-Token': token})
+    require(response.status_code == 401, 'retired branch credential retained data access')
+
+
+def close_branches(client, workload, branches, output, *, check_detail=True):
     for ordinal, branch in enumerate(branches):
         ident = branch['execution']['target']['branch']
         sdk = client.sdk_branch(ident)
         require(sdk.kill() is True, 'exact branch SDK revocation was not accepted')
-        require_sdk_closed(client, ident)
-        with httpx.Client(base_url=client.base_url, trust_env=False, timeout=min(10, client.remaining())) as http:
-            response = http.get('/files', params={'path': str(workload.root / 'marker')},
-                                headers={'X-Access-Token': sdk._envd_access_token})
-        require(response.status_code == 401, 'revoked branch credential retained data access')
+        receipt = dict(branch=ident, old_token=401)
+        if check_detail:
+            require_sdk_closed(client, ident)
+            receipt['sdk_hidden'] = 404
+        client.confirm_sdk_branch_closed(ident)
+        receipt['sdk_connect_after_kill'] = 404
+        require_retired_token(client, workload, sdk._envd_access_token)
         for remaining_branch in branches[ordinal + 1:]:
             client.sdk_branch(remaining_branch['execution']['target']['branch'])
-        write_once(output / f'close-{ordinal}.json', dict(branch=ident, sdk_hidden=404, old_token=401))
+        write_once(output / f'close-{ordinal}.json', receipt)
 
 
-def verify_session_restore(client, workload, stores, output, report, expected, view, key, b):
+def save_checkpoint(profile, client, routes, stores, expected, output, label):
+    request, view = submit(routes, client, dict(kind='checkpoint', expected=expected, retention_ms=None),
+                           output, label)
+    key = routes.key(request)
+    outcome = view['outcome']
+    require(outcome['state'] == 'ready' and outcome['completion']['kind'] == 'saved',
+            'Save did not publish a durable checkpoint')
+    saved = outcome['completion']['checkpoint']
+    require(saved['save_method'] == 'physical' and saved['captured'] == expected['execution']
+            and checkpoint_view(client, saved['checkpoint']) == saved, 'Save published a different original source')
+    record = stores.center(key, request, view)
+    material = stores.host(lambda conn: adoption(conn, Path(profile['material_root']), key, request, saved,
+                                                 profile['material_policy']))
+    return saved, record, material
+
+
+def exercise_branch_restore(profile, client, source, routes, stores, workload, parent_b, parent_material,
+                            parent_c, output, *, packages=None):
+    """Save a published branch, mutate it, and restore it beside an unchanged sibling."""
+    cid = parent_b['checkpoint']
+    require(stores.state()['limits']['max_executions_per_owner'] >= 3,
+            'two historical executions and a replacement reservation are required')
+    fork, fork_view = submit(routes, client, dict(kind='fork', source=dict(kind='checkpoint', checkpoint=cid),
+                                                  count=2), output, 'source-fork')
+    fork_key = routes.key(fork)
+    fork_outcome = fork_view['outcome']
+    require(fork_outcome['state'] == 'ready' and fork_outcome['completion']['kind'] == 'forked',
+            'source fork did not publish its two branches')
+    fork_record = stores.center(fork_key, fork, fork_view)
+    fork_work = stores.read_work(cid, parent_material['manifest_sha256'], fork_key, 2)
+    require(fork_work['completed'] == 2 and fork_work['evidence'] == fork_record['prepared'],
+            'source fork differs from its original two host preparations')
+    first, sibling = fork_outcome['completion']['branches']
+    branch_id, sibling_id = (item['execution']['target']['branch'] for item in (first, sibling))
+    require(branch_id != sibling_id and all(row['execution']['target'] == {'kind': 'branch', 'branch': ident}
+                                            for row, ident in ((first, branch_id), (sibling, sibling_id))),
+            'fork returned a different target or the same branch twice')
+    original = client.sdk_branch(branch_id)
+    other = client.sdk_branch(sibling_id)
+    marker = str(workload.root / 'marker')
+    original.files.write(marker, 'branch-twelve', request_timeout=15)
+    other.files.write(marker, 'sibling-twelve', request_timeout=15)
+    before = workload.observe(original)
+    sibling_before = workload.observe(other)
+    content(before, 12, 'branch-twelve')
+    content(sibling_before, 12, 'sibling-twelve')
+
+    saved, save_record, material = save_checkpoint(profile, client, routes, stores, first, output, 'branch-save')
+    require(saved['checkpoint'] != cid, 'branch Save reused the parent checkpoint identity')
+    system = {}
+    if packages is None:
+        branch_c = workload.advance_to_c(original)
+    else:
+        from training_checkpoint_whole_root import prepare_c, system_view
+
+        system['saved'] = system_view(original, packages, tree=False, marker='twelve')
+        advanced = prepare_c(original, packages, workload, {'worker': before})
+        branch_c, system['advanced'] = advanced['worker'], advanced['system']
+    require(content(branch_c, 20, 'twenty') == content(before, 12, 'branch-twelve'),
+            'Save changed the live branch process')
+    request, view = submit(routes, client, dict(kind='restore', expected=first, checkpoint=saved['checkpoint']),
+                           output, 'branch-restore')
+    key = routes.key(request)
+    require(view['outcome']['state'] == 'ready' and view['outcome']['completion']['kind'] == 'restored',
+            'branch Restore did not publish a replacement')
+    current = view['outcome']['completion']['current']
+    old, new = first['execution'], current['execution']
+    require(new['session'] == old['session'] and new['target'] == old['target']
+            and new['generation'] > old['generation'] and current['version'] > first['version'],
+            'Restore changed the branch identity or reused its execution generation')
+    center = stores.center(key, request, view)
+    host = stores.read_work(saved['checkpoint'], material['manifest_sha256'], key, 1)
+    require(host['completed'] == 1 and host['evidence'] == center['prepared'],
+            'branch Restore published a different preparation than the original host')
+    retirement = stores.finish_source(key, old)
+    replacement = client.sdk_branch(branch_id)
+    require(replacement._envd_access_token != original._envd_access_token, 'branch Restore reused the old token')
+    require_retired_token(client, workload, original._envd_access_token)
+    after, step = workload.observe(replacement), workload.observe(replacement, 1)
+    require(content(after, 12, 'branch-twelve') == content(step, 13, 'branch-twelve')
+            and after['nonce'] == before['nonce'], 'branch Restore lost saved memory, file or FD position')
+    sibling_after, parent_after = workload.observe(other, 1), workload.observe(source, 1)
+    require(original_process(profile['source']) and content(sibling_after, 13, 'sibling-twelve') == content(sibling_before, 12, 'sibling-twelve')
+            and content(parent_after, 21, 'twenty') == content(parent_c, 20, 'twenty'),
+            'branch Restore disturbed the original parent or sibling')
+    if packages is not None:
+        system['restored'] = system_view(replacement, packages, tree=False, marker='twelve')
+        system['sibling'] = system_view(other, packages, tree=False, marker='twelve')
+        system['parent'] = system_view(source, packages, tree=True, marker='twenty')
+    replay(routes, client, request, view)
+    close_branches(client, workload, [current, sibling], output, check_detail=False)
+    settlement = stores.finish_branches(fork_key)
+    require(checkpoint_view(client, cid) == parent_b and checkpoint_view(client, saved['checkpoint']) == saved,
+            'closing branches changed a retained checkpoint')
+    return dict(fork=fork_record, save=save_record, material=material, restore=center, host=host,
+                retired=retirement, settlement=settlement, system=system, branch_before=before, branch_c=branch_c,
+                restored=after, first_command=step, sibling_before=sibling_before, sibling_after=sibling_after,
+                parent_before=parent_c, parent_after=parent_after)
+
+
+def verify_session_restore(client, workload, stores, output, report, expected, view, key, b, *, writer_active=False):
     require(view['outcome']['state'] == 'ready' and view['outcome']['completion']['kind'] == 'restored',
             'restore did not publish the replacement')
     current = view['outcome']['completion']['current']
@@ -239,12 +366,29 @@ def verify_session_restore(client, workload, stores, output, report, expected, v
     restored = client.sdk()
     require(client.data_token != old_token, 'original SDK credential was reused')
     client.assert_previous_tokens_closed()
-    after, first = workload.observe(restored), workload.observe(restored, 1)
-    require(content(after, 12, 'twelve') == content(first, 13, 'twelve') and after['nonce'] == b['nonce'],
+    after = workload.observe(restored)
+    identity = content(after, 12, 'twelve')
+    require(after['nonce'] == b['nonce'] and (not writer_active or after['pid'] == b['pid']),
             'replacement did not restore B RAM/file/FD')
+    first = workload.observe(restored, 1)
+    require(content(first, 13, 'twelve') == identity, 'replacement did not continue the restored process')
     write_once(output/'restored.json', dict(after=after, first=first))
 
     report['old_sdk_http_status'] = 401
+    return restored
+
+
+def selection_reply_loss_proof(fault, hit, key, source, writer):
+    raw = original_json(private_path(fault.root/'producer.json'), 65536,
+                        expected_sha256=hit['raw_sha256'])
+    require(raw['key'] == key and raw['point'] == hit['point'] and raw['source'] == source
+            and raw['reply_dropped'] is True and integer(raw['candidate_builds'], 1, 1),
+            'original committed selection did not lose its reply with one candidate')
+    require(raw['writer_exit'] == dict(process=writer, gone=True)
+            and raw['writer_exit']['gone'] is True,
+            'original SDK writer exit was not observed')
+    return dict(key=key, source=source, fault=hit, candidate_builds=1,
+                writer_exit=raw['writer_exit'], reply_dropped=True)
 
 
 def prove_restore_route(stores, key, request, view, manifest, prepared, source):
@@ -435,29 +579,36 @@ def exercise(profile, case, deadline, output, report, fault_dir):
     b = workload.observe(source)
     content(b, 12, 'twelve')
     write_once(output/'source-b.json', b)
-    saved_request, saved_view = submit(routes, client, dict(kind='checkpoint', expected=expected, retention_ms=None),
-                                      output, 'save')
-    saved = saved_view['outcome']['completion']['checkpoint']
-    require(saved_view['outcome']['completion']['kind'] == 'saved'
-            and saved['captured'] == expected['execution'] and saved['save_method'] == 'physical'
-            and checkpoint_view(client, saved['checkpoint']) == saved, 'original B not publicly durable')
-    save_key = routes.key(saved_request)
-    report['save'] = stores.center(save_key, saved_request, saved_view)
-    report['material'] = stores.host(lambda conn: adoption(
-        conn, Path(profile['material_root']), save_key, saved_request, saved, profile['material_policy']))
+    saved, report['save'], report['material'] = save_checkpoint(
+        profile, client, routes, stores, expected, output, 'save')
     c = workload.advance_to_c(source)
     require(content(c, 20, 'twenty') == content(b, 12, 'twelve'), 'original C was replaced before the scenario')
     write_once(output/'source-c.json', c)
+    if case == 'branch-restore':
+        report['phase'] = 'branch-restore'
+        report['branch_restore'] = exercise_branch_restore(profile, client, source, routes, stores, workload,
+                                                           saved, report['material'], c, output)
+        report.update(phase='complete', complete=True)
+        return
     cid = saved['checkpoint']
     action = (dict(kind='fork', source=dict(kind='checkpoint', checkpoint=cid), count=count) if fork
               else dict(kind='restore', expected=expected, checkpoint=cid))
+    writer_handle, writer = None, None
+    if case == 'selection-reply-loss':
+        report['phase'] = 'old-writer-start'
+        writer_handle, writer = workload.start_old_writer(source)
+        process(writer)
+        require(writer_handle is not None, 'original SDK writer handle is missing')
+        require(content(workload.observe(source), 20, 'twenty') == content(c, 20, 'twenty'),
+                'original SDK writer changed C before the selection')
     report['phase'] = 'original-effect'
     def observe_partial(key):
         report['partial_unpublished'] = observe_hidden_batch(client, fault, cid, count, key)
 
     request, view = submit(routes, client, action, output, 'effect', detached=case == 'fork-client-cancel',
                            fault=fault, status=429 if denied else 202,
-                           on_accepted=observe_partial if case == 'fork-partial-start' else None)
+                           on_accepted=observe_partial if case == 'fork-partial-start' else None,
+                           reply_loss_writer=writer)
     key = routes.key(request)
     report['effect_key'] = key
     report['redis'] = stores.center(key, request, view)
@@ -465,6 +616,10 @@ def exercise(profile, case, deadline, output, report, fault_dir):
                                       0 if denied else (count if fork else 1))
     if fault:
         report['fault'] = fault.finish(key)
+    if writer_handle is not None:
+        report['selection_reply_loss'] = selection_reply_loss_proof(
+            fault, report['fault'], key, expected['execution'], writer)
+        write_once(output/'effect-selection-reply-loss.json', report['selection_reply_loss'])
 
     report['phase'] = 'original-result'
     if denied or case in ('selection-abort', 'fork-partial-start'):
@@ -478,8 +633,7 @@ def exercise(profile, case, deadline, output, report, fault_dir):
                     and integer(proof['started'], 1, count - 1)
                     and integer(proof['cleaned'], proof['started'], proof['started']),
                     'original partial launch and exact cleanup were not established')
-            for ident in proof['branches']:
-                require_sdk_closed(client, ident)
+            require_unpublished_branches(client, proof['branches'])
             report['partial'] = proof
         require(original_process(profile['source'])
                 and content(workload.observe(source, 1), 21, 'twenty') == content(c, 20, 'twenty'),
@@ -499,9 +653,20 @@ def exercise(profile, case, deadline, output, report, fault_dir):
         close_branches(client, workload, branches, output)
         report['branch_settlement'] = stores.finish_branches(key)
     else:
-        verify_session_restore(client, workload, stores, output, report, expected, view, key, b)
+        restored = verify_session_restore(client, workload, stores, output, report, expected, view, key, b,
+                                          writer_active=writer is not None)
+        if writer_handle is not None:
+            require(workload.release_old_writer(restored) == 'twelve',
+                    'old SDK writer contaminated the restored marker')
+            report['selection_reply_loss'].update(restored_marker='twelve', original_sdk_http_status=401)
     if view is not None and not (fork and view['outcome']['state'] == 'ready'):
         replay(routes, client, request, view)
+    if writer_handle is not None:
+        require(stores.center(key, request, view) == report['redis']
+                and stores.read_work(cid, report['material']['manifest_sha256'], key, 1) == report['host'],
+                'same-key replay changed the original selection or host preparation')
+        report['selection_reply_loss']['same_key_replayed'] = True
+        write_once(output/'effect-selection-reply-loss-settled.json', report['selection_reply_loss'])
     require(checkpoint_view(client, cid) == saved, 'original B became unreadable or changed')
     report.update(phase='complete', complete=True)
 
