@@ -123,8 +123,12 @@ impl NodeHost {
         carrier: &sandproof_controller_service::application::HostBranchParent,
         source: &sandproof_controller_service::capture::SourceProcessIdentity,
     ) -> Result<crate::NativeBranchControl, ApplicationError> {
-        self.worker
-            .checkpoint_candidate_control(carrier.sandbox(), carrier.vm(), source)
+        self.worker.checkpoint_candidate_control(
+            carrier.sandbox(),
+            carrier.vm(),
+            carrier.generation(),
+            source,
+        )
     }
 
     /// Pause only the source of an already committed and claimed `FreezeVm`.
@@ -250,6 +254,7 @@ impl NodeHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         original: &sandproof_controller_service::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
     ) -> Result<
         sandproof_controller_service::capture::FullCaptureWorkRequest,
         Box<dyn std::error::Error>,
@@ -263,6 +268,7 @@ impl NodeHost {
                 .ok_or("protected Full profile not assembled")?,
             pause,
             original,
+            Some(has_frozen_roster),
         )
     }
 
@@ -389,6 +395,58 @@ impl WorkEvidence for NodeHost {
     type Evidence = HostObservation;
 }
 impl WorkExecution for NodeHost {
+    fn reconfirm_lifecycle_branch_cleanup(
+        &self,
+        work: &sandproof_controller_service::capture::BranchCleanupWork,
+    ) -> Result<
+        sandproof_controller_service::application::branching::BranchResumeMemberReceipt,
+        ApplicationError,
+    > {
+        self.worker
+            .reconfirm_restore_branch_cleanup(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                self.capture_profile
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                work,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::action(work.action()),
+                )
+            })
+    }
+
+    fn exchange_lifecycle_branch_freeze(
+        &self,
+        slot: &HostSlotContext,
+        request: &sandproof_controller_service::capture::BranchFreezeRequest,
+        source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        observe_only: bool,
+    ) -> Result<sandproof_controller_service::capture::BranchFreezeReceipt, ApplicationError> {
+        self.worker
+            .lifecycle_branch_freeze(
+                self.host_epoch_source
+                    .as_ref()
+                    .ok_or(ApplicationError::OutcomeUnknown)?,
+                slot,
+                request,
+                source,
+                observe_only,
+            )
+            .map_err(|error| {
+                busy(
+                    error.as_ref(),
+                    FaultStage::Observe,
+                    FaultContext::slot(slot),
+                )
+            })
+    }
+
     fn retire_lifecycle_material(
         &self,
         request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,
@@ -467,9 +525,10 @@ impl WorkExecution for NodeHost {
         &self,
         pause: &sandproof_controller_service::capture::PauseWorkRequest,
         source: &sandproof_controller_service::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
     ) -> Result<sandproof_controller_service::capture::FullCaptureWorkRequest, ApplicationError>
     {
-        self.prepare_full_capture(pause, source)
+        self.prepare_full_capture(pause, source, has_frozen_roster)
             .map_err(|_| ApplicationError::Busy)
     }
 
@@ -1281,10 +1340,10 @@ impl LaunchConfiguration for NodeHost {
         generation: core::Generation,
         token: &str,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> Result<(), ApplicationError> {
         self.worker
-            .put_lifecycle_launch_secret(sandbox, generation, token, options, workspace)
+            .put_lifecycle_launch_secret(sandbox, generation, token, options, target)
             .map_err(|error| {
                 busy(
                     error.as_ref(),
@@ -1299,10 +1358,10 @@ impl LaunchConfiguration for NodeHost {
         sandbox: core::SandboxId,
         generation: core::Generation,
         options: &CreateOptions,
-        workspace: Option<&sandproof_protocol::checkpoint::host::InitialWorkspaceTarget>,
+        target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> Result<bool, ApplicationError> {
         self.worker
-            .has_lifecycle_launch_secret(sandbox, generation, options, workspace)
+            .has_lifecycle_launch_secret(sandbox, generation, options, target)
             .map_err(|error| {
                 busy(
                     error.as_ref(),

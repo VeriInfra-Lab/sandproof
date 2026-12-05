@@ -123,6 +123,38 @@ fn legacy_mmio_launch_readback_and_digest_require_the_same_boot_profile() {
 }
 
 #[test]
+fn legacy_snapshot_requires_the_protected_plan_and_exact_restored_readback() {
+    use crate::linux::snapshot_restore::require_snapshot_boot_plan;
+    let ordinary = config(true);
+    let mut protected = ordinary.clone();
+    protected.workcheckpoint_legacy_mmio = true;
+    let plan = BootPlan::for_runtime(&protected);
+    let digest = plan.digest().unwrap();
+    assert!(require_snapshot_boot_plan(&protected, Some(digest)).is_ok());
+    assert!(require_snapshot_boot_plan(&protected, None).is_err());
+    let old = BootPlan::for_hot_fanout(&ordinary).digest().unwrap();
+    assert!(require_snapshot_boot_plan(&protected, Some(old)).is_err());
+    assert!(require_snapshot_boot_plan(&ordinary, Some(digest)).is_err());
+    assert!(require_snapshot_boot_plan(&ordinary, None).is_ok());
+    let mut changed = protected.clone();
+    changed.memory_mib += 1;
+    assert!(require_snapshot_boot_plan(&changed, Some(digest)).is_err());
+
+    let mut restored = wire(true);
+    restored["boot-source"]["boot_args"] = json!("console=ttyS0 reboot=k panic=1 pci=off acpi=off");
+    restored["vsock"] = json!({"guest_cid": 3, "uds_path": "/fanout.vsock"});
+    restored["machine-config"]["track_dirty_pages"] = json!(true);
+    let observe =
+        |wire: &Value| plan.check_full_configuration(&serde_json::to_vec(wire).unwrap(), true);
+    assert!(observe(&restored).is_ok());
+    let mut wrong_port = restored.clone();
+    wrong_port["vsock"]["guest_cid"] = json!(4);
+    assert!(observe(&wrong_port).is_err());
+    restored["boot-source"]["boot_args"] = wire(true)["boot-source"]["boot_args"].clone();
+    assert!(observe(&restored).is_err());
+}
+
+#[test]
 fn visible_fixed_get_matches_the_actual_boot_plan_with_and_without_network() {
     for networked in [false, true] {
         let config = config(networked);

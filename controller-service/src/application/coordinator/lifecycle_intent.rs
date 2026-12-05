@@ -405,13 +405,34 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_frozen_roster(intent, context, None)
+    }
+
+    /// Record the center's authenticated roster on the same original Unload.
+    /// # Errors
+    /// A changed or unobservable roster retains the original conflict semantics.
+    pub fn record_frozen_branch_unload(
+        &self,
+        roster: &crate::application::branching::BranchSnapshot,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_frozen_roster(roster.unload(), context, Some(roster))
+    }
+
+    fn record_lifecycle_with_frozen_roster(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+    ) -> Result<LifecycleWorkState, JournalError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let result = inner
-            .journal
-            .record_lifecycle_intent(intent, context, &mut NeverCrash);
+        let result =
+            inner
+                .journal
+                .record_lifecycle_with_roster(intent, context, roster, &mut NeverCrash);
         match data_revocation(&intent.request.operation, &result) {
             DataRevocation::None => {}
             DataRevocation::Sandbox(sandbox) => inner.revoke_data(sandbox),
