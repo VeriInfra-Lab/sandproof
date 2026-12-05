@@ -415,6 +415,11 @@ pub trait AuthorityPort: Send + 'static {
     /// Must confirm an authority view within this call; cached-only reads fail.
     fn snapshot(&mut self) -> Result<CenterState, AuthorityError>;
     /// # Errors
+    /// Must read lifecycle state and optional Restore routing from one confirmed envelope.
+    fn renewal_observation_snapshot(
+        &mut self,
+    ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError>;
+    /// # Errors
     /// Public visibility, lifecycle facts and immutable query bindings MUST
     /// share one freshly confirmed envelope. No second template read/fallback.
     fn public_snapshot(&mut self) -> Result<crate::PublicSnapshot, AuthorityError>;

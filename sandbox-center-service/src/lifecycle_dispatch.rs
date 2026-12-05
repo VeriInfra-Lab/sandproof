@@ -4,9 +4,13 @@ use crate::application::authority_error;
 use crate::application::diagnostics::{
     self, Failure as DiagnosticFailure, Stage as DiagnosticStage,
 };
-use crate::{AuthorityPort, CenterApplication, HostPort, NodeObservationPolicy, TemplateProvider};
+use crate::public_snapshot::{checkpoint_fenced, restored_fenced};
+use crate::{
+    AuthorityPort, CenterApplication, HostPort, NodeObservationPolicy, RenewalCheckpointView,
+    TemplateProvider,
+};
 use sandproof_api::PortError;
-use sandproof_center_core::{DecisionError, Sandbox, SessionPhase};
+use sandproof_center_core::{CenterState, DecisionError, Sandbox, SessionPhase};
 use sandproof_center_store::authority::AuthorityError;
 use sandproof_protocol::{
     TenantId,
@@ -52,7 +56,7 @@ impl CurrentObservationError {
 }
 
 fn renewal_checkpoint_route(
-    view: &crate::PublicSnapshot,
+    view: &RenewalCheckpointView,
     current: &AcceptedLifecycleIntent,
 ) -> Result<Option<RestoreRouteIdentity>, CurrentObservationError> {
     let LifecycleOperation::Renew { incarnation, .. } = current.request.operation else {
@@ -68,13 +72,15 @@ fn renewal_checkpoint_route(
         accepted_version: current.accepted_version,
         incarnation,
     };
-    let mut candidates = view.restored_routes.iter().filter(|route| {
+    let mut candidates = view.routes.iter().filter(|route| {
         matches!(route.execution.target, TargetId::Original { .. })
             && route.matches_parent(&identity)
-            && !view.restored_fenced(route)
+            && !restored_fenced(&view.fences, route)
     });
     let route = candidates.next().cloned();
-    if candidates.next().is_some() || (route.is_none() && view.checkpoint_fenced(&identity, None)) {
+    if candidates.next().is_some()
+        || (route.is_none() && checkpoint_fenced(&view.fences, &identity, None))
+    {
         return Err(CurrentObservationError::Pending);
     }
     Ok(route)
@@ -115,31 +121,18 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         // A Renew changes the current key/version, not the execution's Create
         // source. Query that original source and retain the real current value
         // in the response; never relabel Renew as another Create.
-        let view = self
-            .public_snapshot()
-            .map_err(CurrentObservationError::Shared)?;
-        let session = view
-            .state
-            .lifecycle_session(
-                &intent.request.binding.key.owner,
-                &intent.request.binding.session,
-            )
-            .ok_or(CurrentObservationError::Superseded)?;
-        if session
-            .operations()
-            .last()
-            .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?
-            .intent()
-            != intent
-        {
-            return Err(CurrentObservationError::Superseded);
-        }
-        let original = session
-            .operations()
-            .first()
-            .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?
-            .intent();
-        let checkpoint_route = renewal_checkpoint_route(&view, intent)?;
+        let (state, checkpoint) =
+            if matches!(intent.request.operation, LifecycleOperation::Renew { .. }) {
+                self.renewal_observation_snapshot()?
+            } else {
+                (self.snapshot()?, None)
+            };
+        let original = original_create(&state, intent)?;
+        let checkpoint_route = checkpoint
+            .as_ref()
+            .map(|view| renewal_checkpoint_route(view, intent))
+            .transpose()?
+            .flatten();
         let before = self.now().map_err(CurrentObservationError::Shared)?;
         let budget = time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
         let view = match &checkpoint_route {
@@ -176,10 +169,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 },
             );
         };
-        if matches!(intent.request.operation, LifecycleOperation::Renew { .. }) {
-            let current = self
-                .public_snapshot()
-                .map_err(CurrentObservationError::Shared)?;
+        // A checkpoint-enabled original can gain a fence or a selected
+        // route during the detached probe. Check its actual current identity even
+        // when the probe started on the ordinary listener.
+        if checkpoint.is_some() {
+            let (state, current) = self.renewal_observation_snapshot()?;
+            original_create(&state, intent)?;
+            let current = current.ok_or(CurrentObservationError::Superseded)?;
             if renewal_checkpoint_route(&current, intent)? != checkpoint_route {
                 return Err(CurrentObservationError::Superseded);
             }
@@ -197,6 +193,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Err(CurrentObservationError::Host(PortError::Busy));
         }
         Ok(view)
+    }
+
+    fn renewal_observation_snapshot(
+        &self,
+    ) -> Result<(CenterState, Option<RenewalCheckpointView>), CurrentObservationError> {
+        self.authority
+            .lock()
+            .map_err(|_| CurrentObservationError::Shared(PortError::Busy))?
+            .renewal_observation_snapshot()
+            .map_err(|error| CurrentObservationError::Shared(authority_error(error)))
     }
 
     /// One original reply budget, current intent and current observation.
@@ -712,6 +718,28 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             Err(error) => Err(authority_error(error)),
         }
     }
+}
+
+fn original_create<'a>(
+    state: &'a CenterState,
+    intent: &AcceptedLifecycleIntent,
+) -> Result<&'a AcceptedLifecycleIntent, CurrentObservationError> {
+    let binding = &intent.request.binding;
+    let session = state
+        .lifecycle_session(&binding.key.owner, &binding.session)
+        .ok_or(CurrentObservationError::Superseded)?;
+    let current = session
+        .operations()
+        .last()
+        .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?;
+    if current.intent() != intent {
+        return Err(CurrentObservationError::Superseded);
+    }
+    session
+        .operations()
+        .first()
+        .map(sandproof_center_core::LifecycleOperationRecord::intent)
+        .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))
 }
 
 /// Read the cause only from its same immutable original operation. A later
