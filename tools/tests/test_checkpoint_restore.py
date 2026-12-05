@@ -1,7 +1,7 @@
 """Original guest restore phases with real pidfds and controlled registrations."""
 
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import os
 from pathlib import Path
@@ -15,8 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, PreparationToolFailed, Target
-from tools.hot_fanout.checkpoint_linux import Process, _state, _wait
-from tools.hot_fanout.checkpoint_restore import LinuxRestoreEffects, RestoreGuest, _signal_exact
+from tools.hot_fanout.checkpoint_linux import Candidate, Process, _state, _wait
+from tools.hot_fanout.checkpoint_restore import LinuxRestoreEffects, RestoreGuest, _identity, _scope, _signal_exact
+from tools.hot_fanout.linux import WHOLE_ROOT_SCOPE
 
 
 _WORKER = """
@@ -334,6 +335,54 @@ class CheckpointRestoreTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "linux", "guest payload uses Linux memfd")
+class ReusableCandidateScope(unittest.TestCase):
+    def test_original_prepared_worker_survives_protected_leaf_creation_and_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            scope, merged = root / "candidate", root / "merged"
+            merged.mkdir()
+
+            def group(path, members=""):
+                path.mkdir()
+                (path / "cgroup.type").write_text("domain\n")
+                (path / "cgroup.events").write_text("populated 1\n")
+                (path / "cgroup.procs").write_text(members)
+
+            group(scope, "70\n71\n")
+            keeper, worker = Process(70, 90, 1), Process(71, 91, 1)
+            candidate = Candidate(keeper, scope, merged, "/")
+            plan = Plan("prepare", "candidate", "runtime", 1, "saved",
+                        Target("session", "branch", "candidate", 1),
+                        WHOLE_ROOT_SCOPE, 65536, "candidate", "a" * 64)
+            receipt = {"scope": _identity(scope), "workspace": "/",
+                       "keeper": asdict(keeper), "process": asdict(worker)}
+            effects = LinuxRestoreEffects(None, lambda _: candidate)
+            implementation = "tools.hot_fanout.checkpoint_restore."
+            with (patch(implementation + "_state", return_value="T"),
+                  patch(implementation + "_whole_root_matches", return_value=True),
+                  patch(implementation + "_single_worker", return_value=True)):
+                self.assertEqual(effects.candidate_state(plan, receipt), "T")
+                group(scope / "worker")
+                group(scope / "sdk")
+                self.assertEqual(effects.candidate_state(plan, receipt), "T")
+                (scope / "cgroup.procs").write_text("70\n")
+                (scope / "worker/cgroup.procs").write_text("71\n")
+                self.assertEqual(effects.candidate_state(plan, receipt), "T")
+                with self.assertRaisesRegex(ValueError, "protected leaf"):
+                    effects.candidate_state(replace(plan, target=Target("session", "session", "session", 1)), receipt)
+                with self.assertRaisesRegex(ValueError, "protected leaf"):
+                    _scope(scope, merged)
+                group(scope / "extra")
+                with self.assertRaisesRegex(ValueError, "unexpected protected candidate"):
+                    effects.candidate_state(plan, receipt)
+                for leaf in ("extra", "sdk"):
+                    for file in (scope / leaf).iterdir():
+                        file.unlink()
+                    (scope / leaf).rmdir()
+                with self.assertRaisesRegex(ValueError, "leaves are incomplete"):
+                    effects.candidate_state(plan, receipt)
+
+
 class CompositionPayload(unittest.TestCase):
     def test_archive_keeps_product_entry_and_both_checkpoint_handlers(self):
         from zipfile import ZipFile
