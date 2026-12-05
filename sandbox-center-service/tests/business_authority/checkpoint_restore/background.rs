@@ -49,15 +49,22 @@ impl Clock for FixedClock {
 }
 
 #[derive(Default)]
+enum PreparationObservation {
+    #[default]
+    Prepared,
+    CleaningUp,
+    AdmissionRefusalPending,
+    AdmissionRefused,
+}
+
+#[derive(Default)]
 struct HostState {
     original: Option<RestoreDispatch>,
     calls: Vec<RestorePreparationAction>,
     activation: Option<RestoreActivationPermit>,
     activation_calls: Vec<RestoreActivationAction>,
     qualified: bool,
-    refuse_preparation: bool,
-    refuse_admission: bool,
-    admission_refusal_visible: bool,
+    preparation: PreparationObservation,
     keep_source: Option<RestorePhaseCall>,
     retirement_polls: Vec<bool>,
     source_retired: bool,
@@ -153,7 +160,11 @@ impl LifecycleReceiver for Receiver {
             return Err(ReceiveError::Conflict);
         };
         let mut state = self.state.lock().unwrap();
-        assert!(state.refuse_preparation && state.activation.is_none());
+        assert!(matches!(
+            state.preparation,
+            PreparationObservation::CleaningUp
+        ));
+        assert!(state.activation.is_none());
         assert_eq!(state.original.as_ref(), Some(&call.dispatch));
         assert_eq!(refusal, evidence());
         let Some(first) = &state.keep_source else {
@@ -204,24 +215,23 @@ impl LifecycleReceiver for Receiver {
                 Err(ReceiveError::Unavailable)
             }
             (Some(original), RestorePreparationAction::Observe) if original == &call.dispatch => {
-                if state.refuse_admission && !state.admission_refusal_visible {
-                    return Ok(None);
-                }
-                Ok(Some(RestorePreparationReceipt {
-                    dispatch: call.dispatch,
-                    status: if state.refuse_admission {
+                let status = match state.preparation {
+                    PreparationObservation::Prepared => RestorePreparationStatus::Prepared {
+                        prepared: evidence(),
+                    },
+                    PreparationObservation::CleaningUp => RestorePreparationStatus::CleaningUp {
+                        evidence: evidence(),
+                    },
+                    PreparationObservation::AdmissionRefusalPending => return Ok(None),
+                    PreparationObservation::AdmissionRefused => {
                         RestorePreparationStatus::AdmissionRefused {
                             evidence: evidence(),
                         }
-                    } else if state.refuse_preparation {
-                        RestorePreparationStatus::CleaningUp {
-                            evidence: evidence(),
-                        }
-                    } else {
-                        RestorePreparationStatus::Prepared {
-                            prepared: evidence(),
-                        }
-                    },
+                    }
+                };
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: call.dispatch,
+                    status,
                 }))
             }
             (None, RestorePreparationAction::Observe) => Ok(None),
@@ -568,7 +578,7 @@ async fn background_failed_prepare_reopens_only_original_after_registered_ack() 
         .center_identity()
         .clone();
     let state = Arc::new(Mutex::new(HostState {
-        refuse_preparation: true,
+        preparation: PreparationObservation::CleaningUp,
         ..HostState::default()
     }));
     let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
@@ -647,7 +657,7 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
         .center_identity()
         .clone();
     let state = Arc::new(Mutex::new(HostState {
-        refuse_admission: true,
+        preparation: PreparationObservation::AdmissionRefusalPending,
         ..HostState::default()
     }));
     let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
@@ -691,7 +701,7 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
     assert!(unresolved.material_reader_held);
     assert!(matches!(get(), Err(PortError::Busy)));
 
-    state.lock().unwrap().admission_refusal_visible = true;
+    state.lock().unwrap().preparation = PreparationObservation::AdmissionRefused;
     app.checkpoint_background_round(&admission, &mut cursor)
         .await
         .unwrap();
@@ -724,18 +734,19 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
     app.checkpoint_background_round(&admission, &mut cursor)
         .await
         .unwrap();
-    let observed = state.lock().unwrap();
-    assert_eq!(
-        observed.calls,
-        [
-            RestorePreparationAction::Prepare,
-            RestorePreparationAction::Observe,
-            RestorePreparationAction::Observe
-        ]
-    );
-    assert!(observed.keep_source.is_none());
-    assert!(observed.activation_calls.is_empty());
-    drop(observed);
+    {
+        let observed = state.lock().unwrap();
+        assert_eq!(
+            observed.calls,
+            [
+                RestorePreparationAction::Prepare,
+                RestorePreparationAction::Observe,
+                RestorePreparationAction::Observe
+            ]
+        );
+        assert!(observed.keep_source.is_none());
+        assert!(observed.activation_calls.is_empty());
+    }
     stop.send(()).unwrap();
     server.await.unwrap();
 }

@@ -319,7 +319,6 @@ fn finish_followup_restore(
     retired: &sandproof_protocol::checkpoint::TargetExecution,
     previous: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
 ) {
-    use sandproof_center_service::checkpoint::RestoreSourceRelease;
     use sandproof_protocol::checkpoint::restore::{RestoreActivationReceipt, RestorePoll};
 
     let owner = &previous.operation.owner;
@@ -342,31 +341,7 @@ fn finish_followup_restore(
         ..request.clone()
     };
 
-    assert!(matches!(
-        authority.accept_checkpoint_restore(owner, &followup, NOW + 2),
-        Err(PortError::Busy)
-    ));
-    assert!(matches!(
-        authority.confirm_checkpoint_restore_source_release(
-            host,
-            &RestoreSourceRelease {
-                operation: previous.operation.clone(),
-                execution: previous.execution.clone(),
-                evidence: digest(91),
-            }
-        ),
-        Err(PortError::Conflict)
-    ));
-    authority
-        .confirm_checkpoint_restore_source_release(
-            host,
-            &RestoreSourceRelease {
-                operation: previous.operation.clone(),
-                execution: retired.clone(),
-                evidence: digest(91),
-            },
-        )
-        .unwrap();
+    require_preceding_source_release(authority, host, retired, previous, &followup);
 
     let stale = Request {
         action: request.action.clone(),
@@ -424,6 +399,42 @@ fn finish_followup_restore(
                 source_revoked: digest(95),
             },
             NOW + 2,
+        )
+        .unwrap();
+}
+
+fn require_preceding_source_release(
+    authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
+    retired: &sandproof_protocol::checkpoint::TargetExecution,
+    previous: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+    followup: &Request,
+) {
+    use sandproof_center_service::checkpoint::RestoreSourceRelease;
+
+    assert!(matches!(
+        authority.accept_checkpoint_restore(&previous.operation.owner, followup, NOW + 2),
+        Err(PortError::Busy)
+    ));
+    assert!(matches!(
+        authority.confirm_checkpoint_restore_source_release(
+            host,
+            &RestoreSourceRelease {
+                operation: previous.operation.clone(),
+                execution: previous.execution.clone(),
+                evidence: digest(91),
+            }
+        ),
+        Err(PortError::Conflict)
+    ));
+    authority
+        .confirm_checkpoint_restore_source_release(
+            host,
+            &RestoreSourceRelease {
+                operation: previous.operation.clone(),
+                execution: retired.clone(),
+                evidence: digest(91),
+            },
         )
         .unwrap();
 }
