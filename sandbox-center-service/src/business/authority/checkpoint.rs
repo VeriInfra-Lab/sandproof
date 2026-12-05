@@ -1356,9 +1356,10 @@ impl SharedBusinessAuthority {
         let record = ledger
             .find(&receipt.plan.operation)
             .ok_or(PortError::NotFound)?;
-        // An unselected Restore can end only through the typed no-Prepare
-        // receipt. The existing post-refusal cleanup keeps its original path.
-        if matches!(&record.plan().allocation, Allocation::Restore { .. })
+        // An unselected original session needs the typed no-Prepare receipt.
+        // Derived branches and post-refusal cleanup keep their existing path.
+        if matches!(&record.plan().allocation, Allocation::Restore { execution }
+            if matches!(execution.target, TargetId::Original { .. }))
             && record.work().position == crate::checkpoint::WorkPosition::Claimed
             && matches!(
                 receipt.disposition,
