@@ -632,3 +632,92 @@ async fn exhausted_restore_budget_has_no_original_dispatch_for_another_target() 
 
 #[path = "checkpoint_restore/background.rs"]
 mod background;
+
+#[test]
+fn claimed_restore_destroy_orders_late_preparation_without_releasing_its_reader() {
+    use sandproof_protocol::{
+        checkpoint::{Outcome, restore::RestorePoll},
+        lifecycle::PublicDestroyRequest,
+    };
+
+    for prepared_first in [false, true] {
+        let fixture = Engine::new();
+        let proxy = reply_loss::ReplyLoss::new(fixture.address);
+        let (mut authority, host, key) = queued_restore(&fixture, &proxy);
+        let (dispatch, poll) = authority.checkpoint_restore_dispatch(&host, &key).unwrap();
+        assert_eq!(poll, RestorePoll::Start);
+        let plan = authority.checkpoint_work(&host, &key).unwrap().plan;
+        let receipt = CheckpointReceipt {
+            disposition: prepared(&plan),
+            plan,
+        };
+
+        if prepared_first {
+            authority
+                .observe_checkpoint_operation(&host, &receipt, NOW)
+                .unwrap();
+        }
+        let destroy = authority
+            .accept_public_destroy(
+                &key.owner,
+                dispatch.carrier.session,
+                &PublicDestroyRequest {
+                    window: key.window,
+                    sequence: 3.try_into().unwrap(),
+                    expected_version: dispatch.carrier.accepted_version,
+                },
+            )
+            .unwrap();
+        let terminal = cleaned_observation(&destroy);
+
+        proxy.lose_after(1);
+        assert!(
+            authority
+                .accept_lifecycle_terminal_observation(&terminal, NOW)
+                .is_err()
+        );
+        authority.recover().unwrap();
+        authority
+            .accept_lifecycle_terminal_observation(&terminal, NOW)
+            .unwrap();
+
+        let work = authority.checkpoint_work(&host, &key).unwrap();
+        assert!(work.material_reader_held);
+        if prepared_first {
+            assert_eq!(
+                work.restore_selection,
+                Some(RecoverySelection::UseReplacement)
+            );
+            assert!(
+                authority
+                    .checkpoint_restore_activation_dispatch(&host, &key, NOW)
+                    .is_err()
+            );
+        } else {
+            assert_eq!(work.restore_selection, Some(RecoverySelection::Undecided));
+            assert_eq!(
+                authority
+                    .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+                    .unwrap()
+                    .outcome,
+                Outcome::Reconciling {}
+            );
+            assert!(
+                authority
+                    .observe_checkpoint_operation(&host, &receipt, NOW)
+                    .is_err()
+            );
+            assert!(!matches!(
+                authority.checkpoint_restore_dispatch(&host, &key),
+                Ok((_, RestorePoll::Start))
+            ));
+        }
+        assert!(
+            authority
+                .public_snapshot()
+                .unwrap()
+                .restored_routes
+                .is_empty()
+        );
+    }
+}

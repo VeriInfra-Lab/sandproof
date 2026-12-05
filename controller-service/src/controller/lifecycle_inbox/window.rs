@@ -199,3 +199,65 @@ impl ControllerJournal {
 #[cfg(test)]
 #[path = "window_tests.rs"]
 mod tests;
+
+impl ControllerJournal {
+    /// Project the original authenticated terminal observation and absence of
+    /// Restore preparation in one SQLite snapshot under the management lock.
+    pub(crate) fn restore_ended_before_prepare(
+        &self,
+        root: &std::path::Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<TerminalLifecycleObservation>, JournalError> {
+        if !dispatch.valid()
+            || dispatch.carrier.validate(context).is_err()
+            || !self.checkpoint_material_node_is_current(&dispatch.carrier.node)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        codec::validate(&tx, &world)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        inbox.verify_context(context)?;
+        let carrier = &dispatch.carrier;
+        let terminal = if let Some(session) = inbox.sessions.iter().find(|session| {
+            session.id == carrier.session && session.owner == carrier.operation.owner
+        }) {
+            if session.incarnation != Some(carrier.incarnation) {
+                return Err(JournalError::Conflict);
+            }
+            session.confirmed_terminal.as_ref()
+        } else {
+            inbox
+                .lanes
+                .iter()
+                .filter_map(|lane| lane.last_retired.as_ref())
+                .find(|terminal| dispatch.matches_terminal(terminal))
+        };
+        let result = match terminal {
+            Some(terminal)
+                if dispatch.matches_terminal(terminal)
+                    && access::destroy_cleaned(
+                        &tx,
+                        &world,
+                        &inbox,
+                        &terminal.request,
+                        context,
+                    )?
+                    && super::super::checkpoint_material::no_checkpoint_restore_work(
+                        &tx,
+                        root,
+                        &dispatch.operation,
+                    )? =>
+            {
+                Some(terminal.clone())
+            }
+            _ => None,
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}

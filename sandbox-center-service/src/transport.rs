@@ -346,6 +346,23 @@ impl crate::checkpoint::CheckpointRestoreHost for RegisteredHosts {
             )
             .map_err(|_| PortError::OutcomeUnknown)
     }
+    fn restore_ended_before_prepare(
+        &self,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+    ) -> Result<Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>, PortError>
+    {
+        use sandproof_internal::checkpoint_restore::{
+            RestorePreparationAction, RestorePreparationCall,
+        };
+        let client = self.client(&dispatch.carrier.node)?;
+        self.runtime
+            .block_on(client.checkpoint_restore(&RestorePreparationCall {
+                dispatch: dispatch.clone(),
+                action: RestorePreparationAction::ObserveEndedBeforePrepare,
+            }))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+
     fn restore_preparation(
         &self,
         dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,

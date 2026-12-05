@@ -2,6 +2,20 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 原载体结束时尚未 Prepare 的 Restore（#1183）
+
+本批保留原生命周期 Destroy 的确认与窗口退休证据。宿主在原协调器锁及同一 SQLite
+读事务内核对原操作、完整节点身份、开放的 checkpoint 历史和 Prepare 相关行的缺席。
+中心仅在原 Redis 领取、准确载体和先前已确认的 Destroy 均匹配时，接受受保护的终态
+回执并释放该 Restore 的执行额度与逻辑 B 读者。旧宿主结果不明、终态证据老化、
+历史已截断或已有准备时，保持原责任。B 的公开 Save、存储额度和到期时间沿用原登记。
+
+现有证明登记继续绑定原来源。变更触及 V3 transaction-source 中的
+`controller/checkpoint_material.rs`，以及历史 lifecycle 和 bounded-writer 的文件级
+冻结输入。原 lifecycle 确认/退休函数保持原顺序。新增只读回执、同一宿主锁上的
+迟到 Start 顺序和 Redis 结算组合尚无形式对应，使用定向 SQLite、mTLS 和 Redis 回归；
+历史摘要未刷新，完整证明与产品 KVM 不计入本批。
+
 ## 派生分支重复原地 Restore（#1183）
 
 验收结果绑定实际候选及组件输入。第一代分支仍使用初始监听器。后继操作在中心原计划

@@ -113,6 +113,83 @@ fn provision() -> HistoricalForkProvision {
 }
 
 #[test]
+fn claimed_branch_restore_retains_generic_target_ended_settlement() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+    let request = adopt(&authority, &owner, &expected);
+    let fork = authority
+        .accept_historical_fork(&owner, &request, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&fork.operation, NOW)
+        .unwrap();
+    publish_historical_fork(&authority, &plan);
+    let Allocation::Fork { placement } = &plan.allocation else {
+        unreachable!()
+    };
+    let request = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: placement.branches[0].clone(),
+                version: placement.version,
+            },
+            checkpoint: "history-b".try_into().unwrap(),
+        },
+        ..request
+    };
+    let accepted = authority
+        .accept_checkpoint_restore(&owner, &request, NOW)
+        .unwrap();
+    let key = accepted.operation;
+    let (_, poll) = authority
+        .checkpoint_restore_dispatch(&plan.host, &key)
+        .unwrap();
+    assert_eq!(
+        poll,
+        sandproof_protocol::checkpoint::restore::RestorePoll::Start
+    );
+    let work = authority.checkpoint_work(&plan.host, &key).unwrap();
+    assert_eq!(work.position, WorkPosition::Claimed);
+    assert!(work.material_reader_held);
+    let receipt = CheckpointReceipt {
+        plan: work.plan,
+        disposition: HostDisposition::Cleaned {
+            reason: Failure::TargetEnded,
+            evidence: digest(65),
+        },
+    };
+    authority
+        .observe_checkpoint_operation(&plan.host, &receipt, NOW)
+        .unwrap();
+    let result = authority
+        .query_checkpoint_operation(&owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        !authority
+            .checkpoint_work(&plan.host, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    authority
+        .observe_checkpoint_operation(&plan.host, &receipt, NOW + 1)
+        .unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, key.window, key.sequence, NOW + 1)
+            .unwrap(),
+        result
+    );
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "one historical sibling pair and one recovery across two Redis commit faults"
