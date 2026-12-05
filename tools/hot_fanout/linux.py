@@ -338,12 +338,14 @@ def _status(port, method, path, timeout, *, token=None, body=None):
         connection.close()
 
 
-def _owns_tcp_listener(cgroup, port, *, observe=False):
+def _owns_tcp_listener(cgroup, port, *, observe=False, listener_pid=None):
     # Ports alone are not readiness or ownership evidence. Check that a
     # listening socket is held by a process in the still-reserved ordinal.
     pids = (cgroup / "cgroup.procs").read_text().splitlines()
-    if not pids:
+    if not pids or (listener_pid is not None and str(listener_pid) not in pids):
         return False
+    if listener_pid is not None:
+        pids = [str(listener_pid)]
     wanted = f"{port:04X}"
     listening = set()
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
