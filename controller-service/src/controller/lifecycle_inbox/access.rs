@@ -253,7 +253,7 @@ impl ControllerJournal {
 
     /// Resolve the current native operation and its exact credential purpose.
     /// # Errors
-    /// Stale work, a mismatched generation or missing RestoreClaim is refused.
+    /// Stale work, a mismatched generation or missing `RestoreClaim` is refused.
     pub fn lifecycle_launch_target(
         &self,
         key: sandbox_controller_core::OperationKey,
