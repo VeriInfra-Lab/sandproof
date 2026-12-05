@@ -66,7 +66,7 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
         client.session, client.window, client.sequence = "sandbox-1", 1, 5
         client.current_acceptance = dict(session=client.session, key=client.key(5), accepted_version=4)
         parent = SimpleNamespace(_envd_access_token="successor")
-        view = dict(session=client.session, operation=dict(client.key(6), window=2),
+        view = dict(session=client.session, operation=dict(client.key(5), window=2),
                     current_version=5, phase="running", unload_outcome=None, create_refusal=None)
         with patch.object(gate_c, "connect", return_value=parent) as connect, \
                 patch.object(client, "query", return_value=view) as query:

@@ -6,7 +6,7 @@ import time
 from urllib.parse import quote, urlsplit
 
 from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch
-from training_checkpoint_acceptance import require
+from training_checkpoint_acceptance import operation_key, require
 
 
 def path_id(value):
@@ -25,12 +25,14 @@ def original_running(client, *, after_sdk_connect=False):
     observed = dict(session=view['session'], key=view['operation'], accepted_version=view['current_version'])
     if observed != previous:
         key, old = observed['key'], previous['key']
-        # Only the just-completed stock session Connect may advance the
-        # lifecycle version. SDK keys occupy reserved window 2.
+        # SDK Renew uses the center allocation sequence in reserved window 2.
+        # The explicit operation's sequence only orders requests in its own window.
+        operation_key(key)
         require(after_sdk_connect and observed['accepted_version'] == previous['accepted_version'] + 1
                 and key == dict(old, window=2, sequence=key['sequence'])
-                and client.window != 2 and type(key['sequence']) is int
-                and key['sequence'] > old['sequence'], 'unexpected original checkpoint lifecycle change')
+                and client.window != 2
+                and (old['window'] != key['window'] or key['sequence'] > old['sequence']),
+                'unexpected original checkpoint lifecycle change')
     client.check_view(view, observed)
     client.current_acceptance = observed
     return view

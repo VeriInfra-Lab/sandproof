@@ -178,6 +178,36 @@ class GateATests(unittest.TestCase):
                     reject.assert_called_once_with('POST', PREFIX + '/checkpoint-operations', key='owner',
                                                    body=save, status=202)
 
+    def test_sdk_renew_sequences_are_ordered_only_within_the_same_window(self):
+        client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
+                                      time.monotonic() + 30)
+        client.session, client.window, client.sequence = 'sandbox-1', 1, 8
+        explicit = dict(session=client.session, key=client.key(8), accepted_version=4)
+        renewed = dict(explicit, key=dict(client.key(5), window=2), accepted_version=5)
+        view = dict(session=client.session, operation=renewed['key'], current_version=5,
+                    phase='running', unload_outcome=None, create_refusal=None)
+        client.current_acceptance = explicit
+        with patch.object(client, 'query', return_value=view):
+            self.assertEqual(original_running(client, after_sdk_connect=True), view)
+        self.assertEqual(client.current_acceptance, renewed)
+        self.assertEqual((client.window, client.sequence), (1, 8))
+
+        second = dict(view, current_version=6, operation=dict(renewed['key'], sequence=6))
+        for changed in (dict(second, operation=dict(renewed['key'], sequence=4)),
+                        dict(second, operation=renewed['key']),
+                        dict(second, operation=dict(second['operation'], window=3)),
+                        dict(second, operation=dict(second['operation'], owner='other')),
+                        dict(second, operation=dict(second['operation'], deployment='other')),
+                        dict(second, operation=dict(second['operation'], sequence=False)),
+                        dict(view, current_version=4, operation=explicit['key'])):
+            with self.subTest(changed=changed), patch.object(client, 'query', return_value=changed):
+                with self.assertRaises(ValueError):
+                    original_running(client, after_sdk_connect=True)
+                self.assertEqual(client.current_acceptance, renewed)
+        with patch.object(client, 'query', return_value=second):
+            self.assertEqual(original_running(client, after_sdk_connect=True), second)
+            self.assertEqual(original_running(client), second)
+
     def test_pre_save_readback_refuses_unexpected_renewal_or_source_change(self):
         client = PublicUnloadScenario('http://127.0.0.1:1234', 'owner', 'foreign', 'deployment',
                                       time.monotonic() + 30)
