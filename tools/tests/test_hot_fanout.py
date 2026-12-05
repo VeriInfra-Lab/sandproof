@@ -318,6 +318,28 @@ class HotFanoutTests(unittest.TestCase):
             os.symlink("socket:[42]", proc / "201/fd/9")
             self.assertTrue(_owns_tcp_listener(root, 31000, observe=True))
 
+    def test_selected_sdk_listener_is_owned_in_its_own_network_namespace(self):
+        root = Path(self.tmp.name)
+        members = root / "cgroup.procs"
+        members.write_text("201\n")
+        proc = root / "proc"
+        for directory in ("net", "201/net", "201/fd"):
+            (proc / directory).mkdir(parents=True)
+        (proc / "net/tcp").write_text("header\n0: 00000000:7918 x 0A x x x x x 41\n")
+        tcp = proc / "201/net/tcp"
+        tcp.write_text("header\n0: 00000000:7918 x 0A x x x x x 42\n")
+        os.symlink("socket:[42]", proc / "201/fd/9")
+        with patch("tools.hot_fanout.linux.Path",
+                   side_effect=lambda path: proc / Path(path).relative_to("/proc")):
+            with self.assertRaises(OSError):
+                _owns_tcp_listener(root, 31000, observe=True)
+            self.assertTrue(_owns_tcp_listener(root, 31000, observe=True, network_pid=201))
+            tcp.write_text("header\n0: 00000000:7918 x 0A x x x x x 43\n")
+            with self.assertRaises(OSError):
+                _owns_tcp_listener(root, 31000, observe=True, network_pid=201)
+            members.write_text("202\n")
+            self.assertFalse(_owns_tcp_listener(root, 31000, observe=True, network_pid=201))
+
     def test_invalid_plan_limits_and_single_owner(self):
         bad_count = plan(ports=())
         wrong_checkpoint = dict(plan(), checkpoint_id="old")

@@ -338,19 +338,22 @@ def _status(port, method, path, timeout, *, token=None, body=None):
         connection.close()
 
 
-def _owns_tcp_listener(cgroup, port, *, observe=False):
+def _owns_tcp_listener(cgroup, port, *, observe=False, network_pid=None):
     # Ports alone are not readiness or ownership evidence. Check that a
     # listening socket is held by a process in the still-reserved ordinal.
     pids = (cgroup / "cgroup.procs").read_text().splitlines()
-    if not pids:
+    if not pids or (network_pid is not None and pids != [str(network_pid)]):
         return False
     wanted = f"{port:04X}"
     listening = set()
-    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+    # A selected branch's envd lives in a private network namespace. Its
+    # same-port relay in the management namespace is a different process.
+    network = "/proc/net" if network_pid is None else f"/proc/{network_pid}/net"
+    for table in (network + "/tcp", network + "/tcp6"):
         try:
             lines = Path(table).read_text().splitlines()[1:]
         except FileNotFoundError:
-            if table == "/proc/net/tcp6":
+            if table.endswith("/tcp6"):
                 continue
             raise
         for line in lines:

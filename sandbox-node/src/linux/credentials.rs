@@ -69,6 +69,9 @@ const MEMCG_SESSION_RESTORE_ROOTFS_SHA256: &str =
 const MEMCG_SESSION_RETIRE_SDK_REVISION: &str = "stable-memcg-session-retire-sdk-v1";
 const MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256: &str =
     "18424a2259afbb00eaeda487abbd30123fe0b4e5bcabbb4393697c29b421efcf";
+const MEMCG_SELECTED_LISTENER_REVISION: &str = "stable-memcg-selected-listener-v1";
+const MEMCG_SELECTED_LISTENER_ROOTFS_SHA256: &str =
+    "b5efa3444531124cc0603cce31bed267988c81a925daf6d82c1409ef2a73719e";
 const MEMCG_REPEAT_RESTORE_REVISION: &str = "stable-memcg-repeat-restore-v1";
 const MEMCG_REPEAT_KEEP_TWO_REVISION: &str = "stable-memcg-repeat-keep2-v1";
 
@@ -87,6 +90,7 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_FORK_FAULT_REVISION
             | MEMCG_SESSION_RESTORE_REVISION
             | MEMCG_SESSION_RETIRE_SDK_REVISION
+            | MEMCG_SELECTED_LISTENER_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     )
@@ -96,6 +100,7 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
         MEMCG_SESSION_RESTORE_REVISION => Some(MEMCG_SESSION_RESTORE_ROOTFS_SHA256),
         MEMCG_SESSION_RETIRE_SDK_REVISION => Some(MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256),
+        MEMCG_SELECTED_LISTENER_REVISION => Some(MEMCG_SELECTED_LISTENER_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
@@ -239,6 +244,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_FORK_FAULT_REVISION
             | MEMCG_SESSION_RESTORE_REVISION
             | MEMCG_SESSION_RETIRE_SDK_REVISION
+            | MEMCG_SELECTED_LISTENER_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
@@ -771,6 +777,16 @@ mod hot_fanout_tests {
                 MEMCG_SESSION_RETIRE_SDK_REVISION,
                 MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
                 MEMCG_SESSION_RESTORE_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_RETIRE_SDK_REVISION,
+                MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
+                MEMCG_SELECTED_LISTENER_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SELECTED_LISTENER_REVISION,
+                MEMCG_SELECTED_LISTENER_ROOTFS_SHA256,
+                MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
             ),
         ] {
             template.revision = revision.into();
