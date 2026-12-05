@@ -44,6 +44,7 @@ pub enum RestorePreparationAction {
     Prepare,
     Observe,
     Read,
+    ObserveEndedBeforePrepare,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -82,7 +83,12 @@ impl RestorePreparationCall {
                 RestorePreparationStatus::Prepared { prepared }
                 | RestorePreparationStatus::AdmissionRefused { evidence: prepared }
                 | RestorePreparationStatus::CleaningUp { evidence: prepared } => {
-                    *prepared.as_bytes() != [0; 32]
+                    self.action != RestorePreparationAction::ObserveEndedBeforePrepare
+                        && *prepared.as_bytes() != [0; 32]
+                }
+                RestorePreparationStatus::EndedBeforePrepare { ref terminal } => {
+                    self.action == RestorePreparationAction::ObserveEndedBeforePrepare
+                        && self.dispatch.matches_terminal(terminal)
                 }
             }
     }

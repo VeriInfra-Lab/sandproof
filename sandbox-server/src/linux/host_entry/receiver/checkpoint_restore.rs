@@ -40,6 +40,19 @@ impl RegisteredHost {
         call: RestorePreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
+        if call.action == sandproof_internal::checkpoint_restore::RestorePreparationAction::ObserveEndedBeforePrepare {
+            let (root, _) = self.restore_registration(&call.dispatch)?;
+            let terminal = self.facade.lifecycle()
+                .restore_ended_before_prepare(context, root, call.dispatch.clone())
+                .await
+                .map_err(restore_receive_error)?;
+            return Ok(terminal.map(|terminal| RestorePreparationReceipt {
+                dispatch: call.dispatch,
+                status: sandproof_protocol::checkpoint::restore::RestorePreparationStatus::EndedBeforePrepare {
+                    terminal: Box::new(terminal),
+                },
+            }));
+        }
         let (root, original, progress) =
             self.registered_restore_plan(&call, &context, false).await?;
         Box::pin(self.drive_restore_preparation(context, root, original, progress, call.action))

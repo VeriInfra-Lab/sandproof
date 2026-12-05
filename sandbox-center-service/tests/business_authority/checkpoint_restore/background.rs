@@ -69,6 +69,8 @@ struct HostState {
     retirement_polls: Vec<bool>,
     source_retired: bool,
     return_reader_release: bool,
+    lose_restore_terminal_cas: Option<Arc<reply_loss::ReplyLoss>>,
+    ended_before_prepare: Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
     data_calls: Vec<RestoreRouteIdentity>,
 }
 
@@ -232,6 +234,24 @@ impl LifecycleReceiver for Receiver {
                 Ok(Some(RestorePreparationReceipt {
                     dispatch: call.dispatch,
                     status,
+                }))
+            }
+            (_, RestorePreparationAction::ObserveEndedBeforePrepare) => {
+                assert_eq!(state.original.as_ref(), Some(&call.dispatch));
+                let terminal = state
+                    .ended_before_prepare
+                    .clone()
+                    .ok_or(ReceiveError::Unavailable)?;
+                if let Some(proxy) = state.lose_restore_terminal_cas.take() {
+                    // The protected reply precedes one read reaffirmation,
+                    // then the exact terminal CAS whose ACK must be lost.
+                    proxy.lose_after(1);
+                }
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: call.dispatch,
+                    status: RestorePreparationStatus::EndedBeforePrepare {
+                        terminal: Box::new(terminal),
+                    },
                 }))
             }
             (None, RestorePreparationAction::Observe) => Ok(None),
@@ -747,6 +767,197 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
         assert!(observed.keep_source.is_none());
         assert!(observed.activation_calls.is_empty());
     }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original Restore crosses authenticated host observation, Redis reply loss and restart"
+)]
+async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_restart() {
+    use sandproof_protocol::lifecycle::PublicDestroyRequest;
+
+    let mut fixture = Engine::new();
+    let proxy = Arc::new(reply_loss::ReplyLoss::new(fixture.address));
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let envelope = authority.snapshot().unwrap();
+    let center = envelope.center.center_identity().clone();
+    let limit = envelope.required_block_bytes();
+    let (dispatch, poll) = authority.checkpoint_restore_dispatch(&node, &key).unwrap();
+    assert_eq!(
+        poll,
+        sandproof_protocol::checkpoint::restore::RestorePoll::Start
+    );
+    let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+        panic!()
+    };
+    let saved = authority
+        .query_checkpoint(&key.owner, checkpoint, NOW)
+        .unwrap();
+    let destroy = authority
+        .accept_public_destroy(
+            &key.owner,
+            dispatch.carrier.session.clone(),
+            &PublicDestroyRequest {
+                window: key.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: dispatch.carrier.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    let plan = authority.checkpoint_work(&node, &key).unwrap().plan;
+    assert_eq!(
+        authority.observe_checkpoint_operation(
+            &node,
+            &CheckpointReceipt {
+                plan: plan.clone(),
+                disposition: HostDisposition::Cleaned {
+                    reason: Failure::TargetEnded,
+                    evidence: evidence()
+                },
+            },
+            NOW
+        ),
+        Err(PortError::Conflict)
+    );
+    let state = Arc::new(Mutex::new(HostState {
+        original: Some(dispatch.clone()),
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    let original = application(&authority, hosts.clone());
+
+    // Old host / unknown observation must leave the same claim and B pin.
+    assert_eq!(
+        original
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    // A structurally valid but different Destroy from the original peer is
+    // insufficient. Center compares its independently committed exact key.
+    let mut foreign = terminal.clone();
+    foreign.request.request.binding.key.sequence = 4.try_into().unwrap();
+    assert!(dispatch.matches_terminal(&foreign));
+    state.lock().unwrap().ended_before_prepare = Some(foreign);
+    assert_eq!(
+        original
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::Conflict)
+    );
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    let before = fixture.durable_block().1;
+    {
+        let mut host = state.lock().unwrap();
+        host.ended_before_prepare = Some(terminal);
+        host.lose_restore_terminal_cas = Some(Arc::clone(&proxy));
+    }
+    assert_eq!(
+        original
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_ne!(
+        fixture.durable_block().1,
+        before,
+        "the terminal decision reached Redis before its lost ACK"
+    );
+    assert_eq!(state.lock().unwrap().calls.len(), 3);
+    drop(original);
+    drop(authority);
+    fixture.stop();
+    fixture.start();
+    let (ledger, _) = RedisLedger::open(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    let restarted = application(&authority, hosts);
+    restarted
+        .checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let result = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        !authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint(&key.owner, checkpoint, NOW)
+            .unwrap(),
+        saved
+    );
+    assert!(
+        authority
+            .observe_checkpoint_operation(
+                &node,
+                &CheckpointReceipt {
+                    disposition: prepared(&plan),
+                    plan,
+                },
+                NOW
+            )
+            .is_err()
+    );
+    restarted
+        .checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().calls.len(),
+        3,
+        "the committed key does not redispatch"
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+            .unwrap(),
+        result
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|action| *action == RestorePreparationAction::ObserveEndedBeforePrepare)
+    );
     stop.send(()).unwrap();
     server.await.unwrap();
 }

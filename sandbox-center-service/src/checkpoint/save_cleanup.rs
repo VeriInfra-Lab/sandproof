@@ -77,6 +77,7 @@ impl Record {
         match &self.progress {
             Progress::Claimed {
                 exit_anchor: Some(anchor),
+                ..
             } if anchor.parent == receipt.parent && anchor.confirmed_exit() => {
                 // A lost first reply can be recovered from the authenticated
                 // old host. Preserve its host-only fact before terminal CAS.
@@ -132,7 +133,7 @@ impl Record {
                 .transpose()
         };
         let progress = match &self.progress {
-            Progress::Claimed { exit_anchor } => Progress::SaveCleaningUp {
+            Progress::Claimed { exit_anchor, .. } => Progress::SaveCleaningUp {
                 evidence,
                 exit_anchor: exit_anchor.clone(),
             },
@@ -240,18 +241,16 @@ impl Record {
 
     fn save_exit_anchor(&self) -> Option<&SaveExitAnchor> {
         match &self.progress {
-            Progress::Claimed { exit_anchor } | Progress::SaveCleaningUp { exit_anchor, .. } => {
-                exit_anchor.as_deref()
-            }
+            Progress::Claimed { exit_anchor, .. }
+            | Progress::SaveCleaningUp { exit_anchor, .. } => exit_anchor.as_deref(),
             _ => None,
         }
     }
 
     fn save_exit_anchor_mut(&mut self) -> Option<&mut SaveExitAnchor> {
         match &mut self.progress {
-            Progress::Claimed { exit_anchor } | Progress::SaveCleaningUp { exit_anchor, .. } => {
-                exit_anchor.as_deref_mut()
-            }
+            Progress::Claimed { exit_anchor, .. }
+            | Progress::SaveCleaningUp { exit_anchor, .. } => exit_anchor.as_deref_mut(),
             _ => None,
         }
     }
@@ -382,8 +381,15 @@ fn original_save_source_ended<'a>(
     {
         return Err(DecisionError::Conflict);
     }
+    original_lifecycle_source_ended(center, parent)
+}
+
+pub(super) fn original_lifecycle_source_ended<'a>(
+    center: &'a CenterState,
+    parent: &LifecycleAccessIdentity,
+) -> Result<&'a TerminalLifecycleObservation, DecisionError> {
     let session = center
-        .lifecycle_session(owner, &parent.session)
+        .lifecycle_session(&parent.operation.owner, &parent.session)
         .ok_or(DecisionError::Conflict)?;
     let (last, before) = session
         .operations()

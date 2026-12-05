@@ -868,3 +868,33 @@ impl ControllerJournal {
         Ok((saved.plan, files))
     }
 }
+
+// Preparation, its dispatch permit, SDK state and rollback have the reader
+// or fence as a prerequisite. Read those tables too so inconsistent records
+// cannot become positive absence evidence. A retired history window cannot
+// certify absence, even when the current rows happen to be empty.
+pub(super) fn no_checkpoint_restore_work(
+    connection: &Connection,
+    root: &Path,
+    operation: &OperationKey,
+) -> Result<bool, JournalError> {
+    bound_root(connection, root)?;
+    history::require_open(connection, operation)?;
+    let bytes = serde_json::to_vec(operation)?;
+    Ok(connection.query_row(
+        "SELECT NOT (
+            EXISTS(SELECT 1 FROM host_checkpoint_material_reader WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_preparation WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_preparation_dispatch WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_rollback WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_fence WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_branch_fence WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_successor_source WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk_route WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_source_retired WHERE operation=?1)
+        )",
+        [bytes],
+        |row| row.get(0),
+    )?)
+}

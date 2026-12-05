@@ -720,7 +720,11 @@ impl AuthorityPort for SharedBusinessAuthority {
         let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
             ledger
                 .settle_restore_carrier_exit(&center, result, now_ms)
-                .map(|restore| ledger.retain_save_source_exit(&center, result) || restore)
+                .map(|restore| {
+                    let claimed = ledger.retain_claimed_restore_exit(&center, result);
+                    let save = ledger.retain_save_source_exit(&center, result);
+                    restore || claimed || save
+                })
         })?;
         if !settled && center == current.center {
             return Ok(());

@@ -48,7 +48,7 @@ impl SharedBusinessAuthority {
     }
 }
 
-use super::{CheckpointPlan, WorkPosition};
+use super::{CheckpointLedger, CheckpointPlan, Progress, WorkPosition};
 use sandproof_protocol::{
     checkpoint::restore::{RestoreDispatch, RestorePoll},
     lifecycle::{ContentDigest, LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION},
@@ -98,9 +98,6 @@ pub(crate) fn restore_dispatch_in(
     let Action::Restore { expected, .. } = &plan.request.action else {
         return Err(PortError::Invalid);
     };
-    let Allocation::Restore { execution } = &plan.allocation else {
-        return Err(PortError::Invalid);
-    };
     let version = plan.lifecycle_version.ok_or(PortError::Invalid)?;
     let parent = center
         .lifecycle_session(&plan.operation.owner, &expected.execution.session)
@@ -112,11 +109,9 @@ pub(crate) fn restore_dispatch_in(
                 .find(|intent| intent.accepted_version == version)
         })
         .ok_or(PortError::NotFound)?;
-    let dispatch = RestoreDispatch {
-        source_route: plan.source_route.clone(),
-        operation: plan.operation.clone(),
-        request: plan.request.clone(),
-        carrier: LifecycleAccessIdentity {
+    restore_dispatch_with_carrier(
+        plan,
+        LifecycleAccessIdentity {
             protocol_version: PROTOCOL_VERSION,
             center: parent.center.clone(),
             node: parent.request.binding.node.clone(),
@@ -125,16 +120,121 @@ pub(crate) fn restore_dispatch_in(
             accepted_version: parent.accepted_version,
             incarnation: expected.execution.incarnation,
         },
+    )
+}
+
+fn restore_dispatch_with_carrier(
+    plan: &CheckpointPlan,
+    carrier: LifecycleAccessIdentity,
+) -> Result<RestoreDispatch, PortError> {
+    let Allocation::Restore { execution } = &plan.allocation else {
+        return Err(PortError::Invalid);
+    };
+    let dispatch = RestoreDispatch {
+        source_route: plan.source_route.clone(),
+        operation: plan.operation.clone(),
+        request: plan.request.clone(),
+        carrier,
         candidate: execution.clone(),
         template_revision: plan.template_revision.clone(),
         manifest: plan.input_manifest.ok_or(PortError::Invalid)?,
         adoption: plan.input_adoption.ok_or(PortError::Invalid)?,
         original_prepare: prepare_digest(plan)?,
     };
-    if dispatch.carrier.node == plan.host && dispatch.valid() {
+    if dispatch.carrier.node == plan.host
+        && plan.lifecycle_version == Some(dispatch.carrier.accepted_version)
+        && dispatch.valid()
+    {
         Ok(dispatch)
     } else {
         Err(PortError::Conflict)
+    }
+}
+
+use sandproof_center_core::CenterState;
+use sandproof_protocol::{checkpoint::TargetId, lifecycle::TerminalLifecycleObservation};
+use serde::{Deserialize, Serialize};
+
+/// Only the original carrier is new to the immutable checkpoint plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreExitAnchor {
+    carrier: LifecycleAccessIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<TerminalLifecycleObservation>,
+}
+
+impl RestoreExitAnchor {
+    pub(crate) fn at_claim(center: &CenterState, plan: &CheckpointPlan) -> Option<Box<Self>> {
+        let dispatch = restore_dispatch_in(center, plan).ok()?;
+        matches!(&dispatch.candidate.target, TargetId::Original { .. }).then(|| {
+            Box::new(Self {
+                carrier: dispatch.carrier,
+                terminal: None,
+            })
+        })
+    }
+
+    pub(super) fn valid_for(&self, plan: &CheckpointPlan) -> bool {
+        restore_dispatch_with_carrier(plan, self.carrier.clone()).is_ok_and(|dispatch| {
+            matches!(&dispatch.candidate.target, TargetId::Original { .. })
+                && self
+                    .terminal
+                    .as_ref()
+                    .is_none_or(|terminal| dispatch.matches_terminal(terminal))
+        })
+    }
+}
+
+impl super::Record {
+    pub(crate) fn restore_exit_observation(
+        &self,
+    ) -> Option<(RestoreDispatch, &TerminalLifecycleObservation)> {
+        let Progress::Claimed {
+            restore_exit: Some(anchor),
+            ..
+        } = &self.progress
+        else {
+            return None;
+        };
+        Some((
+            restore_dispatch_with_carrier(&self.plan, anchor.carrier.clone()).ok()?,
+            anchor.terminal.as_ref()?,
+        ))
+    }
+}
+
+impl CheckpointLedger {
+    pub(crate) fn retain_claimed_restore_exit(
+        &mut self,
+        center: &CenterState,
+        terminal: &TerminalLifecycleObservation,
+    ) -> bool {
+        let mut changed = false;
+        for row in &mut self.records {
+            let Progress::Claimed { restore_exit, .. } = &mut row.progress else {
+                continue;
+            };
+            // A pre-upgrade claim gains an anchor only where Center can
+            // still reconstruct the exact accepted original dispatch.
+            let Some(mut anchor) = restore_exit
+                .clone()
+                .or_else(|| RestoreExitAnchor::at_claim(center, &row.plan))
+            else {
+                continue;
+            };
+            if anchor.terminal.is_some()
+                || super::save_cleanup::original_lifecycle_source_ended(center, &anchor.carrier)
+                    .ok()
+                    != Some(terminal)
+            {
+                continue;
+            }
+            anchor.terminal = Some(terminal.clone());
+            *restore_exit = Some(anchor);
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -163,6 +263,17 @@ pub trait CheckpointRestoreHost {
     ) -> Result<Option<RestoreActivationReceipt>, PortError> {
         Err(PortError::OutcomeUnknown)
     }
+    /// Query a no-Prepare receipt after the original carrier terminated.
+    ///
+    /// # Errors
+    /// An old or inconclusive host grants no cleanup authority.
+    fn restore_ended_before_prepare(
+        &self,
+        _dispatch: &RestoreDispatch,
+    ) -> Result<Option<RestorePreparationReceipt>, PortError> {
+        Err(PortError::OutcomeUnknown)
+    }
+
     /// Send the exact original plan once, or observe it without redispatch.
     ///
     /// # Errors
@@ -288,6 +399,19 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         }
         if !work.material_reader_held {
             return Err(PortError::Conflict);
+        }
+        if let Some(dispatch) = authority.checkpoint_restore_exit_dispatch(host, key)? {
+            if let Some(receipt) = receiver.restore_ended_before_prepare(&dispatch)? {
+                if receipt.dispatch != dispatch {
+                    return Err(PortError::Conflict);
+                }
+                authority.confirm_checkpoint_restore_ended_before_prepare(
+                    host,
+                    &receipt,
+                    self.now()?,
+                )?;
+            }
+            return authority.checkpoint_restore_selection(&work.plan);
         }
         let (dispatch, poll) = authority.checkpoint_restore_dispatch(host, key)?;
         let Some(receipt) = receiver.restore_preparation(&dispatch, poll)? else {

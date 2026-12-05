@@ -921,3 +921,159 @@ fn registered_wholecheckpoint_revision_is_charged_to_sql_capacity_atomically() {
     );
     assert!(has_revision_table(&candidate));
 }
+
+#[test]
+fn no_prepare_receipt_requires_confirmed_destroy_and_open_checkpoint_history() {
+    use sandproof_protocol::{
+        checkpoint::{
+            Action, Request, TargetExecution, TargetId, TargetPrecondition,
+            restore::RestoreDispatch,
+        },
+        lifecycle::{ContentDigest, LifecycleAccessIdentity},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let materials = dir.path().join("materials");
+    std::fs::create_dir(&materials).unwrap();
+    let mut journal = fixture::initialize(&path);
+    let (create, admission, _) = inputs();
+    journal
+        .configure_checkpoint_materials(
+            &materials,
+            crate::HostCheckpointMaterialLimits {
+                max_bytes: 1048576,
+                max_checkpoints: 4,
+            },
+        )
+        .unwrap();
+    let (local, terminal) = finish(&mut journal, &create, admission, true);
+    let carrier_binding = &create.request.binding;
+    let LifecycleOperation::Create {
+        target_incarnation, ..
+    } = create.request.operation
+    else {
+        panic!();
+    };
+    let carrier = LifecycleAccessIdentity {
+        protocol_version: carrier_binding.protocol_version,
+        center: create.center.clone(),
+        node: carrier_binding.node.clone(),
+        session: carrier_binding.session.clone(),
+        operation: carrier_binding.key.clone(),
+        accepted_version: create.accepted_version,
+        incarnation: target_incarnation,
+    };
+    let mut b = crate::controller::checkpoint_material::tests::plan("b", 1);
+    b.operation = carrier.operation.clone();
+    b.operation.sequence = 98.try_into().unwrap();
+    b.source.node = carrier.node.clone();
+    b.source.session = carrier.session.clone();
+    b.source.incarnation = carrier.incarnation;
+    b.template_revision = revision(&create).clone();
+    assert_eq!(
+        journal
+            .reserve_checkpoint_materials(&materials, &b)
+            .unwrap(),
+        crate::HostCheckpointMaterialReservation::Accepted
+    );
+    crate::controller::checkpoint_material::tests::stage_test_inputs(&mut journal, &materials, &b);
+    let adopted = journal.adopt_checkpoint_materials(&materials, &b).unwrap();
+    let source = TargetExecution {
+        session: carrier.session.clone(),
+        incarnation: target_incarnation,
+        target: TargetId::Original {
+            session: carrier.session.clone(),
+        },
+        generation: 1.try_into().unwrap(),
+    };
+    let mut key = carrier_binding.key.clone();
+    key.sequence = 99.try_into().unwrap();
+    let dispatch = RestoreDispatch {
+        operation: key.clone(),
+        request: Request {
+            protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+            window: key.window,
+            sequence: key.sequence,
+            action: Action::Restore {
+                expected: TargetPrecondition {
+                    execution: source.clone(),
+                    version: 1,
+                },
+                checkpoint: "b".try_into().unwrap(),
+            },
+        },
+        carrier,
+        source_route: None,
+        candidate: TargetExecution {
+            generation: 2.try_into().unwrap(),
+            ..source
+        },
+        template_revision: revision(&create).clone(),
+        manifest: adopted.manifest_sha256,
+        adoption: adopted.digest().unwrap(),
+        original_prepare: ContentDigest::from_sha256([3; 32]),
+    };
+    let context = context();
+    let observe = |journal: &ControllerJournal| {
+        journal.restore_ended_before_prepare(&materials, &dispatch, &context)
+    };
+    assert_eq!(observe(&journal).unwrap(), None);
+    release(&mut journal, local, &terminal);
+    assert_eq!(observe(&journal).unwrap(), None);
+    retire(&mut journal, &terminal);
+    assert_eq!(observe(&journal).unwrap().as_ref(), Some(&terminal));
+
+    drop(journal);
+
+    let mut journal = fixture::open(&path);
+    fixture::refresh_epoch(&mut journal);
+    assert_eq!(observe(&journal).unwrap().as_ref(), Some(&terminal));
+    assert!(matches!(
+        journal.require_checkpoint_reader_destination(&dispatch.carrier, &context, 100),
+        Err(JournalError::Conflict)
+    ));
+    // A material reader in the original ledger remains a blocker even
+    // when the authenticated carrier has an independent terminal stamp.
+    let mut previous = dispatch.clone();
+    previous.operation.sequence = 97.try_into().unwrap();
+    previous.request.sequence = previous.operation.sequence;
+    let work = crate::CheckpointMaterialWork {
+        operation: previous.operation.clone(),
+        node: previous.carrier.node.clone(),
+        material: crate::CheckpointMaterialBinding {
+            checkpoint: b.checkpoint,
+            manifest: previous.manifest,
+            adoption: previous.adoption,
+        },
+        destination: Some(previous.carrier.clone()),
+    };
+    journal
+        .with_checkpoint_reader(&materials, &work, |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        journal
+            .restore_ended_before_prepare(&materials, &previous, &context)
+            .unwrap(),
+        None
+    );
+    assert_eq!(observe(&journal).unwrap().as_ref(), Some(&terminal));
+    assert_eq!(
+        journal
+            .retire_checkpoint_history(
+                &materials,
+                &crate::controller::checkpoint_material::CheckpointHistoryRetirement {
+                    node: dispatch.carrier.node.clone(),
+                    owner: key.owner,
+                    closed_through: key.window,
+                    operations: Vec::new(),
+                }
+            )
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        observe(&journal),
+        Err(JournalError::ObsoleteReceipt)
+    ));
+}
