@@ -414,6 +414,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         if current != *intent {
             return Ok(false);
         }
+        if let Some(completed) = self.reconcile_frozen_lifecycle(intent, deadline)? {
+            return Ok(completed);
+        }
         let budget = time_left(deadline)?;
         let Ok(received) = self.hosts.record_lifecycle(intent, budget) else {
             return Ok(false);

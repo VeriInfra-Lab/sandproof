@@ -287,6 +287,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
+        self.observe_lifecycle_resume_scoped(intent, context, false)
+    }
+
+    pub(super) fn observe_lifecycle_resume_scoped(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
         use sandproof_protocol::lifecycle::ResumeObservation;
         if !matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
             return Err(JournalError::UnsupportedInput);
@@ -297,7 +306,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(observation) = self.observe_restore_state_lost(intent, context)? {
             return Ok(observation);
         }
-        let view = self.observe_lifecycle_execution(intent, context)?;
+        let view =
+            self.observe_lifecycle_execution_scoped(intent, context, require_branch_readback)?;
         record_resume_pending(
             &view,
             &RESUME_PENDING_EMITTED,
@@ -315,6 +325,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        self.observe_lifecycle_execution_scoped(intent, context, false)
+    }
+
+    fn observe_lifecycle_execution_scoped(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
         let (candidate, host, before, restore) = {
             let inner = self
@@ -341,7 +360,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let before =
                 super::data_credentials::verify_target(&inner, local.sandbox, generation).is_ok();
             let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
-                Some(inner.journal.lifecycle_restore_work(intent, context)?)
+                Some(inner.journal.lifecycle_restore_observation_work(
+                    intent,
+                    context,
+                    require_branch_readback,
+                )?)
             } else {
                 None
             };

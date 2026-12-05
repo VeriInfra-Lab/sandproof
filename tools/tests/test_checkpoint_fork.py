@@ -27,7 +27,7 @@ from tools.hot_fanout.checkpoint_linux import LinuxCheckpoint, Process, _criu, _
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
 from tools.hot_fanout.service import _dispatch
-from tools.hot_fanout.whole_vm import WholeVmGuest
+from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest
 from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
@@ -307,6 +307,61 @@ class HistoricalForkTests(unittest.TestCase):
             self.assertEqual(guest.dispatch({"version": 1, "operation": wire, "restore": changed})["status"],
                              "unknown")
         self.effects.discard.assert_called_once()
+
+    def test_appended_close_reopens_original_cleanup_without_removing_sibling(self):
+        self.effects.discard = Mock(side_effect=[False, True])
+        self.listeners.launch.return_value["members"] = []
+        self.listeners.discarded.return_value = True
+        guest, freeze, binding = self.frozen_pair()
+        roster = freeze["freeze"]["members"]
+        proof_fields = ("keeper_pid keeper_start_ticks worker_pid worker_start_ticks pid_namespace "
+                        "cgroup_device cgroup_inode mount_id listener_port listener_pid "
+                        "listener_start_ticks listener_pid_namespace listener_cgroup_inode").split()
+        proofs = {member["target"]["sandbox"]: dict(
+            zip(proof_fields, (11, 12, 13, 14, 15, 16, 17, 18, member["target"]["port"], 20, 21, 22, 23)),
+            kind="retained") for member in roster}
+        self.listeners.evidence.side_effect = lambda plan, _row, **_: proofs[plan.candidate_id]
+        self.assertEqual(guest.dispatch(freeze)["status"], "frozen")
+        self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_bind_runtime",
+                                         "binding": binding})["status"], "bound")
+        self.listeners.replace.return_value = {"envd": {"pid": 77}, "members": []}
+        token = "9" * 64
+        works = [{"binding": binding, "roster_sha256": "c" * 64, "decision_sha256": "f" * 64,
+                  "member": member, "credential_sha256": hashlib.sha256(token.encode()).hexdigest()}
+                 for member in roster]
+        installs = [{"version": 1, "operation": "checkpoint_restore_whole_vm_branch",
+                     "restore": work, "token": token} for work in works]
+        replies = [guest.dispatch(request) for request in installs]
+        self.assertEqual([reply["status"] for reply in replies], ["installed", "installed"])
+        cleanup = {"binding": binding, "roster_sha256": "c" * 64,
+                   "original_decision_sha256": "f" * 64, "member": roster[0],
+                   "installed_outcome_sha256": _installed_digest(works[0], replies[0]["proof"])}
+        call = {"version": 1, "operation": "checkpoint_reconfirm_restored_whole_vm_branch", "cleanup": cleanup}
+        read = dict(call, operation="checkpoint_observe_reconfirmed_whole_vm_branch")
+        wrong = dict(call, cleanup=dict(cleanup, installed_outcome_sha256="0" * 64))
+        self.assertEqual(guest.dispatch(wrong)["status"], "unknown")
+        self.assertEqual(guest.dispatch(read)["status"], "unknown")
+        self.effects.discard.assert_not_called()
+        self.assertEqual(guest.dispatch(call)["status"], "unknown")
+        self.assertTrue(guest.blocks_fanout())
+        self.assertEqual(guest.dispatch(installs[0])["status"], "unknown")
+        reopened = WholeVmGuest(self.fork, guest.fanout)
+        with patch("tools.hot_fanout.whole_vm._port_rows", return_value=[]):
+            self.assertEqual(reopened.dispatch(read)["status"], "unknown")
+            cleaned = reopened.dispatch(call)
+            self.assertEqual(cleaned["proof"], {
+                "kind": "discard", "processes_gone": True, "mounts_released": True,
+                "listener_closed": True, "authorization_revoked": True,
+            })
+            self.assertEqual(reopened.dispatch(read), cleaned)
+            self.assertEqual(reopened.dispatch(call), cleaned)
+            self.assertFalse(reopened.blocks_fanout())
+            self.assertEqual(reopened.dispatch(installs[0])["status"], "unknown")
+            sibling_read = {"version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
+                            "restore": works[1]}
+            self.assertEqual(reopened.dispatch(sibling_read), replies[1])
+        self.assertEqual(self.effects.discard.call_count, 2)
+        self.assertEqual(self.listeners.replace.call_count, 2)
 
     def test_failed_credential_replacement_returns_original_errno_without_retrying(self):
         self.effects.discard = Mock(return_value=True)
