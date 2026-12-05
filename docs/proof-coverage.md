@@ -3304,6 +3304,7 @@ Rust 用例穷举请求、中心、操作种类、父 VM 和端口是否匹配�
 在真实 Rust 中移除父 VM 比较，原用例与使用错误生成函数的原定理分别失败。
 五个比较值的来源、请求时序和实际派发仍由本节的调用方核对、mTLS 和 SQLite 回归覆盖。
 [原始结果、错误版及适用提交](https://github.com/VeriInfra-Lab/sandproof/pull/1216#issuecomment-7351800832)
+同步后的独立 Rust 验收目标和工具入口见 [QEDup 试点说明](../verification/qedup/README.md)。
 
 原 Tokio 边界的源码核对覆盖 join 结果进入同步决策、先授权后正文、唯一转发入口，
 以及只有明确在启动前受阻的 `DataGateBusy` 才能重取原资格。新的确定性组件检查
