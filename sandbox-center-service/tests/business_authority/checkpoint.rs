@@ -92,6 +92,7 @@ fn checkpoint_authority(
     )
 }
 
+#[derive(Clone, Copy)]
 struct CheckpointFixtureCapacity {
     max_operations: u16,
     fanout: u16,
