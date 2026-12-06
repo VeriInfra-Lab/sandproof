@@ -314,8 +314,10 @@ Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读�
 `fork-client-cancel` 也可用[专用驱动](../tests/system/training_checkpoint_fork_reply_loss.py)
 执行。调用者只发一次初始 Fork POST，保持原回复未读，使用第二条连接和原 Redis 只读快照核对
 同键已受理，再关闭原连接。随后只 GET 原键取得终态，成功后另外执行同参重放及异参 409，
-重查同一 Redis 分配与 SQLite 准备。原回执保留 `effect-submission.json` 与
-`effect-replay.json`；宿主子项启动回包故障另行验收。失败片可选择
+重查同一 Redis 分配与 SQLite 准备。已启动部署保留 `effect-submission.json` 与 `effect-replay.json`。从零启动时，普通门 A 冷派生
+命令加 `--gate-b-fork-reply-loss`，沿用相同的 stock 渲染选项，从原父 VMM 已退出的 B 取证。
+保留 `cold-fork-submission.json`、`cold-fork-replay.json`、原载体与退场回执。宿主子项启动
+回包故障另行验收。失败片可选择
 `selection-abort`、`selection-reply-loss`、
 `coexistence-budget` 或 `fork-partial-start`，传 `--fault-directory` 接原故障生产者。并存不足
 须真实返回 429、原键查询 404、原 Redis 和 SQLite 无原工作，C 继续。部分派生在原屏障

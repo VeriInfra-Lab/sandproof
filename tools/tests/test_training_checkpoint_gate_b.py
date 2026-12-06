@@ -30,7 +30,8 @@ from training_checkpoint_gate_b import (
     replay, selection_reply_loss_proof, submit, verify_reopened_restore_fence,
 )
 from training_checkpoint_whole_root import (
-    WHOLE_ROOT_SCOPE, check_initial_root, connect_error_facts, install, read_package_assets, restored_b, run_restore_slice,
+    WHOLE_ROOT_SCOPE, check_initial_root, connect_error_facts, install, open_cold_slice, read_package_assets,
+    restored_b, run_restore_slice,
 )
 
 
@@ -523,6 +524,44 @@ class GateBTests(unittest.TestCase):
             stores.read_work.return_value = dict(plans=['second', 'first'])
             with self.assertRaisesRegex(ValueError, 'changed the admitted Fork'):
                 verify_replay(stores, ROOT, key, {}, view, 'B', 'sha', 2, original)
+
+    def test_cold_reply_loss_uses_original_slot_and_only_replays_after_ready(self):
+        source, execution = dict(pid=7), dict(session='parent')
+        key = dict(deployment='d', owner='1', window=1, sequence=4)
+        manifest = bytes(range(32))
+        adoption = 'host-adoption'
+        checkpoint = dict(checkpoint='B')
+        bundle = dict(source=dict(execution=execution, physical=dict(source=source)),
+                      save=dict(result=dict(operation=key, outcome=dict(completion=dict(checkpoint=checkpoint)))),
+                      adoption=dict(manifest_sha256=manifest.hex(), protected_path='/original/B'),
+                      redis=dict(record=dict(progress=dict(disposition=dict(adoption=adoption)))))
+        branches = [dict(session='carrier', target=dict(kind='branch', branch=f'branch-{i}')) for i in range(2)]
+        view = dict(operation=key, outcome=dict(state='ready', completion=dict(
+            kind='forked', branches=[dict(execution=branch) for branch in branches])))
+        client, routes, store, runtime = Mock(owner='1'), Mock(), Mock(node=dict(deployment_id='d')), Mock()
+        client.read_json.return_value = checkpoint
+        routes.key.return_value = key
+        store.center.return_value = dict(prepared=['first', 'second'])
+        store.read_work.return_value = dict(completed=2, evidence=['first', 'second'])
+        store.matching.return_value = [dict(plan=dict(historical=dict(captured=execution, managed_create={}),
+                                                    input_manifest=list(manifest), input_adoption=adoption))]
+        with ExitStack() as stack:
+            alive = stack.enter_context(patch('training_checkpoint_whole_root.original_process', return_value=True))
+            write = stack.enter_context(patch('training_checkpoint_whole_root.write_once'))
+            stack.enter_context(patch('training_checkpoint_whole_root.verify_files'))
+            stack.enter_context(patch('training_checkpoint_whole_root.prove_new_carrier'))
+            submitted = stack.enter_context(patch('training_checkpoint_whole_root.submit', return_value=({}, view)))
+            replayed = stack.enter_context(patch('training_checkpoint_whole_root.replay'))
+            verify = stack.enter_context(patch('training_checkpoint_fork_reply_loss.verify_replay'))
+            with self.assertRaisesRegex(ValueError, 'retired B required'):
+                open_cold_slice(runtime, client, routes, store, bundle, ROOT, 10, count=2, reply_loss=True)
+            submitted.assert_not_called()
+            alive.return_value = False
+            open_cold_slice(runtime, client, routes, store, bundle, ROOT, 10, count=2, reply_loss=True)
+            self.assertIs(submitted.call_args.kwargs['abandoned_fork_store'], store)
+            replayed.assert_called_once_with(routes, client, {}, view)
+            self.assertEqual(verify.call_args.kwargs['label'], 'cold-fork')
+            self.assertEqual(write.call_args.args[0].name, 'cold-fork-replay.json')
 
     def test_original_sqlite_reader_rejects_another_saved_manifest(self):
         key = dict(deployment='d', owner='1', window=1, sequence=3)

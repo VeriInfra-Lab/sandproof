@@ -28,8 +28,8 @@ def abandon_fork_reply(routes, request, stores):
                 closed_monotonic_ns=time.monotonic_ns(), **admitted)
 
 
-def verify_replay(stores, output, key, request, view, checkpoint, manifest, count, original):
-    submission = original_json(output/'effect-submission.json', 65536)
+def verify_replay(stores, output, key, request, view, checkpoint, manifest, count, original, *, label='effect'):
+    submission = original_json(output / (label + '-submission.json'), 65536)
     loss = submission['reply_loss']
     center = stores.center(key, request, view)
     host = stores.read_work(checkpoint, manifest, key, count)
