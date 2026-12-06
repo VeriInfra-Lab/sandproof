@@ -1650,7 +1650,7 @@ fn corruption_call(
             operation: reader.operation.clone(),
             targets: vec![BranchTarget {
                 sandbox: "branch-original".try_into().unwrap(),
-                port: 7701_u16.try_into().unwrap(),
+                port: 31_001_u16.try_into().unwrap(),
             }],
             action: BranchControlAction::Start {},
         },
@@ -1661,6 +1661,10 @@ fn corruption_call(
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise both concrete SQLite commit outcomes through the same original reader"
+)]
 fn historical_fork_confirmed_corruption_is_durable_without_retirement() {
     use crate::application::branching::{
         BranchControlAction,
@@ -1691,7 +1695,7 @@ fn historical_fork_confirmed_corruption_is_durable_without_retirement() {
         let displaced = fixture.database.with_extension("displaced");
         fs::rename(material.join("0"), &displaced).unwrap();
         fs::write(material.join("0"), vec![b'x'; IMAGE.len()]).unwrap();
-        fs::set_permissions(material.join("0"), Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(material.join("0"), fs::Permissions::from_mode(0o400)).unwrap();
 
         let inspect = |journal: &mut ControllerJournal| {
             journal
