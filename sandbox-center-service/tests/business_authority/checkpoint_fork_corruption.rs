@@ -21,15 +21,14 @@ impl HistoricalForkHost for OriginalHost<'_> {
         original: &CheckpointPlan,
         work: HistoricalHostWork<'_>,
     ) -> Result<Option<HistoricalHostReceipt>, PortError> {
-        let material = match (work, self.observation) {
-            (
-                HistoricalHostWork::Observe(material),
-                HistoricalForkObservation::MaterialCorrupt { .. },
-            )
-            | (HistoricalHostWork::Discard(material), HistoricalForkObservation::Cleaned(_)) => {
-                material
-            }
-            _ => panic!("reconcile only the original claimed operation"),
+        let ((
+            HistoricalHostWork::Observe(material),
+            HistoricalForkObservation::MaterialCorrupt { .. },
+        )
+        | (HistoricalHostWork::Discard(material), HistoricalForkObservation::Cleaned(_))) =
+            (work, self.observation)
+        else {
+            panic!("reconcile only the original claimed operation");
         };
         assert_eq!(material.reader, original.operation);
         assert_eq!(Some(material.adoption), original.input_adoption);
