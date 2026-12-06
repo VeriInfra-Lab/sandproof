@@ -185,8 +185,7 @@ impl LinuxWorker {
         let secret = self.secret(context.binding.sandbox, context.binding.generation)?;
         let protected_parent = self.persistent_unload_parent(&secret)?;
         let template = secret
-            .template
-            .as_ref()
+            .boot_template()?
             .ok_or("Full requires original sealed managed-template provenance")?;
         let runtime_config = self.runtime_config(context.binding.sandbox, context.binding.vm)?;
         if self.require_checkpoint_snapshot_pin(&secret)?
@@ -201,7 +200,7 @@ impl LinuxWorker {
             self.host_bootstrap_inputs(),
         )?;
         let compatibility = expected_compatibility(
-            template,
+            &template,
             runtime.boot_plan_digest()?,
             tool,
             original.host_bootstrap.policy,
@@ -229,7 +228,7 @@ impl LinuxWorker {
             context,
             runtime,
             runtime_config,
-            template: template.clone(),
+            template: template.into_owned(),
             template_pin: secret.hot_fanout.clone(),
             protected_parent,
             request,
