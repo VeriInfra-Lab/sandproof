@@ -311,8 +311,12 @@ Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读�
 兄弟仍可访问及原 Redis 执行额度归零。
 读回复后以原键复查；原样重放保持原结果，同键修改须返回 409。
 
-`fork-client-cancel` 发原请求一次后主动关闭 HTTP 连接，随后只查原键。该片验证客户取消
-接收时的原业务连续性。失败片可选择 `selection-abort`、`selection-reply-loss`、
+`fork-client-cancel` 也可用[专用驱动](../tests/system/training_checkpoint_fork_reply_loss.py)
+执行。调用者只发一次初始 Fork POST，保持原回复未读，使用第二条连接和原 Redis 只读快照核对
+同键已受理，再关闭原连接。随后只 GET 原键取得终态，成功后另外执行同参重放及异参 409，
+重查同一 Redis 分配与 SQLite 准备。原回执保留 `effect-submission.json` 与
+`effect-replay.json`；宿主子项启动回包故障另行验收。失败片可选择
+`selection-abort`、`selection-reply-loss`、
 `coexistence-budget` 或 `fork-partial-start`，传 `--fault-directory` 接原故障生产者。并存不足
 须真实返回 429、原键查询 404、原 Redis 和 SQLite 无原工作，C 继续。部分派生在原屏障
 停住时实际枚举未发布的路由，最终核对原逐路清理和 C 继续。该驱动保持准备、发布和真实
