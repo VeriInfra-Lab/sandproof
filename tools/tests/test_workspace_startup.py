@@ -26,6 +26,48 @@ from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_whole_vm_rebind_requires_the_rotated_sdk_network_namespace(self):
+        from tools.hot_fanout import workspace_registry as module
+
+        original = object.__new__(WorkspaceRegistry)
+        keeper = Process(41, 42, 43)
+        sdk = Process(51, 52, 43)
+        plan = Mock(target="selected-branch")
+        plan.wire.return_value = {"operation_id": "prepare-selected"}
+        old = {"pid": 21, "start_ticks": 22, "pid_namespace": 43}
+        new = {"pid": sdk.pid, "start_ticks": sdk.start_ticks, "pid_namespace": sdk.pid_namespace}
+        row = {"keeper": {"pid": keeper.pid, "start_ticks": keeper.start_ticks,
+                          "pid_namespace": keeper.pid_namespace},
+               "phase": "available", "plan": plan.wire(), "sdk": old}
+        entry = SimpleNamespace(source=object(), sdk=sdk, gate=Path("/synthetic/cgroup"),
+                                port=31000, retirement_keeper=keeper)
+        original._selected = Mock(return_value=row)
+        original._selected_entry = Mock(return_value=entry)
+        original._selected_key = Mock(return_value="selected")
+        original._sdk_matches = Mock(return_value=True)
+        original._save = Mock()
+
+        with (patch.object(Process, "current", return_value=True),
+              patch.object(module, "_pids", return_value={sdk.pid}),
+              patch.object(module, "source_matches", return_value=True),
+              patch.object(module, "_owns_tcp_listener") as listener):
+            listener.side_effect = lambda _gate, _port, **opts: opts.get("network_pid") == sdk.pid
+            original.rebind_whole_vm_sdk(plan, old, {"envd": new})
+            listener.assert_called_once_with(entry.gate, entry.port, observe=True, network_pid=sdk.pid)
+            original._save.assert_called_once_with("selected", dict(row, sdk=new))
+
+            original._save.reset_mock()
+            original._selected.return_value = dict(row, sdk=new)
+            original.rebind_whole_vm_sdk(plan, old, {"envd": new})
+            original._save.assert_not_called()
+
+            original._selected.return_value = row
+            listener.side_effect = None
+            listener.return_value = False
+            with self.assertRaisesRegex(ValueError, "rotated selected source is not current"):
+                original.rebind_whole_vm_sdk(plan, old, {"envd": new})
+            original._save.assert_not_called()
+
     def test_branch_save_requires_pinned_criu_legacy_netfilter_inputs(self):
         source = Path("verified-legacy-helpers")
         good = "a" * 64

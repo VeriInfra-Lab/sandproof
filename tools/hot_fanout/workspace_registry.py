@@ -410,7 +410,7 @@ class WorkspaceRegistry:
         if (not Process(**row["keeper"]).current() or not source_matches(entry.source)
                 or not self._sdk_matches(entry.source, entry.sdk) or not entry.sdk.current()
                 or _pids(entry.gate) != {entry.sdk.pid}
-                or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
+                or not self._sdk_listener(entry)):
             raise ValueError("rotated selected source is not current")
         if updated != row:
             self._save(self._selected_key(plan.target), updated)
