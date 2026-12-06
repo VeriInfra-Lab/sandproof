@@ -367,14 +367,13 @@ impl LinuxWorker {
         launch: &super::GuestSecret,
     ) -> NodeResult<[u8; 32]> {
         let template = launch
-            .template
-            .as_ref()
+            .boot_template()?
             .ok_or("restore lacks original sealed template")?;
-        self.validate_template(template)?;
+        self.validate_template(&template)?;
         let source = work.source();
         let boot = runtime.boot_plan_digest()?;
         let expected = super::full_capture::expected_compatibility(
-            template,
+            &template,
             boot,
             provider.original_tool_digest(
                 &source.node,
