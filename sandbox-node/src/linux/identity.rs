@@ -35,10 +35,11 @@ impl LinuxWorker {
     ) -> NodeResult<RuntimeConfig> {
         let secret = self.secret_for_vm(sandbox, vm)?;
         let observed = self.observation_config(sandbox, vm, secret.template.as_ref())?;
+        let boot_template = secret.boot_template()?;
         let (workcheckpoint_legacy_mmio, workcheckpoint_kernel) =
             super::credentials::workcheckpoint_boot(
                 secret.hot_fanout.as_ref(),
-                secret.template.as_ref(),
+                boot_template.as_deref(),
             )?;
         Ok(RuntimeConfig {
             workcheckpoint_legacy_mmio,
