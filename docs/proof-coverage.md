@@ -1078,8 +1078,12 @@ HTTP 方法和请求体。数据请求沿原先的三个前缀分派。上述局
 
 
 整机名册增加可选的现役分支 Restore 身份，普通成员沿用原编码及摘要。
-来宾复核已登记的替换进程、监听和原源退役。原
-[WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+来宾复核已登记的替换进程、监听和原源退役。中心冻结在原 Redis 决议中选取已结清的替换，
+区分历史回放与现役路线，并以候选的新父代端点回执约束 Resume 和追加关闭。宿主在
+原 SQLite 事务复核同一替换和原源退役，区分原 Fork 端口与有效 SDK 端口，在原记录内结算一次。
+中心和宿主的局部回归分别使用真实 Redis 和 SQLite。中心发布诊断目前由受控宿主回执供给，
+生产来宾的选定成员安装、清理和新代回执仍需接通及验收。
+原 [WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 仍以已确认的名单为前提，不覆盖替换身份的双账本来源、目标代安装或旧凭据撤销。
 原冻结封口保持各自的源输入。本批未更新冻结摘要或添加实现对应。
 
