@@ -1,10 +1,13 @@
 """Keep the exact Host log and project only the original Selection operation."""
 import hashlib
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from tools import checkpoint_freeze_selection as selection
 from tools.checkpoint_freeze_selection import archive, events
 
 
@@ -51,3 +54,11 @@ class FreezeSelectionArchive(unittest.TestCase):
         self.assertEqual(events(wrong, None), (None, []))
         partial = self.line(self.operation, "worker-confirmation", "confirmed").rstrip(b"\n")
         self.assertEqual(events(partial, {"key": self.key}), (self.operation, []))
+
+    def test_embedded_launcher_and_reviewer_admit_exact_operator_environment(self):
+        environment = dict(OPERATOR_MODE="normal", OPERATOR_MEDIA="/operator/media.json",
+                           OPERATOR_MEDIA_SHA256="a" * 64)
+        with (patch.dict(os.environ, environment, clear=True),
+              patch.object(selection, "admit", autospec=True) as admit):
+            self.assertIs(selection.from_env(), admit.return_value)
+            admit.assert_called_once_with("normal", "/operator/media.json", "a" * 64)

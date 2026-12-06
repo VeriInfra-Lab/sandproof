@@ -136,16 +136,21 @@ def admit(mode, source, pin):
         assets.SEALED[REVISION] = saved
 
 
+def from_env():
+    """Use the same admission for the launcher, reviewer and media CLI."""
+    return admit(os.environ["OPERATOR_MODE"], os.environ["OPERATOR_MEDIA"],
+                 os.environ["OPERATOR_MEDIA_SHA256"])
+
+
 def media_main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("render", "run"))
     args, rest = parser.parse_known_args()
-    mode = os.environ["OPERATOR_MODE"]
     require("--gate-b" in rest and "--gate-b-live-restore" in rest
             and not any(arg.startswith(("--cold-fork", "--gate-b-prepare-failure", "--whole-root-fork-fault",
                                         "--matrix", "--gate-a-save-reply-loss", "--gate-b-selection-reply-loss"))
                         for arg in rest), "ordinary selection differs from the reviewed scenario")
-    with admit(mode, os.environ["OPERATOR_MEDIA"], os.environ["OPERATOR_MEDIA_SHA256"]):
+    with from_env():
         sys.argv = [sys.argv[0], *rest]
         if args.action == "render":
             from gate_a_inputs import main
