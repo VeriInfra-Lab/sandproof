@@ -4,7 +4,8 @@ from copy import deepcopy
 from pathlib import Path
 
 from _gate_c_history_retirement import (
-    GATE_C_MODES, HISTORY_MODES, confirm_after_resume, retire_while_unloaded, start_history_case,
+    GATE_C_MODES, HISTORY_MODES, confirm_after_resume, history_keeps_active_members,
+    retire_while_unloaded, start_history_case,
 )
 from _training_checkpoint_routes import original_running, path_id, sdk_renewal_advances
 from lifecycle_unload_runtime import checked_source_records, original_process
@@ -274,7 +275,8 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     c = prepare_c(source, packages, workload, saved.root_b)
     home = saved.root_b['home_content']
     home_view(source, home)
-    fork, members = (None, {}) if mode == 'idle' or victim is not None else fork_members(saved, packages)
+    keep_members = mode != 'idle' and (victim is None or history_keeps_active_members(mode))
+    fork, members = fork_members(saved, packages) if keep_members else (None, {})
     before = deepcopy(runtime.runs[client.session])
     require(original_process(before['source']), 'original source VMM was not live before Unload')
     sdk_renewal = (None if client.current_acceptance == client.create_acceptance
@@ -335,11 +337,13 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     if victim is not None:
         evidence['history'] = dict(victim=victim, retired=retired,
                                   resumed=confirm_after_resume(runtime, saved, victim, retired))
+        if members:
+            evidence['member_source'] = saved.checkpoint['checkpoint']
     elif mode == 'idle':
         expected = resumed_execution(runtime, saved, resume, recovered, deadline)
         evidence['unloaded_branch_operations'] = 0
         evidence['new_branch'] = idle_new_checkpoint(runtime, saved, parent, parent_after, expected, packages, recovered)
-    else:
+    if members:
         retained, witnesses = resume_members(saved, packages, members, revoked)
         evidence.update(fork=fork, retained_members=retained, revoked_members=revoked,
                         old_credentials_closed=True, member_witnesses=witnesses,
