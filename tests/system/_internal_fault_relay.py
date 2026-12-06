@@ -640,6 +640,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _forward(self):
         relay = self.server.relay
+        save_gate = getattr(relay, 'save_receipt_gate', None)
+        if save_gate is not None and self.path == '/internal/checkpoint-save':
+            if self.command != 'POST' or len(self.headers) > 32:
+                self._reply(400, [], b'')
+                return
+            save_gate.forward(self, lambda: _Backend(relay.backend, relay.materials))
+            return
         if not allowed_path(self.path) or len(self.headers) > 32:
             self._reply(400, [], b'')
             return
@@ -818,13 +825,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Connection', 'close')
+            header_bytes = sum(map(len, self._headers_buffer)) + 2
             self.end_headers()
-            self.wfile.write(body)
+            payload_bytes = self.wfile.write(body)
+            return header_bytes, payload_bytes
         except OSError:
             # The exact center may have exited at the Ready barrier. The
             # bounded original reply was not delivered; do not count it as
             # successful or treat deliberate socket cancellation as bad data.
             self.close_connection = True
+            return 0, 0
 
 
 class InternalFaultRelay:
