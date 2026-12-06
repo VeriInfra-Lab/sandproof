@@ -581,6 +581,9 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
 读者、物理后继和精确退额的实际 Redis 变更在
 [material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+历史 Fork 的确定损坏将证据保留在原操作行，按同一 Redis CAS 先进入清退，再凭原批次全量清理
+与同一 B 读者释放回执提交既有 `checkpoint_unavailable`。宿主损坏分类、持久回执和
+这条清退终局联结尚未纳入 CenterPublication 的定理；原局部模型的阶段投影函数未改动。
 中心仅在原 Save 和关联 Delete 的结果期限及各自窗口均结束、原宿主物理退役确认后，
 回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
 原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，

@@ -55,8 +55,6 @@ pub(crate) struct BranchBatchRecord {
     state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_exit: Option<ContentDigest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    historical_material_corruption: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checkpoint_closes: Vec<CheckpointClose>,
 }
@@ -93,7 +91,6 @@ impl BranchBatchRecord {
             plan,
             state: State::Pending {},
             parent_exit: None,
-            historical_material_corruption: None,
             checkpoint_closes: Vec::new(),
         })
     }
@@ -140,23 +137,12 @@ impl BranchBatchRecord {
         }
     }
 
-    pub(crate) fn begin_historical_material_cleanup(
-        &mut self,
-        evidence: ContentDigest,
-    ) -> Result<(), BatchError> {
-        if self.parent_exit.is_some()
-            || self.historical_material_corruption.is_some()
-            || !matches!(self.state, State::Pending {})
-        {
+    pub(crate) fn begin_historical_material_cleanup(&mut self) -> Result<(), BatchError> {
+        if self.parent_exit.is_some() || !matches!(self.state, State::Pending {}) {
             return Err(BatchError::WrongPhase);
         }
         self.begin_cleanup(BranchStartFailure::CheckpointUnavailable);
-        self.historical_material_corruption = Some(evidence);
         Ok(())
-    }
-
-    pub(crate) const fn historical_material_corruption(&self) -> Option<ContentDigest> {
-        self.historical_material_corruption
     }
 
     /// Call after physical cleanup (or an authoritative observation of the

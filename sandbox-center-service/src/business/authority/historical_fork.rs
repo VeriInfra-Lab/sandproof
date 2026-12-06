@@ -20,7 +20,7 @@ use sandproof_api::PortError;
 use sandproof_center_core::{DecisionError, LifecycleSubmission, SessionPhase};
 use sandproof_center_store::authority::AuthorityState;
 use sandproof_controller_service::application::branching::{
-    BranchStartFailure, PublicBranchBatchRequest,
+    BranchStartFailure, PublicBranchBatchRequest, historical::historical_guest_reply_digest,
 };
 use sandproof_protocol::{
     ResourceId, TenantId,
@@ -346,15 +346,15 @@ impl SharedBusinessAuthority {
                     .as_ref()
                     .ok_or(DecisionError::NotFound)?;
                 let record = ledger.find(operation).ok_or(DecisionError::NotFound)?;
-                let corruption = current
-                    .metadata
-                    .branch_batches
-                    .as_ref()
-                    .and_then(|ledger| ledger.find(operation))
-                    .and_then(crate::branch_batch::BranchBatchRecord::historical_material_corruption);
-                let disposition =
-                    historical_disposition(plan, observation, targets.len(), corruption, discard_reader)
-                        .map_err(to_authority)?;
+                let corruption = record.historical_material_corruption();
+                let disposition = historical_disposition(
+                    plan,
+                    observation,
+                    targets.len(),
+                    corruption,
+                    discard_reader,
+                )
+                .map_err(to_authority)?;
                 let receipt = CheckpointReceipt {
                     plan: plan.clone(),
                     disposition,
@@ -409,11 +409,11 @@ impl SharedBusinessAuthority {
                     HistoricalForkObservation::Failed { reason, .. } => {
                         batch.begin_cleanup(*reason);
                     }
-                    HistoricalForkObservation::MaterialCorrupt { evidence } => {
+                    HistoricalForkObservation::MaterialCorrupt { .. } => {
                         if !matches!(record.work().position, WorkPosition::Claimed) {
                             return Err(DecisionError::Conflict.into());
                         }
-                        batch.begin_historical_material_cleanup(*evidence).map_err(map_error)?;
+                        batch.begin_historical_material_cleanup().map_err(map_error)?;
                     }
                     HistoricalForkObservation::Cleaned(_) => {
                         batch.confirm_cleanup(&identity).map_err(map_error)?;
@@ -429,6 +429,9 @@ impl SharedBusinessAuthority {
                     .and_then(|ledger| ledger.find_mut(operation))
                     .ok_or(DecisionError::NotFound)?;
                 record.observe(&receipt, expires);
+                if let HistoricalForkObservation::MaterialCorrupt { evidence } = observation {
+                    record.record_historical_material_corruption(*evidence);
+                }
                 if let Some(reader) = &reader {
                     record.release_reader(host, reader)?;
                 }
@@ -656,5 +659,5 @@ fn corruption_cleanup(
     }
     let reader = reader.digest().map_err(|_| PortError::Invalid)?;
     let bytes = serde_json::to_vec(&(corruption, discard, reader)).map_err(|_| PortError::Invalid)?;
-    Ok(sandproof_controller_service::application::branching::historical::historical_guest_reply_digest(&bytes))
+    Ok(historical_guest_reply_digest(&bytes))
 }

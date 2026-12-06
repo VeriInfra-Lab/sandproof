@@ -263,6 +263,8 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     historical_executions: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_material_corruption: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<MaterialRetirementStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_activation: Option<activation::Activation>,
@@ -500,6 +502,32 @@ impl CheckpointPlan {
 impl Record {
     pub(crate) const fn plan(&self) -> &CheckpointPlan {
         &self.plan
+    }
+
+    pub(crate) const fn historical_material_corruption(&self) -> Option<ContentDigest> {
+        self.historical_material_corruption
+    }
+
+    pub(crate) fn record_historical_material_corruption(&mut self, evidence: ContentDigest) {
+        self.historical_material_corruption = Some(evidence);
+    }
+
+    fn valid_historical_material_corruption(&self) -> bool {
+        self.historical_material_corruption.is_none_or(|confirmed| {
+            self.plan.historical.is_some()
+                && nonzero(confirmed)
+                && match &self.progress {
+                    Progress::CleaningUp { evidence } => *evidence == confirmed,
+                    Progress::Finished {
+                        disposition: HostDisposition::Cleaned {
+                            reason: Failure::CheckpointUnavailable,
+                            ..
+                        },
+                        ..
+                    } => true,
+                    _ => false,
+                }
+        })
     }
 
     pub(crate) fn material_retirement(&self) -> Option<&MaterialRetirementStatus> {
@@ -1499,6 +1527,7 @@ impl CheckpointLedger {
             reader_release: None,
             source_release: None,
             historical_executions: None,
+            historical_material_corruption: None,
             retirement: None,
             restore_activation: None,
         });
@@ -1515,6 +1544,7 @@ impl CheckpointLedger {
                     return false;
                 };
                 plan.valid()
+                    && row.valid_historical_material_corruption()
                     && self.supports_template(&plan.template_revision)
                     && row.expected_whole_root.is_none_or(|material| {
                         (self.whole_root_material(&plan.template_revision) == Some(material)) && matches!(&plan.allocation, Allocation::Save { scope, .. }
