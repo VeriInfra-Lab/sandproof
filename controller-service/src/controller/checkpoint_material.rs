@@ -1,6 +1,7 @@
 //! Private training checkpoint materials in the original host journal.
 mod capture;
 mod failed;
+pub(super) mod fenced_exit;
 mod files;
 mod history;
 mod ownership;
@@ -9,6 +10,7 @@ mod restore_fence;
 mod restore_sdk;
 pub(super) mod save_exit;
 mod version;
+pub use fenced_exit::{FencedRestorePlanInput, FencedRestoreTerminalReceipt};
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
@@ -571,6 +573,7 @@ impl ControllerJournal {
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
+        fenced_exit::configure(&tx)?;
         tx.commit()
     }
 
@@ -603,6 +606,7 @@ impl ControllerJournal {
             preparation::install(&tx)?;
             restore_fence::configure(&tx)?;
             restore_sdk::configure(&tx)?;
+            fenced_exit::configure(&tx)?;
             version::ensure(&tx)?;
             return tx.commit();
         }
@@ -617,6 +621,7 @@ impl ControllerJournal {
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
+        fenced_exit::configure(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],

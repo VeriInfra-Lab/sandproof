@@ -57,15 +57,24 @@ fn forget_reader(
     operation: &[u8],
     node: &NodeIdentity,
 ) -> Result<bool, JournalError> {
-    let binding: Option<Vec<u8>> = tx.query_row(
-        "SELECT binding FROM host_checkpoint_material_reader WHERE operation=?1 AND finished=1
-         AND NOT EXISTS(SELECT 1 FROM host_checkpoint_restore_fence WHERE operation=?1 AND source_open=0)",
-        [operation],
-        |row| row.get(0),
-    ).optional()?;
+    let binding: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT binding FROM host_checkpoint_material_reader WHERE operation=?1 AND finished=1",
+            [operation],
+            |row| row.get(0),
+        )
+        .optional()?;
     let Some(binding) = binding else {
         return Ok(false);
     };
+    let closed_fence = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_fence WHERE operation=?1 AND source_open=0)",
+        [operation],
+        |row| row.get(0),
+    )?;
+    if closed_fence && !super::fenced_exit::settled(tx, operation)? {
+        return Ok(false);
+    }
     let (reader, _) = super::ownership::decode_reader(&binding)?;
     if serde_json::to_vec(&reader.operation)? != operation {
         return Err(JournalError::CorruptStore);

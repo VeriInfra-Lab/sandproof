@@ -2,6 +2,32 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 原载体仍存活时接续已围栏的 Restore（#1183）
+
+中心保留原 Redis Claim 与 Observe 的授权顺序。宿主在原 VMM gate 内核对同键闭合围栏、
+原材料 reader、开放历史与未认领准备，再调用原数据排空检查。新增来宾动作在原请求锁内将
+首次冻结意图落盘后才发信号，存在同键意图时只观察。旧媒体的源探针响应保持原格式，
+其认领后的续办只读，首次 Prepare 仍受原 SQLite dispatch 许可约束。
+
+本片新增 `checkpoint_restore_control.rs` 至 `restore_fence.rs` 的续办调用，以及宿主经
+原受保护 770 调用来宾冻结的传输闭包。原 `DataLease::routes_dropped/drained` 读体、
+Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
+`original_source_using` 的实现和冻结清单均未修改。旧 B1、B3、A6 与 V3 收据继续绑定
+各自已登记来源。新增组合仍缺原 reader／围栏双绑定、物理排空、冻结意图崩溃及
+迟到 Prepare 的形式对应；本片未新增 Lean、未刷新历史摘要。当前仓库级原生封口
+仍须按实际跟踪输入检查，单项工程回执不充当新的 Stage1 封口。
+
+## 已关围栏且未 Prepare 的 Restore 宿主收尾（#1183）
+
+原 native Retire 事务在删除详细发布见证前钉住同一 original Restore fence/reader、
+原 Destroy、宿主本地 owner、sandbox、VM 和 generation。宿主只对原已确认终态生命周期，
+且无 Prepare 或派发资格的同一个围栏和 reader 原子提交结算，保留原关闭语义。
+旧原件已丢失时继续占责。本批新增关联见证、回执及受保护入口尚无形式对应；
+涉及既有 V3/SQLite 文件冻结，旧证明和反例继续绑定原范围，未刷新历史登记。
+中心的受保护结清动作携带原 Destroy，在 Redis 同键仍未选择时校验宿主已关闭的原 reader
+摘要，并以同一提交记录终态和结清责任。旧只读观察保留其原边界；传输、SQLite 与 Redis
+组合尚无形式对应，定向和产品实测按各自原始回执签收。
+
 ## 原载体结束时尚未 Prepare 的 Restore（#1183）
 
 本批保留原生命周期 Destroy 的确认与窗口退休证据。宿主在原协调器锁及同一 SQLite

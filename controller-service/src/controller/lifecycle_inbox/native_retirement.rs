@@ -146,6 +146,7 @@ pub(in crate::controller) fn record(
     before: &core::World,
     after: &core::World,
     request: RetireRequest,
+    release: Option<crate::HostReleaseWitness>,
 ) -> Result<(), JournalError> {
     let Some(mut inbox) = codec::load(connection)? else {
         return Ok(());
@@ -188,6 +189,22 @@ pub(in crate::controller) fn record(
         retirement: request,
     });
     validate_saved(session)?;
+    #[cfg(not(unix))]
+    let _ = release;
+    #[cfg(unix)]
+    if let (Some(release), Some(incarnation)) = (release, session.incarnation) {
+        let destroy = &session
+            .last_entry()
+            .ok_or(JournalError::CorruptStore)?
+            .intent;
+        super::super::checkpoint_material::fenced_exit::record_retirement(
+            connection,
+            destroy,
+            local,
+            incarnation,
+            release,
+        )?;
+    }
     codec::save(connection, &inbox)
 }
 

@@ -2042,6 +2042,52 @@ fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
 }
 
 #[test]
+fn restore_resume_requires_exact_open_fenced_reader_and_no_preparation() {
+    let (fixture, mut journal) = Fixture::new(1);
+    let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
+    let (mut original, carrier, process) =
+        preparation_fixture(&saved, vec![digest(b"restore plan")]);
+    original.domain = CheckpointPreparationDomain::Restore;
+    let binding = PreparationBinding {
+        branch: None,
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    let resume = |journal: &ControllerJournal| {
+        journal.require_checkpoint_restore_resume(&fixture.material, &binding)
+    };
+    assert!(matches!(resume(&journal), Err(JournalError::Conflict)));
+    journal
+        .bind_checkpoint_restore_fence(
+            &fixture.material,
+            &binding,
+            Some(digest(b"physical hold")),
+            None,
+        )
+        .unwrap();
+    drop(journal);
+    let mut journal = fixture.reopen();
+    resume(&journal).unwrap();
+    let mut changed = original.clone();
+    changed.original_prepare = digest(b"foreign original plan");
+    assert!(matches!(
+        journal.require_checkpoint_restore_resume(
+            &fixture.material,
+            &PreparationBinding {
+                original: &changed,
+                ..binding
+            },
+        ),
+        Err(JournalError::Conflict)
+    ));
+    journal
+        .claim_checkpoint_preparation(&fixture.material, &binding, None)
+        .unwrap();
+    assert!(matches!(resume(&journal), Err(JournalError::Conflict)));
+}
+
+#[test]
 fn restore_refusal_survives_lost_sqlite_ack_and_only_original_steps_can_dispatch() {
     let (fixture, mut journal) = Fixture::new(1);
     let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));

@@ -274,6 +274,18 @@ pub trait CheckpointRestoreHost {
         Err(PortError::OutcomeUnknown)
     }
 
+    /// Close the original fenced reader after a confirmed native carrier exit.
+    ///
+    /// # Errors
+    /// Older hosts or uncertain native evidence cannot authorize settlement.
+    fn finish_fenced_restore_after_terminal(
+        &self,
+        _dispatch: &RestoreDispatch,
+        _terminal: &TerminalLifecycleObservation,
+    ) -> Result<Option<RestorePreparationReceipt>, PortError> {
+        Ok(None)
+    }
+
     /// Send the exact original plan once, or observe it without redispatch.
     ///
     /// # Errors
@@ -400,8 +412,12 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         if !work.material_reader_held {
             return Err(PortError::Conflict);
         }
-        if let Some(dispatch) = authority.checkpoint_restore_exit_dispatch(host, key)? {
-            if let Some(receipt) = receiver.restore_ended_before_prepare(&dispatch)? {
+        if let Some((dispatch, terminal)) = authority.checkpoint_restore_exit_dispatch(host, key)? {
+            let receipt = match receiver.restore_ended_before_prepare(&dispatch)? {
+                Some(receipt) => Some(receipt),
+                None => receiver.finish_fenced_restore_after_terminal(&dispatch, &terminal)?,
+            };
+            if let Some(receipt) = receipt {
                 if receipt.dispatch != dispatch {
                     return Err(PortError::Conflict);
                 }

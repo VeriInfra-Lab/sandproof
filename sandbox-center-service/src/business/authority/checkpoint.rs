@@ -1064,7 +1064,13 @@ impl SharedBusinessAuthority {
         &self,
         host: &NodeIdentity,
         key: &OperationKey,
-    ) -> Result<Option<RestoreDispatch>, PortError> {
+    ) -> Result<
+        Option<(
+            RestoreDispatch,
+            sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        )>,
+        PortError,
+    > {
         let current = self.snapshot()?;
         let record = current
             .metadata
@@ -1075,7 +1081,7 @@ impl SharedBusinessAuthority {
             .ok_or(PortError::NotFound)?;
         Ok(record
             .restore_exit_observation()
-            .map(|(dispatch, _)| dispatch))
+            .map(|(dispatch, terminal)| (dispatch, terminal.clone())))
     }
 
     pub(crate) fn confirm_checkpoint_restore_ended_before_prepare(
@@ -1084,10 +1090,36 @@ impl SharedBusinessAuthority {
         proof: &RestorePreparationReceipt,
         now_ms: u64,
     ) -> Result<(), PortError> {
-        let RestorePreparationStatus::EndedBeforePrepare { terminal } = &proof.status else {
-            return Err(PortError::Conflict);
-        };
         let dispatch = &proof.dispatch;
+        let terminal = match &proof.status {
+            RestorePreparationStatus::EndedBeforePrepare { terminal } => terminal,
+            RestorePreparationStatus::EndedFencedBeforePrepare {
+                terminal,
+                reader,
+                evidence,
+            } => {
+                let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+                    return Err(PortError::Conflict);
+                };
+                let original = CheckpointMaterialReaderReleased {
+                    operation: dispatch.operation.clone(),
+                    node: dispatch.carrier.node.clone(),
+                    checkpoint: checkpoint
+                        .as_str()
+                        .try_into()
+                        .map_err(|_| PortError::Invalid)?,
+                    manifest: dispatch.manifest,
+                    adoption: dispatch.adoption,
+                };
+                if *evidence.as_bytes() == [0; 32]
+                    || original.digest().map_err(|_| PortError::Invalid)? != *reader
+                {
+                    return Err(PortError::Conflict);
+                }
+                terminal
+            }
+            _ => return Err(PortError::Conflict),
+        };
         if &dispatch.carrier.node != host
             || !dispatch.valid()
             || !dispatch.matches_terminal(terminal)
@@ -1140,6 +1172,8 @@ impl SharedBusinessAuthority {
                 {
                     return Err(DecisionError::Conflict.into());
                 }
+                // Finished(TargetEnded) drops the logical reader and execution
+                // charge. Its disposition digest commits the exact host proof.
                 row.observe(&receipt, expires);
                 Ok((next, ()))
             })

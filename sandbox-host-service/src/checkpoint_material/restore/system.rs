@@ -99,6 +99,12 @@ impl RegisteredRestorePlan {
         &self.guest
     }
 
+    /// Descriptor revision already verified for this restore's original carrier.
+    #[must_use]
+    pub const fn template_revision(&self) -> &sandproof_protocol::ResourceId {
+        &self.dispatch.template_revision
+    }
+
     /// Convert only an exact host-journal readback to the center receipt.
     ///
     /// # Errors

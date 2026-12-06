@@ -114,6 +114,12 @@ pub enum RestorePreparationStatus {
     EndedBeforePrepare {
         terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
     },
+    /// The original native carrier retired and the exact fenced reader closed.
+    EndedFencedBeforePrepare {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+        reader: ContentDigest,
+        evidence: ContentDigest,
+    },
     /// Original host has durably fenced preparation after a known failure.
     /// Final cleanup and source readiness are reported independently.
     CleaningUp {

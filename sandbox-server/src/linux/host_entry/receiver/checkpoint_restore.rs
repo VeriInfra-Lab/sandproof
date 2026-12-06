@@ -34,15 +34,44 @@ use sandproof_protocol::{
 };
 use std::path::PathBuf;
 
+// Registration checks this revision and its protected descriptor against the
+// original accepted Create before this control path can run.
+const FREEZE_IF_UNSTARTED_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
+
+#[derive(Clone, Copy)]
+enum FreezeDispatch {
+    Initial,
+    Resume,
+    Observe,
+}
+
+impl FreezeDispatch {
+    fn may_read_admission_refusal(self, error: ApplicationError) -> bool {
+        matches!(
+            (self, error),
+            (Self::Initial, ApplicationError::QuotaExceeded)
+                | (Self::Resume, ApplicationError::NotFound)
+        )
+    }
+}
+
 impl RegisteredHost {
     pub(super) async fn receive_checkpoint_restore(
         &self,
         call: RestorePreparationCall,
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePreparationReceipt>, sandproof_internal::ReceiveError> {
-        if call.action == sandproof_internal::checkpoint_restore::RestorePreparationAction::ObserveEndedBeforePrepare {
+        use sandproof_internal::checkpoint_restore::RestorePreparationAction;
+        if let RestorePreparationAction::FinishFencedAfterTerminal { terminal } = &call.action {
+            return self
+                .finish_restore_fenced_reader(&call, context, terminal)
+                .await;
+        }
+        if call.action == RestorePreparationAction::ObserveEndedBeforePrepare {
             let (root, _) = self.restore_registration(&call.dispatch)?;
-            let terminal = self.facade.lifecycle()
+            let terminal = self
+                .facade
+                .lifecycle()
                 .restore_ended_before_prepare(context, root, call.dispatch.clone())
                 .await
                 .map_err(restore_receive_error)?;
@@ -57,6 +86,48 @@ impl RegisteredHost {
             self.registered_restore_plan(&call, &context, false).await?;
         Box::pin(self.drive_restore_preparation(context, root, original, progress, call.action))
             .await
+    }
+
+    async fn finish_restore_fenced_reader(
+        &self,
+        call: &RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+        terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+    ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
+        let (root, _) = self.restore_registration(&call.dispatch)?;
+        let original_call = call.clone();
+        let settled = self
+            .facade
+            .lifecycle()
+            .finish_fenced_restore_after_terminal(
+                context,
+                root,
+                call.dispatch.clone(),
+                terminal.clone(),
+                move |input| {
+                    let (plan, _) = project_restore_plan(
+                        &original_call,
+                        input.runtime_id.clone(),
+                        input.generation,
+                        input.scope.clone(),
+                        input.material_budget,
+                    )?;
+                    Ok(plan.preparation().clone())
+                },
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        settled.map(|proof| {
+            let reader = proof.reader.digest().map_err(|_| ReceiveError::Unavailable)?;
+            Ok(RestorePreparationReceipt {
+                dispatch: call.dispatch.clone(),
+                status: sandproof_protocol::checkpoint::restore::RestorePreparationStatus::EndedFencedBeforePrepare {
+                    terminal: Box::new(proof.terminal),
+                    reader,
+                    evidence: proof.evidence,
+                },
+            })
+        }).transpose()
     }
 
     async fn drive_restore_preparation(
@@ -87,8 +158,52 @@ impl RegisteredHost {
         {
             return original.receipt(prior).map_err(|_| ReceiveError::Conflict);
         }
-        if requested == RestorePreparationAction::Observe
-            && prior == CheckpointPreparationStatus::Absent
+        let (freeze_dispatch, action) = match (requested, prior) {
+            (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => (
+                FreezeDispatch::Initial,
+                CheckpointPreparationAction::Prepare,
+            ),
+            (RestorePreparationAction::Observe, CheckpointPreparationStatus::Absent) => {
+                (FreezeDispatch::Resume, CheckpointPreparationAction::Prepare)
+            }
+            (_, CheckpointPreparationStatus::Unknown(_)) => (
+                FreezeDispatch::Observe,
+                CheckpointPreparationAction::Observe,
+            ),
+            _ => return Ok(None),
+        };
+        let close = confirmed_position(&progress, RecoveryAction::VerifyAndReserve)?;
+        if matches!(freeze_dispatch, FreezeDispatch::Initial) {
+            let result = Box::pin(self.start_restore_ingress(
+                context.clone(),
+                root.clone(),
+                original.clone(),
+                close.clone(),
+            ))
+            .await;
+            if result
+                .as_ref()
+                .is_err_and(|error| freeze_dispatch.may_read_admission_refusal(*error))
+            {
+                return Box::pin(
+                    self.observe_restore_admission_refusal(context, root, original, None),
+                )
+                .await;
+            }
+            result.map_err(restore_receive_error)?;
+        }
+        let freeze = confirmed_position(&close, RecoveryAction::CloseRoutes)?;
+        let result = Box::pin(self.checkpoint_restore_effect(
+            context.clone(),
+            root.clone(),
+            original.clone(),
+            freeze.clone(),
+            freeze_dispatch,
+        ))
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| freeze_dispatch.may_read_admission_refusal(*error))
         {
             let legacy_budget = self.checkpoint_save.as_ref().map(|config| config.max_bytes);
             return Box::pin(self.observe_restore_admission_refusal(
@@ -99,55 +214,12 @@ impl RegisteredHost {
             ))
             .await;
         }
-        let action = match (requested, prior) {
-            (RestorePreparationAction::Prepare, CheckpointPreparationStatus::Absent) => {
-                CheckpointPreparationAction::Prepare
-            }
-            (_, CheckpointPreparationStatus::Unknown(_)) => CheckpointPreparationAction::Observe,
-            _ => return Ok(None),
-        };
-        let source = Box::pin(self.checkpoint_restore_source(
-            context.clone(),
-            root.clone(),
-            original.clone(),
-        ))
-        .await
-        .map_err(restore_receive_error)?
-        .ok_or(ReceiveError::Unavailable)?;
-        let close = confirmed_position(&progress, RecoveryAction::VerifyAndReserve)?;
-        let initial = action == CheckpointPreparationAction::Prepare;
-        if initial {
-            let result = Box::pin(self.checkpoint_restore_close_ingress(
-                context.clone(),
-                root.clone(),
-                original.clone(),
-                close.clone(),
-                source,
-                false,
-            ))
-            .await;
-            if matches!(result, Err(ApplicationError::QuotaExceeded)) {
-                return Box::pin(
-                    self.observe_restore_admission_refusal(context, root, original, None),
-                )
-                .await;
-            }
-            result.map_err(restore_receive_error)?;
+        let frozen = result.map_err(restore_receive_error)?;
+        if matches!(freeze_dispatch, FreezeDispatch::Resume)
+            && original.template_revision().as_str() != FREEZE_IF_UNSTARTED_REVISION
+        {
+            return Ok(None);
         }
-        // Observations never establish the first fence or send Freeze. The
-        // drained ingress guard independently checks the exact durable host
-        // reservation, gate, and relay census on both paths.
-        let freeze = confirmed_position(&close, RecoveryAction::CloseRoutes)?;
-        let frozen = Box::pin(self.checkpoint_restore_effect(
-            context.clone(),
-            root.clone(),
-            original.clone(),
-            freeze.clone(),
-            source,
-            !initial,
-        ))
-        .await
-        .map_err(restore_receive_error)?;
         if !frozen.is_some_and(|evidence| evidence.effect == RestoreGuestEffect::SourceFrozen) {
             return Err(ReceiveError::Unavailable);
         }
@@ -220,18 +292,12 @@ impl RegisteredHost {
         context: &AuthenticatedCenterContext,
         retiring: bool,
     ) -> Result<(PathBuf, RegisteredRestorePlan, RecoveryProgress), ReceiveError> {
-        use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
-        use sandproof_node::branch_recovery::RecoveryPlan;
         use sandproof_protocol::checkpoint::Action;
         use std::num::NonZeroU64;
 
         let dispatch = &call.dispatch;
         let (root, descriptor) = self.restore_registration(dispatch)?;
-        let Action::Restore {
-            expected,
-            checkpoint,
-        } = &dispatch.request.action
-        else {
+        let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
             return Err(ReceiveError::Conflict);
         };
         // A replacement must carry the exact previously published route.
@@ -284,31 +350,16 @@ impl RegisteredHost {
             )
             .await
             .map_err(restore_receive_error)?;
-        let (operation, candidate) = call.guest_ids().ok_or(ReceiveError::Conflict)?;
         let runtime = NodeHost::checkpoint_runtime_id(&self.native_namespace, carrier.vm());
-        let progress = RecoveryProgress::new(RecoveryPlan {
-            key: dispatch.operation.clone(),
-            node: dispatch.carrier.node.clone(),
-            source: expected.clone(),
-            checkpoint: checkpoint.clone(),
-            candidate_generation: dispatch.candidate.generation,
-        })
-        .map_err(|_| ReceiveError::Conflict)?;
-        let original = RegisteredRestorePlan::new(
-            dispatch,
-            &progress,
-            &RestoreGuestIdentity {
-                operation,
-                candidate,
-                runtime: runtime
-                    .as_str()
-                    .try_into()
-                    .map_err(|_| ReceiveError::Conflict)?,
-                runtime_generation: NonZeroU64::new(carrier.generation())
-                    .ok_or(ReceiveError::Conflict)?,
-                scope,
-                material_budget,
-            },
+        let (original, progress) = project_restore_plan(
+            call,
+            runtime
+                .as_str()
+                .try_into()
+                .map_err(|_| ReceiveError::Conflict)?,
+            NonZeroU64::new(carrier.generation()).ok_or(ReceiveError::Conflict)?,
+            scope,
+            material_budget,
         )
         .map_err(|_| ReceiveError::Conflict)?;
         Ok((root, original, progress))
@@ -570,6 +621,49 @@ impl RegisteredHost {
     }
 }
 
+fn project_restore_plan(
+    call: &RestorePreparationCall,
+    runtime: sandproof_protocol::ResourceId,
+    runtime_generation: std::num::NonZeroU64,
+    scope: sandproof_protocol::ResourceId,
+    material_budget: std::num::NonZeroU64,
+) -> Result<(RegisteredRestorePlan, RecoveryProgress), JournalError> {
+    use sandproof_host_service::checkpoint_material::restore::RestoreGuestIdentity;
+    use sandproof_node::branch_recovery::RecoveryPlan;
+    use sandproof_protocol::checkpoint::Action;
+
+    let dispatch = &call.dispatch;
+    let Action::Restore {
+        expected,
+        checkpoint,
+    } = &dispatch.request.action
+    else {
+        return Err(JournalError::Conflict);
+    };
+    let (operation, candidate) = call.guest_ids().ok_or(JournalError::Conflict)?;
+    let progress = RecoveryProgress::new(RecoveryPlan {
+        key: dispatch.operation.clone(),
+        node: dispatch.carrier.node.clone(),
+        source: expected.clone(),
+        checkpoint: checkpoint.clone(),
+        candidate_generation: dispatch.candidate.generation,
+    })
+    .map_err(|_| JournalError::Conflict)?;
+    let original = RegisteredRestorePlan::new(
+        dispatch,
+        &progress,
+        &RestoreGuestIdentity {
+            operation,
+            candidate,
+            runtime,
+            runtime_generation,
+            scope,
+            material_budget,
+        },
+    )?;
+    Ok((original, progress))
+}
+
 fn restore_receive_error(error: ApplicationError) -> sandproof_internal::ReceiveError {
     use sandproof_internal::ReceiveError;
     match error {
@@ -818,6 +912,26 @@ impl RegisteredHost {
         .await
     }
 
+    async fn start_restore_ingress(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        original: RegisteredRestorePlan,
+        progress: RecoveryProgress,
+    ) -> Result<(), ApplicationError> {
+        let source = Box::pin(self.checkpoint_restore_source(
+            context.clone(),
+            root.clone(),
+            original.clone(),
+        ))
+        .await?
+        .ok_or(ApplicationError::OutcomeUnknown)?;
+        Box::pin(
+            self.checkpoint_restore_close_ingress(context, root, original, progress, source, false),
+        )
+        .await
+    }
+
     /// Reserve coexistence and close only the original ingress. A busy drain
     /// can be observed later under the same key before issuing the first freeze.
     pub(crate) async fn checkpoint_restore_close_ingress(
@@ -874,18 +988,20 @@ impl RegisteredHost {
     /// Apply a physical phase or observe a lost reply through the VMM gate.
     /// Route publication, data-plane drain and capacity settlement require
     /// their independent original receipts.
-    pub(crate) async fn checkpoint_restore_effect(
+    async fn checkpoint_restore_effect(
         &self,
         context: AuthenticatedCenterContext,
         root: PathBuf,
         original: RegisteredRestorePlan,
         progress: RecoveryProgress,
-        source: RestoreGuestProcess,
-        observe_only: bool,
+        dispatch: FreezeDispatch,
     ) -> Result<Option<RestoreGuestObservation>, ApplicationError> {
-        let ingress = match progress.next_action() {
-            Some(RecoveryAction::DrainAndFreezeSource) => CheckpointRestoreIngress::Drained,
-            _ => return Err(ApplicationError::Conflict),
+        if progress.next_action() != Some(RecoveryAction::DrainAndFreezeSource) {
+            return Err(ApplicationError::Conflict);
+        }
+        let ingress = match dispatch {
+            FreezeDispatch::Resume => CheckpointRestoreIngress::ResumePreparation,
+            FreezeDispatch::Initial | FreezeDispatch::Observe => CheckpointRestoreIngress::Drained,
         };
         self.restore_control(
             context,
@@ -893,12 +1009,22 @@ impl RegisteredHost {
             original,
             ingress,
             move |plan, mut guest, _, _, _, _| {
+                let Some(source) = plan.guest().observe_source(&mut guest)? else {
+                    return Ok(None);
+                };
+                if plan.template_revision().as_str() == FREEZE_IF_UNSTARTED_REVISION
+                    && !matches!(dispatch, FreezeDispatch::Observe)
+                {
+                    return plan
+                        .guest()
+                        .freeze_source_if_unstarted(&progress, source, &mut guest);
+                }
                 plan.guest().drive_registered_effect(
                     &progress,
                     source,
                     None,
                     None,
-                    observe_only,
+                    !matches!(dispatch, FreezeDispatch::Initial),
                     &mut guest,
                 )
             },
@@ -976,5 +1102,23 @@ impl RegisteredHost {
                 },
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplicationError, FreezeDispatch};
+
+    #[test]
+    fn unfenced_restore_observe_preserves_admission_refusal_readback() {
+        assert!(FreezeDispatch::Resume.may_read_admission_refusal(ApplicationError::NotFound));
+        assert!(
+            FreezeDispatch::Initial.may_read_admission_refusal(ApplicationError::QuotaExceeded)
+        );
+        assert!(!FreezeDispatch::Resume.may_read_admission_refusal(ApplicationError::Busy));
+        assert!(
+            !FreezeDispatch::Resume.may_read_admission_refusal(ApplicationError::OutcomeUnknown)
+        );
+        assert!(!FreezeDispatch::Observe.may_read_admission_refusal(ApplicationError::NotFound));
     }
 }

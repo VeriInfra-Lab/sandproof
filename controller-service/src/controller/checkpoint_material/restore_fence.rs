@@ -186,7 +186,8 @@ pub(super) fn matches_bound_reader(
         return Ok(false);
     }
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_fence WHERE operation=?1 AND binding=?2 AND source_open=0)",
+        "SELECT EXISTS(SELECT 1 FROM host_checkpoint_restore_fence
+         WHERE operation=?1 AND binding=?2 AND source_open=0 AND reservation!=zeroblob(32))",
         params![operation, exact],
         |row| row.get(0),
     )?)
@@ -310,6 +311,25 @@ impl ControllerJournal {
         let closed = restored_ingress_closed(connection, &serde_json::to_vec(operation)?)?;
         self.committed_world.check_identity(connection)?;
         Ok(closed)
+    }
+
+    pub(crate) fn require_checkpoint_restore_resume(
+        &self,
+        root: &std::path::Path,
+        binding: &PreparationBinding<'_>,
+    ) -> Result<(), JournalError> {
+        let connection = &self.journal.connection;
+        self.committed_world.ensure_ready(connection)?;
+        super::history::require_open(connection, &binding.original.reader.operation)?;
+        let (operation, exact) = binding.key_and_bytes()?;
+        if self.checkpoint_preparation(root, binding)? != super::CheckpointPreparationStatus::Absent
+            || !matches_bound_reader(connection, &operation, &exact)?
+            || ownership::reader(connection, &binding.original.reader)?
+                .is_none_or(|(finished, _)| finished)
+        {
+            return Err(JournalError::Conflict);
+        }
+        Ok(())
     }
 
     pub(crate) fn require_unstarted_checkpoint_restore(

@@ -57,6 +57,13 @@ enum PreparationObservation {
     AdmissionRefused,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TerminalReader {
+    #[default]
+    Unfenced,
+    Fenced,
+}
+
 #[derive(Default)]
 struct HostState {
     original: Option<RestoreDispatch>,
@@ -71,6 +78,7 @@ struct HostState {
     return_reader_release: bool,
     lose_restore_terminal_cas: Option<Arc<reply_loss::ReplyLoss>>,
     ended_before_prepare: Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
+    terminal_reader: TerminalReader,
     data_calls: Vec<RestoreRouteIdentity>,
 }
 
@@ -209,7 +217,7 @@ impl LifecycleReceiver for Receiver {
     ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
         assert_eq!(context, self.context);
         let mut state = self.state.lock().unwrap();
-        state.calls.push(call.action);
+        state.calls.push(call.action.clone());
         match (&state.original, call.action) {
             (None, RestorePreparationAction::Prepare) => {
                 state.original = Some(call.dispatch);
@@ -238,6 +246,11 @@ impl LifecycleReceiver for Receiver {
             }
             (_, RestorePreparationAction::ObserveEndedBeforePrepare) => {
                 assert_eq!(state.original.as_ref(), Some(&call.dispatch));
+                if state.terminal_reader == TerminalReader::Fenced
+                    && state.ended_before_prepare.is_some()
+                {
+                    return Ok(None);
+                }
                 let terminal = state
                     .ended_before_prepare
                     .clone()
@@ -251,6 +264,37 @@ impl LifecycleReceiver for Receiver {
                     dispatch: call.dispatch,
                     status: RestorePreparationStatus::EndedBeforePrepare {
                         terminal: Box::new(terminal),
+                    },
+                }))
+            }
+            (Some(original), RestorePreparationAction::FinishFencedAfterTerminal { terminal })
+                if original == &call.dispatch =>
+            {
+                let Action::Restore { checkpoint, .. } = &call.dispatch.request.action else {
+                    panic!()
+                };
+                let reader = sandproof_controller_service::CheckpointMaterialReaderReleased {
+                    operation: call.dispatch.operation.clone(),
+                    node: call.dispatch.carrier.node.clone(),
+                    checkpoint: checkpoint.as_str().try_into().unwrap(),
+                    manifest: call.dispatch.manifest,
+                    adoption: call.dispatch.adoption,
+                };
+                let witness = state.ended_before_prepare.as_ref().unwrap();
+                let reader = if witness == terminal.as_ref() {
+                    reader.digest().unwrap()
+                } else {
+                    evidence()
+                };
+                if let Some(proxy) = state.lose_restore_terminal_cas.take() {
+                    proxy.lose_after(1);
+                }
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: call.dispatch,
+                    status: RestorePreparationStatus::EndedFencedBeforePrepare {
+                        terminal,
+                        reader,
+                        evidence: evidence(),
                     },
                 }))
             }
@@ -772,11 +816,20 @@ async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_restart() {
+    assert_claimed_terminal_receipt(TerminalReader::Unfenced).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_fenced_restore_settles_original_reader_once_after_redis_restart() {
+    assert_claimed_terminal_receipt(TerminalReader::Fenced).await;
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one original Restore crosses authenticated host observation, Redis reply loss and restart"
 )]
-async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_restart() {
+async fn assert_claimed_terminal_receipt(terminal_reader: TerminalReader) {
     use sandproof_protocol::lifecycle::PublicDestroyRequest;
 
     let mut fixture = Engine::new();
@@ -828,6 +881,7 @@ async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_rest
     );
     let state = Arc::new(Mutex::new(HostState {
         original: Some(dispatch.clone()),
+        terminal_reader,
         ..HostState::default()
     }));
     let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
@@ -885,7 +939,11 @@ async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_rest
         before,
         "the terminal decision reached Redis before its lost ACK"
     );
-    assert_eq!(state.lock().unwrap().calls.len(), 3);
+    let expected_calls = match terminal_reader {
+        TerminalReader::Unfenced => 3,
+        TerminalReader::Fenced => 5,
+    };
+    assert_eq!(state.lock().unwrap().calls.len(), expected_calls);
     drop(original);
     drop(authority);
     fixture.stop();
@@ -941,7 +999,7 @@ async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_rest
         .unwrap();
     assert_eq!(
         state.lock().unwrap().calls.len(),
-        3,
+        expected_calls,
         "the committed key does not redispatch"
     );
     assert_eq!(
@@ -950,13 +1008,18 @@ async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_rest
             .unwrap(),
         result
     );
-    assert!(
+    assert_eq!(
         state
             .lock()
             .unwrap()
             .calls
             .iter()
-            .all(|action| *action == RestorePreparationAction::ObserveEndedBeforePrepare)
+            .filter(|action| matches!(
+                action,
+                RestorePreparationAction::FinishFencedAfterTerminal { .. }
+            ))
+            .count(),
+        expected_calls - 3,
     );
     stop.send(()).unwrap();
     server.await.unwrap();

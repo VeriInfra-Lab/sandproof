@@ -42,6 +42,8 @@ pub enum CheckpointRestoreIngress<B> {
     },
     /// Require the original durable fence, drain and never create a fence.
     Drained,
+    /// Continue only the still-unprepared, exactly fenced original work.
+    ResumePreparation,
     /// Recover only C after confirming the original preparation refusal and
     /// the matching center `KeepSource` decision.
     DiscardCandidate(ContentDigest),
@@ -262,6 +264,9 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
             .map_err(map_journal)?;
     } else if !matches!(ingress, Some(CheckpointRestoreIngress::Read)) {
         let fence = bind_restore_exchange_fence(inner, plan, ingress, driver, &recheck)?;
+        if matches!(ingress, Some(CheckpointRestoreIngress::ResumePreparation)) {
+            require_restore_resume(&inner.journal, plan, fence)?;
+        }
         match fence {
             RestoreFenceStatus::Closed => {
                 require_restore_drain(inner, binding)?;
@@ -349,6 +354,19 @@ fn checkpoint_selected_sdk<B>(
         }
         _ => Ok(None),
     }
+}
+
+fn require_restore_resume(
+    journal: &crate::ControllerJournal,
+    plan: &RestoreControlPlan<'_>,
+    fence: RestoreFenceStatus,
+) -> Result<(), ApplicationError> {
+    if fence == RestoreFenceStatus::Absent {
+        return Err(ApplicationError::NotFound);
+    }
+    journal
+        .require_checkpoint_restore_resume(plan.root, plan.binding)
+        .map_err(map_journal)
 }
 
 fn bind_restore_exchange_fence<H: ControllerHost, B>(

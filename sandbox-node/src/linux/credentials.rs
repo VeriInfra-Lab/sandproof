@@ -80,6 +80,9 @@ const MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256: &str =
 const MEMCG_SESSION_ACTIVE_SDK_REVISION: &str = "stable-memcg-session-active-sdk-v1";
 const MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256: &str =
     "808484c00b6487de6ead709ae604836a4ca2f280ff3a30efb62c78dc3f2135cc";
+const MEMCG_SESSION_FENCED_RESUME_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
+const MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256: &str =
+    "bff3ff33359fb35be848aa3dc74ea6271efa26c4a3bd74cdf5293c535346a7a0";
 const MEMCG_REPEAT_RESTORE_REVISION: &str = "stable-memcg-repeat-restore-v1";
 const MEMCG_REPEAT_KEEP_TWO_REVISION: &str = "stable-memcg-repeat-keep2-v1";
 
@@ -101,6 +104,7 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_SESSION_RESTORE_REVISION
             | MEMCG_SESSION_RETIRE_SDK_REVISION
             | MEMCG_SESSION_ACTIVE_SDK_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     )
@@ -113,6 +117,7 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
         MEMCG_SESSION_RESTORE_REVISION => Some(MEMCG_SESSION_RESTORE_ROOTFS_SHA256),
         MEMCG_SESSION_RETIRE_SDK_REVISION => Some(MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256),
         MEMCG_SESSION_ACTIVE_SDK_REVISION => Some(MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256),
+        MEMCG_SESSION_FENCED_RESUME_REVISION => Some(MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
@@ -330,6 +335,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_SESSION_RESTORE_REVISION
             | MEMCG_SESSION_RETIRE_SDK_REVISION
             | MEMCG_SESSION_ACTIVE_SDK_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
@@ -903,6 +909,16 @@ mod hot_fanout_tests {
                 MEMCG_SESSION_ACTIVE_SDK_REVISION,
                 MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256,
                 MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_ACTIVE_SDK_REVISION,
+                MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
+                MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256,
             ),
         ] {
             template.revision = revision.into();

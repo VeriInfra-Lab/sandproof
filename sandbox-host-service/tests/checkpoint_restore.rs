@@ -89,15 +89,28 @@ impl RestoreGuestTransport for FakeGuest {
                 &json!({"status": "imported", "plan": request["plan"]}),
             )?);
         }
+        if action == "checkpoint_restore_probe_source" {
+            return Ok(serde_json::to_vec(&json!({
+                "version": 1, "plan": request["plan"], "source": request["source"],
+                "status": "source_observed",
+                "process": {"pid": 77, "start_ticks": 101, "pid_namespace": 109},
+                "scope": {
+                    "cgroup": {"device": 1, "inode": 2},
+                    "workspace": {"device": 3, "inode": 4},
+                },
+            }))?);
+        }
         if matches!(
             action,
-            "checkpoint_restore_observe" | "checkpoint_freeze_source"
+            "checkpoint_restore_observe"
+                | "checkpoint_freeze_source"
+                | "checkpoint_restore_freeze_if_unstarted_or_observe"
         ) {
             let mut reply = json!({
                 "version": 1, "plan": request["plan"], "source": request["source"],
                 "process": request["process"], "status": "unknown",
             });
-            if action == "checkpoint_freeze_source" {
+            if action != "checkpoint_restore_observe" {
                 reply["status"] = json!("source_frozen");
                 reply["receipt"] = json!({"source_scope": {
                     "cgroup": {"device": 1, "inode": 2},
@@ -289,6 +302,7 @@ fn check_freeze_exchange(
         start_ticks: 101.try_into().unwrap(),
         pid_namespace: 109.try_into().unwrap(),
     };
+    assert_eq!(plan.observe_source(&mut fake).unwrap(), Some(original));
     assert!(
         plan.drive_effect(progress, original, None, true, &mut fake)
             .unwrap()
@@ -299,6 +313,11 @@ fn check_freeze_exchange(
         .unwrap()
         .unwrap();
     assert_eq!(evidence.effect, RestoreGuestEffect::SourceFrozen);
+    assert_eq!(
+        plan.freeze_source_if_unstarted(progress, original, &mut fake)
+            .unwrap(),
+        Some(evidence)
+    );
 }
 
 struct CredentialGuest {
@@ -512,8 +531,10 @@ fn assert_restore_prepare_once(
     assert_eq!(
         *history.lock().unwrap(),
         [
+            "checkpoint_restore_probe_source",
             "checkpoint_restore_observe",
             "checkpoint_freeze_source",
+            "checkpoint_restore_freeze_if_unstarted_or_observe",
             "import",
             "checkpoint_material_observe",
             "checkpoint_prepare",

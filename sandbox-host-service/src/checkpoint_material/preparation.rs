@@ -100,6 +100,30 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
+    /// Finish the exact already retired carrier's fenced reader.
+    ///
+    /// # Errors
+    /// Uncertain native retirement or changed input preserves the reader.
+    pub async fn finish_fenced_restore_after_terminal(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        dispatch: sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        terminal: sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        project: impl FnOnce(
+            &sandproof_controller_service::FencedRestorePlanInput,
+        ) -> Result<CheckpointPreparation, JournalError>
+        + Send
+        + 'static,
+    ) -> Result<Option<sandproof_controller_service::FencedRestoreTerminalReceipt>, ApplicationError>
+    {
+        let permit = self.work_permit(true)?;
+        self.execute_blocking(permit, move |app| {
+            app.finish_fenced_restore_after_terminal(&root, &dispatch, &terminal, &context, project)
+        })
+        .await
+    }
+
     /// Run original checkpoint candidate work on the bounded blocking worker.
     ///
     /// # Errors
