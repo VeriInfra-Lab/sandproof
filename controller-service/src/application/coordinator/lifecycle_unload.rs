@@ -227,10 +227,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some((work, permit)) = self.restore_execution_context(action)? {
             return Ok(host.execute_lifecycle_restore_action(action, &work, permit.as_ref()));
         }
-        if let Some(permit) = self.unlaunched_abort_permit(action)?
-            && let Some(receipt) = host.observe_unlaunched_abort(action, &permit)
-        {
-            return Ok(Ok(receipt));
+        if let Some(permit) = self.unlaunched_abort_permit(action)? {
+            return Ok(host
+                .observe_unlaunched_abort(action, &permit)
+                .ok_or(crate::WorkerTransportError::ReplyLost));
         }
         let Some((record, expected)) = self.capture_action_context(action)? else {
             return Ok(host.execute(action));
@@ -330,10 +330,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(work) = restore {
             return Ok(host.observe_lifecycle_restore_action(action, &work));
         }
-        if let Some(permit) = self.unlaunched_abort_permit(action)?
-            && let Some(receipt) = host.observe_unlaunched_abort(action, &permit)
-        {
-            return Ok(Some(receipt));
+        if let Some(permit) = self.unlaunched_abort_permit(action)? {
+            return Ok(host.observe_unlaunched_abort(action, &permit));
         }
         let Some((record, expected)) = self.capture_action_context(action)? else {
             return Ok(host.observe(action));

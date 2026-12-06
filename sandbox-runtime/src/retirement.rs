@@ -919,6 +919,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(observations.get(), 2);
+        observations.set(0);
+        assert!(matches!(
+            reopen().require_never_launched(ID, || {
+                assert!(reopen().acquire_helper_gate().is_err());
+                observations.set(observations.get() + 1);
+                if observations.get() == 2 {
+                    return Err(RuntimeError::IdentityMismatch("terminal binding changed"));
+                }
+                Ok(())
+            }),
+            Err(RuntimeError::IdentityMismatch("terminal binding changed"))
+        ));
         reopen()
             .require_never_launched(ID, || Ok::<(), RuntimeError>(()))
             .unwrap();

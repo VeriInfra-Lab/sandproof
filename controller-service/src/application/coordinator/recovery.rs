@@ -5,9 +5,10 @@ use super::{
     ApplicationError, BTreeSet, Clock, ControllerApplication, ControllerHost, ControllerJournal,
     DataLease, Inner, JournalError, NeverCrash, RecoveryReport, WorkAction, WorkReceipt,
     WorkerTransportError, core, data_credentials, finish_accepted_kill,
-    finish_admitted_create_timed, finish_compensating_create, map_admission, map_journal,
-    map_journal_at, same_secret, token,
+    finish_admitted_create_timed, map_admission, map_journal, map_journal_at, same_secret, token,
 };
+
+use crate::workflow::finish_compensating_create_bound;
 
 fn remember(first: &mut Option<FaultRecord>, fault: FaultRecord) {
     first.get_or_insert(fault);
@@ -112,27 +113,30 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
             }
             core::Command::StopVm { .. } => host.reclaim_incomplete_stop(&action),
             core::Command::AbortPrepare { .. } => {
-                if let Some(receipt) = journal
+                if let Some(permit) = journal
                     .unlaunched_abort_permit(&action)
                     .map_err(map_journal)?
-                    .and_then(|permit| host.observe_unlaunched_abort(&action, &permit))
                 {
-                    match journal.reconcile_observed(&action, &receipt) {
-                        Ok(accepted) => recovered += usize::from(accepted),
-                        Err(error) if error.is_local_recovery_failure() => {
-                            remember_journal(
-                                first_fault,
-                                FaultStage::RecoverReceipt,
-                                &error,
-                                FaultContext::action(&action),
-                            );
-                            blocked.insert(sandbox);
+                    if let Some(receipt) = host.observe_unlaunched_abort(&action, &permit) {
+                        match journal.reconcile_observed(&action, &receipt) {
+                            Ok(accepted) => recovered += usize::from(accepted),
+                            Err(error) if error.is_local_recovery_failure() => {
+                                remember_journal(
+                                    first_fault,
+                                    FaultStage::RecoverReceipt,
+                                    &error,
+                                    FaultContext::action(&action),
+                                );
+                                blocked.insert(sandbox);
+                            }
+                            Err(error) => return Err(map_journal(error)),
                         }
-                        Err(error) => return Err(map_journal(error)),
+                        continue;
                     }
-                    continue;
+                    Err(ApplicationError::OutcomeUnknown)
+                } else {
+                    host.reclaim_incomplete_abort_prepare(&action)
                 }
-                host.reclaim_incomplete_abort_prepare(&action)
             }
             core::Command::CleanupVm { .. } => host.reclaim_incomplete_cleanup(&action),
             _ => Ok(()),
@@ -871,9 +875,20 @@ fn resume_workflow<H: ControllerHost>(
                 core::OperationStatus::Compensating(_) | core::OperationStatus::Failed(_)
             ) =>
         {
-            finish_compensating_create(journal, sandbox, operation.id, &mut |action| {
-                host.execute(action)
-            })
+            finish_compensating_create_bound(
+                journal,
+                sandbox,
+                operation.id,
+                &mut |journal, action| {
+                    if let Some(permit) = journal.unlaunched_abort_permit(action)? {
+                        return host
+                            .observe_unlaunched_abort(action, &permit)
+                            .ok_or(JournalError::UnresolvedAction);
+                    }
+                    host.execute(action)
+                        .map_err(|_| JournalError::UnresolvedAction)
+                },
+            )
             .map(|_| ())
         }
         (core::Phase::Revoking | core::Phase::Destroyed, core::OperationKind::Kill) => {

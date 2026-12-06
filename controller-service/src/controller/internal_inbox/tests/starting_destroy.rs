@@ -256,16 +256,18 @@ fn unlaunched_abort_requires_original_unclaimed_open_fence_across_restart() {
             .unwrap();
         let mut original_abort = None;
         assert!(matches!(
-            crate::finish_compensating_create(
+            crate::workflow::finish_compensating_create_bound(
                 &mut journal,
                 local.sandbox,
                 local.operation,
-                &mut |action| {
+                &mut |journal, action| {
                     if matches!(action.command.command(), core::Command::AbortPrepare { .. }) {
+                        let permit = journal.unlaunched_abort_permit(action).unwrap();
+                        assert_eq!(permit.is_some(), !prepare_unknown);
                         original_abort = Some(action.clone());
-                        Err(WorkerTransportError::ReplyLost)
+                        Err(JournalError::UnresolvedAction)
                     } else {
-                        workflow_fixture::worker(action)
+                        workflow_fixture::worker(action).map_err(|_| JournalError::UnresolvedAction)
                     }
                 },
             ),

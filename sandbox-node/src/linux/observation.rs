@@ -223,7 +223,7 @@ impl LinuxWorker {
             epoch,
             generation,
             vm,
-            ..
+            slot,
         } = *command
         else {
             return Err("expected original AbortPrepare".into());
@@ -239,6 +239,11 @@ impl LinuxWorker {
                 // generation while the same physical helper lock is held.
                 self.validate_action(action)?;
                 self.require_fence(sandbox, epoch, true)?;
+                match fs::symlink_metadata(self.slot_path(slot)) {
+                    Ok(_) => self.require_slot(sandbox, generation, vm, slot)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
                 if self.observation_config(sandbox, vm, None)? != config
                     || self.has_secret_record(sandbox, generation)?
                 {

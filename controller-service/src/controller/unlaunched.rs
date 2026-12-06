@@ -87,6 +87,12 @@ impl ControllerJournal {
                 abort_claimed = matches!(state.as_str(), "dispatched" | "receipted");
             }
         }
-        Ok((original_ready && abort_claimed).then(|| AbortUnlaunchedPermit(action.clone())))
+        // With a registered credential, keep the original ordinary cleanup.
+        // A local write without SQLite registration remains subject to the
+        // host's read-only credential absence check and retains uncertainty.
+        if !original_ready || !abort_claimed || self.original_data_credential(sandbox)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(AbortUnlaunchedPermit(action.clone())))
     }
 }
