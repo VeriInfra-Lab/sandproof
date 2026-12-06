@@ -28,6 +28,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn restore_freeze_evidence_enabled() -> bool {
+    option_env!("SANDPROOF_RESTORE_FREEZE_EVIDENCE") == Some("1")
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::main]
 async fn run(command: cli::Command) -> Result<(), Box<dyn std::error::Error>> {
     use cli::Command;
@@ -53,6 +58,16 @@ async fn run(command: cli::Command) -> Result<(), Box<dyn std::error::Error>> {
                 &sandproof_protocol::internal::ContractVersions::current(),
             )?;
             writeln!(output)?;
+            Ok(())
+        }
+        Command::RestoreFreezeEvidence => {
+            use std::io::Write;
+            let mut output = std::io::stdout().lock();
+            writeln!(
+                output,
+                "{{\"enabled\":{}}}",
+                restore_freeze_evidence_enabled()
+            )?;
             Ok(())
         }
         Command::CaptureWorker(_) => {

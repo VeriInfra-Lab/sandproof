@@ -64,14 +64,14 @@ fn evidence_line(key: &[u8], guest_operation: &str, detail: &Diagnostic) -> Stri
     )
 }
 
-fn enabled(revision: &str, setting: Option<&str>) -> bool {
-    revision == REVISION && setting == Some("1")
+fn enabled(revision: &str, setting: bool) -> bool {
+    revision == REVISION && setting
 }
 
 pub(super) fn record(plan: &RegisteredRestorePlan, guest: &NativeBranchControl, confirmed: bool) {
     if !enabled(
         plan.template_revision().as_str(),
-        option_env!("SANDPROOF_RESTORE_FREEZE_EVIDENCE"),
+        crate::restore_freeze_evidence_enabled(),
     ) {
         return;
     }
@@ -103,9 +103,9 @@ mod tests {
 
     #[test]
     fn freeze_evidence_requires_opt_in_and_its_own_media_revision() {
-        assert!(!enabled(REVISION, None));
-        assert!(enabled(REVISION, Some("1")));
-        assert!(!enabled("stable-memcg-session-fenced-resume-v3", Some("1")));
+        assert!(!enabled(REVISION, false));
+        assert!(enabled(REVISION, true));
+        assert!(!enabled("stable-memcg-session-fenced-resume-v3", true));
     }
 
     #[test]
