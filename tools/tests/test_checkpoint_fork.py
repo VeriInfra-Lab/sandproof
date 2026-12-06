@@ -279,8 +279,10 @@ class HistoricalForkTests(unittest.TestCase):
         keeper = Process(pid=11, start_ticks=12, pid_namespace=13)
         worker = Process(pid=21, start_ticks=22, pid_namespace=13)
         scope = self.owner.state / "candidate"
-        (scope / "worker").mkdir(parents=True)
-        (scope / "sdk").mkdir()
+        for name in ("worker", "sdk"):
+            leaf = scope / name
+            leaf.mkdir(parents=True)
+            (leaf / "cgroup.type").write_text("domain\n")
         candidate = SimpleNamespace(scope=scope, init=keeper, merged=scope / "merged")
         info = scope.stat()
         leaves = BranchListeners._source_leaves(scope)
