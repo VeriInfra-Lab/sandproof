@@ -152,7 +152,9 @@ impl HistoricalForkHost for RegisteredHosts {
     ) -> Result<Option<HistoricalHostReceipt>, PortError> {
         use sandproof_controller_service::application::branching::{
             BranchControlAction, BranchControlRequest, BranchStartFailure,
-            historical::{HistoricalPrepareCall, HistoricalPrepareResult},
+            historical::{
+                HistoricalPrepareCall, HistoricalPrepareResult, historical_guest_reply_digest,
+            },
         };
 
         let Allocation::Fork { placement } = &original.allocation else {
@@ -184,9 +186,13 @@ impl HistoricalForkHost for RegisteredHosts {
                 action: action.clone(),
             },
             material: material.clone(),
-            original_prepare: sandproof_controller_service::application::branching::historical::
-                historical_guest_reply_digest(&serde_json::to_vec(original).map_err(|_| PortError::Invalid)?),
-            selected: selected.iter().map(|candidate| candidate.prepared).collect(),
+            original_prepare: historical_guest_reply_digest(
+                &serde_json::to_vec(original).map_err(|_| PortError::Invalid)?,
+            ),
+            selected: selected
+                .iter()
+                .map(|candidate| candidate.prepared)
+                .collect(),
         };
         let result = self
             .runtime
@@ -234,6 +240,16 @@ impl HistoricalForkHost for RegisteredHosts {
             }
             (
                 BranchControlAction::Start {} | BranchControlAction::Observe {},
+                HistoricalPrepareResult::MaterialCorrupt { receipt },
+            ) if selected.is_empty() => {
+                // The registered client has matched the receipt and full echoed call.
+                let bytes = serde_json::to_vec(&receipt).map_err(|_| PortError::OutcomeUnknown)?;
+                HistoricalForkObservation::MaterialCorrupt {
+                    evidence: historical_guest_reply_digest(&bytes),
+                }
+            }
+            (
+                BranchControlAction::Start {} | BranchControlAction::Observe {},
                 HistoricalPrepareResult::Unavailable { ordinal, receipt },
             ) => HistoricalForkObservation::Failed {
                 ordinal,
@@ -242,11 +258,17 @@ impl HistoricalForkHost for RegisteredHosts {
             },
             (
                 BranchControlAction::Release { branch: None },
-                HistoricalPrepareResult::Discarded { receipts, .. },
-            ) => HistoricalForkObservation::Cleaned(
-                super::guest::GuestForkCleanup::registered_discard(original, &receipts)
-                    .ok_or(PortError::Conflict)?,
-            ),
+                HistoricalPrepareResult::Discarded {
+                    receipts,
+                    reader: closed,
+                },
+            ) => {
+                reader = Some(closed);
+                HistoricalForkObservation::Cleaned(
+                    super::guest::GuestForkCleanup::registered_discard(original, &receipts)
+                        .ok_or(PortError::Conflict)?,
+                )
+            }
             _ => return Err(PortError::Conflict),
         };
         Ok(Some(HistoricalHostReceipt {

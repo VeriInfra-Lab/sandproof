@@ -60,6 +60,10 @@ pub struct HostBranchParent {
 }
 
 impl HostBranchParent {
+    pub(crate) const fn node(&self) -> &NodeIdentity {
+        &self.node
+    }
+
     #[must_use]
     pub const fn sandbox(&self) -> core::SandboxId {
         self.sandbox

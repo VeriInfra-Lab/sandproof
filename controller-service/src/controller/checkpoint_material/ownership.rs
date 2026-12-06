@@ -524,6 +524,34 @@ impl ControllerJournal {
         Ok((selection, graph))
     }
 
+    pub(crate) fn open_historical_checkpoint_reader(
+        &mut self,
+        root: &Path,
+        work: &CheckpointMaterialWork,
+        available: Option<&[ContentDigest]>,
+        claim: &sandproof_protocol::checkpoint::host::ForkReadIntent,
+    ) -> Result<Result<Vec<CheckpointReadMaterial>, ContentDigest>, JournalError> {
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let (_, saved, inserted, selection) = pin_reader(&tx, root, work, available)?;
+        if inserted
+            || !saved.plan.matches_fork_capture(claim)
+            || !saved.plan.physical_parents.is_empty()
+        {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+        drop(tx);
+        let seal = saved.seal.as_ref().ok_or(JournalError::CorruptStore)?;
+        match files::open_published_with(root, saved.digest, seal, true) {
+            Ok(files) => Ok(Ok(vec![CheckpointReadMaterial {
+                plan: saved.plan,
+                files,
+                reader_runtime: selection.map(|selected| selected.reader_runtime),
+            }])),
+            Err(files::MaterialOpenError::Changed(evidence)) => Ok(Err(evidence)),
+            Err(files::MaterialOpenError::Unavailable(error)) => Err(error),
+        }
+    }
+
     /// Called by the trusted driver only after the original destination has
     /// installed an independent copy or conclusively stopped using this pin.
     ///

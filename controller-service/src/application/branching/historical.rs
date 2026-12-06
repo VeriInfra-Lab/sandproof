@@ -1,6 +1,7 @@
 //! Private preparation on the registered host and the original native carrier.
 use super::{BranchControlAction, BranchControlRequest};
 use crate::CheckpointMaterialReaderReleased;
+use sandbox_controller_core as core;
 use sandproof_protocol::{
     checkpoint::host::ForkReadIntent,
     internal::NodeIdentity,
@@ -75,6 +76,7 @@ impl HistoricalPrepareReply {
                 HistoricalPrepareResult::Unavailable { ordinal, receipt } => {
                     *ordinal < call.branches.targets.len() && *receipt.as_bytes() != [0; 32]
                 }
+                HistoricalPrepareResult::MaterialCorrupt { receipt } => receipt.matches(call),
                 HistoricalPrepareResult::Pending {} => true,
             }
     }
@@ -91,6 +93,9 @@ pub enum HistoricalPrepareResult {
         ordinal: usize,
         receipt: ContentDigest,
     },
+    MaterialCorrupt {
+        receipt: Box<HistoricalMaterialCorruption>,
+    },
     Routed {
         registrations: Vec<ContentDigest>,
         reader: CheckpointMaterialReaderReleased,
@@ -99,6 +104,60 @@ pub enum HistoricalPrepareResult {
         receipts: Vec<ContentDigest>,
         reader: CheckpointMaterialReaderReleased,
     },
+}
+
+/// The registered host's durable observation of a changed sealed artifact.
+/// This is not a reader release or a material retirement receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalMaterialCorruption {
+    pub material: ForkReadIntent,
+    pub original_prepare: ContentDigest,
+    pub carrier: HistoricalCorruptionCarrier,
+    pub reader_binding: ContentDigest,
+    pub evidence: ContentDigest,
+}
+
+/// The native identity in a corruption receipt, available to wire consumers
+/// without granting them a resolved native parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalCorruptionCarrier {
+    node: NodeIdentity,
+    sandbox: core::SandboxId,
+    owner: core::TenantId,
+    vm: core::VmId,
+    generation: core::Generation,
+}
+
+#[cfg(feature = "durable")]
+impl From<&crate::application::HostBranchParent> for HistoricalCorruptionCarrier {
+    fn from(parent: &crate::application::HostBranchParent) -> Self {
+        Self {
+            node: parent.node().clone(),
+            sandbox: parent.sandbox(),
+            owner: parent.owner(),
+            vm: parent.vm(),
+            generation: parent.generation(),
+        }
+    }
+}
+
+impl HistoricalMaterialCorruption {
+    #[must_use]
+    pub fn matches(&self, call: &HistoricalPrepareCall) -> bool {
+        self.material == call.material
+            && self.original_prepare == call.original_prepare
+            && self.carrier.node == call.material.node
+            && call.selected.is_empty()
+            && matches!(
+                call.branches.action,
+                BranchControlAction::Start {} | BranchControlAction::Observe {}
+            )
+            && [self.reader_binding, self.evidence]
+                .iter()
+                .all(|digest| *digest.as_bytes() != [0; 32])
+    }
 }
 
 fn exact_reader(reader: &CheckpointMaterialReaderReleased, call: &HistoricalPrepareCall) -> bool {

@@ -1,5 +1,6 @@
 //! Private training checkpoint materials in the original host journal.
 mod capture;
+mod corruption;
 mod failed;
 pub(super) mod fenced_exit;
 mod files;
@@ -571,6 +572,7 @@ impl ControllerJournal {
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
+        corruption::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
         fenced_exit::configure(&tx)?;
@@ -604,6 +606,7 @@ impl ControllerJournal {
             failed::ensure_plan_column(&tx)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
+            corruption::install(&tx)?;
             restore_fence::configure(&tx)?;
             restore_sdk::configure(&tx)?;
             fenced_exit::configure(&tx)?;
@@ -619,6 +622,7 @@ impl ControllerJournal {
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
         preparation::install(&tx)?;
+        corruption::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
         fenced_exit::configure(&tx)?;
