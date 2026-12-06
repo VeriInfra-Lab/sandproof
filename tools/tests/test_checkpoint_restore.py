@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -131,14 +132,14 @@ class CheckpointRestoreTest(unittest.TestCase):
         worker.stdin.flush()
         return self.read(worker)
 
-    def open_owner(self):
+    def open_owner(self, *, freeze_evidence=False):
         if hasattr(self, "owner"):
             self.owner.close()
         backend = PreparedBackend(self.effects, self.prepared)
         self.owner = self.resources.enter_context(
             CheckpointGuest(self.root / "journal", "runtime", 2, backend, max_plans=8)
         )
-        self.restore = RestoreGuest(self.owner, lambda _: None, lambda _: None)
+        self.restore = RestoreGuest(self.owner, lambda _: None, lambda _: None, freeze_evidence=freeze_evidence)
         self.restore.effects = self.effects
 
     def request(self, operation, **extra):
@@ -192,12 +193,23 @@ class CheckpointRestoreTest(unittest.TestCase):
         self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP)])
 
     def test_unresolved_freeze_intent_cannot_send_another_signal(self):
+        self.open_owner(freeze_evidence=True)
         operation = "restore_freeze_if_unstarted_or_observe"
-        with patch.object(self.effects, "source_signal", side_effect=OSError("unknown send")) as send:
+        with (patch.object(self.effects, "source_signal", side_effect=OSError("unknown send")) as send,
+              self.assertLogs("tools.hot_fanout.checkpoint_restore", level="WARNING") as observed):
             self.assertEqual(self.request(operation)["status"], "unknown")
             send.assert_called_once()
+        self.assertEqual(len(observed.output), 1)
+        self.assertTrue(observed.output[0].endswith("stage=worker-confirmation result=unconfirmed"))
+        self.assertEqual(self.restore._load(self.plan)["phase"], "freezing")
         self.open_owner()
-        self.assertEqual(self.request(operation)["status"], "unknown")
+        diagnostic = {"version": 1, "operation": "checkpoint_observe_restore_freeze_stage",
+                      "plan": self.plan.wire()}
+        with self.assertNoLogs("tools.hot_fanout.checkpoint_restore", level="WARNING"):
+            self.assertEqual(self.request(operation)["status"], "unknown")
+        with self.assertRaisesRegex(ValueError, "invalid Restore freeze diagnostic request"):
+            self.restore.dispatch(diagnostic)
+        self.assertIsNone(self.restore.freeze_observations)
         self.assertEqual(self.effects.signals, [])
         with self.assertRaises(ValueError):
             self.request(operation, process=dict(asdict(self.effects.source), start_ticks=1))
@@ -207,9 +219,10 @@ class CheckpointRestoreTest(unittest.TestCase):
         self.assertEqual(self.effects.signals, [])
 
     def test_original_freeze_resumes_after_temporary_sdk_writer_drains(self):
-        from tools.hot_fanout.service import _dispatch
+        from tools.hot_fanout.service import _dispatch, _read_frame, _reply, _write_frame
         from tools.hot_fanout.workspace_registry import WorkspaceRegistry
 
+        self.open_owner(freeze_evidence=True)
         writer = self.worker(40)
         gate, state = self.root / "sdk-leaf", self.root / "sdk-fence"
         gate.mkdir()
@@ -238,8 +251,51 @@ class CheckpointRestoreTest(unittest.TestCase):
         product = (resources, None, credentials)
         self.restore.ingress = registry
         self.restore.product = product
+        logger = "tools.hot_fanout.checkpoint_restore"
+        operation_sha = hashlib.sha256(self.plan.operation_id.encode("ascii")).hexdigest()
+
+        def read_diagnostic(plan):
+            # Exercise the same protected length framing and dispatch as 770
+            # without a VMM. The observer must not re-enter the freeze effect.
+            client, server = socket.socketpair()
+            with client, server:
+                client.settimeout(1)
+                _write_frame(client, {"version": 1, "operation": "checkpoint_observe_restore_freeze_stage",
+                                      "plan": plan})
+                with patch.object(registry, "fence", side_effect=AssertionError("diagnostic fenced")):
+                    _reply(None, server, _read_frame, _write_frame, self.restore)
+                return _read_frame(client)
+
+        def expect_stage(stage, status="unknown", *, reject_message=None):
+            with self.assertLogs(logger, level="WARNING") as observed:
+                if reject_message is not None:
+                    with self.assertRaisesRegex(ValueError, reject_message):
+                        _dispatch(None, freeze, self.restore)
+                else:
+                    reply = _dispatch(None, freeze, self.restore)
+                    self.assertEqual(reply["status"], status)
+                    self.assertEqual("receipt" in reply, status == "source_frozen")
+            result = "rejected" if reject_message is not None else (
+                "unconfirmed" if status == "unknown" else "confirmed"
+            )
+            self.assertEqual(observed.output, [
+                f"WARNING:{logger}:restore_freeze operation_sha256={operation_sha} "
+                f"stage={stage} result={result}",
+            ])
+            self.assertEqual(read_diagnostic(self.plan.wire()), {
+                "version": 1, "diagnostic": {
+                    "operation_sha256": operation_sha, "stage": stage, "result": result,
+                },
+            })
+
+        self.assertEqual(read_diagnostic(self.plan.wire()), {"version": 1, "diagnostic": None})
         with patch(module + "._write_control", side_effect=freeze_gate) as control:
-            self.assertEqual(_dispatch(None, freeze, self.restore)["status"], "unknown")
+            expect_stage("fence-sdk-drain")
+            other = dict(self.plan.wire(), max_material_bytes=2048)
+            self.assertEqual(read_diagnostic(other), {"version": 1, "diagnostic": None})
+            self.assertEqual(read_diagnostic(dict(self.plan.wire(), generation=1)), {"status": "rejected"})
+            with self.assertNoLogs(logger, level="WARNING"):
+                self.assertEqual(_dispatch(None, freeze, self.restore)["status"], "unknown")
             self.assertIsNone(registry._read_fence(self.plan, entry))
             self.assertEqual(self.effects.signals, [])
             self.assertEqual(self.advance(self.source), "21:21")
@@ -253,8 +309,7 @@ class CheckpointRestoreTest(unittest.TestCase):
             self.assertEqual(_dispatch(None, observe, self.restore)["status"], "unknown")
             self.assertIsNone(registry._read_fence(self.plan, entry))
             resources.require_source.side_effect = ValueError("wrong original reservation")
-            with self.assertRaisesRegex(ValueError, "wrong original reservation"):
-                _dispatch(None, freeze, self.restore)
+            expect_stage("fence-prerequisite", reject_message="wrong original reservation")
             resources.require_source.side_effect = None
             credentials.lookup.side_effect = ValueError("wrong credential identity")
             with self.assertRaisesRegex(ValueError, "wrong credential identity"):
@@ -264,12 +319,31 @@ class CheckpointRestoreTest(unittest.TestCase):
             self.assertIsNone(registry._read_fence(self.plan, entry))
             self.assertEqual(self.effects.signals, [])
             control.assert_not_called()
-            actual = _dispatch(None, freeze, self.restore)["status"]
-            self.assertEqual(actual, "source_frozen",
-                             f"durable phase after SDK exit: {self.restore._load(self.plan)['phase']}")
+            private_error = OSError("private path and credential must never enter the diagnostic")
+            with patch.object(registry, "_publish_fence", side_effect=private_error):
+                expect_stage("fence-sdk-write")
+            self.assertIsNone(registry._read_fence(self.plan, entry))
+            with patch(module + "._wait", side_effect=private_error):
+                expect_stage("fence-sdk-freeze")
+            self.assertIsNotNone(registry._read_fence(self.plan, entry))
+            self.assertEqual(self.restore._load(self.plan)["phase"], "fencing_sdk")
+            self.assertEqual(self.effects.signals, [])
+            real_store = self.restore._store
+
+            def fail_worker_intent(plan, row):
+                if row["phase"] == "freezing":
+                    raise private_error
+                real_store(plan, row)
+
+            with patch.object(self.restore, "_store", side_effect=fail_worker_intent):
+                expect_stage("worker-intent-write")
+            self.assertEqual(self.restore._load(self.plan)["phase"], "fencing_sdk")
+            self.assertEqual(self.effects.signals, [])
+            expect_stage("worker-confirmation", "source_frozen")
             self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP)])
             control.assert_called_once()
-            self.assertEqual(_dispatch(None, freeze, self.restore)["status"], "source_frozen")
+            with self.assertNoLogs(logger, level="WARNING"):
+                self.assertEqual(_dispatch(None, freeze, self.restore)["status"], "source_frozen")
             control.assert_called_once()
             self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP)])
 

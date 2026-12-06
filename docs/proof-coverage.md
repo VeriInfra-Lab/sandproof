@@ -17,6 +17,11 @@ Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
 迟到 Prepare 的形式对应；本片未新增 Lean、未刷新历史摘要。当前仓库级原生封口
 仍须按实际跟踪输入检查，单项工程回执不充当新的 Stage1 封口。
 
+宿主与来宾可为独立验收显式启用同一冻结阶段诊断。宿主沿原 VMM gate 读取同计划的
+有界诊断，输出固定阶段、结果及操作摘要；来宾默认不保留诊断，旧的控制回复格式保持。
+新增选择性读回及来宾记录未纳入既有传输证明，原 DataDrain/Tunnel 生成根和冻结摘要
+保持原登记。受控的来宾盘及 Host 输出分别按实际候选验收。
+
 ## 已派发 Prepare 后原载体结束的 Restore（#1183）
 
 原宿主退役事务将已派发 Prepare 的持久证据与原 native carrier、Destroy、围栏和 B

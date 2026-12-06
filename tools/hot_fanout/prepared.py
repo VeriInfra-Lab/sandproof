@@ -185,7 +185,11 @@ def prepared_workspace(*, root, candidate_cgroups, runtime_id, incarnation, scop
             yield owner, start_probe, wait_for_tools
         else:
             from .checkpoint_restore import RestoreGuest
-            restore = RestoreGuest(owner, registry.source_for, candidates.lookup, ingress=registry)
+            restore = RestoreGuest(
+                owner, registry.source_for, candidates.lookup, ingress=registry,
+                freeze_evidence=(restore_resources is not None
+                                 and os.environ.get("SANDPROOF_RESTORE_FREEZE_EVIDENCE") == "1"),
+            )
             if restore_resources is not None:
                 _configure_restore(restore, candidates, restore_resources, native, historical_envd,
                                    reuse_historical=reuse_historical)
