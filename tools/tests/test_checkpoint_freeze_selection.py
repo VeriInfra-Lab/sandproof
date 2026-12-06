@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import checkpoint_freeze_selection as selection
-from tools.checkpoint_freeze_selection import archive, events
+from tools.checkpoint_freeze_selection import archive, boundary_events, events
 
 
 class FreezeSelectionArchive(unittest.TestCase):
@@ -31,7 +31,9 @@ class FreezeSelectionArchive(unittest.TestCase):
             retained.mkdir(mode=0o700)
             data = (self.line("b" * 64, "worker-confirmation", "confirmed")
                     + self.line(self.operation, "fence-sdk-drain", "unconfirmed")
-                    + self.line(self.operation, "worker-confirmation", "confirmed"))
+                    + self.line(self.operation, "worker-confirmation", "confirmed")
+                    + (f"restore_freeze_boundary operation_sha256={self.operation} "
+                       "stage=freeze-send result=written\n").encode())
             raw.write_bytes(data)
             raw.chmod(0o600)
             request.write_text(json.dumps({"key": self.key}))
@@ -42,6 +44,7 @@ class FreezeSelectionArchive(unittest.TestCase):
             self.assertEqual((retained / "host-0.log").read_bytes(), data)
             self.assertEqual(receipt["source"]["sha256"], hashlib.sha256(data).hexdigest())
             self.assertEqual(receipt["operation_sha256"], self.operation)
+            self.assertEqual(receipt["boundaries"], [dict(stage="freeze-send", result="written")])
             self.assertEqual(receipt["observations"], [
                 dict(stage="fence-sdk-drain", result="unconfirmed"),
                 dict(stage="worker-confirmation", result="confirmed"),
@@ -62,3 +65,17 @@ class FreezeSelectionArchive(unittest.TestCase):
               patch.object(selection, "admit", autospec=True) as admit):
             self.assertIs(selection.from_env(), admit.return_value)
             admit.assert_called_once_with("normal", "/operator/media.json", "a" * 64)
+
+    def test_archives_original_early_and_error_boundaries_and_rejects_other_labels(self):
+        def boundary(key, stage, result):
+            return f"restore_freeze_boundary operation_sha256={key} stage={stage} result={result}\n".encode()
+
+        selected = ("response-pins:blocked", "host-drain:clear", "source-probe:unknown",
+                    "freeze-send:written", "freeze-return:error", "guest-diagnostic:missing")
+        values = [item.split(":") for item in selected]
+        data = boundary("b" * 64, "other", "private") + b"".join(
+            boundary(self.operation, stage, result) for stage, result in values)
+        self.assertEqual(boundary_events(data, self.operation),
+                         [dict(stage=stage, result=result) for stage, result in values])
+        with self.assertRaisesRegex(ValueError, "invalid original Host freeze boundary"):
+            boundary_events(boundary(self.operation, "freeze-send", "confirmed"), self.operation)

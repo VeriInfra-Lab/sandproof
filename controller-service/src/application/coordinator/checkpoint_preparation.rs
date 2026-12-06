@@ -165,7 +165,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            require_restore_drain(&inner, &binding)?;
+            require_restore_drain(&inner, &binding, None)?;
         }
         let driver = connect(&inner.host, &carrier, &process)?;
         let generation = carrier.generation();

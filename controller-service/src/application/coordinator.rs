@@ -58,7 +58,10 @@ mod checkpoint_restore_control;
 mod checkpoint_sdk_data;
 pub use branching::{HostBranchControl, HostBranchPermit};
 #[cfg(unix)]
-pub use checkpoint_restore_control::{CheckpointRestoreControlEvidence, CheckpointRestoreIngress};
+pub use checkpoint_restore_control::{
+    CheckpointRestoreControlEvidence, CheckpointRestoreIngress, RestoreDrainCheck,
+    RestoreDrainObserver,
+};
 #[cfg(unix)]
 pub use checkpoint_sdk_data::RestoredDataPermit;
 mod data_access;

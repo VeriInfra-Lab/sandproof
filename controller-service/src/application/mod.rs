@@ -60,7 +60,10 @@ pub use coordinator::{
     HostBranchPermit, MaintenanceReport, RecoveryReport,
 };
 #[cfg(all(feature = "durable", unix))]
-pub use coordinator::{CheckpointRestoreControlEvidence, CheckpointRestoreIngress};
+pub use coordinator::{
+    CheckpointRestoreControlEvidence, CheckpointRestoreIngress, RestoreDrainCheck,
+    RestoreDrainObserver,
+};
 pub use listing::{InstancePage, ListCursor, ListSelection, Order};
 pub use models::*;
 

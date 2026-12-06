@@ -19,6 +19,22 @@ ENTRY = re.compile(
     rb"guest_operation_sha256=([a-f0-9]{64}) stage=([a-z-]{1,32}) "
     rb"result=(confirmed|unconfirmed)"
 )
+BOUNDARY_ENTRY = re.compile(
+    rb"restore_freeze_boundary operation_sha256=([a-f0-9]{64}) "
+    rb"stage=([a-z-]{1,32}) result=([a-z-]{1,32})"
+)
+BOUNDARY_RESULTS = {
+    b"response-pins": {b"clear", b"blocked", b"error"},
+    b"host-drain": {b"clear", b"blocked", b"error"},
+    b"source-probe": {b"confirmed", b"unknown", b"error"},
+    b"freeze-send": {b"written"},
+    b"freeze-wire-return": {b"returned", b"error"},
+    b"freeze-return": {b"confirmed", b"unknown", b"error"},
+    b"freeze-path": {b"observe-only"},
+    b"control-return": {b"confirmed", b"unknown", b"busy", b"conflict", b"outcome-unknown", b"error"},
+    b"guest-diagnostic": {b"read", b"request-error", b"transport-error", b"too-large",
+                          b"invalid", b"missing", b"mismatch", b"skipped-after-error"},
+}
 STAGES = {
     b"fence-prerequisite", b"fence-sdk-registration", b"fence-sdk-owner",
     b"fence-sdk-drain", b"fence-sdk-write", b"fence-sdk-freeze", b"fence-sdk-recheck",
@@ -201,6 +217,21 @@ def events(data, request):
     return operation, found
 
 
+def boundary_events(data, operation):
+    if operation is None:
+        return []
+    found = []
+    for line in data.split(b"\n")[:-1]:
+        row = BOUNDARY_ENTRY.fullmatch(line)
+        if row is None or row[1].decode() != operation:
+            continue
+        _, stage, result = row.groups()
+        require(result in BOUNDARY_RESULTS.get(stage, ()), "invalid original Host freeze boundary")
+        found.append(dict(stage=stage.decode(), result=result.decode()))
+    require(len(found) <= 64, "original Host freeze boundaries exceed log budget")
+    return found
+
+
 def sync_directory(path):
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -219,8 +250,10 @@ def archive(log, request, output):
         os.fsync(dest.fileno())
     sync_directory(output)
     operation_sha256, observations = events(data, document(request) if request.exists() else None)
+    boundaries = boundary_events(data, operation_sha256)
     with (output / "freeze-stages.json").open("x") as dest:
-        json.dump(dict(source=source, operation_sha256=operation_sha256, observations=observations), dest)
+        json.dump(dict(source=source, operation_sha256=operation_sha256,
+                       observations=observations, boundaries=boundaries), dest)
         dest.write("\n")
         dest.flush()
         os.fsync(dest.fileno())

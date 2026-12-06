@@ -80,8 +80,10 @@ pub(crate) fn exchange(
     stream: &mut UnixStream,
     request: &[u8],
     deadline: Instant,
+    on_sent: impl FnOnce(),
 ) -> io::Result<Vec<u8>> {
     start_request(stream, request, deadline)?;
+    on_sent();
     response_frame(stream, deadline)
 }
 
@@ -216,7 +218,9 @@ mod tests {
             peer.write_all(b"\0\0\0\x02[]").unwrap();
             hold.recv_timeout(Duration::from_secs(2)).unwrap();
         });
-        let response = exchange(&mut host, b"{}", deadline());
+        let mut sent = 0;
+        let response = exchange(&mut host, b"{}", deadline(), || sent += 1);
+        assert_eq!(sent, 1);
         received.send(()).unwrap();
         server.join().unwrap();
         assert_eq!(response.unwrap(), b"[]");
@@ -236,7 +240,9 @@ mod tests {
         ] {
             let (mut host, mut peer) = UnixStream::pair().unwrap();
             peer.write_all(bytes).unwrap();
-            let error = exchange(&mut host, b"{}", deadline()).unwrap_err();
+            let mut sent = false;
+            let error = exchange(&mut host, b"{}", deadline(), || sent = true).unwrap_err();
+            assert_eq!(sent, expected == "hot fan-out response size");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(error.to_string(), expected);
         }
@@ -246,14 +252,20 @@ mod tests {
     fn refuses_empty_or_oversized_requests_and_checks_original_deadline() {
         let (mut host, _peer) = UnixStream::pair().unwrap();
         assert_eq!(
-            exchange(&mut host, &[], deadline()).unwrap_err().kind(),
+            exchange(&mut host, &[], deadline(), || panic!(
+                "empty request was sent"
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
         assert!(request_length(&vec![0; MAX_MESSAGE + 1]).is_err());
         assert_eq!(
-            exchange(&mut host, b"{}", Instant::now())
-                .unwrap_err()
-                .kind(),
+            exchange(&mut host, b"{}", Instant::now(), || panic!(
+                "expired request was sent"
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::TimedOut
         );
     }

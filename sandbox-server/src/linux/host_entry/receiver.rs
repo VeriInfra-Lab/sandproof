@@ -1,6 +1,7 @@
 //! Mandatory production ports share one original facade and trusted cache.
 mod checkpoint_preparation;
 mod checkpoint_restore;
+pub(super) use checkpoint_restore::start_restore_freeze_evidence;
 #[cfg(feature = "fork-acceptance-fault")]
 mod historical_fork_acceptance;
 
