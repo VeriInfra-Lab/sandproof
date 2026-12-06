@@ -1,0 +1,21 @@
+--- a/verification/experiments/stage1-protocol/registered.py
++++ b/verification/experiments/stage1-protocol/registered.py
+@@ -395,4 +395,4 @@
+     'stage1-protocol-'+name for name in CRATE_CASES)
+-AUDIT_TEMPLATE_COUNT = 676
+-AUDIT_DECLARATION_COUNT = 2952
++AUDIT_TEMPLATE_COUNT = 678
++AUDIT_DECLARATION_COUNT = 2957
+
+--- a/verification/experiments/create-transaction-link/current/formal.py
++++ b/verification/experiments/create-transaction-link/current/formal.py
+@@ -154,4 +154,7 @@
+                     'actual current import closure differs')
+-            command('build', ['lake', 'build', *data['roots']])
+-            files = {name: all_files[name] for name in data['checked_files']}
++            origin = load('before_admission_origin', STAGE1 / 'before-admission-origin/formal.py')
++            origin_files = origin.add_pages(project)
++            all_files.update(origin_files)
++            command('build', ['lake', 'build', *data['roots'], origin.MODULE])
++            files = {name: all_files[name] for name in data['checked_files']} | origin_files
+             for index, name in enumerate(files):
