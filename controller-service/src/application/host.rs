@@ -165,8 +165,29 @@ pub trait WorkExecution: WorkEvidence {
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError>;
 }
 
+/// Local authority to observe an exact Create compensation whose opening fence
+/// was never dispatched. Constructed only from the original controller journal.
+pub struct AbortUnlaunchedPermit(pub(crate) WorkAction<core::EffectId>);
+
+impl AbortUnlaunchedPermit {
+    #[must_use]
+    pub fn matches(&self, action: &WorkAction<core::EffectId>) -> bool {
+        &self.0 == action
+    }
+}
+
 /// Observe or reconcile exact previously dispatched work, never arbitrary replay.
 pub trait WorkRecovery: WorkEvidence {
+    /// Prove the original slot is empty under its physical gate after the
+    /// controller established that launch dispatch was impossible.
+    fn observe_unlaunched_abort(
+        &self,
+        _action: &WorkAction<core::EffectId>,
+        _permit: &AbortUnlaunchedPermit,
+    ) -> Option<WorkReceipt<Self::Evidence>> {
+        None
+    }
+
     /// Observe the original terminal Stop, writer exit and exact helper gate
     /// drain. No VM/API command or material deletion is permitted; the existing
     /// gate protocol may reclaim a dead-helper marker. Missing facts stay None.

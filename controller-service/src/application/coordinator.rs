@@ -32,7 +32,7 @@ use crate::templates::{TemplateBinding, TemplateCatalog, TemplateError};
 use crate::{
     AdmissionError, AdmissionLimits, ControllerJournal, CreateAdmission, CreateOptions,
     JournalError, NeverCrash, WorkerTransportError, finish_accepted_kill,
-    finish_admitted_create_timed, finish_compensating_create,
+    finish_admitted_create_timed,
 };
 use sandbox_controller_core as core;
 use sandproof_protocol::{WorkAction, WorkReceipt};
