@@ -175,7 +175,7 @@ class BranchListeners:
         self.effects = LinuxRestoreEffects(None, checkpoint.candidate_lookup)
         private_directory(self.data)
 
-    def launch(self, plan, receipt, port, token):
+    def launch(self, plan, receipt, port, token, *, frozen_leaves=None):
         candidate = self.checkpoint.candidate_lookup(plan)
         if candidate is None or self.effects.candidate_state(plan, receipt) != "T":
             raise ValueError("original historical process is no longer stopped")
@@ -202,14 +202,20 @@ class BranchListeners:
                     or not worker.current()):
                 raise ValueError("original whole-root worker changed")
             return self._start(plan, receipt, candidate, port, token, netns, pidns,
-                               whole_root_fds=(mountns, root))
+                               whole_root_fds=(mountns, root), frozen_leaves=frozen_leaves)
 
-    def _start(self, plan, receipt, candidate, port, token, netns, pidns, *, whole_root_fds=None):
+    def _start(self, plan, receipt, candidate, port, token, netns, pidns, *,
+               whole_root_fds=None, frozen_leaves=None):
         if (os.fstat(pidns).st_ino != candidate.init.pid_namespace
                 or self.effects.candidate_state(plan, receipt) != "T"):
             raise ValueError("candidate namespaces changed")
         reusable = self.reusable and whole_root_fds is not None and plan.target.kind == "branch"
-        if reusable:
+        if frozen_leaves is not None:
+            if (not reusable or self._source_leaves(candidate.scope) != frozen_leaves
+                    or _pids(candidate.scope / "worker") != {_process(receipt["process"]).pid}
+                    or _pids(candidate.scope / "sdk")):
+                raise ValueError("frozen branch source leaves changed")
+        elif reusable:
             self._prepare_source_leaves(plan, receipt, candidate)
         slot = self.data / plan.candidate_id
         native = self.native
@@ -421,11 +427,11 @@ class BranchListeners:
         for name in ("relay", "envd"):
             process = _process(row["binding"][name])
             _signal_exact(process, signal.SIGKILL,
-                          lambda: _frozen(candidate.scope) and process.pid in _pids(candidate.scope))
+                          lambda: _frozen(candidate.scope) and process.pid in candidate_members(candidate.scope))
         launcher = _process(row["binding"]["launcher"])
         if launcher.current():
             _signal_exact(launcher, signal.SIGKILL,
-                          lambda: _frozen(candidate.scope) and launcher.pid in _pids(candidate.scope))
+                          lambda: _frozen(candidate.scope) and launcher.pid in candidate_members(candidate.scope))
         for child in (_process(row["binding"]["relay"]), launcher):
             try:
                 os.waitpid(child.pid, os.WNOHANG)
@@ -441,7 +447,9 @@ class BranchListeners:
         _write_control(candidate.scope / "cgroup.freeze", b"0")
         _wait(lambda: not _frozen(candidate.scope)
               and self.effects.candidate_state(plan, row["prepared"]) == "T")
-        binding = self.launch(plan, row["prepared"], port, token)
+        frozen_leaves = row["binding"].get("source_leaves")
+        binding = (self.launch(plan, row["prepared"], port, token, frozen_leaves=frozen_leaves)
+                   if frozen_leaves is not None else self.launch(plan, row["prepared"], port, token))
         old_status = _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=row["token"])
         if old_status not in (401, 403):
             raise OSError("old credential revocation is unconfirmed")

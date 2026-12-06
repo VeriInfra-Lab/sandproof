@@ -300,6 +300,52 @@ class HistoricalForkTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 listeners._scope(plan, row)
 
+    def test_whole_root_credential_rotation_preserves_frozen_source_leaves(self):
+        work = self.original(0)["original"]
+        plan = Plan.parse(dict(work["plan"], scope=whole_root.SCOPE))
+        worker = Process(pid=21, start_ticks=22, pid_namespace=13)
+        sdk = Process(pid=31, start_ticks=32, pid_namespace=13)
+        relay = Process(pid=41, start_ticks=42, pid_namespace=13)
+        launcher = Process(pid=51, start_ticks=52, pid_namespace=13)
+        leaves = {"worker": [4, 5], "sdk": [4, 6]}
+        row = {"prepared": {"process": asdict(worker)}, "token": "original",
+               "original": {"port": work["port"]},
+               "binding": dict(envd=asdict(sdk), relay=asdict(relay),
+                               launcher=asdict(launcher), source_leaves=leaves)}
+        candidate = SimpleNamespace(scope=self.owner.state / "candidate")
+        listeners = object.__new__(BranchListeners)
+        listeners._scope = Mock(return_value=(candidate, None, worker))
+        listeners.freeze = Mock()
+        listeners.effects = SimpleNamespace(candidate_state=Mock(return_value="T"))
+        listeners.data = self.owner.state
+        listeners.launch = Mock(return_value={"envd": "new-sdk"})
+        frozen = True
+
+        def thaw(path, value):
+            nonlocal frozen
+            self.assertEqual((path, value), (candidate.scope / "cgroup.freeze", b"0"))
+            frozen = False
+
+        killed = []
+
+        def signal(target, event, verify):
+            self.assertTrue(verify())
+            if event == fork_guest.signal.SIGKILL:
+                killed.append(target)
+
+        with (patch.object(Process, "current", return_value=False),
+              patch.object(fork_guest, "_signal_exact", side_effect=signal),
+              patch.object(fork_guest, "_frozen", side_effect=lambda _: frozen),
+              patch.object(fork_guest, "_port_rows", return_value=[]),
+              patch.object(fork_guest, "_write_control", side_effect=thaw),
+              patch.object(fork_guest, "candidate_members", return_value={sdk.pid, relay.pid}),
+              patch.object(fork_guest.os, "waitpid"),
+              patch.object(fork_guest, "_status", return_value=401)):
+            self.assertEqual(listeners.replace(plan, row, "new", {"proof": "original"}),
+                             {"envd": "new-sdk"})
+        self.assertEqual(killed, [relay, sdk])
+        listeners.launch.assert_called_once_with(plan, row["prepared"], work["port"], "new", frozen_leaves=leaves)
+
     def test_frozen_roster_installs_one_retained_and_one_revoked_with_read_only_replay(self):
         self.effects.discard = Mock(return_value=True)
         self.listeners.launch.return_value["members"] = []
