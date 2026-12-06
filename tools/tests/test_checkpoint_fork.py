@@ -12,7 +12,7 @@ import sys
 import threading
 import tempfile
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -25,6 +25,7 @@ from tools.hot_fanout.checkpoint_fork import (
 )
 from tools.hot_fanout.checkpoint_linux import LinuxCheckpoint, Process, _criu, _run_tool
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
+from tools.hot_fanout.checkpoint_restore_resources import digest
 from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
 from tools.hot_fanout.service import _dispatch
 from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest, _member
@@ -372,6 +373,55 @@ class HistoricalForkTests(unittest.TestCase):
             guest.dispatch(freeze)
         self.assertFalse(guest.path.exists())
         self.listeners.freeze.assert_not_called()
+
+    def test_frozen_member_rechecks_selected_restore_and_original_retirement(self):
+        guest, freeze, _ = self.frozen_pair()
+        member, _ = freeze["freeze"]["members"]
+        branch = member["selector"]["branch"]
+        source = Plan.parse(guest._historical_rows()[branch]["plan"])
+        plan = replace(source, operation_id="restore-selected", candidate_id="replacement",
+                       target=replace(source.target, generation=2))
+        restored = {"plan": plan.wire(), "source": asdict(source.target),
+                    "process": {"pid": 13}, "scope": {"cgroup": 14},
+                    "phase": "source_exited", "registered_retired": True,
+                    "prepared": {"process": {"pid": 23}, "keeper": {"pid": 24}}}
+        active = {name: restored[name] for name in ("plan", "source", "process", "scope", "prepared")}
+        active.update(phase="ready", binding={"envd": {"pid": 25}}, port=31002)
+        listener = digest({name: active[name]
+                           for name in ("plan", "source", "process", "scope", "prepared", "binding", "port")})
+        member["restored"] = {"operation": dict(member["selector"]["operation"], sequence=5),
+                              "execution": {"target": {"kind": "branch", "branch": branch},
+                                            "session": plan.target.session_id,
+                                            "incarnation": 1, "generation": 2},
+                              "port": active["port"], "listener": listener}
+        restore = RestoreGuest(self.owner, None, None)
+        restore._store(plan, restored)
+        directory = self.owner.state / "restore-routes"
+        directory.mkdir()
+        path = directory / (plan.operation_id + ".json")
+        self.owner._write(path, active)
+        selected_listeners = Mock()
+        restore.product = (None, SimpleNamespace(_path=lambda _: path, listeners=selected_listeners), None)
+        self.fork.owner = restore
+        prior = {"phase": "retired", "retirement": plan.wire()}
+        current = {"phase": "available", "plan": plan.wire(), "port": active["port"],
+                   "worker": active["prepared"]["process"], "keeper": active["prepared"]["keeper"],
+                   "sdk": active["binding"]["envd"]}
+        rows = {source.target: prior, plan.target: current}
+        self.fork.registry = SimpleNamespace(_selected=rows.get)
+
+        prior["phase"] = "retiring"
+        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-member-not-confirmed")
+        selected_listeners.evidence.assert_not_called()
+        prior["phase"] = "retired"
+        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-installation-unavailable")
+        selected_listeners.evidence.assert_called_once_with(
+            plan, dict(active, original={"port": active["port"]}), drained=True)
+        member["restored"]["listener"] = [1] * 32
+        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-member-not-confirmed")
+        self.assertEqual(selected_listeners.evidence.call_count, 1)
+        self.listeners.freeze.assert_not_called()
+        self.assertFalse(guest.path.exists())
 
     def test_frozen_roster_installs_one_retained_and_one_revoked_with_read_only_replay(self):
         self.effects.discard = Mock(return_value=True)

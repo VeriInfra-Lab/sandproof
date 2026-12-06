@@ -5,9 +5,10 @@ import http.client
 import json
 import stat
 
-from .checkpoint import Plan, SHA256, VERSION, _binding, _generation, _runtime
+from .checkpoint import Plan, SHA256, Target, VERSION, _binding, _generation, _runtime
 from .checkpoint_fork import HistoricalForkGuest, _port_rows
 from .checkpoint_restore import _process
+from .checkpoint_restore_resources import digest, original_pair
 from .control import identifier
 
 _FREEZE = "checkpoint_freeze_whole_vm_branches"
@@ -189,6 +190,50 @@ class WholeVmGuest:
                 live[plan.candidate_id] = row
         return live
 
+    def _selected_restore_source(self, member, original):
+        """Read the already published replacement from the existing Restore journals."""
+        route = member["restored"]
+        execution = route["execution"]
+        target = Target(execution["session"], "branch", member["target"]["sandbox"], execution["generation"])
+        registry = self.historical.registry
+        restore = self.historical.owner
+        if registry is None or getattr(restore, "product", None) is None:
+            raise ValueError("original Restore registry unavailable")
+        selected = registry._selected(target)
+        if selected is None or selected["phase"] != "available" or selected["port"] != route["port"]:
+            raise ValueError("selected branch has no settled current registration")
+        plan = Plan.parse(selected["plan"])
+        if plan.target != target or (plan.runtime_id, plan.generation) != self.owner.runtime:
+            raise ValueError("selected branch plan belongs to another runtime")
+        restored = restore._load(plan)
+        if (restored is None or restored["phase"] != "source_exited"
+                or not restored.get("registered_retired")):
+            raise ValueError("selected branch source retirement is unconfirmed")
+        source = Target.parse(restored["source"])
+        original_pair(plan, source)
+        predecessor = registry._selected(source)
+        if (predecessor is None or predecessor["phase"] != "retired"
+                or predecessor.get("retirement") != plan.wire()):
+            raise ValueError("selected branch did not retire its exact predecessor")
+        historical = Plan.parse(original["plan"])
+        if (historical.target.kind != "branch" or historical.target.target_id != target.target_id
+                or historical.target.session_id != target.session_id
+                or historical.target.generation > source.generation):
+            raise ValueError("selected branch does not replace the original Fork member")
+        routes = restore.product[1]
+        active = self.owner._row(routes._path(plan), plan)
+        if (active is None or active["phase"] != "ready" or active["port"] != route["port"]
+                or any(active[key] != restored[key] for key in ("source", "process", "scope", "prepared"))):
+            raise ValueError("selected branch listener was not committed")
+        facts = {key: active[key] for key in ("plan", "source", "process", "scope", "prepared", "binding", "port")}
+        if digest(facts) != route["listener"]:
+            raise ValueError("selected branch listener does not match the published Restore")
+        if (selected["worker"], selected["keeper"], selected["sdk"]) != (
+                active["prepared"]["process"], active["prepared"]["keeper"], active["binding"]["envd"]):
+            raise ValueError("selected workspace and Restore listener identify different processes")
+        record = dict(active, original={"port": active["port"]})
+        return plan, record, routes.listeners
+
     def _historical_row(self, original):
         plan = Plan.parse(original["plan"])
         row = self.historical.owner._row(self.historical._path(plan), plan)
@@ -266,9 +311,22 @@ class WholeVmGuest:
         if branches != sorted(set(branches)) or len(set(ports)) != len(ports):
             raise ValueError("noncanonical frozen branch roster")
         if any("restored" in member for member in freeze["members"]):
-            # Full remains fenced until this listener can confirm and retain the
-            # selected replacement, including cleanup on the target runtime.
-            return self._fault("freeze-intake", "selected-restore-member-not-confirmed")
+            original = self._historical_rows()
+            for member in freeze["members"]:
+                if "restored" not in member:
+                    continue
+                branch = member["target"]["sandbox"]
+                if branch not in original:
+                    return self._fault("freeze-member", "original-branch-differs", branch=branch)
+                try:
+                    plan, selected, listeners = self._selected_restore_source(member, original[branch])
+                    listeners.evidence(plan, selected, drained=True)
+                except (KeyError, OSError, ValueError) as error:
+                    return self._fault("freeze-member", "selected-restore-member-not-confirmed",
+                                       branch=branch, error=error)
+            # Keep the Full boundary closed until the same selected authority is
+            # consumed by install, readback and cleanup under the Resume permit.
+            return self._fault("freeze-intake", "selected-restore-installation-unavailable")
         row = self._saved()
         if (row is not None and row["freeze"] != freeze and action == _FREEZE
                 and self.owner.runtime != self._runtime(row["freeze"]) and not self.blocks_fanout()):
