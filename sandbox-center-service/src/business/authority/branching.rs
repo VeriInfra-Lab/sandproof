@@ -481,9 +481,8 @@ impl SharedBusinessAuthority {
         if let Some(row) = ledger.frozen_unload(unload) {
             return Ok(row.snapshot.clone());
         }
-        ledger
-            .observe_branch_snapshot(unload, source_incarnation)
-            .map_err(port_error)
+        super::branch_restore::observe_current_branch_snapshot(&current, unload, source_incarnation)
+            .map_err(|error| authority_error(error.into()))
     }
 
     /// Recheck captured identities against the original current Resume and

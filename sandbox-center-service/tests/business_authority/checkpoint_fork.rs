@@ -1566,3 +1566,161 @@ fn historical_fork_resume_preserves_original_reader_and_releases_exact_branch_ch
             .is_ok()
     );
 }
+
+#[test]
+fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
+    use sandproof_center_service::checkpoint::RestoreSourceRelease;
+    use sandproof_controller_service::CheckpointMaterialReaderReleased;
+    use sandproof_protocol::{
+        checkpoint::restore::{RestoreActivationReceipt, RestoreRouteIdentity},
+        lifecycle::PublicUnloadRequest,
+    };
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+    let work = adopt(&authority, &owner, &expected);
+    let fork = authority
+        .accept_historical_fork(&owner, &work, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&fork.operation, NOW)
+        .unwrap();
+    authority
+        .observe_historical_fork(
+            &plan.host,
+            &plan,
+            &HistoricalForkObservation::Prepared(candidates(&plan)),
+            NOW,
+        )
+        .unwrap();
+    authority
+        .observe_historical_fork(&plan.host, &plan, &activated(&plan), NOW)
+        .unwrap();
+    let Allocation::Fork { placement } = &plan.allocation else {
+        panic!("expected sibling pair");
+    };
+    let source = placement.branches[0].clone();
+    let parent = &placement.batch.parent;
+    let create = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .lifecycle_session(&owner, parent)
+        .unwrap()
+        .operations()[0]
+        .intent()
+        .clone();
+    let observation = observed_ready(&create);
+    let unload_request = PublicUnloadRequest {
+        window: work.window,
+        sequence: 4.try_into().unwrap(),
+        expected_version: create.accepted_version,
+    };
+    let unload = || {
+        authority.accept_frozen_branch_unload(&owner, parent, &unload_request, &observation, NOW)
+    };
+    let restore = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: source.clone(),
+                version: placement.version,
+            },
+            checkpoint: "history-b".try_into().unwrap(),
+        },
+        ..work
+    };
+    let accepted = authority
+        .accept_checkpoint_restore(&owner, &restore, NOW)
+        .unwrap();
+    assert_eq!(unload(), Err(PortError::Conflict));
+    let (dispatch, _) = authority
+        .checkpoint_restore_dispatch(&plan.host, &accepted.operation)
+        .unwrap();
+    let restore_plan = authority
+        .checkpoint_reconciliation(&accepted.operation)
+        .unwrap();
+    let prepared = digest(87);
+    authority
+        .reconcile_restore_selection(
+            &plan.host,
+            &CheckpointReceipt {
+                plan: restore_plan,
+                disposition: HostDisposition::Prepared {
+                    candidates: vec![CandidateEvidence {
+                        execution: dispatch.candidate.clone(),
+                        port: None,
+                        prepared,
+                    }],
+                },
+            },
+            NOW,
+        )
+        .unwrap();
+    let (permit, _) = authority
+        .checkpoint_restore_activation_dispatch(&plan.host, &accepted.operation, NOW)
+        .unwrap();
+    let activate = RestoreActivationReceipt {
+        permit,
+        activated: digest(88),
+        listener: digest(89),
+        source_revoked: digest(90),
+    };
+    authority
+        .publish_checkpoint_restore_activation(&plan.host, &activate, NOW)
+        .unwrap();
+    assert_eq!(unload(), Err(PortError::Conflict));
+    let mut release = RestoreSourceRelease {
+        operation: accepted.operation.clone(),
+        execution: placement.branches[1].clone(),
+        evidence: digest(91),
+    };
+    assert_eq!(
+        authority.confirm_checkpoint_restore_source_release(&plan.host, &release),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(unload(), Err(PortError::Conflict));
+    release.execution = source;
+    authority
+        .confirm_checkpoint_restore_source_release(&plan.host, &release)
+        .unwrap();
+    assert_eq!(unload(), Err(PortError::Conflict));
+    authority
+        .confirm_checkpoint_reader_release(
+            &plan.host,
+            &CheckpointMaterialReaderReleased {
+                operation: accepted.operation.clone(),
+                node: plan.host.clone(),
+                checkpoint: "history-b".try_into().unwrap(),
+                manifest: dispatch.manifest,
+                adoption: dispatch.adoption,
+            },
+        )
+        .unwrap();
+
+    let intent = unload().unwrap();
+    let roster = authority
+        .observe_lifecycle_branch_snapshot(&intent)
+        .unwrap();
+    let members = roster.members();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].target, placement.targets[0]);
+    let live = RestoreRouteIdentity {
+        operation: accepted.operation,
+        execution: dispatch.candidate,
+        port: activate.permit.port,
+        listener: activate.listener,
+    };
+    assert_eq!(members[0].restored.as_ref(), Some(&live));
+    assert_eq!(members[0].effective_port(), live.port);
+    assert_ne!(members[0].effective_port(), members[0].target.port);
+    assert_eq!(members[1].target, placement.targets[1]);
+    assert_eq!(members[1].restored, None);
+    assert_eq!(
+        authority
+            .observe_lifecycle_branch_snapshot(&intent)
+            .unwrap(),
+        roster
+    );
+}

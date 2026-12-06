@@ -402,16 +402,38 @@ pub(super) fn freeze_unload(
     else {
         return Err(DecisionError::Invalid.into());
     };
-    let ledger = next
-        .metadata
+    let snapshot = observe_current_branch_snapshot(&next, &intent, source_incarnation)?;
+    next.metadata
         .branch_batches
         .as_mut()
-        .ok_or(DecisionError::Conflict)?;
-    let snapshot = ledger
-        .observe_branch_snapshot(&intent, source_incarnation)
+        .ok_or(DecisionError::Conflict)?
+        .freeze(snapshot)
         .map_err(map_error)?;
-    ledger.freeze(snapshot).map_err(map_error)?;
     Ok((next, intent))
+}
+
+pub(super) fn observe_current_branch_snapshot(
+    current: &Envelope,
+    unload: &AcceptedLifecycleIntent,
+    incarnation: sandproof_protocol::lifecycle::IncarnationId,
+) -> Result<BranchSnapshot, DecisionError> {
+    let batches = current
+        .metadata
+        .branch_batches
+        .as_ref()
+        .ok_or(DecisionError::Conflict)?;
+    let original = batches
+        .observe_branch_snapshot(unload, incarnation)
+        .map_err(map_error)?;
+    let Some(checkpoints) = current.metadata.checkpoints.as_ref() else {
+        return Ok(original);
+    };
+    let mut members = original.members().to_vec();
+    for member in &mut members {
+        member.restored =
+            checkpoints.frozen_branch_route(&member.selector, &unload.request.binding.node)?;
+    }
+    BranchSnapshot::from_observation(unload, members).ok_or(DecisionError::Conflict)
 }
 
 pub(super) fn guard_resume_publication(
@@ -525,6 +547,14 @@ fn select_branches_at(
         .ok_or(DecisionError::Conflict)?
         .select_resumed_branches(snapshot, target, !expired)
         .map_err(map_error)?;
+    if let Some(checkpoints) = current.metadata.checkpoints.as_ref() {
+        for member in &selection.retained {
+            if checkpoints.frozen_branch_route(&member.selector, &binding.node)? != member.restored
+            {
+                return Err(DecisionError::Conflict);
+            }
+        }
+    }
     Ok((selection, expired))
 }
 

@@ -3,7 +3,7 @@ use sandproof_center_core::{CenterState, DecisionError};
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use sandproof_protocol::{
     checkpoint::{
-        TargetExecution,
+        TargetExecution, TargetId,
         restore::{RestoreActivationPermit, RestoreActivationReceipt, RestoreRouteIdentity},
     },
     internal::NodeIdentity,
@@ -258,6 +258,38 @@ impl CheckpointLedger {
         });
         let original = matching.next()?;
         matching.next().is_none().then_some(original)
+    }
+
+    /// Resolve the actual published member, including settlement of both
+    /// its prior execution and its material reader, before whole-VM capture.
+    pub(crate) fn frozen_branch_route(
+        &self,
+        selector: &sandproof_controller_service::application::branching::BranchAccessSelector,
+        host: &NodeIdentity,
+    ) -> Result<Option<RestoreRouteIdentity>, DecisionError> {
+        let mut source = TargetExecution {
+            session: selector.batch.parent.clone(),
+            incarnation: selector.batch.incarnation,
+            target: TargetId::Branch {
+                branch: selector.branch.clone(),
+            },
+            generation: std::num::NonZeroU64::MIN,
+        };
+        source.generation = self
+            .execution_generation(&selector.operation.owner, &source)
+            .try_into()
+            .map_err(|_| DecisionError::Conflict)?;
+        if source.generation == std::num::NonZeroU64::MIN {
+            return Ok(None);
+        }
+        let route = self
+            .released_branch_source_route(&selector.operation, &source, host)
+            .ok_or(DecisionError::Conflict)?;
+        let record = self.find(&route.operation).ok_or(DecisionError::Conflict)?;
+        if record.reader_held() {
+            return Err(DecisionError::Conflict);
+        }
+        Ok(Some(route))
     }
 
     pub(crate) fn restored_routes(&self, center: &CenterState) -> Vec<RestoreRouteIdentity> {
