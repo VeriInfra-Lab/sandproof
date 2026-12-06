@@ -132,8 +132,8 @@ class WorkspaceRegistry:
             reserve = profile["staging_runtime_reserve_bytes"]
             if (not self.whole_root or type(reserve) is not int
                     or reserve != profile["root_volume_bytes"] + profile["volume_bytes"]
-                    or profile["max_bytes"] != 4 * reserve):
-                raise ValueError("invalid protected four-import runtime reserve")
+                    or profile["max_bytes"] not in (3 * reserve, 4 * reserve)):
+                raise ValueError("invalid protected whole-root staging runtime reserve")
         self.slots = {}
         self.entries = {}
         self.reported_startup_failures = set()

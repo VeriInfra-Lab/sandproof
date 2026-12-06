@@ -43,6 +43,55 @@ class WorkspaceStartupTests(unittest.TestCase):
                     self.assertEqual(config.get("staging_runtime_reserve_bytes"),
                                      root_bytes + process_bytes if slots == 4 else None)
 
+    def test_branch_save_keeps_both_original_imports_under_exact_whole_root_geometry(self):
+        from tools.hot_fanout.checkpoint_material import CheckpointMaterials
+
+        mib = 1024**2
+        material_bytes = 1600 * mib
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(product, "debugfs", return_value="ubuntu:x:1000:1000:\n")):
+            scratch = Path(directory)
+            [(profile, _, _), *_] = product._isolated_gate_a(
+                scratch / "disk", scratch, historical=True, restore_resources=True,
+                root_bytes=1536 * mib, capture_slots=1)
+            current = json.loads(profile.read_bytes())
+            self.assertEqual(current["restore_resources"]["disk_bytes"], material_bytes)
+            self.assertEqual(current["restore_resources"]["pool_memory_bytes"], 512 * mib)
+            self.assertEqual(current["max_bytes"], 3 * material_bytes)
+            self.assertEqual(current["staging_runtime_reserve_bytes"], material_bytes)
+            old = dict(current, max_bytes=2 * material_bytes)
+            del old["staging_runtime_reserve_bytes"]
+            old_registry = WorkspaceRegistry(scratch / "old", old)
+            new_registry = WorkspaceRegistry(scratch / "new", current)
+            backing = scratch / "material"
+            old_staging = CheckpointMaterials(backing, max_bytes=old["max_bytes"],
+                                             volume_sizes=old_registry.volume_sizes)
+            new_staging = CheckpointMaterials(
+                backing, max_bytes=current["max_bytes"], volume_sizes=new_registry.volume_sizes,
+                runtime_reserve_bytes=current["staging_runtime_reserve_bytes"])
+            roots = (backing / "capture-images", backing / "merged")
+            plan = SimpleNamespace(max_material_bytes=material_bytes)
+            old_staging.require_capacity(plan, roots)
+            for label in ("left", "right"):
+                mount_backing = backing / label
+                mount_backing.mkdir(mode=0o700)
+                for name, size in zip(("process", "layer-00"), old_registry.volume_sizes(plan, roots)):
+                    with (mount_backing / f"{name}.ext4").open("xb") as stream:
+                        stream.truncate(size)
+            with patch("tools.hot_fanout.checkpoint_material.os.statvfs") as stat:
+                with self.assertRaisesRegex(ValueError, "staging capacity unavailable"):
+                    old_staging.require_capacity(plan, roots)
+                stat.assert_not_called()
+                available = 2 * material_bytes
+                stat.return_value = SimpleNamespace(f_bavail=available, f_frsize=1)
+                new_staging.require_capacity(plan, roots)
+                with self.assertRaisesRegex(ValueError, "volume exceeds reserved budget"):
+                    new_staging.require_capacity(SimpleNamespace(max_material_bytes=material_bytes - 1), roots)
+                stat.return_value = SimpleNamespace(f_bavail=available - 1, f_frsize=1)
+                with self.assertRaisesRegex(ValueError, "protected runtime reserve"):
+                    new_staging.require_capacity(plan, roots)
+                self.assertEqual({slot.name for slot in backing.iterdir()}, {"left", "right"})
+
     @unittest.skipUnless(Path("/usr/sbin/mke2fs").is_file()
                          and Path("/usr/sbin/debugfs").is_file(), "requires e2fsprogs")
     def test_whole_root_staging_checks_final_ext4_without_reserved_blocks(self):
@@ -73,6 +122,17 @@ class WorkspaceStartupTests(unittest.TestCase):
                         self.assertEqual(result["runtime_reserve_bytes"], 8 * 1024**2)
                         self.assertGreaterEqual(result["sealed_available_bytes"],
                                                 result["max_bytes"] + result["runtime_reserve_bytes"])
+                        profile.write_text(json.dumps({
+                            "root_volume_bytes": 7 * 1024**2,
+                            "volume_bytes": 1024**2,
+                            "max_bytes": 24 * 1024**2,
+                            "staging_runtime_reserve_bytes": 8 * 1024**2,
+                        }))
+                        product.debugfs(disk, "rm " + product.PRODUCT_CONFIG + "/workspace.json", writable=True)
+                        product.put_file(disk, profile, product.PRODUCT_CONFIG + "/workspace.json", 0o400)
+                        branch_save = product._whole_root_staging_capacity(disk, 2, capture_slots=1)
+                        self.assertEqual((branch_save["import_slots"], branch_save["capture_slots"]), (2, 1))
+                        self.assertEqual(branch_save["max_bytes"], 24 * 1024**2)
                     else:
                         with self.assertRaisesRegex(ValueError, "cannot stage"):
                             product._whole_root_staging_capacity(disk, 4)
