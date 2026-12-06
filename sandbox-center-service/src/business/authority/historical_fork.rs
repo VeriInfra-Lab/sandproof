@@ -9,7 +9,7 @@ use crate::{
     application::authority_error,
     checkpoint::{
         Allocation, CandidateEvidence, CheckpointPlan, CheckpointReceipt, ForkRouteRegistration,
-        HistoricalAllocation, HostDisposition,
+        HistoricalAllocation, HostDisposition, WorkPosition,
     },
     historical_fork::{
         AdmissionDecision, ForkAdmission, ForkEnvironment, ForkExecution, ForkPlacement,
@@ -47,6 +47,9 @@ pub enum HistoricalForkObservation {
     Failed {
         ordinal: usize,
         reason: BranchStartFailure,
+        evidence: ContentDigest,
+    },
+    MaterialCorrupt {
         evidence: ContentDigest,
     },
     Cleaned(crate::historical_fork::guest::GuestForkCleanup),
@@ -303,6 +306,10 @@ impl SharedBusinessAuthority {
         self.observe_historical_fork_with_reader(host, plan, observation, None, now_ms)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "bind disposition, SDK batch and original reader to a single Redis transaction"
+    )]
     pub(crate) fn observe_historical_fork_with_reader(
         &self,
         host: &NodeIdentity,
@@ -315,17 +322,20 @@ impl SharedBusinessAuthority {
         if host != &plan.host {
             return Err(PortError::Conflict);
         }
-        let reader = reader
-            .map(|receipt| historical_reader_release(host, plan, observation, receipt))
-            .transpose()?;
+        let (discard_reader, reader) =
+            if matches!(observation, HistoricalForkObservation::Cleaned(_)) {
+                (reader, None)
+            } else {
+                (
+                    None,
+                    reader
+                        .map(|receipt| historical_reader_release(host, plan, observation, receipt))
+                        .transpose()?,
+                )
+            };
         let operation = &plan.operation;
         let identity = history.batch.batch_identity();
         let targets = &history.batch.placement().targets;
-        let disposition = historical_disposition(plan, observation, targets.len())?;
-        let receipt = CheckpointReceipt {
-            plan: plan.clone(),
-            disposition,
-        };
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
@@ -336,7 +346,29 @@ impl SharedBusinessAuthority {
                     .as_ref()
                     .ok_or(DecisionError::NotFound)?;
                 let record = ledger.find(operation).ok_or(DecisionError::NotFound)?;
+                let corruption = current
+                    .metadata
+                    .branch_batches
+                    .as_ref()
+                    .and_then(|ledger| ledger.find(operation))
+                    .and_then(crate::branch_batch::BranchBatchRecord::historical_material_corruption);
+                let disposition =
+                    historical_disposition(plan, observation, targets.len(), corruption, discard_reader)
+                        .map_err(to_authority)?;
+                let receipt = CheckpointReceipt {
+                    plan: plan.clone(),
+                    disposition,
+                };
                 if record.is_duplicate(&receipt)? {
+                    if match observation {
+                        HistoricalForkObservation::MaterialCorrupt { evidence } => {
+                            corruption != Some(*evidence)
+                        }
+                        HistoricalForkObservation::Failed { .. } => corruption.is_some(),
+                        _ => false,
+                    } {
+                        return Err(DecisionError::Conflict.into());
+                    }
                     if let Some(reader) = &reader {
                         let mut next = current.clone();
                         next.metadata
@@ -376,6 +408,12 @@ impl SharedBusinessAuthority {
                     }
                     HistoricalForkObservation::Failed { reason, .. } => {
                         batch.begin_cleanup(*reason);
+                    }
+                    HistoricalForkObservation::MaterialCorrupt { evidence } => {
+                        if !matches!(record.work().position, WorkPosition::Claimed) {
+                            return Err(DecisionError::Conflict.into());
+                        }
+                        batch.begin_historical_material_cleanup(*evidence).map_err(map_error)?;
                     }
                     HistoricalForkObservation::Cleaned(_) => {
                         batch.confirm_cleanup(&identity).map_err(map_error)?;
@@ -557,6 +595,8 @@ fn historical_disposition(
     plan: &CheckpointPlan,
     observation: &HistoricalForkObservation,
     count: usize,
+    corruption: Option<ContentDigest>,
+    discard_reader: Option<&sandproof_controller_service::CheckpointMaterialReaderReleased>,
 ) -> Result<HostDisposition, PortError> {
     Ok(match observation {
         HistoricalForkObservation::Prepared(candidates) => HostDisposition::Prepared {
@@ -571,12 +611,50 @@ fn historical_disposition(
             evidence: *evidence,
         },
         HistoricalForkObservation::Failed { .. } => return Err(PortError::Invalid),
-        HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => {
-            HostDisposition::Cleaned {
+        HistoricalForkObservation::MaterialCorrupt { evidence } => HostDisposition::CleaningUp {
+            evidence: *evidence,
+        },
+        HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => match corruption {
+            Some(corruption) => HostDisposition::Cleaned {
+                reason: Failure::CheckpointUnavailable,
+                evidence: corruption_cleanup(
+                    plan,
+                    corruption,
+                    evidence.digest(),
+                    discard_reader.ok_or(PortError::Conflict)?,
+                )?,
+            },
+            None => HostDisposition::Cleaned {
                 reason: Failure::ForkFailed,
                 evidence: evidence.digest(),
-            }
-        }
+            },
+        },
         HistoricalForkObservation::Cleaned(_) => return Err(PortError::Conflict),
     })
+}
+
+fn corruption_cleanup(
+    plan: &CheckpointPlan,
+    corruption: ContentDigest,
+    discard: ContentDigest,
+    reader: &sandproof_controller_service::CheckpointMaterialReaderReleased,
+) -> Result<ContentDigest, PortError> {
+    let Action::Fork {
+        source: ForkSource::Checkpoint { checkpoint },
+        ..
+    } = &plan.request.action
+    else {
+        return Err(PortError::Invalid);
+    };
+    if reader.operation != plan.operation
+        || reader.node != plan.host
+        || reader.checkpoint.as_str() != checkpoint.as_str()
+        || plan.input_manifest != Some(reader.manifest)
+        || plan.input_adoption != Some(reader.adoption)
+    {
+        return Err(PortError::Conflict);
+    }
+    let reader = reader.digest().map_err(|_| PortError::Invalid)?;
+    let bytes = serde_json::to_vec(&(corruption, discard, reader)).map_err(|_| PortError::Invalid)?;
+    Ok(sandproof_controller_service::application::branching::historical::historical_guest_reply_digest(&bytes))
 }

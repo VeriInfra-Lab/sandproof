@@ -12,6 +12,9 @@ use sandproof_protocol::{
 };
 use std::num::{NonZeroU16, NonZeroU64};
 
+#[path = "checkpoint_fork_corruption.rs"]
+mod corruption;
+
 pub(super) fn adopt(
     authority: &SharedBusinessAuthority,
     owner: &TenantId,
@@ -398,6 +401,12 @@ fn historical_activation_and_sdk_routes_publish_in_the_same_cas() {
     );
     assert_eq!(observe(activated(&plan)), Err(PortError::Conflict));
     observe(HistoricalForkObservation::Prepared(candidates(&plan))).unwrap();
+    assert_eq!(
+        observe(HistoricalForkObservation::MaterialCorrupt {
+            evidence: digest(13),
+        }),
+        Err(PortError::Conflict)
+    );
     assert_eq!(route(1), Err(PortError::NotFound));
     observe(activated(&plan)).unwrap();
     assert_eq!(route(0), Ok(targets[0].clone()));

@@ -242,11 +242,17 @@ impl HistoricalForkHost for RegisteredHosts {
             },
             (
                 BranchControlAction::Release { branch: None },
-                HistoricalPrepareResult::Discarded { receipts, .. },
-            ) => HistoricalForkObservation::Cleaned(
-                super::guest::GuestForkCleanup::registered_discard(original, &receipts)
-                    .ok_or(PortError::Conflict)?,
-            ),
+                HistoricalPrepareResult::Discarded {
+                    receipts,
+                    reader: closed,
+                },
+            ) => {
+                reader = Some(closed);
+                HistoricalForkObservation::Cleaned(
+                    super::guest::GuestForkCleanup::registered_discard(original, &receipts)
+                        .ok_or(PortError::Conflict)?,
+                )
+            }
             _ => return Err(PortError::Conflict),
         };
         Ok(Some(HistoricalHostReceipt {
