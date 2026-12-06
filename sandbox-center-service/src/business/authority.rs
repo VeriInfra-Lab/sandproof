@@ -809,7 +809,7 @@ impl AuthorityPort for SharedBusinessAuthority {
                 .as_ref()
                 .map(|ledger| crate::RenewalCheckpointView {
                     fences: ledger.route_fences(),
-                    routes: ledger.restored_routes(&envelope.center),
+                    routes: envelope.metadata.current_restore_routes(&envelope.center),
                 });
         Ok((envelope.center, checkpoint))
     }
@@ -834,11 +834,7 @@ impl AuthorityPort for SharedBusinessAuthority {
                 .checkpoints
                 .as_ref()
                 .map_or_else(Vec::new, crate::checkpoint::CheckpointLedger::route_fences),
-            restored_routes: value
-                .metadata
-                .checkpoints
-                .as_ref()
-                .map_or_else(Vec::new, |ledger| ledger.restored_routes(&value.center)),
+            restored_routes: value.metadata.current_restore_routes(&value.center),
             state: value.center,
             hidden_sandboxes,
             templates,

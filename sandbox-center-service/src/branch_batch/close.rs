@@ -7,7 +7,7 @@ use sandproof_protocol::{
         Action, Completion, OperationView, Outcome, PROTOCOL_VERSION, Request, TargetExecution,
         TargetId, TargetPrecondition,
     },
-    lifecycle::{OperationKey, RequestSequence, RequestWindowId},
+    lifecycle::{IncarnationId, OperationKey, RequestSequence, RequestWindowId},
 };
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
@@ -22,6 +22,8 @@ pub(super) struct CheckpointClose {
     sequence: RequestSequence,
     version: u64,
     generation: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incarnation: Option<IncarnationId>,
     expires_at_ms: u64,
 }
 
@@ -51,7 +53,12 @@ impl CheckpointClose {
                             branch: self.branch(batch)?.clone(),
                         },
                         session: batch.identity.parent.clone(),
-                        incarnation: batch.identity.incarnation,
+                        incarnation: self.incarnation.or_else(|| {
+                            batch
+                                .original_incarnation
+                                .is_none()
+                                .then_some(batch.identity.incarnation)
+                        })?,
                         generation: self.generation,
                     },
                     version: self.version,
@@ -81,6 +88,7 @@ impl BranchBatchRecord {
             sequence: key.sequence,
             version: expected.version,
             generation: expected.execution.generation,
+            incarnation: Some(expected.execution.incarnation),
             expires_at_ms,
         };
         let Some(Request {
@@ -106,6 +114,17 @@ impl BranchBatchRecord {
         self.begin_release(branch)?;
         self.checkpoint_closes.push(close);
         Ok(())
+    }
+
+    // Before the first known migration, the batch still proves the source
+    // incarnation of legacy Close records. Already migrated legacy records
+    // lack that evidence and cannot be made to replay under a different parent.
+    pub(super) fn preserve_legacy_close_incarnations(&mut self) {
+        if self.original_incarnation.is_none() {
+            for close in &mut self.checkpoint_closes {
+                close.incarnation.get_or_insert(self.identity.incarnation);
+            }
+        }
     }
 
     pub(super) fn close_keys(&self) -> impl Iterator<Item = OperationKey> + '_ {
@@ -134,6 +153,12 @@ impl BranchBatchRecord {
                 self.plan.get(usize::from(close.ordinal)).is_some()
                     && close.version != 0
                     && close.expires_at_ms != 0
+                    && close.incarnation.is_none_or(|incarnation| {
+                        incarnation.get() <= self.identity.incarnation.get()
+                            && self
+                                .original_incarnation
+                                .is_none_or(|origin| origin.get() <= incarnation.get())
+                    })
                     && close.key(self) != self.operation
                     && !self.checkpoint_closes[..index]
                         .iter()

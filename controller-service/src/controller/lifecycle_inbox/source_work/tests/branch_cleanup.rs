@@ -3,7 +3,7 @@ use crate::application::branching::{
     BranchAccessIdentity, BranchBatchIdentity, BranchResumeCleanup, BranchResumeCleanupReceipt,
     BranchResumePermit, BranchResumeSelection, BranchSnapshotMember, BranchTarget,
 };
-use crate::application::{HostBranchBatchKey, HostBranchClose, HostBranchLimits};
+use crate::application::{HostBranchBatchKey, HostBranchClose, HostBranchLimits, HostBranchParent};
 use crate::capture::{BranchFreezeReceipt, BranchInstallEvidence};
 use sandproof_protocol::{
     ResourceEvidence, WorkOutcome, WorkReceipt, lifecycle::LifecycleAccessIdentity,
@@ -55,6 +55,19 @@ fn access(intent: &AcceptedLifecycleIntent, incarnation: IncarnationId) -> Lifec
 }
 
 fn active_fixture(path: &Path) -> (ControllerJournal, BranchResumePermit, HostBranchBatchKey) {
+    active_fixture_with_branch_route(path, |_, _, _, _, _| {})
+}
+
+fn active_fixture_with_branch_route(
+    path: &Path,
+    register: impl FnOnce(
+        &mut ControllerJournal,
+        &LifecycleAccessIdentity,
+        &HostBranchBatchKey,
+        &HostBranchParent,
+        &BranchTarget,
+    ),
+) -> (ControllerJournal, BranchResumePermit, HostBranchBatchKey) {
     let (mut journal, _) = running_source(path);
     let context = v3::context();
     let parent = access(&v3::request(), IncarnationId::try_from(101).unwrap());
@@ -88,6 +101,7 @@ fn active_fixture(path: &Path) -> (ControllerJournal, BranchResumePermit, HostBr
     let old = journal
         .current_branch_parent(&parent, &context, 10)
         .unwrap();
+    register(&mut journal, &parent, &key, &old, &targets[0]);
     let roster = crate::controller::branching::observe_branch_snapshot(
         &journal.journal.connection,
         &unload(),
@@ -225,6 +239,7 @@ fn stage_before_activation_receipt(
             ContentDigest::from_sha256([8; 32]),
         ],
         discard: vec![],
+        restored_routes: vec![],
     };
     let revoked = original.selection.retained[0].clone();
     let cleanup = BranchResumeCleanup {
@@ -346,6 +361,7 @@ fn parent_observation_after_normal_close_keeps_original_installation_for_branch_
             ContentDigest::from_sha256([8; 32]),
         ],
         discard: vec![],
+        restored_routes: vec![],
     };
     finish_activation(&mut journal, sandbox, &action, installed.clone());
     assert!(
@@ -501,4 +517,262 @@ fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
     wrong.initial_decision = ContentDigest::from_sha256([42; 32]);
     assert!(journal.stage_branch_cleanup(&wrong, &context).is_err());
     assert!(route(&journal, &revoked).is_err());
+}
+
+#[test]
+fn selected_branch_migrates_and_closes_its_effective_listener_only() {
+    for append_close in [false, true] {
+        selected_branch_resume_and_close(append_close);
+    }
+}
+
+fn selected_branch_resume_and_close(append_close: bool) {
+    use crate::{
+        HostCheckpointMaterialLimits,
+        application::branching::{BranchAccessSelector, BranchRelayPort},
+        controller::{
+            branching::host_branch_port_held,
+            checkpoint_material::{
+                CheckpointPreparationDomain, PreparationBinding, RestoreBranchScope, tests,
+            },
+        },
+    };
+    use sandproof_protocol::checkpoint::{
+        TargetExecution, TargetId, restore::RestoreRouteIdentity,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let root = dir.path().canonicalize().unwrap().join("materials");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let port = BranchRelayPort::new(31_002).unwrap();
+    let selected_token = "c".repeat(64);
+    let (mut journal, permit, mut key) =
+        active_fixture_with_branch_route(&path, |journal, parent, key, carrier, target| {
+            journal
+                .configure_checkpoint_materials(
+                    &root,
+                    HostCheckpointMaterialLimits {
+                        max_checkpoints: 1,
+                        max_bytes: 1_048_576,
+                    },
+                )
+                .unwrap();
+            let mut material = tests::plan("checkpoint-a", 21);
+            material.operation = parent.operation.clone();
+            material.operation.sequence = 21.try_into().unwrap();
+            material.source.node = parent.node.clone();
+            material.source.session = parent.session.clone();
+            material.source.incarnation = parent.incarnation;
+            journal
+                .reserve_checkpoint_materials(&root, &material)
+                .unwrap();
+            tests::stage_test_inputs(journal, &root, &material);
+            let adopted = journal
+                .adopt_checkpoint_materials(&root, &material)
+                .unwrap();
+            let (mut restore, _, process) =
+                tests::preparation_fixture(&adopted, vec![ContentDigest::from_sha256([5; 32])]);
+            restore.reader.operation = material.operation.clone();
+            restore.reader.operation.sequence = 22.try_into().unwrap();
+            restore.reader.destination = Some(parent.clone());
+            restore.runtime_generation = carrier.generation().try_into().unwrap();
+            restore.domain = CheckpointPreparationDomain::Restore;
+            restore.restore_branch = Some(target.sandbox.clone());
+            let scope = RestoreBranchScope {
+                selector: BranchAccessSelector {
+                    batch: key.batch.clone(),
+                    operation: key.operation.clone(),
+                    branch: target.sandbox.clone(),
+                },
+                port: target.port.get(),
+            };
+            let binding = PreparationBinding {
+                original: &restore,
+                carrier,
+                process: &process,
+                branch: Some(&scope),
+            };
+            let route = RestoreRouteIdentity {
+                operation: restore.reader.operation.clone(),
+                execution: TargetExecution {
+                    session: parent.session.clone(),
+                    target: TargetId::Branch {
+                        branch: target.sandbox.clone(),
+                    },
+                    incarnation: parent.incarnation,
+                    generation: 2.try_into().unwrap(),
+                },
+                port: port.nonzero(),
+                listener: ContentDigest::from_sha256([6; 32]),
+            };
+            journal
+                .bind_checkpoint_restore_fence(
+                    &root,
+                    &binding,
+                    Some(ContentDigest::from_sha256([7; 32])),
+                    None,
+                )
+                .unwrap();
+            journal
+                .checkpoint_restore_sdk(&root, &binding, Some((port, selected_token.clone())))
+                .unwrap();
+            journal
+                .confirm_checkpoint_sdk_route(&root, &binding, &route)
+                .unwrap();
+            journal
+                .confirm_checkpoint_source_retirement(
+                    &root,
+                    &binding,
+                    &route,
+                    ContentDigest::from_sha256([8; 32]),
+                )
+                .unwrap();
+            journal
+                .finish_checkpoint_reader(&root, &restore.reader)
+                .unwrap();
+        });
+    let members = &permit.selection.retained;
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0].target.port.get(), 31_000);
+    assert_eq!(members[0].effective_port(), port.nonzero());
+    assert_eq!(members[1].effective_port().get(), 31_001);
+    let context = v3::context();
+    let sandbox = journal
+        .lifecycle_work_state(&permit.resume, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let action = claim_restore_action(&mut journal, sandbox, |command| {
+        matches!(command, core::Command::ActivateVm { .. })
+    });
+    let install = journal
+        .lifecycle_restore_work(&permit.resume, &context)
+        .unwrap();
+    let mut successor = members[0].restored.clone().unwrap();
+    successor.execution.incarnation = permit.selection.target_incarnation;
+    successor.listener = ContentDigest::from_sha256([11; 32]);
+    let evidence = BranchInstallEvidence {
+        decision: install.branch_install().unwrap().decision_digest().unwrap(),
+        retained: vec![
+            ContentDigest::from_sha256([9; 32]),
+            ContentDigest::from_sha256([10; 32]),
+        ],
+        discard: vec![],
+        restored_routes: vec![successor.clone()],
+    };
+    let parent = access(&permit.resume, permit.selection.target_incarnation);
+    assert!(route(&journal, &parent, &context, &members[0]).is_err());
+    assert!(route(&journal, &parent, &context, &members[1]).is_err());
+    let cleanup = append_close.then(|| BranchResumeCleanup {
+        resume: permit.resume.clone(),
+        frozen_members: permit.frozen_members,
+        initial_decision: permit.digest().unwrap(),
+        member: members[0].clone(),
+    });
+    if let Some(cleanup) = &cleanup {
+        journal.stage_branch_cleanup(cleanup, &context).unwrap();
+        assert!(
+            journal
+                .branch_cleanup_work(cleanup, &context)
+                .unwrap()
+                .is_none()
+        );
+    }
+    finish_activation(&mut journal, sandbox, &action, evidence);
+    drop(journal);
+
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    key.batch.incarnation = parent.incarnation;
+    let sibling = route(&journal, &parent, &context, &members[1]).unwrap();
+    assert_eq!(sibling.port().get(), 31_001);
+    let target = sibling.parent().clone();
+    let first = Some(&members[0].target.sandbox);
+    let original = members
+        .iter()
+        .map(|member| member.target.clone())
+        .collect::<Vec<_>>();
+    let effective = journal
+        .host_branch_effective_targets(&parent, &context, &key, &original, 10)
+        .unwrap();
+    assert_eq!(effective[0].port, port.nonzero());
+    assert_eq!(effective[1], original[1]);
+    if cleanup.is_none() {
+        let current = route(&journal, &parent, &context, &members[0]).unwrap();
+        assert_eq!(current.port(), port);
+        assert_ne!(current.token(), selected_token);
+        let assignment = journal
+            .checkpoint_migrated_sdk_assignment(&root, &successor, &current)
+            .unwrap()
+            .unwrap();
+        assert_eq!(assignment.port(), port);
+        assert_eq!(assignment.credential(), current.token());
+        let prior = members[0].restored.as_ref().unwrap();
+        assert!(matches!(
+            journal.checkpoint_migrated_sdk_assignment(&root, prior, &current),
+            Err(JournalError::Conflict)
+        ));
+        let mut wrong_listener = successor.clone();
+        wrong_listener.listener = prior.listener;
+        assert!(matches!(
+            journal.checkpoint_migrated_sdk_assignment(&root, &wrong_listener, &current),
+            Err(JournalError::Conflict)
+        ));
+        assert!(
+            journal
+                .checkpoint_migrated_sdk_assignment(&root, &successor, &sibling)
+                .unwrap()
+                .is_none()
+        );
+        journal
+            .change_host_branch_close(&parent, &context, &key, 10, HostBranchClose::Begin(first))
+            .unwrap();
+    } else {
+        assert!(route(&journal, &parent, &context, &members[0]).is_err());
+        assert!(
+            journal
+                .lifecycle_branch_install_result(&permit, &context, 10)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let (_, closing) = journal
+        .host_branch_closing_ports(&parent, &context, &key, first, 10)
+        .unwrap();
+    assert_eq!(closing, vec![port]);
+    assert!(host_branch_port_held(&journal.journal.connection, &target, port).unwrap());
+    if let Some(cleanup) = cleanup {
+        let work = journal
+            .branch_cleanup_work(&cleanup, &context)
+            .unwrap()
+            .unwrap();
+        let receipt = BranchResumeCleanupReceipt {
+            cleanup,
+            removed: ContentDigest::from_sha256([11; 32]),
+        };
+        journal
+            .finish_branch_cleanup(&receipt, &context, &work)
+            .unwrap();
+    } else {
+        journal
+            .change_host_branch_close(
+                &parent,
+                &context,
+                &key,
+                10,
+                HostBranchClose::ConfirmGone(first),
+            )
+            .unwrap();
+    }
+    assert!(!host_branch_port_held(&journal.journal.connection, &target, port).unwrap());
+    assert!(route(&journal, &parent, &context, &members[0]).is_err());
+    let still_sibling = route(&journal, &parent, &context, &members[1]).unwrap();
+    assert_eq!(
+        (still_sibling.port(), still_sibling.token()),
+        (sibling.port(), sibling.token())
+    );
 }

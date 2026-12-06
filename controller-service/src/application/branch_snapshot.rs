@@ -1,18 +1,59 @@
 //! Credential-free branch identities for the original whole-VM lifecycle.
 use super::{BranchAccessSelector, BranchRelayPort, BranchTarget, MAX_HOT_FANOUT_BRANCHES};
+use sandproof_protocol::checkpoint::{TargetId, restore::RestoreRouteIdentity};
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, ContentDigest, IncarnationId, LifecycleOperation, ResumeObservation,
-    UnloadObservation,
+    AcceptedLifecycleIntent, ContentDigest, IncarnationId, LifecycleOperation, OperationKey,
+    ResumeObservation, UnloadObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU16};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchSnapshotMember {
     pub selector: BranchAccessSelector,
+    /// The original Fork allocation, retained for matching its batch and Close.
     pub target: BranchTarget,
+    /// The published replacement whose original source has already retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored: Option<RestoreRouteIdentity>,
+}
+
+impl BranchSnapshotMember {
+    /// The actual listener port. The original allocation still identifies the batch.
+    #[must_use]
+    pub fn effective_port(&self) -> NonZeroU16 {
+        self.restored
+            .as_ref()
+            .map_or(self.target.port, |route| route.port)
+    }
+
+    /// Match a live selected listener after the same member moved to the target VM.
+    #[must_use]
+    pub fn matches_successor(&self, route: &RestoreRouteIdentity, target: IncarnationId) -> bool {
+        self.restored.as_ref().is_some_and(|original| {
+            let mut expected = original.execution.clone();
+            expected.incarnation = target;
+            route.operation == original.operation
+                && route.execution == expected
+                && route.port == original.port
+                && route.listener != original.listener
+                && route.listener.as_bytes() != &[0; 32]
+        })
+    }
+
+    fn valid_restored(&self, unload: &OperationKey) -> bool {
+        self.restored.as_ref().is_none_or(|route| {
+            route.matches_branch_source(&route.execution, &self.selector.operation)
+                && route.operation != *unload
+                && route.execution.session == self.selector.batch.parent
+                && route.execution.incarnation == self.selector.batch.incarnation
+                && matches!(&route.execution.target, TargetId::Branch { branch }
+                    if branch == &self.selector.branch)
+                && BranchRelayPort::new(route.port.get()).is_some()
+        })
+    }
 }
 
 /// Observation of the branch membership for one exact Unload. This value
@@ -53,6 +94,8 @@ impl BranchSnapshot {
                     && BranchRelayPort::new(member.target.port.get()).is_some()
                     && branches.insert(&member.target.sandbox)
                     && ports.insert(member.target.port)
+                    && member.valid_restored(&source.key)
+                    && (member.restored.is_none() || ports.insert(member.effective_port()))
             })
         {
             return None;
@@ -166,6 +209,8 @@ pub struct BranchResumeReceipt {
     pub observation: ResumeObservation,
     pub retained_receipts: Vec<BranchResumeMemberReceipt>,
     pub discard_receipts: Vec<BranchResumeMemberReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_routes: Vec<RestoreRouteIdentity>,
 }
 
 /// Receipt from the exact native candidate and frozen member under the permit.
@@ -194,4 +239,64 @@ pub struct BranchResumeCleanup {
 pub struct BranchResumeCleanupReceipt {
     pub cleanup: BranchResumeCleanup,
     pub removed: ContentDigest,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const MEMBER: &str = concat!(
+        r#"{"selector":{"batch":{"parent":"sandbox-1","incarnation":1,"checkpoint":"checkpoint-a","batch":"batch-a"},"#,
+        r#""operation":{"deployment":"scope","owner":"1","window":1,"sequence":2},"branch":"branch-a"},"#,
+        r#""target":{"sandbox":"branch-a","port":31000}}"#,
+    );
+
+    #[test]
+    fn ordinary_member_retains_original_wire_bytes() {
+        let member: BranchSnapshotMember = serde_json::from_str(MEMBER).unwrap();
+        assert_eq!(member.effective_port().get(), 31_000);
+        assert_eq!(serde_json::to_string(&member).unwrap(), MEMBER);
+    }
+
+    #[test]
+    fn restored_member_binds_exact_branch_generation_key_and_port() {
+        let mut member: BranchSnapshotMember = serde_json::from_str(MEMBER).unwrap();
+        let unload = serde_json::from_value(json!({
+            "deployment": "scope", "owner": "1", "window": 1, "sequence": 5
+        }))
+        .unwrap();
+        let route: RestoreRouteIdentity = serde_json::from_value(json!({
+            "operation": {"deployment": "scope", "owner": "1", "window": 1, "sequence": 4},
+            "execution": {
+                "target": {"kind": "branch", "branch": "branch-a"},
+                "session": "sandbox-1", "incarnation": 1, "generation": 2
+            },
+            "port": 31002, "listener": vec![7; 32]
+        }))
+        .unwrap();
+        member.restored = Some(route.clone());
+        assert!(member.valid_restored(&unload));
+        assert_eq!(member.effective_port().get(), 31_002);
+        assert_eq!(
+            serde_json::from_slice::<BranchSnapshotMember>(&serde_json::to_vec(&member).unwrap())
+                .unwrap(),
+            member,
+        );
+        for (field, wrong) in [
+            ("target", json!({"kind": "branch", "branch": "branch-b"})),
+            ("session", json!("sandbox-2")),
+            ("incarnation", json!(2)),
+            ("generation", json!(1)),
+        ] {
+            let mut changed = serde_json::to_value(&route).unwrap();
+            changed["execution"][field] = wrong;
+            member.restored = Some(serde_json::from_value(changed).unwrap());
+            assert!(!member.valid_restored(&unload), "{field}");
+        }
+        let mut changed = route;
+        changed.operation = unload.clone();
+        member.restored = Some(changed);
+        assert!(!member.valid_restored(&unload));
+    }
 }

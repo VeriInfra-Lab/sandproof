@@ -239,6 +239,41 @@ pub(in crate::controller) fn branch_ingress_closed(
     )?)
 }
 
+// Called while observing or installing the whole-VM roster in its original
+// writer transaction. A newer closed successor supersedes the old listener.
+pub(super) fn current_branch_restore(
+    connection: &Connection,
+    selector: &BranchAccessSelector,
+) -> Result<Option<Vec<u8>>, JournalError> {
+    if !branch_schema(connection)? {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT f.operation FROM host_checkpoint_restore_branch_fence b
+         JOIN host_checkpoint_restore_fence f ON f.operation=b.operation
+         WHERE b.batch=?1 AND b.branch=?2 AND f.source_open=0",
+    )?;
+    let mut operations = statement.query(params![
+        serde_json::to_vec(&batch_key(selector))?,
+        selector.branch.as_str(),
+    ])?;
+    let mut selected = None;
+    let mut has_closed_fence = false;
+    while let Some(row) = operations.next()? {
+        has_closed_fence = true;
+        let operation: Vec<u8> = row.get(0)?;
+        if !restored_ingress_closed(connection, &operation)?
+            && selected.replace(operation).is_some()
+        {
+            return Err(JournalError::Conflict);
+        }
+    }
+    if has_closed_fence && selected.is_none() {
+        return Err(JournalError::Conflict);
+    }
+    Ok(selected)
+}
+
 fn original_ingress_closed(
     connection: &Connection,
     sandbox: SandboxId,

@@ -193,6 +193,7 @@ fn answer(permit: BranchResumePermit, observation: ResumeObservation) -> BranchR
     BranchResumeReceipt {
         retained_receipts: member_receipts(&permit.selection.retained),
         discard_receipts: member_receipts(&permit.selection.discard),
+        restored_routes: Vec::new(),
         permit,
         observation,
     }

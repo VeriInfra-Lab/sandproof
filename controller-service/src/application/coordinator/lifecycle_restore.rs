@@ -165,7 +165,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 parent: parent.clone(),
                 selector,
             };
-            self.observe_host_branch_data_ready(&identity, context, &member.target)
+            let mut effective = member.target.clone();
+            effective.port = member.effective_port();
+            self.observe_host_branch_data_ready(&identity, context, &effective)
                 .map_err(|_| crate::JournalError::UnresolvedAction)?;
         }
         let receipts = |members: &[crate::application::branching::BranchSnapshotMember],
@@ -189,6 +191,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .filter(|entry| !revoked.contains(&entry.member))
                 .collect(),
             discard_receipts: receipts(&permit.selection.discard, installed.discard),
+            restored_routes: installed
+                .restored_routes
+                .into_iter()
+                .filter(|route| {
+                    !revoked.iter().any(|member| {
+                        member.restored.as_ref().is_some_and(|source| {
+                            source.operation == route.operation
+                                && source.execution.target == route.execution.target
+                        })
+                    })
+                })
+                .collect(),
         }))
     }
 

@@ -6,7 +6,7 @@ use crate::application::branching::BranchSnapshot;
 use crate::application::branching::{BranchResumePermit, BranchSnapshotMember};
 #[cfg(feature = "durable")]
 use sandproof_protocol::lifecycle::AcceptedLifecycleIntent;
-use sandproof_protocol::lifecycle::ContentDigest;
+use sandproof_protocol::{checkpoint::restore::RestoreRouteIdentity, lifecycle::ContentDigest};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,13 +118,25 @@ pub struct BranchInstallEvidence {
     pub decision: ContentDigest,
     pub retained: Vec<ContentDigest>,
     pub discard: Vec<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_routes: Vec<RestoreRouteIdentity>,
 }
 
 impl BranchInstallEvidence {
     /// # Errors
     /// Encoding errors cannot produce a matching stable decision identity.
     pub fn matches(&self, plan: &BranchInstallPlan) -> serde_json::Result<bool> {
+        let selected = plan
+            .permit
+            .selection
+            .retained
+            .iter()
+            .filter(|member| member.restored.is_some());
         Ok(self.decision == plan.decision_digest()?
+            && selected.clone().count() == self.restored_routes.len()
+            && selected.zip(&self.restored_routes).all(|(member, route)| {
+                member.matches_successor(route, plan.permit.selection.target_incarnation)
+            })
             && self.retained.len() == plan.permit.selection.retained.len()
             && self.discard.len() == plan.permit.selection.discard.len()
             && self

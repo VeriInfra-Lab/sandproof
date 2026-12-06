@@ -228,6 +228,9 @@ impl SharedBusinessAuthority {
         sandbox: &SandboxId,
     ) -> Result<(), PortError> {
         self.change_branch_batch(operation, Some(sandbox), |_, record| {
+            if record.resumed_restore(sandbox).is_some() {
+                return Err(PortError::Conflict);
+            }
             record
                 .confirm_release(identity, sandbox)
                 .map_err(port_error)
@@ -441,7 +444,7 @@ impl SharedBusinessAuthority {
             .and_then(|ledger| ledger.find(operation))
             .ok_or(PortError::NotFound)?;
         record.require_identity(identity).map_err(port_error)?;
-        record.target(sandbox).cloned().ok_or(PortError::NotFound)
+        record.effective_target(sandbox).ok_or(PortError::NotFound)
     }
 
     /// Observe published branch membership for the exact accepted Unload.
@@ -481,9 +484,8 @@ impl SharedBusinessAuthority {
         if let Some(row) = ledger.frozen_unload(unload) {
             return Ok(row.snapshot.clone());
         }
-        ledger
-            .observe_branch_snapshot(unload, source_incarnation)
-            .map_err(port_error)
+        super::branch_restore::observe_current_branch_snapshot(&current, unload, source_incarnation)
+            .map_err(|error| authority_error(error.into()))
     }
 
     /// Recheck captured identities against the original current Resume and
@@ -539,6 +541,18 @@ impl SharedBusinessAuthority {
                     return Err(DecisionError::Conflict.into());
                 }
                 let record = batches.find_mut(operation).ok_or(DecisionError::NotFound)?;
+                if let Some(branch) = branch
+                    && let Some(resumed) = record.resumed_restore(branch)
+                    && let Some(request) = release
+                    && (request.targets.as_slice() != record.recorded_plan().2
+                        || request.parent.incarnation != resumed.execution.incarnation
+                        || current
+                            .center
+                            .lifecycle_session(&operation.owner, &request.batch.parent)
+                            .is_none_or(|parent| require_exit_execution(parent, request).is_err()))
+                {
+                    return Err(DecisionError::Conflict.into());
+                }
                 change(current, record).map_err(to_authority)?;
                 if let Some(checkpoints) = &mut next.metadata.checkpoints {
                     checkpoints.reconcile_historical_executions(record);

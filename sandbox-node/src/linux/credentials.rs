@@ -66,6 +66,10 @@ const MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION: &str = "stable-memcg-gate-c-v3";
 const MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256: &str =
     "28bad31a2d2ca7697941c6fc1b76442c264b07a801d26bd0574c8f7014e1c721";
 
+const MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION: &str = "stable-memcg-gate-c-selected-save-v1";
+const MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_ROOTFS_SHA256: &str =
+    "c0448586170809214e35e8de75997a5d9d45d72eb9a95516c11dc6e0db806d41";
+
 const MEMCG_WHOLE_ROOT_FORK4_REVISION: &str = "stable-memcg-b-only-v7-fork4-v1";
 const MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256: &str =
     "271d28af88271f1adfcdd6c829432e219e6c3ab9363075eb0b1df82608e0ea8e";
@@ -115,6 +119,7 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION
             | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
@@ -136,6 +141,9 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
     match revision {
         MEMCG_WHOLE_ROOT_GATE_C_REVISION => Some(MEMCG_WHOLE_ROOT_GATE_C_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION => Some(MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256),
+        MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION => {
+            Some(MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_ROOTFS_SHA256)
+        }
         MEMCG_SESSION_RESTORE_REVISION => Some(MEMCG_SESSION_RESTORE_ROOTFS_SHA256),
         MEMCG_SESSION_RETIRE_SDK_REVISION => Some(MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256),
         MEMCG_SESSION_ACTIVE_SDK_REVISION => Some(MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256),
@@ -412,7 +420,9 @@ pub(super) fn check_persistent_unload_parent(
         template.template_id == MEMCG_WHOLE_ROOT_TEMPLATE
             && matches!(
                 template.revision.as_str(),
-                MEMCG_WHOLE_ROOT_GATE_C_REVISION | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
+                MEMCG_WHOLE_ROOT_GATE_C_REVISION
+                    | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
+                    | MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION
             )
     }) {
         return Err("persistent unload is not enabled for hot fan-out parents".into());
@@ -460,6 +470,7 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_REVISION
             | MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION
+            | MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION
             | MEMCG_WHOLE_ROOT_FORK4_REVISION
             | MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION
             | MEMCG_FORK_FAULT_REVISION
@@ -1441,46 +1452,67 @@ mod hot_fanout_tests {
             .unwrap()
         );
 
-        let mut new_gate_c = gate_c.clone();
-        new_gate_c.revision = MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION.into();
-        let wrong_image = pin_for(&new_gate_c);
-        assert!(
-            check_persistent_unload_parent(
-                Some(&wrong_image),
-                &[],
-                Some(&wrong_image),
-                Some(&new_gate_c)
-            )
-            .is_err()
-        );
-        new_gate_c.rootfs.sha256 = MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256.into();
-        let new_pin = pin_for(&new_gate_c);
-        assert!(
-            check_persistent_unload_parent(Some(&new_pin), &[], Some(&new_pin), Some(&new_gate_c))
-                .unwrap()
-        );
-        assert!(
-            check_persistent_unload_parent(
-                Some(&new_pin),
-                std::slice::from_ref(&gate_c_pin),
-                Some(&gate_c_pin),
-                Some(&gate_c)
-            )
-            .unwrap()
-        );
-        assert!(
-            check_persistent_unload_parent(
-                Some(&new_pin),
-                &[],
-                Some(&gate_c_pin),
-                Some(&new_gate_c)
-            )
-            .is_err()
-        );
-        assert!(
-            check_persistent_unload_parent(Some(&new_pin), &[], Some(&gate_c_pin), Some(&gate_c))
+        for (revision, rootfs) in [
+            (
+                MEMCG_WHOLE_ROOT_GATE_C_V3_REVISION,
+                MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION,
+                MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_ROOTFS_SHA256,
+            ),
+        ] {
+            let mut new_gate_c = gate_c.clone();
+            new_gate_c.revision = revision.into();
+            let wrong_image = pin_for(&new_gate_c);
+            assert!(
+                check_persistent_unload_parent(
+                    Some(&wrong_image),
+                    &[],
+                    Some(&wrong_image),
+                    Some(&new_gate_c)
+                )
                 .is_err()
-        );
+            );
+            new_gate_c.rootfs.sha256 = rootfs.into();
+            let new_pin = pin_for(&new_gate_c);
+            assert!(
+                check_persistent_unload_parent(
+                    Some(&new_pin),
+                    &[],
+                    Some(&new_pin),
+                    Some(&new_gate_c)
+                )
+                .unwrap()
+            );
+            assert!(
+                check_persistent_unload_parent(
+                    Some(&new_pin),
+                    std::slice::from_ref(&gate_c_pin),
+                    Some(&gate_c_pin),
+                    Some(&gate_c)
+                )
+                .unwrap()
+            );
+            assert!(
+                check_persistent_unload_parent(
+                    Some(&new_pin),
+                    &[],
+                    Some(&gate_c_pin),
+                    Some(&new_gate_c)
+                )
+                .is_err()
+            );
+            assert!(
+                check_persistent_unload_parent(
+                    Some(&new_pin),
+                    &[],
+                    Some(&gate_c_pin),
+                    Some(&gate_c)
+                )
+                .is_err()
+            );
+        }
 
         let mut b_only = gate_c.clone();
         b_only.revision = MEMCG_WHOLE_ROOT_B_ONLY_V7_REVISION.into();

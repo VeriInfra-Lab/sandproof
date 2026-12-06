@@ -232,6 +232,7 @@ impl BranchBatchLedger {
             return Err(BatchError::Conflict);
         }
         branches[ordinal] = BranchPhase::Released;
+        batch.forget_resumed_restore(&member.selector.branch);
         Ok(())
     }
 }

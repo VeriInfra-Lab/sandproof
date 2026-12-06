@@ -22,7 +22,7 @@ pub(crate) use preparation::{PreparationBinding, RestoreBranchScope};
 pub(crate) use restore_fence::RestoreFenceStatus;
 pub(super) use restore_fence::branch_ingress_closed;
 pub use restore_sdk::RestoreSdkAssignment;
-pub(super) use restore_sdk::restore_sdk_port_held;
+pub(super) use restore_sdk::{restore_sdk_port_held, selected_branch_for_roster};
 pub use version::{
     CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
     CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,

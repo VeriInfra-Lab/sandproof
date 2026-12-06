@@ -5,7 +5,10 @@ use sandproof_controller_service::{
     application::branching::{BranchResumeMemberReceipt, BranchSnapshotMember},
     capture::{BranchCleanupItem, BranchInstallEvidence, BranchInstallPlan, RestoreWorkRequest},
 };
-use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
+use sandproof_protocol::{
+    ResourceId,
+    lifecycle::{ContentDigest, IncarnationId},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -51,6 +54,8 @@ struct MemberIdentity {
     decision_sha256: String,
     member: BranchSnapshotMember,
     credential_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_incarnation: Option<IncarnationId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +119,33 @@ fn hex(digest: &ContentDigest) -> String {
         write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
     }
     encoded
+}
+
+impl MemberIdentity {
+    fn exchange(
+        self,
+        token: Option<&str>,
+        observe_only: bool,
+        exchange: impl FnOnce(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<MemberReply> {
+        let operation = if observe_only {
+            "checkpoint_observe_restored_whole_vm_branch"
+        } else {
+            "checkpoint_restore_whole_vm_branch"
+        };
+        let mut request = serde_json::json!({
+            "operation": operation, "version": 1, "restore": &self,
+        });
+        if let Some(token) = token.filter(|_| !observe_only) {
+            request["token"] = token.into();
+        }
+        let reply: MemberReply =
+            serde_json::from_slice(&exchange(&serde_json::to_vec(&request)?)?)?;
+        if reply.version != 1 || reply.status != "installed" || reply.restore != self {
+            return Err("restore branch reply does not match the authorized member".into());
+        }
+        Ok(reply)
+    }
 }
 
 impl ListenerBinding {
@@ -180,6 +212,7 @@ impl ListenerBinding {
             decision,
             retained: Vec::new(),
             discard: Vec::new(),
+            restored_routes: Vec::new(),
         };
         let mut processes = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
@@ -194,28 +227,18 @@ impl ListenerBinding {
                 roster_sha256: hex(&plan.permit().frozen_members),
                 decision_sha256: hex(&decision),
                 member: target.member.clone(),
+                target_incarnation: target
+                    .member
+                    .restored
+                    .as_ref()
+                    .map(|_| plan.permit().selection.target_incarnation),
                 credential_sha256: target.token.map(|token| {
                     hex(&ContentDigest::from_sha256(
                         Sha256::digest(token.as_bytes()).into(),
                     ))
                 }),
             };
-            let operation = if observe_only {
-                "checkpoint_observe_restored_whole_vm_branch"
-            } else {
-                "checkpoint_restore_whole_vm_branch"
-            };
-            let mut request = serde_json::json!({
-                "operation": operation, "version": 1, "restore": &restore,
-            });
-            if let Some(token) = target.token.filter(|_| !observe_only) {
-                request["token"] = token.into();
-            }
-            let reply: MemberReply =
-                serde_json::from_slice(&exchange(&serde_json::to_vec(&request)?)?)?;
-            if reply.version != 1 || reply.status != "installed" || reply.restore != restore {
-                return Err("restore branch reply does not match the authorized member".into());
-            }
+            let reply = restore.exchange(target.token, observe_only, &mut exchange)?;
             let digest =
                 ContentDigest::from_sha256(Sha256::digest(serde_json::to_vec(&reply)?).into());
             match reply.proof {
@@ -243,7 +266,7 @@ impl ListenerBinding {
                     && cgroup_device != 0
                     && cgroup_inode != 0
                     && mount_id != 0
-                    && listener_port == target.member.target.port.get()
+                    && listener_port == target.member.effective_port().get()
                     && listener_pid != 0
                     && listener_start_ticks != 0
                     && listener_pid_namespace == pid_namespace
@@ -259,6 +282,18 @@ impl ListenerBinding {
                         return Err(
                             "retained branch proof reuses another execution identity".into()
                         );
+                    }
+                    if let Some(source) = &target.member.restored {
+                        let mut route = source.clone();
+                        route.execution.incarnation = plan.permit().selection.target_incarnation;
+                        route.listener = ContentDigest::from_sha256(
+                            Sha256::new()
+                                .chain_update(b"whole-machine-selected-listener-v1\0")
+                                .chain_update(serde_json::to_vec(&reply)?)
+                                .finalize()
+                                .into(),
+                        );
+                        result.restored_routes.push(route);
                     }
                     result.retained.push(digest);
                 }
@@ -403,7 +438,7 @@ mod tests {
     #[test]
     fn restored_branches_require_exact_member_proof_and_never_send_tokens_on_observe() {
         let (binding, plan) = branch_install_fixture(false);
-        let exchange = |read_only: bool, valid: bool| {
+        let exchange = |read_only: bool, valid: bool, port: u16| {
             move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
                 let received: serde_json::Value = serde_json::from_slice(bytes)?;
                 let restore = &received["restore"];
@@ -421,7 +456,7 @@ mod tests {
                     serde_json::json!({
                         "kind":"retained","keeper_pid":6,"keeper_start_ticks":84,"worker_pid":7,"worker_start_ticks":86,
                         "pid_namespace":9,"cgroup_device":10,"cgroup_inode":11,"mount_id":12,
-                        "listener_port":31000,"listener_pid":13,"listener_start_ticks":90,"listener_pid_namespace":9,"listener_cgroup_inode":11
+                        "listener_port":port,"listener_pid":13,"listener_start_ticks":90,"listener_pid_namespace":9,"listener_cgroup_inode":11
                     })
                 } else {
                     serde_json::json!({"kind":"discard","processes_gone":true,"mounts_released":true,"listener_closed":valid,"authorization_revoked":true})
@@ -432,16 +467,35 @@ mod tests {
             }
         };
         let written = binding
-            .branch_install(&plan, false, &[], exchange(false, true))
+            .branch_install(&plan, false, &[], exchange(false, true, 31_000))
             .unwrap();
         let observed = binding
-            .branch_install(&plan, true, &[], exchange(true, true))
+            .branch_install(&plan, true, &[], exchange(true, true, 31_000))
             .unwrap();
         assert_eq!(written, observed);
         assert!(observed.matches(&plan).unwrap());
         assert!(
             binding
-                .branch_install(&plan, true, &[], exchange(true, false))
+                .branch_install(&plan, true, &[], exchange(true, false, 31_000))
+                .is_err()
+        );
+
+        let mut value = serde_json::to_value(&plan).unwrap();
+        value["permit"]["selection"]["retained"][0]["restored"] = serde_json::json!({
+            "operation":{"deployment":"deployment","owner":"tenant","window":1,"sequence":3},
+            "execution":{"target":{"kind":"branch","branch":"a"},"session":"session",
+                         "incarnation":1,"generation":2},
+            "port":31002, "listener":vec![23;32]
+        });
+        let plan = serde_json::from_value(value).unwrap();
+        assert!(
+            binding
+                .branch_install(&plan, true, &[], exchange(true, true, 31_002))
+                .is_ok()
+        );
+        assert!(
+            binding
+                .branch_install(&plan, true, &[], exchange(true, true, 31_000))
                 .is_err()
         );
     }

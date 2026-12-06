@@ -132,8 +132,8 @@ class WorkspaceRegistry:
             reserve = profile["staging_runtime_reserve_bytes"]
             if (not self.whole_root or type(reserve) is not int
                     or reserve != profile["root_volume_bytes"] + profile["volume_bytes"]
-                    or profile["max_bytes"] != 4 * reserve):
-                raise ValueError("invalid protected four-import runtime reserve")
+                    or profile["max_bytes"] not in (3 * reserve, 4 * reserve)):
+                raise ValueError("invalid protected whole-root staging runtime reserve")
         self.slots = {}
         self.entries = {}
         self.reported_startup_failures = set()
@@ -389,6 +389,43 @@ class WorkspaceRegistry:
             raise ValueError("selected source changed before promotion")
         if row["phase"] == "pending":
             self._save(self._selected_key(plan.target), dict(row, phase="available"))
+
+    def require_whole_vm_source(self, plan, prepared, binding, port):
+        self._entry(plan.target)
+        row = self._selected(plan.target)
+        if (row is None or row["phase"] != "available" or row["plan"] != plan.wire()
+                or row["port"] != port or row["sdk"] != binding["envd"]
+                or row["worker"] != prepared["process"] or row["keeper"] != prepared["keeper"]
+                or binding.get("source_leaves") != dict(zip(("worker", "sdk"), row["identities"][:2]))):
+            raise ValueError("whole-VM branch source registration changed")
+
+    def rebind_whole_vm_sdk(self, plan, previous_sdk, binding):
+        row = self._selected(plan.target)
+        if row is None or row["phase"] != "available" or row["plan"] != plan.wire():
+            raise ValueError("selected source changed during whole-VM rotation")
+        if row["sdk"] not in (previous_sdk, binding["envd"]):
+            raise ValueError("whole-VM rotation cannot replace an unrelated SDK process")
+        updated = dict(row, sdk=binding["envd"])
+        entry = self._selected_entry(updated)
+        if (not Process(**row["keeper"]).current() or not source_matches(entry.source)
+                or not self._sdk_matches(entry.source, entry.sdk) or not entry.sdk.current()
+                or _pids(entry.gate) != {entry.sdk.pid}
+                or not self._sdk_listener(entry)):
+            raise ValueError("rotated selected source is not current")
+        if updated != row:
+            self._save(self._selected_key(plan.target), updated)
+
+    def close_whole_vm_source(self, plan, sdk):
+        row = self._selected(plan.target)
+        if row is None or row["plan"] != plan.wire() or row["sdk"] != sdk:
+            raise ValueError("selected source changed during whole-VM cleanup")
+        if row["phase"] == "retired" and row.get("retirement") == plan.wire():
+            return
+        if (row["phase"] != "available" or Process(**sdk).current()
+                or Process(**row["worker"]).current() or Path(row["root"]).exists()
+                or Path(row["scope"]).exists()):
+            raise ValueError("selected source is not physically retired")
+        self._save(self._selected_key(plan.target), dict(row, phase="retired", retirement=plan.wire()))
 
     def _selected_retiring(self, plan, target):
         row = self._selected(target)

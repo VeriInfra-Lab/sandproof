@@ -253,6 +253,7 @@ pub(in crate::controller) fn save_branch_install<E: crate::HostEvidence>(
             crate::controller::branching::install_restored_branches(
                 tx,
                 plan,
+                observed,
                 record
                     .work
                     .anchor

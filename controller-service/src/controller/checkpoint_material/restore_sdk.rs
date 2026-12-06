@@ -157,6 +157,109 @@ pub(super) fn matches_retired_branch_binding(
     )?)
 }
 
+#[derive(Deserialize)]
+struct SelectedFenceWork {
+    reader: super::CheckpointMaterialWork,
+    restore_branch: sandproof_protocol::SandboxId,
+    source_route: Option<RestoreRouteIdentity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedFenceScope {
+    selector: BranchAccessSelector,
+    port: u16,
+}
+
+pub(in crate::controller) struct SelectedBranchForRoster {
+    pub(in crate::controller) route: RestoreRouteIdentity,
+    pub(in crate::controller) credential: String,
+}
+
+pub(in crate::controller) fn selected_branch_for_roster(
+    connection: &Connection,
+    carrier: &HostBranchParent,
+    selector: &BranchAccessSelector,
+    (current_port, current_generation): (u16, u64),
+) -> Result<Option<SelectedBranchForRoster>, JournalError> {
+    let Some(operation) = super::restore_fence::current_branch_restore(connection, selector)?
+    else {
+        return Ok(None);
+    };
+    if !schema(connection)?
+        || !exact_schema(connection, ROUTES, ROUTE_SQL)?
+        || !matches_retired_source(connection, &operation)?
+    {
+        return Err(JournalError::Conflict);
+    }
+    let (raw, binding, port, credential): (Vec<u8>, Vec<u8>, u16, String) = connection
+        .query_row(
+            "SELECT r.route,f.binding,s.port,s.credential FROM host_checkpoint_restore_sdk_route r
+             JOIN host_checkpoint_restore_sdk s ON s.operation=r.operation
+             JOIN host_checkpoint_restore_fence f ON f.operation=s.operation
+             WHERE r.operation=?1 AND f.sandbox=?2 AND f.generation=?3
+             AND f.sandbox=s.sandbox AND f.generation=s.generation
+             AND f.binding=s.binding AND f.source_open=0 AND f.reservation!=zeroblob(32)",
+            params![
+                operation,
+                carrier.sandbox().0.to_be_bytes(),
+                carrier.generation().to_be_bytes(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?
+        .ok_or(JournalError::Conflict)?;
+    let saved: RouteBinding = serde_json::from_slice(&raw)?;
+    let (work, original_carrier, process, scope): (
+        SelectedFenceWork,
+        HostBranchParent,
+        SourceProcessIdentity,
+        SelectedFenceScope,
+    ) = serde_json::from_slice(&binding)?;
+    let route = saved.route;
+    let source_port = work
+        .source_route
+        .as_ref()
+        .map_or(current_port, |source| source.port.get());
+    let source_generation = work
+        .source_route
+        .as_ref()
+        .map_or(current_generation, |source| {
+            source.execution.generation.get()
+        });
+    if &saved.carrier != carrier
+        || &original_carrier != carrier
+        || saved.process != process
+        || saved.branch.as_ref() != Some(selector)
+        || &scope.selector != selector
+        || scope.port != source_port
+        || work.restore_branch != selector.branch
+        || work.reader.operation != route.operation
+        || serde_json::to_vec(&route.operation)? != operation
+        || route.operation == selector.operation
+        || route.operation.owner != selector.operation.owner
+        || route.operation.deployment != selector.operation.deployment
+        || work.reader.destination.as_ref().is_none_or(|parent| {
+            &parent.node != carrier.node()
+                || parent.node != work.reader.node
+                || !route.matches_parent(parent)
+        })
+        || route.execution.session != selector.batch.parent
+        || route.execution.incarnation != selector.batch.incarnation
+        || route.execution.target
+            != (TargetId::Branch {
+                branch: selector.branch.clone(),
+            })
+        || source_generation.checked_add(1) != Some(route.execution.generation.get())
+        || route.port.get() != port
+        || BranchRelayPort::new(port).is_none()
+        || !valid(&credential)
+    {
+        return Err(JournalError::Conflict);
+    }
+    Ok(Some(SelectedBranchForRoster { route, credential }))
+}
+
 pub(super) fn has_assignment(
     connection: &Connection,
     operation: &[u8],
@@ -301,6 +404,28 @@ impl ControllerJournal {
         }
         self.committed_world.check_identity(connection)?;
         Ok(RestoreSdkAssignment { port, credential })
+    }
+
+    /// Resolve a whole-VM installation through the exact committed batch row.
+    pub(crate) fn checkpoint_migrated_sdk_assignment(
+        &self,
+        root: &Path,
+        route: &RestoreRouteIdentity,
+        branch: &crate::application::HostBranchRoute,
+    ) -> Result<Option<RestoreSdkAssignment>, JournalError> {
+        let Some(migrated) = branch.migrated() else {
+            return Ok(None);
+        };
+        let connection = &self.journal.connection;
+        bound_root(connection, root)?;
+        if migrated != route || !valid(branch.token()) || branch.port().get() != route.port.get() {
+            return Err(JournalError::Conflict);
+        }
+        self.committed_world.check_identity(connection)?;
+        Ok(Some(RestoreSdkAssignment {
+            port: branch.port(),
+            credential: branch.token().to_owned(),
+        }))
     }
 
     /// Select the confirmed replacement listener on this original lifecycle carrier.

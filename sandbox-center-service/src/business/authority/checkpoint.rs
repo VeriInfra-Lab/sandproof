@@ -1692,6 +1692,38 @@ fn replay_checkpoint_request(
     Ok(true)
 }
 
+fn selected_branch_source(
+    current: &Envelope,
+    ledger: &crate::checkpoint::CheckpointLedger,
+    operation: &OperationKey,
+    action: &Action,
+    host: &NodeIdentity,
+) -> Result<Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>, PortError> {
+    let (Action::Checkpoint { expected, .. } | Action::Restore { expected, .. }) = action else {
+        return Ok(None);
+    };
+    if !matches!(expected.execution.target, TargetId::Branch { .. })
+        || expected.execution.generation.get() == 1
+    {
+        return Ok(None);
+    }
+    ledger
+        .released_branch_source_route(operation, &expected.execution, host)
+        .or_else(|| {
+            current
+                .metadata
+                .branch_batches
+                .as_ref()
+                .and_then(|batches| {
+                    batches.resumed_for_execution(&operation.owner, &expected.execution)
+                })
+                .filter(|route| route.matches_branch_source(&expected.execution, operation))
+                .cloned()
+        })
+        .map(Some)
+        .ok_or(PortError::Busy)
+}
+
 fn build_plan(
     current: &Envelope,
     operation: OperationKey,
@@ -1755,19 +1787,7 @@ fn build_plan(
     let captured_session = captured
         .as_ref()
         .map(|(checkpoint, _, _, _)| checkpoint.captured.session.clone());
-    let source_route = match &request.action {
-        Action::Checkpoint { expected, .. } | Action::Restore { expected, .. }
-            if matches!(expected.execution.target, TargetId::Branch { .. })
-                && expected.execution.generation.get() > 1 =>
-        {
-            Some(
-                ledger
-                    .released_branch_source_route(&operation, &expected.execution, &host)
-                    .ok_or(PortError::Busy)?,
-            )
-        }
-        _ => None,
-    };
+    let source_route = selected_branch_source(current, ledger, &operation, &request.action, &host)?;
     let plan = CheckpointPlan {
         source_route,
         operation,
@@ -1971,9 +1991,16 @@ fn live_target(
     } else {
         live_incarnation(current, owner, session, now_ms, None)?
     };
-    if incarnation != execution.incarnation
-        || ledger.execution_generation(owner, execution) != execution.generation.get()
-    {
+    let generation = ledger.execution_generation(owner, execution);
+    let resumed = current
+        .metadata
+        .branch_batches
+        .as_ref()
+        .and_then(|batches| batches.resumed_for_execution(owner, execution));
+    let generation = resumed.map_or(generation, |route| {
+        generation.max(route.execution.generation.get())
+    });
+    if incarnation != execution.incarnation || generation != execution.generation.get() {
         return Err(PortError::Conflict);
     }
     let record = current

@@ -194,6 +194,36 @@ class ProductRestore(unittest.TestCase):
         self.assertEqual(self.witnesses.c_state, "R")
         self.assertIsNone(self.restore._load(self.plan))
 
+    def test_selected_source_and_live_sibling_reject_restore_in_two_leaf_pool(self):
+        mib = 1024**2
+        pool = self.root / "pool"
+        source_scope = pool / "old-candidate" / "worker"
+        sibling = pool / "sibling"
+        source_scope.mkdir(parents=True)
+        sibling.mkdir()
+        for path, value in ((pool / "memory.max", 512 * mib),
+                            (pool / "memory.current", 96 * mib),
+                            (source_scope.parent / "memory.max", 256 * mib),
+                            (source_scope.parent / "memory.current", 48 * mib),
+                            (source_scope / "memory.current", 48 * mib),
+                            (sibling / "memory.current", 48 * mib)):
+            path.write_text(str(value))
+        budget = object.__new__(RestoreCgroupBudget)
+        budget.pool = pool
+        info = pool.stat()
+        budget.identity = {"device": info.st_dev, "inode": info.st_ino}
+        budget.memory_bytes = 256 * mib
+        self.resources.cgroups = budget
+        self.witnesses.source.scope = source_scope
+        self.witnesses.source.workspace = "/"
+        self.source = Target("session", "branch", "first", 1)
+        self.plan = replace(self.plan, target=replace(self.source, generation=2))
+        self.assertEqual(self.resources.dispatch(self.allocation(RESERVE))["status"], "rejected")
+        self.assertEqual(self.resources.dispatch(self.allocation(OBSERVE))["status"], "rejected")
+        self.assertFalse(list(self.resources.disk_root.iterdir()))
+        self.assertEqual(self.witnesses.c_state, "R")
+        self.assertIsNone(self.restore._load(self.plan))
+
     def test_partial_allocate_unknown_does_not_qualify_or_retry(self):
         with patch("os.posix_fallocate", side_effect=OSError(errno.ENOSPC, "injected")) as allocate:
             self.assertEqual(self.resources.dispatch(self.allocation(RESERVE))["status"], "unknown")

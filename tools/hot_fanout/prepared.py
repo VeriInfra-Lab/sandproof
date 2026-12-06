@@ -229,6 +229,7 @@ def serve_prepared_checkpoint(
     workspace=None,
     envd_sha256=ENVD_SHA256,
     whole_vm=False,
+    whole_vm_branch_restore=False,
     historical_fork=False,
     historical_envd=None,
     require_deltafs=True,
@@ -245,6 +246,11 @@ def serve_prepared_checkpoint(
             or type(max_branches) is not int or not 1 <= max_branches <= 64
             or type(max_batches) is not int or not 1 <= max_batches <= 4096):
         raise ValueError("invalid prepared checkpoint configuration")
+    if whole_vm_branch_restore and not (
+        whole_vm and historical_fork and workspace is not None
+        and workspace["scope"] == WHOLE_ROOT_SCOPE and workspace["restore_resources"] is not None
+    ):
+        raise ValueError("whole-VM branch Restore requires the protected whole-root product")
     lowers = tuple(Path(path) for path in frozen_lowers)
     if not lowers or any(not path.is_absolute() or path.resolve() != path for path in lowers):
         raise ValueError("frozen layer paths must be absolute and canonical")
@@ -262,16 +268,20 @@ def serve_prepared_checkpoint(
                          envd_sha256=envd_sha256)
     context = (nullcontext((None, None, None)) if workspace is None else
                prepared_workspace(**workspace, native=backend, historical_envd=historical_envd,
-                                  require_deltafs=require_deltafs, reuse_historical=not whole_vm))
+                                  require_deltafs=require_deltafs,
+                                  reuse_historical=not whole_vm or whole_vm_branch_restore))
     with context as (checkpoint, start_probe, wait_for_tools):
         if historical_fork and checkpoint is not None:
             from .checkpoint_fork import BranchListeners, HistoricalForkGuest
-            # Whole-VM rekey owns a separate guest lifecycle and retains its
-            # original listener layout. The same-VM product owns this registry.
-            registry = None if whole_vm or getattr(checkpoint, "product", None) is None else checkpoint.ingress
+            product = getattr(checkpoint, "product", None)
+            registry = (checkpoint.ingress
+                        if product is not None and (not whole_vm or whole_vm_branch_restore) else None)
+            if whole_vm_branch_restore and registry is None:
+                raise ValueError("whole-VM branch Restore registration is unavailable")
             listeners = BranchListeners(checkpoint.backend, backend, WORK / "historical-listeners",
                                         workspace_envd=historical_envd, reusable=registry is not None)
-            checkpoint = HistoricalForkGuest(checkpoint, listeners, wait_for_tools=wait_for_tools, registry=registry)
+            checkpoint = HistoricalForkGuest(checkpoint, listeners, wait_for_tools=wait_for_tools,
+                                             registry=registry, whole_vm_registrations=whole_vm_branch_restore)
         serve_from_checkpoint(backend, state=WORK / "journal", checkpoint_id=checkpoint_id,
                               max_branches=max_branches, max_batches=max_batches, ports=PORTS,
                               workload=workload, checkpoint=checkpoint, whole_vm=whole_vm,
