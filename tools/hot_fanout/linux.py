@@ -338,12 +338,17 @@ def _status(port, method, path, timeout, *, token=None, body=None):
         connection.close()
 
 
-def _owns_tcp_listener(cgroup, port, *, observe=False, network_pid=None):
+def _owns_tcp_listener(cgroup, port, *, observe=False, listener_pid=None, network_pid=None):
     # Ports alone are not readiness or ownership evidence. Check that a
     # listening socket is held by a process in the still-reserved ordinal.
     pids = (cgroup / "cgroup.procs").read_text().splitlines()
     if not pids or (network_pid is not None and pids != [str(network_pid)]):
         return False
+    if listener_pid is not None:
+        pid = str(listener_pid)
+        if pid not in pids:
+            return False
+        pids = [pid]
     wanted = f"{port:04X}"
     listening = set()
     # A selected branch's envd lives in a private network namespace. Its

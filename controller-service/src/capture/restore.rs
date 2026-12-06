@@ -33,6 +33,7 @@ pub struct RestoreWorkRequest {
     generation: Generation,
     branch_install: Option<Box<BranchInstallPlan>>,
     branch_revoked: Vec<BranchSnapshotMember>,
+    observe_parent_only: bool,
 }
 
 impl RestoreWorkRequest {
@@ -53,6 +54,7 @@ impl RestoreWorkRequest {
             generation,
             branch_install,
             branch_revoked: Vec::new(),
+            observe_parent_only: false,
         }
     }
 
@@ -88,6 +90,18 @@ impl RestoreWorkRequest {
     #[must_use]
     pub fn branch_revocations(&self) -> &[BranchSnapshotMember] {
         &self.branch_revoked
+    }
+
+    #[cfg(feature = "durable")]
+    pub(crate) fn for_parent_observation(mut self) -> Self {
+        self.observe_parent_only = true;
+        self
+    }
+
+    /// Parent liveness does not authorize observing or publishing branch routes.
+    #[must_use]
+    pub const fn observe_parent_only(&self) -> bool {
+        self.observe_parent_only
     }
 
     /// Bind every original source and target field without manufacturing a

@@ -25,6 +25,26 @@ pub struct RestoreDispatch {
 }
 
 impl RestoreDispatch {
+    /// Checks identity equality only. Both authorities independently verify
+    /// their own durable lifecycle and checkpoint records.
+    #[must_use]
+    pub fn matches_terminal(
+        &self,
+        terminal: &crate::lifecycle::TerminalLifecycleObservation,
+    ) -> bool {
+        let carrier = &self.carrier;
+        let binding = &terminal.request.request.binding;
+        matches!(&self.candidate.target, TargetId::Original { .. })
+            && terminal.status == crate::lifecycle::TerminalStatus::Cleaned
+            && terminal.matches_request(&terminal.request)
+            && terminal.request.center == carrier.center
+            && binding.node == carrier.node
+            && binding.session == carrier.session
+            && binding.key.owner == self.operation.owner
+            && binding.key.deployment == self.operation.deployment
+            && terminal.request.accepted_version > carrier.accepted_version
+    }
+
     #[must_use]
     pub fn valid(&self) -> bool {
         let Action::Restore { expected, .. } = &self.request.action else {
@@ -87,6 +107,17 @@ pub enum RestorePreparationStatus {
     /// The original guest durably rejected coexistence and the host verified
     /// that no reader, fence, or preparation was established for this key.
     AdmissionRefused {
+        evidence: ContentDigest,
+    },
+    /// The original host confirmed Destroy and found no original preparation
+    /// rights or durable work in its open checkpoint history.
+    EndedBeforePrepare {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+    },
+    /// The original native carrier retired and the exact fenced reader closed.
+    EndedFencedBeforePrepare {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+        reader: ContentDigest,
         evidence: ContentDigest,
     },
     /// Original host has durably fenced preparation after a known failure.

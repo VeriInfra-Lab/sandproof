@@ -3115,3 +3115,68 @@ fn resume_slot_installation_ignores_only_settled_prior_incarnation_work() {
     .next;
     assert!(!can_install_host_slot_binding(&unknown, sandbox));
 }
+
+#[test]
+fn late_checkpoint_restore_start_loses_the_original_destination_after_durable_destroy() {
+    use sandproof_protocol::lifecycle::LifecycleAccessIdentity;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let (mut journal, _) = running_source(&path);
+    let context = v3::context();
+    let mut renew = v3::request();
+    renew.accepted_version = 2;
+    renew.request.binding.expected = ExpectedSession::Version(1);
+    renew.request.binding.key.window = 2.try_into().unwrap();
+    renew.request.binding.key.sequence = 2.try_into().unwrap();
+    renew.request.operation = LifecycleOperation::Renew {
+        incarnation: 101.try_into().unwrap(),
+        end_at_ms: 90_010,
+        extend_only: false,
+    };
+    journal
+        .record_lifecycle_intent(&renew, &context, &mut NeverCrash)
+        .unwrap();
+    journal
+        .apply_lifecycle_renew(&renew, &context, 100, &mut NeverCrash)
+        .unwrap();
+    let identity = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: context.center().clone(),
+        node: renew.request.binding.node.clone(),
+        session: renew.request.binding.session.clone(),
+        operation: renew.request.binding.key.clone(),
+        accepted_version: renew.accepted_version,
+        incarnation: 101.try_into().unwrap(),
+    };
+    assert!(
+        journal
+            .require_checkpoint_reader_destination(&identity, &context, 100)
+            .is_ok()
+    );
+
+    let mut destroy = renew;
+    destroy.accepted_version = 3;
+    destroy.request.binding.expected = ExpectedSession::Version(2);
+    destroy.request.binding.key.sequence = 3.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    transaction::fail_next_commit(true);
+    assert!(matches!(
+        journal.record_lifecycle_intent(&destroy, &context, &mut NeverCrash),
+        Err(JournalError::CommitUncertain(_))
+    ));
+    drop(journal);
+
+    let mut journal = v3::open(&path);
+    bootstrap(&mut journal);
+    assert!(
+        journal
+            .lifecycle_work_state(&destroy, &context)
+            .unwrap()
+            .terminal
+    );
+    assert!(matches!(
+        journal.require_checkpoint_reader_destination(&identity, &context, 100),
+        Err(JournalError::Conflict)
+    ));
+}

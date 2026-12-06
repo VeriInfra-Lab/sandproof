@@ -4,7 +4,7 @@ use sandproof_protocol::{
     ResourceId,
     checkpoint::restore::{RestoreDispatch, RestorePreparationReceipt, RestorePreparationStatus},
     internal::NodeIdentity,
-    lifecycle::{AuthenticatedCenterContext, ContentDigest},
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, TerminalLifecycleObservation},
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write as _, num::NonZeroU16};
@@ -38,12 +38,16 @@ impl RestoreActivationCall {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum RestorePreparationAction {
     Prepare,
     Observe,
     Read,
+    ObserveEndedBeforePrepare,
+    FinishFencedAfterTerminal {
+        terminal: Box<TerminalLifecycleObservation>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -68,7 +72,14 @@ impl RestorePreparationCall {
     }
 
     pub(crate) fn matches_node(&self, node: &NodeIdentity) -> bool {
-        self.dispatch.valid() && self.dispatch.carrier.node == *node
+        self.dispatch.valid()
+            && self.dispatch.carrier.node == *node
+            && match &self.action {
+                RestorePreparationAction::FinishFencedAfterTerminal { terminal } => {
+                    self.dispatch.matches_terminal(terminal)
+                }
+                _ => true,
+            }
     }
 
     pub(crate) fn valid_for(&self, context: &AuthenticatedCenterContext) -> bool {
@@ -82,7 +93,28 @@ impl RestorePreparationCall {
                 RestorePreparationStatus::Prepared { prepared }
                 | RestorePreparationStatus::AdmissionRefused { evidence: prepared }
                 | RestorePreparationStatus::CleaningUp { evidence: prepared } => {
-                    *prepared.as_bytes() != [0; 32]
+                    matches!(
+                        self.action,
+                        RestorePreparationAction::Prepare
+                            | RestorePreparationAction::Observe
+                            | RestorePreparationAction::Read
+                    ) && *prepared.as_bytes() != [0; 32]
+                }
+                RestorePreparationStatus::EndedBeforePrepare { ref terminal } => {
+                    self.action == RestorePreparationAction::ObserveEndedBeforePrepare
+                        && self.dispatch.matches_terminal(terminal)
+                }
+                RestorePreparationStatus::EndedFencedBeforePrepare {
+                    ref terminal,
+                    reader,
+                    evidence,
+                } => {
+                    matches!(
+                        &self.action,
+                        RestorePreparationAction::FinishFencedAfterTerminal { terminal: expected }
+                            if terminal == expected && self.dispatch.matches_terminal(terminal)
+                    ) && present(reader)
+                        && present(evidence)
                 }
             }
     }

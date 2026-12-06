@@ -49,6 +49,8 @@ pub(crate) struct BranchBatchRecord {
     operation: OperationKey,
     request: PublicBranchBatchRequest,
     identity: BranchBatchIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_incarnation: Option<IncarnationId>,
     plan: Vec<BranchTarget>,
     state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +87,7 @@ impl BranchBatchRecord {
             operation,
             request,
             identity,
+            original_incarnation: None,
             plan,
             state: State::Pending {},
             parent_exit: None,
@@ -258,6 +261,16 @@ impl BranchBatchRecord {
         (&self.operation, &self.identity, &self.plan)
     }
 
+    pub(crate) fn matches_original_identity(&self, identity: &BranchBatchIdentity) -> bool {
+        self.identity.parent == identity.parent
+            && self.identity.checkpoint == identity.checkpoint
+            && self.identity.batch == identity.batch
+            && self
+                .original_incarnation
+                .unwrap_or(self.identity.incarnation)
+                == identity.incarnation
+    }
+
     pub(crate) fn names_branch(&self, id: &SandboxId) -> bool {
         self.plan.iter().any(|target| &target.sandbox == id)
     }
@@ -282,6 +295,9 @@ impl BranchBatchRecord {
             && self.operation.window == self.request.window
             && self.operation.sequence == self.request.sequence
             && self.identity.checkpoint == self.request.checkpoint
+            && self
+                .original_incarnation
+                .is_none_or(|original| original.get() < self.identity.incarnation.get())
             && self
                 .parent_exit
                 .is_none_or(|source| *source.as_bytes() != [0; 32])

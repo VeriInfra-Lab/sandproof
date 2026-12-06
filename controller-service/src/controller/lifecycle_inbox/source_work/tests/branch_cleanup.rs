@@ -317,6 +317,95 @@ fn wrong_branch_install_receipt_leaves_activation_and_members_pending() {
 }
 
 #[test]
+fn parent_observation_after_normal_close_keeps_original_installation_for_branch_readback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let (mut journal, original, mut key) = active_fixture(&path);
+    let context = v3::context();
+    let sandbox = journal
+        .lifecycle_work_state(&original.resume, &context)
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    let action = claim_restore_action(&mut journal, sandbox, |command| {
+        matches!(command, core::Command::ActivateVm { .. })
+    });
+    let original_work = journal
+        .lifecycle_restore_observation_work(&original.resume, &context, false)
+        .unwrap();
+    assert!(!original_work.observe_parent_only());
+    let installed = BranchInstallEvidence {
+        decision: original_work
+            .branch_install()
+            .unwrap()
+            .decision_digest()
+            .unwrap(),
+        retained: vec![
+            ContentDigest::from_sha256([7; 32]),
+            ContentDigest::from_sha256([8; 32]),
+        ],
+        discard: vec![],
+    };
+    finish_activation(&mut journal, sandbox, &action, installed.clone());
+    assert!(
+        !journal
+            .lifecycle_restore_observation_work(&original.resume, &context, false)
+            .unwrap()
+            .observe_parent_only()
+    );
+    let (receipt, _, revoked) = journal
+        .lifecycle_branch_install_result(&original, &context, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt, installed);
+    assert!(revoked.is_empty());
+    let parent = access(&original.resume, original.selection.target_incarnation);
+    key.batch.incarnation = parent.incarnation;
+    for member in &original.selection.retained {
+        assert!(route(&journal, &parent, &context, member).is_ok());
+        journal
+            .change_host_branch_close(
+                &parent,
+                &context,
+                &key,
+                10,
+                HostBranchClose::Begin(Some(&member.target.sandbox)),
+            )
+            .unwrap();
+        assert!(route(&journal, &parent, &context, member).is_err());
+        journal
+            .change_host_branch_close(
+                &parent,
+                &context,
+                &key,
+                10,
+                HostBranchClose::ConfirmGone(Some(&member.target.sandbox)),
+            )
+            .unwrap();
+        assert!(route(&journal, &parent, &context, member).is_err());
+    }
+    drop(journal);
+    let journal = v3::open(&path);
+    let observed = journal
+        .lifecycle_restore_observation_work(&original.resume, &context, false)
+        .unwrap();
+    assert!(observed.observe_parent_only());
+    assert_eq!(
+        observed.binding_digest().unwrap(),
+        original_work.binding_digest().unwrap()
+    );
+    assert_eq!(observed.branch_install(), original_work.branch_install());
+    assert!(observed.branch_revocations().is_empty());
+    assert!(
+        !journal
+            .lifecycle_restore_observation_work(&original.resume, &context, true)
+            .unwrap()
+            .observe_parent_only()
+    );
+}
+
+#[test]
 fn restore_cleanup_reopens_in_flight_and_leaves_sibling_on_original_target() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

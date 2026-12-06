@@ -2,6 +2,46 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 原载体仍存活时接续已围栏的 Restore（#1183）
+
+中心保留原 Redis Claim 与 Observe 的授权顺序。宿主在原 VMM gate 内核对同键闭合围栏、
+原材料 reader、开放历史与未认领准备，再调用原数据排空检查。新增来宾动作在原请求锁内将
+首次冻结意图落盘后才发信号，存在同键意图时只观察。旧媒体的源探针响应保持原格式，
+其认领后的续办只读，首次 Prepare 仍受原 SQLite dispatch 许可约束。
+
+本片新增 `checkpoint_restore_control.rs` 至 `restore_fence.rs` 的续办调用，以及宿主经
+原受保护 770 调用来宾冻结的传输闭包。原 `DataLease::routes_dropped/drained` 读体、
+Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
+`original_source_using` 的实现和冻结清单均未修改。旧 B1、B3、A6 与 V3 收据继续绑定
+各自已登记来源。新增组合仍缺原 reader／围栏双绑定、物理排空、冻结意图崩溃及
+迟到 Prepare 的形式对应；本片未新增 Lean、未刷新历史摘要。当前仓库级原生封口
+仍须按实际跟踪输入检查，单项工程回执不充当新的 Stage1 封口。
+
+## 已关围栏且未 Prepare 的 Restore 宿主收尾（#1183）
+
+原 native Retire 事务在删除详细发布见证前钉住同一 original Restore fence/reader、
+原 Destroy、宿主本地 owner、sandbox、VM 和 generation。宿主只对原已确认终态生命周期，
+且无 Prepare 或派发资格的同一个围栏和 reader 原子提交结算，保留原关闭语义。
+旧原件已丢失时继续占责。本批新增关联见证、回执及受保护入口尚无形式对应；
+涉及既有 V3/SQLite 文件冻结，旧证明和反例继续绑定原范围，未刷新历史登记。
+中心的受保护结清动作携带原 Destroy，在 Redis 同键仍未选择时校验宿主已关闭的原 reader
+摘要，并以同一提交记录终态和结清责任。旧只读观察保留其原边界；传输、SQLite 与 Redis
+组合尚无形式对应，定向和产品实测按各自原始回执签收。
+
+## 原载体结束时尚未 Prepare 的 Restore（#1183）
+
+本批保留原生命周期 Destroy 的确认与窗口退休证据。宿主在原协调器锁及同一 SQLite
+读事务内核对原操作、完整节点身份、开放的 checkpoint 历史和 Prepare 相关行的缺席。
+中心仅在原 Redis 领取、准确载体和先前已确认的 Destroy 均匹配时，接受受保护的终态
+回执并释放该 Restore 的执行额度与逻辑 B 读者。旧宿主结果不明、终态证据老化、
+历史已截断或已有准备时，保持原责任。B 的公开 Save、存储额度和到期时间沿用原登记。
+
+现有证明登记继续绑定原来源。变更触及 V3 transaction-source 中的
+`controller/checkpoint_material.rs`，以及历史 lifecycle 和 bounded-writer 的文件级
+冻结输入。原 lifecycle 确认/退休函数保持原顺序。新增只读回执、同一宿主锁上的
+迟到 Start 顺序和 Redis 结算组合尚无形式对应，使用定向 SQLite、mTLS 和 Redis 回归；
+历史摘要未刷新，完整证明与产品 KVM 不计入本批。
+
 ## 派生分支重复原地 Restore（#1183）
 
 验收结果绑定实际候选及组件输入。第一代分支仍使用初始监听器。后继操作在中心原计划
@@ -987,10 +1027,39 @@ capture-caller、pause-publication、pause-stop 原模块分别为 278.988、328
 [WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 在确认名单槽位的假设下建模撤销、到期与原选择重查。该局部条件不提供 Rust、Redis 或宿主实现对应。
 
+传输修订 `97298cd1` 将两种可选回执装箱，在已鉴权的命令读取入口依次检查查询串、
+HTTP 方法和请求体。数据请求沿原先的三个前缀分派。上述局部模型的输入未变。
+原传输源码在 19 份冻结清单中有 37 条引用，在修订前的 `b025a80d` 已与登记摘要有差异。
+这些登记版本的结论仍限于各自原输入。原 JSON 格式回放、实际 mTLS 分派和来宾实机回执
+分别按工程用例验收，新传输源码与形式模型的对应仍待验证。
+
+中心的 CI 整理从原查询投影抽出 Create 观察结果的错误映射，从配置装配抽出私有构建解析和
+整根登记归一化。原授权、错误顺序和局部模型均未变。查询与部署文件属于既有全树冻结输入，
+其登记摘要在整理前已不同。该版本以公开 API 查询和受保护配置的工程回归核验，未更新冻结摘要。
+公开查询若驱动受保护 Resume 完成，在同一回复期限内对原恢复操作做当次宿主观察，再返回 Running。
+空名单 Redis 回归覆盖这条调用边，局部发布条件仍按原输入与假设解释。
+
 后继中心候选持久保留首次安装许可，并以原 Resume 和分支关闭选择器记录追加清理。
 局部模型另外区分追加撤销的路由和额度。初始宿主安装回执只能发布现行保留成员，
 已经追加的清理仍要求目标代对精确成员给出消除回执。真实宿主增量 770 和 Redis
 持久模型与实现的对应仍待联合验收。
+
+产品接线将空名单与非空名单写入同一原 Unload 事务。原 Resume 先以受保护调用驱动
+原宿主许可和逐成员清理，再经独立设备观察与发布事务重查原父代、当期选择和实际收尾回执。
+部署默认关闭，仅显式装配已登记的门 C 整根修订。此批保持 WholeMachinePublication、
+首次卸载 guard 的 Rust 抽取根、原正反例和生成 Lean 字节；它们只覆盖各自的原条件。
+新的中心应用、受保护传输、宿主恢复和 Redis 联合轨迹没有 Rust 对应定理。
+中心、恢复和传输源码也属于既有批次的保守冻结来源，旧封口继续绑定其原树。
+门 C 的空成员、保留两支和暂停期间撤销仍分别以同一候选的真实现场回执验收。
+
+中心 CI 修订把已随子候选验收的原分支选择参数前移到父提交。关闭键冲突校验抽为同模块方法，
+仍在原位置按部署、生命周期键、检查点键的顺序判定。原 [WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+及模型输入未变。中心元数据文件属于既有证明冻结输入，旧封口保留其原始适用树；
+这个源码重构和原 Redis 事务的实现对应仍待验证。
+
+原分支安装回执持久化后，公开父会话查询只重查原进程、原恢复绑定、安全围栏、新凭据和管理监听；
+首次及重复分支发布仍逐成员复核原安装，追加清理仍独立使用原成员回执。原 SQLite 分支正常关闭和重开
+验证两种查询范围及原绑定保留。正常关闭后的父进程观察和首次分支发布的端到端对应仍待实机与证明。
 
 宿主整机恢复在 Full 捕获和重载时重新核对受保护启动计划、内核身份和恢复后配置。
 门 C 的 MEMCG 模板按独立修订、固定根盘摘要与原 SDK 默认值登记。
@@ -1012,6 +1081,11 @@ Full 子工作器在 Ready 前以同一受保护模板登记核对启动内核�
 有限帧的普通模板、Gate C 及错误登记、设备、预算和来源。旧保守冻结继续绑定原树，
 子工作器的模板和管道握手未新增 Lean 实现对应。实际 Full 派发、原 VM 退出和恢复
 仍需新候选的完整设备轨迹。
+
+节点独立库通过宿主应用合同读取原 `HostBranchParent` 的 sandbox、VM 和执行代。
+仅持久日志的原父类型实现此合同，原序列化、事务和身份解析保留。
+此变更触及包含宿主合同、模块入口和节点适配的保守冻结。旧收据仍绑定原输入，
+独立库的依赖边界和三个宿主适配入口须由原生构建核验。
 
 ## 单机模板缓存与评测容量：实现变更的证明边界（#775）
 
@@ -3298,6 +3372,15 @@ JSON/SHA 及事务持久性沿各自接口继续验证。适用版本、三份�
 覆盖同步 `pre_dispatch::decide` 的及时资格、初授权重试保留同一观察对象、拒绝及
 两个错误版。原中心守卫对应完整父载体的同节点／沙箱／owner／VM／原生代比较。
 合取资格依真实持久路由来源、管理锁、原凭据、可信 listener 观察和时钟采样。
+
+QEDup 在提交 `abe386f87c37d67a23e3b24f48e2b524746d7796` 上验证了这个守卫中的布尔判断。
+Rust 用例穷举请求、中心、操作种类、父 VM 和端口是否匹配的 32 种组合。
+[业务定理](../verification/qedup/sandproof-controller-service/application/branching/authorization/observation_guard/Refines.lean)
+证明实际 Rust 抽取函数对每种输入都返回规格的结果。固定上游 `dffb0fc`，原四页 Lean 已通过内核和注册服务核验。
+在真实 Rust 中移除父 VM 比较，原用例与使用错误生成函数的原定理分别失败。
+五个比较值的来源、请求时序和实际派发仍由本节的调用方核对、mTLS 和 SQLite 回归覆盖。
+[原始结果、错误版及适用提交](https://github.com/VeriInfra-Lab/sandproof/pull/1216#issuecomment-7351800832)
+同步后的独立 Rust 验收目标和工具入口见 [QEDup 试点说明](../verification/qedup/README.md)。
 
 原 Tokio 边界的源码核对覆盖 join 结果进入同步决策、先授权后正文、唯一转发入口，
 以及只有明确在启动前受阻的 `DataGateBusy` 才能重取原资格。新的确定性组件检查

@@ -15,6 +15,23 @@ pub struct RestoreGuestProcess {
     pub pid_namespace: NonZeroU64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectAccess {
+    Apply,
+    Observe,
+    FreezeIfUnstarted,
+}
+
+impl EffectAccess {
+    fn from_observe_only(observe_only: bool) -> Self {
+        if observe_only {
+            Self::Observe
+        } else {
+            Self::Apply
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectoryIdentity {
@@ -488,7 +505,28 @@ impl RestoreGuestPlan {
             source,
             fact.as_ref().map(|fact| (fact, assignment)),
             prepared,
-            observe_only,
+            EffectAccess::from_observe_only(observe_only),
+            guest,
+        )
+    }
+
+    /// Start the exact freeze only if the guest has no original intent.
+    ///
+    /// # Errors
+    /// Refuses a changed recovery or guest receipt.
+    pub fn freeze_source_if_unstarted(
+        &self,
+        progress: &RecoveryProgress,
+        process: RestoreGuestProcess,
+        guest: &mut impl RestoreGuestTransport,
+    ) -> Result<Option<RestoreGuestObservation>, JournalError> {
+        self.require(progress, RecoveryAction::DrainAndFreezeSource)?;
+        self.drive(
+            progress,
+            process,
+            None,
+            None,
+            EffectAccess::FreezeIfUnstarted,
             guest,
         )
     }
@@ -512,7 +550,7 @@ impl RestoreGuestPlan {
             source_process,
             prepared.map(|fact| (fact, None)),
             prepared.map(|fact| fact.prepared),
-            observe_only,
+            EffectAccess::from_observe_only(observe_only),
             guest,
         )
     }
@@ -523,7 +561,7 @@ impl RestoreGuestPlan {
         source_process: RestoreGuestProcess,
         prepared: Option<(&PreparedRestore, Option<&RestoreSdkAssignment>)>,
         prepared_digest: Option<ContentDigest>,
-        observe_only: bool,
+        access: EffectAccess,
         guest: &mut impl RestoreGuestTransport,
     ) -> Result<Option<RestoreGuestObservation>, JournalError> {
         let (operation, expected) = match progress.next_action() {
@@ -546,10 +584,14 @@ impl RestoreGuestPlan {
             return Err(JournalError::Conflict);
         }
         let source = self.source_target();
-        let operation = match (observe_only, expected) {
-            (true, "source_exited") => "checkpoint_restore_observe_retired_source",
-            (true, _) => "checkpoint_restore_observe",
-            (false, _) => operation,
+        let operation = match (access, expected) {
+            (EffectAccess::Observe, "source_exited") => "checkpoint_restore_observe_retired_source",
+            (EffectAccess::Observe, _) => "checkpoint_restore_observe",
+            (EffectAccess::FreezeIfUnstarted, "source_frozen") => {
+                "checkpoint_restore_freeze_if_unstarted_or_observe"
+            }
+            (EffectAccess::FreezeIfUnstarted, _) => return Err(JournalError::Conflict),
+            (EffectAccess::Apply, _) => operation,
         };
         let mut request = json!({
             "operation": operation,
@@ -559,7 +601,7 @@ impl RestoreGuestPlan {
         if replacement && prepared_digest.is_none() {
             return Err(JournalError::InvalidHostEvidence);
         }
-        if !observe_only && expected == "candidate_active" {
+        if access == EffectAccess::Apply && expected == "candidate_active" {
             let (fact, assignment) = prepared
                 .filter(|(fact, _)| {
                     fact.execution == self.candidate && fact.guest_plan == self.wire
@@ -588,10 +630,10 @@ impl RestoreGuestPlan {
         if reply.status != expected {
             // An observation of the previous cut can be accurate if the
             // current effect has not been dispatched yet.
-            return if observe_only {
-                Ok(None)
-            } else {
+            return if access == EffectAccess::Apply {
                 Err(JournalError::InvalidHostEvidence)
+            } else {
+                Ok(None)
             };
         }
         let fact = reply.receipt.ok_or(JournalError::InvalidHostEvidence)?;

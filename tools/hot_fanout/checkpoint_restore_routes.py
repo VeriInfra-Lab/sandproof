@@ -10,7 +10,7 @@ from .checkpoint_linux import _pids, _workspace_matches
 from .checkpoint_restore import _process
 from .checkpoint_restore_resources import digest, original_pair
 from .control import private_directory, sync_directory
-from .linux import WHOLE_ROOT_SCOPE, _status
+from .linux import WHOLE_ROOT_SCOPE, _owns_tcp_listener, _status
 from .workspace_registry import WorkspaceRegistry
 
 OBSERVE = "checkpoint_restore_observe_route"
@@ -281,12 +281,22 @@ class RestoreSourceCredentials:
             if target.kind == "branch" and entry.port != original["source_port"]:
                 raise ValueError("registered branch SDK port changed")
 
+            whole_sdk = getattr(self.owner, "scope", None) == WHOLE_ROOT_SCOPE
+
             def exact():
-                return (not self.registry.held(target) and entry.sdk.current()
-                        and _pids(entry.gate) == {entry.sdk.pid}
+                if (self.registry._entry(target) != entry or self.registry.held(target)
+                        or not entry.sdk.current()):
+                    return False
+                if whole_sdk and target.kind == "session":
+                    # Commands can still occupy the trusted leaf before the
+                    # host closes ingress. Only envd proves socket ownership.
+                    return (self.registry._sdk_matches(entry.source, entry.sdk)
+                            and _owns_tcp_listener(entry.gate, entry.port, observe=True,
+                                                   listener_pid=entry.sdk.pid)
+                            and entry.sdk.current())
+                return (_pids(entry.gate) == {entry.sdk.pid}
                         and WorkspaceRegistry._sdk_listener(entry)
-                        and (self.registry._sdk_matches(entry.source, entry.sdk)
-                             if getattr(self.owner, "scope", None) == WHOLE_ROOT_SCOPE
+                        and (self.registry._sdk_matches(entry.source, entry.sdk) if whole_sdk
                              else (target.kind == "session"
                                    or _workspace_matches(entry.sdk, entry.source.merged))))
 

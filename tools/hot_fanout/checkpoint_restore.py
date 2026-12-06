@@ -16,6 +16,7 @@ from .linux import WHOLE_ROOT_SCOPE, _whole_root_matches
 from .workspace_registry import OBSERVE, REGISTER
 
 _FREEZE = "checkpoint_freeze_source"
+_FREEZE_ONCE = "checkpoint_restore_freeze_if_unstarted_or_observe"
 _CONTINUE = "checkpoint_continue_source"
 _ACTIVATE = "checkpoint_activate_candidate"
 _EXIT = "checkpoint_retire_source"
@@ -25,7 +26,7 @@ _PROBE_SOURCE = "checkpoint_restore_probe_source"
 _PROBE_RETIREMENT = "checkpoint_restore_probe_retirement"
 _RETIRE_REGISTERED = "checkpoint_restore_retire_registered_source"
 _OBSERVE_RETIRED = "checkpoint_restore_observe_retired_source"
-_OPERATIONS = {_FREEZE, _CONTINUE, _ACTIVATE, _EXIT, _OBSERVE, _PROBE_SOURCE,
+_OPERATIONS = {_FREEZE, _FREEZE_ONCE, _CONTINUE, _ACTIVATE, _EXIT, _OBSERVE, _PROBE_SOURCE,
                _PROBE_RETIREMENT, _RETIRE_REGISTERED, _OBSERVE_RETIRED}
 _RUNNING = {"R", "S"}
 _FINISHED = {
@@ -292,6 +293,14 @@ class RestoreGuest:
         original = {"plan": plan.wire(), "source": asdict(target), "process": asdict(process)}
         reply = {"version": VERSION, **original}
         row = self._load(plan)
+        if action == _FREEZE_ONCE or (action == _FREEZE and self.product is not None):
+            if row is not None:
+                action = _OBSERVE
+            else:
+                candidate = self.owner._row(self.owner.state / (plan.operation_id + ".json"), plan)
+                if candidate is not None:
+                    return dict(reply, status="unknown")
+                action = _FREEZE
         if row is not None and any(row[k] != v for k, v in original.items()):
             raise ValueError("restore operation already binds another source")
         try:

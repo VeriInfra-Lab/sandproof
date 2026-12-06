@@ -58,6 +58,26 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(map_journal)
     }
 
+    /// Observe the original terminal lifecycle and absence of preparation
+    /// while holding the same authority lock as `BeginPrepare`.
+    ///
+    /// # Errors
+    /// Identity or storage errors yield no terminal receipt.
+    pub fn restore_ended_before_prepare(
+        &self,
+        context: &AuthenticatedCenterContext,
+        root: &Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+    ) -> Result<Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>, ApplicationError>
+    {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .restore_ended_before_prepare(root, dispatch, context)
+            .map_err(map_journal)
+    }
+
     /// Resolve the original live carrier under the management lock and retain
     /// its native helper gate across prepare or read-only observation.
     ///

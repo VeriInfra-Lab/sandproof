@@ -185,6 +185,35 @@ class CheckpointRestoreTest(unittest.TestCase):
         self.assertTrue(self.effects.source.current())
         self.assertEqual([event for _, event in self.effects.signals], [signal.SIGSTOP, signal.SIGCONT])
 
+    def test_first_freeze_is_observed_after_reopen_without_another_signal(self):
+        operation = "restore_freeze_if_unstarted_or_observe"
+        self.assertEqual(self.request(operation)["status"], "source_frozen")
+        self.open_owner()
+        self.assertEqual(self.request(operation)["status"], "source_frozen")
+        self.assertEqual(self.effects.signals, [(self.effects.source, signal.SIGSTOP)])
+
+    def test_unresolved_freeze_intent_cannot_send_another_signal(self):
+        operation = "restore_freeze_if_unstarted_or_observe"
+        with patch.object(self.effects, "source_signal", side_effect=OSError("unknown send")) as send:
+            self.assertEqual(self.request(operation)["status"], "unknown")
+            send.assert_called_once()
+        self.open_owner()
+        self.assertEqual(self.request(operation)["status"], "unknown")
+        self.assertEqual(self.effects.signals, [])
+        with self.assertRaises(ValueError):
+            self.request(operation, process=dict(asdict(self.effects.source), start_ticks=1))
+        _signal_exact(self.effects.source, signal.SIGSTOP, lambda: True)
+        _wait(lambda: _state(self.source.pid) == "T")
+        self.assertEqual(self.request(operation)["status"], "source_frozen")
+        self.assertEqual(self.effects.signals, [])
+
+    def test_first_freeze_refuses_a_preexisting_candidate_intent(self):
+        self.owner._write(self.owner.state / "restore.json", {"plan": self.plan.wire(), "phase": "imported"})
+        self.assertEqual(self.request("restore_freeze_if_unstarted_or_observe")["status"], "unknown")
+        self.assertIsNone(self.restore._load(self.plan))
+        self.assertEqual(self.advance(self.source), "21:21")
+        self.assertEqual(self.effects.signals, [])
+
     def test_private_b_activation_and_old_writer_exit_are_real_and_replayed(self):
         self.assertEqual(self.request("freeze_source")["status"], "source_frozen")
         child = self.prepare()
@@ -215,6 +244,7 @@ class CheckpointRestoreTest(unittest.TestCase):
         }
         reply = self.restore.dispatch(request)
         self.assertEqual(reply["status"], "source_observed")
+        self.assertEqual(set(reply), {"version", "plan", "source", "status", "process", "scope"})
         self.assertEqual(reply["process"], asdict(Process.read(self.source.pid)))
         self.assertEqual(self.effects.signals, [])
         request["plan"]["generation"] += 1

@@ -379,7 +379,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if !matches!(origin.request.operation, LifecycleOperation::Create { .. }) {
             return Err(JournalError::UnsupportedInput);
         }
-        self.observe_lifecycle_execution_using(origin, context, Some(selected))
+        self.observe_lifecycle_execution_using(origin, context, Some(selected), false)
     }
 
     /// Observe the original resume candidate with current credentials and the
@@ -391,6 +391,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
+        self.observe_lifecycle_resume_scoped(intent, context, false)
+    }
+
+    pub(super) fn observe_lifecycle_resume_scoped(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
         use sandproof_protocol::lifecycle::ResumeObservation;
         if !matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
             return Err(JournalError::UnsupportedInput);
@@ -401,7 +410,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if let Some(observation) = self.observe_restore_state_lost(intent, context)? {
             return Ok(observation);
         }
-        let view = self.observe_lifecycle_execution(intent, context)?;
+        let view =
+            self.observe_lifecycle_execution_using(intent, context, None, require_branch_readback)?;
         record_resume_pending(
             &view,
             &RESUME_PENDING_EMITTED,
@@ -420,7 +430,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
-        self.observe_lifecycle_execution_using(intent, context, None)
+        self.observe_lifecycle_execution_using(intent, context, None, false)
     }
 
     fn observe_lifecycle_execution_using(
@@ -428,6 +438,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
         selected: Option<&RestoreRouteIdentity>,
+        require_branch_readback: bool,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
         let (candidate, host, credential, restore) = {
             let inner = self
@@ -447,7 +458,11 @@ impl<H: ControllerHost> ControllerApplication<H> {
             let credential =
                 observe_checkpoint_listener(&inner, context, &candidate.view, selected, now).ok();
             let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
-                Some(inner.journal.lifecycle_restore_work(intent, context)?)
+                Some(inner.journal.lifecycle_restore_observation_work(
+                    intent,
+                    context,
+                    require_branch_readback,
+                )?)
             } else {
                 None
             };

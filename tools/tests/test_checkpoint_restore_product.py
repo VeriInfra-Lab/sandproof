@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, Target
+from tools.hot_fanout.linux import WHOLE_ROOT_SCOPE
 from tools.hot_fanout.checkpoint_linux import Candidate, Process
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_resources import OBSERVE, RESERVE, RestoreCgroupBudget, RestoreResources
@@ -22,6 +24,7 @@ from tools.hot_fanout.checkpoint_restore_routes import (
 )
 from tools.hot_fanout.prepared import _configure_restore
 from tools.hot_fanout.service import _dispatch
+from tools.hot_fanout.workspace_registry import Registration, WorkspaceRegistry, _identity
 
 
 class ScopeBudget:
@@ -292,6 +295,75 @@ class ProductRestore(unittest.TestCase):
                 endpoint.shutdown()
                 server.join()
 
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process namespaces and TCP fd ownership")
+    def test_running_session_credential_binds_only_the_registered_listener(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                authenticated = (self.path == "/files?path=%2Fetc%2Fpasswd"
+                                 and self.headers.get("X-Access-Token") == "old-token")
+                self.send_response(200 if authenticated else 401)
+                self.end_headers()
+
+        self.owner.scope = WHOLE_ROOT_SCOPE
+        credentials = RestoreSourceCredentials(self.owner, self.registry)
+        self.restore.product = self.resources, self.routes, credentials
+        request = dict(operation=BIND_SOURCE, version=1, target=asdict(self.source),
+                       runtime=dict(runtime_id="runtime", generation=1), access_token="old-token")
+        gate = self.root / "sdk"
+        gate.mkdir()
+        members = gate / "cgroup.procs"
+        envd = Process.read(os.getpid())
+
+        with HTTPServer(("127.0.0.1", 0), Endpoint) as endpoint, subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE,
+        ) as writer:
+            server = Thread(target=endpoint.serve_forever, daemon=True)
+            server.start()
+            child = Process.read(writer.pid)
+            work, merged = self.root / "work", self.root / "merged"
+            work.mkdir()
+            merged.mkdir()
+            source = SimpleNamespace(scope=work, merged=merged)
+            entry = Registration(source, envd, gate, endpoint.server_port, self.root / "health",
+                                 tuple(map(_identity, (work, gate, merged))))
+            self.registry.entries = {self.source: entry}
+            self.registry._entry = lambda target: WorkspaceRegistry._entry(self.registry, target)
+            self.registry._sdk_matches = lambda *_: True
+
+            def bind(*pids):
+                credentials._path(self.source).unlink(missing_ok=True)
+                members.write_text("".join(f"{pid}\n" for pid in pids))
+                return _dispatch(None, request, self.restore)["status"]
+
+            try:
+                self.assertEqual(bind(envd.pid), "bound")
+                self.assertEqual(bind(envd.pid, child.pid), "bound")
+                self.assertEqual(bind(child.pid), "unknown")
+                self.registry.entries[self.source] = replace(entry, sdk=replace(envd, start_ticks=envd.start_ticks + 1))
+                self.assertEqual(bind(envd.pid, child.pid), "unknown")
+                self.registry.entries[self.source] = replace(entry, sdk=child)
+                # The leaf has a listener, but the PID registered as envd does
+                # not hold its listening fd. Another member cannot prove it.
+                with self.assertRaisesRegex(OSError, "listener ownership"):
+                    bind(envd.pid, child.pid)
+                self.assertFalse(credentials._path(self.source).exists())
+                self.registry.entries[self.source] = entry
+                gate.rename(gate.with_name("old-sdk"))
+                gate.mkdir()
+                with self.assertRaisesRegex(ValueError, "registered workspace scope changed"):
+                    bind(envd.pid, child.pid)
+                self.assertFalse(credentials._path(self.source).exists())
+            finally:
+                endpoint.shutdown()
+                server.join()
+                writer.communicate(timeout=5)
 
     def test_branch_credential_binds_exact_770_port_and_rechecks_after_ack_loss(self):
         branch = Target("session", "branch", "branch-c", 1)

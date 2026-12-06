@@ -372,6 +372,7 @@ impl ControllerJournal {
             &world,
             &retired.next,
             retirement,
+            candidate.release,
         )?;
         super::super::lifecycle_inbox::source_work::remove_retired(&tx, &terminal_sources)?;
         delete_details(&tx, &world, &self.namespace, sandbox)?;

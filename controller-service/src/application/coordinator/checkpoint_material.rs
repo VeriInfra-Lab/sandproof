@@ -848,3 +848,33 @@ fn original_save_backing<H: ControllerHost>(
     }
     Ok(backing)
 }
+
+impl<H: ControllerHost> ControllerApplication<H> {
+    /// Settle the original fenced, unprepared Restore after native retirement.
+    ///
+    /// # Errors
+    /// Unknown, stale or conflicting physical retirement yields no authority.
+    pub fn finish_fenced_restore_after_terminal(
+        &self,
+        root: &Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        context: &AuthenticatedCenterContext,
+        project: impl FnOnce(
+            &crate::FencedRestorePlanInput,
+        ) -> Result<crate::application::CheckpointPreparation, JournalError>,
+    ) -> Result<Option<crate::FencedRestoreTerminalReceipt>, ApplicationError> {
+        self.with_checkpoint_journal(context, &dispatch.carrier.node, |journal| {
+            journal
+                .finish_fenced_restore_after_terminal(
+                    root,
+                    dispatch,
+                    terminal,
+                    context,
+                    project,
+                    &mut crate::NeverCrash,
+                )
+                .map_err(map_journal)
+        })
+    }
+}

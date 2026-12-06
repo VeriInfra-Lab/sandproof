@@ -14,6 +14,8 @@ _FREEZE = "checkpoint_freeze_whole_vm_branches"
 _OBSERVE = "checkpoint_observe_whole_vm_branches"
 _INSTALL = "checkpoint_restore_whole_vm_branch"
 _READ_INSTALL = "checkpoint_observe_restored_whole_vm_branch"
+_CLEAN = "checkpoint_reconfirm_restored_whole_vm_branch"
+_READ_CLEAN = "checkpoint_observe_reconfirmed_whole_vm_branch"
 
 
 def _sha(value):
@@ -36,6 +38,31 @@ def _member(value):
     branch = identifier(target["sandbox"])
     identifier(batch["batch"])
     return branch, target["port"]
+
+
+def _installed_digest(restore, proof):
+    # Match the field order of the Rust MemberReply serialization. Incoming
+    # 770 JSON object order is independent of that typed host serialization.
+    def fields(value, order):
+        return {key: value[key] for key in order.split()}
+
+    work = fields(restore, "binding roster_sha256 decision_sha256 member credential_sha256")
+    binding = fields(work["binding"], "operation_id work_sha256 manifest_sha256 previous runtime")
+    for name in ("previous", "runtime"):
+        binding[name] = fields(binding[name], "runtime_id generation")
+    work["binding"] = binding
+    member = fields(work["member"], "selector target")
+    selector = fields(member["selector"], "batch operation branch")
+    selector["batch"] = fields(selector["batch"], "parent incarnation checkpoint batch")
+    selector["operation"] = fields(selector["operation"], "deployment owner window sequence")
+    member["selector"] = selector
+    member["target"] = fields(member["target"], "sandbox port")
+    work["member"] = member
+    retained = fields(proof, "kind keeper_pid keeper_start_ticks worker_pid worker_start_ticks "
+                      "pid_namespace cgroup_device cgroup_inode mount_id listener_port listener_pid "
+                      "listener_start_ticks listener_pid_namespace listener_cgroup_inode")
+    value = {"version": VERSION, "status": "installed", "restore": work, "proof": retained}
+    return hashlib.sha256(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
 class WholeVmGuest:
@@ -61,7 +88,8 @@ class WholeVmGuest:
         if not row["members"]:
             return self.owner.runtime == self._runtime(row["freeze"])
         return (len(row["installed"]) != len(row["members"])
-                or any(item["proof"] is None for item in row["installed"].values()))
+                or any(item["proof"] is None for item in row["installed"].values())
+                or any(item["proof"] is None for item in row.get("cleanup", {}).values()))
 
     def branch_control(self, message):
         if self.historical is None:
@@ -80,12 +108,14 @@ class WholeVmGuest:
 
     def dispatch(self, request):
         action = request.get("operation")
-        if action in (_FREEZE, _OBSERVE, _INSTALL, _READ_INSTALL, "checkpoint_bind_runtime"):
+        if action in (_FREEZE, _OBSERVE, _INSTALL, _READ_INSTALL, _CLEAN, _READ_CLEAN, "checkpoint_bind_runtime"):
             with self.owner.requests:
                 if action in (_FREEZE, _OBSERVE):
                     return self._freeze(action, request)
                 if action in (_INSTALL, _READ_INSTALL):
                     return self._install(action, request)
+                if action in (_CLEAN, _READ_CLEAN):
+                    return self._cleanup(action, request)
                 row = self._saved()
                 if row is not None and self.owner.runtime == self._runtime(row["freeze"]):
                     if _binding(request.get("binding"))[0] != self._runtime(row["freeze"]):
@@ -277,6 +307,8 @@ class WholeVmGuest:
             return self._fault("install-intake", "original-binding-not-confirmed", branch=branch)
         if row["decision"] not in (None, work["decision_sha256"]):
             return self._fault("install-intake", "original-decision-differs", branch=branch)
+        if branch in row.get("cleanup", {}):
+            return self._fault("install-intake", "original-member-revoked", branch=branch)
         original = row["installed"].get(branch)
         plan, record = self._historical_row(row["members"][branch])
         if original is not None and original["restore"] != work:
@@ -331,6 +363,60 @@ class WholeVmGuest:
             original.pop("fault", None)
             self.owner._write(self.path, row)
         return {"version": VERSION, "status": "installed", "restore": work, "proof": proof}
+
+    def _cleanup(self, action, request):
+        fields = {"binding", "roster_sha256", "original_decision_sha256", "member", "installed_outcome_sha256"}
+        work = request.get("cleanup")
+        if (self.owner.lock is None or request.keys() != {"operation", "version", "cleanup"}
+                or type(request["version"]) is not int or request["version"] != VERSION
+                or type(work) is not dict or work.keys() != fields
+                or not all(_sha(work[key]) for key in fields - {"binding", "member"})):
+            raise ValueError("invalid original branch cleanup")
+        branch, port = _member(work["member"])
+        old, current = _binding(work["binding"])
+        self.owner._check_runtime(current)
+        row = self._saved()
+        if (row is None or old != self._runtime(row["freeze"]) or not self.owner.bindings
+                or self.owner.bindings[-1] != work["binding"]
+                or row["freeze"]["roster_sha256"] != work["roster_sha256"]
+                or row["decision"] != work["original_decision_sha256"]
+                or branch not in row["members"] or row["members"][branch]["member"] != work["member"]):
+            return self._fault("cleanup-intake", "original-binding-not-confirmed", branch=branch)
+        original = row["installed"].get(branch)
+        if (original is None or original["proof"] is None or original["proof"]["kind"] != "retained"
+                or original["restore"]["binding"] != work["binding"]
+                or _installed_digest(original["restore"], original["proof"]) != work["installed_outcome_sha256"]):
+            return self._fault("cleanup-intake", "original-install-not-confirmed", branch=branch)
+        cleanup = row.setdefault("cleanup", {})
+        pending = cleanup.get(branch)
+        if pending is not None and pending["request"] != work:
+            return self._fault("cleanup-intake", "original-cleanup-differs", branch=branch)
+        if action == _READ_CLEAN and (pending is None or pending["proof"] is None):
+            return self._fault("cleanup-observe", "original-cleanup-not-recorded", branch=branch)
+        try:
+            plan, record = self._historical_row(row["members"][branch])
+            if record.get("installed_runtime") != list(current):
+                return self._fault("cleanup-intake", "original-target-changed", branch=branch)
+            if pending is None:
+                if (record["phase"] == "ready"
+                        and self.historical.listeners.evidence(plan, record) != original["proof"]):
+                    return self._fault("cleanup-intake", "original-member-changed", branch=branch)
+                pending = {"request": work, "proof": None}
+                cleanup[branch] = pending
+                self.owner._write(self.path, row)
+            if action == _CLEAN and pending["proof"] is None:
+                if self.historical.retire_frozen(plan).get("status") != "discarded":
+                    return self._fault("cleanup-effect", "original-member-unconfirmed", branch=branch)
+                plan, record = self._historical_row(row["members"][branch])
+            proof = self._discard_proof(plan, record, port)
+            if proof is None or pending["proof"] not in (None, proof):
+                return self._fault("cleanup-observe", "original-proof-unconfirmed", branch=branch)
+            if pending["proof"] is None:
+                pending["proof"] = proof
+                self.owner._write(self.path, row)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+            return self._fault("cleanup-effect", "original-effect-unconfirmed", branch=branch, error=error)
+        return {"version": VERSION, "status": "cleaned", "cleanup": work, "proof": proof}
 
     def _discard_proof(self, plan, record, port):
         if (record["phase"] != "released" or "token" in record

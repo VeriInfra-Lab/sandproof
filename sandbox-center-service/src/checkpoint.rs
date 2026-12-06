@@ -218,6 +218,8 @@ enum Progress {
     Claimed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_anchor: Option<Box<SaveExitAnchor>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_exit: Option<Box<restore::RestoreExitAnchor>>,
     },
     Decided {
         candidates: Vec<CandidateEvidence>,
@@ -340,6 +342,8 @@ impl WholeRootRegistrations {
         }
     }
 }
+
+pub(crate) use restore::RestoreExitAnchor;
 
 pub(crate) fn target(action: &Action) -> Option<&TargetPrecondition> {
     match action {
@@ -761,11 +765,15 @@ impl Record {
     pub(crate) fn claim(
         &mut self,
         exit_anchor: Option<Box<SaveExitAnchor>>,
+        restore_exit: Option<Box<restore::RestoreExitAnchor>>,
     ) -> Result<CheckpointPlan, DecisionError> {
         if !matches!(self.progress, Progress::Queued {}) {
             return Err(DecisionError::Conflict);
         }
-        self.progress = Progress::Claimed { exit_anchor };
+        self.progress = Progress::Claimed {
+            exit_anchor,
+            restore_exit,
+        };
         Ok(self.plan.clone())
     }
 
@@ -1320,10 +1328,10 @@ impl CheckpointLedger {
         &self,
         batch: &crate::branch_batch::BranchBatchRecord,
     ) -> bool {
-        let (operation, identity, targets) = batch.recorded_plan();
+        let (operation, _, targets) = batch.recorded_plan();
         self.find(operation).is_some_and(|record| {
             record.plan.historical.as_ref().is_some_and(|history| {
-                history.batch.batch_identity() == *identity
+                batch.matches_original_identity(&history.batch.batch_identity())
                     && history.batch.placement().targets == targets
             })
         })
@@ -1604,8 +1612,9 @@ impl CheckpointLedger {
                         }
                         Progress::Decided { candidates } => matches_candidates(&plan.allocation, candidates),
                         Progress::CleaningUp { evidence } => nonzero(*evidence),
-                        Progress::Claimed { exit_anchor } =>
-                            exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan)),
+                        Progress::Claimed { exit_anchor, restore_exit } =>
+                            exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))
+                            && restore_exit.as_ref().is_none_or(|anchor| anchor.valid_for(plan)),
                         Progress::SaveCleaningUp { evidence, exit_anchor } => {
                             matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
                                 && exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))
