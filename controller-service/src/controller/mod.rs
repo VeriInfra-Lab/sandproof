@@ -44,6 +44,7 @@ mod private_build;
 mod registry;
 mod storage;
 mod transaction;
+mod unlaunched;
 
 pub use private_build::{BuildAnchor, BuildRetryConfig};
 

@@ -60,13 +60,14 @@ fn matches_current_reclaim(
 }
 
 fn reclaim_uncertain_actions<H: WorkRecovery>(
-    journal: &ControllerJournal,
+    journal: &mut ControllerJournal,
     host: &H,
     world: &core::World,
     blocked: &mut BTreeSet<core::SandboxId>,
     selected: Option<core::SandboxId>,
     first_fault: &mut Option<FaultRecord>,
-) -> Result<(), ApplicationError> {
+) -> Result<usize, ApplicationError> {
+    let mut recovered = 0;
     // This is a compensating observation, never a replay of PrepareVm. Check
     // the exact current operation and sealed plan before touching the host.
     for action in journal.uncertain_actions().map_err(map_journal)? {
@@ -110,7 +111,29 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
                 host.reclaim_incomplete_terminal_fence(&action)
             }
             core::Command::StopVm { .. } => host.reclaim_incomplete_stop(&action),
-            core::Command::AbortPrepare { .. } => host.reclaim_incomplete_abort_prepare(&action),
+            core::Command::AbortPrepare { .. } => {
+                if let Some(receipt) = journal
+                    .unlaunched_abort_permit(&action)
+                    .map_err(map_journal)?
+                    .and_then(|permit| host.observe_unlaunched_abort(&action, &permit))
+                {
+                    match journal.reconcile_observed(&action, &receipt) {
+                        Ok(accepted) => recovered += usize::from(accepted),
+                        Err(error) if error.is_local_recovery_failure() => {
+                            remember_journal(
+                                first_fault,
+                                FaultStage::RecoverReceipt,
+                                &error,
+                                FaultContext::action(&action),
+                            );
+                            blocked.insert(sandbox);
+                        }
+                        Err(error) => return Err(map_journal(error)),
+                    }
+                    continue;
+                }
+                host.reclaim_incomplete_abort_prepare(&action)
+            }
             core::Command::CleanupVm { .. } => host.reclaim_incomplete_cleanup(&action),
             _ => Ok(()),
         };
@@ -128,7 +151,7 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
             blocked.insert(sandbox);
         }
     }
-    Ok(())
+    Ok(recovered)
 }
 
 fn effect_needs_recovery(world: &core::World, effect: &core::EffectId) -> bool {
@@ -711,7 +734,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
         &mut first_fault,
     )?;
     blocked.extend(launch_blocked);
-    reclaim_uncertain_actions(
+    let unlaunched_recovered = reclaim_uncertain_actions(
         journal,
         host.as_ref(),
         &initial,
@@ -736,7 +759,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
     }
     let pending = journal.world().map_err(map_journal)?;
     let mut report = RecoveryReport {
-        receipts_recovered,
+        receipts_recovered: receipts_recovered + unlaunched_recovered,
         first_fault,
         ..RecoveryReport::default()
     };

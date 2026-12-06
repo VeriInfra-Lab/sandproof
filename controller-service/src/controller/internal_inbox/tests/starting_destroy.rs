@@ -227,6 +227,98 @@ fn destroy_of_partial_prepare_keeps_original_abort_plan_and_requires_exact_relea
 }
 
 #[test]
+fn unlaunched_abort_requires_original_unclaimed_open_fence_across_restart() {
+    for prepare_unknown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut journal = open(&path);
+        journal
+            .initialize_internal_inbox(config(), &mut NeverCrash)
+            .unwrap();
+        let (create, local, prepare) = if prepare_unknown {
+            let (create, local, prepare) = partial_prepare(&mut journal);
+            (create, local, Some(prepare))
+        } else {
+            let create = local_request();
+            journal
+                .record_internal_intent(&create, &mut NeverCrash)
+                .unwrap();
+            let local = journal
+                .admit_internal_create(&create, local_admission(), &mut NeverCrash)
+                .unwrap()
+                .local
+                .unwrap();
+            (create, local, None)
+        };
+        let destroy = destroy(&create);
+        journal
+            .record_internal_intent(&destroy, &mut NeverCrash)
+            .unwrap();
+        let mut original_abort = None;
+        assert!(matches!(
+            crate::finish_compensating_create(
+                &mut journal,
+                local.sandbox,
+                local.operation,
+                &mut |action| {
+                    if matches!(action.command.command(), core::Command::AbortPrepare { .. }) {
+                        original_abort = Some(action.clone());
+                        Err(WorkerTransportError::ReplyLost)
+                    } else {
+                        workflow_fixture::worker(action)
+                    }
+                },
+            ),
+            Err(JournalError::UnresolvedAction)
+        ));
+        let abort = original_abort.unwrap();
+        drop(journal);
+        let mut journal = open(&path);
+        let mut changed = abort.clone();
+        changed.identity.attempt += 1;
+        assert!(journal.unlaunched_abort_permit(&changed).unwrap().is_none());
+        if let Some(prepare) = prepare {
+            assert!(journal.unlaunched_abort_permit(&abort).unwrap().is_none());
+            assert!(journal.uncertain_actions().unwrap().contains(&prepare));
+            // The original ordinary abort still accepts its own positive host
+            // receipt. A late Prepared reply cannot replace that physical fact.
+            assert!(
+                journal
+                    .reconcile_observed(&abort, &workflow_fixture::worker(&abort).unwrap())
+                    .unwrap()
+            );
+            let world = journal.world().unwrap();
+            assert!(
+                journal
+                    .complete(
+                        &workflow_fixture::worker(&prepare).unwrap(),
+                        &mut NeverCrash
+                    )
+                    .is_err()
+            );
+            assert_eq!(journal.world().unwrap(), world);
+            assert!(journal.unlaunched_abort_permit(&abort).unwrap().is_none());
+        } else {
+            let permit = journal.unlaunched_abort_permit(&abort).unwrap().unwrap();
+            assert!(permit.matches(&abort));
+            assert!(!permit.matches(&changed));
+            assert!(
+                journal
+                    .reconcile_observed(&abort, &workflow_fixture::worker(&abort).unwrap())
+                    .unwrap()
+            );
+            assert!(journal.unlaunched_abort_permit(&abort).unwrap().is_none());
+            assert!(
+                journal
+                    .claim_next(Some(local.sandbox), &mut NeverCrash)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn destroy_and_original_compensation_are_atomic_across_known_and_unknown_commits() {
     for failure in 0..4 {
         let dir = tempfile::tempdir().unwrap();

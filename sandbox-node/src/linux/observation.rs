@@ -2,7 +2,8 @@
 use super::execution::{ActivationCheck, ActivationResult, activation_error};
 use super::{
     FailureCode, HostObservation, LinuxWorker, MetadataExt, NodeResult, ObservedResult, Path,
-    VmState, WorkAction, WorkOutcome, WorkReceipt, core, fs, require_absent,
+    RuntimePhysicalObserver, VmState, WorkAction, WorkOutcome, WorkReceipt, core, fs,
+    require_absent,
 };
 
 impl LinuxWorker {
@@ -207,6 +208,51 @@ impl LinuxWorker {
                 resource: action.identity.resource.clone(),
                 command: command.clone(),
                 result,
+            }),
+        })
+    }
+
+    pub(crate) fn observe_unlaunched_abort(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        permit: &sandproof_controller_service::application::AbortUnlaunchedPermit,
+    ) -> NodeResult<WorkReceipt<HostObservation>> {
+        let command = action.command.command();
+        let core::Command::AbortPrepare {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            ..
+        } = *command
+        else {
+            return Err("expected original AbortPrepare".into());
+        };
+        if !permit.matches(action) {
+            return Err("unlaunched permit differs from original AbortPrepare".into());
+        }
+        let config = self.observation_config(sandbox, vm, None)?;
+        RuntimePhysicalObserver::for_existing(config.clone())?.require_never_launched(
+            &self.vm_name(vm),
+            || -> NodeResult<()> {
+                // Rebind the unchanged physical position, original owner and
+                // generation while the same physical helper lock is held.
+                self.validate_action(action)?;
+                self.require_fence(sandbox, epoch, true)?;
+                if self.observation_config(sandbox, vm, None)? != config
+                    || self.has_secret_record(sandbox, generation)?
+                {
+                    return Err("original unlaunched slot or credential changed".into());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: WorkOutcome::ObservedSuccess(HostObservation {
+                resource: action.identity.resource.clone(),
+                command: command.clone(),
+                result: ObservedResult::PrepareAborted,
             }),
         })
     }
