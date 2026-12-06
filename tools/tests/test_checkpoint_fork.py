@@ -274,6 +274,32 @@ class HistoricalForkTests(unittest.TestCase):
                    "runtime": {"runtime_id": "vm-d", "generation": 10}}
         return guest, expose, binding
 
+    def test_reusable_whole_root_member_uses_its_registered_worker_leaf(self):
+        plan = Plan.parse(dict(self.original(0)["original"]["plan"], scope=whole_root.SCOPE))
+        keeper = Process(pid=11, start_ticks=12, pid_namespace=13)
+        worker = Process(pid=21, start_ticks=22, pid_namespace=13)
+        scope = self.owner.state / "candidate"
+        (scope / "worker").mkdir(parents=True)
+        (scope / "sdk").mkdir()
+        candidate = SimpleNamespace(scope=scope, init=keeper, merged=scope / "merged")
+        info = scope.stat()
+        leaves = BranchListeners._source_leaves(scope)
+        row = {"prepared": {"process": asdict(worker), "keeper": asdict(keeper),
+                            "scope": {"device": info.st_dev, "inode": info.st_ino}},
+               "binding": {"source_leaves": leaves}}
+        listeners = object.__new__(BranchListeners)
+        listeners.checkpoint = SimpleNamespace(candidate_lookup=lambda original: candidate if original == plan else None)
+
+        def members(path):
+            return {worker.pid} if path == scope / "worker" else set()
+
+        with (patch.object(fork_guest, "_whole_root_matches", return_value=True),
+              patch.object(fork_guest, "_pids", side_effect=members)):
+            self.assertEqual(listeners._scope(plan, row), (candidate, keeper, worker))
+            row["binding"]["source_leaves"] = dict(leaves, worker=[0, 0])
+            with self.assertRaises(OSError):
+                listeners._scope(plan, row)
+
     def test_frozen_roster_installs_one_retained_and_one_revoked_with_read_only_replay(self):
         self.effects.discard = Mock(return_value=True)
         self.listeners.launch.return_value["members"] = []
