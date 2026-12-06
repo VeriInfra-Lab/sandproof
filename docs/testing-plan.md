@@ -366,7 +366,8 @@ FileLayer 依赖和物理回收收据验收。
 使用候选已批准的专用封存媒体，例如 `wholecheckpoint/stable-memcg-gate-c-v2`。在独立输入渲染器传 `--gate-c`，每种模式使用各自的隔离部署与原租约。驱动还要求已核准的 `--whole-root-packages-manifest`、对应
 `--whole-root-packages-sha256` 和 `--whole-root-packages-source`。阶段 C 的角色配置必须在首次
 启动前核对并封存。B-only 媒体保留其原公开行为。第二批的产品命令复用上文的参数数组。
-`GATE_C_MODE` 取 `idle`、`retain-both`、`revoke-one`、`delete-history` 或 `expire-history`。
+`GATE_C_MODE` 取 `idle`、`retain-both`、`revoke-one`、`retain-inflight-write`、
+`delete-history` 或 `expire-history`。
 
 ```sh
 bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
@@ -379,8 +380,12 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_c_verify.py \
 | 第二批场景 | 产品选择与原回执 |
 |---|---|
 | `resume-idle-device`、`resume-active-branches` | 分别选 `idle` 与 `retain-both`。暂停期间撤销一条活分支用 `revoke-one`，单列原成员。 |
+| 原版 SDK 在途写 | 选 `retain-inflight-write`，保留两支并暂停第一支的原上传。生产者停在 256 KiB 前缀，独立 verifier 核对来宾原已写前缀在恢复后逐字保留且不超过 256 KiB，原转发进程在 Unloaded 时退出、原 SDK 调用在 Resume 前以错误结束。恢复后的新写入保持原值，兄弟分支看不到该文件。 |
 | `snapshot-vs-delete`、`snapshot-vs-expiry` | 分别选 `delete-history` 与 `expire-history`。原历史 B 的 Delete 和自然到期各签一场，记录发生时的设备阶段、旧 B 不能复活、独立 B 仍能冷读。只有观察到计划中的提交屏障才签并发时点。 |
 | `redis-before-commit`、`redis-after-commit`、`sqlite-before-commit`、`sqlite-after-commit` | 用批选择器单选具体故障。实际运行还需该库和提交边界的受保护生产者，逐场登记同键、实际提交前后与结果。普通 Gate C 模式和批计划本身不会注入这些故障。 |
+
+在途写的原实机回执逐字读回 256 KiB，SDK 尾部实际发送 0 字节。旧代尾部在新代启用后
+才抵达的场景仍待实机取证。
 
 活成员故障按实际停点分别取证：宿主捕获、首个或最后一个成员复核、中心发布前和中心发布后。
 每个停点可使用对应的受控管理进程重启或丢回执，核对原键、发布和逐成员结果。
