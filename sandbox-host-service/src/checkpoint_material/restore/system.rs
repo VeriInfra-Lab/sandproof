@@ -20,6 +20,29 @@ use sandproof_protocol::{
 use sha2::{Digest, Sha256};
 use std::{ops::ControlFlow, path::PathBuf};
 
+/// Guest freeze behavior for an already registered checkpoint template revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreFreezeMode {
+    Legacy,
+    Resumable,
+    Diagnostic,
+}
+
+impl RestoreFreezeMode {
+    /// Use the persisted registration ID carried by `RestoreDispatch`. The guest
+    /// revision by itself is a different identity used by startup and media.
+    #[must_use]
+    pub fn for_revision(revision: &sandproof_protocol::ResourceId) -> Self {
+        match revision.as_str() {
+            "wholecheckpoint-stable-memcg-session-fenced-resume-v1"
+            | "wholecheckpoint-stable-memcg-session-fenced-resume-v2"
+            | "wholecheckpoint-stable-memcg-session-fenced-resume-v3" => Self::Resumable,
+            "wholecheckpoint-stable-memcg-session-freeze-evidence-v1" => Self::Diagnostic,
+            _ => Self::Legacy,
+        }
+    }
+}
+
 /// A single original Redis restore projected into the host's preparation claim.
 #[derive(Clone)]
 pub struct RegisteredRestorePlan {
@@ -79,6 +102,7 @@ impl RegisteredRestorePlan {
                     TargetId::Original { .. } => None,
                     TargetId::Branch { branch } => Some(branch.clone()),
                 },
+                source_route: original.source_route.clone(),
                 reader,
                 original_prepare: original.original_prepare,
                 runtime_id: runtime,
@@ -96,6 +120,19 @@ impl RegisteredRestorePlan {
     #[must_use]
     pub const fn guest(&self) -> &RestoreGuestPlan {
         &self.guest
+    }
+
+    /// Descriptor revision already verified for this restore's original carrier.
+    #[must_use]
+    pub const fn template_revision(&self) -> &sandproof_protocol::ResourceId {
+        &self.dispatch.template_revision
+    }
+
+    /// The registered receiver verifies the original carrier and descriptor
+    /// before using this capability to drive the guest.
+    #[must_use]
+    pub fn freeze_mode(&self) -> RestoreFreezeMode {
+        RestoreFreezeMode::for_revision(self.template_revision())
     }
 
     /// Convert only an exact host-journal readback to the center receipt.
@@ -127,6 +164,15 @@ impl RegisteredRestorePlan {
             CheckpointPreparationStatus::Absent | CheckpointPreparationStatus::Unknown(_) => {
                 Ok(None)
             }
+        }
+    }
+
+    /// Bind the already observed pre-fence refusal to the authenticated dispatch.
+    #[must_use]
+    pub fn admission_refusal_receipt(&self, evidence: ContentDigest) -> RestorePreparationReceipt {
+        RestorePreparationReceipt {
+            dispatch: self.dispatch.clone(),
+            status: RestorePreparationStatus::AdmissionRefused { evidence },
         }
     }
 
@@ -226,7 +272,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         ) -> Result<
             (
                 T,
-                Option<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity>,
+                Option<sandproof_controller_service::application::CheckpointRestoreControlEvidence>,
             ),
             JournalError,
         > + Send

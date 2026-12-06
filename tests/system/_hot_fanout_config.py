@@ -24,6 +24,7 @@ WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION = "stable-memcg-capture-diag-v6"
 WHOLE_ROOT_B_ONLY_V7_REVISION = "stable-memcg-b-only-v7"
 WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION = "stable-memcg-a-save-cleanup-r3"
 WHOLE_ROOT_NORMAL_FORK4_REVISION = "stable-memcg-b-only-v7-fork4-v1"
+WHOLE_ROOT_FREEZE_EVIDENCE_REVISION = "stable-memcg-session-freeze-evidence-v1"
 WHOLE_ROOT_FORK_FAULT_REVISION = "stable-memcg-b-only-v7-fork-fault-v1"
 WHOLE_ROOT_GATE_C_REVISION = "stable-memcg-gate-c-v2"
 WHOLE_ROOT_GATE_C_V3_REVISION = "stable-memcg-gate-c-v3"
@@ -31,17 +32,17 @@ WHOLE_ROOT_GATE_C_REVISIONS = (WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_GATE_C_V3_
 WHOLE_ROOT_DEFAULTS_REVISIONS = (WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_CAPTURE_DIAG_REVISION,
                                  WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
                                  WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION,
-                                 WHOLE_ROOT_NORMAL_FORK4_REVISION,
+                                 WHOLE_ROOT_NORMAL_FORK4_REVISION, WHOLE_ROOT_FREEZE_EVIDENCE_REVISION,
                                  *WHOLE_ROOT_GATE_C_REVISIONS)
 WHOLE_ROOT_REVISIONS = ("stable-memcg-v1", "stable-memcg-boot-v2", *WHOLE_ROOT_DEFAULTS_REVISIONS)
 WHOLE_ROOT_SDK_DEFAULTS = dict(env_vars={}, user="ubuntu", workdir="/home/ubuntu", argv=[])
 
 
-def descriptor_digest(binding):
+def descriptor_digest(binding, *, additional_defaults=()):
     """Exact TemplateBinding serialization for this fixed Go fixture."""
     fields = ("template_id", "revision", "owner", "kernel", "rootfs", "resources", "envd_version")
     defaults = (binding.get("template_id") == WHOLE_ROOT_TEMPLATE_ID
-                and binding.get("revision") in WHOLE_ROOT_DEFAULTS_REVISIONS)
+                and binding.get("revision") in (*WHOLE_ROOT_DEFAULTS_REVISIONS, *additional_defaults))
     expected = set(fields) | ({"startup"} if defaults else set())
     if set(binding) != expected:
         raise ValueError("fixed Go binding does not match its registered descriptor shape")

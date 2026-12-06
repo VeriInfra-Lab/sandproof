@@ -724,7 +724,11 @@ impl AuthorityPort for SharedBusinessAuthority {
         let settled = metadata.checkpoints.as_mut().map_or(Ok(false), |ledger| {
             ledger
                 .settle_restore_carrier_exit(&center, result, now_ms)
-                .map(|restore| ledger.retain_save_source_exit(&center, result) || restore)
+                .map(|restore| {
+                    let claimed = ledger.retain_claimed_restore_exit(&center, result);
+                    let save = ledger.retain_save_source_exit(&center, result);
+                    restore || claimed || save
+                })
         })?;
         if !settled && center == current.center {
             return Ok(());
@@ -789,6 +793,25 @@ impl AuthorityPort for SharedBusinessAuthority {
             .lock()
             .map_err(|_| AuthorityError::RecoveryRequired)?
             .snapshot()
+    }
+    fn renewal_observation_snapshot(
+        &mut self,
+    ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError> {
+        let envelope = self
+            .0
+            .lock()
+            .map_err(|_| AuthorityError::RecoveryRequired)?
+            .snapshot_envelope()?;
+        let checkpoint =
+            envelope
+                .metadata
+                .checkpoints
+                .as_ref()
+                .map(|ledger| crate::RenewalCheckpointView {
+                    fences: ledger.route_fences(),
+                    routes: ledger.restored_routes(&envelope.center),
+                });
+        Ok((envelope.center, checkpoint))
     }
     fn public_snapshot(&mut self) -> Result<crate::PublicSnapshot, AuthorityError> {
         let value = self

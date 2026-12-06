@@ -103,6 +103,30 @@ impl NativeBranchControl {
             .map_err(|_| ApplicationError::OutcomeUnknown)
     }
 
+    /// Exchange the original guest request and signal a complete frame write.
+    ///
+    /// # Errors
+    /// A timeout, replacement or failed exchange gives no outcome evidence.
+    pub fn exchange_branch_guest_with_send(
+        &self,
+        bytes: &[u8],
+        on_sent: impl FnOnce(),
+    ) -> Result<Vec<u8>, ApplicationError> {
+        let process = self
+            .process
+            .as_ref()
+            .ok_or(ApplicationError::OutcomeUnknown)?;
+        self.runtime
+            .exchange_hot_fanout_control_with_send(
+                &self.vm,
+                process,
+                bytes,
+                Duration::from_secs(8),
+                on_sent,
+            )
+            .map_err(|_| ApplicationError::OutcomeUnknown)
+    }
+
     /// The caller retains the original helper gate throughout this exchange.
     /// # Errors
     /// A timeout, replacement or failed exchange gives no outcome evidence.

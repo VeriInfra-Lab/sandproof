@@ -113,6 +113,83 @@ fn provision() -> HistoricalForkProvision {
 }
 
 #[test]
+fn claimed_branch_restore_retains_generic_target_ended_settlement() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+    let request = adopt(&authority, &owner, &expected);
+    let fork = authority
+        .accept_historical_fork(&owner, &request, &provision(), NOW)
+        .unwrap();
+    let plan = authority
+        .claim_historical_fork_dispatch(&fork.operation, NOW)
+        .unwrap();
+    publish_historical_fork(&authority, &plan);
+    let Allocation::Fork { placement } = &plan.allocation else {
+        unreachable!()
+    };
+    let request = Request {
+        sequence: 3.try_into().unwrap(),
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: placement.branches[0].clone(),
+                version: placement.version,
+            },
+            checkpoint: "history-b".try_into().unwrap(),
+        },
+        ..request
+    };
+    let accepted = authority
+        .accept_checkpoint_restore(&owner, &request, NOW)
+        .unwrap();
+    let key = accepted.operation;
+    let (_, poll) = authority
+        .checkpoint_restore_dispatch(&plan.host, &key)
+        .unwrap();
+    assert_eq!(
+        poll,
+        sandproof_protocol::checkpoint::restore::RestorePoll::Start
+    );
+    let work = authority.checkpoint_work(&plan.host, &key).unwrap();
+    assert_eq!(work.position, WorkPosition::Claimed);
+    assert!(work.material_reader_held);
+    let receipt = CheckpointReceipt {
+        plan: work.plan,
+        disposition: HostDisposition::Cleaned {
+            reason: Failure::TargetEnded,
+            evidence: digest(65),
+        },
+    };
+    authority
+        .observe_checkpoint_operation(&plan.host, &receipt, NOW)
+        .unwrap();
+    let result = authority
+        .query_checkpoint_operation(&owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        !authority
+            .checkpoint_work(&plan.host, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    authority
+        .observe_checkpoint_operation(&plan.host, &receipt, NOW + 1)
+        .unwrap();
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&owner, key.window, key.sequence, NOW + 1)
+            .unwrap(),
+        result
+    );
+}
+
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "one historical sibling pair and one recovery across two Redis commit faults"
@@ -173,7 +250,7 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
         action: Action::Restore {
             expected: TargetPrecondition {
                 execution: placement.branches[1].clone(),
-                ..source
+                ..source.clone()
             },
             checkpoint: "history-b".try_into().unwrap(),
         },
@@ -298,6 +375,145 @@ fn branch_restore_uses_published_fork_member_and_leaves_sibling_authorized_after
             .branch,
         placement.targets[1].sandbox
     );
+    finish_followup_restore(
+        &authority,
+        &restore_plan.host,
+        &request,
+        &source.execution,
+        &route,
+    );
+    assert!(
+        app.resolve_data_route(&replacement.envd_access_token)
+            .is_err()
+    );
+    assert_eq!(connect(1), Ok(sibling));
+}
+
+fn finish_followup_restore(
+    authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
+    request: &Request,
+    retired: &sandproof_protocol::checkpoint::TargetExecution,
+    previous: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+) {
+    use sandproof_protocol::checkpoint::restore::{RestoreActivationReceipt, RestorePoll};
+
+    let owner = &previous.operation.owner;
+    let Action::Restore {
+        expected,
+        checkpoint,
+    } = &request.action
+    else {
+        unreachable!();
+    };
+    let followup = Request {
+        sequence: 4.try_into().unwrap(),
+        action: Action::Restore {
+            expected: TargetPrecondition {
+                execution: previous.execution.clone(),
+                version: expected.version + 1,
+            },
+            checkpoint: checkpoint.clone(),
+        },
+        ..request.clone()
+    };
+
+    require_preceding_source_release(authority, host, retired, previous, &followup);
+
+    let stale = Request {
+        action: request.action.clone(),
+        ..followup.clone()
+    };
+    assert!(matches!(
+        authority.accept_checkpoint_restore(owner, &stale, NOW + 2),
+        Err(PortError::Conflict)
+    ));
+    let accepted = authority
+        .accept_checkpoint_restore(owner, &followup, NOW + 2)
+        .unwrap();
+    let (dispatch, poll) = authority
+        .checkpoint_restore_dispatch(host, &accepted.operation)
+        .unwrap();
+    assert_eq!(poll, RestorePoll::Start);
+    assert_eq!(dispatch.source_route.as_ref(), Some(previous));
+    assert_eq!(dispatch.candidate.generation.get(), 3);
+    let mut foreign = dispatch.clone();
+    foreign.source_route.as_mut().unwrap().execution.generation = retired.generation;
+    assert!(!foreign.valid());
+    let prepared = digest(92);
+    let plan = authority
+        .checkpoint_reconciliation(&accepted.operation)
+        .unwrap();
+    authority
+        .reconcile_restore_selection(
+            host,
+            &CheckpointReceipt {
+                plan,
+                disposition: HostDisposition::Prepared {
+                    candidates: vec![CandidateEvidence {
+                        execution: dispatch.candidate.clone(),
+                        port: None,
+                        prepared,
+                    }],
+                },
+            },
+            NOW + 2,
+        )
+        .unwrap();
+    let (permit, poll) = authority
+        .checkpoint_restore_activation_dispatch(host, &accepted.operation, NOW + 2)
+        .unwrap();
+    assert_eq!(poll, RestorePoll::Start);
+    assert_ne!(permit.port, previous.port);
+    assert_eq!(permit.dispatch, dispatch);
+    authority
+        .publish_checkpoint_restore_activation(
+            host,
+            &RestoreActivationReceipt {
+                permit,
+                activated: digest(93),
+                listener: digest(94),
+                source_revoked: digest(95),
+            },
+            NOW + 2,
+        )
+        .unwrap();
+}
+
+fn require_preceding_source_release(
+    authority: &SharedBusinessAuthority,
+    host: &sandproof_protocol::internal::NodeIdentity,
+    retired: &sandproof_protocol::checkpoint::TargetExecution,
+    previous: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+    followup: &Request,
+) {
+    use sandproof_center_service::checkpoint::RestoreSourceRelease;
+
+    assert!(matches!(
+        authority.accept_checkpoint_restore(&previous.operation.owner, followup, NOW + 2),
+        Err(PortError::Busy)
+    ));
+    assert!(matches!(
+        authority.confirm_checkpoint_restore_source_release(
+            host,
+            &RestoreSourceRelease {
+                operation: previous.operation.clone(),
+                execution: previous.execution.clone(),
+                evidence: digest(91),
+            }
+        ),
+        Err(PortError::Conflict)
+    ));
+    authority
+        .confirm_checkpoint_restore_source_release(
+            host,
+            &RestoreSourceRelease {
+                operation: previous.operation.clone(),
+                execution: retired.clone(),
+                evidence: digest(91),
+            },
+        )
+        .unwrap();
 }
 
 #[test]

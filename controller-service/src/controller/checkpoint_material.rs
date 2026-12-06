@@ -1,6 +1,7 @@
 //! Private training checkpoint materials in the original host journal.
 mod capture;
 mod failed;
+pub(super) mod fenced_exit;
 mod files;
 mod history;
 mod ownership;
@@ -9,6 +10,7 @@ mod restore_fence;
 mod restore_sdk;
 pub(super) mod save_exit;
 mod version;
+pub use fenced_exit::FencedRestorePlanInput;
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};
@@ -571,6 +573,7 @@ impl ControllerJournal {
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
+        fenced_exit::configure(&tx)?;
         tx.commit()
     }
 
@@ -603,6 +606,7 @@ impl ControllerJournal {
             preparation::install(&tx)?;
             restore_fence::configure(&tx)?;
             restore_sdk::configure(&tx)?;
+            fenced_exit::configure(&tx)?;
             version::ensure(&tx)?;
             return tx.commit();
         }
@@ -617,6 +621,7 @@ impl ControllerJournal {
         preparation::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
+        fenced_exit::configure(&tx)?;
         tx.execute(
             "INSERT INTO host_checkpoint_material_config VALUES(1,2,?1,?2,?3)",
             params![identity, limits.max_checkpoints, max_bytes],
@@ -867,4 +872,34 @@ impl ControllerJournal {
         let files = files::open_published(root, saved.digest, &seal)?;
         Ok((saved.plan, files))
     }
+}
+
+// Preparation, its dispatch permit, SDK state and rollback have the reader
+// or fence as a prerequisite. Read those tables too so inconsistent records
+// cannot become positive absence evidence. A retired history window cannot
+// certify absence, even when the current rows happen to be empty.
+pub(super) fn no_checkpoint_restore_work(
+    connection: &Connection,
+    root: &Path,
+    operation: &OperationKey,
+) -> Result<bool, JournalError> {
+    bound_root(connection, root)?;
+    history::require_open(connection, operation)?;
+    let bytes = serde_json::to_vec(operation)?;
+    Ok(connection.query_row(
+        "SELECT NOT (
+            EXISTS(SELECT 1 FROM host_checkpoint_material_reader WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_preparation WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_preparation_dispatch WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_rollback WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_fence WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_branch_fence WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_successor_source WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_sdk_route WHERE operation=?1)
+            OR EXISTS(SELECT 1 FROM host_checkpoint_restore_source_retired WHERE operation=?1)
+        )",
+        [bytes],
+        |row| row.get(0),
+    )?)
 }

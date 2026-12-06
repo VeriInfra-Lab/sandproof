@@ -18,7 +18,7 @@ import time
 
 from . import whole_root
 from .checkpoint import Plan, PrepareFailure, VERSION
-from .checkpoint_linux import Process, _pids, _process_directory, _wait, _workspace_matches
+from .checkpoint_linux import Process, _pids, _process_directory, _wait, _workspace_matches, candidate_leaves, candidate_members
 from .checkpoint_restore import LinuxRestoreEffects, _process, _signal_exact
 from .control import identifier, private_directory, sync_directory
 from .linux import (WHOLE_ROOT_SCOPE, _enter_existing_root, _root, _spawn_member,
@@ -165,9 +165,10 @@ def _legacy_sdk_slot(slot, lowers):
 
 
 class BranchListeners:
-    def __init__(self, checkpoint, native, data, workspace_envd=None):
+    def __init__(self, checkpoint, native, data, workspace_envd=None, *, reusable=False):
         self.checkpoint = checkpoint
         self.native = native
+        self.reusable = reusable
         self.envd = native.envd if workspace_envd is None else Path(workspace_envd)
         self.envd_sha256 = native.envd_sha256 if workspace_envd is None else WORKSPACE_ENVD_SHA256
         self.data = Path(data)
@@ -207,6 +208,9 @@ class BranchListeners:
         if (os.fstat(pidns).st_ino != candidate.init.pid_namespace
                 or self.effects.candidate_state(plan, receipt) != "T"):
             raise ValueError("candidate namespaces changed")
+        reusable = self.reusable and whole_root_fds is not None and plan.target.kind == "branch"
+        if reusable:
+            self._prepare_source_leaves(plan, receipt, candidate)
         slot = self.data / plan.candidate_id
         native = self.native
         if whole_root_fds is None:
@@ -235,6 +239,11 @@ class BranchListeners:
                           workspace=candidate.merged)
                 else:
                     _close_extra({envd, *whole_root_fds})
+                    if reusable:
+                        # Migrate only the child which will exec envd. The
+                        # namespace keeper, launcher and relay stay outside
+                        # the worker and SDK leaves.
+                        _write_control(candidate.scope / "sdk" / "cgroup.procs", b"0")
                     _enter_existing_root(*whole_root_fds, native.last_cap)
                 os.execve(envd, ["envd", "-isnotfc", "-no-cgroups", "-port", str(port)], ENV)
 
@@ -249,6 +258,8 @@ class BranchListeners:
         binding = {"envd": asdict(Process.read(envd_pid)), "relay": asdict(Process.read(relay)),
                    "launcher": asdict(Process.read(launcher)),
                    "image": [pinned_image.st_dev, pinned_image.st_ino]}
+        if reusable:
+            binding["source_leaves"] = self._source_leaves(candidate.scope)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             try:
@@ -269,18 +280,54 @@ class BranchListeners:
         self.effects.candidate_signal(plan, receipt)
         while time.monotonic() < deadline + 1:
             if self.ready(plan, receipt, port, token, binding, states={"R", "S"}):
-                binding["members"] = [asdict(Process.read(pid)) for pid in sorted(_pids(candidate.scope))]
+                binding["members"] = [asdict(Process.read(pid)) for pid in sorted(candidate_members(candidate.scope))]
                 return binding
             time.sleep(0.02)
         raise TimeoutError("historical process did not resume")
 
+    def _prepare_source_leaves(self, plan, receipt, candidate):
+        worker = _process(receipt["process"])
+        if candidate_leaves(candidate.scope) or worker.pid not in _pids(candidate.scope):
+            raise ValueError("candidate source leaves already exist or worker moved")
+        work = candidate.scope / "worker"
+        work.mkdir()
+        (candidate.scope / "sdk").mkdir()
+        fd = os.pidfd_open(worker.pid)
+        try:
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            if poll.poll(0) or self.effects.candidate_state(plan, receipt) != "T":
+                raise OSError("candidate worker changed before source isolation")
+            _write_control(work / "cgroup.procs", str(worker.pid).encode())
+            if (poll.poll(0) or _pids(work) != {worker.pid}
+                    or self.effects.candidate_state(plan, receipt) != "T"):
+                raise OSError("candidate worker source isolation unconfirmed")
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _source_leaves(scope):
+        paths = {path.name: path for path in candidate_leaves(scope)}
+        if paths.keys() != {"worker", "sdk"}:
+            raise ValueError("selected source leaf layout changed")
+        result = {}
+        for name, path in paths.items():
+            info = path.stat()
+            result[name] = [info.st_dev, info.st_ino]
+        return result
+
     @staticmethod
     def _present(plan, receipt, candidate, port, binding):
         envd, relay = (_process(binding[key]) for key in ("envd", "relay"))
-        pids = _pids(candidate.scope)
+        pids = candidate_members(candidate.scope)
         if (not envd.current() or not relay.current() or not {envd.pid, relay.pid} <= pids
                 or envd.pid_namespace != candidate.init.pid_namespace):
             return False
+        if "source_leaves" in binding:
+            if (binding["source_leaves"] != BranchListeners._source_leaves(candidate.scope)
+                    or _pids(candidate.scope / "sdk") != {envd.pid}
+                    or _pids(candidate.scope / "worker") != {_process(receipt["process"]).pid}):
+                return False
         process = Path("/proc") / str(envd.pid)
         image = (process / "exe").stat()
         if plan.scope == WHOLE_ROOT_SCOPE:
@@ -329,7 +376,7 @@ class BranchListeners:
         if not self._present(plan, row["prepared"], candidate, port, binding):
             raise OSError("original branch listener cannot be verified")
         if drained and (not _idle_port(envd.pid, port) or not _idle_port(relay.pid, port)
-                 or [asdict(Process.read(pid)) for pid in sorted(_pids(candidate.scope))] != binding["members"]):
+                 or [asdict(Process.read(pid)) for pid in sorted(candidate_members(candidate.scope))] != binding["members"]):
             raise OSError("original branch ingress has not drained")
         mount_owner = worker if plan.scope == WHOLE_ROOT_SCOPE else keeper
         with Path(f"/proc/{mount_owner.pid}/mountinfo").open() as info:
@@ -417,10 +464,11 @@ class BranchListeners:
 
 
 class HistoricalForkGuest:
-    def __init__(self, owner, listeners, *, wait_for_tools=None):
+    def __init__(self, owner, listeners, *, wait_for_tools=None, registry=None):
         self.owner = owner
         self.listeners = listeners
         self.wait_for_tools = wait_for_tools
+        self.registry = registry
         self.directory = owner.state / "fork"
         self.prepare_failures = owner.state / "fork-prepare-failures"
         private_directory(self.directory)
@@ -632,6 +680,12 @@ class HistoricalForkGuest:
         self._store(path, row)
         try:
             row["binding"] = self.listeners.launch(plan, row["prepared"], port, token)
+            if self.registry is not None and plan.scope == WHOLE_ROOT_SCOPE:
+                candidate = self.owner.backend.candidate_lookup(plan)
+                if candidate is None:
+                    raise ValueError("initial branch has no protected candidate")
+                self.registry.prepare_selected(plan, candidate, row["prepared"], row["binding"], port,
+                                               historical=True)
         except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
             row["phase"] = "failed"
             row["fault"] = {"stage": "listener-activation", "class": type(error).__name__,

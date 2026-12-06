@@ -324,6 +324,18 @@ pub trait HostPort: Send + Sync + 'static {
         Err(PortError::Busy)
     }
     /// # Errors
+    /// Observe only the exact published in-place Restore listener.
+    /// # Errors
+    /// A provider without route-bound observation leaves the result pending.
+    fn observe_checkpoint_create(
+        &self,
+        _original: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _selected: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        _deadline: Duration,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
+        Err(PortError::Busy)
+    }
+    /// # Errors
     /// One bounded recording call only. Default/unknown never acknowledges work.
     fn record_lifecycle(
         &self,
@@ -429,6 +441,11 @@ pub trait AuthorityPort: Send + 'static {
     /// # Errors
     /// Must confirm an authority view within this call; cached-only reads fail.
     fn snapshot(&mut self) -> Result<CenterState, AuthorityError>;
+    /// # Errors
+    /// Must read lifecycle state and optional Restore routing from one confirmed envelope.
+    fn renewal_observation_snapshot(
+        &mut self,
+    ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError>;
     /// # Errors
     /// Public visibility, lifecycle facts and immutable query bindings MUST
     /// share one freshly confirmed envelope. No second template read/fallback.

@@ -4,7 +4,7 @@ use sandproof_protocol::{
     ResourceId,
     checkpoint::restore::{RestoreDispatch, RestorePreparationReceipt, RestorePreparationStatus},
     internal::NodeIdentity,
-    lifecycle::{AuthenticatedCenterContext, ContentDigest},
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, TerminalLifecycleObservation},
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write as _, num::NonZeroU16};
@@ -38,12 +38,21 @@ impl RestoreActivationCall {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum RestorePreparationAction {
     Prepare,
     Observe,
     Read,
+    ObserveEndedBeforePrepare,
+    FinishFencedAfterTerminal {
+        terminal: Box<TerminalLifecycleObservation>,
+    },
+    FinishDispatchedAfterTerminal {
+        terminal: Box<TerminalLifecycleObservation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_prepared: Option<ContentDigest>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -68,7 +77,21 @@ impl RestorePreparationCall {
     }
 
     pub(crate) fn matches_node(&self, node: &NodeIdentity) -> bool {
-        self.dispatch.valid() && self.dispatch.carrier.node == *node
+        self.dispatch.valid()
+            && self.dispatch.carrier.node == *node
+            && match &self.action {
+                RestorePreparationAction::FinishFencedAfterTerminal { terminal } => {
+                    self.dispatch.matches_terminal(terminal)
+                }
+                RestorePreparationAction::FinishDispatchedAfterTerminal {
+                    terminal,
+                    expected_prepared,
+                } => {
+                    self.dispatch.matches_terminal(terminal)
+                        && expected_prepared.is_none_or(present)
+                }
+                _ => true,
+            }
     }
 
     pub(crate) fn valid_for(&self, context: &AuthenticatedCenterContext) -> bool {
@@ -80,8 +103,48 @@ impl RestorePreparationCall {
         reply.dispatch == self.dispatch
             && match reply.status {
                 RestorePreparationStatus::Prepared { prepared }
+                | RestorePreparationStatus::AdmissionRefused { evidence: prepared }
                 | RestorePreparationStatus::CleaningUp { evidence: prepared } => {
-                    *prepared.as_bytes() != [0; 32]
+                    matches!(
+                        self.action,
+                        RestorePreparationAction::Prepare
+                            | RestorePreparationAction::Observe
+                            | RestorePreparationAction::Read
+                    ) && *prepared.as_bytes() != [0; 32]
+                }
+                RestorePreparationStatus::EndedBeforePrepare { ref terminal } => {
+                    self.action == RestorePreparationAction::ObserveEndedBeforePrepare
+                        && self.dispatch.matches_terminal(terminal)
+                }
+                RestorePreparationStatus::EndedFencedBeforePrepare {
+                    ref terminal,
+                    reader,
+                    evidence,
+                } => {
+                    matches!(
+                        &self.action,
+                        RestorePreparationAction::FinishFencedAfterTerminal { terminal: expected }
+                            if terminal == expected && self.dispatch.matches_terminal(terminal)
+                    ) && present(reader)
+                        && present(evidence)
+                }
+                RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                    ref terminal,
+                    prepared,
+                    reader,
+                    evidence,
+                } => {
+                    matches!(
+                        &self.action,
+                        RestorePreparationAction::FinishDispatchedAfterTerminal {
+                            terminal: expected,
+                            expected_prepared,
+                        } if terminal == expected
+                            && self.dispatch.matches_terminal(terminal)
+                            && expected_prepared.is_none_or(|digest| Some(digest) == prepared)
+                    ) && prepared.is_none_or(present)
+                        && present(reader)
+                        && present(evidence)
                 }
             }
     }
@@ -131,6 +194,8 @@ pub enum RestorePhaseStatus {
         port: NonZeroU16,
         listener: ContentDigest,
         evidence: ContentDigest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reader: Option<sandproof_controller_service::CheckpointMaterialReaderReleased>,
     },
 }
 
@@ -180,7 +245,6 @@ impl RestorePhaseCall {
     /// The protected response must acknowledge this exact operation and cut.
     #[must_use]
     pub fn accepts(&self, reply: &RestorePhaseReceipt) -> bool {
-        use sandproof_protocol::checkpoint::Action;
         if reply.dispatch != self.dispatch {
             return false;
         }
@@ -193,17 +257,10 @@ impl RestorePhaseCall {
                     reader,
                 },
             ) => {
-                let Action::Restore { checkpoint, .. } = &self.dispatch.request.action else {
-                    return false;
-                };
                 refusal == original
                     && present(*refusal)
                     && present(*listener)
-                    && reader.operation == self.dispatch.operation
-                    && reader.node == self.dispatch.carrier.node
-                    && reader.checkpoint.as_str() == checkpoint.as_str()
-                    && reader.manifest == self.dispatch.manifest
-                    && reader.adoption == self.dispatch.adoption
+                    && self.matches_reader_release(reader)
             }
             (
                 RestorePhaseAction::RetireSource {
@@ -217,10 +274,35 @@ impl RestorePhaseCall {
                     port: actual,
                     listener: active,
                     evidence,
+                    reader,
                 },
-            ) => prepared == observed && port == actual && listener == active && present(*evidence),
+            ) => {
+                prepared == observed
+                    && port == actual
+                    && listener == active
+                    && present(*evidence)
+                    && reader
+                        .as_ref()
+                        .is_none_or(|reader| self.matches_reader_release(reader))
+            }
             _ => false,
         }
+    }
+
+    fn matches_reader_release(
+        &self,
+        reader: &sandproof_controller_service::CheckpointMaterialReaderReleased,
+    ) -> bool {
+        let sandproof_protocol::checkpoint::Action::Restore { checkpoint, .. } =
+            &self.dispatch.request.action
+        else {
+            return false;
+        };
+        reader.operation == self.dispatch.operation
+            && reader.node == self.dispatch.carrier.node
+            && reader.checkpoint.as_str() == checkpoint.as_str()
+            && reader.manifest == self.dispatch.manifest
+            && reader.adoption == self.dispatch.adoption
     }
 }
 

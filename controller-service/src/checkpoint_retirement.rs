@@ -4,7 +4,7 @@
 use sandproof_protocol::{
     ResourceId,
     internal::NodeIdentity,
-    lifecycle::{ContentDigest, OperationKey},
+    lifecycle::{ContentDigest, OperationKey, TerminalLifecycleObservation},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -70,4 +70,22 @@ impl CheckpointMaterialReaderReleased {
             Sha256::digest(serde_json::to_vec(self)?).into(),
         ))
     }
+}
+
+/// A physical retirement and exact host reader closure for the original key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FencedRestoreTerminalReceipt {
+    pub terminal: TerminalLifecycleObservation,
+    pub reader: CheckpointMaterialReaderReleased,
+    pub evidence: ContentDigest,
+}
+
+/// Terminal proof for a Prepare that acquired dispatch permission before the
+/// original native carrier retired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchedRestoreTerminalReceipt {
+    pub settlement: FencedRestoreTerminalReceipt,
+    /// The exact durable Prepare result, or None if its reply remains unknown.
+    pub prepared: Option<ContentDigest>,
 }

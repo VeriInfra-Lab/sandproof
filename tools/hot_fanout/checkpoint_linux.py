@@ -129,6 +129,23 @@ def _pids(scope):
     return {int(pid) for pid in (scope / "cgroup.procs").read_text().splitlines()}
 
 
+def candidate_leaves(scope):
+    leaves = tuple(path for path in scope.iterdir() if path.is_dir() or path.is_symlink())
+    if any(path.name not in {"worker", "sdk"}
+           or path.resolve(strict=True) != path
+           or path.stat().st_uid != os.geteuid()
+           or path.stat().st_mode & 0o022
+           or (path / "cgroup.type").read_text().strip() != "domain"
+           or any(child.is_dir() or child.is_symlink() for child in path.iterdir())
+           for path in leaves):
+        raise ValueError("unexpected protected candidate cgroup")
+    return leaves
+
+
+def candidate_members(scope):
+    return _pids(scope).union(*(_pids(path) for path in candidate_leaves(scope)))
+
+
 def _state(pid):
     with (Path("/proc") / str(pid) / "status").open() as source:
         for line in source:
@@ -806,6 +823,10 @@ class LinuxCheckpoint:
                 "scope": {"device": scope.st_dev, "inode": scope.st_ino},
                 "material_sha256": plan.material_sha256,
                 "material_occupancy": [asdict(volume) for volume in occupancy]}
+
+    def discarded(self, plan):
+        return (self.candidate_absent is not None and self.candidate_absent(plan)
+                and self.material_mounts.absent(plan) and self.materials.import_absent(plan))
 
     def discard(self, plan):
         # The template must kill the exact reserved cgroup, verify emptiness

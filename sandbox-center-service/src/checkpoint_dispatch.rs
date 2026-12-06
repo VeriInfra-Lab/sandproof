@@ -118,6 +118,7 @@ pub(crate) fn save_dispatch(
         })
         .ok_or(PortError::NotFound)?;
     let dispatch = SaveDispatch {
+        source_route: plan.source_route.clone(),
         parent: LifecycleAccessIdentity {
             protocol_version: PROTOCOL_VERSION,
             center: parent.center.clone(),

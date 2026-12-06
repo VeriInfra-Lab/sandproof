@@ -178,6 +178,77 @@ async fn actual_https_resume_forwards_original_pending_through_facade_and_wrappe
 }
 
 #[tokio::test]
+async fn actual_https_selected_create_observation_never_falls_back_to_original_listener() {
+    use sandproof_protocol::checkpoint::{
+        TargetExecution, TargetId, restore::RestoreRouteIdentity,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let state = Arc::new(Mutex::new(local::state()));
+    let app = local::application(
+        &path,
+        state,
+        Arc::new(local::TestClock(AtomicI64::new(10))),
+        true,
+    );
+    let facade = facade(app);
+    let inbox = facade.lifecycle();
+    let (server, listener, client, foreign) = validation::validation_transport(facade).await;
+    let (stop, shutdown) = oneshot::channel();
+    let run = server.clone();
+    let task = tokio::spawn(async move { run.serve(listener, shutdown).await });
+
+    let create = local::request();
+    client.record_lifecycle(&create).await.unwrap();
+    inbox
+        .advance(create.clone(), Some(local::template()), local::compute())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .observe_lifecycle_create(&create)
+            .await
+            .unwrap()
+            .readiness,
+        CurrentCreateReadiness::Observed { .. }
+    ));
+    let original = create.request.binding.clone();
+    let mut operation = original.key;
+    operation.sequence = (operation.sequence.get() + 1).try_into().unwrap();
+    let selected = RestoreRouteIdentity {
+        operation,
+        execution: TargetExecution {
+            incarnation: 101.try_into().unwrap(),
+            generation: 2.try_into().unwrap(),
+            target: TargetId::Original {
+                session: original.session.clone(),
+            },
+            session: original.session,
+        },
+        port: 31000.try_into().unwrap(),
+        listener: sandproof_protocol::lifecycle::ContentDigest::from_sha256([12; 32]),
+    };
+    assert_eq!(
+        client
+            .observe_checkpoint_create(&create, &selected)
+            .await
+            .unwrap()
+            .readiness,
+        CurrentCreateReadiness::Pending
+    );
+    assert!(
+        foreign
+            .observe_checkpoint_create(&create, &selected)
+            .await
+            .is_err()
+    );
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn actual_https_records_original_journal_and_replays_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

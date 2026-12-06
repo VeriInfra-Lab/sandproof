@@ -2,6 +2,100 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
+## 原载体仍存活时接续已围栏的 Restore（#1183）
+
+中心保留原 Redis Claim 与 Observe 的授权顺序。宿主在原 VMM gate 内核对同键闭合围栏、
+原材料 reader、开放历史与未认领准备，再调用原数据排空检查。新增来宾动作在原请求锁内将
+首次冻结意图落盘后才发信号，存在同键意图时只观察。旧媒体的源探针响应保持原格式，
+其认领后的续办只读，首次 Prepare 仍受原 SQLite dispatch 许可约束。
+
+本片新增 `checkpoint_restore_control.rs` 至 `restore_fence.rs` 的续办调用，以及宿主经
+原受保护 770 调用来宾冻结的传输闭包。原 `DataLease::routes_dropped/drained` 读体、
+Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
+`original_source_using` 的实现和冻结清单均未修改。旧 B1、B3、A6 与 V3 收据继续绑定
+各自已登记来源。新增组合仍缺原 reader／围栏双绑定、物理排空、冻结意图崩溃及
+迟到 Prepare 的形式对应；本片未新增 Lean、未刷新历史摘要。当前仓库级原生封口
+仍须按实际跟踪输入检查，单项工程回执不充当新的 Stage1 封口。
+
+宿主与来宾可为独立验收显式启用同一冻结阶段诊断。宿主沿原 VMM gate 读取同计划的
+有界诊断，输出固定阶段、结果及操作摘要；来宾默认不保留诊断，旧的控制回复格式保持。
+新增选择性读回及来宾记录未纳入既有传输证明，原 DataDrain/Tunnel 生成根和冻结摘要
+保持原登记。受控的来宾盘及 Host 输出分别按实际候选验收。
+
+冻结诊断的后继在同一原操作记录内存响应 pin、宿主排空、来宾源探测、
+请求帧完整写出、Freeze 返回及诊断读回分类。日志使用有界队列，错误和重复照原结果处理，
+不会补造 guest 回执。原 DataDrain 查询体、核心决定和登记的 Lean 生成根保持原内容。
+本次修改了应用排空调用点和 770 帧传输外层，工程回归分别覆盖返回分支和明确的帧发送边界。
+旧证明仍绑定原冻结版本，本次没有新增传输或诊断控制流的形式对应。
+
+## 已派发 Prepare 后原载体结束的 Restore（#1183）
+
+原宿主退役事务将已派发 Prepare 的持久证据与原 native carrier、Destroy、围栏和 B
+读者绑定。中心经原注册节点的 mTLS 路由读回结算回执，复核已独立确认的终态、原计划
+和完整读者摘要。已领取但未选择的原键持久结算为 `TargetEnded` 并解除读者；已由
+Destroy 公布 `TargetEnded` 且中心曾持久记录 Prepared 的原键只结清原读者，保留结果
+和保留期。未知、身份不符或缺少原退役记录时继续占责。该结算限原 native carrier 的
+受支持情形，摄入旧宿主仍用原未 Prepare、未派发回执路径。
+
+本片改变 `controller/lifecycle_inbox/window.rs` 与 `controller/checkpoint_material.rs`，
+触及 V3 收件、native-retirement、transaction-source 及有界 Writer 的历史文件级输入。
+原历史冻结及结果继续绑定各自原候选；原 DataDrain、Tunnel 抽取根和生成体未改。
+新的已派发退役见证、受保护回执及 Redis 结算组合尚无形式对应；本片未刷新冻结摘要，
+也未建立新的 Stage1 原生封口。
+
+## 已关围栏且未 Prepare 的 Restore 宿主收尾（#1183）
+
+原 native Retire 事务在删除详细发布见证前钉住同一 original Restore fence/reader、
+原 Destroy、宿主本地 owner、sandbox、VM 和 generation。宿主只对原已确认终态生命周期，
+且无 Prepare 或派发资格的同一个围栏和 reader 原子提交结算，保留原关闭语义。
+旧原件已丢失时继续占责。本批新增关联见证、回执及受保护入口尚无形式对应；
+涉及既有 V3/SQLite 文件冻结，旧证明和反例继续绑定原范围，未刷新历史登记。
+中心的受保护结清动作携带原 Destroy，在 Redis 同键仍未选择时校验宿主已关闭的原 reader
+摘要，并以同一提交记录终态和结清责任。旧只读观察保留其原边界；传输、SQLite 与 Redis
+组合尚无形式对应，定向和产品实测按各自原始回执签收。
+
+## 原载体结束时尚未 Prepare 的 Restore（#1183）
+
+本批保留原生命周期 Destroy 的确认与窗口退休证据。宿主在原协调器锁及同一 SQLite
+读事务内核对原操作、完整节点身份、开放的 checkpoint 历史和 Prepare 相关行的缺席。
+中心仅在原 Redis 领取、准确载体和先前已确认的 Destroy 均匹配时，接受受保护的终态
+回执并释放该 Restore 的执行额度与逻辑 B 读者。旧宿主结果不明、终态证据老化、
+历史已截断或已有准备时，保持原责任。B 的公开 Save、存储额度和到期时间沿用原登记。
+
+现有证明登记继续绑定原来源。变更触及 V3 transaction-source 中的
+`controller/checkpoint_material.rs`，以及历史 lifecycle 和 bounded-writer 的文件级
+冻结输入。原 lifecycle 确认/退休函数保持原顺序。新增只读回执、同一宿主锁上的
+迟到 Start 顺序和 Redis 结算组合尚无形式对应，使用定向 SQLite、mTLS 和 Redis 回归；
+历史摘要未刷新，完整证明与产品 KVM 不计入本批。
+
+## 派生分支重复原地 Restore（#1183）
+
+验收结果绑定实际候选及组件输入。第一代分支仍使用初始监听器。后继操作在中心原计划
+冻结先前选中的路由和退役证据，在宿主同一原载体上核对持久安装与旧源退出。宿主 SQLite
+保持永久拒绝旧代，并独立约束每个原 VMM 同时最多一个仍在切换的 Restore。已选中路由
+使用独立撤销和排空持有者，父载体清退仍等待所有请求。来宾注册、独立 cgroup、旧流
+排空与再次冻结/继续/退役尚无形式实现对应。
+
+原 `DataLease::routes_dropped/drained` 与双向中继生成根沿用各自原登记输入。新增
+`RestoredDataPins` 和后继围栏可能拒绝仍有原在途持有者、撤销接收端或真实 relay 的
+旧代。该组合判断、SQLite 事务与来宾接线需要新证据。共享 `coordinator.rs` 变化命中
+既有文件冻结输入，包括有界 Writer、SQLite Statements 和相关 V3 收件及 OS 边界盘点。
+原登记版通过记录仍限定于各自精确输入。此批未刷新冻结摘要、未完成新候选原生封口和
+Lean 准入。工程组件与实机结果必须按其实际源码、镜像、绑定和清理回执另行签收。
+
+## 原会话 Restore 后的 SDK 续期（#1183）
+
+续期仍用原生命周期收件、期限和确认事务。原入口有持久围栏时，宿主只能用同一原载体上已安装的替代监听器做带凭据的文件探测。已发布的原 Restore 键、目标代、端口和监听证据通过认证观察请求及回执绑定，宿主复核原 VMM 身份和持久行后才返回原执行观察。已发布退役可以跟随同一物理载体上的新续期查找管理入口，实际操作仍核对原 Restore 围栏、材料读者和监听器绑定。冷 Fork 及无围栏的首次 Create 保留原路径。
+
+本批触及生命周期只读观察、宿主边界与 SQLite 宽冻结输入。既有证明沿用各自登记版本。已选监听器探活、续期与已发布旧源退役的组合目前由定向组件和同候选实机验收承接。
+
+中心 `5077de04` 将普通 Create 的内部读回与 SDK 投影分开。启用检查点时，Renew 在同一
+确认 envelope 中取生命周期和 Restore 路由事实，在宿主探活返回后复核当前原键、围栏与监听
+身份。本改动触及 Stage1 协议记录冻结的 `contracts.rs` 和 `lifecycle_dispatch.rs`，
+并改变此前已与部分历史冻结件失配的 `business/authority.rs` 和 `public_snapshot.rs`。
+原冻结件及证明继续用于其登记来源。此中心读回顺序及换代拒绝目前以定向工程回归验收，
+尚无该候选上的 Stage1 原生封口和形式对应。
+
 ## 训练检查点首次激活
 
 宿主从原已接受 Create 的绑定读取启动期限。受保护首次启动只在该期限内重试只读 donor 探测，

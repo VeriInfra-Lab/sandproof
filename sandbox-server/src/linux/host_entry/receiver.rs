@@ -1,6 +1,7 @@
 //! Mandatory production ports share one original facade and trusted cache.
 mod checkpoint_preparation;
 mod checkpoint_restore;
+pub(super) use checkpoint_restore::start_restore_freeze_evidence;
 #[cfg(feature = "fork-acceptance-fault")]
 mod historical_fork_acceptance;
 
@@ -18,6 +19,7 @@ use sandproof_host_service::HostFacade;
 use sandproof_internal::{
     CacheReceiver, DataReceiver, LifecycleReceiver, ReceiveError, ValidationReceiver,
     cache::{CacheAvailability, CacheRequest},
+    lifecycle::CheckpointCreateObservationRequest,
     status::{HostStatus, StatusReceiver, StatusRequest},
     template::{ValidationEvidence, ValidationRequest},
 };
@@ -237,8 +239,7 @@ impl LifecycleReceiver for RegisteredHost {
         Option<sandproof_protocol::checkpoint::restore::RestoreActivationReceipt>,
         ReceiveError,
     > {
-        self.receive_checkpoint_restore_activation(call, context)
-            .await
+        Box::pin(self.receive_checkpoint_restore_activation(call, context)).await
     }
 
     async fn checkpoint_restore_phase(
@@ -247,7 +248,7 @@ impl LifecycleReceiver for RegisteredHost {
         context: AuthenticatedCenterContext,
     ) -> Result<Option<sandproof_internal::checkpoint_restore::RestorePhaseReceipt>, ReceiveError>
     {
-        self.receive_checkpoint_restore_phase(call, context).await
+        Box::pin(self.receive_checkpoint_restore_phase(call, context)).await
     }
 
     async fn checkpoint_retirement(
@@ -472,6 +473,15 @@ impl LifecycleReceiver for RegisteredHost {
         context: AuthenticatedCenterContext,
     ) -> Result<CreateObservation, ReceiveError> {
         self.facade.observe_create(intent, context).await
+    }
+    async fn observe_checkpoint_create(
+        &self,
+        request: CheckpointCreateObservationRequest,
+        context: AuthenticatedCenterContext,
+    ) -> Result<CreateObservation, ReceiveError> {
+        self.facade
+            .observe_checkpoint_create(request, context)
+            .await
     }
 }
 impl DataReceiver for RegisteredHost {

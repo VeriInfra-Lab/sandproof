@@ -8,7 +8,7 @@ import re
 from _hot_fanout_config import (
     WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION, WHOLE_ROOT_B_ONLY_V7_REVISION,
     WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_GATE_C_REVISIONS, WHOLE_ROOT_GATE_C_V3_REVISION,
-    WHOLE_ROOT_NORMAL_FORK4_REVISION,
+    WHOLE_ROOT_FREEZE_EVIDENCE_REVISION, WHOLE_ROOT_NORMAL_FORK4_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_REVISIONS,
     WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
@@ -81,6 +81,11 @@ WHOLE_ROOT_CAPTURE_DIAG_V6_RECEIPT = '5c7d38c40ab6e13b22f24b7c6bdf3765a5043eb968
 WHOLE_ROOT_CAPTURE_DIAG_V6_TOOLS = 'c415cee17e45285feeaa00abdda24e927010f0c3b1f7e968ed2bc9b9b0ff7d7b'
 
 SEALED = {
+    WHOLE_ROOT_FREEZE_EVIDENCE_REVISION: (
+        None, '748716b9184cd4ccef7a4a2180aacedfd8bcc3e3104ad1c2978d47650a9b4652',
+        '6b574b01733fcb70da671b4bb87841ed9ccba72a72cdb029a473dca5645dac4e',
+        'Gate B original Restore freeze evidence',
+    ),
     WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION: (
         Path('/var/lib/sandproof-retention/ning/payloads/e6dd00faa2644190bf2392f878a12040/product'),
         'fb964017890bde2d85d04f3713fca6524f35abd4bdd1d07132259ac8018a9a70',
@@ -136,10 +141,10 @@ def verify_sealed(receipt, manifest, projected_root, sealed_source):
     source, receipt_digest, tools_digest, label = SEALED[revision]
     if source is None:
         if sealed_source is None:
-            raise ValueError('ordinary four-branch donor needs its protected source path')
+            raise ValueError(f'{label} donor needs its protected source path')
         source = Path(sealed_source)
         if not source.is_absolute() or source.resolve(strict=True) != source or source.name != 'product':
-            raise ValueError('invalid protected ordinary four-branch source path')
+            raise ValueError(f'invalid protected {label} source path')
     elif sealed_source is not None and Path(sealed_source) != source:
         raise ValueError('sealed donor source path changed')
     root = source
