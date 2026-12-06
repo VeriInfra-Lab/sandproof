@@ -121,6 +121,33 @@ fn hex(digest: &ContentDigest) -> String {
     encoded
 }
 
+impl MemberIdentity {
+    fn exchange(
+        self,
+        token: Option<&str>,
+        observe_only: bool,
+        exchange: impl FnOnce(&[u8]) -> NodeResult<Vec<u8>>,
+    ) -> NodeResult<MemberReply> {
+        let operation = if observe_only {
+            "checkpoint_observe_restored_whole_vm_branch"
+        } else {
+            "checkpoint_restore_whole_vm_branch"
+        };
+        let mut request = serde_json::json!({
+            "operation": operation, "version": 1, "restore": &self,
+        });
+        if let Some(token) = token.filter(|_| !observe_only) {
+            request["token"] = token.into();
+        }
+        let reply: MemberReply =
+            serde_json::from_slice(&exchange(&serde_json::to_vec(&request)?)?)?;
+        if reply.version != 1 || reply.status != "installed" || reply.restore != self {
+            return Err("restore branch reply does not match the authorized member".into());
+        }
+        Ok(reply)
+    }
+}
+
 impl ListenerBinding {
     pub(super) fn reconfirm_branch(
         &self,
@@ -211,22 +238,7 @@ impl ListenerBinding {
                     ))
                 }),
             };
-            let operation = if observe_only {
-                "checkpoint_observe_restored_whole_vm_branch"
-            } else {
-                "checkpoint_restore_whole_vm_branch"
-            };
-            let mut request = serde_json::json!({
-                "operation": operation, "version": 1, "restore": &restore,
-            });
-            if let Some(token) = target.token.filter(|_| !observe_only) {
-                request["token"] = token.into();
-            }
-            let reply: MemberReply =
-                serde_json::from_slice(&exchange(&serde_json::to_vec(&request)?)?)?;
-            if reply.version != 1 || reply.status != "installed" || reply.restore != restore {
-                return Err("restore branch reply does not match the authorized member".into());
-            }
+            let reply = restore.exchange(target.token, observe_only, &mut exchange)?;
             let digest =
                 ContentDigest::from_sha256(Sha256::digest(serde_json::to_vec(&reply)?).into());
             match reply.proof {
