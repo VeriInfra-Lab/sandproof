@@ -156,19 +156,39 @@ async fn cold_fork_http_preserves_owner_keys_across_health_and_expiry() {
         StatusCode::NOT_FOUND
     );
 
-    let expiry = saved_b.checkpoint_expires_at_ms;
+    assert_expiry_and_original_key(
+        &router,
+        &authority,
+        &clock,
+        &request,
+        saved_b.checkpoint_expires_at_ms,
+        &accepted,
+        &pending,
+    )
+    .await;
+}
+
+async fn assert_expiry_and_original_key(
+    router: &Router,
+    authority: &SharedBusinessAuthority,
+    clock: &ManualClock,
+    request: &Request,
+    expiry: u64,
+    accepted: &Acceptance,
+    pending: &OperationView,
+) {
     clock.set(expiry - 1);
     assert_eq!(
-        get_status(&router, CHECKPOINT, OWNER_KEY).await,
+        get_status(router, CHECKPOINT, OWNER_KEY).await,
         StatusCode::OK
     );
     assert_eq!(
-        get_status(&router, SAVE_RESULT, OWNER_KEY).await,
+        get_status(router, SAVE_RESULT, OWNER_KEY).await,
         StatusCode::NOT_FOUND
     );
     clock.set(expiry);
     assert_eq!(
-        get_status(&router, CHECKPOINT, OWNER_KEY).await,
+        get_status(router, CHECKPOINT, OWNER_KEY).await,
         StatusCode::NOT_FOUND
     );
     let fresh = Request {
@@ -181,24 +201,21 @@ async fn cold_fork_http_preserves_owner_keys_across_health_and_expiry() {
     };
     *count = 1.try_into().unwrap();
     let before = serde_json::to_vec(&authority.snapshot().unwrap()).unwrap();
+    assert_eq!(submit(router, &fresh).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(
-        submit(&router, &fresh).await.status(),
+        get_status(router, FRESH_RESULT, OWNER_KEY).await,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        get_status(&router, FRESH_RESULT, OWNER_KEY).await,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        submit(&router, &changed).await.status(),
+        submit(router, &changed).await.status(),
         StatusCode::CONFLICT
     );
-    let replay = submit(&router, &request).await;
+    let replay = submit(router, request).await;
     assert_eq!(replay.status(), StatusCode::ACCEPTED);
-    assert_eq!(read_public::<Acceptance>(replay).await, accepted);
-    let still_pending = send_public(&router, "GET", FORK_RESULT, OWNER_KEY, None).await;
+    assert_eq!(read_public::<Acceptance>(replay).await, *accepted);
+    let still_pending = send_public(router, "GET", FORK_RESULT, OWNER_KEY, None).await;
     assert_eq!(still_pending.status(), StatusCode::OK);
-    assert_eq!(read_public::<OperationView>(still_pending).await, pending);
+    assert_eq!(read_public::<OperationView>(still_pending).await, *pending);
     assert_eq!(
         serde_json::to_vec(&authority.snapshot().unwrap()).unwrap(),
         before
