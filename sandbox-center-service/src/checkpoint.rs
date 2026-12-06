@@ -519,10 +519,11 @@ impl Record {
                 && match &self.progress {
                     Progress::CleaningUp { evidence } => *evidence == confirmed,
                     Progress::Finished {
-                        disposition: HostDisposition::Cleaned {
-                            reason: Failure::CheckpointUnavailable,
-                            ..
-                        },
+                        disposition:
+                            HostDisposition::Cleaned {
+                                reason: Failure::CheckpointUnavailable,
+                                ..
+                            },
                         ..
                     } => true,
                     _ => false,

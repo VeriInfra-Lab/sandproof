@@ -413,7 +413,9 @@ impl SharedBusinessAuthority {
                         if !matches!(record.work().position, WorkPosition::Claimed) {
                             return Err(DecisionError::Conflict.into());
                         }
-                        batch.begin_historical_material_cleanup().map_err(map_error)?;
+                        batch
+                            .begin_historical_material_cleanup()
+                            .map_err(map_error)?;
                     }
                     HistoricalForkObservation::Cleaned(_) => {
                         batch.confirm_cleanup(&identity).map_err(map_error)?;
@@ -617,21 +619,23 @@ fn historical_disposition(
         HistoricalForkObservation::MaterialCorrupt { evidence } => HostDisposition::CleaningUp {
             evidence: *evidence,
         },
-        HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => match corruption {
-            Some(corruption) => HostDisposition::Cleaned {
-                reason: Failure::CheckpointUnavailable,
-                evidence: corruption_cleanup(
-                    plan,
-                    corruption,
-                    evidence.digest(),
-                    discard_reader.ok_or(PortError::Conflict)?,
-                )?,
-            },
-            None => HostDisposition::Cleaned {
-                reason: Failure::ForkFailed,
-                evidence: evidence.digest(),
-            },
-        },
+        HistoricalForkObservation::Cleaned(evidence) if evidence.matches(plan) => {
+            match corruption {
+                Some(corruption) => HostDisposition::Cleaned {
+                    reason: Failure::CheckpointUnavailable,
+                    evidence: corruption_cleanup(
+                        plan,
+                        corruption,
+                        evidence.digest(),
+                        discard_reader.ok_or(PortError::Conflict)?,
+                    )?,
+                },
+                None => HostDisposition::Cleaned {
+                    reason: Failure::ForkFailed,
+                    evidence: evidence.digest(),
+                },
+            }
+        }
         HistoricalForkObservation::Cleaned(_) => return Err(PortError::Conflict),
     })
 }
@@ -658,6 +662,7 @@ fn corruption_cleanup(
         return Err(PortError::Conflict);
     }
     let reader = reader.digest().map_err(|_| PortError::Invalid)?;
-    let bytes = serde_json::to_vec(&(corruption, discard, reader)).map_err(|_| PortError::Invalid)?;
+    let bytes =
+        serde_json::to_vec(&(corruption, discard, reader)).map_err(|_| PortError::Invalid)?;
     Ok(historical_guest_reply_digest(&bytes))
 }

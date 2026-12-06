@@ -243,7 +243,10 @@ async fn confirmed_material_corruption_waits_for_original_reader_before_failure(
     let result = send_public(&router, "GET", path, OWNER_KEY, None).await;
     assert_eq!(result.status(), StatusCode::OK);
     let result: serde_json::Value = read_public(result).await;
-    assert_eq!(result["operation"], serde_json::to_value(operation).unwrap());
+    assert_eq!(
+        result["operation"],
+        serde_json::to_value(operation).unwrap()
+    );
     assert_eq!(
         result["outcome"],
         serde_json::json!({"state": "failed", "reason": "checkpoint_unavailable"})

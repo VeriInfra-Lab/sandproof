@@ -189,7 +189,10 @@ impl HistoricalForkHost for RegisteredHosts {
             original_prepare: historical_guest_reply_digest(
                 &serde_json::to_vec(original).map_err(|_| PortError::Invalid)?,
             ),
-            selected: selected.iter().map(|candidate| candidate.prepared).collect(),
+            selected: selected
+                .iter()
+                .map(|candidate| candidate.prepared)
+                .collect(),
         };
         let result = self
             .runtime
