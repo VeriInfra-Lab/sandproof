@@ -44,6 +44,7 @@ class CapacityRefusal(unittest.TestCase):
                                          manifest_sha256="b" * 64))
         self.client = Mock(spec=PublicUnloadScenario)
         self.client.data_token = "original"
+        self.client.owner_key = "fixture-owner"
         self.client.current_acceptance = object()
         self.client.sdk.return_value = SimpleNamespace(_envd_access_token=self.client.data_token)
         self.client.check_view.return_value = dict(phase="running", current_version=3)
@@ -95,6 +96,8 @@ class CapacityRefusal(unittest.TestCase):
         replay.assert_called_once()
         preserved.assert_called_once_with(self.sdk, {}, None, self.c)
         self.client.sdk.assert_called_once_with()
+        self.client.read_json.assert_called_once_with(
+            "GET", refusal.PREFIX + "/checkpoints/b", key=self.client.owner_key)
         self.assertEqual(material.call_count, 2)
         self.assertEqual(self.store.host.call_count, 2)
         self.assertEqual(self.store.read_work.call_count, 2)
