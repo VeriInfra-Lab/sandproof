@@ -437,6 +437,45 @@ impl StoredExit {
             finished: row.get(2)?,
         })
     }
+
+    fn finish_reader(
+        &self,
+        tx: &WorldTransaction<'_>,
+        operation: &[u8],
+        terminal: &TerminalLifecycleObservation,
+        reader_finished: bool,
+        evidence: ContentDigest,
+        confirm_terminal: impl FnOnce() -> Result<bool, JournalError>,
+    ) -> Result<bool, JournalError> {
+        match &self.finished {
+            Some(done) if reader_finished && done.as_slice() == evidence.as_bytes() => {}
+            Some(_) => return Err(JournalError::ConflictingReceipt),
+            None if reader_finished => return Err(JournalError::CorruptStore),
+            None => {
+                let terminal_confirmed = if let Some(bytes) = &self.terminal {
+                    if &serde_json::to_vec(terminal)? != bytes {
+                        return Err(JournalError::Conflict);
+                    }
+                    true
+                } else {
+                    confirm_terminal()?
+                };
+                if !terminal_confirmed {
+                    return Ok(false);
+                }
+                if tx.execute(
+                    "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1 AND finished=0",
+                    [operation],
+                )? != 1 || tx.execute(
+                    "UPDATE host_checkpoint_restore_fenced_exit SET finished=?2 WHERE operation=?1 AND finished IS NULL",
+                    params![operation, evidence.as_bytes()],
+                )? != 1 {
+                    return Err(JournalError::CorruptStore);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub(in crate::controller) fn finish(
@@ -461,12 +500,7 @@ pub(in crate::controller) fn finish(
             StoredExit::from_row,
         )
         .optional()?;
-    let Some(StoredExit {
-        physical,
-        terminal: confirmed,
-        finished,
-    }) = stored_exit
-    else {
+    let Some(stored_exit) = stored_exit else {
         return Ok(None);
     };
     let snapshot = dispatched_at_retirement(tx, &operation)?;
@@ -481,8 +515,8 @@ pub(in crate::controller) fn finish(
         }
         _ => return Ok(None),
     };
-    let proof: Physical = serde_json::from_slice(&physical)?;
-    if serde_json::to_vec(&proof)? != physical
+    let proof: Physical = serde_json::from_slice(&stored_exit.physical)?;
+    if serde_json::to_vec(&proof)? != stored_exit.physical
         || proof.destroy != terminal.request
         || proof.template_revision != dispatch.template_revision
     {
@@ -526,32 +560,15 @@ pub(in crate::controller) fn finish(
         serde_json::to_vec(&("fenced-restore-terminal-v1", dispatch, terminal, &proof))?
     };
     let evidence = digest(&encoded);
-    match finished {
-        Some(done) if fence.finished && done == evidence.as_bytes() => {}
-        Some(_) => return Err(JournalError::ConflictingReceipt),
-        None if fence.finished => return Err(JournalError::CorruptStore),
-        None => {
-            let terminal_confirmed = if let Some(bytes) = confirmed {
-                if serde_json::to_vec(terminal)? != bytes {
-                    return Err(JournalError::Conflict);
-                }
-                true
-            } else {
-                confirm_terminal()?
-            };
-            if !terminal_confirmed {
-                return Ok(None);
-            }
-            if tx.execute(
-                "UPDATE host_checkpoint_material_reader SET finished=1 WHERE operation=?1 AND finished=0",
-                [&operation],
-            )? != 1 || tx.execute(
-                "UPDATE host_checkpoint_restore_fenced_exit SET finished=?2 WHERE operation=?1 AND finished IS NULL",
-                params![operation.as_slice(), evidence.as_bytes()],
-            )? != 1 {
-                return Err(JournalError::CorruptStore);
-            }
-        }
+    if !stored_exit.finish_reader(
+        tx,
+        &operation,
+        terminal,
+        fence.finished,
+        evidence,
+        confirm_terminal,
+    )? {
+        return Ok(None);
     }
     Ok(Some(DispatchedRestoreTerminalReceipt {
         settlement: FencedRestoreTerminalReceipt {
