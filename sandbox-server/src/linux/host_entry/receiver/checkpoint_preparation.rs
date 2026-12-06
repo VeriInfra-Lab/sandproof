@@ -128,7 +128,6 @@ impl RegisteredHost {
         binding: &sandproof_host_service::HistoricalPrepareBinding,
     ) -> Result<HistoricalPrepareResult, ReceiveError> {
         use sandproof_controller_service::application::branching::BranchControlAction;
-        use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
         let config = self
             .checkpoint_preparation
             .as_ref()
@@ -137,23 +136,7 @@ impl RegisteredHost {
         let guest_plans = binding
             .guest_plans(call)
             .map_err(|_| ReceiveError::Conflict)?;
-        let candidate_plans = guest_plans
-            .iter()
-            .map(|plan| {
-                let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
-                Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
-            })
-            .collect::<Result<_, ReceiveError>>()?;
-        let original = CheckpointPreparation {
-            domain: CheckpointPreparationDomain::Fork,
-            restore_branch: None,
-            reader: historical_fork_reader_work(&call.material)
-                .map_err(|_| ReceiveError::Conflict)?,
-            original_prepare: call.original_prepare,
-            runtime_id: binding.runtime.clone(),
-            runtime_generation: binding.runtime_generation,
-            candidate_plans,
-        };
+        let original = historical_preparation_plan(call, binding, &guest_plans)?;
         let action = match (&call.branches.action, call.selected.is_empty()) {
             (BranchControlAction::Start {}, true) => CheckpointPreparationAction::Prepare,
             (BranchControlAction::Observe {}, true) => CheckpointPreparationAction::Observe,
@@ -280,6 +263,31 @@ impl RegisteredHost {
             reader_profiles: readers,
         })
     }
+}
+
+fn historical_preparation_plan(
+    call: &HistoricalPrepareCall,
+    binding: &sandproof_host_service::HistoricalPrepareBinding,
+    guest_plans: &[Value],
+) -> Result<CheckpointPreparation, ReceiveError> {
+    use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+
+    let candidate_plans = guest_plans
+        .iter()
+        .map(|plan| {
+            let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
+            Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
+        })
+        .collect::<Result<_, ReceiveError>>()?;
+    Ok(CheckpointPreparation {
+        domain: CheckpointPreparationDomain::Fork,
+        restore_branch: None,
+        reader: historical_fork_reader_work(&call.material).map_err(|_| ReceiveError::Conflict)?,
+        original_prepare: call.original_prepare,
+        runtime_id: binding.runtime.clone(),
+        runtime_generation: binding.runtime_generation,
+        candidate_plans,
+    })
 }
 
 fn checkpoint_candidate_connector(
