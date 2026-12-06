@@ -543,6 +543,20 @@ impl Record {
         })
     }
 
+    fn valid_historical_execution_count(&self) -> bool {
+        self.historical_executions.is_none_or(|count| {
+            self.plan.historical.is_some()
+                && count <= self.plan.charges().1
+                && matches!(
+                    &self.progress,
+                    Progress::Finished {
+                        disposition: HostDisposition::ForkRouted { .. },
+                        ..
+                    }
+                )
+        })
+    }
+
     pub(crate) fn material_retirement(&self) -> Option<&MaterialRetirementStatus> {
         self.retirement.as_ref()
     }
@@ -1581,13 +1595,7 @@ impl CheckpointLedger {
                     && row.source_release.as_ref().is_none_or(|release| row.valid_source_release(release))
                     && row.valid_retirement()
                     && row.valid_restore_activation()
-                    && row.historical_executions.is_none_or(|count| {
-                        plan.historical.is_some()
-                            && count <= plan.charges().1
-                            && matches!(&row.progress, Progress::Finished {
-                                disposition: HostDisposition::ForkRouted { .. }, ..
-                            })
-                    })
+                    && row.valid_historical_execution_count()
                     && (!row.reader_held() || self.records[..index].iter().any(|parent| {
                         parent.plan.host == plan.host && parent.plan.operation.owner == plan.operation.owner
                             && parent.retirement.is_none()
