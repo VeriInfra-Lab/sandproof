@@ -16,6 +16,7 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, num::NonZeroU64, ops::ControlFlow};
 
 mod effects;
@@ -149,6 +150,20 @@ impl RestoreGuestPlan {
         Ok(())
     }
 
+    /// Address the exact guest plan's read-only freeze diagnostic.
+    ///
+    /// # Errors
+    /// The original registered plan must include a guest operation identity.
+    pub fn freeze_stage_request(&self) -> Result<(Vec<u8>, String), JournalError> {
+        let operation = self.wire["operation_id"]
+            .as_str()
+            .ok_or(JournalError::InvalidHostEvidence)?;
+        Ok((
+            self.request("checkpoint_observe_restore_freeze_stage")?,
+            format!("{:x}", Sha256::digest(operation.as_bytes())),
+        ))
+    }
+
     fn request(&self, operation: &str) -> Result<Vec<u8>, JournalError> {
         Ok(serde_json::to_vec(
             &json!({"operation": operation, "version": VERSION, "plan": self.wire}),
@@ -180,7 +195,6 @@ impl RestoreGuestPlan {
                 .prepared_fact(reply.receipt.ok_or(JournalError::InvalidHostEvidence)?)
                 .map(|value| ControlFlow::Continue(Some(value))),
             GuestStatus::Unavailable if reply.receipt.is_none() => {
-                use sha2::{Digest, Sha256};
                 let original = serde_json::to_vec(&("restore_prepare_unavailable", &self.wire))?;
                 Ok(ControlFlow::Break(ContentDigest::from_sha256(
                     Sha256::digest(original).into(),

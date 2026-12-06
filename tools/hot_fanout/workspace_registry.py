@@ -555,7 +555,7 @@ class WorkspaceRegistry:
         finally:
             stage.unlink(missing_ok=True)
 
-    def fence(self, plan, target, *, diagnose_capture=False):
+    def fence(self, plan, target, *, diagnose_capture=False, observe_stage=None):
         stage = "fence-sdk-registration"
         try:
             entry = self._entry(target)
@@ -568,6 +568,8 @@ class WorkspaceRegistry:
                 stage = "fence-sdk-write"
                 self._publish_fence(path, self._new_fence(plan, entry))
             # A crash after publication may have left the new name unsynced.
+            if observe_stage is not None:
+                stage = "fence-sdk-write"
             sync_directory(path.parent)
             stage = "fence-sdk-owner"
             if self._entry(target) != entry or self._read_fence(plan, entry) is None:
@@ -582,6 +584,8 @@ class WorkspaceRegistry:
             if not self.fenced(plan, target):
                 raise OSError("workspace SDK drain changed while fencing")
         except (OSError, ValueError, RuntimeError) as error:
+            if observe_stage is not None:
+                observe_stage(stage)
             if diagnose_capture:
                 raise CaptureFailure(stage, error) from error
             raise

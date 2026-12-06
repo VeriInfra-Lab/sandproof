@@ -1,5 +1,7 @@
 //! The registered production host's in-place restore calls.
 
+mod freeze_stage;
+
 use super::RegisteredHost;
 use sandproof_controller_service::{
     JournalError,
@@ -42,6 +44,7 @@ fn supports_freeze_if_unstarted(revision: &str) -> bool {
         "stable-memcg-session-fenced-resume-v1"
             | "stable-memcg-session-fenced-resume-v2"
             | "stable-memcg-session-fenced-resume-v3"
+            | freeze_stage::REVISION
     )
 }
 
@@ -1071,9 +1074,13 @@ impl RegisteredHost {
                 if supports_freeze_if_unstarted(plan.template_revision().as_str())
                     && !matches!(dispatch, FreezeDispatch::Observe)
                 {
-                    return plan
+                    let outcome = plan
                         .guest()
                         .freeze_source_if_unstarted(&progress, source, &mut guest);
+                    if let Ok(ref observation) = outcome {
+                        freeze_stage::record(&plan, guest, observation.is_some());
+                    }
+                    return outcome;
                 }
                 plan.guest().drive_registered_effect(
                     &progress,

@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from _gate_c_inflight_upload import INFLIGHT_MODE, verify_upload
 from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, history_keeps_active_members, verify_history
 from tools.system_acceptance import digest, json_file, private_path
 from lifecycle_unload_runtime import checked_file
@@ -133,7 +134,7 @@ def verify(run, stopped, candidate, lease, mode):
         paths.extend(verify_idle_new_branch(run, recovery, summary))
     elif mode in HISTORY_MODES:
         paths.extend(verify_history(run, recovery, summary))
-    if mode in ('retain-both', 'revoke-one') or history_keeps_active_members(mode):
+    if mode in ('retain-both', 'revoke-one', INFLIGHT_MODE) or history_keeps_active_members(mode):
         retained, revoked, members = (recovery[field] for field in
                                       ('retained_members', 'revoked_members', 'member_witnesses'))
         require((len(retained), len(revoked)) == ((1, 1) if mode == 'revoke-one' else (2, 0))
@@ -144,14 +145,23 @@ def verify(run, stopped, candidate, lease, mode):
         markers = set()
         for member in members.values():
             value = member['value']
+            counter = 14 if mode == INFLIGHT_MODE and value == 'gate-c-original-1' else 12
             require(re.fullmatch(r'gate-c-original-[01]', value)
                     and member['home'] == parent['home'] and member['defaults'] == parent['defaults']
                     and member['system']['tree_installed'] is False
                     and member['system']['sdk_read_write_agreed'] is True
-                    and content(member['before'], 12, 'twelve') == content(member['after'], 13, 'twelve'),
+                    and content(member['before'], counter, 'twelve') == content(member['after'], counter + 1, 'twelve'),
                     'retained member failed whole-root SDK continuation')
+            if mode == INFLIGHT_MODE:
+                require(member['pre_freeze'] == member['before'],
+                        'stock SDK member identity or FD changed across whole-machine Resume')
             markers.add(value)
         require(len(markers) == len(retained), 'retained members share one file witness')
+        if mode == INFLIGHT_MODE:
+            upload = recovery['inflight_upload']
+            require([upload['branch'], upload['sibling']] == retained,
+                    'SDK upload and sibling do not bind the original retained roster')
+            verify_upload(upload, old, new)
         if history_keeps_active_members(mode):
             require(recovery['member_source'] == recovery['history']['resumed']['survivor']['checkpoint']
                     and recovery['member_source'] != recovery['history']['victim']['checkpoint']['checkpoint'],

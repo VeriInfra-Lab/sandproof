@@ -218,3 +218,42 @@ class WholeRootGateCSelectionTests(unittest.TestCase):
                     connection.commit()
                     with self.assertRaisesRegex(ValueError, "settled reader"):
                         gate_c_verify.verify_idle_new_branch(root, recovery, summary)
+
+
+class InflightUploadReceiptTests(unittest.TestCase):
+    def test_original_relay_and_sdk_terminal_bind_the_new_generation(self):
+        from copy import deepcopy
+
+        from _gate_c_inflight_upload import PREFIX_BYTES, verify_upload
+
+        old = dict(generation=1, vm='original-vm')
+        new = dict(generation=2, vm='restored-vm')
+        receipt = dict(path='/tmp/gate-c-inflight-' + 'a' * 32,
+                       route=dict(context=dict(vm=old['vm']), control=False, branch_port=31000,
+                                  process=dict(pid=731, start_time_ticks=151)),
+                       observed_prefix_bytes=4096, captured_prefix_bytes=8192,
+                       old_sdk_error='WriteError', original_relay_exited_while_unloaded=True,
+                       old_sdk_terminal_before_resume=True, tail_release='after-relay-exit-before-resume',
+                       sdk_tail_bytes=4096, fresh_write_unchanged=True,
+                       sibling_absent=True)
+        verify_upload(receipt, old, new)
+        verify_upload(dict(receipt, tail_release='not-released', sdk_tail_bytes=0), old, new)
+        verify_upload(dict(receipt, sdk_tail_bytes=0), old, new)
+        for field, value in (
+            ('old_sdk_terminal_before_resume', False),
+            ('tail_release', 'not-released'),
+            ('sdk_tail_bytes', -1),
+            ('fresh_write_unchanged', False),
+            ('sibling_absent', False),
+            ('old_sdk_error', 'TimeoutError'),
+            ('captured_prefix_bytes', PREFIX_BYTES + 1),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, 'in-flight'):
+                    verify_upload(dict(receipt, **{field: value}), old, new)
+        wrong = deepcopy(receipt)
+        wrong['route']['context']['vm'] = new['vm']
+        with self.assertRaisesRegex(ValueError, 'in-flight'):
+            verify_upload(wrong, old, new)
+        with self.assertRaisesRegex(ValueError, 'in-flight'):
+            verify_upload(receipt, old, dict(new, generation=old['generation']))
