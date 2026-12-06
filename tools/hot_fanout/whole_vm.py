@@ -232,8 +232,12 @@ class WholeVmGuest:
         if inherited is not None and inherited["route"] == route:
             if inherited["record"]["installed_runtime"] != list(self.owner.runtime):
                 raise ValueError("selected member was installed in another runtime")
-            plan = Plan.parse(inherited["record"]["plan"])
-            return plan, inherited["record"], self.historical.owner.product[1].listeners, inherited["retired"]
+            record = inherited["record"]
+            plan = Plan.parse(record["plan"])
+            if self.historical.whole_vm_registrations:
+                self.historical.registry.require_whole_vm_source(
+                    plan, record["prepared"], record["binding"], route["port"])
+            return plan, record, self.historical.owner.product[1].listeners, inherited["retired"]
         execution = route["execution"]
         target = Target(execution["session"], "branch", member["target"]["sandbox"], execution["generation"])
         registry = self.historical.registry
@@ -281,6 +285,9 @@ class WholeVmGuest:
     def _effect_member(self, saved):
         logical, original = self._historical_row(saved)
         if "selected" not in saved:
+            if self.historical.whole_vm_registrations and original["phase"] == "ready":
+                self.historical.registry.require_whole_vm_source(
+                    logical, original["prepared"], original["binding"], original["original"]["port"])
             return logical, original, self.historical.listeners
         current = original.get("whole_vm_selected")
         record = saved["selected"] if current is None else current["record"]
@@ -428,7 +435,8 @@ class WholeVmGuest:
                     else:
                         if "whole_vm_selected" in record:
                             raise ValueError("selected branch cannot use its old Fork listener")
-                        proof = self.historical.listeners.evidence(plan, record, drained=True)
+                        _, _, listeners = self._effect_member(saved[branch])
+                        proof = listeners.evidence(plan, record, drained=True)
                     if proof["listener_port"] != port:
                         raise ValueError("frozen listener uses the wrong port")
                     saved[branch]["proof"] = proof
@@ -511,8 +519,9 @@ class WholeVmGuest:
                 else:
                     binding = listeners.replace(plan, record, token, saved["proof"])
                     updated = dict(record, binding=binding, token=token, installed_runtime=list(current))
-                    if "selected" in saved:
+                    if "selected" in saved or self.historical.whole_vm_registrations:
                         self.historical.registry.rebind_whole_vm_sdk(plan, record["binding"]["envd"], binding)
+                    if "selected" in saved:
                         self._save_selected(saved, updated, saved["member"]["restored"])
                     else:
                         self.historical._store(self.historical._path(plan), updated)

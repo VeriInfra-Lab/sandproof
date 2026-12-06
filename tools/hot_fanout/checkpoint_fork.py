@@ -479,11 +479,14 @@ class BranchListeners:
 
 
 class HistoricalForkGuest:
-    def __init__(self, owner, listeners, *, wait_for_tools=None, registry=None):
+    def __init__(self, owner, listeners, *, wait_for_tools=None, registry=None, whole_vm_registrations=False):
         self.owner = owner
         self.listeners = listeners
         self.wait_for_tools = wait_for_tools
+        if whole_vm_registrations and registry is None:
+            raise ValueError("whole-VM registration requires a protected registry")
         self.registry = registry
+        self.whole_vm_registrations = whole_vm_registrations
         self.directory = owner.state / "fork"
         self.prepare_failures = owner.state / "fork-prepare-failures"
         private_directory(self.directory)
@@ -605,6 +608,11 @@ class HistoricalForkGuest:
             self.owner._reserve(plan)
         self.owner._write(path, {"plan": plan.wire(), "phase": "fork_prepare_failed"})
 
+    def _retire_whole_vm_registration(self, plan, row):
+        if (self.whole_vm_registrations and "binding" in row
+                and self.registry._selected(plan.target) is not None):
+            self.registry.close_whole_vm_source(plan, row["binding"]["envd"])
+
     def _discard(self, request, plan):
         path = self._path(plan)
         row = self.owner._row(path, plan)
@@ -621,6 +629,7 @@ class HistoricalForkGuest:
             if not self.listeners.clean(plan):
                 return {**result, "status": "unknown"}
             if row is not None and row["phase"] != "released":
+                self._retire_whole_vm_registration(plan, row)
                 row["phase"] = "released"
                 row.pop("token", None)
                 self._store(path, row)
@@ -642,6 +651,7 @@ class HistoricalForkGuest:
             self.owner._write(operation, {"phase": "discarding", "plan": plan.wire()})
             if self.owner.backend.discard(plan) is not True or not self.listeners.clean(plan):
                 return reply
+            self._retire_whole_vm_registration(plan, row)
             self.owner._write(operation, {"phase": "discarded", "plan": plan.wire()})
             row["phase"] = "released"
             self._store(path, row)
@@ -731,6 +741,9 @@ class HistoricalForkGuest:
 
     def _observe_ready(self, plan, row, reply):
         try:
+            if self.whole_vm_registrations:
+                self.registry.require_whole_vm_source(
+                    plan, row["prepared"], row["binding"], row["original"]["port"])
             if self.listeners.ready(plan, row["prepared"], row["original"]["port"],
                                     row["token"], row["binding"]):
                 return dict(reply, status="routed", listener=row["binding"]["envd"])

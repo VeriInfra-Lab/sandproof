@@ -381,6 +381,15 @@ class WorkspaceRegistry:
         if row["phase"] == "pending":
             self._save(self._selected_key(plan.target), dict(row, phase="available"))
 
+    def require_whole_vm_source(self, plan, prepared, binding, port):
+        self._entry(plan.target)
+        row = self._selected(plan.target)
+        if (row is None or row["phase"] != "available" or row["plan"] != plan.wire()
+                or row["port"] != port or row["sdk"] != binding["envd"]
+                or row["worker"] != prepared["process"] or row["keeper"] != prepared["keeper"]
+                or binding.get("source_leaves") != dict(zip(("worker", "sdk"), row["identities"][:2]))):
+            raise ValueError("whole-VM branch source registration changed")
+
     def rebind_whole_vm_sdk(self, plan, previous_sdk, binding):
         row = self._selected(plan.target)
         if row is None or row["phase"] != "available" or row["plan"] != plan.wire():

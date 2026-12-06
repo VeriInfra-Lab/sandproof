@@ -13,13 +13,14 @@ import sys
 import threading
 import tempfile
 import unittest
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from tools.hot_fanout import checkpoint_fork as fork_guest, linux as guest_linux, whole_root
-from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, PrepareFailure
+from tools.hot_fanout.checkpoint import CheckpointGuest, Plan, PrepareFailure, Target
 from tools.hot_fanout.checkpoint_fork import (
     OBSERVE_PREPARE_FAILURE, OBSERVE_RESTORE_DETAIL, OBSERVE_RESTORE_RAW, BranchListeners,
     HistoricalForkGuest, _binary_digest, _owns_port, _pump,
@@ -28,6 +29,7 @@ from tools.hot_fanout.checkpoint_linux import LinuxCheckpoint, Process, _criu, _
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_resources import digest
 from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
+from tools.hot_fanout import prepared as prepared_guest
 from tools.hot_fanout.service import _dispatch
 from tools.hot_fanout.checkpoint_restore_routes import RestoreRoutes
 from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest, _member, _successor
@@ -62,6 +64,80 @@ class HistoricalForkTests(unittest.TestCase):
                     "prepared": _binary_digest(prepared)}
         return {"version": 1, "operation": "checkpoint_fork_route",
                 "original": original, "access_token": "credential-" + branch}
+
+    def test_combined_guest_entry_registers_fork_before_branch_save(self):
+        target = Target.parse(SAMPLES[1]["request"]["plan"]["target"])
+        registered = {target: None}
+        registry = Mock()
+
+        def source_for(key):
+            if key not in registered:
+                raise ValueError("workspace target has no protected registration")
+            return registered[key]
+
+        def register(plan, candidate, receipt, binding, port, *, historical):
+            self.assertTrue(historical)
+            self.assertEqual(port, 31000)
+            self.assertNotIn(plan.target, registered)
+            registered[plan.target] = binding["envd"]
+
+        registry.source_for.side_effect = source_for
+        registry.prepare_selected.side_effect = register
+        self.effects.candidate_lookup = Mock(return_value=object())
+        self.effects.execute = Mock(side_effect=lambda plan: self.effects.effects.update(
+            {plan.operation_id: SAMPLES[1]["reply"]["receipt"]}))
+        restore = RestoreGuest(self.owner, source_for, self.effects.candidate_lookup, ingress=registry)
+        restore.product = (object(), object(), object())
+        first = self.original(0)
+        self.owner.scope = whole_root.SCOPE
+        first["original"]["plan"]["scope"] = whole_root.SCOPE
+        branch = Plan.parse(first["original"]["plan"])
+        self.owner._write(self.owner.state / f"{branch.operation_id}.json",
+                          {"phase": "started", "plan": branch.wire()})
+        observed = self.owner.dispatch({"version": 1, "operation": "checkpoint_observe", "plan": branch.wire()})
+        first["original"]["prepared"] = _binary_digest(observed)
+        capture = Plan.parse(dict(SAMPLES[1]["request"]["plan"], scope=whole_root.SCOPE))
+
+        def save(guest, plan):
+            return guest.dispatch({"version": 1, "operation": "checkpoint_capture", "plan": plan.wire()})
+
+        def run(*_, checkpoint, whole_vm, **_unused):
+            self.assertTrue(whole_vm)
+            checkpoint = WholeVmGuest(checkpoint, None)
+            self.assertEqual(save(checkpoint, capture)["status"], "captured")
+            selected = replace(capture, operation_id="save-branch", checkpoint_id="new-checkpoint",
+                               target=branch.target)
+            with self.assertRaisesRegex(ValueError, "no protected registration"):
+                save(checkpoint, selected)
+            self.assertFalse((self.owner.state / "save-branch.json").exists())
+            self.assertEqual(checkpoint.dispatch(first)["status"], "routed")
+            self.assertEqual(checkpoint.dispatch(first)["status"], "routed")
+            self.assertEqual(save(checkpoint, selected)["status"], "captured")
+            registry.prepare_selected.assert_called_once()
+            self.listeners.launch.assert_called_once()
+            wrong = replace(selected, operation_id="wrong-generation", checkpoint_id="wrong",
+                            target=replace(branch.target, generation=2))
+            with self.assertRaisesRegex(ValueError, "no protected registration"):
+                save(checkpoint, wrong)
+            self.effects.execute.assert_has_calls([call(capture), call(selected)])
+            self.assertEqual(self.effects.execute.call_count, 2)
+
+        root = self.owner.state.parent
+        with (patch.object(prepared_guest, "WORK", root / "work"),
+              patch.object(prepared_guest, "CGROUP", root / "cgroup"),
+              patch.object(prepared_guest, "LinuxGuest"),
+              patch.object(prepared_guest, "validate_frozen_mounts"),
+              patch.object(prepared_guest, "prepared_workspace",
+                           return_value=nullcontext((restore, None, None))) as setup,
+              patch.object(fork_guest, "BranchListeners", return_value=self.listeners) as listeners,
+              patch.object(prepared_guest, "serve_from_checkpoint", side_effect=run)):
+            prepared_guest.serve_prepared_checkpoint(
+                "workspace-start", [root.resolve()], "/envd",
+                max_branches=2, max_batches=8, workload=lambda: None,
+                workspace={"scope": whole_root.SCOPE, "restore_resources": {"bounded": True}},
+                whole_vm=True, whole_vm_branch_restore=True, historical_fork=True)
+        self.assertTrue(setup.call_args.kwargs["reuse_historical"])
+        self.assertTrue(listeners.call_args.kwargs["reusable"])
 
     def test_prepare_reports_exact_first_boundary_after_restart_and_discard(self):
         self.fork = HistoricalForkGuest(RestoreGuest(self.owner, None, None), self.listeners)

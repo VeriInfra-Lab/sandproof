@@ -288,7 +288,7 @@ def _kernel_candidate(args):
     return raw, receipt["artifacts"]
 
 
-def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel):
+def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel, whole_vm_branch_restore=False):
     if whole_vm and not historical_fork:
         raise ValueError("whole-VM control requires the isolated B/C product profile")
     extras = ", historical_fork=True, historical_envd='/usr/local/bin/envd'" if historical_fork else ""
@@ -296,6 +296,8 @@ def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel):
         extras += ", require_deltafs=False"
     if whole_vm:
         extras += ", whole_vm=True"
+    if whole_vm_branch_restore:
+        extras += ", whole_vm_branch_restore=True"
     return WORKLOAD.replace(
         "workload=on_branch)",
         "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
@@ -323,6 +325,12 @@ def build(args):
             or (not args.isolated_whole_root
                 and (args.whole_root_template is not None or args.whole_root_volume_mib is not None))):
         raise ValueError("whole-root trial requires its protected BC template and explicit disk geometry")
+    whole_vm_branch_restore = getattr(args, "isolated_whole_vm_branch_restore", False)
+    if whole_vm_branch_restore and not (
+        args.isolated_whole_vm and args.isolated_whole_root and args.isolated_restore_resources
+        and args.memory_mib >= 2048
+    ):
+        raise ValueError("whole-VM branch Restore requires the isolated whole-root product and 2048 MiB")
     freeze_evidence = getattr(args, "isolated_restore_freeze_evidence", False)
     if freeze_evidence and (not args.isolated_whole_root or not args.isolated_restore_resources
                             or args.isolated_whole_vm):
@@ -345,6 +353,7 @@ def build(args):
     bootstrap = _guest_bootstrap(
         historical_fork=args.isolated_bc,
         whole_vm=args.isolated_whole_vm,
+        whole_vm_branch_restore=whole_vm_branch_restore,
         standard_kernel=kernel_candidate is not None,
     )
     output = safe_path(args.output)
@@ -496,6 +505,8 @@ Restart=no
         payload["whole_root"]["material_staging"] = staging
     if args.isolated_whole_vm:
         payload["isolated_whole_vm"] = True
+    if whole_vm_branch_restore:
+        payload["isolated_whole_vm_branch_restore"] = True
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
     manifest.chmod(0o400)
     receipt.chmod(0o400)
@@ -531,6 +542,8 @@ def main():
     parser.add_argument("--whole-root-offline-debs", type=Path)
     parser.add_argument("--isolated-whole-vm", action="store_true",
                         help="enable whole-VM control only for an independent Stage C trial")
+    parser.add_argument("--isolated-whole-vm-branch-restore", action="store_true",
+                        help="enable protected branch Save and Restore in the isolated whole-VM profile")
     print(build(parser.parse_args()))
 
 
