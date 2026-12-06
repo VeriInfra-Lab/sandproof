@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, verify_history
+from _gate_c_history_retirement import GATE_C_MODES, HISTORY_MODES, history_keeps_active_members, verify_history
 from tools.system_acceptance import digest, json_file, private_path
 from lifecycle_unload_runtime import checked_file
 from training_checkpoint_acceptance import checkpoint_process, content, require
@@ -119,17 +119,24 @@ def verify(run, stopped, candidate, lease, mode):
             and content(parent['before'], 20, 'twenty') == content(parent['after'], 21, 'twenty'),
             'missing clean old VMM exit, new 770 generation or parent SDK continuation')
     prior = recovery['manager_restart']['original_unload_operation']['sdk_renewal']
-    verify_sdk_resume_ack(parent['sdk_execution'], recovery['resume'], recovery['resumed_version'],
-                          prior, parent['sdk_ack'])
+    sdk = parent['sdk_execution']
+    verify_sdk_resume_ack(sdk, recovery['resume'], recovery['resumed_version'], prior, parent['sdk_ack'])
+    before_destroy = summary['pre_destroy_running']
+    require(before_destroy['session'] == recovery['resume']['session']
+            and before_destroy['operation'] == sdk['operation']
+            and before_destroy['current_version'] == sdk['current_version']
+            and before_destroy['phase'] == 'running'
+            and before_destroy['unload_outcome'] is before_destroy['create_refusal'] is None,
+            'last public read before Destroy did not confirm the original resumed parent')
     paths = [summary_path, recovery_path, stopped_path]
     if mode == 'idle':
         paths.extend(verify_idle_new_branch(run, recovery, summary))
     elif mode in HISTORY_MODES:
         paths.extend(verify_history(run, recovery, summary))
-    else:
+    if mode in ('retain-both', 'revoke-one') or history_keeps_active_members(mode):
         retained, revoked, members = (recovery[field] for field in
                                       ('retained_members', 'revoked_members', 'member_witnesses'))
-        require((len(retained), len(revoked)) == ((2, 0) if mode == 'retain-both' else (1, 1))
+        require((len(retained), len(revoked)) == ((1, 1) if mode == 'revoke-one' else (2, 0))
                 and len(set(retained + revoked)) == 2 and set(members) == set(retained)
                 and recovery['old_credentials_closed'] is True
                 and recovery['branch_settlement']['historical_executions'] == 0,
@@ -145,6 +152,10 @@ def verify(run, stopped, candidate, lease, mode):
                     'retained member failed whole-root SDK continuation')
             markers.add(value)
         require(len(markers) == len(retained), 'retained members share one file witness')
+        if history_keeps_active_members(mode):
+            require(recovery['member_source'] == recovery['history']['resumed']['survivor']['checkpoint']
+                    and recovery['member_source'] != recovery['history']['victim']['checkpoint']['checkpoint'],
+                    'active members did not continue from the original surviving B')
     return dict(candidate=candidate, host_lease_identity=lease, mode=mode, product_settlement=True,
                 physical_slot='Free', lease_release_verified=False,
                 original_receipts={str(path):digest(path) for path in paths})

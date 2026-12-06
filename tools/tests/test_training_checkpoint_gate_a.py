@@ -33,6 +33,47 @@ def profile(root):
 
 
 class GateATests(unittest.TestCase):
+    def test_gate_c_retirement_retries_only_unavailable_original_read(self):
+        client = PublicUnloadScenario("http://127.0.0.1:1234", "owner", "foreign", "deployment",
+                                      time.monotonic() + 10)
+        client.session, client.window, client.sequence = "sandbox-1", 1, 5
+        acceptance = dict(session=client.session, key=dict(client.key(5), window=2), accepted_version=5)
+        client.current_acceptance = acceptance
+        view = dict(session=client.session, operation=acceptance['key'], current_version=5,
+                    phase='running', unload_outcome=None, create_refusal=None)
+        runtime = Mock()
+        saved = SimpleNamespace(client=client)
+        report = {}
+        with patch.object(client, 'query', side_effect=[PublicStatusMismatch(503, 200), view]) as query, \
+                patch.object(client, 'destroy') as destroy, patch.object(client, 'wait_cleaned'), \
+                patch('_training_checkpoint_routes.time.sleep') as sleep:
+            gate.retire_parent(runtime, saved, client.deadline, report, retry_unavailable=True)
+            self.assertEqual(query.call_count, 2)
+            sleep.assert_called_once_with(.1)
+            destroy.assert_called_once_with(view)
+        self.assertEqual(client.current_acceptance, acceptance)
+        self.assertEqual(client.sequence, 5)
+        self.assertEqual(report['pre_destroy_running'], view)
+        self.assertEqual(report['destroy'], runtime.destroy_evidence.return_value)
+
+        for status, retry in ((503, False), (409, True)):
+            with self.subTest(status=status, retry=retry), \
+                    patch.object(client, 'query', side_effect=PublicStatusMismatch(status, 200)) as query, \
+                    patch.object(client, 'destroy') as destroy, self.assertRaises(PublicStatusMismatch):
+                gate.retire_parent(runtime, saved, client.deadline, {}, retry_unavailable=retry)
+                query.assert_called_once_with()
+                destroy.assert_not_called()
+        unrelated = dict(view, operation=dict(view['operation'], sequence=6))
+        with patch.object(client, 'query', return_value=unrelated), \
+                patch.object(client, 'destroy') as destroy, self.assertRaisesRegex(ValueError, 'lifecycle change'):
+            gate.retire_parent(runtime, saved, client.deadline, {}, retry_unavailable=True)
+            destroy.assert_not_called()
+        with patch.object(client, 'query', side_effect=PublicStatusMismatch(503, 200)), \
+                patch.object(client, 'remaining', side_effect=TimeoutError), \
+                patch.object(client, 'destroy') as destroy, self.assertRaises(TimeoutError):
+            gate.retire_parent(runtime, saved, client.deadline, {}, retry_unavailable=True)
+            destroy.assert_not_called()
+
     def test_save_current_reads_and_persists_whole_root_home_content(self):
         client = Mock(session='sandbox-1', owner_key='owner', sequence=1, create_acceptance={})
         execution = dict(session=client.session, generation=1)

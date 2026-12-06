@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 from _gate_a_guest_assets import MEMCG_REVISION, MEMCG_SDK_REVISION, WORKLOAD
-from _hot_fanout_config import (WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_REVISIONS,
+from _hot_fanout_config import (WHOLE_ROOT_GATE_C_REVISIONS, WHOLE_ROOT_REVISIONS,
                                 WHOLE_ROOT_SCOPE, WHOLE_ROOT_TEMPLATE_ID)
 
 
@@ -44,16 +44,16 @@ def validate_delete_shared_selection(enabled, *, gate_b, cold_fork, package_inpu
 def validate_gate_selection(*, gate_b, cold_fork, live_restore, revision=None, gate_c=False, branch_restore=False):
     if branch_restore:
         value_or_error(gate_b and not (cold_fork or live_restore or gate_c)
-                       and revision != WHOLE_ROOT_GATE_C_REVISION
+                       and revision not in WHOLE_ROOT_GATE_C_REVISIONS
                        and (revision is None or revision in WHOLE_ROOT_REVISIONS),
                        'branch Restore requires a separate Gate B whole-root deployment')
         return
     if gate_c:
         value_or_error(not (gate_b or cold_fork or live_restore)
-                       and revision in (None, WHOLE_ROOT_GATE_C_REVISION),
+                       and (revision is None or revision in WHOLE_ROOT_GATE_C_REVISIONS),
                        'Gate C requires its dedicated isolated whole-root donor')
         return
-    value_or_error(revision != WHOLE_ROOT_GATE_C_REVISION,
+    value_or_error(revision not in WHOLE_ROOT_GATE_C_REVISIONS,
                    'the Gate C donor requires explicit Gate C selection')
     value_or_error(live_restore == (gate_b and not cold_fork),
                    'select exactly one Gate B live Restore or cold Fork slice')
