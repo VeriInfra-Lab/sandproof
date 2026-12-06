@@ -13,7 +13,11 @@ from training_checkpoint_acceptance import require
 
 HISTORY_MODES = ('delete-history', 'expire-history')
 GATE_C_MODES = ('idle', 'retain-both', 'revoke-one', *HISTORY_MODES)
-EXPIRY_MS = 120_000
+EXPIRY_MS = 180_000
+
+
+def history_keeps_active_members(mode):
+    return mode in HISTORY_MODES
 
 
 def new_request(saved, action):
@@ -86,6 +90,22 @@ def check_retirement(conn, cid, permit):
     return hashlib.sha256(rows[0][0]).hexdigest()
 
 
+def reject_retired_fork(saved, victim, request=None):
+    cid = victim['checkpoint']['checkpoint']
+    client, routes, store = saved.client, saved.routes, saved.store
+    if request is None:
+        request = new_request(saved, dict(kind='fork', count=1, source=dict(kind='checkpoint', checkpoint=cid)))
+    key = routes.key(request)
+    require(client.call('POST', routes.path(request), key=client.owner_key, body=request)[0] == 404
+            and client.call('GET', routes.query_path(request), key=client.owner_key)[0] == 404,
+            'retired B acquired public Fork authority')
+    center = store.center(key, request, None)
+    reader = store.read_work(cid, victim['manifest'], key, 0)
+    require(center == dict(matching=0) and reader == dict(readers=0, plans=[]),
+            'refused Fork left center or host work')
+    return dict(checkpoint=cid, operation=key, request=request, status=404, center=center, reader=reader)
+
+
 def retire_while_unloaded(runtime, saved, victim, mode, unloaded):
     client, routes, store = saved.client, saved.routes, saved.store
     cid = victim['checkpoint']['checkpoint']
@@ -133,6 +153,13 @@ def retire_while_unloaded(runtime, saved, victim, mode, unloaded):
     assert_history_visibility(saved, victim, visible=False)
     evidence = dict(unloaded=unloaded, cutoff=cutoff, delete=delete, retirement=retirement,
                     host_retirement_sha256=host, authority=authority)
+    if mode == 'expire-history':
+        observed_ms = time.time_ns() // 1_000_000
+        require(observed_ms >= cutoff['at_ms'], 'retirement was observed before the natural cutoff')
+        evidence['observed_ms'] = observed_ms
+    if history_keeps_active_members(mode):
+        evidence['refused_fork'] = reject_retired_fork(saved, victim)
+        require(client.query() == unloaded, 'parent left Unloaded during the refused Fork')
     write_once(runtime.root/'gate-c-history-retired-unloaded.json', evidence)
     return evidence
 
@@ -142,13 +169,11 @@ def confirm_after_resume(runtime, saved, victim, retirement):
     running = original_running(client)
     assert_history_visibility(saved, victim, visible=False)
     cid = victim['checkpoint']['checkpoint']
-    request = new_request(saved, dict(kind='fork', count=1, source=dict(kind='checkpoint', checkpoint=cid)))
-    key = routes.key(request)
-    require(client.call('POST', routes.path(request), key=client.owner_key, body=request)[0] == 404
-            and client.call('GET', routes.query_path(request), key=client.owner_key)[0] == 404,
-            'Resume restored public Fork authority for retired B')
-    center = store.center(key, request, None)
-    reader = store.read_work(cid, victim['manifest'], key, 0)
+    old_refusal = retirement.get('refused_fork')
+    if old_refusal is not None:
+        require(reject_retired_fork(saved, victim, old_refusal['request']) == old_refusal,
+                'the original refused Fork key changed after Resume')
+    fresh_refusal = reject_retired_fork(saved, victim)
     permit = retirement['retirement']['permit']
     [row] = store.matching(victim['save'])
     require(row['retirement'] == retirement['retirement']
@@ -159,8 +184,9 @@ def confirm_after_resume(runtime, saved, victim, retirement):
     if delete is not None:
         require(routes.submit(delete['request']) == {'operation': delete['operation']}
                 and routes.wait(delete['request']) == delete['view'], 'original Delete replay changed after Resume')
-    evidence = dict(running=running, checkpoint=cid, operation=key, request=request,
-                    status=404, center=center, reader=reader, survivor=saved.checkpoint)
+    evidence = dict(fresh_refusal, running=running, survivor=saved.checkpoint)
+    if old_refusal is not None:
+        evidence['refused_fork_replay'] = old_refusal
     write_once(runtime.root/'gate-c-history-after-resume.json', evidence)
     return evidence
 
@@ -175,7 +201,7 @@ def consume_survivor(runtime, saved, deadline):
     client, routes, store, bundle, workload = saved.client, saved.routes, saved.store, saved.bundle, saved.workload
     view, [execution], carrier, reader = open_cold_slice(
         runtime, client, routes, store, bundle, output, deadline, count=1)
-    prove_new_carrier(carrier, bundle['source']['physical'], execution, slots=1)
+    prove_new_carrier(carrier, bundle, view, execution, slots=1)
     require(reader['reader_runtime_sha256'] == bytes(bundle['whole_root_material']['writer_runtime']).hex(),
             'surviving original B did not select its sealed reader')
     branches = verify_cold_branches(client, view, bundle, runtime.whole_root_packages, workload, output,
@@ -224,16 +250,23 @@ def verify_history(run, recovery, summary):
             'history cutoff or surviving Fork did not bind the original operation sequence')
     cutoff, deletion = retired['cutoff'], retired['delete']
     require(permit['cutoff'] == cutoff, 'retirement changed the original cutoff')
+    refused = retired['refused_fork']
+    require(refused == after['refused_fork_replay']
+            and refused['checkpoint'] == cid and refused['status'] == 404
+            and refused['center'] == dict(matching=0) and refused['reader'] == dict(readers=0, plans=[])
+            and refused['request']['action'] == after['request']['action']
+            and unloaded['operation']['sequence'] < refused['operation']['sequence'] < resume_key['sequence'],
+            'retired B did not preserve the same failed Fork across Resume')
     if recovery['mode'] == 'delete-history':
         require(deletion is not None and cutoff == dict(kind='deleted', operation=deletion['operation'])
                 and deletion['view']['operation'] == deletion['operation']
                 and deletion['view']['outcome'] == dict(state='ready', completion=dict(kind='deleted', checkpoint=cid))
-                and unloaded['operation']['sequence'] < deletion['operation']['sequence'] < resume_key['sequence'],
+                and unloaded['operation']['sequence'] < deletion['operation']['sequence'] < refused['operation']['sequence'],
                 'Delete did not settle during the original Unloaded interval')
         paths.append(private_path(run/'gate-c-history-delete-intent.json'))
     else:
         require(deletion is None and cutoff == dict(kind='expired', at_ms=checkpoint['checkpoint_expires_at_ms'])
-                and live['observed_ms'] < cutoff['at_ms'],
+                and live['observed_ms'] < cutoff['at_ms'] <= retired['observed_ms'],
                 'expiry was not the original natural cutoff')
     db = private_path(run/'db/controller.db')
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:

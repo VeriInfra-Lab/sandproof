@@ -166,6 +166,18 @@ checkpoint/manifest/adoption 链、原 Create 首绑和分支的父会话检查�
 聚合导入预算及实测运行余量由保护来宾配置和实际 ext4 探测执行。此项触及
 `credentials.rs` 的宽冻结输入，原组件和局部证明保留原精确来源；新增来宾空间保证没有形式证明。
 
+## 冷载体原登记所有者与重开核对（#1185）
+
+启动源码候选 `af40eb0f` 将公开所有者的投影限在已有受保护模板 pin 的选择与复核。
+本地归属、原启动凭据格式和 SQLite 账本继续使用原本地描述符。
+`workcheckpoint_boot`、`observation_config`、`expected_compatibility` 的规则保持原实现，
+运行时、Full 与 Resume 用原 Create/Resume 绑定提供公开所有者。原 `credential_status`
+继续核对原文件、代、描述符和凭据摘要，并在同一次读取中复核部署 pin。
+有界 Writer 环境、V3 `fixed-originals` 及 Unload 来源清单中的宽源码输入已变化，
+其既有证明仍适用于各自原登记版本。OS 边界目录中的原 `credential_status`
+条目也仅覆盖原登记片段。当前所有者投影、重开 pin 复核及其与 Full/Resume 的生产组合
+已做定向工程回归，尚无完整实现对应证明；本次未刷新历史冻结摘要。
+
 ## 分布式 Create 的同编号模板修订（#1184）
 
 原模板编号首行继续约束本地 Create。认证分布式 Create 可在相同所有者下将另一个已批准修订的完整注册绑定写入同一原生准入事务，按编号和修订拒绝不同绑定。已有行、实例创建参数与检查点读者登记保持原格式。此项改变 `admission.rs` 的实际 SQLite 准入分支，涉及 Create 交付、SQLite 语句及 V3 事务来源冻结输入。既有局部证明仍绑定原来源，新增修订写入和拒绝分支尚无形式对应。原冻结摘要和 Lean 来源未更新。

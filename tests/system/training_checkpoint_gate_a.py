@@ -69,7 +69,8 @@ class GateARuntime(UnloadRuntime):
                       gate_b=args.gate_b, gate_c=gate_c)
         scope, save_bytes, store_bytes = checkpoint_geometry(receipt)
         abc = getattr(args, 'whole_root_abc', None)
-        store_bytes = abc_material_budget(abc, scope, save_bytes, store_bytes, gate_b=args.gate_b,
+        abc_budget_mode = 'expiry' if abc == 'expiry-cold' else abc
+        store_bytes = abc_material_budget(abc_budget_mode, scope, save_bytes, store_bytes, gate_b=args.gate_b,
                                           cold_fork=args.cold_fork, matrix=matrix is not None,
                                           fault=fault_directory is not None,
                                           other_slice=gate_c or branch_restore or args.gate_b_live_restore
@@ -419,9 +420,15 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
         except OSError as error:
             report['first_save_reconciling'] = dict(unavailable=type(error).__name__)
 
+    reply_loss = runtime.save_reply_loss if getattr(runtime.args, 'gate_a_save_reply_loss', False) else None
     report['phase'] = 'save-accept'
     try:
+        if reply_loss is not None:
+            reply_loss.arm(client, request, key)
         report['acceptance'] = routes.submit(request)
+        if reply_loss is not None:
+            report['phase'] = 'save-adopted-reply-loss'
+            reply_loss.lose(routes, request, key)
         report['phase'] = 'redis-visible'
         view = routes.wait(request, first_reconciling=first_reconciling)
         outcome = view['outcome']
@@ -441,30 +448,42 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
          'publicly visible B does not match the original saved result')
     report['operation'] = view
     report['phase'] = 'sqlite-adoption'
-    adopted = runtime._host_snapshot(client.session, deadline,
-        lambda _audit, _local, _lifetime, conn: adoption(
-            conn, Path(runtime.scope_profile['root']), key, request, checkpoint,
-            dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes']), export_plan=True))
+    def read_adoption(conn):
+        return adoption(conn, Path(runtime.scope_profile['root']), key, request, checkpoint,
+                        dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes']),
+                        export_plan=True)
+
+    if reply_loss is None:
+        adopted = runtime._host_snapshot(client.session, deadline,
+            lambda _audit, _local, _lifetime, conn: read_adoption(conn))
+    else:
+        # The offline audit restarts host-0. This fault window requires the
+        # original Host process through the final same-key SQLite readback.
+        adopted = reply_loss.store.host(read_adoption)
     report['host_adoption'] = {name: value for name, value in adopted.items() if name != 'manifest_utf8'}
     report['phase'] = 'redis-original-query'
     processes = runtime.services.processes
     original_redis = processes.children['redis']
     redis_process = processes.observe()['redis']
-    processes.stop('center')
-    processes.start('center')
-    runtime.services.wait_ready(timeout=min(remaining(deadline), 900), for_admission=False)
+    if reply_loss is None:
+        processes.stop('center')
+        processes.start('center')
+        runtime.services.wait_ready(timeout=min(remaining(deadline), 900), for_admission=False)
     need(processes.children['redis'] is original_redis and original_redis.poll() is None
          and routes.wait(request) == view
          and client.read_json('GET', PREFIX + '/checkpoints/' + path_id(cid), key=client.owner_key) == checkpoint,
-         'original Redis publication was not read back after restarting the center')
+         'original Redis publication was not read back')
     need(processes.observe()['redis'] == redis_process, 'original Redis process identity changed')
     report['redis_original_query'] = dict(redis_pid=original_redis.pid, operation=key, checkpoint=cid)
     redis_observation = dict(pid=original_redis.pid, start_time_ticks=redis_process['start_time_ticks'],
                              operation=key, checkpoint=cid, result=view)
     host = runtime.services.host_configs[0]
     node = host['inbox']['node']
-    store = Stores(dict(create=client.create_acceptance, database=host['native']['database'], node=node,
-                        redis=runtime.services.center_config['redis']), deadline)
+    if reply_loss is None:
+        store = Stores(dict(create=client.create_acceptance, database=host['native']['database'], node=node,
+                            redis=runtime.services.center_config['redis']), deadline)
+    else:
+        store = reply_loss.store
     [redis_observation['record']] = store.matching(key)
     redis_observation['authority'] = store.last_read
     bundle = dict(kind='gate-a-public-saved-b-v1', candidate=report['identity']['candidate']['candidate'],
@@ -501,16 +520,23 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
                            physical=physical, saved_b=saved_b, pin=pin, key=key)
 
 
-def retire_parent(runtime, saved, deadline, report):
+def retire_parent(runtime, saved, deadline, report, *, retry_unavailable=False):
     report['phase'] = 'destroy'
     client = saved.client
-    client.destroy(original_running(client))
+    running = original_running(client, retry_unavailable=retry_unavailable)
+    if retry_unavailable:
+        report['pre_destroy_running'] = running
+    client.destroy(running)
     client.wait_cleaned()
     report['destroy'] = runtime.destroy_evidence(client.session, deadline)
 
 
 def exercise(runtime, deadline, report):
     report['phase'] = 'readiness'
+    if getattr(runtime.args, 'gate_a_save_reply_loss', False):
+        from training_checkpoint_save_reply_loss import SaveReplyLoss
+
+        runtime.save_reply_loss = SaveReplyLoss(runtime, deadline)
     runtime.start(deadline)
     if getattr(runtime.args, 'whole_root_abc', None):
         from training_checkpoint_abc import run_abc
@@ -566,7 +592,11 @@ def exercise(runtime, deadline, report):
                                         adopted, c['worker'], output, packages=runtime.whole_root_packages)
         write_once(output / 'branch-restore-result.json', facts)
         report['branch_restore'] = dict(complete=True, evidence='gate-b-branch-restore/branch-restore-result.json')
-    if runtime.args.gate_b_live_restore:
+    reply_loss = getattr(runtime, 'save_reply_loss', None)
+    if reply_loss is not None:
+        report['phase'] = 'save-adopted-reply-readback'
+        report['save_reply_loss'] = reply_loss.finish(saved)
+    if runtime.args.gate_b_live_restore and reply_loss is None:
         from training_checkpoint_gate_b import restore_saved_session
         report['phase'] = 'session-restore'
         report['session_restore'] = dict(complete=False)
@@ -594,7 +624,7 @@ def exercise(runtime, deadline, report):
         output = runtime.root / 'gate-b-delete-shared'
         output.mkdir(mode=0o700)
         report['delete_shared'] = exercise_delete_shared(runtime, saved, output)
-    retire_parent(runtime, saved, deadline, report)
+    retire_parent(runtime, saved, deadline, report, retry_unavailable=bool(gate_c))
     if gate_c in HISTORY_MODES:
         report['phase'] = 'history-survivor-cold-fork'
         survivor = consume_survivor(runtime, saved, deadline)
@@ -653,13 +683,15 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--whole-root-fork-fault-directory', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal', type=Path)
     parser.add_argument('--whole-root-fork-fault-seal-sha256')
+    parser.add_argument('--gate-a-save-reply-loss', action='store_true',
+                        help='stop after the original Save and Host mTLS reply-loss verification')
     parser.add_argument('--gate-a-save-cleanup-directory', type=Path)
     parser.add_argument('--gate-a-save-cleanup-exit', action='store_true',
                         help='Destroy the original VM after host-only failed Save cleanup')
     parser.add_argument('--whole-root-packages-manifest', type=Path)
     parser.add_argument('--whole-root-packages-sha256')
     parser.add_argument('--whole-root-packages-source', type=Path)
-    parser.add_argument('--whole-root-abc', choices=('delete', 'expiry'))
+    parser.add_argument('--whole-root-abc', choices=('delete', 'expiry', 'expiry-cold'))
     args = parser.parse_args()
     if matrix_configure is None:
         if matrix_fault_directory is not None or matrix_positive_only or matrix_product_source is not None:
@@ -686,7 +718,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     need(not args.gate_c or matrix_configure is None, 'Gate C is independent of the B matrix')
     need(not args.gate_b_branch_restore or (all(package_inputs) and matrix_configure is None),
          'branch Restore requires its original whole-root package inputs and a single protected deployment')
-    need(args.whole_root_abc != 'expiry' or args.scenario_timeout > ABC_A_RETENTION_MS // 1000,
+    need(args.whole_root_abc not in ('expiry', 'expiry-cold') or args.scenario_timeout > ABC_A_RETENTION_MS // 1000,
          'A/B/C expiry needs time beyond the original A retention interval')
     fault = (args.whole_root_fork_fault_directory, args.whole_root_fork_fault_seal,
              args.whole_root_fork_fault_seal_sha256)
@@ -707,6 +739,12 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
               and not any(fault) and not any((args.gate_c, args.gate_b_delete_shared, args.gate_b_branch_restore,
                                              args.gate_b_live_restore, args.gate_b_prepare_failure_directory))),
          'TargetEnded requires a separate approved whole-root Save cleanup deployment')
+    need(not args.gate_a_save_reply_loss or
+         (args.gate_b and args.gate_b_live_restore and all(package_inputs) and matrix_configure is None
+          and not any(fault) and not any((args.gate_c, args.gate_b_branch_restore, args.gate_b_delete_shared,
+                                         args.gate_a_save_cleanup_exit, args.gate_b_prepare_failure_directory,
+                                         args.whole_root_abc))),
+         'Save reply loss requires one ordinary whole-root live deployment')
     admission = nullcontext()
     if all(fault):
         from training_checkpoint_fork_fault_config import admit_fault_media
@@ -720,7 +758,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
          'fixed original SDK is required')
     original_json(private_path(args.fixture), 1024**2, expected_sha256=args.fixture_sha256)
     root = private_path(args.run_root, directory=True)
-    scenario = ('whole-root-save-cleanup-exit' if args.gate_a_save_cleanup_exit else
+    scenario = ('whole-root-save-reply-loss' if args.gate_a_save_reply_loss else
+                'whole-root-save-cleanup-exit' if args.gate_a_save_cleanup_exit else
                 'whole-root-fork-partial-start' if all(fault) else
                 'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
                 'delete-shared' if args.gate_b_delete_shared else
@@ -741,7 +780,12 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     finally:
         try:
             if runtime is not None:
-                runtime.finish(report)
+                try:
+                    runtime.finish(report)
+                finally:
+                    reply_loss = getattr(runtime, 'save_reply_loss', None)
+                    if reply_loss is not None:
+                        reply_loss.close()
         except Exception as error:
             report.update(complete=False, finish_failure=type(error).__name__)
         finally:

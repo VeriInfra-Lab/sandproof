@@ -348,7 +348,7 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
             and x['session']!=bundle['source']['execution']['session'] for x in branches),
             'exact ordered branches on a different session required')
     for branch in branches:
-        prove_new_carrier(carrier, bundle['source']['physical'], branch, slots=2)
+        prove_new_carrier(carrier, bundle, view, branch, slots=2)
     ids = [branch['target']['branch'] for branch in branches]
     require(len(set(ids))==count, 'duplicate public branch')
     sandboxes = tuple(connect(client, ident) for ident in ids)
@@ -570,7 +570,7 @@ def open_cold_slice(runtime, client, routes, store, bundle, output, deadline, *,
     [session] = sessions
     carrier = runtime.record_running(session,deadline)
     for branch in branches:
-        prove_new_carrier(carrier,bundle['source']['physical'],branch,slots=2)
+        prove_new_carrier(carrier, bundle, view, branch, slots=2)
     return view,branches,carrier,host
 
 
