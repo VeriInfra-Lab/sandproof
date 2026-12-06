@@ -511,7 +511,7 @@ class WorkspaceStartupTests(unittest.TestCase):
             scope = Path(directory)
             (scope / "cgroup.procs").write_text(str(process.pid) + "\n")
             source = Source(process, process, scope, Path("/"), (), scope, "/")
-            entry = SimpleNamespace(source=source, sdk=process, port=1234, gate=scope, health=scope / "health")
+            entry = Registration(source, process, scope, 1234, scope / "health", ())
             registry = WorkspaceRegistry.__new__(WorkspaceRegistry)
             registry._entry = Mock(return_value=entry)
             registry.held = Mock(return_value=False)

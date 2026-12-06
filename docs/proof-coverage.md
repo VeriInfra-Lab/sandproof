@@ -189,6 +189,15 @@ checkpoint/manifest/adoption 链、原 Create 首绑和分支的父会话检查�
 条目也仅覆盖原登记片段。当前所有者投影、重开 pin 复核及其与 Full/Resume 的生产组合
 已做定向工程回归，尚无完整实现对应证明；本次未刷新历史冻结摘要。
 
+## 分支 SDK 监听核对及固定来宾修订（#1185）
+
+历史 Fork 的已选 SDK 监听按原 PID 和网络命名空间核对，保留原准备、故障清退与材料 reader 的线协议。
+标准来宾修订 `stable-memcg-selected-listener-v2` 将候选 cgroup 修复装入独立固定根盘。
+原 `stable-memcg-selected-listener-v1` 继续绑定历史根盘及对应材料读者。分支监听采样盘保留其
+独立受保护入口，`stable-memcg-session-fenced-resume-v3` 的 Restore freeze 观察也须由专用来宾
+明确开启。各修订使用原保护登记的根盘摘要。该准入触及 `sandbox-node/src/linux/credentials.rs` 的宽冻结输入。
+现有局部证明保留原冻结来源；来宾监听及新修订的实体准入由定向组件和实机验证，尚无形式对应。
+
 ## 分布式 Create 的同编号模板修订（#1184）
 
 原模板编号首行继续约束本地 Create。认证分布式 Create 可在相同所有者下将另一个已批准修订的完整注册绑定写入同一原生准入事务，按编号和修订拒绝不同绑定。已有行、实例创建参数与检查点读者登记保持原格式。此项改变 `admission.rs` 的实际 SQLite 准入分支，涉及 Create 交付、SQLite 语句及 V3 事务来源冻结输入。既有局部证明仍绑定原来源，新增修订写入和拒绝分支尚无形式对应。原冻结摘要和 Lean 来源未更新。

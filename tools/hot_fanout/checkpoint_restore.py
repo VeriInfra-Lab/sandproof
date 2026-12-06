@@ -12,7 +12,8 @@ import signal
 import stat
 
 from .checkpoint import Plan, Target, VERSION
-from .checkpoint_linux import Process, _pids, _state, _wait, _workspace_matches, source_matches, candidate_members
+from .checkpoint_linux import (Process, _pids, _state, _wait, _workspace_matches,
+                               candidate_leaves, candidate_members, source_matches)
 from .control import private_directory, sync_directory
 from .linux import WHOLE_ROOT_SCOPE, _whole_root_matches
 from .workspace_registry import OBSERVE, REGISTER
@@ -57,13 +58,20 @@ def _identity(path):
     return {"device": info.st_dev, "inode": info.st_ino}
 
 
-def _scope(scope, workspace):
+def _scope(scope, workspace, *, reusable_candidate=False):
     identity = _identity(scope)
     if (not (scope / "cgroup.events").is_file()
-            or (scope / "cgroup.type").read_text().strip() != "domain"
-            or any(child.is_dir() for child in scope.iterdir())):
+            or (scope / "cgroup.type").read_text().strip() != "domain"):
+        raise ValueError("restore requires a protected domain cgroup")
+    info = {"cgroup": identity, "workspace": _identity(workspace)}
+    if reusable_candidate:
+        leaves = candidate_leaves(scope)
+        if leaves and {leaf.name for leaf in leaves} != {"worker", "sdk"}:
+            raise ValueError("restore candidate source leaves are incomplete")
+        info["leaves"] = {leaf.name: _identity(leaf) for leaf in leaves}
+    elif any(child.is_dir() or child.is_symlink() for child in scope.iterdir()):
         raise ValueError("restore requires a protected leaf cgroup")
-    return {"cgroup": identity, "workspace": _identity(workspace)}
+    return info
 
 
 def _signal_exact(process, event, verify):
@@ -120,18 +128,22 @@ class LinuxRestoreEffects:
             return None
         worker = _process(receipt["process"])
         keeper = _process(receipt["keeper"])
-        info = _scope(candidate.scope, candidate.merged)
-        pids = candidate_members(candidate.scope)
         whole = plan.scope == WHOLE_ROOT_SCOPE
+        reusable = whole and plan.target.kind == "branch"
+        info = _scope(candidate.scope, candidate.merged, reusable_candidate=reusable)
+        pids = candidate_members(candidate.scope)
         workspace = "/" if whole else "/work"
         matches = _whole_root_matches if whole else _workspace_matches
         if (candidate.workspace != workspace or (whole and receipt.get("workspace") != workspace)
                 or receipt["scope"] != info["cgroup"] or candidate.init != keeper
                 or worker.pid_namespace != keeper.pid_namespace
+                or keeper.pid not in _pids(candidate.scope)
                 or not {keeper.pid, worker.pid} <= pids or not _single_worker(worker)
+                or info.get("leaves") and _pids(candidate.scope / "worker") != {worker.pid}
                 or not matches(keeper, candidate.merged)
                 or not matches(worker, candidate.merged)
-                or pids != candidate_members(candidate.scope) or info != _scope(candidate.scope, candidate.merged)):
+                or pids != candidate_members(candidate.scope)
+                or info != _scope(candidate.scope, candidate.merged, reusable_candidate=reusable)):
             return None
         return _state(worker.pid)
 
