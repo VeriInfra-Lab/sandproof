@@ -24,7 +24,7 @@ mod system;
 pub use effects::{
     RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess, RestoreQualifiedRoute,
 };
-pub use system::RegisteredRestorePlan;
+pub use system::{RegisteredRestorePlan, RestoreFreezeMode};
 
 const VERSION: u32 = 1;
 const WHOLE_ROOT_SCOPE: &str = "training-whole-root-v1";

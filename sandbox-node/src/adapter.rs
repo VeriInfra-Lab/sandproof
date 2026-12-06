@@ -589,6 +589,24 @@ impl WorkExecution for NodeHost {
 }
 
 impl WorkRecovery for NodeHost {
+    fn observe_unlaunched_abort(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        permit: &sandproof_controller_service::application::AbortUnlaunchedPermit,
+    ) -> Option<WorkReceipt<Self::Evidence>> {
+        match self.worker.observe_unlaunched_abort(action, permit) {
+            Ok(receipt) => Some(receipt),
+            Err(error) => {
+                crate::linux::emit_work_fault(
+                    FaultStage::Observe,
+                    FaultContext::action(action),
+                    error.as_ref(),
+                );
+                None
+            }
+        }
+    }
+
     fn prepare_lifecycle_material_retirement(
         &self,
         request: &sandproof_controller_service::capture::CaptureMaterialRetirementRequest,

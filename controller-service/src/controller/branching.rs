@@ -63,7 +63,7 @@ pub struct HostBranchParent {
 }
 
 impl HostBranchParent {
-    pub(super) const fn node(&self) -> &NodeIdentity {
+    pub(crate) const fn node(&self) -> &NodeIdentity {
         &self.node
     }
 

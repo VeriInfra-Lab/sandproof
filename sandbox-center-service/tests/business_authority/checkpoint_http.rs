@@ -300,10 +300,24 @@ pub(super) fn checkpoint_router(
     allow_restore: bool,
     allow_conditional_close: bool,
 ) -> axum::Router {
+    checkpoint_router_with_clock(
+        authority,
+        allow_restore,
+        allow_conditional_close,
+        Arc::new(FixedClock),
+    )
+}
+
+fn checkpoint_router_with_clock(
+    authority: &SharedBusinessAuthority,
+    allow_restore: bool,
+    allow_conditional_close: bool,
+    clock: Arc<dyn Clock>,
+) -> Router {
     let (_, application, _) = templates::application(authority, false);
     router_with_admission(
         Arc::new(CenterCheckpointPort::new(
-            Arc::new(application.with_clock(Arc::new(FixedClock))),
+            Arc::new(application.with_clock(clock)),
             CheckpointSavePolicy {
                 writer_revision: None,
                 scope: "workspace".try_into().unwrap(),
@@ -487,3 +501,6 @@ async fn durable_checkpoint_fork_http_reaches_the_original_historical_plan() {
     assert_eq!(plan.request, request);
     assert!(plan.historical.is_some());
 }
+
+#[path = "checkpoint_public_availability.rs"]
+mod availability;

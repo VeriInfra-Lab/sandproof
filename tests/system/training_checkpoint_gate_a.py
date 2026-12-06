@@ -638,8 +638,9 @@ def exercise(runtime, deadline, report):
             from training_checkpoint_whole_root import run_cold_slice
             output = runtime.root/'gate-b-whole-root-cold'
             output.mkdir(mode=0o700)
-            report['settlement'] = run_cold_slice(runtime,client,routes,store,bundle,runtime.whole_root_packages,
-                                                  workload,output,deadline,whole_root_scope=WHOLE_ROOT_SCOPE)
+            report['settlement'] = run_cold_slice(runtime, client, routes, store, bundle, runtime.whole_root_packages,
+                                                  workload, output, deadline, whole_root_scope=WHOLE_ROOT_SCOPE,
+                                                  reply_loss=getattr(runtime.args, 'gate_b_fork_reply_loss', False))
             report['cold'] = dict(scope=WHOLE_ROOT_SCOPE, branch_count=2,
                                   evidence='gate-b-whole-root-cold')
         else:
@@ -674,6 +675,8 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--cold-fork', action='store_true', help='restore this public B via one cold historical Fork')
     parser.add_argument('--gate-c', choices=GATE_C_MODES)
     parser.add_argument('--gate-b', action='store_true', help='use the approved memcg donor and two physical slots')
+    parser.add_argument('--gate-b-fork-reply-loss', action='store_true',
+                        help='abandon the initial reply after admission of the original whole-root cold Fork')
     parser.add_argument('--gate-b-delete-shared', action='store_true',
                         help='logically delete B while its original historical reader is held')
     parser.add_argument('--gate-b-branch-restore', action='store_true', help='Save and Restore a published branch beside its sibling')
@@ -722,6 +725,13 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
          'A/B/C expiry needs time beyond the original A retention interval')
     fault = (args.whole_root_fork_fault_directory, args.whole_root_fork_fault_seal,
              args.whole_root_fork_fault_seal_sha256)
+    need(not args.gate_b_fork_reply_loss or
+         (args.gate_b and args.cold_fork and all(package_inputs) and matrix_configure is None
+          and not any(fault) and not any((args.gate_c, args.gate_b_branch_restore, args.gate_b_live_restore,
+                                         args.gate_b_delete_shared, args.gate_b_prepare_failure_directory,
+                                         args.gate_a_save_cleanup_exit, args.gate_a_save_reply_loss,
+                                         args.whole_root_abc))),
+         'Fork reply loss requires one ordinary whole-root cold deployment')
     need(args.whole_root_abc is None or
          (all(package_inputs) and args.gate_b and args.cold_fork and matrix_configure is None
           and not any((args.gate_c, args.gate_b_branch_restore, args.gate_b_live_restore,
@@ -761,6 +771,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     scenario = ('whole-root-save-reply-loss' if args.gate_a_save_reply_loss else
                 'whole-root-save-cleanup-exit' if args.gate_a_save_cleanup_exit else
                 'whole-root-fork-partial-start' if all(fault) else
+                'whole-root-fork-reply-loss' if args.gate_b_fork_reply_loss else
                 'session-restore-prepare-failure' if args.gate_b_prepare_failure_directory else
                 'delete-shared' if args.gate_b_delete_shared else
                 'branch-restore' if args.gate_b_branch_restore else

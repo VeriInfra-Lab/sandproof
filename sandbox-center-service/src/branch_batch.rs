@@ -144,6 +144,14 @@ impl BranchBatchRecord {
         }
     }
 
+    pub(crate) fn begin_historical_material_cleanup(&mut self) -> Result<(), BatchError> {
+        if self.parent_exit.is_some() || !matches!(self.state, State::Pending {}) {
+            return Err(BatchError::WrongPhase);
+        }
+        self.begin_cleanup(BranchStartFailure::CheckpointUnavailable);
+        Ok(())
+    }
+
     /// Call after physical cleanup (or an authoritative observation of the
     /// original VM's loss). A timeout or absent PID list is insufficient.
     pub(crate) fn confirm_cleanup(

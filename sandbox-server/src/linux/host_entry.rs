@@ -493,6 +493,9 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
 /// and non-waiting work gate. Service shutdown is not a VM-destroy operation.
 pub(crate) async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     let host = assemble(path)?;
+    if crate::restore_freeze_evidence_enabled() {
+        receiver::start_restore_freeze_evidence();
+    }
     let lifecycle = host.receiver.facade.lifecycle();
     let server = InternalServer::new(host.tls, host.node, host.limits, host.receiver)
         .with_center_peer(host.center_peer)?;

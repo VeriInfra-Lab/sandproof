@@ -22,6 +22,12 @@ Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
 新增选择性读回及来宾记录未纳入既有传输证明，原 DataDrain/Tunnel 生成根和冻结摘要
 保持原登记。受控的来宾盘及 Host 输出分别按实际候选验收。
 
+冻结诊断的后继在同一原操作记录内存响应 pin、宿主排空、来宾源探测、
+请求帧完整写出、Freeze 返回及诊断读回分类。日志使用有界队列，错误和重复照原结果处理，
+不会补造 guest 回执。原 DataDrain 查询体、核心决定和登记的 Lean 生成根保持原内容。
+本次修改了应用排空调用点和 770 帧传输外层，工程回归分别覆盖返回分支和明确的帧发送边界。
+旧证明仍绑定原冻结版本，本次没有新增传输或诊断控制流的形式对应。
+
 ## 已派发 Prepare 后原载体结束的 Restore（#1183）
 
 原宿主退役事务将已派发 Prepare 的持久证据与原 native carrier、Destroy、围栏和 B
@@ -669,6 +675,9 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
 读者、物理后继和精确退额的实际 Redis 变更在
 [material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+历史 Fork 的确定损坏将证据保留在原操作行，按同一 Redis CAS 先进入清退，再凭原批次全量清理
+与同一 B 读者释放回执提交既有 `checkpoint_unavailable`。宿主损坏分类、持久回执和
+这条清退终局联结尚未纳入 CenterPublication 的定理；原局部模型的阶段投影函数未改动。
 中心仅在原 Save 和关联 Delete 的结果期限及各自窗口均结束、原宿主物理退役确认后，
 回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
 原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，
@@ -693,6 +702,11 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 `finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
 中心 `confirm_checkpoint_reader_release` 绑定这些字段及稳定摘要。
 这两条桥接暂沿用条件模型，未产生 Rust 抽取或 Lean 实现对应。
+历史 Fork 的确定性封存变化另由原宿主准备事务提交。局部模型仍复用原认证节点、
+原操作和读者释放条件。原 SQLite 派发标记、封存文件身份读回、PID 与启动时钟的
+守卫、损坏回执重开及私有传输在这一后继上没有完整实现证明。
+损坏回执的 wire 载体字段在普通与 durable 构建中共用，宿主仍由原 journal 解析原生载体。
+旧序列化字节与新回执的相等性由回归检查，不属于局部模型的定理。
 实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
 局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
 [#1185 退役寿命](../verification/experiments/checkpoint-retirement-lifetime/README.md)增加待验收的局部轨迹及退额见证，
@@ -2033,6 +2047,17 @@ Create 仍读取其原接受键与启动截止时间。终止、拒绝、错键�
 它复用原加载身份检查，要求当前关闭授权、同沙箱/owner/运行代、原来源与密封计划及当前尝试匹配，
 并拒绝其它未知动作；围栏可先行，原 Prepare、材料使用引用和预算仍保留。
 原 Create 补偿判定及 Stop、AbortPrepare、Cleanup、失败发布和退额条件不变。
+
+### 原 Create 启动未派发的宿主清退
+
+现有 `DispatchPrepare` 的打开围栏前置、终止后的派发撤销及原 `AbortPrepare`
+回执归约沿用原入口。在线和启动恢复在领取后读取同一 SQLite 的原操作、
+第一打开围栏 `Ready` 行、终止围栏成功与已领取的 `AbortPrepare`；同一 VM
+或网络槽有 `PrepareVm` 记录即拒绝。宿主持续持有原物理槽位门，复核原代
+围栏、现存槽文件全坐标及空槽物证。持许可但物证不足时保持原动作未知。
+原回执仍由原归约接受。该读回许可、宿主围栏与资源观察的组合
+尚无完整证明。已有原归约与历史冻结记录仅覆盖各自登记的输入。
+
 此修改基于 `7651acbae52f5b076910bb1a40b4a13b751dc780` 的新 Rust 实现，尚未重新抽取或形式证明；
 真实 SQLite claim、受控物理回执组件、实机和完整入口的结果必须分别绑定后续精确提交，
 不能由既有定理或先前候选的绿灯推导本修改已通过。

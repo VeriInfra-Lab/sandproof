@@ -5,7 +5,13 @@ use super::{
 };
 use crate::{
     CheckpointReadMaterial, JournalError,
-    application::HostBranchParent,
+    application::{
+        HostBranchParent,
+        branching::{
+            BranchControlAction,
+            historical::{HistoricalMaterialCorruption, HistoricalPrepareCall},
+        },
+    },
     capture::SourceProcessIdentity,
     controller::{
         CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
@@ -35,10 +41,16 @@ pub struct CheckpointPreparationRequest<'a> {
 
 type PreparationObservation =
     Result<ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>, JournalError>;
+type HistoricalPreparationOutcome =
+    ControlFlow<Box<HistoricalMaterialCorruption>, CheckpointPreparationStatus>;
+enum PreparationExchange {
+    Observed(PreparationObservation),
+    Changed(ContentDigest),
+}
 type PreparePermit<'a> = &'a mut dyn FnMut(usize, &ContentDigest) -> Result<bool, JournalError>;
 
 /// The original guest adapter verifies import before requesting its one-time
-/// prepare permit. Observe never restarts import or reopens material files.
+/// prepare permit. Observe never restarts import.
 pub enum CheckpointPreparationIo<'a> {
     Prepare(&'a mut [CheckpointReadMaterial], PreparePermit<'a>),
     Observe(&'a [Option<ContentDigest>], PreparePermit<'a>),
@@ -94,6 +106,37 @@ impl<H: ControllerHost> ControllerApplication<H> {
         connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
         guest: impl FnOnce(&B, u64, CheckpointPreparationIo<'_>) -> PreparationObservation,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
+        match self.drive_preparation(request, None, connect, guest)? {
+            ControlFlow::Continue(status) => Ok(status),
+            ControlFlow::Break(_) => Err(ApplicationError::Conflict),
+        }
+    }
+
+    /// Check the original historical claim while driving its existing journaled preparation.
+    /// # Errors
+    /// An unauthenticated claim or an inconclusive write does not return a corruption receipt.
+    pub fn drive_historical_checkpoint_preparation<B>(
+        &self,
+        request: &CheckpointPreparationRequest<'_>,
+        call: &HistoricalPrepareCall,
+        connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
+        guest: impl FnOnce(&B, u64, CheckpointPreparationIo<'_>) -> PreparationObservation,
+    ) -> Result<HistoricalPreparationOutcome, ApplicationError> {
+        validate_historical_claim(request, call)?;
+        self.drive_preparation(request, Some(call), connect, guest)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one carrier gate spans original preparation and its durable outcome"
+    )]
+    fn drive_preparation<B>(
+        &self,
+        request: &CheckpointPreparationRequest<'_>,
+        historical: Option<&HistoricalPrepareCall>,
+        connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>,
+        guest: impl FnOnce(&B, u64, CheckpointPreparationIo<'_>) -> PreparationObservation,
+    ) -> Result<HistoricalPreparationOutcome, ApplicationError> {
         let &CheckpointPreparationRequest {
             context,
             root,
@@ -144,13 +187,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .checkpoint_preparation(root, &binding)
             .map_err(map_journal)?;
+        if let Some(call) = historical
+            && let Some(receipt) = inner
+                .journal
+                .checkpoint_fork_corruption(root, &binding, call)
+                .map_err(map_journal)?
+        {
+            return Ok(ControlFlow::Break(receipt));
+        }
         let evidence = match (&status, action) {
             (CheckpointPreparationStatus::Absent, CheckpointPreparationAction::Prepare) => None,
             (
                 CheckpointPreparationStatus::Unknown(evidence),
                 CheckpointPreparationAction::Observe,
             ) => Some(evidence.as_slice()),
-            _ => return Ok(status),
+            _ => return Ok(ControlFlow::Continue(status)),
         };
         let _gate = inner
             .host
@@ -165,7 +216,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            require_restore_drain(&inner, &binding)?;
+            require_restore_drain(&inner, &binding, None)?;
         }
         let driver = connect(&inner.host, &carrier, &process)?;
         let generation = carrier.generation();
@@ -175,16 +226,66 @@ impl<H: ControllerHost> ControllerApplication<H> {
             reader_profiles,
         )?;
         let readers = reader.as_ref().map(std::slice::from_ref);
-        let observed =
-            exchange_checkpoint_preparation(&mut inner, root, &binding, evidence, readers, |io| {
-                guest.take().ok_or(JournalError::InvalidHostEvidence)?(&driver, generation, io)
-            })?;
+        let observed = exchange_checkpoint_preparation(
+            &mut inner,
+            root,
+            &binding,
+            evidence,
+            readers,
+            historical,
+            |io| guest.take().ok_or(JournalError::InvalidHostEvidence)?(&driver, generation, io),
+        )?;
         // Transport completion alone cannot record new evidence for an exited
         // VMM or a recycled PID. The production connector verifies the same
         // process from committed Prepare/Activate both times.
         connect(&inner.host, &carrier, &process)?;
-        record_checkpoint_preparation(&mut inner, &binding, observed).map_err(map_journal)
+        match observed {
+            PreparationExchange::Observed(observed) => {
+                record_checkpoint_preparation(&mut inner, &binding, observed)
+                    .map(ControlFlow::Continue)
+                    .map_err(map_journal)
+            }
+            PreparationExchange::Changed(witness) => inner
+                .journal
+                .record_checkpoint_fork_corruption(
+                    root,
+                    &binding,
+                    historical.ok_or(ApplicationError::Conflict)?,
+                    witness,
+                )
+                .map(ControlFlow::Break)
+                .map_err(map_journal),
+        }
     }
+}
+
+fn validate_historical_claim(
+    request: &CheckpointPreparationRequest<'_>,
+    call: &HistoricalPrepareCall,
+) -> Result<(), ApplicationError> {
+    let original = request.original;
+    let work = &original.reader;
+    let claim = &call.material;
+    let appropriate = match (&call.branches.action, call.selected.is_empty()) {
+        (BranchControlAction::Start {}, true) => CheckpointPreparationAction::Prepare,
+        (BranchControlAction::Observe {}, true) => CheckpointPreparationAction::Observe,
+        (BranchControlAction::Start {}, false) => CheckpointPreparationAction::Read,
+        _ => return Err(ApplicationError::Conflict),
+    };
+    if original.domain != CheckpointPreparationDomain::Fork
+        || request.action != appropriate
+        || !call.valid_for(request.context)
+        || work.destination.as_ref() != Some(&claim.destination)
+        || claim.reader != work.operation
+        || claim.node != work.node
+        || claim.checkpoint.as_str() != work.material.checkpoint.as_str()
+        || claim.manifest != work.material.manifest
+        || claim.adoption != work.material.adoption
+        || call.original_prepare != original.original_prepare
+    {
+        return Err(ApplicationError::Conflict);
+    }
+    Ok(())
 }
 
 fn record_checkpoint_preparation<H: ControllerHost>(
@@ -213,8 +314,9 @@ fn exchange_checkpoint_preparation<H: ControllerHost>(
     binding: &PreparationBinding<'_>,
     evidence: Option<&[Option<ContentDigest>]>,
     readers: Option<&[ContentDigest]>,
+    historical: Option<&HistoricalPrepareCall>,
     guest: impl FnOnce(CheckpointPreparationIo<'_>) -> PreparationObservation,
-) -> Result<PreparationObservation, ApplicationError> {
+) -> Result<PreparationExchange, ApplicationError> {
     let work = &binding.original.reader;
     match evidence {
         None => {
@@ -222,18 +324,29 @@ fn exchange_checkpoint_preparation<H: ControllerHost>(
                 .journal
                 .claim_checkpoint_preparation(root, binding, readers)
                 .map_err(map_journal)?;
-            let (_, mut materials) = inner
-                .journal
-                .open_checkpoint_reader(root, work, readers)
-                .map_err(map_journal)?;
+            let mut materials = if let Some(call) = historical {
+                match inner
+                    .journal
+                    .open_historical_checkpoint_reader(root, work, readers, &call.material)
+                    .map_err(map_journal)?
+                {
+                    Ok(materials) => materials,
+                    Err(witness) => return Ok(PreparationExchange::Changed(witness)),
+                }
+            } else {
+                inner
+                    .journal
+                    .open_checkpoint_reader(root, work, readers)
+                    .map_err(map_journal)?
+                    .1
+            };
             let mut permit = |ordinal, plan: &ContentDigest| {
                 inner
                     .journal
                     .permit_checkpoint_prepare(binding, ordinal, plan)
             };
-            Ok(guest(CheckpointPreparationIo::Prepare(
-                &mut materials,
-                &mut permit,
+            Ok(PreparationExchange::Observed(guest(
+                CheckpointPreparationIo::Prepare(&mut materials, &mut permit),
             )))
         }
         Some(evidence) => {
@@ -241,14 +354,28 @@ fn exchange_checkpoint_preparation<H: ControllerHost>(
                 .journal
                 .require_checkpoint_preparation_reader(work, readers)
                 .map_err(map_journal)?;
+            // A lost corruption commit can leave the original claim with no
+            // Prepare grant. Recheck only its seal metadata. A prior grant or
+            // candidate observation leaves the original guest path in charge.
+            if let Some(call) = historical
+                && inner
+                    .journal
+                    .checkpoint_fork_undispatched(binding)
+                    .map_err(map_journal)?
+                && let Err(witness) = inner
+                    .journal
+                    .open_historical_checkpoint_reader(root, work, readers, &call.material)
+                    .map_err(map_journal)?
+            {
+                return Ok(PreparationExchange::Changed(witness));
+            }
             let mut permit = |ordinal, plan: &ContentDigest| {
                 inner
                     .journal
                     .permit_checkpoint_prepare(binding, ordinal, plan)
             };
-            Ok(guest(CheckpointPreparationIo::Observe(
-                evidence,
-                &mut permit,
+            Ok(PreparationExchange::Observed(guest(
+                CheckpointPreparationIo::Observe(evidence, &mut permit),
             )))
         }
     }

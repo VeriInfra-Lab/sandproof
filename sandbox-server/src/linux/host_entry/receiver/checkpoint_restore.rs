@@ -1,6 +1,7 @@
 //! The registered production host's in-place restore calls.
 
 mod freeze_stage;
+pub(in crate::linux::host_entry) use freeze_stage::start as start_restore_freeze_evidence;
 
 use super::RegisteredHost;
 use sandproof_controller_service::{
@@ -12,8 +13,8 @@ use sandproof_controller_service::{
     },
 };
 use sandproof_host_service::checkpoint_material::restore::{
-    RegisteredRestorePlan, RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess,
-    RestoreGuestTransport,
+    RegisteredRestorePlan, RestoreFreezeMode, RestoreGuestEffect, RestoreGuestObservation,
+    RestoreGuestProcess, RestoreGuestTransport,
 };
 use sandproof_internal::{
     ReceiveError,
@@ -35,18 +36,6 @@ use sandproof_protocol::{
     lifecycle::{AuthenticatedCenterContext, ContentDigest},
 };
 use std::path::PathBuf;
-
-// Registration checks this revision and its protected descriptor against the
-// original accepted Create before this control path can run.
-fn supports_freeze_if_unstarted(revision: &str) -> bool {
-    matches!(
-        revision,
-        "stable-memcg-session-fenced-resume-v1"
-            | "stable-memcg-session-fenced-resume-v2"
-            | "stable-memcg-session-fenced-resume-v3"
-            | freeze_stage::REVISION
-    )
-}
 
 #[derive(Clone, Copy)]
 enum FreezeDispatch {
@@ -261,7 +250,7 @@ impl RegisteredHost {
         }
         let frozen = result.map_err(restore_receive_error)?;
         if matches!(freeze_dispatch, FreezeDispatch::Resume)
-            && !supports_freeze_if_unstarted(original.template_revision().as_str())
+            && original.freeze_mode() == RestoreFreezeMode::Legacy
         {
             return Ok(None);
         }
@@ -1058,41 +1047,75 @@ impl RegisteredHost {
         if progress.next_action() != Some(RecoveryAction::DrainAndFreezeSource) {
             return Err(ApplicationError::Conflict);
         }
-        let ingress = match dispatch {
-            FreezeDispatch::Resume => CheckpointRestoreIngress::ResumePreparation,
-            FreezeDispatch::Initial | FreezeDispatch::Observe => CheckpointRestoreIngress::Drained,
-        };
-        self.restore_control(
-            context,
-            root,
-            original,
-            ingress,
-            move |plan, mut guest, _, _, _, _| {
-                let Some(source) = plan.guest().observe_source(&mut guest)? else {
-                    return Ok(None);
-                };
-                if supports_freeze_if_unstarted(plan.template_revision().as_str())
-                    && !matches!(dispatch, FreezeDispatch::Observe)
-                {
-                    let outcome = plan
-                        .guest()
-                        .freeze_source_if_unstarted(&progress, source, &mut guest);
-                    if let Ok(ref observation) = outcome {
-                        freeze_stage::record(&plan, guest, observation.is_some());
-                    }
-                    return outcome;
-                }
-                plan.guest().drive_registered_effect(
-                    &progress,
-                    source,
-                    None,
-                    None,
-                    !matches!(dispatch, FreezeDispatch::Initial),
-                    &mut guest,
-                )
+        let trace = freeze_stage::Trace::for_plan(&original);
+        let drain = trace.clone().map(
+            |trace| -> Box<sandproof_controller_service::application::RestoreDrainObserver> {
+                Box::new(move |check, result| trace.drain(check, result))
             },
-        )
-        .await
+        );
+        let ingress = match dispatch {
+            FreezeDispatch::Resume => CheckpointRestoreIngress::ResumePreparation(drain),
+            FreezeDispatch::Initial | FreezeDispatch::Observe => {
+                CheckpointRestoreIngress::Drained(drain)
+            }
+        };
+        let outer_trace = trace.clone();
+        let outcome = self
+            .restore_control(
+                context,
+                root,
+                original,
+                ingress,
+                move |plan, mut guest, _, _, _, _| {
+                    let source = plan.guest().observe_source(&mut guest);
+                    if let Some(trace) = &trace {
+                        trace.boundary("source-probe", freeze_stage::observed_result(&source));
+                    }
+                    let Some(source) = source? else {
+                        return Ok(None);
+                    };
+                    if plan.freeze_mode() != RestoreFreezeMode::Legacy
+                        && !matches!(dispatch, FreezeDispatch::Observe)
+                    {
+                        let mut transport = freeze_stage::FreezeTransport {
+                            guest,
+                            trace: trace.as_ref(),
+                        };
+                        let outcome = plan.guest().freeze_source_if_unstarted(
+                            &progress,
+                            source,
+                            &mut transport,
+                        );
+                        if let Some(trace) = &trace {
+                            trace
+                                .boundary("freeze-return", freeze_stage::observed_result(&outcome));
+                            match &outcome {
+                                Ok(observation) => {
+                                    trace.record(&plan, guest, observation.is_some());
+                                }
+                                Err(_) => trace.boundary("guest-diagnostic", "skipped-after-error"),
+                            }
+                        }
+                        return outcome;
+                    }
+                    if let Some(trace) = &trace {
+                        trace.boundary("freeze-path", "observe-only");
+                    }
+                    plan.guest().drive_registered_effect(
+                        &progress,
+                        source,
+                        None,
+                        None,
+                        !matches!(dispatch, FreezeDispatch::Initial),
+                        &mut guest,
+                    )
+                },
+            )
+            .await;
+        if let Some(trace) = outer_trace {
+            trace.boundary("control-return", freeze_stage::control_result(&outcome));
+        }
+        outcome
     }
 
     async fn restore_control<T: Send + 'static>(
