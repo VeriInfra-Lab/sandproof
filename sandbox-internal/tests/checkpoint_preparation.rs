@@ -36,7 +36,9 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, AuthenticatedCenterContext, CenterIdentity, ContentDigest,
-        LifecycleAccessIdentity, OperationKey, PROTOCOL_VERSION, ResumeObservation,
+        ExpectedSession, LifecycleAccessIdentity, LifecycleOperation, LifecycleRequest,
+        OperationBinding, OperationKey, PROTOCOL_VERSION, ResumeObservation, RetentionBinding,
+        TerminalLifecycleObservation, TerminalStatus,
     },
 };
 use std::{
@@ -233,6 +235,8 @@ struct State {
     observed: u8,
     saved: u8,
     restored: u8,
+    dispatched_terminal: u8,
+    terminal_prepared: Option<ContentDigest>,
     selected: Option<RestoreActivationPermit>,
     source_retired: bool,
     source_resumed: Option<RestorePhaseCall>,
@@ -260,7 +264,22 @@ impl LifecycleReceiver for Receiver {
             context,
             AuthenticatedCenterContext::from_verified_peer_registration(center(), node())
         );
-        self.0.lock().unwrap().restored += 1;
+        let mut state = self.0.lock().unwrap();
+        if let RestorePreparationAction::FinishDispatchedAfterTerminal { terminal, .. } =
+            call.action
+        {
+            state.dispatched_terminal += 1;
+            return Ok(Some(RestorePreparationReceipt {
+                dispatch: call.dispatch,
+                status: RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                    terminal,
+                    prepared: state.terminal_prepared,
+                    reader: digest(36),
+                    evidence: digest(37),
+                },
+            }));
+        }
+        state.restored += 1;
         Ok(Some(RestorePreparationReceipt {
             dispatch: call.dispatch,
             status: RestorePreparationStatus::Prepared {
@@ -526,6 +545,93 @@ impl ValidationReceiver for Receiver {
     }
 }
 
+async fn check_dispatched_terminal(
+    client: &InternalClient,
+    foreign: &InternalClient,
+    restore: &RestorePreparationCall,
+    state: &Mutex<State>,
+) {
+    let carrier = &restore.dispatch.carrier;
+    let terminal = TerminalLifecycleObservation {
+        request: AcceptedLifecycleIntent {
+            request: LifecycleRequest {
+                binding: OperationBinding {
+                    protocol_version: PROTOCOL_VERSION,
+                    node: carrier.node.clone(),
+                    session: carrier.session.clone(),
+                    key: OperationKey {
+                        sequence: 7.try_into().unwrap(),
+                        ..carrier.operation.clone()
+                    },
+                    expected: ExpectedSession::Version(carrier.accepted_version),
+                },
+                operation: LifecycleOperation::Destroy {},
+            },
+            accepted_version: carrier.accepted_version + 1,
+            center: carrier.center.clone(),
+            retention: RetentionBinding {
+                slot: 1,
+                window: 1.try_into().unwrap(),
+            },
+        },
+        status: TerminalStatus::Cleaned,
+    };
+    let call = |terminal: TerminalLifecycleObservation, expected_prepared| RestorePreparationCall {
+        dispatch: restore.dispatch.clone(),
+        action: RestorePreparationAction::FinishDispatchedAfterTerminal {
+            terminal: Box::new(terminal),
+            expected_prepared,
+        },
+    };
+
+    let unknown = call(terminal.clone(), None);
+    assert!(foreign.checkpoint_restore(&unknown).await.is_err());
+    let mut other = terminal.clone();
+    other.request.request.binding.key.owner = "foreign-owner".try_into().unwrap();
+    assert!(client.checkpoint_restore(&call(other, None)).await.is_err());
+    assert!(
+        client
+            .checkpoint_restore(&call(terminal.clone(), Some(digest(0))))
+            .await
+            .is_err()
+    );
+    assert_eq!(state.lock().unwrap().dispatched_terminal, 0);
+    let received = client.checkpoint_restore(&unknown).await.unwrap().unwrap();
+    assert_eq!(received.dispatch, unknown.dispatch);
+    assert_eq!(
+        received.status,
+        RestorePreparationStatus::EndedDispatchedAfterTerminal {
+            terminal: Box::new(terminal.clone()),
+            prepared: None,
+            reader: digest(36),
+            evidence: digest(37),
+        }
+    );
+    state.lock().unwrap().terminal_prepared = Some(digest(12));
+    let known = call(terminal.clone(), Some(digest(12)));
+    assert_eq!(
+        client
+            .checkpoint_restore(&known)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RestorePreparationStatus::EndedDispatchedAfterTerminal {
+            terminal: Box::new(terminal.clone()),
+            prepared: Some(digest(12)),
+            reader: digest(36),
+            evidence: digest(37),
+        },
+    );
+    assert!(
+        client
+            .checkpoint_restore(&call(terminal, Some(digest(13))))
+            .await
+            .is_err()
+    );
+    assert_eq!(state.lock().unwrap().dispatched_terminal, 3);
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -668,6 +774,7 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
             prepared: digest(12)
         }
     );
+    check_dispatched_terminal(&client, &foreign, &restore, &state).await;
     let forked = client.historical_prepare(&fork).await.unwrap();
     assert_eq!(forked.original, fork);
     assert_eq!(

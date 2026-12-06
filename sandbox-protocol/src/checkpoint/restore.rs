@@ -120,6 +120,15 @@ pub enum RestorePreparationStatus {
         reader: ContentDigest,
         evidence: ContentDigest,
     },
+    /// An issued Prepare's reader closed after the exact native carrier retired.
+    /// A missing Prepare digest records an issued request with unknown result.
+    EndedDispatchedAfterTerminal {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared: Option<ContentDigest>,
+        reader: ContentDigest,
+        evidence: ContentDigest,
+    },
     /// Original host has durably fenced preparation after a known failure.
     /// Final cleanup and source readiness are reported independently.
     CleaningUp {

@@ -281,8 +281,9 @@ class RestoreGuest:
         original = {"plan": plan.wire(), "source": asdict(target), "process": asdict(process)}
         reply = {"version": VERSION, **original}
         row = self._load(plan)
-        if action == _FREEZE_ONCE or (action == _FREEZE and self.product is not None):
-            if row is not None:
+        freeze_once = action == _FREEZE_ONCE or (action == _FREEZE and self.product is not None)
+        if freeze_once:
+            if row is not None and row["phase"] != "fencing_sdk":
                 action = _OBSERVE
             else:
                 candidate = self.owner._row(self.owner.state / (plan.operation_id + ".json"), plan)
@@ -300,15 +301,26 @@ class RestoreGuest:
             if row is None:
                 if action != _FREEZE:
                     return dict(reply, status="unknown")
-                row = self._begin(plan, target, process, original)
-            elif action != _OBSERVE:
+                row = self._begin(plan, target, process, original,
+                                  fence_first=freeze_once and self.ingress is not None)
+            elif action != _OBSERVE and not (freeze_once and row["phase"] == "fencing_sdk"):
                 row = self._advance(plan, target, process, row, action, request.get("prepared"), route)
+            if row["phase"] == "fencing_sdk":
+                if (not freeze_once or action != _FREEZE or self.ingress is None
+                        or self.effects.source_state(target, process, row["scope"]) not in _RUNNING):
+                    return dict(reply, status="unknown")
+                self._require_original_source(plan, target, original, row["scope"])
+                self.ingress.fence(plan, target)
+                # Only the SDK fence can be resumed across this boundary.
+                # Once this worker intent is durable, the same key observes.
+                row["phase"] = "freezing"
+                self._store(plan, row)
+            elif self.ingress is not None and row["phase"] == "freezing" and action == _FREEZE:
+                self.ingress.fence(plan, target)
             if registered and action == _EXIT and not row.get("registered_retirement"):
                 row["registered_retirement"] = True
                 self._store(plan, row)
             if self.ingress is not None and row["phase"] not in {"source_continuing", "source_exited"}:
-                if row["phase"] == "freezing" and action == _FREEZE:
-                    self.ingress.fence(plan, target)
                 exited = (registered and row["phase"] == "exiting"
                           and self._retirement_worker_state(plan, target, process, row) == "exited")
                 if not exited and not self.ingress.fenced(plan, target):
@@ -375,7 +387,7 @@ class RestoreGuest:
             pass
         return dict(reply, status="unknown")
 
-    def _begin(self, plan, target, worker, original):
+    def _begin(self, plan, target, worker, original, *, fence_first):
         rows = list(self.directory.glob("*.json"))
         if len(rows) >= self.owner.max_plans:
             raise ValueError("restore history full")
@@ -385,14 +397,17 @@ class RestoreGuest:
                     and other["phase"] not in {"source_continuing", "source_exited"}):
                 raise ValueError("original source is already held for restore")
         _, identity = self.effects.source_binding(target, worker)
+        self._require_original_source(plan, target, original, identity)
+        if self.effects.source_state(target, worker, identity) not in _RUNNING:
+            raise ValueError("source cannot be reversibly frozen")
+        row = dict(original, phase="fencing_sdk" if fence_first else "freezing", scope=identity)
+        self._store(plan, row)
+        return row
+
+    def _require_original_source(self, plan, target, original, identity):
         if self.product is not None:
             self.product[0].require_source(plan, original, identity)
             self.product[2].lookup(target)
-        if self.effects.source_state(target, worker, identity) not in _RUNNING:
-            raise ValueError("source cannot be reversibly frozen")
-        row = dict(original, phase="freezing", scope=identity)
-        self._store(plan, row)
-        return row
 
     def _advance(self, plan, target, process, row, action, prepared, route):
         phase = row["phase"]

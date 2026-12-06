@@ -35,7 +35,7 @@ use std::num::NonZeroU64;
 
 mod restore;
 pub(crate) use restore::restore_dispatch_in;
-pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost};
+pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost, DispatchedRestoreExit};
 
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
@@ -1259,6 +1259,7 @@ impl CheckpointLedger {
             .iter()
             .filter(|row| {
                 row.activated() && (row.source_retirement_pending() || row.reader_held())
+                    || row.reader_held() && row.retired_restore_activation().is_some()
                     || !row.settled()
                         && matches!(
                             row.recovery_selection(),

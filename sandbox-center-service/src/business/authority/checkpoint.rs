@@ -10,14 +10,16 @@ use crate::{
     application::authority_error,
     checkpoint::{
         Allocation, CheckpointPlan, CheckpointReceipt, CheckpointRetirementHost, CheckpointWork,
-        ForkPlacement, ForkRouteRegistration, HostDisposition, MaterialParent, MaterialRetirement,
-        MaterialRetirementProgress, MaterialRetirementReceipt, RecoverySelection,
-        RestoreSourceRelease, source, target,
+        DispatchedRestoreExit, ForkPlacement, ForkRouteRegistration, HostDisposition,
+        MaterialParent, MaterialRetirement, MaterialRetirementProgress, MaterialRetirementReceipt,
+        RecoverySelection, RestoreSourceRelease, source, target,
     },
 };
 use sandproof_api::PortError;
 use sandproof_center_core::DecisionError;
-use sandproof_controller_service::CheckpointMaterialReaderReleased;
+use sandproof_controller_service::{
+    CheckpointMaterialReaderReleased, DispatchedRestoreTerminalReceipt,
+};
 use sandproof_internal::checkpoint_restore::{
     RestorePhaseAction, RestorePhaseCall, RestorePhaseReceipt, RestorePhaseStatus,
 };
@@ -1082,6 +1084,64 @@ impl SharedBusinessAuthority {
         Ok(record
             .restore_exit_observation()
             .map(|(dispatch, terminal)| (dispatch, terminal.clone())))
+    }
+
+    /// Read the exact terminal observation for an issued original Restore.
+    ///
+    /// # Errors
+    /// A missing record or a foreign node cannot select this work.
+    pub fn checkpoint_dispatched_restore_exit(
+        &self,
+        host: &NodeIdentity,
+        key: &OperationKey,
+    ) -> Result<Option<DispatchedRestoreExit>, PortError> {
+        let current = self.snapshot()?;
+        let record = current
+            .metadata
+            .checkpoints
+            .as_ref()
+            .and_then(|ledger| ledger.find(key))
+            .filter(|record| &record.plan().host == host)
+            .ok_or(PortError::NotFound)?;
+        Ok(record
+            .work()
+            .material_reader_held
+            .then(|| record.dispatched_restore_exit())
+            .flatten())
+    }
+
+    /// Settle the original dispatched Restore using the authenticated host's
+    /// durable native-retirement proof.
+    ///
+    /// # Errors
+    /// A changed original dispatch, terminal, prepared digest or reader, and
+    /// uncertain authority state preserve the existing responsibility.
+    pub fn confirm_checkpoint_dispatched_restore_exit(
+        &self,
+        host: &NodeIdentity,
+        dispatch: &RestoreDispatch,
+        proof: &DispatchedRestoreTerminalReceipt,
+        now_ms: u64,
+    ) -> Result<(), PortError> {
+        let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
+        let mut next = authority.snapshot_envelope().map_err(authority_error)?;
+        let ledger = next
+            .metadata
+            .checkpoints
+            .as_mut()
+            .ok_or(PortError::NotFound)?;
+        let retention = ledger.limits().result_retention_ms;
+        let changed = ledger
+            .find_mut(&dispatch.operation)
+            .ok_or(PortError::NotFound)?
+            .settle_dispatched_restore_exit(host, dispatch, proof, now_ms, retention)
+            .map_err(|error| authority_error(error.into()))?;
+        if changed {
+            authority
+                .decide(|_| Ok((next, ())))
+                .map_err(authority_error)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn confirm_checkpoint_restore_ended_before_prepare(

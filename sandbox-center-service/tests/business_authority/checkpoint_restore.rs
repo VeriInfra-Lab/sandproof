@@ -721,3 +721,214 @@ fn claimed_restore_destroy_orders_late_preparation_without_releasing_its_reader(
         );
     }
 }
+
+#[test]
+fn dispatched_restore_center_settles_claimed_responses_by_original_key() {
+    for prepared in [None, Some(evidence())] {
+        check_dispatched_restore_center_settlement(false, prepared);
+    }
+}
+
+#[test]
+fn dispatched_restore_center_releases_finished_reader_without_changing_result() {
+    check_dispatched_restore_center_settlement(true, Some(evidence()));
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "checks both durable settlement forms, close and restart against the same fixture"
+)]
+fn check_dispatched_restore_center_settlement(
+    finished_first: bool,
+    host_prepared: Option<ContentDigest>,
+) {
+    use sandproof_center_service::checkpoint::DispatchedRestoreExit;
+    use sandproof_controller_service::{
+        CheckpointMaterialReaderReleased, DispatchedRestoreTerminalReceipt,
+        FencedRestoreTerminalReceipt,
+    };
+    use sandproof_protocol::{
+        checkpoint::{Failure, Outcome, restore::RestorePoll},
+        lifecycle::PublicDestroyRequest,
+    };
+
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (authority, host, key) = queued_restore(&fixture, &proxy);
+    let (dispatch, poll) = authority.checkpoint_restore_dispatch(&host, &key).unwrap();
+    assert_eq!(poll, RestorePoll::Start);
+    let plan = authority.checkpoint_work(&host, &key).unwrap().plan;
+    let selection = CheckpointReceipt {
+        disposition: prepared(&plan),
+        plan,
+    };
+    if finished_first {
+        authority
+            .reconcile_restore_selection(&host, &selection, NOW)
+            .unwrap();
+        let (permit, _) = authority
+            .checkpoint_restore_activation_dispatch(&host, &key, NOW)
+            .unwrap();
+        assert_eq!(permit.dispatch, dispatch);
+    }
+    let destroy = authority
+        .accept_public_destroy(
+            &key.owner,
+            dispatch.carrier.session.clone(),
+            &PublicDestroyRequest {
+                window: key.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: dispatch.carrier.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+        unreachable!();
+    };
+    let proof = DispatchedRestoreTerminalReceipt {
+        prepared: host_prepared,
+        settlement: FencedRestoreTerminalReceipt {
+            terminal: terminal.clone(),
+            evidence: ContentDigest::from_sha256([51; 32]),
+            reader: CheckpointMaterialReaderReleased {
+                operation: key.clone(),
+                node: host.clone(),
+                checkpoint: checkpoint.as_str().try_into().unwrap(),
+                manifest: dispatch.manifest,
+                adoption: dispatch.adoption,
+            },
+        },
+    };
+    let settle = |authority: &SharedBusinessAuthority, proof: &DispatchedRestoreTerminalReceipt| {
+        authority.confirm_checkpoint_dispatched_restore_exit(&host, &dispatch, proof, NOW)
+    };
+    let query = |authority: &SharedBusinessAuthority| {
+        authority
+            .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+            .unwrap()
+    };
+    let still_held = |authority: &SharedBusinessAuthority| {
+        authority
+            .checkpoint_work(&host, &key)
+            .unwrap()
+            .material_reader_held
+    };
+    assert_eq!(
+        authority
+            .checkpoint_dispatched_restore_exit(&host, &key)
+            .unwrap(),
+        None
+    );
+    assert_eq!(settle(&authority, &proof), Err(PortError::Conflict));
+    assert!(still_held(&authority));
+
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    assert_eq!(
+        authority
+            .checkpoint_dispatched_restore_exit(&host, &key)
+            .unwrap(),
+        Some(DispatchedRestoreExit {
+            dispatch: dispatch.clone(),
+            terminal,
+            expected_prepared: finished_first.then(evidence),
+        })
+    );
+    let before = query(&authority);
+    assert_eq!(
+        before.outcome,
+        if finished_first {
+            Outcome::Failed {
+                reason: Failure::TargetEnded,
+            }
+        } else {
+            Outcome::Reconciling {}
+        }
+    );
+    let saved = authority
+        .query_checkpoint(&key.owner, checkpoint, NOW)
+        .unwrap();
+    let mut wrong = proof.clone();
+    let mut other_destroy = destroy;
+    other_destroy.request.binding.key.sequence = 4.try_into().unwrap();
+    wrong.settlement.terminal = cleaned_observation(&other_destroy);
+    assert_eq!(settle(&authority, &wrong), Err(PortError::Conflict));
+    wrong = proof.clone();
+    wrong.settlement.reader.manifest = evidence();
+    assert_eq!(settle(&authority, &wrong), Err(PortError::Conflict));
+    let mut wrong_dispatch = dispatch.clone();
+    wrong_dispatch.original_prepare = ContentDigest::from_sha256([54; 32]);
+    assert_eq!(
+        authority.confirm_checkpoint_dispatched_restore_exit(&host, &wrong_dispatch, &proof, NOW),
+        Err(PortError::Conflict)
+    );
+    if finished_first {
+        wrong = proof.clone();
+        wrong.prepared = None;
+        assert_eq!(settle(&authority, &wrong), Err(PortError::Conflict));
+    }
+    assert!(still_held(&authority));
+    assert_eq!(query(&authority), before);
+
+    settle(&authority, &proof).unwrap();
+    let after = query(&authority);
+    assert_eq!(
+        after.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    if finished_first {
+        assert_eq!(after, before);
+    }
+    assert!(!still_held(&authority));
+    assert_eq!(
+        authority
+            .query_checkpoint(&key.owner, checkpoint, NOW)
+            .unwrap(),
+        saved
+    );
+    assert!(
+        authority
+            .query_checkpoint(&key.owner, checkpoint, saved.checkpoint_expires_at_ms)
+            .is_err()
+    );
+    let limit = authority.snapshot().unwrap().required_block_bytes();
+    drop(authority);
+    let (ledger, _) = RedisLedger::open(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    assert_eq!(
+        authority
+            .checkpoint_dispatched_restore_exit(&host, &key)
+            .unwrap(),
+        None
+    );
+    let (revision, payload) = fixture.durable_block();
+    settle(&authority, &proof).unwrap();
+    let (replayed, same_payload) = fixture.durable_block();
+    assert_eq!(
+        replayed,
+        revision + 1,
+        "only the original authority reaffirm"
+    );
+    assert_eq!(same_payload, payload);
+
+    wrong = proof;
+    wrong.settlement.evidence = ContentDigest::from_sha256([55; 32]);
+    assert_eq!(settle(&authority, &wrong), Err(PortError::Conflict));
+    assert_eq!(query(&authority), after);
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .restored_routes
+            .is_empty()
+    );
+}

@@ -93,7 +93,10 @@ fn forget_reader(
         if evidence.is_empty() || !evidence.len().is_multiple_of(32) {
             return Err(JournalError::CorruptStore);
         }
-        if evidence.chunks_exact(32).any(|slot| slot == [0; 32]) {
+        if evidence.chunks_exact(32).any(|slot| slot == [0; 32])
+            && !(closed_fence
+                && super::fenced_exit::dispatched_at_retirement(tx, operation)? == Some([0; 32]))
+        {
             let finished_restore = evidence.as_slice() == [0; 32]
                 && super::preparation::rollback(tx, operation)?.is_some_and(|(_, issued)| issued == 2)
                 && tx.query_row(

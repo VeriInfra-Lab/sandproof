@@ -1161,7 +1161,11 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
         lifecycle::{ContentDigest, LifecycleAccessIdentity},
     };
 
-    for prepare_first in [false, true] {
+    for phase in ["fenced", "unissued", "dispatched", "prepared", "rollback"] {
+        let issued = matches!(phase, "dispatched" | "prepared" | "rollback");
+        let settle_dispatched = matches!(phase, "dispatched" | "prepared");
+        let prepared = (phase == "prepared").then(|| ContentDigest::from_sha256([42; 32]));
+        let expect_retirement = phase == "fenced" || settle_dispatched;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let material = dir.path().join("materials");
@@ -1260,7 +1264,7 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
             domain: CheckpointPreparationDomain::Restore,
             restore_branch: None,
             source_route: None,
-            reader: work,
+            reader: work.clone(),
             original_prepare: dispatch.original_prepare,
             runtime_id: "vm-c".try_into().unwrap(),
             runtime_generation: carrier.generation().try_into().unwrap(),
@@ -1284,10 +1288,12 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
                 .unwrap(),
             RestoreFenceStatus::Closed
         );
-        if prepare_first {
+        if phase != "fenced" {
             journal
                 .claim_checkpoint_preparation(&material, &binding, None)
                 .unwrap();
+        }
+        if issued {
             assert!(
                 journal
                     .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
@@ -1295,6 +1301,32 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
             );
         }
 
+        if let Some(evidence) = prepared {
+            journal
+                .record_checkpoint_preparation(&binding, vec![Some(evidence)])
+                .unwrap();
+        }
+        if phase == "rollback" {
+            journal
+                .record_checkpoint_restore_refusal(&binding, ContentDigest::from_sha256([43; 32]))
+                .unwrap();
+        }
+        let mut independent_reader = work;
+        independent_reader.operation.sequence = 100.try_into().unwrap();
+        independent_reader.destination = None;
+        journal
+            .with_checkpoint_reader(&material, &independent_reader, |_| Ok(()))
+            .unwrap();
+
+        if phase == "dispatched" {
+            // An existing v1 journal can still retire its old dispatch when
+            // optional checkpoint configuration has not run on restart.
+            journal
+                .journal
+                .connection
+                .execute("DROP TABLE host_checkpoint_restore_dispatched_exit", [])
+                .unwrap();
+        }
         let close = clean_native(&mut journal, &create, local);
         let reserved_bytes = adopted.reserved_bytes;
         let project = |input: &crate::FencedRestorePlanInput| {
@@ -1304,7 +1336,18 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
             assert_eq!(input.material_budget.get(), reserved_bytes);
             Ok(original.clone())
         };
-        let finish = |journal: &mut ControllerJournal, dispatch: &RestoreDispatch| {
+        let finish_dispatched =
+            |journal: &mut ControllerJournal, dispatch: &RestoreDispatch, expected| {
+                journal.finish_dispatched_restore_after_terminal(
+                    &material,
+                    dispatch,
+                    (&close.terminal, expected),
+                    &context,
+                    project,
+                    &mut NeverCrash,
+                )
+            };
+        let finish_unprepared = |journal: &mut ControllerJournal, dispatch: &RestoreDispatch| {
             journal.finish_fenced_restore_after_terminal(
                 &material,
                 dispatch,
@@ -1314,12 +1357,46 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
                 &mut NeverCrash,
             )
         };
-        assert_eq!(finish(&mut journal, &dispatch).unwrap(), None);
-        journal
-            .confirm_lifecycle_terminal(&close.terminal, &context, &mut NeverCrash)
-            .unwrap();
-        assert_eq!(finish(&mut journal, &dispatch).unwrap(), None);
-        if !prepare_first {
+        let finish = |journal: &mut ControllerJournal, dispatch: &RestoreDispatch| {
+            if settle_dispatched {
+                finish_dispatched(journal, dispatch, prepared).map(|result| {
+                    result.map(|receipt| {
+                        assert_eq!(receipt.prepared, prepared);
+                        receipt.settlement
+                    })
+                })
+            } else {
+                finish_unprepared(journal, dispatch)
+            }
+        };
+        for before_retire in [true, false] {
+            assert_eq!(finish_unprepared(&mut journal, &dispatch).unwrap(), None);
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, prepared).unwrap(),
+                None
+            );
+            if before_retire {
+                journal
+                    .confirm_lifecycle_terminal(&close.terminal, &context, &mut NeverCrash)
+                    .unwrap();
+            }
+        }
+        if settle_dispatched {
+            assert!(matches!(
+                journal.retire_reclaimed(
+                    local.sandbox,
+                    700_000,
+                    |_| Err(crate::WorkerTransportError::ReplyLost),
+                    &mut NeverCrash,
+                ),
+                Err(JournalError::UnresolvedAction)
+            ));
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, prepared).unwrap(),
+                None
+            );
+        }
+        if expect_retirement {
             assert!(matches!(
                 journal.close_lifecycle_window(&close, &context, &mut NeverCrash),
                 Err(JournalError::UnresolvedAction)
@@ -1331,20 +1408,57 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
         journal
             .close_lifecycle_window(&close, &context, &mut NeverCrash)
             .unwrap();
-        if prepare_first {
-            assert_eq!(finish(&mut journal, &dispatch).unwrap(), None);
-            let finished: bool = journal
+        if phase != "fenced" {
+            assert_eq!(finish_unprepared(&mut journal, &dispatch).unwrap(), None);
+        }
+        let operation_key = serde_json::to_vec(&dispatch.operation).unwrap();
+        let reader_finished = |journal: &ControllerJournal, operation: &[u8]| -> bool {
+            journal
                 .journal
                 .connection
                 .query_row(
-                    "SELECT finished FROM host_checkpoint_material_reader",
-                    [],
+                    "SELECT finished FROM host_checkpoint_material_reader WHERE operation=?1",
+                    [operation],
                     |row| row.get(0),
                 )
-                .unwrap();
-            assert!(!finished);
+                .unwrap()
+        };
+        if !expect_retirement {
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, None).unwrap(),
+                None
+            );
+            assert!(!reader_finished(&journal, &operation_key));
             continue;
         }
+        if settle_dispatched {
+            assert!(matches!(
+                finish_dispatched(
+                    &mut journal,
+                    &dispatch,
+                    Some(ContentDigest::from_sha256([44; 32]))
+                ),
+                Err(JournalError::Conflict)
+            ));
+            assert!(matches!(
+                journal.record_checkpoint_preparation(
+                    &binding,
+                    vec![Some(ContentDigest::from_sha256([45; 32]))]
+                ),
+                Err(JournalError::Conflict)
+            ));
+            assert!(
+                !journal
+                    .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
+                    .unwrap()
+            );
+        } else {
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, None).unwrap(),
+                None
+            );
+        }
+        assert!(!reader_finished(&journal, &operation_key));
         let mut changed = dispatch.clone();
         changed.original_prepare = ContentDigest::from_sha256([8; 32]);
         assert!(matches!(
@@ -1357,21 +1471,36 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
             finish(&mut journal, &changed),
             Err(JournalError::Conflict)
         ));
-        assert!(matches!(
-            journal.finish_fenced_restore_after_terminal(
-                &material,
-                &dispatch,
-                &close.terminal,
-                &context,
-                |input| {
-                    let mut wrong = project(input)?;
-                    wrong.candidate_plans[0] = ContentDigest::from_sha256([9; 32]);
-                    Ok(wrong)
-                },
-                &mut NeverCrash,
-            ),
-            Err(JournalError::Conflict)
-        ));
+        let wrong_private_plan = |input: &crate::FencedRestorePlanInput| {
+            let mut wrong = project(input)?;
+            wrong.candidate_plans[0] = ContentDigest::from_sha256([9; 32]);
+            Ok(wrong)
+        };
+        if settle_dispatched {
+            assert!(matches!(
+                journal.finish_dispatched_restore_after_terminal(
+                    &material,
+                    &dispatch,
+                    (&close.terminal, prepared),
+                    &context,
+                    wrong_private_plan,
+                    &mut NeverCrash,
+                ),
+                Err(JournalError::Conflict)
+            ));
+        } else {
+            assert!(matches!(
+                journal.finish_fenced_restore_after_terminal(
+                    &material,
+                    &dispatch,
+                    &close.terminal,
+                    &context,
+                    wrong_private_plan,
+                    &mut NeverCrash,
+                ),
+                Err(JournalError::Conflict)
+            ));
+        }
         transaction::fail_next_commit(true);
         assert!(matches!(
             finish(&mut journal, &dispatch),
@@ -1385,6 +1514,20 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
         assert_eq!(receipt.terminal, close.terminal);
         assert_eq!(receipt.reader.operation, dispatch.operation);
         assert_eq!(receipt.reader.manifest, adopted.manifest_sha256);
+        assert!(reader_finished(&journal, &operation_key));
+        assert!(!reader_finished(
+            &journal,
+            &serde_json::to_vec(&independent_reader.operation).unwrap()
+        ));
+        if settle_dispatched {
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, None).unwrap(),
+                Some(crate::DispatchedRestoreTerminalReceipt {
+                    settlement: receipt.clone(),
+                    prepared,
+                })
+            );
+        }
         assert_eq!(
             finish(&mut journal, &dispatch).unwrap().as_ref(),
             Some(&receipt)

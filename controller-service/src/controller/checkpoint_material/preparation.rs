@@ -400,6 +400,7 @@ impl ControllerJournal {
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         if binding.original.domain != CheckpointPreparationDomain::Restore
             || !present(&evidence)
+            || super::fenced_exit::dispatched_at_retirement(&tx, &operation)?.is_some()
             || load(&tx, &operation, &exact, 1)?.as_deref() != Some(&[0; 32])
             || !super::restore_fence::matches_bound_reader(&tx, &operation, &exact)?
             || ownership::reader(&tx, &binding.original.reader)?
@@ -501,6 +502,7 @@ impl ControllerJournal {
         let evidence = load(&tx, &operation, &original, count)?.ok_or(JournalError::Conflict)?;
         if ownership::reader(&tx, &binding.original.reader)?.is_none_or(|(finished, _)| finished)
             || rollback(&tx, &operation)?.is_some()
+            || super::fenced_exit::dispatched_at_retirement(&tx, &operation)?.is_some()
         {
             return Err(JournalError::Conflict);
         }

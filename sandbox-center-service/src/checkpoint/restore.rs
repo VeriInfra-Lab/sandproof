@@ -186,6 +186,14 @@ impl RestoreExitAnchor {
     }
 }
 
+/// Immutable inputs for observing an issued Restore on the original host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchedRestoreExit {
+    pub dispatch: RestoreDispatch,
+    pub terminal: TerminalLifecycleObservation,
+    pub expected_prepared: Option<ContentDigest>,
+}
+
 impl super::Record {
     pub(crate) fn restore_exit_observation(
         &self,
@@ -201,6 +209,113 @@ impl super::Record {
             restore_dispatch_with_carrier(&self.plan, anchor.carrier.clone()).ok()?,
             anchor.terminal.as_ref()?,
         ))
+    }
+}
+
+impl super::Record {
+    pub(crate) fn dispatched_restore_exit(&self) -> Option<DispatchedRestoreExit> {
+        if let Some((dispatch, terminal)) = self.restore_exit_observation() {
+            return Some(DispatchedRestoreExit {
+                dispatch,
+                terminal: terminal.clone(),
+                expected_prepared: None,
+            });
+        }
+        let (permit, terminal) = self.retired_restore_activation()?;
+        Some(DispatchedRestoreExit {
+            dispatch: permit.dispatch.clone(),
+            terminal: terminal.clone(),
+            expected_prepared: Some(permit.prepared),
+        })
+    }
+
+    /// Compare the authenticated host proof with the current durable row.
+    pub(crate) fn settle_dispatched_restore_exit(
+        &mut self,
+        host: &NodeIdentity,
+        dispatch: &RestoreDispatch,
+        proof: &sandproof_controller_service::DispatchedRestoreTerminalReceipt,
+        now_ms: u64,
+        result_retention_ms: u64,
+    ) -> Result<bool, sandproof_center_core::DecisionError> {
+        use sandproof_center_core::DecisionError;
+
+        let settlement = &proof.settlement;
+        let reader = &settlement.reader;
+        let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+            return Err(DecisionError::Conflict);
+        };
+        if &self.plan.host != host
+            || &dispatch.carrier.node != host
+            || &reader.node != host
+            || self.plan.operation != dispatch.operation
+            || reader.operation != dispatch.operation
+            || reader.checkpoint.as_str() != checkpoint.as_str()
+            || reader.manifest != dispatch.manifest
+            || reader.adoption != dispatch.adoption
+            || !dispatch.valid()
+            || !dispatch.matches_terminal(&settlement.terminal)
+            || !super::nonzero(settlement.evidence)
+            || proof.prepared.is_some_and(|digest| !super::nonzero(digest))
+        {
+            return Err(DecisionError::Conflict);
+        }
+        let bytes = serde_json::to_vec(&(
+            "center-dispatched-restore-exit-v1",
+            dispatch,
+            &settlement.terminal,
+            proof.prepared,
+            settlement.evidence,
+        ))
+        .map_err(|_| DecisionError::Invalid)?;
+        let evidence = ContentDigest::from_sha256(Sha256::digest(bytes).into());
+
+        if self.retired_restore_activation().is_some() {
+            let original = self
+                .dispatched_restore_exit()
+                .ok_or(DecisionError::Conflict)?;
+            if original.dispatch != *dispatch
+                || original.terminal != settlement.terminal
+                || original.expected_prepared != proof.prepared
+            {
+                return Err(DecisionError::Conflict);
+            }
+            // Destroy already established and published the public outcome.
+            let release = super::ReaderRelease {
+                operation: dispatch.operation.clone(),
+                checkpoint: checkpoint.clone(),
+                adoption: reader.adoption,
+                manifest: Some(reader.manifest),
+                evidence,
+            };
+            if self.reader_release.as_ref() == Some(&release) {
+                return Ok(false);
+            }
+            self.release_reader(host, &release)?;
+            return Ok(true);
+        }
+
+        let receipt = CheckpointReceipt {
+            plan: self.plan.clone(),
+            disposition: HostDisposition::Cleaned {
+                reason: sandproof_protocol::checkpoint::Failure::TargetEnded,
+                evidence,
+            },
+        };
+        if self.is_duplicate(&receipt)? {
+            return Ok(false);
+        }
+        let Some((original, terminal)) = self.restore_exit_observation() else {
+            return Err(DecisionError::Conflict);
+        };
+        if original != *dispatch || terminal != &settlement.terminal {
+            return Err(DecisionError::Conflict);
+        }
+        let expires = now_ms
+            .checked_add(result_retention_ms)
+            .ok_or(DecisionError::Invalid)?;
+        self.observe(&receipt, expires);
+        Ok(true)
     }
 }
 
@@ -245,6 +360,10 @@ pub(super) fn prepare_digest(plan: &CheckpointPlan) -> Result<ContentDigest, Por
 
 use super::CandidateEvidence;
 use crate::{CenterApplication, HostPort, TemplateProvider};
+use sandproof_controller_service::{
+    CheckpointMaterialReaderReleased, DispatchedRestoreTerminalReceipt,
+    FencedRestoreTerminalReceipt,
+};
 use sandproof_internal::checkpoint_restore::{RestorePhaseCall, RestorePhaseReceipt};
 use sandproof_protocol::checkpoint::restore::{
     RestoreActivationPermit, RestoreActivationReceipt, RestorePreparationReceipt,
@@ -282,6 +401,19 @@ pub trait CheckpointRestoreHost {
         &self,
         _dispatch: &RestoreDispatch,
         _terminal: &TerminalLifecycleObservation,
+    ) -> Result<Option<RestorePreparationReceipt>, PortError> {
+        Ok(None)
+    }
+
+    /// Close the original issued Prepare's reader after the original native Destroy.
+    ///
+    /// # Errors
+    /// Unknown or foreign retirement evidence preserves the original reader.
+    fn finish_dispatched_restore_after_terminal(
+        &self,
+        _dispatch: &RestoreDispatch,
+        _terminal: &TerminalLifecycleObservation,
+        _expected_prepared: Option<ContentDigest>,
     ) -> Result<Option<RestorePreparationReceipt>, PortError> {
         Ok(None)
     }
@@ -369,6 +501,14 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 };
                 authority.confirm_published_restore_settlement(host, &resume, &receipt)
             }
+            (Some(RecoverySelection::TargetEnded), WorkPosition::Completed { .. })
+                if work.material_reader_held =>
+            {
+                let Some(exit) = authority.checkpoint_dispatched_restore_exit(host, key)? else {
+                    return Ok(());
+                };
+                self.settle_dispatched_restore_exit(&authority, host, receiver, exit)
+            }
             (Some(RecoverySelection::KeepSource), WorkPosition::CleaningUp { evidence }) => {
                 let call = authority.checkpoint_restore_keep_source_call(
                     host,
@@ -426,6 +566,17 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     &receipt,
                     self.now()?,
                 )?;
+            } else {
+                self.settle_dispatched_restore_exit(
+                    &authority,
+                    host,
+                    receiver,
+                    DispatchedRestoreExit {
+                        dispatch,
+                        terminal,
+                        expected_prepared: None,
+                    },
+                )?;
             }
             return authority.checkpoint_restore_selection(&work.plan);
         }
@@ -470,5 +621,69 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             },
             self.now()?,
         )
+    }
+
+    fn settle_dispatched_restore_exit(
+        &self,
+        authority: &SharedBusinessAuthority,
+        host: &NodeIdentity,
+        receiver: &impl CheckpointRestoreHost,
+        exit: DispatchedRestoreExit,
+    ) -> Result<(), PortError> {
+        let DispatchedRestoreExit {
+            dispatch,
+            terminal,
+            expected_prepared,
+        } = exit;
+        let Some(receipt) = receiver.finish_dispatched_restore_after_terminal(
+            &dispatch,
+            &terminal,
+            expected_prepared,
+        )?
+        else {
+            return Ok(());
+        };
+        let RestorePreparationStatus::EndedDispatchedAfterTerminal {
+            terminal: observed,
+            prepared,
+            reader: reader_digest,
+            evidence,
+        } = receipt.status
+        else {
+            return Err(PortError::Conflict);
+        };
+        if receipt.dispatch != dispatch
+            || *observed != terminal
+            || expected_prepared.is_some_and(|expected| Some(expected) != prepared)
+        {
+            return Err(PortError::Conflict);
+        }
+        let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+            return Err(PortError::Conflict);
+        };
+        let reader = CheckpointMaterialReaderReleased {
+            operation: dispatch.operation.clone(),
+            node: host.clone(),
+            checkpoint: checkpoint
+                .as_str()
+                .try_into()
+                .map_err(|_| PortError::Invalid)?,
+            manifest: dispatch.manifest,
+            adoption: dispatch.adoption,
+        };
+        // The protected host sends the digest of its actual reader receipt.
+        // Reconstruct the typed proof only when the complete identity agrees.
+        if reader.digest().map_err(|_| PortError::Invalid)? != reader_digest {
+            return Err(PortError::Conflict);
+        }
+        let proof = DispatchedRestoreTerminalReceipt {
+            prepared,
+            settlement: FencedRestoreTerminalReceipt {
+                terminal,
+                reader,
+                evidence,
+            },
+        };
+        authority.confirm_checkpoint_dispatched_restore_exit(host, &dispatch, &proof, self.now()?)
     }
 }

@@ -124,6 +124,42 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         .await
     }
 
+    /// Finish the already dispatched Restore under the original host journal.
+    ///
+    /// # Errors
+    /// Overload or insufficient native and original-plan evidence does not release the reader.
+    pub async fn finish_dispatched_restore_after_terminal(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        dispatch: sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        observation: (
+            sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+            Option<ContentDigest>,
+        ),
+        project: impl FnOnce(
+            &sandproof_controller_service::FencedRestorePlanInput,
+        ) -> Result<CheckpointPreparation, JournalError>
+        + Send
+        + 'static,
+    ) -> Result<
+        Option<sandproof_controller_service::DispatchedRestoreTerminalReceipt>,
+        ApplicationError,
+    > {
+        let permit = self.work_permit(true)?;
+        let (terminal, expected_prepared) = observation;
+        self.execute_blocking(permit, move |app| {
+            app.finish_dispatched_restore_after_terminal(
+                &root,
+                &dispatch,
+                (&terminal, expected_prepared),
+                &context,
+                project,
+            )
+        })
+        .await
+    }
+
     /// Run original checkpoint candidate work on the bounded blocking worker.
     ///
     /// # Errors

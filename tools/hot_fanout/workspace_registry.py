@@ -541,28 +541,42 @@ class WorkspaceRegistry:
             raise OSError("cannot bind original SDK mount namespace for retirement")
         return dict(plan=plan.wire(), retirement=self._sdk_fence_identity(entry, namespace))
 
+    @staticmethod
+    def _publish_fence(path, binding):
+        stage = path.with_suffix(".fence-new")
+        stage.unlink(missing_ok=True)
+        try:
+            with stage.open("x", encoding="utf-8") as stream:
+                json.dump(binding, stream, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish complete bytes without replacing an existing owner.
+            os.link(stage, path, follow_symlinks=False)
+        finally:
+            stage.unlink(missing_ok=True)
+
     def fence(self, plan, target, *, diagnose_capture=False):
         stage = "fence-sdk-registration"
         try:
             entry = self._entry(target)
             path = self._fence_path(entry)
             stage = "fence-sdk-owner"
-            if path.exists():
-                if self._read_fence(plan, entry) is None:
-                    raise ValueError("workspace ingress is already held for another plan")
-            else:
+            if not path.exists():
                 stage = "fence-sdk-drain"
                 if self._frozen(entry) or not self._sdk_quiescent(entry):
                     raise OSError("workspace SDK drain has not been confirmed")
                 stage = "fence-sdk-write"
-                binding = self._new_fence(plan, entry)
-                with path.open("x", encoding="utf-8") as stream:
-                    json.dump(binding, stream, separators=(",", ":"))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                sync_directory(path.parent)
+                self._publish_fence(path, self._new_fence(plan, entry))
+            # A crash after publication may have left the new name unsynced.
+            sync_directory(path.parent)
+            stage = "fence-sdk-owner"
+            if self._entry(target) != entry or self._read_fence(plan, entry) is None:
+                raise ValueError("workspace ingress is already held for another plan")
             stage = "fence-sdk-freeze"
-            _write_control(entry.gate / "cgroup.freeze", b"1")
+            if not self._sdk_quiescent(entry):
+                raise OSError("workspace SDK drain has not been confirmed")
+            if not self._frozen(entry):
+                _write_control(entry.gate / "cgroup.freeze", b"1")
             _wait(lambda: self._frozen(entry))
             stage = "fence-sdk-recheck"
             if not self.fenced(plan, target):

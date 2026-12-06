@@ -83,6 +83,12 @@ const MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256: &str =
 const MEMCG_SESSION_FENCED_RESUME_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
 const MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256: &str =
     "bff3ff33359fb35be848aa3dc74ea6271efa26c4a3bd74cdf5293c535346a7a0";
+const MEMCG_SESSION_FENCED_RESUME_V2_REVISION: &str = "stable-memcg-session-fenced-resume-v2";
+const MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256: &str =
+    "4c28940307e50ce0d3e67ab4c8d9def4ed39ac8a7ef0c54e558c02ceedf1a944";
+const MEMCG_SESSION_FENCED_RESUME_V3_REVISION: &str = "stable-memcg-session-fenced-resume-v3";
+const MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256: &str =
+    "7c9b0be7e6a61ccd6ee9a1adb161e1425f72bb6688a218b12a759a889f4f691e";
 const MEMCG_REPEAT_RESTORE_REVISION: &str = "stable-memcg-repeat-restore-v1";
 const MEMCG_REPEAT_KEEP_TWO_REVISION: &str = "stable-memcg-repeat-keep2-v1";
 
@@ -105,6 +111,8 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_SESSION_RETIRE_SDK_REVISION
             | MEMCG_SESSION_ACTIVE_SDK_REVISION
             | MEMCG_SESSION_FENCED_RESUME_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V2_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V3_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     )
@@ -118,6 +126,12 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
         MEMCG_SESSION_RETIRE_SDK_REVISION => Some(MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256),
         MEMCG_SESSION_ACTIVE_SDK_REVISION => Some(MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256),
         MEMCG_SESSION_FENCED_RESUME_REVISION => Some(MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256),
+        MEMCG_SESSION_FENCED_RESUME_V2_REVISION => {
+            Some(MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256)
+        }
+        MEMCG_SESSION_FENCED_RESUME_V3_REVISION => {
+            Some(MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256)
+        }
         MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
@@ -336,6 +350,8 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_SESSION_RETIRE_SDK_REVISION
             | MEMCG_SESSION_ACTIVE_SDK_REVISION
             | MEMCG_SESSION_FENCED_RESUME_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V2_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V3_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
@@ -919,6 +935,26 @@ mod hot_fanout_tests {
                 MEMCG_SESSION_FENCED_RESUME_REVISION,
                 MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
                 MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V2_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V2_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V3_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
             ),
         ] {
             template.revision = revision.into();

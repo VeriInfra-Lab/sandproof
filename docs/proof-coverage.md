@@ -17,6 +17,21 @@ Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
 迟到 Prepare 的形式对应；本片未新增 Lean、未刷新历史摘要。当前仓库级原生封口
 仍须按实际跟踪输入检查，单项工程回执不充当新的 Stage1 封口。
 
+## 已派发 Prepare 后原载体结束的 Restore（#1183）
+
+原宿主退役事务将已派发 Prepare 的持久证据与原 native carrier、Destroy、围栏和 B
+读者绑定。中心经原注册节点的 mTLS 路由读回结算回执，复核已独立确认的终态、原计划
+和完整读者摘要。已领取但未选择的原键持久结算为 `TargetEnded` 并解除读者；已由
+Destroy 公布 `TargetEnded` 且中心曾持久记录 Prepared 的原键只结清原读者，保留结果
+和保留期。未知、身份不符或缺少原退役记录时继续占责。该结算限原 native carrier 的
+受支持情形，摄入旧宿主仍用原未 Prepare、未派发回执路径。
+
+本片改变 `controller/lifecycle_inbox/window.rs` 与 `controller/checkpoint_material.rs`，
+触及 V3 收件、native-retirement、transaction-source 及有界 Writer 的历史文件级输入。
+原历史冻结及结果继续绑定各自原候选；原 DataDrain、Tunnel 抽取根和生成体未改。
+新的已派发退役见证、受保护回执及 Redis 结算组合尚无形式对应；本片未刷新冻结摘要，
+也未建立新的 Stage1 原生封口。
+
 ## 已关围栏且未 Prepare 的 Restore 宿主收尾（#1183）
 
 原 native Retire 事务在删除详细发布见证前钉住同一 original Restore fence/reader、

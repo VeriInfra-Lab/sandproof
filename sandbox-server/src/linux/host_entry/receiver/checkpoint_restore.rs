@@ -36,7 +36,14 @@ use std::path::PathBuf;
 
 // Registration checks this revision and its protected descriptor against the
 // original accepted Create before this control path can run.
-const FREEZE_IF_UNSTARTED_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
+fn supports_freeze_if_unstarted(revision: &str) -> bool {
+    matches!(
+        revision,
+        "stable-memcg-session-fenced-resume-v1"
+            | "stable-memcg-session-fenced-resume-v2"
+            | "stable-memcg-session-fenced-resume-v3"
+    )
+}
 
 #[derive(Clone, Copy)]
 enum FreezeDispatch {
@@ -65,6 +72,15 @@ impl RegisteredHost {
         if let RestorePreparationAction::FinishFencedAfterTerminal { terminal } = &call.action {
             return self
                 .finish_restore_fenced_reader(&call, context, terminal)
+                .await;
+        }
+        if let RestorePreparationAction::FinishDispatchedAfterTerminal {
+            terminal,
+            expected_prepared,
+        } = &call.action
+        {
+            return self
+                .finish_dispatched_restore_reader(&call, context, terminal, *expected_prepared)
                 .await;
         }
         if call.action == RestorePreparationAction::ObserveEndedBeforePrepare {
@@ -104,16 +120,7 @@ impl RegisteredHost {
                 root,
                 call.dispatch.clone(),
                 terminal.clone(),
-                move |input| {
-                    let (plan, _) = project_restore_plan(
-                        &original_call,
-                        input.runtime_id.clone(),
-                        input.generation,
-                        input.scope.clone(),
-                        input.material_budget,
-                    )?;
-                    Ok(plan.preparation().clone())
-                },
+                move |input| project_terminal_restore(&original_call, input),
             )
             .await
             .map_err(restore_receive_error)?;
@@ -125,6 +132,41 @@ impl RegisteredHost {
                     terminal: Box::new(proof.terminal),
                     reader,
                     evidence: proof.evidence,
+                },
+            })
+        }).transpose()
+    }
+
+    async fn finish_dispatched_restore_reader(
+        &self,
+        call: &RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+        terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        expected_prepared: Option<ContentDigest>,
+    ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
+        let (root, _) = self.restore_registration(&call.dispatch)?;
+        let original_call = call.clone();
+        let settled = self
+            .facade
+            .lifecycle()
+            .finish_dispatched_restore_after_terminal(
+                context,
+                root,
+                call.dispatch.clone(),
+                (terminal.clone(), expected_prepared),
+                move |input| project_terminal_restore(&original_call, input),
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        settled.map(|proof| {
+            let reader = proof.settlement.reader.digest().map_err(|_| ReceiveError::Unavailable)?;
+            Ok(RestorePreparationReceipt {
+                dispatch: call.dispatch.clone(),
+                status: sandproof_protocol::checkpoint::restore::RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                    terminal: Box::new(proof.settlement.terminal),
+                    prepared: proof.prepared,
+                    reader,
+                    evidence: proof.settlement.evidence,
                 },
             })
         }).transpose()
@@ -216,7 +258,7 @@ impl RegisteredHost {
         }
         let frozen = result.map_err(restore_receive_error)?;
         if matches!(freeze_dispatch, FreezeDispatch::Resume)
-            && original.template_revision().as_str() != FREEZE_IF_UNSTARTED_REVISION
+            && !supports_freeze_if_unstarted(original.template_revision().as_str())
         {
             return Ok(None);
         }
@@ -621,6 +663,20 @@ impl RegisteredHost {
     }
 }
 
+fn project_terminal_restore(
+    call: &RestorePreparationCall,
+    input: &sandproof_controller_service::FencedRestorePlanInput,
+) -> Result<sandproof_controller_service::application::CheckpointPreparation, JournalError> {
+    let (plan, _) = project_restore_plan(
+        call,
+        input.runtime_id.clone(),
+        input.generation,
+        input.scope.clone(),
+        input.material_budget,
+    )?;
+    Ok(plan.preparation().clone())
+}
+
 fn project_restore_plan(
     call: &RestorePreparationCall,
     runtime: sandproof_protocol::ResourceId,
@@ -1012,7 +1068,7 @@ impl RegisteredHost {
                 let Some(source) = plan.guest().observe_source(&mut guest)? else {
                     return Ok(None);
                 };
-                if plan.template_revision().as_str() == FREEZE_IF_UNSTARTED_REVISION
+                if supports_freeze_if_unstarted(plan.template_revision().as_str())
                     && !matches!(dispatch, FreezeDispatch::Observe)
                 {
                     return plan
