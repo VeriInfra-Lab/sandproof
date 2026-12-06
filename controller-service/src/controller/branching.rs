@@ -601,11 +601,11 @@ pub(super) fn install_restored_branches(
                 entry.current_generation(),
             ),
         )?;
-        let observed = selected
+        let current_route = selected
             .as_ref()
             .map(|selection| &selection.route)
             .or(entry.migrated_route.as_ref());
-        if observed != member.restored.as_ref() {
+        if current_route != member.restored.as_ref() {
             return Err(JournalError::Conflict);
         }
         if let Some(token) = target.token {

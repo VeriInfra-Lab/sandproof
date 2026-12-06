@@ -662,7 +662,7 @@ fn selected_branch_resume_and_close(append_close: bool) {
             ContentDigest::from_sha256([10; 32]),
         ],
         discard: vec![],
-        restored_routes: vec![successor],
+        restored_routes: vec![successor.clone()],
     };
     let parent = access(&permit.resume, permit.selection.target_incarnation);
     assert!(route(&journal, &parent, &context, &members[0]).is_err());
@@ -705,6 +705,29 @@ fn selected_branch_resume_and_close(append_close: bool) {
         let current = route(&journal, &parent, &context, &members[0]).unwrap();
         assert_eq!(current.port(), port);
         assert_ne!(current.token(), selected_token);
+        let assignment = journal
+            .checkpoint_migrated_sdk_assignment(&root, &successor, &current)
+            .unwrap()
+            .unwrap();
+        assert_eq!(assignment.port(), port);
+        assert_eq!(assignment.credential(), current.token());
+        let prior = members[0].restored.as_ref().unwrap();
+        assert!(matches!(
+            journal.checkpoint_migrated_sdk_assignment(&root, prior, &current),
+            Err(JournalError::Conflict)
+        ));
+        let mut wrong_listener = successor.clone();
+        wrong_listener.listener = prior.listener;
+        assert!(matches!(
+            journal.checkpoint_migrated_sdk_assignment(&root, &wrong_listener, &current),
+            Err(JournalError::Conflict)
+        ));
+        assert!(
+            journal
+                .checkpoint_migrated_sdk_assignment(&root, &successor, &sibling)
+                .unwrap()
+                .is_none()
+        );
         journal
             .change_host_branch_close(&parent, &context, &key, 10, HostBranchClose::Begin(first))
             .unwrap();
