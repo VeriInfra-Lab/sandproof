@@ -7,7 +7,8 @@ import re
 
 from _hot_fanout_config import (
     WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION, WHOLE_ROOT_B_ONLY_V7_REVISION,
-    WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_NORMAL_FORK4_REVISION,
+    WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_GATE_C_REVISIONS, WHOLE_ROOT_GATE_C_V3_REVISION,
+    WHOLE_ROOT_NORMAL_FORK4_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_REVISIONS,
     WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
@@ -92,6 +93,12 @@ SEALED = {
         'e2639be34caebb34dbe0ff6d7daeb73120c9a4bd43b03838f3c3538b4df5559b',
         'Gate C whole root v2',
     ),
+    WHOLE_ROOT_GATE_C_V3_REVISION: (
+        Path('/var/lib/sandproof-retention/ning/payloads/c3118771cf274e0ab413006272c6aabe/product'),
+        '70be4f3682deb6a664bd42ff9021a5ee7d2a7d42d9fe47f31df3d9cbb33e90f1',
+        'c85be2446cfe2c1cddf07a166302e9ce2c65f281d9da20581437e39c10dc8a15',
+        'Gate C whole root v3',
+    ),
     WHOLE_ROOT_NORMAL_FORK4_REVISION: (None, '9b4cc75541ba38b78b6de5078ce8827e7155b911e3ce718e481e4c1f222fa47e',
                                       'ae67f4822beae20dddb851a87459d9b87e78bec7411072164b0894084b6fca8e',
                                       'Gate B ordinary four-branch whole root'),
@@ -166,15 +173,15 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False, gate_
                 if gate_b or gate_c else receipt.get('isolated_gate_a') is True)
     if gate_c:
         if (gate_b or receipt.get('isolated_whole_vm') is not True
-                or binding['revision'] != WHOLE_ROOT_GATE_C_REVISION
+                or binding['revision'] not in WHOLE_ROOT_GATE_C_REVISIONS
                 or binding['revision'] not in SEALED):
             raise ValueError('unregistered exact whole-root Gate C donor')
-    elif binding['revision'] == WHOLE_ROOT_GATE_C_REVISION:
+    elif binding['revision'] in WHOLE_ROOT_GATE_C_REVISIONS:
         raise ValueError('Gate C media cannot substitute for Gate A/B assets')
     revisions = (MEMCG_REVISION, PREPARE_OBSERVE_REVISION, RESTORE_DETAIL_REVISION,
                  MEMCG_SDK_REVISION, WORK_MODE_REVISION, *WHOLE_ROOT_REVISIONS) if gate_b else ('gate-a-v1', RECYCLE_REVISION)
     if gate_c:
-        revisions = (WHOLE_ROOT_GATE_C_REVISION,)
+        revisions = WHOLE_ROOT_GATE_C_REVISIONS
     whole_root = binding['revision'] in WHOLE_ROOT_REVISIONS
     if (receipt.get('workspace_profile_installed') is not True or not isolated
             or binding['template_id'] != (WHOLE_ROOT_TEMPLATE_ID if whole_root else 'workcheckpoint')
