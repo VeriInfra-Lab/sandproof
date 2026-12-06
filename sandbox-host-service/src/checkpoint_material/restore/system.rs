@@ -29,7 +29,7 @@ pub enum RestoreFreezeMode {
 }
 
 impl RestoreFreezeMode {
-    /// Use the persisted registration ID carried by RestoreDispatch. The guest
+    /// Use the persisted registration ID carried by `RestoreDispatch`. The guest
     /// revision by itself is a different identity used by startup and media.
     #[must_use]
     pub fn for_revision(revision: &sandproof_protocol::ResourceId) -> Self {
