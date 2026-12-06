@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import time
 
+from _gate_c_inflight_upload import INFLIGHT_MODE
 from _training_checkpoint_routes import original_running, path_id
 from lifecycle_unload_runtime import remaining
 from lifecycle_unload_scenario import PREFIX
@@ -12,7 +13,7 @@ from tools.system_acceptance import write_once
 from training_checkpoint_acceptance import require
 
 HISTORY_MODES = ('delete-history', 'expire-history')
-GATE_C_MODES = ('idle', 'retain-both', 'revoke-one', *HISTORY_MODES)
+GATE_C_MODES = ('idle', 'retain-both', 'revoke-one', INFLIGHT_MODE, *HISTORY_MODES)
 EXPIRY_MS = 180_000
 
 
