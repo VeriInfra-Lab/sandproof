@@ -5,7 +5,7 @@ import http.client
 import json
 import stat
 
-from .checkpoint import Plan, SHA256, VERSION, _binding, _runtime
+from .checkpoint import Plan, SHA256, VERSION, _binding, _generation, _runtime
 from .checkpoint_fork import HistoricalForkGuest, _port_rows
 from .checkpoint_restore import _process
 from .control import identifier
@@ -23,7 +23,8 @@ def _sha(value):
 
 
 def _member(value):
-    if type(value) is not dict or value.keys() != {"selector", "target"}:
+    fields = {"selector", "target"}
+    if type(value) is not dict or value.keys() not in (fields, fields | {"restored"}):
         raise ValueError("invalid frozen branch member")
     selector, target = value["selector"], value["target"]
     if (type(selector) is not dict or selector.keys() != {"batch", "operation", "branch"}
@@ -37,7 +38,27 @@ def _member(value):
         raise ValueError("invalid frozen branch ownership")
     branch = identifier(target["sandbox"])
     identifier(batch["batch"])
-    return branch, target["port"]
+    if "restored" not in value:
+        return branch, target["port"]
+    restored = value["restored"]
+    if type(restored) is not dict or restored.keys() != {"operation", "execution", "port", "listener"}:
+        raise ValueError("invalid frozen Restore route")
+    key, execution, port, listener = (restored[name] for name in ("operation", "execution", "port", "listener"))
+    if (type(key) is not dict or key.keys() != operation.keys() or key == operation
+            or any(key[name] != operation[name] for name in ("deployment", "owner"))
+            or type(execution) is not dict or execution.keys() != {"target", "session", "incarnation", "generation"}
+            or execution["target"] != {"kind": "branch", "branch": branch}
+            or execution["session"] != batch["parent"]
+            or _generation(execution["incarnation"]) != batch["incarnation"]
+            or _generation(execution["generation"]) <= 1
+            or type(port) is not int or not 31000 <= port < 31100 or port == target["port"]
+            or type(listener) is not list or len(listener) != 32
+            or any(type(byte) is not int or not 0 <= byte <= 255 for byte in listener)
+            or not any(listener)):
+        raise ValueError("frozen Restore route does not identify the selected branch")
+    _generation(key["window"])
+    _generation(key["sequence"])
+    return branch, port
 
 
 def _installed_digest(restore, proof):
@@ -57,6 +78,13 @@ def _installed_digest(restore, proof):
     selector["operation"] = fields(selector["operation"], "deployment owner window sequence")
     member["selector"] = selector
     member["target"] = fields(member["target"], "sandbox port")
+    if "restored" in work["member"]:
+        route = fields(work["member"]["restored"], "operation execution port listener")
+        route["operation"] = fields(route["operation"], "deployment owner window sequence")
+        execution = fields(route["execution"], "target session incarnation generation")
+        execution["target"] = fields(execution["target"], "kind branch")
+        route["execution"] = execution
+        member["restored"] = route
     work["member"] = member
     retained = fields(proof, "kind keeper_pid keeper_start_ticks worker_pid worker_start_ticks "
                       "pid_namespace cgroup_device cgroup_inode mount_id listener_port listener_pid "
@@ -232,8 +260,15 @@ class WholeVmGuest:
         self.owner._check_runtime(self._runtime(freeze))
         identities = [_member(value) for value in freeze["members"]]
         branches = [branch for branch, _ in identities]
-        if branches != sorted(set(branches)) or len({port for _, port in identities}) != len(branches):
+        ports = [member["target"]["port"] for member in freeze["members"]]
+        ports.extend(port for member, (_, port) in zip(freeze["members"], identities, strict=True)
+                     if "restored" in member)
+        if branches != sorted(set(branches)) or len(set(ports)) != len(ports):
             raise ValueError("noncanonical frozen branch roster")
+        if any("restored" in member for member in freeze["members"]):
+            # Full remains fenced until this listener can confirm and retain the
+            # selected replacement, including cleanup on the target runtime.
+            return self._fault("freeze-intake", "selected-restore-member-not-confirmed")
         row = self._saved()
         if (row is not None and row["freeze"] != freeze and action == _FREEZE
                 and self.owner.runtime != self._runtime(row["freeze"]) and not self.blocks_fanout()):

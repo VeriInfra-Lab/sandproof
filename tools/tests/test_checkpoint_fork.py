@@ -27,7 +27,7 @@ from tools.hot_fanout.checkpoint_linux import LinuxCheckpoint, Process, _criu, _
 from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
 from tools.hot_fanout.service import _dispatch
-from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest
+from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest, _member
 from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
@@ -348,6 +348,30 @@ class HistoricalForkTests(unittest.TestCase):
                              {"envd": "new-sdk"})
         self.assertEqual(killed, [relay, sdk])
         listeners.launch.assert_called_once_with(plan, row["prepared"], work["port"], "new", frozen_leaves=leaves)
+
+    def test_selected_restore_wire_keeps_branch_identity_and_fences_full(self):
+        guest, freeze, _ = self.frozen_pair()
+        member, sibling = freeze["freeze"]["members"]
+        selector = member["selector"]
+        route = {"operation": dict(selector["operation"], sequence=5),
+                 "execution": {"target": {"kind": "branch", "branch": selector["branch"]},
+                               "session": selector["batch"]["parent"],
+                               "incarnation": selector["batch"]["incarnation"], "generation": 2},
+                 "port": 31002, "listener": [9] * 32}
+        member["restored"] = route
+        self.assertEqual(_member(member), (selector["branch"], 31002))
+        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-member-not-confirmed")
+        self.assertFalse(guest.path.exists())
+        self.listeners.freeze.assert_not_called()
+        route["port"] = sibling["target"]["port"]
+        with self.assertRaisesRegex(ValueError, "noncanonical"):
+            guest.dispatch(freeze)
+        route["port"] = 31002
+        route["execution"]["target"]["branch"] = sibling["selector"]["branch"]
+        with self.assertRaisesRegex(ValueError, "does not identify"):
+            guest.dispatch(freeze)
+        self.assertFalse(guest.path.exists())
+        self.listeners.freeze.assert_not_called()
 
     def test_frozen_roster_installs_one_retained_and_one_revoked_with_read_only_replay(self):
         self.effects.discard = Mock(return_value=True)
