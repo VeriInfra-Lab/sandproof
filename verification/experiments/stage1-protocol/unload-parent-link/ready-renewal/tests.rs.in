@@ -1,0 +1,111 @@
+fn renewal_base_view(
+    tx: &rusqlite::Transaction<'_>,
+    namespace: &str,
+    world: &sandbox_controller_core::World,
+    create: &AcceptedLifecycleIntent,
+    renew: &AcceptedLifecycleIntent,
+) -> crate::LifecycleCreateObservation {
+    let view = crate::controller::lifecycle_inbox::readiness::snapshot::base_snapshot(
+        tx,
+        namespace,
+        world,
+        create,
+        &context(),
+    )
+    .unwrap()
+    .view;
+    assert_eq!(&view.request, create);
+    assert_eq!(&view.current_request, renew);
+    view
+}
+
+#[test]
+fn ready_requires_an_applied_renewal_when_both_deadlines_are_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = fixture::initialize(&dir.path().join("db"));
+    let (create, local) = running(&mut journal);
+    let renew = renewal(&create, 2, 90_020);
+    journal
+        .record_lifecycle_intent(&renew, &context(), &mut NeverCrash)
+        .unwrap();
+    let world = journal.world().unwrap();
+    let tx = journal.journal.connection.unchecked_transaction().unwrap();
+    let inbox = super::super::codec::load(&tx).unwrap().unwrap();
+    let (s, e) = inbox.find(&renew).unwrap().unwrap();
+    assert_eq!(inbox.sessions[s].entries[e].applied_deadline, None);
+    let read = || renewal_base_view(&tx, &journal.namespace, &world, &create, &renew);
+    let original = read();
+    assert_eq!(original.local, Some(local));
+    assert!(original.native.as_ref().unwrap().lifetime.is_some());
+    assert_eq!(original.readiness, crate::CreateReadiness::NotCurrent);
+    let id = crate::controller::identity::sandbox_id(&journal.namespace, local.sandbox).unwrap();
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM sandbox_lifetimes WHERE sandbox_id=?1",
+            [id.as_str()]
+        )
+        .unwrap(),
+        1
+    );
+    let view = read();
+    assert_eq!(view.local, Some(local));
+    assert_eq!(view.native.unwrap().lifetime, None);
+    assert_eq!(view.readiness, crate::CreateReadiness::NotCurrent);
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn ready_compares_the_applied_renewal_with_the_selected_native_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = fixture::initialize(&dir.path().join("db"));
+    let (create, local) = running(&mut journal);
+    let renew = renewal(&create, 2, 90_020);
+    journal
+        .record_lifecycle_intent(&renew, &context(), &mut NeverCrash)
+        .unwrap();
+    let (_, end) = journal
+        .apply_lifecycle_renew(&renew, &context(), 100, &mut NeverCrash)
+        .unwrap();
+    assert_eq!(end, 90_020);
+
+    let world = journal.world().unwrap();
+    let tx = journal.journal.connection.unchecked_transaction().unwrap();
+    let read = || renewal_base_view(&tx, &journal.namespace, &world, &create, &renew);
+    let original = read();
+    assert_eq!(original.local, Some(local));
+    assert_eq!(
+        original
+            .native
+            .as_ref()
+            .unwrap()
+            .lifetime
+            .unwrap()
+            .deadline_ms,
+        end
+    );
+    assert_eq!(
+        original.readiness,
+        crate::CreateReadiness::Pending(crate::CreateReadinessPending::NoLocalMapping)
+    );
+    let id = crate::controller::identity::sandbox_id(&journal.namespace, local.sandbox).unwrap();
+    let set_deadline = |deadline: i64| {
+        assert_eq!(
+            tx.execute(
+                "UPDATE sandbox_lifetimes SET deadline_ms=?1 WHERE sandbox_id=?2",
+                rusqlite::params![deadline, id.as_str()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    set_deadline(end - 1);
+    let changed = read();
+    assert_eq!(
+        changed.native.unwrap().lifetime.unwrap().deadline_ms,
+        end - 1
+    );
+    assert_eq!(changed.readiness, crate::CreateReadiness::NotCurrent);
+    set_deadline(end);
+    assert_eq!(read(), original);
+    tx.rollback().unwrap();
+}
