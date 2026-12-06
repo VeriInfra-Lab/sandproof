@@ -200,6 +200,15 @@ CRIU 使用原网络锁规则，legacy helper 的 IPv4/IPv6 验证使用独立 L
 V3 `fixed-originals` 及 Unload 来源清单。既有结论保留登记版本。新模板准入、来宾容量
 与实体网络锁未建立形式对应，冻结摘要未更新。上述工程检查不签整机或分支保存的实机结果。
 
+## 分支 SDK 监听核对及固定来宾修订（#1185）
+
+历史 Fork 的已选 SDK 监听按原 PID 和网络命名空间核对，保留原准备、故障清退与材料 reader 的线协议。
+标准来宾修订 `stable-memcg-selected-listener-v2` 将候选 cgroup 修复装入独立固定根盘。
+原 `stable-memcg-selected-listener-v1` 继续绑定历史根盘及对应材料读者。分支监听采样盘保留其
+独立受保护入口，`stable-memcg-session-fenced-resume-v3` 的 Restore freeze 观察也须由专用来宾
+明确开启。各修订使用原保护登记的根盘摘要。该准入触及 `sandbox-node/src/linux/credentials.rs` 的宽冻结输入。
+现有局部证明保留原冻结来源；来宾监听及新修订的实体准入由定向组件和实机验证，尚无形式对应。
+
 ## 分布式 Create 的同编号模板修订（#1184）
 
 原模板编号首行继续约束本地 Create。认证分布式 Create 可在相同所有者下将另一个已批准修订的完整注册绑定写入同一原生准入事务，按编号和修订拒绝不同绑定。已有行、实例创建参数与检查点读者登记保持原格式。此项改变 `admission.rs` 的实际 SQLite 准入分支，涉及 Create 交付、SQLite 语句及 V3 事务来源冻结输入。既有局部证明仍绑定原来源，新增修订写入和拒绝分支尚无形式对应。原冻结摘要和 Lean 来源未更新。

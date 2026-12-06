@@ -226,6 +226,23 @@ class HistoricalForkTests(unittest.TestCase):
         self.assertEqual(released["released"], ["branch-history-0"])
         self.assertEqual(released["branches"], [{"branch_id": "branch-history-1", "port": 31001}])
 
+    def test_activation_failure_retains_only_registered_boundary_after_replay(self):
+        first, second = self.original(0), self.original(1)
+        self.listeners.launch.side_effect = [
+            ValueError("branch SDK initialization failed"),
+            ValueError("unexpected private /path credential"),
+        ]
+        first_reply = self.fork.dispatch(first)
+        self.assertEqual(first_reply["fault"], {"stage": "listener-activation", "class": "ValueError",
+                                               "errno": None, "boundary": "envd-init"})
+        second_reply = self.fork.dispatch(second)
+        self.assertEqual(second_reply["fault"], {"stage": "listener-activation", "class": "ValueError",
+                                                "errno": None})
+        self.fork = HistoricalForkGuest(self.owner, self.listeners)
+        self.assertEqual(self.fork.dispatch(first), first_reply)
+        self.assertEqual(self.fork.dispatch(second), second_reply)
+        self.assertEqual(self.listeners.launch.call_count, 2)
+
     def test_exited_registered_listener_settles_original_activation(self):
         first = self.original(0)
         self.assertEqual(self.fork.dispatch(first)["status"], "routed")

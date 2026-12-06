@@ -234,6 +234,15 @@ class WorkspaceRegistry:
                     and whole_root.same_mount_namespace(source.init, source.worker, sdk))
         return _workspace_matches(sdk, source.merged)
 
+    @staticmethod
+    def _sdk_listener(entry):
+        if entry.retirement_keeper is None:
+            return _owns_tcp_listener(entry.gate, entry.port, observe=True)
+        sdk = entry.sdk
+        return (sdk.current()
+                and _owns_tcp_listener(entry.gate, entry.port, observe=True, network_pid=sdk.pid)
+                and _pids(entry.gate) == {sdk.pid} and sdk.current())
+
     def _report_startup_failure(self, stage, error):
         if stage not in self.reported_startup_failures:
             self.reported_startup_failures.add(stage)
@@ -300,7 +309,7 @@ class WorkspaceRegistry:
             entry = self._entry(target)
             ready = (source_matches(entry.source) and entry.sdk.current()
                      and self._sdk_matches(entry.source, entry.sdk)
-                     and _owns_tcp_listener(entry.gate, entry.port, observe=True))
+                     and self._sdk_listener(entry))
         except (OSError, ValueError):
             ready = False
         return dict(reply, status="registered" if ready else "unknown")
@@ -357,7 +366,7 @@ class WorkspaceRegistry:
                 or worker.pid_namespace != keeper.pid_namespace or not source_matches(entry.source)
                 or not self._sdk_matches(entry.source, sdk) or not sdk.current()
                 or _pids(gate) != {sdk.pid} or not _sdk_cgroups_readonly(sdk, whole=True)
-                or not _owns_tcp_listener(gate, port, observe=True)):
+                or not self._sdk_listener(entry)):
             raise ValueError("unconfirmed selected source ownership")
         saved = self._selected(target)
         if saved is not None:
@@ -376,7 +385,7 @@ class WorkspaceRegistry:
         if (not Process(**row["keeper"]).current() or not source_matches(entry.source) or not entry.sdk.current()
                 or not self._sdk_matches(entry.source, entry.sdk)
                 or _pids(entry.gate) != {entry.sdk.pid}
-                or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
+                or not self._sdk_listener(entry)):
             raise ValueError("selected source changed before promotion")
         if row["phase"] == "pending":
             self._save(self._selected_key(plan.target), dict(row, phase="available"))
@@ -507,7 +516,7 @@ class WorkspaceRegistry:
         whole = entry.source.workspace == "/"
         if (not entry.sdk.current() or not _sdk_cgroups_readonly(entry.sdk, whole=whole)
                 or _pids(entry.gate) != {entry.sdk.pid}
-                or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
+                or not WorkspaceRegistry._sdk_listener(entry)):
             return False
         for fd in Path(f"/proc/{entry.sdk.pid}/fd").iterdir():
             try:
@@ -830,7 +839,7 @@ class WorkspaceRegistry:
                     and source_matches(source) and entry.sdk.current()
                     and _pids(entry.gate) == {entry.sdk.pid}
                     and self._sdk_matches(source, entry.sdk)
-                    and _owns_tcp_listener(entry.gate, entry.port, observe=True))
+                    and self._sdk_listener(entry))
 
         return exact() and self._application_health(entry.health, source) and exact()
 

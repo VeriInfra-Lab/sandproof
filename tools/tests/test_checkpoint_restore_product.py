@@ -315,7 +315,7 @@ class ProductRestore(unittest.TestCase):
                 with (patch.object(Process, "current", return_value=True),
                       patch("tools.hot_fanout.checkpoint_restore_routes._pids", return_value={23}),
                       patch("tools.hot_fanout.checkpoint_restore_routes._workspace_matches", return_value=True),
-                      patch("tools.hot_fanout.checkpoint_restore_routes._owns_tcp_listener", return_value=True)):
+                      patch("tools.hot_fanout.workspace_registry.WorkspaceRegistry._sdk_listener", return_value=True)):
                     self.assertEqual(self.routes.dispatch(request)["status"], "unknown")
                     self.phase("source_continuing")
                     self.assertEqual(self.routes.dispatch(request)["listener"]["port"], port)
@@ -419,7 +419,7 @@ class ProductRestore(unittest.TestCase):
               patch("tools.hot_fanout.checkpoint_restore_routes._pids",
                     side_effect=lambda gate: {23} if gate == "branch-c" else {24}),
               patch("tools.hot_fanout.checkpoint_restore_routes._workspace_matches", return_value=True),
-              patch("tools.hot_fanout.checkpoint_restore_routes._owns_tcp_listener", return_value=True),
+              patch("tools.hot_fanout.workspace_registry.WorkspaceRegistry._sdk_listener", return_value=True),
               patch("tools.hot_fanout.checkpoint_restore_routes._probe",
                     side_effect=lambda port, token: listeners.get((port, token), 401)) as probe):
             self.assertEqual(bind(dict(request, access_token="sibling-secret"))["status"], "unknown")
@@ -742,11 +742,12 @@ class RepeatedRestoreRegistration(unittest.TestCase):
                   patch.object(implementation, "source_matches", return_value=True),
                   patch.object(implementation, "_pids", return_value={sdk.pid}),
                   patch.object(implementation, "_sdk_cgroups_readonly", return_value=True),
-                  patch.object(implementation, "_owns_tcp_listener", return_value=True),
+                  patch.object(implementation, "_owns_tcp_listener", return_value=True) as listener,
                   patch.object(registry_class, "_sdk_matches", return_value=True),
                   patch.object(Process, "current", return_value=True)):
                 registry = registry_class(state, profile)
                 registry.prepare_selected(original, candidate, prepared, binding, 31007)
+                listener.assert_called_once_with(gate, 31007, observe=True, network_pid=sdk.pid)
                 with self.assertRaises(ValueError):
                     registry.source_for(target)
                 registry.promote_selected(original)

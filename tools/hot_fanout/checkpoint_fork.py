@@ -33,6 +33,33 @@ OBSERVE_RESTORE_RAW = "checkpoint_observe_fork_restore_detail_raw"
 _FAILURE_FIELDS = {OBSERVE_PREPARE_FAILURE: "failure", OBSERVE_RESTORE_DETAIL: "detail",
                    OBSERVE_RESTORE_RAW: "raw"}
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
+_ROUTE_ACTIVATION_VALUE_ERRORS = {
+    "original historical process is no longer stopped": "candidate-state",
+    "whole-root keeper no longer owns its overlay": "whole-root-view",
+    "whole-root seal view is ambiguous or has submounts": "whole-root-view",
+    "whole-root mount is shadowed or external": "whole-root-view",
+    "whole-root mount device changed": "whole-root-view",
+    "whole-root sysfs is not read-only": "whole-root-view",
+    "whole-root rebuilt mount policy does not match": "whole-root-view",
+    "original whole-root worker changed": "candidate-identity",
+    "candidate namespaces changed": "candidate-namespace",
+    "restore requires a protected domain cgroup": "candidate-cgroup",
+    "restore requires a protected leaf cgroup": "candidate-cgroup",
+    "unexpected protected candidate cgroup": "candidate-source-leaves",
+    "restore candidate source leaves are incomplete": "candidate-source-leaves",
+    "candidate source leaves already exist or worker moved": "candidate-source-leaves",
+    "selected source leaf layout changed": "candidate-source-leaves",
+    "fan-out envd must be a regular executable image": "envd-image",
+    "fan-out envd executable image too large": "envd-image",
+    "fan-out envd grew while copying the executable": "envd-image",
+    "fan-out envd does not match the pinned build": "envd-image",
+    "branch SDK initialization failed": "envd-init",
+    "initial branch has no protected candidate": "selected-source-ownership",
+    "selected source has no protected logical branch slot": "selected-source-ownership",
+    "unconfirmed selected source ownership": "selected-source-ownership",
+    "selected source registration is already bound": "selected-source-ownership",
+    "protected selected source registry is full": "selected-source-capacity",
+}
 
 
 def _close_extra(keep):
@@ -295,18 +322,19 @@ class BranchListeners:
         worker = _process(receipt["process"])
         if candidate_leaves(candidate.scope) or worker.pid not in _pids(candidate.scope):
             raise ValueError("candidate source leaves already exist or worker moved")
-        work = candidate.scope / "worker"
-        work.mkdir()
-        (candidate.scope / "sdk").mkdir()
         fd = os.pidfd_open(worker.pid)
         try:
             poll = select.poll()
             poll.register(fd, select.POLLIN)
             if poll.poll(0) or self.effects.candidate_state(plan, receipt) != "T":
                 raise OSError("candidate worker changed before source isolation")
+            work = candidate.scope / "worker"
+            work.mkdir()
+            (candidate.scope / "sdk").mkdir()
+            if poll.poll(0):
+                raise OSError("candidate worker exited before source isolation")
             _write_control(work / "cgroup.procs", str(worker.pid).encode())
-            if (poll.poll(0) or _pids(work) != {worker.pid}
-                    or self.effects.candidate_state(plan, receipt) != "T"):
+            if poll.poll(0) or self.effects.candidate_state(plan, receipt) != "T":
                 raise OSError("candidate worker source isolation unconfirmed")
         finally:
             os.close(fd)
@@ -717,6 +745,10 @@ class HistoricalForkGuest:
             row["phase"] = "failed"
             row["fault"] = {"stage": "listener-activation", "class": type(error).__name__,
                             "errno": getattr(error, "errno", None)}
+            if type(error) is ValueError:
+                boundary = _ROUTE_ACTIVATION_VALUE_ERRORS.get(str(error))
+                if boundary is not None:
+                    row["fault"]["boundary"] = boundary
             self._store(path, row)
             return dict(reply, status="failed", fault=row["fault"])
         row["phase"] = "ready"
