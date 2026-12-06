@@ -4,7 +4,8 @@ use super::{
     load, ownership,
 };
 use crate::{
-    CheckpointMaterialReaderReleased, HostReleaseWitness, InternalLocalBinding, JournalError,
+    CheckpointMaterialReaderReleased, DispatchedRestoreTerminalReceipt,
+    FencedRestoreTerminalReceipt, HostReleaseWitness, InternalLocalBinding, JournalError,
     application::HostBranchParent, capture::SourceProcessIdentity,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -45,24 +46,6 @@ pub struct FencedRestorePlanInput {
     pub generation: NonZeroU64,
     pub scope: ResourceId,
     pub material_budget: NonZeroU64,
-}
-
-/// A physical retirement and exact host reader closure for the original key.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FencedRestoreTerminalReceipt {
-    pub terminal: TerminalLifecycleObservation,
-    pub reader: CheckpointMaterialReaderReleased,
-    pub evidence: ContentDigest,
-}
-
-/// Terminal proof for a Prepare that acquired dispatch permission before the
-/// original native carrier retired.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DispatchedRestoreTerminalReceipt {
-    pub settlement: FencedRestoreTerminalReceipt,
-    /// The exact durable Prepare result, or None if its reply remains unknown.
-    pub prepared: Option<ContentDigest>,
 }
 
 #[derive(Serialize, Deserialize)]
