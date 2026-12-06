@@ -6,6 +6,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::Write, sync::Mutex, time::Duration};
 
+pub(super) const REVISION: &str = "stable-memcg-session-freeze-evidence-v1";
+
 static WRITTEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 #[derive(Deserialize)]
@@ -62,8 +64,15 @@ fn evidence_line(key: &[u8], guest_operation: &str, detail: &Diagnostic) -> Stri
     )
 }
 
+fn enabled(revision: &str, setting: Option<&str>) -> bool {
+    revision == REVISION && setting == Some("1")
+}
+
 pub(super) fn record(plan: &RegisteredRestorePlan, guest: &NativeBranchControl, confirmed: bool) {
-    if option_env!("SANDPROOF_RESTORE_FREEZE_EVIDENCE") != Some("1") {
+    if !enabled(
+        plan.template_revision().as_str(),
+        option_env!("SANDPROOF_RESTORE_FREEZE_EVIDENCE"),
+    ) {
         return;
     }
     let Ok((request, guest_operation)) = plan.guest().freeze_stage_request() else {
@@ -89,8 +98,15 @@ pub(super) fn record(plan: &RegisteredRestorePlan, guest: &NativeBranchControl, 
 
 #[cfg(test)]
 mod tests {
-    use super::{evidence_line, readback};
+    use super::{REVISION, enabled, evidence_line, readback};
     use serde_json::json;
+
+    #[test]
+    fn freeze_evidence_requires_opt_in_and_its_own_media_revision() {
+        assert!(!enabled(REVISION, None));
+        assert!(enabled(REVISION, Some("1")));
+        assert!(!enabled("stable-memcg-session-fenced-resume-v3", Some("1")));
+    }
 
     #[test]
     fn freeze_evidence_accepts_only_the_original_bounded_diagnostic() {

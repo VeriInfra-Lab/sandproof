@@ -44,6 +44,7 @@ fn supports_freeze_if_unstarted(revision: &str) -> bool {
         "stable-memcg-session-fenced-resume-v1"
             | "stable-memcg-session-fenced-resume-v2"
             | "stable-memcg-session-fenced-resume-v3"
+            | freeze_stage::REVISION
     )
 }
 
