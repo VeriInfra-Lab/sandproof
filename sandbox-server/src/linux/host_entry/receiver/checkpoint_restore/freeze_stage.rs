@@ -337,7 +337,7 @@ mod tests {
     fn diagnostic_queue_deduplicates_and_is_bounded_without_waiting() {
         let (queue, receiver) = std::sync::mpsc::sync_channel(1);
         let sink = Sink {
-            written: Default::default(),
+            written: std::sync::Mutex::default(),
             queue,
         };
         sink.write("first".to_owned());
