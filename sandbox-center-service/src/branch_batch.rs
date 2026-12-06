@@ -645,6 +645,7 @@ impl BranchBatchLedger {
                             branch: target.sandbox.clone(),
                         },
                         target: target.clone(),
+                        restored: None,
                     }),
                 }
             }

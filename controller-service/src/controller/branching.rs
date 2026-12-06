@@ -844,6 +844,7 @@ pub(super) fn observe_branch_snapshot(
                             branch: target.sandbox.clone(),
                         },
                         target,
+                        restored: None,
                     }),
                 }
             }
