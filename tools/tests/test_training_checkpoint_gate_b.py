@@ -24,12 +24,14 @@ from _training_checkpoint_routes import CheckpointRoutes
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario
 from training_checkpoint_acceptance import CASES
 from training_checkpoint_fork_fault import verify_training_pause_refused
+from training_checkpoint_fork_reply_loss import abandon_fork_reply, verify_replay
 from training_checkpoint_gate_b import (
     Stores, close_branches, observe_hidden_batch, prove_restore_route, verify_prepare_failure,
     replay, selection_reply_loss_proof, submit, verify_reopened_restore_fence,
 )
 from training_checkpoint_whole_root import (
-    WHOLE_ROOT_SCOPE, check_initial_root, connect_error_facts, install, read_package_assets, restored_b, run_restore_slice,
+    WHOLE_ROOT_SCOPE, check_initial_root, connect_error_facts, install, open_cold_slice, read_package_assets,
+    restored_b, run_restore_slice,
 )
 
 
@@ -439,15 +441,127 @@ class GateBTests(unittest.TestCase):
                 routes = CheckpointRoutes(client)
                 request = routes.request(key['sequence'], dict(kind='fork', source=dict(
                     kind='checkpoint', checkpoint='B'), count=2))
-                routes.submit_without_reply(request)
-                self.assertEqual(routes.wait(request, awaiting_acceptance=True), final)
+                observed = routes.submit_without_reply(request, before_close=lambda: routes.wait(
+                    request, awaiting_acceptance=True, until_accepted=True))
+                self.assertEqual(observed, final)
+                self.assertEqual(routes.wait(request), final)
             finally:
                 server.shutdown()
                 thread.join(timeout=5)
         self.assertEqual(seen, [
             ('POST', PREFIX + '/checkpoints/B/branch-batches', 'owner', request),
             ('GET', PREFIX + '/operations/4/2', 'owner'),
+            ('GET', PREFIX + '/operations/4/2', 'owner'),
         ])
+
+    def test_abandoned_fork_confirms_redis_before_closing_without_reading_reply(self):
+        key = dict(deployment='d', owner='1', window=4, sequence=2)
+        client = Mock(base_url='http://127.0.0.1:8080', owner_key='owner', window=4)
+        client.key.return_value = key
+        client.remaining.return_value = 5
+        routes = CheckpointRoutes(client)
+        request = routes.request(2, dict(kind='fork', source=dict(kind='checkpoint', checkpoint='B'), count=2))
+        view = dict(operation=key, outcome=dict(state='pending'))
+        plan = dict(operation=key, request=request, host='node')
+        calls = Mock()
+        client.read_json = calls.get
+        client.read_json.return_value = view
+        stores = Mock(node='node', last_read=dict(revision=12))
+        stores.matching = calls.redis
+        stores.matching.side_effect = [[], [dict(plan=plan)]]
+        connection = Mock()
+        connection.request = calls.post
+        connection.close = calls.close
+        with patch('_training_checkpoint_routes.HTTPConnection', return_value=connection):
+            proof = abandon_fork_reply(routes, request, stores)
+        self.assertEqual(calls.mock_calls, [
+            call.redis(key),
+            call.post('POST', PREFIX + '/checkpoints/B/branch-batches',
+                      body=json.dumps(request).encode(),
+                      headers={'X-API-Key': 'owner', 'Content-Type': 'application/json',
+                               'Connection': 'close'}),
+            call.get('GET', PREFIX + '/operations/4/2', key='owner'),
+            call.redis(key),
+            call.close(),
+        ])
+        connection.getresponse.assert_not_called()
+        self.assertEqual(proof['redis'], dict(revision=12))
+        self.assertEqual(proof['public_state'], 'pending')
+        self.assertFalse(proof['response_read'])
+
+    def test_abandoned_fork_rejects_existing_or_foreign_redis_plan(self):
+        key = dict(window=1, sequence=3)
+        request = dict(action=dict(kind='fork', source=dict(kind='checkpoint')))
+        routes = Mock()
+        routes.key.return_value = key
+        routes.wait.return_value = dict(outcome=dict(state='pending'))
+        routes.submit_without_reply.side_effect = lambda _, before_close: before_close()
+        stores = Mock(node='node', last_read=dict(revision=12))
+        foreign = dict(plan=dict(operation=key, request=request, host='other'))
+        stores.matching.return_value = [foreign]
+        with self.assertRaisesRegex(ValueError, 'already exists'):
+            abandon_fork_reply(routes, request, stores)
+        routes.submit_without_reply.assert_not_called()
+        stores.matching.side_effect = [[], [foreign]]
+        with self.assertRaisesRegex(ValueError, 'original persisted Fork plan'):
+            abandon_fork_reply(routes, request, stores)
+        routes.submit_without_reply.assert_called_once()
+
+    def test_abandoned_fork_replay_requires_same_preparation(self):
+        key = dict(window=1, sequence=3)
+        view = dict(outcome=dict(state='ready'))
+        proof = dict(initial_posts=1, response_read=False, started_monotonic_ns=1,
+                     observed_monotonic_ns=2, closed_monotonic_ns=3, plan_sha256='plan')
+        submission = dict(key=key, state='reply-abandoned', status=None, reply_loss=proof)
+        center, host = dict(plan_sha256='plan'), dict(plans=['first', 'second'])
+        stores = Mock()
+        stores.center.return_value = center
+        stores.read_work.return_value = host
+        original = dict(redis=center, host=host)
+        with patch('training_checkpoint_fork_reply_loss.original_json', return_value=submission):
+            self.assertTrue(verify_replay(stores, ROOT, key, {}, view, 'B', 'sha', 2, original)
+                            ['same_request_replayed'])
+            stores.read_work.return_value = dict(plans=['second', 'first'])
+            with self.assertRaisesRegex(ValueError, 'changed the admitted Fork'):
+                verify_replay(stores, ROOT, key, {}, view, 'B', 'sha', 2, original)
+
+    def test_cold_reply_loss_uses_original_slot_and_only_replays_after_ready(self):
+        source, execution = dict(pid=7), dict(session='parent')
+        key = dict(deployment='d', owner='1', window=1, sequence=4)
+        manifest = bytes(range(32))
+        adoption = 'host-adoption'
+        checkpoint = dict(checkpoint='B')
+        bundle = dict(source=dict(execution=execution, physical=dict(source=source)),
+                      save=dict(result=dict(operation=key, outcome=dict(completion=dict(checkpoint=checkpoint)))),
+                      adoption=dict(manifest_sha256=manifest.hex(), protected_path='/original/B'),
+                      redis=dict(record=dict(progress=dict(disposition=dict(adoption=adoption)))))
+        branches = [dict(session='carrier', target=dict(kind='branch', branch=f'branch-{i}')) for i in range(2)]
+        view = dict(operation=key, outcome=dict(state='ready', completion=dict(
+            kind='forked', branches=[dict(execution=branch) for branch in branches])))
+        client, routes, store, runtime = Mock(owner='1'), Mock(), Mock(node=dict(deployment_id='d')), Mock()
+        client.read_json.return_value = checkpoint
+        routes.key.return_value = key
+        store.center.return_value = dict(prepared=['first', 'second'])
+        store.read_work.return_value = dict(completed=2, evidence=['first', 'second'])
+        store.matching.return_value = [dict(plan=dict(historical=dict(captured=execution, managed_create={}),
+                                                    input_manifest=list(manifest), input_adoption=adoption))]
+        with ExitStack() as stack:
+            alive = stack.enter_context(patch('training_checkpoint_whole_root.original_process', return_value=True))
+            write = stack.enter_context(patch('training_checkpoint_whole_root.write_once'))
+            stack.enter_context(patch('training_checkpoint_whole_root.verify_files'))
+            stack.enter_context(patch('training_checkpoint_whole_root.prove_new_carrier'))
+            submitted = stack.enter_context(patch('training_checkpoint_whole_root.submit', return_value=({}, view)))
+            replayed = stack.enter_context(patch('training_checkpoint_whole_root.replay'))
+            verify = stack.enter_context(patch('training_checkpoint_fork_reply_loss.verify_replay'))
+            with self.assertRaisesRegex(ValueError, 'retired B required'):
+                open_cold_slice(runtime, client, routes, store, bundle, ROOT, 10, count=2, reply_loss=True)
+            submitted.assert_not_called()
+            alive.return_value = False
+            open_cold_slice(runtime, client, routes, store, bundle, ROOT, 10, count=2, reply_loss=True)
+            self.assertIs(submitted.call_args.kwargs['abandoned_fork_store'], store)
+            replayed.assert_called_once_with(routes, client, {}, view)
+            self.assertEqual(verify.call_args.kwargs['label'], 'cold-fork')
+            self.assertEqual(write.call_args.args[0].name, 'cold-fork-replay.json')
 
     def test_original_sqlite_reader_rejects_another_saved_manifest(self):
         key = dict(deployment='d', owner='1', window=1, sequence=3)
