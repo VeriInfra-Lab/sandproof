@@ -243,7 +243,7 @@ impl ListenerBinding {
                     && cgroup_device != 0
                     && cgroup_inode != 0
                     && mount_id != 0
-                    && listener_port == target.member.target.port.get()
+                    && listener_port == target.member.effective_port().get()
                     && listener_pid != 0
                     && listener_start_ticks != 0
                     && listener_pid_namespace == pid_namespace
