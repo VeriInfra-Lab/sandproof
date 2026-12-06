@@ -361,10 +361,17 @@ class BranchListeners:
             raise OSError("original branch keeper cannot be verified")
         scope = candidate.scope.stat()
         matches = _whole_root_matches if plan.scope == WHOLE_ROOT_SCOPE else _workspace_matches
+        leaves = row["binding"].get("source_leaves")
+        if leaves is None:
+            worker_present = worker.pid in _pids(candidate.scope)
+        else:
+            worker_present = (plan.scope == WHOLE_ROOT_SCOPE
+                              and leaves == self._source_leaves(candidate.scope)
+                              and _pids(candidate.scope / "worker") == {worker.pid})
         if ({"device": scope.st_dev, "inode": scope.st_ino} != receipt["scope"]
                 or not matches(keeper, candidate.merged)
                 or not matches(worker, candidate.merged)
-                or worker.pid not in _pids(candidate.scope)):
+                or not worker_present):
             raise OSError("original branch worker or scope cannot be verified")
         return candidate, keeper, worker
 
