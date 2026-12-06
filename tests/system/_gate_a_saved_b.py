@@ -145,13 +145,20 @@ def cold_execution(view, source):
     return execution
 
 
-def distinct_carrier(carrier, original, execution, *, slots):
+def distinct_carrier(carrier, bundle, view, execution, *, slots):
+    saving, forking = bundle['save']['result']['operation'], view['operation']
+    require(saving['owner'] == forking['owner'] and saving['deployment'] == forking['deployment'],
+            'cold Fork changed the original public owner or deployment')
+    original = bundle['source']['physical']
     old, new = original['source'], carrier['source']
     old_position, new_position = original['context']['position'], carrier['context']['position']
+    old_binding, new_binding = original['context']['binding'], carrier['context']['binding']
     require(carrier['session'] == execution['session']
             and carrier['session'] != original['session']
-            and carrier['context']['binding']['sandbox'] == carrier['local']['sandbox']
-            and carrier['context']['binding']['owner'] == carrier['local']['owner'] == original['local']['owner']
+            and old_binding['sandbox'] == original['local']['sandbox']
+            and old_binding['owner'] == original['local']['owner']
+            and new_binding['sandbox'] == carrier['local']['sandbox']
+            and new_binding['owner'] == carrier['local']['owner']
             and carrier['local']['sandbox'] != original['local']['sandbox']
             and new['boot_id'] == old['boot_id']
             and new['resource_id'] != old['resource_id']
@@ -161,8 +168,9 @@ def distinct_carrier(carrier, original, execution, *, slots):
             'cold Fork did not use a fresh VMM in the original protected host pool')
 
 
-def prove_new_carrier(carrier, original, execution, *, slots):
-    distinct_carrier(carrier, original, execution, slots=slots)
+def prove_new_carrier(carrier, bundle, view, execution, *, slots):
+    distinct_carrier(carrier, bundle, view, execution, slots=slots)
+    original = bundle['source']['physical']
     require(original_process(carrier['source']) and not original_process(original['source']),
             'cold Fork did not observe the new VMM live and the original parent exited')
 
@@ -171,7 +179,7 @@ def verify_cold_workload(witness, bundle, view, *, slots):
     execution = cold_execution(view, bundle['source']['execution'])
     require(witness['operation'] == view['operation'] and witness['execution'] == execution
             and witness['old_data_http'] == 401, 'cold SDK receipt did not bind the original branch and revoked parent credential')
-    distinct_carrier(witness['carrier'], bundle['source']['physical'], execution, slots=slots)
+    distinct_carrier(witness['carrier'], bundle, view, execution, slots=slots)
     before, after = workload_witness(witness['before'], 12), workload_witness(witness['after'], 13)
     require(before['nonce'] == after['nonce'] == bundle['source']['sdk']['nonce']
             and before['pid'] == after['pid'] == bundle['source']['sdk']['pid']
@@ -213,7 +221,7 @@ def consume(runtime, client, routes, workload, path, pin, key, source, original,
                dict(operation=operation, center=redis, row=row, authority=store.last_read, host=host))
     carrier = runtime.record_running(execution['session'], deadline)
     slots = runtime.services.native_pools[0]['bounded_host']['maintenance']['max_host_slots']
-    prove_new_carrier(carrier, original, execution, slots=slots)
+    prove_new_carrier(carrier, bundle, view, execution, slots=slots)
     require(client.call('GET', '/sandboxes/' + path_id(execution['session']), key=client.owner_key)[0] == 404,
             'managed cold carrier exposed an independent public SDK route')
     ident = execution['target']['branch']
@@ -234,7 +242,7 @@ def consume(runtime, client, routes, workload, path, pin, key, source, original,
                    dict(operation=operation, delta=1, request_token=token))
 
     after = workload_witness(workload.observe(sandbox, 1, record_request=record_advance), 13)
-    prove_new_carrier(carrier, original, execution, slots=slots)
+    prove_new_carrier(carrier, bundle, view, execution, slots=slots)
     witness = dict(carrier=carrier, operation=operation, execution=execution, before=before, after=after,
                    old_data_http=response.status_code)
     verify_cold_workload(witness, bundle, view, slots=slots)

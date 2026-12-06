@@ -202,7 +202,7 @@ def consume_survivor(runtime, saved, deadline):
     client, routes, store, bundle, workload = saved.client, saved.routes, saved.store, saved.bundle, saved.workload
     view, [execution], carrier, reader = open_cold_slice(
         runtime, client, routes, store, bundle, output, deadline, count=1)
-    prove_new_carrier(carrier, bundle['source']['physical'], execution, slots=1)
+    prove_new_carrier(carrier, bundle, view, execution, slots=1)
     require(reader['reader_runtime_sha256'] == bytes(bundle['whole_root_material']['writer_runtime']).hex(),
             'surviving original B did not select its sealed reader')
     branches = verify_cold_branches(client, view, bundle, runtime.whole_root_packages, workload, output,
