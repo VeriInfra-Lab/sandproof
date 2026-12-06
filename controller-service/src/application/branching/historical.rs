@@ -1,6 +1,6 @@
 //! Private preparation on the registered host and the original native carrier.
 use super::{BranchControlAction, BranchControlRequest};
-use crate::CheckpointMaterialReaderReleased;
+use crate::{CheckpointMaterialReaderReleased, application::HostBranchParent};
 use sandproof_protocol::{
     checkpoint::host::ForkReadIntent,
     internal::NodeIdentity,
@@ -75,6 +75,7 @@ impl HistoricalPrepareReply {
                 HistoricalPrepareResult::Unavailable { ordinal, receipt } => {
                     *ordinal < call.branches.targets.len() && *receipt.as_bytes() != [0; 32]
                 }
+                HistoricalPrepareResult::MaterialCorrupt { receipt } => receipt.matches(call),
                 HistoricalPrepareResult::Pending {} => true,
             }
     }
@@ -91,6 +92,9 @@ pub enum HistoricalPrepareResult {
         ordinal: usize,
         receipt: ContentDigest,
     },
+    MaterialCorrupt {
+        receipt: Box<HistoricalMaterialCorruption>,
+    },
     Routed {
         registrations: Vec<ContentDigest>,
         reader: CheckpointMaterialReaderReleased,
@@ -99,6 +103,35 @@ pub enum HistoricalPrepareResult {
         receipts: Vec<ContentDigest>,
         reader: CheckpointMaterialReaderReleased,
     },
+}
+
+/// The registered host's durable observation of a changed sealed artifact.
+/// This is not a reader release or a material retirement receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalMaterialCorruption {
+    pub material: ForkReadIntent,
+    pub original_prepare: ContentDigest,
+    pub carrier: HostBranchParent,
+    pub reader_binding: ContentDigest,
+    pub evidence: ContentDigest,
+}
+
+impl HistoricalMaterialCorruption {
+    #[must_use]
+    pub fn matches(&self, call: &HistoricalPrepareCall) -> bool {
+        self.material == call.material
+            && self.original_prepare == call.original_prepare
+            && self.carrier.node() == &call.material.node
+            && call.selected.is_empty()
+            && matches!(
+                call.branches.action,
+                BranchControlAction::Start {} | BranchControlAction::Observe {}
+            )
+            && [self.reader_binding, self.evidence]
+                .iter()
+                .all(|digest| *digest.as_bytes() != [0; 32])
+    }
 }
 
 fn exact_reader(reader: &CheckpointMaterialReaderReleased, call: &HistoricalPrepareCall) -> bool {

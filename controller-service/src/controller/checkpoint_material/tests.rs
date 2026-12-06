@@ -1607,6 +1607,254 @@ fn preparation_fixture(
     (original, carrier, process)
 }
 
+fn corruption_call(
+    plan: &HostCheckpointMaterialPlan,
+    original: &CheckpointPreparation,
+) -> crate::application::branching::historical::HistoricalPrepareCall {
+    use crate::application::branching::{
+        BranchBatchIdentity, BranchControlAction, BranchControlRequest, BranchTarget,
+        historical::HistoricalPrepareCall,
+    };
+    use sandproof_protocol::checkpoint::{TargetExecution, TargetId, host::ForkReadIntent};
+
+    let reader = &original.reader;
+    let destination = reader.destination.clone().unwrap();
+    let captured = TargetExecution {
+        target: TargetId::Original {
+            session: plan.source.session.clone(),
+        },
+        session: plan.source.session.clone(),
+        incarnation: plan.source.incarnation,
+        generation: plan.source.generation,
+    };
+    let material = ForkReadIntent {
+        destination: destination.clone(),
+        reader: reader.operation.clone(),
+        checkpoint: reader.material.checkpoint.as_str().try_into().unwrap(),
+        captured,
+        node: reader.node.clone(),
+        template_revision: plan.template_revision.clone(),
+        scope: plan.scope.clone(),
+        manifest: reader.material.manifest,
+        adoption: reader.material.adoption,
+    };
+    HistoricalPrepareCall {
+        branches: BranchControlRequest {
+            batch: BranchBatchIdentity {
+                parent: destination.session.clone(),
+                incarnation: destination.incarnation,
+                checkpoint: reader.material.checkpoint.clone(),
+                batch: "original-fork-batch".try_into().unwrap(),
+            },
+            parent: destination,
+            operation: reader.operation.clone(),
+            targets: vec![BranchTarget {
+                sandbox: "branch-original".try_into().unwrap(),
+                port: 31_001_u16.try_into().unwrap(),
+            }],
+            action: BranchControlAction::Start {},
+        },
+        original_prepare: original.original_prepare,
+        selected: Vec::new(),
+        material,
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise both concrete SQLite commit outcomes through the same original reader"
+)]
+fn historical_fork_confirmed_corruption_is_durable_without_retirement() {
+    use crate::application::branching::{
+        BranchControlAction,
+        historical::{HistoricalPrepareReply, HistoricalPrepareResult},
+    };
+
+    for committed in [false, true] {
+        let (fixture, mut journal) = Fixture::new(2);
+        let plan = plan("checkpoint-a", 1);
+        let saved = fixture.save(&mut journal, &plan);
+        let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"fork plan")]);
+        let binding = PreparationBinding {
+            branch: None,
+            original: &original,
+            carrier: &carrier,
+            process: &process,
+        };
+        let mut call = corruption_call(&plan, &original);
+        journal
+            .claim_checkpoint_preparation(&fixture.material, &binding, None)
+            .unwrap();
+        let material = fs::read_dir(&fixture.material)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let displaced = fixture.database.with_extension("displaced");
+        fs::rename(material.join("0"), &displaced).unwrap();
+        fs::write(material.join("0"), vec![b'x'; IMAGE.len()]).unwrap();
+        fs::set_permissions(material.join("0"), fs::Permissions::from_mode(0o400)).unwrap();
+
+        let inspect = |journal: &mut ControllerJournal| {
+            journal
+                .open_historical_checkpoint_reader(
+                    &fixture.material,
+                    &original.reader,
+                    None,
+                    &call.material,
+                )
+                .unwrap()
+                .err()
+                .expect("a different inode cannot supply material")
+        };
+        let witness = inspect(&mut journal);
+        transaction::fail_next_commit(committed);
+        assert!(matches!(
+            journal.record_checkpoint_fork_corruption(&fixture.material, &binding, &call, witness),
+            Err(JournalError::CommitUncertain(_)),
+        ));
+        drop(journal);
+        let mut journal = fixture.reopen();
+        let prior = journal
+            .checkpoint_fork_corruption(&fixture.material, &binding, &call)
+            .unwrap();
+        assert_eq!(prior.is_some(), committed);
+        let receipt = prior.unwrap_or_else(|| {
+            let witness = inspect(&mut journal);
+            journal
+                .record_checkpoint_fork_corruption(&fixture.material, &binding, &call, witness)
+                .unwrap()
+        });
+        call.branches.action = BranchControlAction::Observe {};
+        let replay = journal
+            .checkpoint_fork_corruption(&fixture.material, &binding, &call)
+            .unwrap();
+        assert_eq!(replay.as_ref(), Some(&receipt));
+        let reply = HistoricalPrepareReply {
+            original: call.clone(),
+            result: HistoricalPrepareResult::MaterialCorrupt { receipt },
+        };
+        assert!(reply.matches(&call));
+        let mut changed = call.clone();
+        changed.original_prepare = digest(b"another prepare");
+        assert!(!reply.matches(&changed));
+        assert!(
+            journal
+                .checkpoint_fork_corruption(&fixture.material, &binding, &changed)
+                .is_err()
+        );
+        changed = call.clone();
+        changed.material.manifest = digest(b"another checkpoint");
+        assert!(
+            journal
+                .checkpoint_fork_corruption(&fixture.material, &binding, &changed)
+                .is_err()
+        );
+        let recycled = crate::capture::SourceProcessIdentity {
+            start_time_ticks: process.start_time_ticks + 1,
+            ..process.clone()
+        };
+        assert!(
+            journal
+                .checkpoint_fork_corruption(
+                    &fixture.material,
+                    &PreparationBinding {
+                        process: &recycled,
+                        ..binding
+                    },
+                    &call,
+                )
+                .is_err()
+        );
+        assert!(
+            journal
+                .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
+                .is_err()
+        );
+        assert!(
+            journal
+                .record_checkpoint_preparation(&binding, vec![Some(digest(b"late"))])
+                .is_err()
+        );
+        assert_eq!(
+            ownership::reader(&journal.journal.connection, &original.reader).unwrap(),
+            Some((false, None))
+        );
+        assert!(
+            journal
+                .retire_checkpoint_materials(&fixture.material, &material_retirement(&saved, 3), 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(material.exists());
+    }
+}
+
+#[test]
+fn historical_fork_unavailable_or_previously_dispatched_keeps_responsibility() {
+    let (fixture, mut journal) = Fixture::new(2);
+    let plan = plan("checkpoint-a", 1);
+    let saved = fixture.save(&mut journal, &plan);
+    let (original, carrier, process) = preparation_fixture(&saved, vec![digest(b"fork plan")]);
+    let binding = PreparationBinding {
+        branch: None,
+        original: &original,
+        carrier: &carrier,
+        process: &process,
+    };
+    let call = corruption_call(&plan, &original);
+    journal
+        .claim_checkpoint_preparation(&fixture.material, &binding, None)
+        .unwrap();
+    let material = fs::read_dir(&fixture.material)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let alternate = fixture.database.with_extension("temporarily-unavailable");
+    fs::rename(&material, &alternate).unwrap();
+    assert!(
+        journal
+            .open_historical_checkpoint_reader(
+                &fixture.material,
+                &original.reader,
+                None,
+                &call.material,
+            )
+            .is_err()
+    );
+    assert!(
+        journal
+            .checkpoint_fork_corruption(&fixture.material, &binding, &call)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        ownership::reader(&journal.journal.connection, &original.reader).unwrap(),
+        Some((false, None))
+    );
+    fs::rename(&alternate, &material).unwrap();
+    assert!(
+        journal
+            .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
+            .unwrap()
+    );
+    assert!(!journal.checkpoint_fork_undispatched(&binding).unwrap());
+    assert!(
+        journal
+            .record_checkpoint_fork_corruption(
+                &fixture.material,
+                &binding,
+                &call,
+                digest(b"changed after dispatch"),
+            )
+            .is_err()
+    );
+}
+
 #[test]
 fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
     use crate::capture::SourceProcessIdentity;

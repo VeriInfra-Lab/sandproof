@@ -117,7 +117,11 @@ impl PreparationBinding<'_> {
     }
 }
 
-fn has_schema(connection: &Connection, name: &str, expected: &str) -> Result<bool, JournalError> {
+pub(super) fn has_schema(
+    connection: &Connection,
+    name: &str,
+    expected: &str,
+) -> Result<bool, JournalError> {
     let registered: Option<String> = connection
         .query_row(
             "SELECT sql FROM sqlite_master WHERE name=?1",
@@ -209,6 +213,34 @@ fn load(
         Some((original, _)) if original == binding => Err(JournalError::CorruptStore),
         Some(_) => Err(JournalError::Conflict),
         None => Ok(None),
+    }
+}
+
+pub(super) fn undispatched(
+    connection: &Connection,
+    binding: &PreparationBinding<'_>,
+) -> Result<bool, JournalError> {
+    let (operation, original) = binding.key_and_bytes()?;
+    let count = binding.original.candidate_plans.len();
+    if binding.original.domain != CheckpointPreparationDomain::Fork
+        || load(connection, &operation, &original, count)?
+            .is_none_or(|bytes| bytes.iter().any(|byte| *byte != 0))
+    {
+        return Ok(false);
+    }
+    let sent: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT sent FROM host_checkpoint_preparation_dispatch WHERE operation=?1",
+            [&operation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match sent {
+        Some(sent) if sent.len() != count || sent.iter().any(|flag| *flag > 1) => {
+            Err(JournalError::CorruptStore)
+        }
+        Some(sent) => Ok(sent.iter().all(|flag| *flag == 0)),
+        None => Ok(false),
     }
 }
 
@@ -332,7 +364,10 @@ impl ControllerJournal {
         let (operation, original) = binding.key_and_bytes()?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         let evidence = load(&tx, &operation, &original, count)?.ok_or(JournalError::Conflict)?;
-        if rollback(&tx, &operation)?.is_some() {
+        if rollback(&tx, &operation)?.is_some()
+            || (binding.original.domain == CheckpointPreparationDomain::Fork
+                && super::corruption::recorded(&tx, &operation)?)
+        {
             return Err(JournalError::Conflict);
         }
         let start = ordinal.checked_mul(32).ok_or(JournalError::Conflict)?;
@@ -482,6 +517,8 @@ impl ControllerJournal {
         let evidence = load(&tx, &operation, &original, count)?.ok_or(JournalError::Conflict)?;
         if ownership::reader(&tx, &binding.original.reader)?.is_none_or(|(finished, _)| finished)
             || rollback(&tx, &operation)?.is_some()
+            || (binding.original.domain == CheckpointPreparationDomain::Fork
+                && super::corruption::recorded(&tx, &operation)?)
         {
             return Err(JournalError::Conflict);
         }
