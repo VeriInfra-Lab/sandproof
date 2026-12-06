@@ -1,8 +1,8 @@
 //! Protected control exchange for restore effects outside material preparation.
 
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, Inner, core, data_credentials,
-    map_journal, token,
+    ApplicationError, ControllerApplication, ControllerHost, Inner, branching::BranchPins,
+    checkpoint_sdk_data::RestoredDataPins, core, data_credentials, map_journal, token,
 };
 use crate::{
     HostCheckpointMaterialPlan, JournalError,
@@ -624,11 +624,11 @@ pub(super) fn require_restore_drain<H: ControllerHost>(
         let pins = if let Some(route) = &binding.original.source_route {
             inner
                 .restored_data_pin(carrier, route)
-                .map(|pin| pin.is_none_or(|pin| pin.drained()))
+                .map(|pin| pin.is_none_or(RestoredDataPins::drained))
         } else {
             Ok(inner
                 .restore_branch_pin(carrier.sandbox(), &branch.selector)
-                .is_none_or(|pin| pin.drained()))
+                .is_none_or(BranchPins::drained))
         };
         if !observe_restore_drain(observer, RestoreDrainCheck::ResponsePins, pins)?
             || !observe_restore_drain(
@@ -686,13 +686,13 @@ fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::Sa
 #[cfg(test)]
 mod tests {
     use super::{ApplicationError, RestoreDrainCheck, observe_restore_drain};
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     #[test]
     fn drain_observer_preserves_an_original_busy_clear_and_failed_result() {
-        let observed = RefCell::new(Vec::new());
+        let observed = Mutex::new(Vec::new());
         let observer = |check, result: &Result<bool, ApplicationError>| {
-            observed.borrow_mut().push((check, *result));
+            observed.lock().unwrap().push((check, *result));
         };
         for (check, result) in [
             (RestoreDrainCheck::ResponsePins, Ok(false)),
@@ -709,7 +709,7 @@ mod tests {
             assert_eq!(observe_restore_drain(None, check, result), result);
         }
         assert_eq!(
-            observed.into_inner(),
+            observed.into_inner().unwrap(),
             [
                 (RestoreDrainCheck::ResponsePins, Ok(false)),
                 (RestoreDrainCheck::ResponsePins, Ok(true)),
