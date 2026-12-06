@@ -22,6 +22,11 @@ class CapacityRefusal(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        # The production reader requires root-owned bytes. Keep these Linux
+        # component fixtures unprivileged while checking the same call shape.
+        reader = patch.object(refusal, "original_json", autospec=True, side_effect=self.read_fixture)
+        reader.start()
+        self.addCleanup(reader.stop)
         self.revision = "refusal-fixture"
         self.readback = self.root / "readback.json"
         self.disk = dict(revision=self.revision, rootfs_sha256="a" * 64,
@@ -58,6 +63,13 @@ class CapacityRefusal(unittest.TestCase):
         self.expected = dict(execution=dict(generation=1), version=3)
         self.physical = dict(context=dict(binding=dict(generation=1)))
         self.report = {}
+
+    @staticmethod
+    def read_fixture(path, limit, *, expected_sha256=None):
+        text = path.read_bytes()
+        if len(text) > limit or (expected_sha256 and sha256(text).hexdigest() != expected_sha256):
+            raise ValueError("fixture digest or size differs")
+        return json.loads(text)
 
     def callback(self):
         return refusal.bounded_driver(self.descriptor, self.readback, self.digest, self.revision)
