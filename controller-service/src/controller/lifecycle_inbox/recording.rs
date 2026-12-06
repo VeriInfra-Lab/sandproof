@@ -298,9 +298,16 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
                     }
                 },
                 || {
-                    super::super::checkpoint_material::check_parent_unload(
-                        &self.tx, binding, source,
-                    )
+                    #[cfg(unix)]
+                    {
+                        super::super::checkpoint_material::check_parent_unload(
+                            &self.tx, binding, source,
+                        )
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(())
+                    }
                 },
             ),
             None => Ok(()),

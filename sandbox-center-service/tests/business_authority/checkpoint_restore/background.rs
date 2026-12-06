@@ -41,11 +41,46 @@ use std::{
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
 
+fn terminal_reader_digest(dispatch: &RestoreDispatch) -> ContentDigest {
+    let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+        panic!("expected Restore");
+    };
+    sandproof_controller_service::CheckpointMaterialReaderReleased {
+        operation: dispatch.operation.clone(),
+        node: dispatch.carrier.node.clone(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        manifest: dispatch.manifest,
+        adoption: dispatch.adoption,
+    }
+    .digest()
+    .unwrap()
+}
+
 struct FixedClock;
 impl Clock for FixedClock {
     fn now_ms(&self) -> Result<i64, PortError> {
         Ok(i64::try_from(NOW).unwrap())
     }
+}
+
+#[derive(Default)]
+enum PreparationObservation {
+    #[default]
+    Prepared,
+    CleaningUp,
+    AdmissionRefusalPending,
+    AdmissionRefused,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TerminalReader {
+    #[default]
+    Unfenced,
+    Fenced,
+    Dispatched {
+        prepared: Option<ContentDigest>,
+        reader: Option<ContentDigest>,
+    },
 }
 
 #[derive(Default)]
@@ -55,9 +90,39 @@ struct HostState {
     activation: Option<RestoreActivationPermit>,
     activation_calls: Vec<RestoreActivationAction>,
     qualified: bool,
-    refuse_preparation: bool,
+    preparation: PreparationObservation,
     keep_source: Option<RestorePhaseCall>,
+    retirement_polls: Vec<bool>,
+    source_retired: bool,
+    return_reader_release: bool,
+    lose_restore_terminal_cas: Option<Arc<reply_loss::ReplyLoss>>,
+    ended_before_prepare: Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
+    terminal_reader: TerminalReader,
     data_calls: Vec<RestoreRouteIdentity>,
+}
+
+impl HostState {
+    fn dispatched_terminal_receipt(
+        &self,
+        dispatch: RestoreDispatch,
+        terminal: Box<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
+        expected_prepared: Option<ContentDigest>,
+    ) -> Option<RestorePreparationReceipt> {
+        let TerminalReader::Dispatched { prepared, reader } = self.terminal_reader else {
+            panic!("unexpected dispatched reader request");
+        };
+        assert_eq!(prepared, expected_prepared);
+        assert_eq!(self.ended_before_prepare.as_ref(), Some(terminal.as_ref()));
+        reader.map(|reader| RestorePreparationReceipt {
+            dispatch,
+            status: RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                terminal,
+                prepared,
+                reader,
+                evidence: evidence(),
+            },
+        })
+    }
 }
 
 struct Receiver {
@@ -98,11 +163,61 @@ impl LifecycleReceiver for Receiver {
         context: AuthenticatedCenterContext,
     ) -> Result<Option<RestorePhaseReceipt>, ReceiveError> {
         assert_eq!(context, self.context);
+        if let RestorePhaseAction::RetireSource {
+            prepared,
+            port,
+            listener,
+            observe_only,
+        } = call.action
+        {
+            let mut state = self.state.lock().unwrap();
+            let activation = state.activation.as_ref().unwrap();
+            assert!(state.qualified);
+            assert_eq!(activation.dispatch, call.dispatch);
+            assert_eq!(activation.prepared, prepared);
+            assert_eq!(activation.port, port);
+            assert_eq!(listener, ContentDigest::from_sha256([32; 32]));
+            state.retirement_polls.push(observe_only);
+            if !observe_only {
+                assert!(!state.source_retired, "lost reply redispatched retirement");
+                state.source_retired = true;
+                return Err(ReceiveError::Unavailable);
+            }
+            if !state.source_retired {
+                return Ok(None);
+            }
+            let Action::Restore { checkpoint, .. } = &call.dispatch.request.action else {
+                panic!("expected Restore");
+            };
+            let reader = state.return_reader_release.then(|| {
+                sandproof_controller_service::CheckpointMaterialReaderReleased {
+                    operation: call.dispatch.operation.clone(),
+                    node: call.dispatch.carrier.node.clone(),
+                    checkpoint: checkpoint.as_str().try_into().unwrap(),
+                    adoption: call.dispatch.adoption,
+                    manifest: call.dispatch.manifest,
+                }
+            });
+            return Ok(Some(RestorePhaseReceipt {
+                dispatch: call.dispatch,
+                status: RestorePhaseStatus::SourceRetired {
+                    prepared,
+                    port,
+                    listener,
+                    evidence: ContentDigest::from_sha256([34; 32]),
+                    reader,
+                },
+            }));
+        }
         let RestorePhaseAction::KeepSource { refusal } = call.action else {
             return Err(ReceiveError::Conflict);
         };
         let mut state = self.state.lock().unwrap();
-        assert!(state.refuse_preparation && state.activation.is_none());
+        assert!(matches!(
+            state.preparation,
+            PreparationObservation::CleaningUp
+        ));
+        assert!(state.activation.is_none());
         assert_eq!(state.original.as_ref(), Some(&call.dispatch));
         assert_eq!(refusal, evidence());
         let Some(first) = &state.keep_source else {
@@ -145,7 +260,7 @@ impl LifecycleReceiver for Receiver {
     ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
         assert_eq!(context, self.context);
         let mut state = self.state.lock().unwrap();
-        state.calls.push(call.action);
+        state.calls.push(call.action.clone());
         match (&state.original, call.action) {
             (None, RestorePreparationAction::Prepare) => {
                 state.original = Some(call.dispatch);
@@ -153,18 +268,80 @@ impl LifecycleReceiver for Receiver {
                 Err(ReceiveError::Unavailable)
             }
             (Some(original), RestorePreparationAction::Observe) if original == &call.dispatch => {
-                Ok(Some(RestorePreparationReceipt {
-                    dispatch: call.dispatch,
-                    status: if state.refuse_preparation {
-                        RestorePreparationStatus::CleaningUp {
+                let status = match state.preparation {
+                    PreparationObservation::Prepared => RestorePreparationStatus::Prepared {
+                        prepared: evidence(),
+                    },
+                    PreparationObservation::CleaningUp => RestorePreparationStatus::CleaningUp {
+                        evidence: evidence(),
+                    },
+                    PreparationObservation::AdmissionRefusalPending => return Ok(None),
+                    PreparationObservation::AdmissionRefused => {
+                        RestorePreparationStatus::AdmissionRefused {
                             evidence: evidence(),
                         }
-                    } else {
-                        RestorePreparationStatus::Prepared {
-                            prepared: evidence(),
-                        }
+                    }
+                };
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: call.dispatch,
+                    status,
+                }))
+            }
+            (_, RestorePreparationAction::ObserveEndedBeforePrepare) => {
+                assert_eq!(state.original.as_ref(), Some(&call.dispatch));
+                if state.terminal_reader != TerminalReader::Unfenced
+                    && state.ended_before_prepare.is_some()
+                {
+                    return Ok(None);
+                }
+                let terminal = state
+                    .ended_before_prepare
+                    .clone()
+                    .ok_or(ReceiveError::Unavailable)?;
+                if let Some(proxy) = state.lose_restore_terminal_cas.take() {
+                    // The protected reply precedes one read reaffirmation,
+                    // then the exact terminal CAS whose ACK must be lost.
+                    proxy.lose_after(1);
+                }
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: call.dispatch,
+                    status: RestorePreparationStatus::EndedBeforePrepare {
+                        terminal: Box::new(terminal),
                     },
                 }))
+            }
+            (Some(original), RestorePreparationAction::FinishFencedAfterTerminal { terminal })
+                if original == &call.dispatch =>
+            {
+                if matches!(state.terminal_reader, TerminalReader::Dispatched { .. }) {
+                    return Ok(None);
+                }
+                let witness = state.ended_before_prepare.as_ref().unwrap();
+                let reader = if witness == terminal.as_ref() {
+                    terminal_reader_digest(&call.dispatch)
+                } else {
+                    evidence()
+                };
+                if let Some(proxy) = state.lose_restore_terminal_cas.take() {
+                    proxy.lose_after(1);
+                }
+                Ok(Some(RestorePreparationReceipt {
+                    dispatch: call.dispatch,
+                    status: RestorePreparationStatus::EndedFencedBeforePrepare {
+                        terminal,
+                        reader,
+                        evidence: evidence(),
+                    },
+                }))
+            }
+            (
+                Some(original),
+                RestorePreparationAction::FinishDispatchedAfterTerminal {
+                    terminal,
+                    expected_prepared,
+                },
+            ) if original == &call.dispatch => {
+                Ok(state.dispatched_terminal_receipt(call.dispatch, terminal, expected_prepared))
             }
             (None, RestorePreparationAction::Observe) => Ok(None),
             _ => panic!("unexpected physical resend or changed original restore"),
@@ -449,10 +626,43 @@ async fn background_restore_uses_registered_original_after_ack_loss_and_redis_re
             .restored,
         Some(route)
     );
+    assert_eq!(
+        restarted
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let pending = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(pending.restore_source_retirement_pending && pending.material_reader_held);
+    assert_eq!(state.lock().unwrap().retirement_polls, [true, false]);
+
+    // An older host that can prove source exit but cannot confirm closure of
+    // this material reader supplies neither release to the center.
+    assert_eq!(
+        restarted
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let pending = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(pending.restore_source_retirement_pending && pending.material_reader_held);
+
+    state.lock().unwrap().return_reader_release = true;
     restarted
         .checkpoint_background_round(&admission, &mut cursor)
         .await
         .unwrap();
+    let complete = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(!complete.restore_source_retirement_pending && !complete.material_reader_held);
+    assert_eq!(complete.position, pending.position);
+    restarted
+        .checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().retirement_polls,
+        [true, false, true, true]
+    );
     assert_eq!(
         state.lock().unwrap().activation_calls,
         [
@@ -477,7 +687,7 @@ async fn background_failed_prepare_reopens_only_original_after_registered_ack() 
         .center_identity()
         .clone();
     let state = Arc::new(Mutex::new(HostState {
-        refuse_preparation: true,
+        preparation: PreparationObservation::CleaningUp,
         ..HostState::default()
     }));
     let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
@@ -542,4 +752,463 @@ async fn background_failed_prepare_reopens_only_original_after_registered_ack() 
     assert!(state.lock().unwrap().activation_calls.is_empty());
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_preflight_refusal_after_lost_reply_keeps_original_route() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let center = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .center_identity()
+        .clone();
+    let state = Arc::new(Mutex::new(HostState {
+        preparation: PreparationObservation::AdmissionRefusalPending,
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    let app = application(&authority, hosts);
+
+    assert_eq!(
+        app.checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    let dispatch = state.lock().unwrap().original.clone().unwrap();
+    let get = || {
+        app.get(
+            key.owner.as_str(),
+            dispatch.carrier.session.as_protocol_id().as_str(),
+        )
+    };
+    assert!(matches!(get(), Err(PortError::Busy)));
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    let queried = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(queried.operation, key);
+    assert!(matches!(
+        queried.outcome,
+        sandproof_protocol::checkpoint::Outcome::Reconciling {}
+    ));
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let unresolved = authority.checkpoint_work(&node, &key).unwrap();
+    assert_eq!(unresolved.position, WorkPosition::Claimed);
+    assert!(unresolved.material_reader_held);
+    assert!(matches!(get(), Err(PortError::Busy)));
+
+    state.lock().unwrap().preparation = PreparationObservation::AdmissionRefused;
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let public_failure = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(public_failure.operation, key);
+    assert!(matches!(
+        public_failure.outcome,
+        sandproof_protocol::checkpoint::Outcome::Failed {
+            reason: Failure::RestoreFailed
+        }
+    ));
+    let work = authority.checkpoint_work(&node, &key).unwrap();
+    assert_eq!(work.restore_selection, Some(RecoverySelection::KeepSource));
+    assert!(!work.material_reader_held);
+    assert!(matches!(work.position, WorkPosition::Completed {
+        disposition: HostDisposition::Cleaned { reason: Failure::RestoreFailed, evidence: actual }
+    } if actual == evidence()));
+    let original = get().unwrap();
+    assert!(
+        app.resolve_data_route(&original.envd_access_token)
+            .unwrap()
+            .restored
+            .is_none()
+    );
+    let snapshot = authority.public_snapshot().unwrap();
+    assert!(snapshot.checkpoint_fences.is_empty());
+    assert!(snapshot.restored_routes.is_empty());
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    {
+        let observed = state.lock().unwrap();
+        assert_eq!(
+            observed.calls,
+            [
+                RestorePreparationAction::Prepare,
+                RestorePreparationAction::Observe,
+                RestorePreparationAction::Observe
+            ]
+        );
+        assert!(observed.keep_source.is_none());
+        assert!(observed.activation_calls.is_empty());
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_restore_ends_from_protected_no_prepare_receipt_after_redis_restart() {
+    assert_claimed_terminal_receipt(TerminalReader::Unfenced).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_fenced_restore_settles_original_reader_once_after_redis_restart() {
+    assert_claimed_terminal_receipt(TerminalReader::Fenced).await;
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one original Restore crosses authenticated host observation, Redis reply loss and restart"
+)]
+async fn assert_claimed_terminal_receipt(terminal_reader: TerminalReader) {
+    use sandproof_protocol::lifecycle::PublicDestroyRequest;
+
+    let mut fixture = Engine::new();
+    let proxy = Arc::new(reply_loss::ReplyLoss::new(fixture.address));
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let envelope = authority.snapshot().unwrap();
+    let center = envelope.center.center_identity().clone();
+    let limit = envelope.required_block_bytes();
+    let (dispatch, poll) = authority.checkpoint_restore_dispatch(&node, &key).unwrap();
+    assert_eq!(
+        poll,
+        sandproof_protocol::checkpoint::restore::RestorePoll::Start
+    );
+    let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+        panic!()
+    };
+    let saved = authority
+        .query_checkpoint(&key.owner, checkpoint, NOW)
+        .unwrap();
+    let destroy = authority
+        .accept_public_destroy(
+            &key.owner,
+            dispatch.carrier.session.clone(),
+            &PublicDestroyRequest {
+                window: key.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: dispatch.carrier.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    let plan = authority.checkpoint_work(&node, &key).unwrap().plan;
+    assert_eq!(
+        authority.observe_checkpoint_operation(
+            &node,
+            &CheckpointReceipt {
+                plan: plan.clone(),
+                disposition: HostDisposition::Cleaned {
+                    reason: Failure::TargetEnded,
+                    evidence: evidence()
+                },
+            },
+            NOW
+        ),
+        Err(PortError::Conflict)
+    );
+    let state = Arc::new(Mutex::new(HostState {
+        original: Some(dispatch.clone()),
+        terminal_reader,
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    let original = application(&authority, hosts.clone());
+
+    // Old host / unknown observation must leave the same claim and B pin.
+    assert_eq!(
+        original
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    // A structurally valid but different Destroy from the original peer is
+    // insufficient. Center compares its independently committed exact key.
+    let mut foreign = terminal.clone();
+    foreign.request.request.binding.key.sequence = 4.try_into().unwrap();
+    assert!(dispatch.matches_terminal(&foreign));
+    state.lock().unwrap().ended_before_prepare = Some(foreign);
+    assert_eq!(
+        original
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::Conflict)
+    );
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+
+    let before = fixture.durable_block().1;
+    {
+        let mut host = state.lock().unwrap();
+        host.ended_before_prepare = Some(terminal);
+        host.lose_restore_terminal_cas = Some(Arc::clone(&proxy));
+    }
+    assert_eq!(
+        original
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::OutcomeUnknown)
+    );
+    assert_ne!(
+        fixture.durable_block().1,
+        before,
+        "the terminal decision reached Redis before its lost ACK"
+    );
+    let expected_calls = match terminal_reader {
+        TerminalReader::Unfenced => 3,
+        TerminalReader::Fenced => 5,
+        TerminalReader::Dispatched { .. } => unreachable!(),
+    };
+    assert_eq!(state.lock().unwrap().calls.len(), expected_calls);
+    drop(original);
+    drop(authority);
+    fixture.stop();
+    fixture.start();
+    let (ledger, _) = RedisLedger::open(
+        engine::endpoint(proxy.address),
+        Engine::config(limit),
+        fixture.lease(),
+    )
+    .unwrap();
+    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    let restarted = application(&authority, hosts);
+    restarted
+        .checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let result = authority
+        .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        !authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint(&key.owner, checkpoint, NOW)
+            .unwrap(),
+        saved
+    );
+    assert!(
+        authority
+            .observe_checkpoint_operation(
+                &node,
+                &CheckpointReceipt {
+                    disposition: prepared(&plan),
+                    plan,
+                },
+                NOW
+            )
+            .is_err()
+    );
+    restarted
+        .checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lock().unwrap().calls.len(),
+        expected_calls,
+        "the committed key does not redispatch"
+    );
+    assert_eq!(
+        authority
+            .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+            .unwrap(),
+        result
+    );
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|action| matches!(
+                action,
+                RestorePreparationAction::FinishFencedAfterTerminal { .. }
+            ))
+            .count(),
+        expected_calls - 3,
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_dispatched_terminal_settles_exact_reader_through_registered_host() {
+    for prepared in [None, Some(evidence())] {
+        check_background_dispatched_terminal(prepared).await;
+    }
+}
+
+async fn check_background_dispatched_terminal(prepared: Option<ContentDigest>) {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let center = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .center_identity()
+        .clone();
+    let (dispatch, terminal) = end_dispatched_restore(&mut authority, &node, &key, prepared);
+    let read = || {
+        authority
+            .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+            .unwrap()
+    };
+    let before = read();
+    let before_work = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(before_work.material_reader_held);
+    let state = Arc::new(Mutex::new(HostState {
+        original: Some(dispatch.clone()),
+        ended_before_prepare: Some(terminal),
+        terminal_reader: TerminalReader::Dispatched {
+            prepared,
+            reader: None,
+        },
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let app = application(&authority, hosts);
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    state.lock().unwrap().terminal_reader = TerminalReader::Dispatched {
+        prepared,
+        reader: Some(ContentDigest::from_sha256([67; 32])),
+    };
+    assert_eq!(
+        app.checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::Conflict)
+    );
+    assert_eq!(read(), before);
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    state.lock().unwrap().terminal_reader = TerminalReader::Dispatched {
+        prepared,
+        reader: Some(terminal_reader_digest(&dispatch)),
+    };
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let after = read();
+    assert_eq!(
+        after.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        !authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    if prepared.is_some() {
+        assert_eq!(after, before);
+    }
+    let resolved = state.lock().unwrap().calls.len();
+    assert_eq!(resolved, if prepared.is_some() { 3 } else { 9 });
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().calls.len(), resolved);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+fn end_dispatched_restore(
+    authority: &mut SharedBusinessAuthority,
+    node: &NodeIdentity,
+    key: &OperationKey,
+    prepared: Option<ContentDigest>,
+) -> (
+    RestoreDispatch,
+    sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+) {
+    use sandproof_protocol::lifecycle::PublicDestroyRequest;
+    let (dispatch, _) = authority.checkpoint_restore_dispatch(node, key).unwrap();
+    if prepared.is_some() {
+        let plan = authority.checkpoint_work(node, key).unwrap().plan;
+        authority
+            .reconcile_restore_selection(
+                node,
+                &CheckpointReceipt {
+                    disposition: super::prepared(&plan),
+                    plan,
+                },
+                NOW,
+            )
+            .unwrap();
+        authority
+            .checkpoint_restore_activation_dispatch(node, key, NOW)
+            .unwrap();
+    }
+    let destroy = authority
+        .accept_public_destroy(
+            &key.owner,
+            dispatch.carrier.session.clone(),
+            &PublicDestroyRequest {
+                window: key.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: dispatch.carrier.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    (dispatch, terminal)
 }

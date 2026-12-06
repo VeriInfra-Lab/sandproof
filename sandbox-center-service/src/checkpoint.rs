@@ -25,6 +25,7 @@ use sandproof_protocol::{
         Action, Checkpoint, CheckpointId, Completion, Failure, ForkSource, OperationView, Outcome,
         Request, TargetExecution, TargetId, TargetPrecondition,
         host::{WHOLE_ROOT_SCOPE, WholeRootSaveMaterial},
+        restore::RestoreRouteIdentity,
     },
     internal::NodeIdentity,
     lifecycle::{ContentDigest, OperationKey, SessionId},
@@ -34,7 +35,7 @@ use std::num::NonZeroU64;
 
 mod restore;
 pub(crate) use restore::restore_dispatch_in;
-pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost};
+pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost, DispatchedRestoreExit};
 
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
@@ -141,6 +142,8 @@ pub struct CheckpointPlan {
     pub host: NodeIdentity,
     pub allocation: Allocation,
     pub lifecycle_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<RestoreRouteIdentity>,
     pub template_revision: ResourceId,
     pub input_manifest: Option<ContentDigest>,
     pub input_adoption: Option<ContentDigest>,
@@ -215,6 +218,8 @@ enum Progress {
     Claimed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_anchor: Option<Box<SaveExitAnchor>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore_exit: Option<Box<restore::RestoreExitAnchor>>,
     },
     Decided {
         candidates: Vec<CandidateEvidence>,
@@ -340,6 +345,8 @@ impl WholeRootRegistrations {
     }
 }
 
+pub(crate) use restore::RestoreExitAnchor;
+
 pub(crate) fn target(action: &Action) -> Option<&TargetPrecondition> {
     match action {
         Action::Checkpoint { expected, .. }
@@ -405,6 +412,11 @@ impl CheckpointPlan {
             || self.lifecycle_version.is_some() != target(&self.request.action).is_some()
             || self.input_manifest.is_some() != source(&self.request.action).is_some()
             || self.input_adoption.is_some() != self.input_manifest.is_some()
+            || self.source_route.as_ref().is_some_and(|route| {
+                !matches!(&self.request.action,
+                    Action::Checkpoint { expected, .. } | Action::Restore { expected, .. }
+                    if route.matches_branch_source(&expected.execution, &self.operation))
+            })
             || !material::valid_parents(&self.physical_parents)
             || (!matches!(self.allocation, Allocation::Save { .. })
                 && !self.physical_parents.is_empty())
@@ -782,11 +794,15 @@ impl Record {
     pub(crate) fn claim(
         &mut self,
         exit_anchor: Option<Box<SaveExitAnchor>>,
+        restore_exit: Option<Box<restore::RestoreExitAnchor>>,
     ) -> Result<CheckpointPlan, DecisionError> {
         if !matches!(self.progress, Progress::Queued {}) {
             return Err(DecisionError::Conflict);
         }
-        self.progress = Progress::Claimed { exit_anchor };
+        self.progress = Progress::Claimed {
+            exit_anchor,
+            restore_exit,
+        };
         Ok(self.plan.clone())
     }
 
@@ -1271,15 +1287,17 @@ impl CheckpointLedger {
         self.records
             .iter()
             .filter(|row| {
-                !row.settled()
-                    && matches!(
-                        row.recovery_selection(),
-                        Some(
-                            RecoverySelection::Undecided
-                                | RecoverySelection::UseReplacement
-                                | RecoverySelection::KeepSource
+                row.activated() && (row.source_retirement_pending() || row.reader_held())
+                    || row.reader_held() && row.retired_restore_activation().is_some()
+                    || !row.settled()
+                        && matches!(
+                            row.recovery_selection(),
+                            Some(
+                                RecoverySelection::Undecided
+                                    | RecoverySelection::UseReplacement
+                                    | RecoverySelection::KeepSource
+                            )
                         )
-                    )
             })
             .map(|row| (row.plan.operation.clone(), row.plan.host.clone()))
             .collect()
@@ -1626,8 +1644,9 @@ impl CheckpointLedger {
                         }
                         Progress::Decided { candidates } => matches_candidates(&plan.allocation, candidates),
                         Progress::CleaningUp { evidence } => nonzero(*evidence),
-                        Progress::Claimed { exit_anchor } =>
-                            exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan)),
+                        Progress::Claimed { exit_anchor, restore_exit } =>
+                            exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))
+                            && restore_exit.as_ref().is_none_or(|anchor| anchor.valid_for(plan)),
                         Progress::SaveCleaningUp { evidence, exit_anchor } => {
                             matches!(plan.allocation, Allocation::Save { .. }) && nonzero(*evidence)
                                 && exit_anchor.as_ref().is_none_or(|anchor| anchor.valid_for(plan))

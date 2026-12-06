@@ -481,3 +481,15 @@ fn cache_retirement_protects_active_dependencies_across_revision_names() {
         .path = path;
     assert!(protected_cache_descriptors(&config, &node).is_err());
 }
+
+#[allow(
+    dead_code,
+    reason = "original fixture includes lifecycle/recovery test capabilities"
+)]
+#[path = "../../../../controller-service/tests/support/lifecycle_application.rs"]
+pub(super) mod current;
+#[path = "../../../../sandbox-internal/tests/support/tls.rs"]
+pub(super) mod tls;
+
+#[path = "tests/registered_create.rs"]
+mod registered_create;

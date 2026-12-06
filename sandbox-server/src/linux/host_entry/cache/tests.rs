@@ -1,15 +1,8 @@
 //! Same artifact transport and original `SQLite` application, not KVM evidence.
+use super::super::tests::{current, tls};
 use super::*;
-#[allow(
-    dead_code,
-    reason = "original fixture includes lifecycle/recovery test capabilities"
-)]
-#[path = "../../../../../controller-service/tests/support/lifecycle_application.rs"]
-mod current;
-use current::fixture as local;
-#[path = "../../../../../sandbox-internal/tests/support/tls.rs"]
-mod tls;
 use axum::body::Body;
+use current::fixture as local;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, body::Incoming};
 use sandproof_host_service::DriverConfig;

@@ -323,6 +323,10 @@ def build(args):
             or (not args.isolated_whole_root
                 and (args.whole_root_template is not None or args.whole_root_volume_mib is not None))):
         raise ValueError("whole-root trial requires its protected BC template and explicit disk geometry")
+    freeze_evidence = getattr(args, "isolated_restore_freeze_evidence", False)
+    if freeze_evidence and (not args.isolated_whole_root or not args.isolated_restore_resources
+                            or args.isolated_whole_vm):
+        raise ValueError("Restore freeze evidence requires an independent protected B-only guest")
     import_slots = 4 if args.isolated_fork4_staging else 2
     if args.isolated_fork4_staging and (not args.isolated_whole_root or args.max_branches != 4):
         raise ValueError("four-import staging requires a protected four-branch whole-root image")
@@ -385,7 +389,11 @@ trap 'status=$?; if [ "$status" -ne 0 ]; then printf "checkpoint boot failed: %s
                          .replace("mkdir -m", "stage=lower-directory\nmkdir -m")
                          .replace("mount -t", "stage=lower-mount\nmount -t")
                          .replace("exec /usr", "stage=protected-manager\nexec /usr"))
-        unit.write_text(SERVICE.replace("After=local-fs.target", "After=local-fs.target sandproof-envd.service"))
+        manager_unit = SERVICE.replace("After=local-fs.target", "After=local-fs.target sandproof-envd.service")
+        if freeze_evidence:
+            manager_unit = manager_unit.replace("[Service]\n",
+                                                "[Service]\nEnvironment=SANDPROOF_RESTORE_FREEZE_EVIDENCE=1\n")
+        unit.write_text(manager_unit)
         gate.write_text(ENVD_GATE if not args.isolated_whole_root else f"""[Unit]
 Requires=sandproof-whole-root.service
 After=sandproof-whole-root.service
@@ -510,6 +518,8 @@ def main():
     parser.add_argument("--kernel-candidate-receipt", type=Path)
     parser.add_argument("--kernel-candidate-receipt-sha256")
     parser.add_argument("--isolated-restore-resources", action="store_true")
+    parser.add_argument("--isolated-restore-freeze-evidence", action="store_true",
+                        help="retain bounded Restore freeze evidence in a separately approved B-only image")
     parser.add_argument("--isolated-whole-root", action="store_true")
     parser.add_argument("--isolated-fork4-staging", action="store_true",
                         help="seal room for four imports in a protected whole-root file system")

@@ -67,6 +67,10 @@ class RestoreRoutes:
         return (row is not None and row["prepared"] == prepared and row["source"] == asdict(source)
                 and self._candidate_ready(plan, row, _credential(self.source_credential(source))))
 
+    def reuses_source(self, plan):
+        return (plan.scope == WHOLE_ROOT_SCOPE and plan.target.kind == "branch"
+                and getattr(self.listeners, "reusable", False))
+
     def require_assignment(self, assignment, source):
         if (type(assignment) is not dict or assignment.keys() != {"port", "access_token"}
                 or type(assignment["port"]) is not int or assignment["port"] not in self.ports
@@ -120,6 +124,8 @@ class RestoreRoutes:
                 binding = self.listeners.launch(plan, prepared, port, token)
                 row = dict(original, binding=binding, phase="ready")
                 if self._candidate_ready(plan, row, old_token):
+                    if self.reuses_source(plan):
+                        self.registry.prepare_selected(plan, candidate, prepared, binding, port)
                     self._store(plan, row)
                     return True
             except (OSError, ValueError, http.client.HTTPException):
@@ -274,12 +280,22 @@ class RestoreSourceCredentials:
             if target.kind == "branch" and entry.port != original["source_port"]:
                 raise ValueError("registered branch SDK port changed")
 
+            whole_sdk = getattr(self.owner, "scope", None) == WHOLE_ROOT_SCOPE
+
             def exact():
-                return (not self.registry.held(target) and entry.sdk.current()
-                        and _pids(entry.gate) == {entry.sdk.pid}
+                if (self.registry._entry(target) != entry or self.registry.held(target)
+                        or not entry.sdk.current()):
+                    return False
+                if whole_sdk and target.kind == "session":
+                    # Commands can still occupy the trusted leaf before the
+                    # host closes ingress. Only envd proves socket ownership.
+                    return (self.registry._sdk_matches(entry.source, entry.sdk)
+                            and _owns_tcp_listener(entry.gate, entry.port, observe=True,
+                                                   listener_pid=entry.sdk.pid)
+                            and entry.sdk.current())
+                return (_pids(entry.gate) == {entry.sdk.pid}
                         and _owns_tcp_listener(entry.gate, entry.port, observe=True)
-                        and (self.registry._sdk_matches(entry.source, entry.sdk)
-                             if getattr(self.owner, "scope", None) == WHOLE_ROOT_SCOPE
+                        and (self.registry._sdk_matches(entry.source, entry.sdk) if whole_sdk
                              else (target.kind == "session"
                                    or _workspace_matches(entry.sdk, entry.source.merged))))
 

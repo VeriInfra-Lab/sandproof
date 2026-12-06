@@ -14,6 +14,8 @@ pub struct RestoreDispatch {
     pub operation: OperationKey,
     pub request: Request,
     pub carrier: LifecycleAccessIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_route: Option<RestoreRouteIdentity>,
     pub candidate: TargetExecution,
     pub template_revision: ResourceId,
     pub manifest: ContentDigest,
@@ -23,6 +25,26 @@ pub struct RestoreDispatch {
 }
 
 impl RestoreDispatch {
+    /// Checks identity equality only. Both authorities independently verify
+    /// their own durable lifecycle and checkpoint records.
+    #[must_use]
+    pub fn matches_terminal(
+        &self,
+        terminal: &crate::lifecycle::TerminalLifecycleObservation,
+    ) -> bool {
+        let carrier = &self.carrier;
+        let binding = &terminal.request.request.binding;
+        matches!(&self.candidate.target, TargetId::Original { .. })
+            && terminal.status == crate::lifecycle::TerminalStatus::Cleaned
+            && terminal.matches_request(&terminal.request)
+            && terminal.request.center == carrier.center
+            && binding.node == carrier.node
+            && binding.session == carrier.session
+            && binding.key.owner == self.operation.owner
+            && binding.key.deployment == self.operation.deployment
+            && terminal.request.accepted_version > carrier.accepted_version
+    }
+
     #[must_use]
     pub fn valid(&self) -> bool {
         let Action::Restore { expected, .. } = &self.request.action else {
@@ -41,6 +63,13 @@ impl RestoreDispatch {
             && self.operation != self.carrier.operation
             && source.session == self.carrier.session
             && source.incarnation == self.carrier.incarnation
+            && match self.source_route.as_ref() {
+                Some(route) => route.matches_branch_source(source, &self.operation),
+                None => {
+                    !matches!(source.target, TargetId::Branch { .. })
+                        || source.generation.get() == 1
+                }
+            }
             && self.candidate.session == source.session
             && self.candidate.incarnation == source.incarnation
             && self.candidate.target == source.target
@@ -60,7 +89,8 @@ pub enum RestorePoll {
     Observe,
 }
 
-/// A host projects this only from the confirmed original preparation row.
+/// A host projects this from confirmed original preparation or a durable
+/// guest capacity refusal observed before opening the host reader and fence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestorePreparationReceipt {
@@ -73,6 +103,31 @@ pub struct RestorePreparationReceipt {
 pub enum RestorePreparationStatus {
     Prepared {
         prepared: ContentDigest,
+    },
+    /// The original guest durably rejected coexistence and the host verified
+    /// that no reader, fence, or preparation was established for this key.
+    AdmissionRefused {
+        evidence: ContentDigest,
+    },
+    /// The original host confirmed Destroy and found no original preparation
+    /// rights or durable work in its open checkpoint history.
+    EndedBeforePrepare {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+    },
+    /// The original native carrier retired and the exact fenced reader closed.
+    EndedFencedBeforePrepare {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+        reader: ContentDigest,
+        evidence: ContentDigest,
+    },
+    /// An issued Prepare's reader closed after the exact native carrier retired.
+    /// A missing Prepare digest records an issued request with unknown result.
+    EndedDispatchedAfterTerminal {
+        terminal: Box<crate::lifecycle::TerminalLifecycleObservation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared: Option<ContentDigest>,
+        reader: ContentDigest,
+        evidence: ContentDigest,
     },
     /// Original host has durably fenced preparation after a known failure.
     /// Final cleanup and source readiness are reported independently.
@@ -128,6 +183,18 @@ pub struct RestoreRouteIdentity {
 }
 
 impl RestoreRouteIdentity {
+    /// Match the earlier selected listener to a new operation on this exact branch.
+    #[must_use]
+    pub fn matches_branch_source(&self, source: &TargetExecution, next: &OperationKey) -> bool {
+        matches!(source.target, TargetId::Branch { .. })
+            && source.generation.get() > 1
+            && self.execution == *source
+            && self.operation != *next
+            && self.operation.owner == next.owner
+            && self.operation.deployment == next.deployment
+            && *self.listener.as_bytes() != [0; 32]
+    }
+
     #[must_use]
     pub fn matches_parent(&self, parent: &LifecycleAccessIdentity) -> bool {
         self.operation.owner == parent.operation.owner

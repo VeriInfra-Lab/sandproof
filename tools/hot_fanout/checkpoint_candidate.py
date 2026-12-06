@@ -9,7 +9,7 @@ import signal
 import stat
 import sys
 
-from .checkpoint_linux import Candidate, Process, _pids, _wait, _workspace_matches
+from .checkpoint_linux import Candidate, Process, _pids, _wait, _workspace_matches, candidate_leaves, candidate_members
 from .control import private_directory
 from .linux import (MS_NODEV, MS_NOSUID, OVERLAY_PATH, WHOLE_ROOT_SCOPE, _mount, _pivot, _root_runtime_mounts,
                     _spawn_member, _whole_root_matches, _write_control)
@@ -161,10 +161,13 @@ class CandidateScopes:
     def retire(self, plan):
         slot, scope = self._paths(plan)
         if scope.exists():
-            launchers = _pids(scope)
+            leaves = candidate_leaves(scope)
+            launchers = candidate_members(scope)
             _write_control(scope / "cgroup.kill", b"1")
             _wait(lambda: dict(line.split() for line in
                                (scope / "cgroup.events").read_text().splitlines())["populated"] == "0")
+            for leaf in leaves:
+                leaf.rmdir()
             scope.rmdir()
             # Reap only direct children of this owner from this scope.
             for pid in launchers:
@@ -178,8 +181,8 @@ class CandidateScopes:
                 if error not in (errno.EINVAL, errno.ENOENT):
                     raise OSError(error, "unmount private checkpoint workspace")
             shutil.rmtree(slot)
-        return not scope.exists() and not slot.exists()
+        return all(not path.exists() and not path.is_symlink() for path in (scope, slot))
 
     def absent(self, plan):
         slot, scope = self._paths(plan)
-        return not scope.exists() and not slot.exists()
+        return all(not path.exists() and not path.is_symlink() for path in (scope, slot))

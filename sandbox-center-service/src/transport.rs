@@ -214,6 +214,23 @@ impl HostPort for RegisteredHosts {
                 })
         })
     }
+    fn observe_checkpoint_create(
+        &self,
+        original: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        selected: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        deadline: Duration,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, PortError> {
+        let client = self.client(&original.request.binding.node)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(
+                deadline,
+                client.observe_checkpoint_create(original, selected),
+            )
+            .await
+            .map_err(|_| PortError::Busy)?
+            .map_err(|_| PortError::Busy)
+        })
+    }
     fn observe_lifecycle_resume(
         &self,
         intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
@@ -329,6 +346,65 @@ impl crate::checkpoint::CheckpointRestoreHost for RegisteredHosts {
             )
             .map_err(|_| PortError::OutcomeUnknown)
     }
+    fn restore_ended_before_prepare(
+        &self,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+    ) -> Result<Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>, PortError>
+    {
+        use sandproof_internal::checkpoint_restore::{
+            RestorePreparationAction, RestorePreparationCall,
+        };
+        let client = self.client(&dispatch.carrier.node)?;
+        self.runtime
+            .block_on(client.checkpoint_restore(&RestorePreparationCall {
+                dispatch: dispatch.clone(),
+                action: RestorePreparationAction::ObserveEndedBeforePrepare,
+            }))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+
+    fn finish_fenced_restore_after_terminal(
+        &self,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+    ) -> Result<Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>, PortError>
+    {
+        use sandproof_internal::checkpoint_restore::{
+            RestorePreparationAction, RestorePreparationCall,
+        };
+        let client = self.client(&dispatch.carrier.node)?;
+        self.runtime
+            .block_on(client.checkpoint_restore(&RestorePreparationCall {
+                dispatch: dispatch.clone(),
+                action: RestorePreparationAction::FinishFencedAfterTerminal {
+                    terminal: Box::new(terminal.clone()),
+                },
+            }))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+
+    fn finish_dispatched_restore_after_terminal(
+        &self,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        expected_prepared: Option<sandproof_protocol::lifecycle::ContentDigest>,
+    ) -> Result<Option<sandproof_protocol::checkpoint::restore::RestorePreparationReceipt>, PortError>
+    {
+        use sandproof_internal::checkpoint_restore::{
+            RestorePreparationAction, RestorePreparationCall,
+        };
+        let client = self.client(&dispatch.carrier.node)?;
+        self.runtime
+            .block_on(client.checkpoint_restore(&RestorePreparationCall {
+                dispatch: dispatch.clone(),
+                action: RestorePreparationAction::FinishDispatchedAfterTerminal {
+                    terminal: Box::new(terminal.clone()),
+                    expected_prepared,
+                },
+            }))
+            .map_err(|_| PortError::OutcomeUnknown)
+    }
+
     fn restore_preparation(
         &self,
         dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,

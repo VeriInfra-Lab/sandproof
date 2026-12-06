@@ -16,6 +16,47 @@ use sandproof_protocol::{
 };
 use std::path::{Path, PathBuf};
 
+pub(super) struct RestoredDataPins {
+    route: RestoreRouteIdentity,
+    revoked: watch::Sender<bool>,
+    drain: DataLease,
+}
+
+impl RestoredDataPins {
+    pub(super) fn revoke(&self) {
+        self.revoked.send_replace(true);
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        *self.revoked.borrow() && self.revoked.receiver_count() == 0 && self.drain.drained()
+    }
+
+    fn new(route: RestoreRouteIdentity) -> Self {
+        Self {
+            route,
+            revoked: watch::channel(false).0,
+            drain: DataLease::default(),
+        }
+    }
+}
+
+impl<H: ControllerHost> Inner<H> {
+    pub(super) fn restored_data_pin(
+        &self,
+        carrier: &HostBranchParent,
+        route: &RestoreRouteIdentity,
+    ) -> Result<Option<&RestoredDataPins>, ApplicationError> {
+        let pin = self
+            .restored_data_revocations
+            .get(&carrier.sandbox().0)
+            .and_then(|routes| routes.get(&route.port.get()));
+        if pin.is_some_and(|pin| pin.route != *route) {
+            return Err(ApplicationError::Conflict);
+        }
+        Ok(pin)
+    }
+}
+
 /// Pins the carrier and its selected listener through tracked relay launch.
 pub struct RestoredDataPermit {
     root: PathBuf,
@@ -87,6 +128,12 @@ fn resolve<H: ControllerHost>(
         return Err(ApplicationError::NotFound);
     }
     let journal = &inner.journal;
+    if journal
+        .checkpoint_restored_ingress_closed(&route.operation)
+        .map_err(route_error)?
+    {
+        return Err(ApplicationError::NotFound);
+    }
     let carrier = journal
         .current_branch_parent(identity, context, now)
         .map_err(route_error)?;
@@ -178,16 +225,29 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .acquire_data_gate(sandbox, carrier.vm(), carrier.generation())?
             .ok_or(ApplicationError::Busy)?;
         verify(&inner.host, &carrier, &process)?;
-        let signals = inner
+        let inner = &mut *inner;
+        let pins = inner
             .restored_data_revocations
             .entry(sandbox.0)
             .or_default();
-        signals.retain(|sender| sender.receiver_count() != 0 || !*sender.borrow());
-        if signals.last().is_none_or(|sender| *sender.borrow()) {
-            signals.push(watch::channel(false).0);
+        let pin = pins
+            .entry(route.port.get())
+            .or_insert_with(|| RestoredDataPins::new(route.clone()));
+        if pin.route != *route {
+            return Err(ApplicationError::Conflict);
         }
-        let revoked = signals.last().ok_or(ApplicationError::Busy)?.subscribe();
-        let drain = inner.data_drains.entry(sandbox.0).or_default().clone();
+        if *pin.revoked.borrow() {
+            // resolve() saw a durably reopened source. A cancellation alone
+            // never permits resetting the old sender or unknown stream state.
+            if !pin.drained() {
+                return Err(ApplicationError::Busy);
+            }
+            *pin = RestoredDataPins::new(route.clone());
+        }
+        let revoked = pin.revoked.subscribe();
+        let drain = pin
+            .drain
+            .with_parent(inner.data_drains.entry(sandbox.0).or_default());
         let credential = assignment.credential().to_owned();
         Ok((
             RestoredDataPermit {

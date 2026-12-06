@@ -44,7 +44,7 @@ pub use contracts::{
 pub use create_binding::LifecyclePolicy;
 pub use private_gate::CenterBuildPort;
 pub use projection::DataRoute;
-pub use public_snapshot::PublicSnapshot;
+pub use public_snapshot::{PublicSnapshot, RenewalCheckpointView};
 pub use sdk::{
     CenterCheckpointPort, CenterPort, CheckpointHistoricalForkPolicy, CheckpointSavePolicy,
 };
