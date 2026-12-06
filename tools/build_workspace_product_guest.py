@@ -44,6 +44,19 @@ ExecStart=/usr/local/bin/envd -verbose -no-cgroups
 ProtectControlGroups=yes
 """
 PRODUCT_CONFIG = "/etc/sandproof-checkpoint"
+CRIU_LEGACY_NETFILTER = INSTALL + "/legacy-netfilter"
+LEGACY_NETFILTER_FILES = {
+    "xtables-legacy-multi": ("xtables-legacy-multi", 0o555),
+    "libip4tc.so.2": ("lib/libip4tc.so.2", 0o444),
+    "libip6tc.so.2": ("lib/libip6tc.so.2", 0o444),
+    "libxtables.so.12": ("lib/libxtables.so.12", 0o444),
+    "libxt_mark.so": ("plugins/libxt_mark.so", 0o444),
+    "libxt_standard.so": ("plugins/libxt_standard.so", 0o444),
+}
+LEGACY_NETFILTER_COMMANDS = (
+    "iptables", "iptables-save", "iptables-restore",
+    "ip6tables", "ip6tables-save", "ip6tables-restore",
+)
 PROJECT = Path(__file__).resolve().parents[1]
 GATE_A_PROFILE = PROJECT / "references/checkpoint-gate-a-profile.json"
 GATE_A_WORKER_SHA256 = "79fa61847f92f9099c1c5b710144ac068b77d64793f9d5a15ff8d01bb479238b"
@@ -260,6 +273,57 @@ def _whole_root_packages(args, directory, image):
     image.chmod(0o400)
 
 
+def _validate_criu_legacy_netfilter(branch_save_staging, source, sha256):
+    if branch_save_staging:
+        if source is None or not isinstance(sha256, str) or not SHA256.fullmatch(sha256):
+            raise ValueError("isolated branch Save staging requires pinned CRIU legacy netfilter helpers")
+    elif source is not None or sha256 is not None:
+        raise ValueError("CRIU legacy netfilter helpers require isolated branch Save staging")
+
+
+def _criu_legacy_netfilter(disk, scratch, source, manifest_sha256):
+    """Bind real legacy helpers in the management root for isolated-netns CRIU dumps."""
+    manifest = source / "manifest.json"
+    size = manifest.stat().st_size
+    if not 0 < size <= 8192:
+        raise ValueError("invalid CRIU legacy netfilter manifest size")
+    copied = scratch / "legacy-netfilter-manifest.json"
+    verified_copy(manifest, copied, {"bytes": size, "sha256": manifest_sha256})
+    files = json.loads(copied.read_bytes())
+    if type(files) is not dict or files.keys() != LEGACY_NETFILTER_FILES.keys():
+        raise ValueError("invalid CRIU legacy netfilter asset inventory")
+    work = scratch / "criu-legacy-netfilter"
+    work.mkdir(mode=0o700)
+    paths = [f"/usr/sbin/{name}" for name in LEGACY_NETFILTER_COMMANDS]
+    directories = [CRIU_LEGACY_NETFILTER, CRIU_LEGACY_NETFILTER + "/lib",
+                   CRIU_LEGACY_NETFILTER + "/plugins"]
+    if any("Inode:" in debugfs(disk, f"stat {path}") for path in [*directories, *paths]):
+        raise ValueError("CRIU legacy netfilter path already exists in the tool image")
+    items = []
+    for name, (destination, mode) in LEGACY_NETFILTER_FILES.items():
+        record = files[name]
+        if (type(record) is not dict or record.keys() != {"bytes", "sha256"}
+                or type(record["bytes"]) is not int or not 0 < record["bytes"] <= 1024**2
+                or type(record["sha256"]) is not str or not SHA256.fullmatch(record["sha256"])):
+            raise ValueError("invalid CRIU legacy netfilter asset")
+        target = work / name
+        verified_copy(source / name, target, record)
+        items.append((target, CRIU_LEGACY_NETFILTER + "/" + destination, mode))
+    for path in directories:
+        debugfs(disk, f"mkdir {path}", writable=True)
+    for name, path in zip(LEGACY_NETFILTER_COMMANDS, paths):
+        wrapper = work / name
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"XTABLES_LIBDIR={CRIU_LEGACY_NETFILTER}/plugins\n"
+            "export XTABLES_LIBDIR\n"
+            f"exec {INSTALL}/loader --library-path {CRIU_LEGACY_NETFILTER}/lib "
+            f"--argv0 {name} {CRIU_LEGACY_NETFILTER}/xtables-legacy-multi \"$@\"\n"
+        )
+        items.append((wrapper, path, 0o555))
+    return items
+
+
 def _kernel_candidate(args):
     path = args.kernel_candidate_receipt
     if path is None and args.kernel_candidate_receipt_sha256 is None and not args.isolated_restore_resources:
@@ -341,6 +405,9 @@ def build(args):
     branch_save_staging = getattr(args, "isolated_branch_save_staging", False)
     if branch_save_staging and (not whole_vm_branch_restore or args.isolated_fork4_staging):
         raise ValueError("branch Save staging requires the protected whole-VM branch Restore image")
+    legacy_netfilter = getattr(args, "criu_legacy_netfilter", None)
+    legacy_netfilter_sha256 = getattr(args, "criu_legacy_netfilter_sha256", None)
+    _validate_criu_legacy_netfilter(branch_save_staging, legacy_netfilter, legacy_netfilter_sha256)
     import_slots = 4 if args.isolated_fork4_staging else 2
     capture_slots = int(branch_save_staging)
     if args.isolated_fork4_staging and (not args.isolated_whole_root or args.max_branches != 4):
@@ -427,6 +494,8 @@ Restart=no
             template, service = _whole_root_template(
                 args, root, pilot["envd"]["base_image_sha256"], lock["envd"]["sha256"])
             items.extend([(template, str(whole_root.BASE_IMAGE), 0o400), (service, ROOT_UNIT, 0o444)])
+        if legacy_netfilter is not None:
+            items.extend(_criu_legacy_netfilter(disk, root, legacy_netfilter, legacy_netfilter_sha256))
         if kernel_candidate is not None:
             approved = root / "kernel-build.json"
             approved.write_bytes(kernel_candidate[0])
@@ -511,6 +580,8 @@ Restart=no
                              "async_incremental": False, "lazy_pages": False}}
     if staging is not None:
         payload["whole_root"]["material_staging"] = staging
+    if legacy_netfilter is not None:
+        payload["criu_legacy_netfilter_manifest_sha256"] = legacy_netfilter_sha256
     if args.isolated_whole_vm:
         payload["isolated_whole_vm"] = True
     if whole_vm_branch_restore:
@@ -544,6 +615,8 @@ def main():
                         help="seal room for four imports in a protected whole-root file system")
     parser.add_argument("--isolated-branch-save-staging", action="store_true",
                         help="seal room for two live imports and one protected branch Save")
+    parser.add_argument("--criu-legacy-netfilter", type=Path)
+    parser.add_argument("--criu-legacy-netfilter-sha256")
     parser.add_argument("--whole-root-volume-mib", type=int)
     parser.add_argument("--whole-root-template", type=Path)
     parser.add_argument("--whole-root-template-sha256")

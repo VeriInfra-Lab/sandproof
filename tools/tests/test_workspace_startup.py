@@ -26,6 +26,53 @@ from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_branch_save_requires_pinned_criu_legacy_netfilter_inputs(self):
+        source = Path("verified-legacy-helpers")
+        good = "a" * 64
+        product._validate_criu_legacy_netfilter(True, source, good)
+        product._validate_criu_legacy_netfilter(False, None, None)
+        for enabled, path, pin in ((True, None, None), (True, source, None),
+                                   (True, None, good), (True, source, "wrong"),
+                                   (False, source, good), (False, None, good)):
+            with self.subTest(enabled=enabled, path=path, pin=pin), self.assertRaises(ValueError):
+                product._validate_criu_legacy_netfilter(enabled, path, pin)
+
+    def test_criu_legacy_netfilter_preserves_backend_and_only_installs_pinned_helpers(self):
+        with (tempfile.TemporaryDirectory() as directory, patch.object(product, "debugfs") as debugfs):
+            root = Path(directory)
+            assets = root / "assets"
+            assets.mkdir()
+            payload = {}
+            for name in product.LEGACY_NETFILTER_FILES:
+                data = name.encode()
+                (assets / name).write_bytes(data)
+                payload[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            manifest = assets / "manifest.json"
+            manifest.write_text(json.dumps(payload))
+            pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+            disk = root / "outer"
+            debugfs.return_value = ""
+            items = product._criu_legacy_netfilter(disk, root, assets, pin)
+            wrappers = {destination: path.read_text() for path, destination, _ in items
+                        if destination.startswith("/usr/sbin/")}
+            self.assertEqual(len(wrappers), 6)
+            for name in product.LEGACY_NETFILTER_COMMANDS:
+                command = wrappers["/usr/sbin/" + name]
+                self.assertIn(f"--argv0 {name} ", command)
+                self.assertIn('/xtables-legacy-multi "$@"', command)
+            self.assertTrue(all(not destination.startswith("/work") for _, destination, _ in items))
+            corrupt = root / "corrupt"
+            corrupt.mkdir()
+            (assets / "libxt_mark.so").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                product._criu_legacy_netfilter(disk, corrupt, assets, pin)
+            existing = root / "existing"
+            existing.mkdir()
+            debugfs.return_value = "Inode: 123"
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                product._criu_legacy_netfilter(disk, existing, assets, pin)
+
     def test_whole_root_builder_requires_explicit_four_import_staging(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(product, "debugfs", return_value="ubuntu:x:1000:1000:\n")):
