@@ -2,15 +2,21 @@
 import hashlib
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/system'))
 
 from _gate_a_save_config import WHOLE_ROOT_SCOPE, abc_material_budget
+from _training_checkpoint_routes import CheckpointRoutes
+from lifecycle_unload_scenario import PREFIX, PublicStatusMismatch, PublicUnloadScenario
 from training_checkpoint_abc import (
-    original_archive, retirement_digest, retirement_permit, verify_redis_retirement,
+    original_archive, refresh_request_window, retirement_digest, retirement_permit,
+    verify_redis_retirement,
 )
+from training_checkpoint_gate_b import submit
 
 
 class StandardArchiveTests(unittest.TestCase):
@@ -74,3 +80,46 @@ class StandardArchiveTests(unittest.TestCase):
             verify_redis_retirement(deleted, expiry, None, 37)
         with self.assertRaises(ValueError):
             verify_redis_retirement(deleted, deletion, request, 38)
+
+
+class PostCutoffWindowTests(unittest.TestCase):
+    def submit_after_cutoff(self, window):
+        client = PublicUnloadScenario('http://127.0.0.1:1', 'owner-key', 'foreign-key', 'deployment', 1)
+        client.window, client.sequence = 1, 6
+        routes = CheckpointRoutes(client)
+        frozen_actions = (
+            (2, dict(kind='checkpoint')),
+            (5, dict(kind='restore')),
+            (6, dict(kind='delete')),
+            (4, dict(kind='fork', count=1, source=dict(kind='checkpoint', checkpoint='previous'))),
+        )
+        frozen = [routes.request(sequence, action) for sequence, action in frozen_actions]
+        fork = dict(kind='fork', count=1, source=dict(kind='checkpoint', checkpoint='checkpoint-b'))
+        expected = dict(protocol_version=1, window=window, sequence=7, action=fork)
+        key = dict(deployment='deployment', owner='1', window=window, sequence=7)
+        result = dict(operation=key, outcome=dict(state='ready', completion=dict(kind='forked')))
+        with TemporaryDirectory() as output, patch.object(client, 'read_json', side_effect=[
+            dict(window=window), dict(operation=key), result, PublicStatusMismatch(404, 200),
+        ]) as read:
+            refresh_request_window(client)
+            self.assertEqual(submit(routes, client, fork, Path(output), 'cold-fork'), (expected, result))
+            self.assertEqual(read.call_args_list[:3], [
+                call('GET', PREFIX + '/request-window', key='owner-key'),
+                call('POST', PREFIX + '/checkpoints/checkpoint-b/branch-batches',
+                     key='owner-key', body=expected, status=202),
+                call('GET', f'{PREFIX}/operations/{window}/7', key='owner-key'),
+            ])
+            for request, (sequence, action) in zip(frozen, frozen_actions, strict=True):
+                self.assertEqual(routes.key(request), dict(key, window=1, sequence=sequence))
+                self.assertEqual(request, dict(protocol_version=1, window=1, sequence=sequence, action=action))
+            if window != 1:
+                with self.assertRaises(PublicStatusMismatch):
+                    routes.wait(frozen[-1])
+                self.assertEqual(read.call_args_list[-1],
+                                 call('GET', PREFIX + '/operations/1/4', key='owner-key'))
+
+    def test_natural_window_advance_uses_current_window_only_for_new_fork(self):
+        self.submit_after_cutoff(3)
+
+    def test_same_window_retains_original_request_sequence(self):
+        self.submit_after_cutoff(1)
