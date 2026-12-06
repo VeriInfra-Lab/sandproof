@@ -259,6 +259,7 @@ class HistoricalForkTests(unittest.TestCase):
         journal, data, cgroups = (root / name for name in ("legacy", "legacy-data", "legacy-cgroups"))
         for path in (journal, data, cgroups):
             path.mkdir()
+        (cgroups / "cgroup.procs").touch()
         fanout = SimpleNamespace(state=journal, backend=SimpleNamespace(data=data, cgroups=cgroups))
         self.owner.has_pending_effects = lambda: False
         guest = WholeVmGuest(self.fork, fanout)
@@ -572,7 +573,8 @@ class HistoricalRelayTests(unittest.TestCase):
             listeners.effects.candidate_state = Mock(return_value="T")
             plan = SimpleNamespace(scope=guest_linux.WHOLE_ROOT_SCOPE)
 
-            def start(_plan, _receipt, _candidate, _port, _token, net, pid, *, whole_root_fds):
+            def start(_plan, _receipt, _candidate, _port, _token, net, pid, *, whole_root_fds, frozen_leaves):
+                self.assertIsNone(frozen_leaves)
                 mount, root = whole_root_fds
                 paths = ("/proc/self/ns/net", "/proc/self/ns/pid", "/proc/self/ns/mnt", "/")
                 for descriptor, path in zip((net, pid, mount, root), paths, strict=True):
