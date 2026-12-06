@@ -8,7 +8,7 @@ use super::{
 };
 use crate::application::branching::{
     BranchAccessIdentity, BranchAccessSelector, BranchBatchIdentity, BranchRelayPort,
-    BranchSnapshot, BranchSnapshotMember, BranchTarget, valid_ready_targets,
+    BranchResumePermit, BranchSnapshot, BranchSnapshotMember, BranchTarget, valid_ready_targets,
 };
 use crate::{InternalLocalBinding, JournalError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -180,12 +180,12 @@ pub struct HostBranchRoute {
     parent: HostBranchParent,
     port: BranchRelayPort,
     token: String,
-    migrated: Option<RestoreRouteIdentity>,
+    migrated: Option<Box<RestoreRouteIdentity>>,
 }
 
 impl HostBranchRoute {
     pub(crate) fn migrated(&self) -> Option<&RestoreRouteIdentity> {
-        self.migrated.as_ref()
+        self.migrated.as_deref()
     }
 
     #[must_use]
@@ -592,29 +592,12 @@ pub(super) fn install_restored_branches(
         {
             return Err(JournalError::Conflict);
         }
-        let selected = selected_branch_for_roster(
-            tx,
-            &row.parent,
-            &member.selector,
-            (
-                entry.current_port(&member.target).get(),
-                entry.current_generation(),
-            ),
-        )?;
-        let current_route = selected
-            .as_ref()
-            .map(|selection| &selection.route)
-            .or(entry.migrated_route.as_ref());
-        if current_route != member.restored.as_ref() {
-            return Err(JournalError::Conflict);
-        }
+        let selected_token = check_branch_install_source(tx, &row.parent, member, entry)?;
         if let Some(token) = target.token {
             if row.phase != HostBranchBatchPhase::Ready
                 || entry.phase != BranchPhase::Active
                 || token == entry.token
-                || selected
-                    .as_ref()
-                    .is_some_and(|selection| selection.credential == token)
+                || selected_token.as_deref() == Some(token)
             {
                 return Err(JournalError::Conflict);
             }
@@ -651,42 +634,77 @@ pub(super) fn install_restored_branches(
             entry.phase = BranchPhase::Released;
         }
     }
-    for mut row in batches {
-        if row
-            .targets
-            .iter()
-            .zip(&row.credentials)
-            .any(|(target, entry)| {
-                entry.phase != BranchPhase::Released
-                    && !permit.selection.retained.iter().any(|member| {
-                        member.selector.operation == row.key.operation && member.target == *target
-                    })
-            })
-        {
-            return Err(JournalError::Conflict);
-        }
-        let old_parent = digest(&row.parent)?;
-        let old_execution = execution_digest(&row)?;
-        if row.holds_any() {
-            row.parent.vm = vm;
-            row.parent.generation = generation;
-            row.key.batch.incarnation = permit.selection.target_incarnation;
-            row.phase = HostBranchBatchPhase::Ready;
-        } else {
-            row.phase = HostBranchBatchPhase::Released;
-        }
-        let new_parent = digest(&row.parent)?;
-        let new_execution = execution_digest(&row)?;
-        if tx.execute(
-            "UPDATE controller_host_branch_batches SET parent=?1,execution=?2 WHERE operation=?3 AND parent=?4 AND execution=?5",
-            params![new_parent.as_slice(), new_execution.as_slice(), digest(&row.key.operation)?.as_slice(),
-                old_parent.as_slice(), old_execution.as_slice()],
-        )? != 1 {
-            return Err(JournalError::Conflict);
-        }
-        save(tx, &row, limits, false)?;
+    for row in batches {
+        settle_restored_batch(tx, row, limits, permit, (generation, vm))?;
     }
     Ok(())
+}
+
+fn check_branch_install_source(
+    tx: &WorldTransaction<'_>,
+    parent: &HostBranchParent,
+    member: &BranchSnapshotMember,
+    entry: &BranchCredential,
+) -> Result<Option<String>, JournalError> {
+    let selected = selected_branch_for_roster(
+        tx,
+        parent,
+        &member.selector,
+        (
+            entry.current_port(&member.target).get(),
+            entry.current_generation(),
+        ),
+    )?;
+    let current_route = selected
+        .as_ref()
+        .map(|selection| &selection.route)
+        .or(entry.migrated_route.as_ref());
+    if current_route != member.restored.as_ref() {
+        return Err(JournalError::Conflict);
+    }
+    Ok(selected.map(|selection| selection.credential))
+}
+
+fn settle_restored_batch(
+    tx: &WorldTransaction<'_>,
+    mut row: BatchRecord,
+    limits: HostBranchLimits,
+    permit: &BranchResumePermit,
+    (generation, vm): (core::Generation, core::VmId),
+) -> Result<(), JournalError> {
+    if row
+        .targets
+        .iter()
+        .zip(&row.credentials)
+        .any(|(target, entry)| {
+            entry.phase != BranchPhase::Released
+                && !permit.selection.retained.iter().any(|member| {
+                    member.selector.operation == row.key.operation && member.target == *target
+                })
+        })
+    {
+        return Err(JournalError::Conflict);
+    }
+    let old_parent = digest(&row.parent)?;
+    let old_execution = execution_digest(&row)?;
+    if row.holds_any() {
+        row.parent.vm = vm;
+        row.parent.generation = generation;
+        row.key.batch.incarnation = permit.selection.target_incarnation;
+        row.phase = HostBranchBatchPhase::Ready;
+    } else {
+        row.phase = HostBranchBatchPhase::Released;
+    }
+    let new_parent = digest(&row.parent)?;
+    let new_execution = execution_digest(&row)?;
+    if tx.execute(
+        "UPDATE controller_host_branch_batches SET parent=?1,execution=?2 WHERE operation=?3 AND parent=?4 AND execution=?5",
+        params![new_parent.as_slice(), new_execution.as_slice(), digest(&row.key.operation)?.as_slice(),
+            old_parent.as_slice(), old_execution.as_slice()],
+    )? != 1 {
+        return Err(JournalError::Conflict);
+    }
+    save(tx, &row, limits, false)
 }
 
 pub(super) fn close_restored_members(
@@ -1512,7 +1530,7 @@ impl ControllerJournal {
             port: BranchRelayPort::new(entry.current_port(&record.targets[index]).get())
                 .ok_or(JournalError::CorruptStore)?,
             token: entry.token.clone(),
-            migrated: entry.migrated_route.clone(),
+            migrated: entry.migrated_route.clone().map(Box::new),
         })
     }
 }
