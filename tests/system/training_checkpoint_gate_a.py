@@ -519,10 +519,13 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
                            physical=physical, saved_b=saved_b, pin=pin, key=key)
 
 
-def retire_parent(runtime, saved, deadline, report):
+def retire_parent(runtime, saved, deadline, report, *, retry_unavailable=False):
     report['phase'] = 'destroy'
     client = saved.client
-    client.destroy(original_running(client))
+    running = original_running(client, retry_unavailable=retry_unavailable)
+    if retry_unavailable:
+        report['pre_destroy_running'] = running
+    client.destroy(running)
     client.wait_cleaned()
     report['destroy'] = runtime.destroy_evidence(client.session, deadline)
 
@@ -620,7 +623,7 @@ def exercise(runtime, deadline, report):
         output = runtime.root / 'gate-b-delete-shared'
         output.mkdir(mode=0o700)
         report['delete_shared'] = exercise_delete_shared(runtime, saved, output)
-    retire_parent(runtime, saved, deadline, report)
+    retire_parent(runtime, saved, deadline, report, retry_unavailable=bool(gate_c))
     if gate_c in HISTORY_MODES:
         report['phase'] = 'history-survivor-cold-fork'
         survivor = consume_survivor(runtime, saved, deadline)
