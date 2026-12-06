@@ -9,7 +9,7 @@ import time
 
 from _gate_a_save_config import ABC_A_RETENTION_MS, ABC_RETAINED_MS, WHOLE_ROOT_SCOPE
 from _gate_a_saved_b import verify_files, workload_witness
-from _training_checkpoint_routes import path_id
+from _training_checkpoint_routes import original_running, path_id
 from lifecycle_unload_runtime import remaining
 from lifecycle_unload_scenario import PREFIX, PublicUnloadScenario, uint
 from tools.system_acceptance import write_once
@@ -150,14 +150,33 @@ def cold_fork(runtime, saved, output, deadline):
     return settle_cold_slice(runtime, client, store, workload, output, deadline, view, carrier, sandboxes)
 
 
+def close_original_parent(runtime, saved, deadline, output):
+    client = saved.client
+    refresh_request_window(client)
+    accepted = client.destroy(original_running(client))
+    cleaned = client.wait_cleaned()
+    physical = runtime.destroy_evidence(client.session, deadline)
+    require(cleaned['phase'] == 'cleaned' and physical['original_source_exited'] is True
+            and physical['position_released'] is True, 'cold-only expiry requires the exact original parent to exit')
+    result = dict(source=saved.bundle['source']['execution'], request=client.destroy_request,
+                  accepted=accepted, cleaned=cleaned, physical=physical, observed_unix_ns=time.time_ns())
+    write_once(output/'parent-destroy.json', result)
+    return result
+
+
 def run_abc(runtime, deadline, report):
     from training_checkpoint_gate_a import retire_parent, save_current, save_parent
 
     root = runtime.root
-    mode = runtime.args.whole_root_abc
+    selection = runtime.args.whole_root_abc
+    cold_only = selection == 'expiry-cold'
+    mode = 'expiry' if cold_only else selection
     report.update(kind='production-standard-whole-root-abc', scope=WHOLE_ROOT_SCOPE,
                   cutoff=mode, identity=runtime.measurement_identity(), phase='save-a')
-    directories = {name: root/name for name in ('save-a', 'save-b', 'save-c', 'retire-a', 'restore-b',
+    if cold_only:
+        report['parent_mode'] = 'destroy-before-cutoff'
+    parent_phase = 'parent-exit' if cold_only else 'restore-b'
+    directories = {name: root/name for name in ('save-a', 'save-b', 'save-c', 'retire-a', parent_phase,
                                                 'fork-b', 'fork-c', 'retire-b', 'retire-c')}
     for directory in directories.values():
         directory.mkdir(mode=0o700)
@@ -197,19 +216,25 @@ def run_abc(runtime, deadline, report):
                  originally_coexistent=True, shared_checkpoint_file_layer=False))
 
     a_before_expiry = material_before_retirement(a) if mode == 'expiry' else None
-    report['phase'] = 'restore-b'
-    live_c = prepare_c(c.source_sdk, runtime.whole_root_packages, c.workload, c.root_b)
-    write_once(directories['restore-b']/'live-before-restore.json', dict(
-        workload=live_c, home_content=c.bundle['source']['home_content']))
-    home_view(c.source_sdk, c.bundle['source']['home_content'])
-    caller = run_restore_slice(client, c.source_sdk, b.routes, b.store, b.bundle, runtime.whole_root_packages,
-                               b.workload, live_c, c.expected, c.physical, directories['restore-b'],
-                               whole_root_scope=WHOLE_ROOT_SCOPE, failure_report=report)
-    content = b.bundle['source']['home_content']
-    write_once(directories['restore-b']/'restored-home.json', dict(path=home_view(caller, content), content=content))
-    report['same_vmm_after_restore'] = runtime.confirm_running(client.session, c.physical, deadline)
-    report['original_source_destroy'] = {}
-    retire_parent(runtime, c, deadline, report['original_source_destroy'])
+    report['phase'] = parent_phase
+    if cold_only:
+        parent = close_original_parent(runtime, c, deadline, directories[parent_phase])
+        require(parent['observed_unix_ns'] // 1_000_000 < a.checkpoint['checkpoint_expires_at_ms'],
+                'original parent exit must precede the actual A deadline')
+        report['original_source_destroy'] = parent
+    else:
+        live_c = prepare_c(c.source_sdk, runtime.whole_root_packages, c.workload, c.root_b)
+        write_once(directories['restore-b']/'live-before-restore.json', dict(
+            workload=live_c, home_content=c.bundle['source']['home_content']))
+        home_view(c.source_sdk, c.bundle['source']['home_content'])
+        caller = run_restore_slice(client, c.source_sdk, b.routes, b.store, b.bundle, runtime.whole_root_packages,
+                                   b.workload, live_c, c.expected, c.physical, directories['restore-b'],
+                                   whole_root_scope=WHOLE_ROOT_SCOPE, failure_report=report)
+        content = b.bundle['source']['home_content']
+        write_once(directories['restore-b']/'restored-home.json', dict(path=home_view(caller, content), content=content))
+        report['same_vmm_after_restore'] = runtime.confirm_running(client.session, c.physical, deadline)
+        report['original_source_destroy'] = {}
+        retire_parent(runtime, c, deadline, report['original_source_destroy'])
 
     report['phase'] = 'retire-a'
     report['a_retirement'] = retire_saved(a, directories['retire-a'], deadline, expiry_material=a_before_expiry)

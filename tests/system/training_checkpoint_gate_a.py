@@ -69,7 +69,8 @@ class GateARuntime(UnloadRuntime):
                       gate_b=args.gate_b, gate_c=gate_c)
         scope, save_bytes, store_bytes = checkpoint_geometry(receipt)
         abc = getattr(args, 'whole_root_abc', None)
-        store_bytes = abc_material_budget(abc, scope, save_bytes, store_bytes, gate_b=args.gate_b,
+        abc_budget_mode = 'expiry' if abc == 'expiry-cold' else abc
+        store_bytes = abc_material_budget(abc_budget_mode, scope, save_bytes, store_bytes, gate_b=args.gate_b,
                                           cold_fork=args.cold_fork, matrix=matrix is not None,
                                           fault=fault_directory is not None,
                                           other_slice=gate_c or branch_restore or args.gate_b_live_restore
@@ -690,7 +691,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     parser.add_argument('--whole-root-packages-manifest', type=Path)
     parser.add_argument('--whole-root-packages-sha256')
     parser.add_argument('--whole-root-packages-source', type=Path)
-    parser.add_argument('--whole-root-abc', choices=('delete', 'expiry'))
+    parser.add_argument('--whole-root-abc', choices=('delete', 'expiry', 'expiry-cold'))
     args = parser.parse_args()
     if matrix_configure is None:
         if matrix_fault_directory is not None or matrix_positive_only or matrix_product_source is not None:
@@ -717,7 +718,7 @@ def main(*, matrix_configure=None, matrix_fault_directory=None, matrix_positive_
     need(not args.gate_c or matrix_configure is None, 'Gate C is independent of the B matrix')
     need(not args.gate_b_branch_restore or (all(package_inputs) and matrix_configure is None),
          'branch Restore requires its original whole-root package inputs and a single protected deployment')
-    need(args.whole_root_abc != 'expiry' or args.scenario_timeout > ABC_A_RETENTION_MS // 1000,
+    need(args.whole_root_abc not in ('expiry', 'expiry-cold') or args.scenario_timeout > ABC_A_RETENTION_MS // 1000,
          'A/B/C expiry needs time beyond the original A retention interval')
     fault = (args.whole_root_fork_fault_directory, args.whole_root_fork_fault_seal,
              args.whole_root_fork_fault_seal_sha256)
