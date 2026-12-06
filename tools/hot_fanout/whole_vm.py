@@ -312,6 +312,7 @@ class WholeVmGuest:
         if self.owner.backend.discard(plan) is not True or not listeners.clean(plan):
             return False
         self.historical.registry.close_whole_vm_source(plan, record["binding"]["envd"])
+        self.historical.owner.product[1].retire_whole_vm_route(plan, record)
         self.owner._write(operation, {"phase": "discarded", "plan": plan.wire()})
         self._save_selected(saved, dict(pending, phase="released"))
         return True

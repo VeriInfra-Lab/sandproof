@@ -29,6 +29,7 @@ from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_resources import digest
 from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
 from tools.hot_fanout.service import _dispatch
+from tools.hot_fanout.checkpoint_restore_routes import RestoreRoutes
 from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest, _member, _successor
 from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
@@ -397,12 +398,10 @@ class HistoricalForkTests(unittest.TestCase):
                               "port": active["port"], "listener": listener}
         restore = RestoreGuest(self.owner, None, None)
         restore._store(plan, restored)
-        directory = self.owner.state / "restore-routes"
-        directory.mkdir()
-        path = directory / (plan.operation_id + ".json")
-        self.owner._write(path, active)
         selected_listeners = Mock()
-        restore.product = (None, SimpleNamespace(_path=lambda _: path, listeners=selected_listeners), None)
+        routes = RestoreRoutes(restore, None, None, selected_listeners, None, [active["port"]])
+        routes._store(plan, active)
+        restore.product = (None, routes, None)
         self.fork.owner = restore
         prior = {"phase": "retired", "plan": source.wire(), "retirement": plan.wire()}
         current = {"phase": "available", "plan": plan.wire(), "port": active["port"],
@@ -504,6 +503,10 @@ class HistoricalForkTests(unittest.TestCase):
             self.assertEqual(guest.dispatch(close), closed)
         self.effects.discard.assert_called_once_with(plan)
         self.fork.registry.close_whole_vm_source.assert_called_once_with(plan, {"pid": 85})
+        retired = self.owner._row(routes._path(plan), plan)
+        self.assertEqual(retired["phase"], "retired")
+        self.assertEqual(retired["port"], active["port"])
+        self.assertNotIn("token", retired)
         self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
                                          "restore": works[0]})["status"], "unknown")
         self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
