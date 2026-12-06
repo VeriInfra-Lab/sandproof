@@ -1732,10 +1732,19 @@ fn historical_fork_confirmed_corruption_is_durable_without_retirement() {
             .checkpoint_fork_corruption(&fixture.material, &binding, &call)
             .unwrap();
         assert_eq!(replay.as_ref(), Some(&receipt));
+        assert_eq!(
+            serde_json::to_vec(&receipt.carrier).unwrap(),
+            serde_json::to_vec(&carrier).unwrap()
+        );
         let reply = HistoricalPrepareReply {
             original: call.clone(),
             result: HistoricalPrepareResult::MaterialCorrupt { receipt },
         };
+        let encoded = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<HistoricalPrepareReply>(&encoded).unwrap(),
+            reply
+        );
         assert!(reply.matches(&call));
         let mut changed = call.clone();
         changed.original_prepare = digest(b"another prepare");

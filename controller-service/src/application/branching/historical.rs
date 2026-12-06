@@ -1,6 +1,7 @@
 //! Private preparation on the registered host and the original native carrier.
 use super::{BranchControlAction, BranchControlRequest};
-use crate::{CheckpointMaterialReaderReleased, application::HostBranchParent};
+use crate::CheckpointMaterialReaderReleased;
+use sandbox_controller_core as core;
 use sandproof_protocol::{
     checkpoint::host::ForkReadIntent,
     internal::NodeIdentity,
@@ -112,9 +113,34 @@ pub enum HistoricalPrepareResult {
 pub struct HistoricalMaterialCorruption {
     pub material: ForkReadIntent,
     pub original_prepare: ContentDigest,
-    pub carrier: HostBranchParent,
+    pub carrier: HistoricalCorruptionCarrier,
     pub reader_binding: ContentDigest,
     pub evidence: ContentDigest,
+}
+
+/// The native identity in a corruption receipt, available to wire consumers
+/// without granting them a resolved native parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalCorruptionCarrier {
+    node: NodeIdentity,
+    sandbox: core::SandboxId,
+    owner: core::TenantId,
+    vm: core::VmId,
+    generation: core::Generation,
+}
+
+#[cfg(feature = "durable")]
+impl From<&crate::application::HostBranchParent> for HistoricalCorruptionCarrier {
+    fn from(parent: &crate::application::HostBranchParent) -> Self {
+        Self {
+            node: parent.node().clone(),
+            sandbox: parent.sandbox(),
+            owner: parent.owner(),
+            vm: parent.vm(),
+            generation: parent.generation(),
+        }
+    }
 }
 
 impl HistoricalMaterialCorruption {
@@ -122,7 +148,7 @@ impl HistoricalMaterialCorruption {
     pub fn matches(&self, call: &HistoricalPrepareCall) -> bool {
         self.material == call.material
             && self.original_prepare == call.original_prepare
-            && self.carrier.node() == &call.material.node
+            && self.carrier.node == call.material.node
             && call.selected.is_empty()
             && matches!(
                 call.branches.action,

@@ -105,7 +105,7 @@ impl<'a> ReceiptBinding<'a> {
         Box::new(HistoricalMaterialCorruption {
             material: self.call.material.clone(),
             original_prepare: self.preparation.original.original_prepare,
-            carrier: self.preparation.carrier.clone(),
+            carrier: self.preparation.carrier.into(),
             reader_binding: self.reader,
             evidence,
         })

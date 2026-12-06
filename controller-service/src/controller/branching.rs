@@ -69,6 +69,10 @@ impl HostBranchParent {
         self.sandbox
     }
 
+    pub(crate) const fn owner(&self) -> core::TenantId {
+        self.owner
+    }
+
     #[must_use]
     pub const fn vm(&self) -> core::VmId {
         self.vm
