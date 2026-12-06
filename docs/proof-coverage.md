@@ -605,6 +605,9 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 `finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
 中心 `confirm_checkpoint_reader_release` 绑定这些字段及稳定摘要。
 这两条桥接暂沿用条件模型，未产生 Rust 抽取或 Lean 实现对应。
+历史 Fork 的确定性封存变化另由原宿主准备事务提交。局部模型仍复用原认证节点、
+原操作和读者释放条件。原 SQLite 派发标记、封存文件身份读回、PID 与启动时钟的
+守卫、损坏回执重开及私有传输在这一后继上没有完整实现证明。
 实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
 局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
 [#1185 退役寿命](../verification/experiments/checkpoint-retirement-lifetime/README.md)增加待验收的局部轨迹及退额见证，

@@ -3,6 +3,7 @@ use sandproof_controller_service::{
     application::{
         CheckpointPreparation, CheckpointPreparationAction, CheckpointPreparationIo,
         CheckpointPreparationRequest, CheckpointPreparationStatus, HostBranchParent,
+        branching::historical::{HistoricalMaterialCorruption, HistoricalPrepareCall},
     },
     capture::SourceProcessIdentity,
 };
@@ -94,6 +95,47 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                     action: job.action,
                     reader_profiles: &job.reader_profiles,
                 },
+                connect,
+                guest,
+            )
+        })
+        .await
+    }
+
+    /// Drive the original registered historical Fork with a typed corruption result.
+    /// # Errors
+    /// Refuses overloaded, foreign or uncertain work.
+    pub async fn drive_historical_checkpoint_preparation<B: Send + 'static>(
+        &self,
+        job: CheckpointPreparationJob,
+        call: HistoricalPrepareCall,
+        connect: impl Fn(&H, &HostBranchParent, &SourceProcessIdentity) -> Result<B, ApplicationError>
+        + Send
+        + 'static,
+        guest: impl FnOnce(
+            &B,
+            u64,
+            CheckpointPreparationIo<'_>,
+        ) -> Result<
+            ControlFlow<ContentDigest, Vec<Option<ContentDigest>>>,
+            JournalError,
+        > + Send
+        + 'static,
+    ) -> Result<
+        ControlFlow<Box<HistoricalMaterialCorruption>, CheckpointPreparationStatus>,
+        ApplicationError,
+    > {
+        let permit = self.work_permit(job.action == CheckpointPreparationAction::Read)?;
+        self.execute_blocking(permit, move |app| {
+            app.drive_historical_checkpoint_preparation(
+                &CheckpointPreparationRequest {
+                    context: &job.context,
+                    root: &job.root,
+                    original: &job.original,
+                    action: job.action,
+                    reader_profiles: &job.reader_profiles,
+                },
+                &call,
                 connect,
                 guest,
             )

@@ -1,5 +1,6 @@
 //! Private training checkpoint materials in the original host journal.
 mod capture;
+mod corruption;
 mod failed;
 mod files;
 mod history;
@@ -569,6 +570,7 @@ impl ControllerJournal {
         failed::ensure_plan_column(&tx)?;
         tx.execute_batch(history::SQL)?;
         preparation::install(&tx)?;
+        corruption::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
         tx.commit()
@@ -601,6 +603,7 @@ impl ControllerJournal {
             failed::ensure_plan_column(&tx)?;
             tx.execute_batch(history::SQL)?;
             preparation::install(&tx)?;
+            corruption::install(&tx)?;
             restore_fence::configure(&tx)?;
             restore_sdk::configure(&tx)?;
             version::ensure(&tx)?;
@@ -615,6 +618,7 @@ impl ControllerJournal {
             "{CONFIG_SQL};{MATERIAL_SQL};{REFERENCE_SQL};{INDEX_SQL};{READER_SQL};{READER_INDEX_SQL};{RETIRE_SQL};"
         ))?;
         preparation::install(&tx)?;
+        corruption::install(&tx)?;
         restore_fence::configure(&tx)?;
         restore_sdk::configure(&tx)?;
         tx.execute(
