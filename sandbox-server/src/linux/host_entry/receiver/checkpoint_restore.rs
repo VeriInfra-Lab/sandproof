@@ -1103,7 +1103,7 @@ impl RegisteredHost {
                                 .boundary("freeze-return", freeze_stage::observed_result(&outcome));
                             match &outcome {
                                 Ok(observation) => {
-                                    trace.record(&plan, guest, observation.is_some())
+                                    trace.record(&plan, guest, observation.is_some());
                                 }
                                 Err(_) => trace.boundary("guest-diagnostic", "skipped-after-error"),
                             }

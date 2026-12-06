@@ -169,7 +169,7 @@ impl Trace {
         ));
     }
 
-    pub(super) fn drain(&self, check: RestoreDrainCheck, result: &Result<bool, ApplicationError>) {
+    pub(super) fn drain(&self, check: RestoreDrainCheck, result: Result<bool, ApplicationError>) {
         let stage = match check {
             RestoreDrainCheck::ResponsePins => "response-pins",
             RestoreDrainCheck::HostRoutes => "host-drain",

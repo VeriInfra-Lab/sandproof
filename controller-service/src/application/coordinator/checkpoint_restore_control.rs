@@ -35,7 +35,7 @@ pub enum RestoreDrainCheck {
 }
 
 /// Optional observation of an original drain check and its unchanged result.
-pub type RestoreDrainObserver = dyn Fn(RestoreDrainCheck, &Result<bool, ApplicationError>) + Send;
+pub type RestoreDrainObserver = dyn Fn(RestoreDrainCheck, Result<bool, ApplicationError>) + Send;
 
 /// Policy for access to the exact original carrier's private control channel.
 pub enum CheckpointRestoreIngress<B> {
@@ -608,7 +608,7 @@ fn observe_restore_drain(
     result: Result<bool, ApplicationError>,
 ) -> Result<bool, ApplicationError> {
     if let Some(observer) = observer {
-        observer(check, &result);
+        observer(check, result);
     }
     result
 }
@@ -686,13 +686,13 @@ fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::Sa
 #[cfg(test)]
 mod tests {
     use super::{ApplicationError, RestoreDrainCheck, observe_restore_drain};
-    use std::sync::Mutex;
+    use std::sync::mpsc;
 
     #[test]
     fn drain_observer_preserves_an_original_busy_clear_and_failed_result() {
-        let observed = Mutex::new(Vec::new());
-        let observer = |check, result: &Result<bool, ApplicationError>| {
-            observed.lock().unwrap().push((check, *result));
+        let (observed, results) = mpsc::channel();
+        let observer = move |check, result| {
+            observed.send((check, result)).unwrap();
         };
         for (check, result) in [
             (RestoreDrainCheck::ResponsePins, Ok(false)),
@@ -709,7 +709,7 @@ mod tests {
             assert_eq!(observe_restore_drain(None, check, result), result);
         }
         assert_eq!(
-            observed.into_inner().unwrap(),
+            results.try_iter().collect::<Vec<_>>(),
             [
                 (RestoreDrainCheck::ResponsePins, Ok(false)),
                 (RestoreDrainCheck::ResponsePins, Ok(true)),
