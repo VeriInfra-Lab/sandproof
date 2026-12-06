@@ -1,4 +1,5 @@
 use super::*;
+use sandproof_protocol::lifecycle::PublicDestroyRequest;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 const CHECKPOINT: &str = "/sandproof/lifecycle/checkpoints/history-b";
@@ -11,7 +12,8 @@ struct ManualClock(AtomicI64);
 
 impl ManualClock {
     fn set(&self, now_ms: u64) {
-        self.0.store(i64::try_from(now_ms).unwrap(), Ordering::Relaxed);
+        self.0
+            .store(i64::try_from(now_ms).unwrap(), Ordering::Relaxed);
     }
 }
 
@@ -59,7 +61,9 @@ fn direct_checkpoint_authority(fixture: &Engine) -> SharedBusinessAuthority {
 }
 
 async fn get_status(router: &Router, path: &str, secret: &str) -> StatusCode {
-    send_public(router, "GET", path, secret, None).await.status()
+    send_public(router, "GET", path, secret, None)
+        .await
+        .status()
 }
 
 async fn submit(router: &Router, request: &Request) -> axum::response::Response {
@@ -154,7 +158,10 @@ async fn cold_fork_http_preserves_owner_keys_across_health_and_expiry() {
 
     let expiry = saved_b.checkpoint_expires_at_ms;
     clock.set(expiry - 1);
-    assert_eq!(get_status(&router, CHECKPOINT, OWNER_KEY).await, StatusCode::OK);
+    assert_eq!(
+        get_status(&router, CHECKPOINT, OWNER_KEY).await,
+        StatusCode::OK
+    );
     assert_eq!(
         get_status(&router, SAVE_RESULT, OWNER_KEY).await,
         StatusCode::NOT_FOUND
@@ -174,12 +181,18 @@ async fn cold_fork_http_preserves_owner_keys_across_health_and_expiry() {
     };
     *count = 1.try_into().unwrap();
     let before = serde_json::to_vec(&authority.snapshot().unwrap()).unwrap();
-    assert_eq!(submit(&router, &fresh).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        submit(&router, &fresh).await.status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         get_status(&router, FRESH_RESULT, OWNER_KEY).await,
         StatusCode::NOT_FOUND
     );
-    assert_eq!(submit(&router, &changed).await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        submit(&router, &changed).await.status(),
+        StatusCode::CONFLICT
+    );
     let replay = submit(&router, &request).await;
     assert_eq!(replay.status(), StatusCode::ACCEPTED);
     assert_eq!(read_public::<Acceptance>(replay).await, accepted);
