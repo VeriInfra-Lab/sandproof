@@ -150,6 +150,12 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 分支的整机恢复、旧快照与删除或到期竞争，以及 Redis 和 SQLite 各自的提交前后四个独立故障。
 宿主异常重启在部署承诺该恢复能力时另行验收。
 
+固定原版 SDK 提交为 `ccaf9fc0ffe6ac39c7ec786af7608ab1de19467b`。标准整根使用
+`Sandbox.connect` 后直接调用 `commands.run` 和 Files。普通命令观察 `id -u` 为非零、
+用户为 `ubuntu`、工作目录为 `/home/ubuntu`，不传用户覆盖。选用登记了此启动配置和默认用户读回的修订。安装固定离线包所需的提权
+步骤与默认用户读写分别记录。B 前安装 jq，形成 C 时再安装 tree。通过默认用户重读命令
+和文件，核对 chmod/重命名/删除、dpkg 版本、不同分支及原 B 的内容。
+
 历史 Fork 的换版验收在同一次部署先登记新旧两套载体，保存 B，确认原父 VMM 退出，
 再更换默认写入版本。从 B 发起 Fork 后，核对实际启动的 VMM、来宾摘要和宿主持久读者
 均属于 B 原登记，再经原版 SDK 读出原进程的内存、文件内容和偏移。回退默认版本时
@@ -162,10 +168,18 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --ba
 bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --batch C --plan
 ```
 
-加 `--case ID` 可选单项或重复选择同批多项。计划和读回入口可独立运行。正式执行还需批准
-候选的公开路由、中心 Redis、宿主 SQLite、真实来宾、精确 fault hook 和宿主监督接线。
-安装原 SDK、镜像与工具前核对候选及批准配置摘要。使用主控持有的隔离 KVM/部署租约；
+加 `--case ID` 可选单项，也可多次传入不同的同批场景。省略时选择整批。
+`--plan` 输出场景、步骤和 `fault` 屏障名称。`--verify` 读回该批选中的原回执。
+实际启动使用下文门 A/B/C 驱动和场景表。正式执行需要候选的公开路由、中心 Redis、宿主
+SQLite、真实来宾、选定的故障生产者以及主控持有的隔离 KVM/部署租约。
 每次试次分配独立请求键及受管资源，保留真实关闭与租约释放记录。
+
+每场保存 Git commit/tree、批准配置与输入摘要、描述符和内核/rootfs 摘要、中心/宿主
+ELF、Redis、来宾工具、Firecracker/Jailer、CRIU 及 SDK 的来源和摘要。清单的 `deltafs`
+仍登记批准的输入，实际后端在原运行回执中另记。标准整根选择普通 OverlayFS 冻结复制。
+只有明确换版时才执行旧/新写者、旧 B 冷读与回退矩阵。版本未升级时仍验证固定模板的
+普通 Save、Restore/Fork 和资源回收。复用按实际代码、二进制、媒体、SDK、故障设置与原
+证据匹配逐项登记。动态切层、异步增量或按需读页仍关闭时，只核对标准路径和拒绝误启。
 
 主控可在正式启动前运行[只读输入核对](../tests/system/training_checkpoint_inputs.py)。
 
@@ -202,10 +216,16 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_acceptance.py --ba
   --configuration-sha256 "$CONFIGURATION_SHA256" --inputs-sha256 "$INPUTS_SHA256"
 ```
 
-C 批将 `--batch B` 改为 `--batch C`。私有目录包含 `public-http.json`、
-`e2b-sdk.json`、`center-redis.json`、`host-sqlite.json`、`linux-kvm.json`、
-`closeout.json`，由持有实际运行租约的监督者供应。读回核对摘要与结构，真实性由原监督
-回执和各源共同支持。合成读回测试、原型 SQLite 试验及已有热分支结果各自单独登记。
+C 批将 `--batch B` 改为 `--batch C`。只验子集时复用计划中的同一组 `--case`。
+批回执顶层包含 `schema`、`batch`、`candidate`、`assets`、`sdk_commit`、`shape`、
+`sources`、`closeout` 和 `trials`。每场记录 `steps`、`material`、`workset_mib`、
+`resources` 的 before/active/after、`timing_ns` 和覆盖原窗口的 `resource_samples`。
+故障步骤用原操作键核对 `point`、`hits`、提交前后状态、实际 errno 及原件 SHA。
+
+私有目录包含 `public-http.json`、`e2b-sdk.json`、`center-redis.json`、
+`host-sqlite.json`、`linux-kvm.json` 与 `closeout.json`。监督者从对应原件生成各源
+回执，独立核对摘要。保留各实际驱动单场报告及原件，按批回执的事件定义汇总。
+合成读回、原型、组件回归、实机和证明各自登记。
 
 ### 门 A 的单次产品 Save
 
@@ -217,19 +237,21 @@ VMM 的 770 提供原热启动和工作区探测，并让原受保护登记的 B
 设备，且其目录项目编号和继承标志均从实际文件系统读回。主控在配额凭据中登记 Save 的额外物理上限。
 
 ```sh
-bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
-  --center "$CENTER" --host "$HOST" --candidate-manifest "$CANDIDATE_MANIFEST" \
-  --redis-material "$REDIS_MATERIAL" --tls-material "$TLS_MATERIAL" \
-  --service-staging-parent "$STAGING_PARENT" --service-cgroup-record "$SERVICE_CGROUP" \
-  --capture-settings "$CAPTURE_SETTINGS" --center-uid "$CENTER_UID" --center-gid "$CENTER_GID" \
-  --redis-uid "$REDIS_UID" --redis-gid "$REDIS_GID" \
-  --quota-receipt "$QUOTA_RECEIPT" --quota-receipt-sha256 "$QUOTA_SHA256" \
-  --deployment-receipt "$DEPLOYMENT_RECEIPT" --deployment-receipt-sha256 "$DEPLOYMENT_SHA256" \
-  --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" --fixture-sha256 "$FIXTURE_SHA256" \
-  --ci-state-root /var/lib/sandproof-ci/supervisor --native-lock "$ORIGINAL_NATIVE_LOCK" \
-  --hot-receipt "$HOT_RECEIPT" --hot-receipt-sha256 "$HOT_SHA256" \
-  --tools-manifest "$SEALED_GUEST_TOOLS_MANIFEST" \
+gate_a_args=(
+  --center "$CENTER" --host "$HOST" --candidate-manifest "$CANDIDATE_MANIFEST"
+  --redis-material "$REDIS_MATERIAL" --tls-material "$TLS_MATERIAL"
+  --service-staging-parent "$STAGING_PARENT" --service-cgroup-record "$SERVICE_CGROUP"
+  --capture-settings "$CAPTURE_SETTINGS" --center-uid "$CENTER_UID" --center-gid "$CENTER_GID"
+  --redis-uid "$REDIS_UID" --redis-gid "$REDIS_GID"
+  --quota-receipt "$QUOTA_RECEIPT" --quota-receipt-sha256 "$QUOTA_SHA256"
+  --deployment-receipt "$DEPLOYMENT_RECEIPT" --deployment-receipt-sha256 "$DEPLOYMENT_SHA256"
+  --run-root "$PRIVATE_RUN" --fixture "$LIFECYCLE_FIXTURE" --fixture-sha256 "$FIXTURE_SHA256"
+  --ci-state-root /var/lib/sandproof-ci/supervisor --native-lock "$ORIGINAL_NATIVE_LOCK"
+  --hot-receipt "$HOT_RECEIPT" --hot-receipt-sha256 "$HOT_SHA256"
+  --tools-manifest "$SEALED_GUEST_TOOLS_MANIFEST"
   --save-profile "$SAVE_PROFILE" --save-profile-sha256 "$SAVE_PROFILE_SHA256"
+)
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py "${gate_a_args[@]}"
 ```
 
 主控独立核准的 Save profile 记录 `scope`（受保护工作区），`workload`（原 B 工作负载名称的
@@ -296,6 +318,32 @@ Fork 可分别取 1、2、4，实际读各支、写不同磁盘标记并重读�
 停住时实际枚举未发布的路由，最终核对原逐路清理和 C 继续。该驱动保持准备、发布和真实
 资源收尾分开取证。完整物理与租约收据由主控归档。
 
+从零运行固定整根的第一批，可在同一运维 shell 复用上面的 `gate_a_args`。先用
+[输入渲染器](../tests/system/gate_a_inputs.py) 按同一模式准备部署，主控取得租约后再调用驱动。
+例如父机退出后从 B 冷开两支：
+
+```sh
+whole_root_args=(
+  --whole-root-packages-manifest "$PACKAGES_MANIFEST"
+  --whole-root-packages-sha256 "$PACKAGES_SHA256"
+  --whole-root-packages-source "$PACKAGES_SOURCE"
+)
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
+  "${gate_a_args[@]}" "${whole_root_args[@]}" --gate-b --cold-fork
+```
+
+| 第一批场景 | 产品选择与原回执 |
+|---|---|
+| `session-restore` 与准备失败保 C | 门 A 加 `--gate-b --gate-b-live-restore`。只在失败片加 `--gate-b-prepare-failure-directory`，接同一原请求的 definitive-unavailable 证据。根盘、配额和渲染器同选 live Restore。 |
+| `branch-restore`、`parent-offline`、`delete-shared` | 分支 Restore 使用上面的专用选择。父离线批回执的 `parent-offline` 选择要求 N=1，采用已有的一路冷读（如整根三份归档的 B）；上面的两支命令保留自己的冷读回执。旧 B 已有在途读者的删除另加 `--gate-b-delete-shared` 和对应的批准读者屏障。 |
+| `historical-fork-1/2/4`、`fork-client-cancel` | 对已启动部署用门 B 的各 `--case`，保留 `gate-b-result.json` 与原请求和 Redis/SQLite 读回。父离线的冷读另核 VMM 退出。每个有效备份使用其原登记读者。 |
+| `selection-abort`、`selection-reply-loss`、`fork-partial-start`、`coexistence-budget` | 门 B 用对应 `--case` 与 `--fault-directory`。生产者须与 `--plan` 的原屏障一致，提供本次键的 armed/hit 原件和结算。旧写流还须证明原写者退出、旧授权拒绝及新代未污染。 |
+| `save-enospc` 与其他 Save 失败条件 | 使用原专用配额卷与受保护故障生产者，读取实际 errno、原有 B 与 C 的继续执行。一般磁盘空间测试或材料组件 ENOSPC 另留组件证据。 |
+
+门 A 保存 `gate-a-save-result.json`、`gate-a-intent.json` 与 `gate-a-saved-b.json`。
+冷场另保留原父退出与冷分支读回，失败场保留首个故障和结算。批回执引用原公开操作键、
+真库和 KVM 原件，使用上面的批 verifier 复核。
+
 ### 标准整根三份完整归档
 
 同一原父 VM 连续保存 A、B、C，并用默认用户 SDK 在三次 Save 之前写入不同的
@@ -310,21 +358,36 @@ FileLayer 依赖和物理回收收据验收。
 
 ### 门 C 的整根 Unload 与 Resume
 
-使用已封存的 `wholecheckpoint/stable-memcg-gate-c-v2`。先在独立输入渲染器传 `--gate-c`，
-再在门 A 驱动传 `--gate-c idle`、`--gate-c retain-both` 或 `--gate-c revoke-one`，每种使用
-各自的隔离部署与原租约。驱动还要求已核准的 `--whole-root-packages-manifest`、对应
+使用候选已批准的专用封存媒体，例如 `wholecheckpoint/stable-memcg-gate-c-v2`。在独立输入渲染器传 `--gate-c`，每种模式使用各自的隔离部署与原租约。驱动还要求已核准的 `--whole-root-packages-manifest`、对应
 `--whole-root-packages-sha256` 和 `--whole-root-packages-source`。阶段 C 的角色配置必须在首次
-启动前核对并封存。B-only 媒体保留其原公开行为。
+启动前核对并封存。B-only 媒体保留其原公开行为。第二批的产品命令复用上文的参数数组。
+`GATE_C_MODE` 取 `idle`、`retain-both`、`revoke-one`、`delete-history` 或 `expire-history`。
 
-三种模式都要从同一原 Create 和 Save 读回实际 B。确认 Full 捕获的原 VMM 与 helper 退出，
+```sh
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
+  "${gate_a_args[@]}" "${whole_root_args[@]}" --gate-c "$GATE_C_MODE"
+bash scripts/python-entry.sh tests/system/training_checkpoint_gate_c_verify.py \
+  --run "$PRIVATE_RUN" --stopped "$STOPPED_RECEIPT" --candidate "$CANDIDATE_COMMIT" \
+  --lease "$EXISTING_HOST_LEASE" --mode "$GATE_C_MODE"
+```
+
+| 第二批场景 | 产品选择与原回执 |
+|---|---|
+| `resume-idle-device`、`resume-active-branches` | 分别选 `idle` 与 `retain-both`。暂停期间撤销一条活分支用 `revoke-one`，单列原成员。 |
+| `snapshot-vs-delete`、`snapshot-vs-expiry` | 分别选 `delete-history` 与 `expire-history`。原历史 B 的 Delete 和自然到期各签一场，记录发生时的设备阶段、旧 B 不能复活、独立 B 仍能冷读。只有观察到计划中的提交屏障才签并发时点。 |
+| `redis-before-commit`、`redis-after-commit`、`sqlite-before-commit`、`sqlite-after-commit` | 用批选择器单选具体故障。实际运行还需该库和提交边界的受保护生产者，逐场登记同键、实际提交前后与结果。普通 Gate C 模式和批计划本身不会注入这些故障。 |
+
+每个模式都要从同一原 Create 和 Save 读回实际 B。确认 Full 捕获的原 VMM 与 helper 退出，
 原位置 Free 后再发原 Resume。重启管理服务后按原键查询和重放，核对新代 770 与旧令牌拒绝。
 父进程通过默认用户 SDK 持续观察 C/20→21、PID、RAM nonce、文件偏移、`/home/ubuntu` 和
 jq/tree。空名单模式在 Unloaded 时独立读回零派生操作。恢复后按原 Resume 的目标代保存新 B，
 核对新 Save、原 Redis、宿主 SQLite 和逐件摘要，公开 Fork 一支。默认用户 SDK 见证该分支
 从新 B 的 21→22，父进程仍为 21。验证关闭后的旧令牌拒绝和额度归还，独立归档新旧两份 B。
 活成员模式分别确认两支或撤销后的单支从原 B/12→13；关闭一支后再读兄弟。
-[独立核验](../tests/system/training_checkpoint_gate_c_verify.py)接受原停止回执和完整候选与租约身份。
-卷、cgroup 和 HostLease 的实际回收由主控按同一试次单独签收。
+保留 `gate-c-result.json`、原 Save intent 和 B 归档、原停止回执及所选模式的原件。
+[独立核验](../tests/system/training_checkpoint_gate_c_verify.py)返回 `product_settlement`、
+`physical_slot` 与原回执摘要。卷、cgroup 和 HostLease 的真实释放由主控按同一试次单独签收，
+批回执的 `closeout` 须绑定原释放证据。
 
 ### 首个 B 的来宾能力试次
 
