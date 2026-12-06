@@ -340,6 +340,11 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_a.py \
 | `selection-abort`、`selection-reply-loss`、`fork-partial-start`、`coexistence-budget` | 门 B 用对应 `--case` 与 `--fault-directory`。生产者须与 `--plan` 的原屏障一致，提供本次键的 armed/hit 原件和结算。旧写流还须证明原写者退出、旧授权拒绝及新代未污染。 |
 | `save-enospc` 与其他 Save 失败条件 | 使用原专用配额卷与受保护故障生产者，读取实际 errno、原有 B 与 C 的继续执行。一般磁盘空间测试或材料组件 ENOSPC 另留组件证据。 |
 
+并存预算不足有两个取证边界。门 B 的 `coexistence-budget` 查中心拒绝的 POST 429 与同键
+GET 404。来宾容量不足的专用部署先接受 Restore（202），按原键读回 `Failed / RestoreFailed`。
+按实际命中的边界取证。两种情况都核对原 C 在破坏性切换前受保护、原身份仍可续行，并记录
+峰值、时序、路由与资源结清。
+
 门 A 保存 `gate-a-save-result.json`、`gate-a-intent.json` 与 `gate-a-saved-b.json`。
 冷场另保留原父退出与冷分支读回，失败场保留首个故障和结算。批回执引用原公开操作键、
 真库和 KVM 原件，使用上面的批 verifier 复核。
@@ -376,6 +381,9 @@ bash scripts/python-entry.sh tests/system/training_checkpoint_gate_c_verify.py \
 | `resume-idle-device`、`resume-active-branches` | 分别选 `idle` 与 `retain-both`。暂停期间撤销一条活分支用 `revoke-one`，单列原成员。 |
 | `snapshot-vs-delete`、`snapshot-vs-expiry` | 分别选 `delete-history` 与 `expire-history`。原历史 B 的 Delete 和自然到期各签一场，记录发生时的设备阶段、旧 B 不能复活、独立 B 仍能冷读。只有观察到计划中的提交屏障才签并发时点。 |
 | `redis-before-commit`、`redis-after-commit`、`sqlite-before-commit`、`sqlite-after-commit` | 用批选择器单选具体故障。实际运行还需该库和提交边界的受保护生产者，逐场登记同键、实际提交前后与结果。普通 Gate C 模式和批计划本身不会注入这些故障。 |
+
+活成员故障按实际停点分别取证：宿主捕获、首个或最后一个成员复核、中心发布前和中心发布后。
+每个停点可使用对应的受控管理进程重启或丢回执，核对原键、发布和逐成员结果。
 
 每个模式都要从同一原 Create 和 Save 读回实际 B。确认 Full 捕获的原 VMM 与 helper 退出，
 原位置 Free 后再发原 Resume。重启管理服务后按原键查询和重放，核对新代 770 与旧令牌拒绝。
