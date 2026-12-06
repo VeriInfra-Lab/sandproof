@@ -1569,16 +1569,52 @@ fn historical_fork_resume_preserves_original_reader_and_releases_exact_branch_ch
 
 #[test]
 fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
+    check_selected_branch_resume(false);
+}
+
+#[test]
+fn selected_branch_close_during_resume_publishes_only_the_sibling() {
+    check_selected_branch_resume(true);
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one exact Redis history through freeze, resume and close"
+)]
+fn check_selected_branch_resume(close_during_resume: bool) {
     use sandproof_center_service::checkpoint::RestoreSourceRelease;
-    use sandproof_controller_service::CheckpointMaterialReaderReleased;
+    use sandproof_controller_service::{
+        CheckpointMaterialReaderReleased,
+        application::branching::{
+            BranchControlAction, BranchControlReply, BranchControlStatus, BranchFreezeReceipt,
+            BranchResumeCleanupReceipt, BranchResumeMemberReceipt, BranchResumeReceipt,
+        },
+    };
     use sandproof_protocol::{
         checkpoint::restore::{RestoreActivationReceipt, RestoreRouteIdentity},
-        lifecycle::PublicUnloadRequest,
+        lifecycle::{
+            CurrentCreateReadiness, CurrentReadyFacts, CurrentResumeReadiness, LifecycleOperation,
+            PublicResumeRequest, PublicUnloadRequest, ResumeObservation, UnloadObservation,
+            UnloadOutcome, UnloadedFacts,
+        },
     };
 
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (authority, _, owner, expected) = running_with_fanout(&fixture, &proxy, 4);
+    let (mut authority, _) = checkpoint_authority_sized(
+        &fixture,
+        &proxy,
+        &["8"],
+        vec![],
+        true,
+        CheckpointFixtureCapacity {
+            max_operations: 8,
+            fanout: 4,
+            freeze_budget: 32 * 1024,
+        },
+    );
+    let owner = "8".try_into().unwrap();
+    let expected = running_target(&mut authority, &owner);
     let work = adopt(&authority, &owner, &expected);
     let fork = authority
         .accept_historical_fork(&owner, &work, &provision(), NOW)
@@ -1617,8 +1653,8 @@ fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
         sequence: 4.try_into().unwrap(),
         expected_version: create.accepted_version,
     };
-    let unload = || {
-        authority.accept_frozen_branch_unload(&owner, parent, &unload_request, &observation, NOW)
+    let unload = |now_ms| {
+        authority.accept_frozen_branch_unload(&owner, parent, &unload_request, &observation, now_ms)
     };
     let restore = Request {
         sequence: 3.try_into().unwrap(),
@@ -1634,7 +1670,7 @@ fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
     let accepted = authority
         .accept_checkpoint_restore(&owner, &restore, NOW)
         .unwrap();
-    assert_eq!(unload(), Err(PortError::Conflict));
+    assert_eq!(unload(NOW), Err(PortError::Conflict));
     let (dispatch, _) = authority
         .checkpoint_restore_dispatch(&plan.host, &accepted.operation)
         .unwrap();
@@ -1670,7 +1706,7 @@ fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
     authority
         .publish_checkpoint_restore_activation(&plan.host, &activate, NOW)
         .unwrap();
-    assert_eq!(unload(), Err(PortError::Conflict));
+    assert_eq!(unload(NOW), Err(PortError::Conflict));
     let mut release = RestoreSourceRelease {
         operation: accepted.operation.clone(),
         execution: placement.branches[1].clone(),
@@ -1680,12 +1716,12 @@ fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
         authority.confirm_checkpoint_restore_source_release(&plan.host, &release),
         Err(PortError::Conflict)
     );
-    assert_eq!(unload(), Err(PortError::Conflict));
+    assert_eq!(unload(NOW), Err(PortError::Conflict));
     release.execution = source;
     authority
         .confirm_checkpoint_restore_source_release(&plan.host, &release)
         .unwrap();
-    assert_eq!(unload(), Err(PortError::Conflict));
+    assert_eq!(unload(NOW), Err(PortError::Conflict));
     authority
         .confirm_checkpoint_reader_release(
             &plan.host,
@@ -1699,7 +1735,28 @@ fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
         )
         .unwrap();
 
-    let intent = unload().unwrap();
+    let saved = authority
+        .query_checkpoint(&owner, &"history-b".try_into().unwrap(), NOW)
+        .unwrap();
+    let now = saved.checkpoint_expires_at_ms;
+    let node = authority.snapshot().unwrap().center.nodes()[0].clone();
+    authority
+        .refresh_node(&node.identity, 5_000, node.free)
+        .unwrap();
+    assert_eq!(
+        authority.query_checkpoint(&owner, &saved.checkpoint, now),
+        Err(PortError::NotFound)
+    );
+    assert_eq!(
+        authority.query_checkpoint_operation(
+            &owner,
+            accepted.operation.window,
+            accepted.operation.sequence,
+            now
+        ),
+        Err(PortError::NotFound)
+    );
+    let intent = unload(now).unwrap();
     let roster = authority
         .observe_lifecycle_branch_snapshot(&intent)
         .unwrap();
@@ -1722,5 +1779,237 @@ fn frozen_manifest_selects_exact_settled_branch_restore_and_keeps_sibling() {
             .observe_lifecycle_branch_snapshot(&intent)
             .unwrap(),
         roster
+    );
+
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = intent.request.operation
+    else {
+        unreachable!();
+    };
+    let CurrentCreateReadiness::Observed { facts } = observation.readiness else {
+        unreachable!();
+    };
+    authority
+        .confirm_frozen_branch_unload(
+            &plan.host,
+            &BranchFreezeReceipt {
+                frozen_members: roster.digest().unwrap(),
+                drained: digest(92),
+                observation: UnloadObservation {
+                    request: intent.clone(),
+                    outcome: UnloadOutcome::Unloaded {
+                        facts: UnloadedFacts {
+                            source_incarnation,
+                            capture,
+                            manifest_digest: digest(93),
+                            material_bytes: 5,
+                            started_at_ms: facts.started_at_ms,
+                            end_at_ms: facts.end_at_ms,
+                            max_end_at_ms: facts.max_end_at_ms,
+                            startup_deadline_ms: facts.startup_deadline_ms,
+                        },
+                    },
+                },
+            },
+            now + 1,
+        )
+        .unwrap();
+    let resume = authority
+        .accept_public_resume(
+            &owner,
+            parent,
+            &PublicResumeRequest {
+                window: restore.window,
+                sequence: 5.try_into().unwrap(),
+                expected_version: intent.accepted_version,
+            },
+            || Ok(now + 2),
+        )
+        .unwrap();
+    let permit = authority
+        .branch_resume_permit(&plan.host, &resume, now + 3)
+        .unwrap();
+    assert_eq!(permit.selection.retained.as_slice(), members);
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .branch_routes
+            .is_empty()
+    );
+    let mut receipt = BranchResumeReceipt {
+        retained_receipts: members
+            .iter()
+            .cloned()
+            .map(|member| BranchResumeMemberReceipt {
+                member,
+                durable_outcome: digest(94),
+            })
+            .collect(),
+        discard_receipts: Vec::new(),
+        permit,
+        observation: ResumeObservation {
+            request: resume.clone(),
+            current_request: resume.clone(),
+            readiness: CurrentResumeReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    observed_at_ms: now + 3,
+                    ..facts
+                },
+            },
+        },
+    };
+    let mut successor = live.clone();
+    successor.execution.incarnation = receipt.permit.selection.target_incarnation;
+    successor.listener = digest(96);
+    let confirm = |authority: &SharedBusinessAuthority,
+                   receipt: &BranchResumeReceipt,
+                   routes: &[RestoreRouteIdentity]| {
+        authority.confirm_branch_resume_selected(&plan.host, receipt, routes, || Ok(now + 3))
+    };
+    let mut partial = receipt.clone();
+    partial.retained_receipts.pop();
+    assert_eq!(
+        confirm(&authority, &partial, std::slice::from_ref(&successor)),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(
+        confirm(&authority, &receipt, std::slice::from_ref(&live)),
+        Err(PortError::Conflict)
+    );
+    let mut old_port = successor.clone();
+    old_port.port = members[0].target.port;
+    assert_eq!(
+        confirm(&authority, &receipt, &[old_port]),
+        Err(PortError::Conflict)
+    );
+    assert_eq!(confirm(&authority, &receipt, &[]), Err(PortError::Conflict));
+    assert!(
+        authority
+            .public_snapshot()
+            .unwrap()
+            .branch_routes
+            .is_empty()
+    );
+
+    if close_during_resume {
+        authority
+            .revoke_branch(&owner, &members[0].selector.branch)
+            .unwrap();
+        assert_eq!(confirm(&authority, &receipt, &[]), Err(PortError::Conflict));
+        let cleanup = authority
+            .branch_resume_cleanup_work(&plan.host, &resume)
+            .unwrap();
+        assert_eq!(cleanup.len(), 1);
+        assert_eq!(cleanup[0].member, members[0]);
+        let mut wrong = cleanup[0].clone();
+        wrong.member = members[1].clone();
+        assert_eq!(
+            authority.confirm_branch_resume_cleanup(
+                &plan.host,
+                &BranchResumeCleanupReceipt {
+                    cleanup: wrong,
+                    removed: digest(97),
+                }
+            ),
+            Err(PortError::Conflict)
+        );
+        authority
+            .confirm_branch_resume_cleanup(
+                &plan.host,
+                &BranchResumeCleanupReceipt {
+                    cleanup: cleanup[0].clone(),
+                    removed: digest(97),
+                },
+            )
+            .unwrap();
+        receipt.retained_receipts.remove(0);
+        confirm(&authority, &receipt, &[]).unwrap();
+        let view = authority.public_snapshot().unwrap();
+        assert!(view.restored_routes.is_empty());
+        assert_eq!(view.branch_routes.len(), 1);
+        assert_eq!(view.branch_routes[0].branch, members[1].selector.branch);
+        return;
+    }
+
+    confirm(&authority, &receipt, std::slice::from_ref(&successor)).unwrap();
+    let view = authority.public_snapshot().unwrap();
+    assert_eq!(view.restored_routes, vec![successor.clone()]);
+    assert_eq!(view.branch_routes.len(), 2);
+    let current = &view.branch_routes[0];
+    assert_ne!(
+        current.batch.incarnation,
+        members[0].selector.batch.incarnation
+    );
+    assert_eq!(
+        authority
+            .authorized_branch_target(&current.operation, &current.batch, &current.branch, now + 3)
+            .unwrap()
+            .port,
+        successor.port
+    );
+    assert!(
+        authority
+            .authorized_branch_target(
+                &current.operation,
+                &members[0].selector.batch,
+                &current.branch,
+                now + 3
+            )
+            .is_err()
+    );
+
+    let close = Request {
+        protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+        window: restore.window,
+        sequence: 6.try_into().unwrap(),
+        action: Action::Close {
+            expected: TargetPrecondition {
+                execution: successor.execution.clone(),
+                version: resume.accepted_version + successor.execution.generation.get() - 1,
+            },
+        },
+    };
+    let accepted = authority
+        .accept_checkpoint_branch_close(&owner, &close, now + 4)
+        .unwrap();
+    let view = authority.public_snapshot().unwrap();
+    assert!(view.restored_routes.is_empty());
+    assert_eq!(view.branch_routes.len(), 1);
+    assert_eq!(view.branch_routes[0].branch, members[1].selector.branch);
+    let release = authority.pending_branch_work(now + 4).unwrap().into_iter().find(|work| {
+        matches!(&work.action, BranchControlAction::Release { branch: Some(branch) } if branch == &current.branch)
+    }).unwrap();
+    assert_eq!(release.batch, current.batch);
+    let mut stale = release.clone();
+    stale.parent.incarnation = members[0].selector.batch.incarnation;
+    assert_eq!(
+        authority.observe_branch_work(
+            &stale,
+            &BranchControlReply {
+                original: stale.clone(),
+                status: BranchControlStatus::Released {},
+            },
+            now + 4
+        ),
+        Err(PortError::Conflict)
+    );
+    authority
+        .observe_branch_work(
+            &release,
+            &BranchControlReply {
+                original: release.clone(),
+                status: BranchControlStatus::Released {},
+            },
+            now + 4,
+        )
+        .unwrap();
+    assert_eq!(
+        authority
+            .accept_checkpoint_branch_close(&owner, &close, now + 5)
+            .unwrap(),
+        accepted
     );
 }

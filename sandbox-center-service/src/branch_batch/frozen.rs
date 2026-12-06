@@ -6,6 +6,7 @@ pub(crate) use cleanup::ResumeInstall;
 use sandproof_controller_service::application::branching::{BranchResumeSelection, BranchSnapshot};
 use sandproof_protocol::{
     TenantId,
+    checkpoint::restore::RestoreRouteIdentity,
     lifecycle::{AcceptedLifecycleIntent, ContentDigest, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
@@ -168,6 +169,7 @@ impl BranchBatchLedger {
         resume: &AcceptedLifecycleIntent,
         selection: &BranchResumeSelection,
         discard_proven: &[sandproof_controller_service::application::branching::BranchSnapshotMember],
+        restored_routes: &[RestoreRouteIdentity],
         receipt: ContentDigest,
     ) -> Result<(), BatchError> {
         // Verify and release old identities before changing any batch's incarnation.
@@ -185,6 +187,7 @@ impl BranchBatchLedger {
                 .position(|target| target == &member.target)
                 .ok_or(BatchError::Identity)?;
             branches[ordinal] = BranchPhase::Released;
+            row.forget_resumed_restore(&member.selector.branch);
         }
         for member in &selection.retained {
             let row = self
@@ -196,6 +199,13 @@ impl BranchBatchLedger {
                 row.original_incarnation
                     .get_or_insert(row.identity.incarnation);
                 row.identity.incarnation = selection.target_incarnation;
+            }
+            if let Some(source) = &member.restored {
+                let route = restored_routes
+                    .iter()
+                    .find(|route| route.operation == source.operation)
+                    .ok_or(BatchError::Identity)?;
+                row.remember_resumed_restore(&member.selector.branch, route.clone());
             }
         }
         let row = self
