@@ -1,5 +1,9 @@
 use super::*;
+use crate::lifecycle_public::{OTHER_KEY, OWNER_KEY, public_credentials, read_public, send_public};
+use axum::http::StatusCode;
+use sandproof_api::{admission::RequestAdmission, checkpoint::router_with_admission};
 use sandproof_center_service::{
+    CenterCheckpointPort, CheckpointSavePolicy,
     checkpoint::CheckpointPlan,
     historical_fork::{HistoricalForkHost, HistoricalHostReceipt, HistoricalHostWork},
 };
@@ -51,12 +55,12 @@ impl HistoricalForkHost for UnreachableHost {
     }
 }
 
-#[test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(
     clippy::too_many_lines,
     reason = "check one durable Fork across the original observation, reopen and reader cleanup"
 )]
-fn confirmed_material_corruption_waits_for_original_reader_before_failure() {
+async fn confirmed_material_corruption_waits_for_original_reader_before_failure() {
     let mut fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
     let (authority, limit, owner, expected) = running(&fixture, &proxy);
@@ -208,7 +212,7 @@ fn confirmed_material_corruption_waits_for_original_reader_before_failure() {
     );
     assert_eq!(
         authority.accept_historical_fork(&owner, &request, &provision(), NOW),
-        Ok(accepted)
+        Ok(accepted.clone())
     );
     assert!(!reader_held(&authority));
     assert!(authority.query_checkpoint(&owner, &checkpoint, NOW).is_ok());
@@ -218,4 +222,48 @@ fn confirmed_material_corruption_waits_for_original_reader_before_failure() {
         Err(PortError::QuotaExceeded)
     );
     assert!(compete(&authority).is_ok());
+
+    let router = router_with_admission(
+        Arc::new(CenterCheckpointPort::new(
+            Arc::new(app),
+            CheckpointSavePolicy {
+                writer_revision: None,
+                scope: "workspace".try_into().unwrap(),
+                storage_bytes: 100.try_into().unwrap(),
+                historical_fork: None,
+                allow_restore: false,
+                allow_conditional_close: false,
+            },
+        )),
+        public_credentials(),
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap();
+    let path = "/sandproof/lifecycle/operations/1/2";
+    let result = send_public(&router, "GET", path, OWNER_KEY, None).await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let result: serde_json::Value = read_public(result).await;
+    assert_eq!(result["operation"], serde_json::to_value(operation).unwrap());
+    assert_eq!(
+        result["outcome"],
+        serde_json::json!({"state": "failed", "reason": "checkpoint_unavailable"})
+    );
+    assert_eq!(
+        send_public(&router, "GET", path, OTHER_KEY, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_public(
+            &router,
+            "GET",
+            "/sandproof/lifecycle/checkpoints/history-b",
+            OWNER_KEY,
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
 }
