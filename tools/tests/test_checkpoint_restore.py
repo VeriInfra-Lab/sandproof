@@ -302,7 +302,7 @@ class CheckpointRestoreTest(unittest.TestCase):
             self.assertTrue(member.current())
             writer.terminate()
             writer.wait(timeout=3)
-            self.open_owner()
+            self.open_owner(freeze_evidence=True)
             self.restore.ingress = registry
             self.restore.product = product
             observe = dict(freeze, operation="checkpoint_restore_observe")
