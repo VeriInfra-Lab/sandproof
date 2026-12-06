@@ -10,9 +10,7 @@ mod restore_fence;
 mod restore_sdk;
 pub(super) mod save_exit;
 mod version;
-pub use fenced_exit::{
-    DispatchedRestoreTerminalReceipt, FencedRestorePlanInput, FencedRestoreTerminalReceipt,
-};
+pub use fenced_exit::FencedRestorePlanInput;
 pub use history::CheckpointHistoryRetirement;
 pub use ownership::{CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial};
 use ownership::{READER_INDEX_SQL, READER_SQL, RETIRE_SQL, cutoff};

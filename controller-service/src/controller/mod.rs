@@ -63,9 +63,8 @@ pub use checkpoint_material::{
     CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialSource,
     CheckpointMaterialTarget, CheckpointMaterialWork, CheckpointPreparation,
     CheckpointPreparationDomain, CheckpointPreparationStatus, CheckpointReadMaterial,
-    DispatchedRestoreTerminalReceipt, FencedRestorePlanInput, FencedRestoreTerminalReceipt,
-    HostCheckpointAdoption, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
-    HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    FencedRestorePlanInput, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 #[cfg(unix)]
 pub(crate) use checkpoint_material::{PreparationBinding, RestoreBranchScope, RestoreFenceStatus};
