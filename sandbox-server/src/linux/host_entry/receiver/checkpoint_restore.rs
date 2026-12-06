@@ -13,8 +13,8 @@ use sandproof_controller_service::{
     },
 };
 use sandproof_host_service::checkpoint_material::restore::{
-    RegisteredRestorePlan, RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess,
-    RestoreGuestTransport,
+    RegisteredRestorePlan, RestoreFreezeMode, RestoreGuestEffect, RestoreGuestObservation,
+    RestoreGuestProcess, RestoreGuestTransport,
 };
 use sandproof_internal::{
     ReceiveError,
@@ -36,18 +36,6 @@ use sandproof_protocol::{
     lifecycle::{AuthenticatedCenterContext, ContentDigest},
 };
 use std::path::PathBuf;
-
-// Registration checks this revision and its protected descriptor against the
-// original accepted Create before this control path can run.
-fn supports_freeze_if_unstarted(revision: &str) -> bool {
-    matches!(
-        revision,
-        "stable-memcg-session-fenced-resume-v1"
-            | "stable-memcg-session-fenced-resume-v2"
-            | "stable-memcg-session-fenced-resume-v3"
-            | freeze_stage::REVISION
-    )
-}
 
 #[derive(Clone, Copy)]
 enum FreezeDispatch {
@@ -262,7 +250,7 @@ impl RegisteredHost {
         }
         let frozen = result.map_err(restore_receive_error)?;
         if matches!(freeze_dispatch, FreezeDispatch::Resume)
-            && !supports_freeze_if_unstarted(original.template_revision().as_str())
+            && original.freeze_mode() == RestoreFreezeMode::Legacy
         {
             return Ok(None);
         }
@@ -1086,7 +1074,7 @@ impl RegisteredHost {
                     let Some(source) = source? else {
                         return Ok(None);
                     };
-                    if supports_freeze_if_unstarted(plan.template_revision().as_str())
+                    if plan.freeze_mode() != RestoreFreezeMode::Legacy
                         && !matches!(dispatch, FreezeDispatch::Observe)
                     {
                         let mut transport = freeze_stage::FreezeTransport {

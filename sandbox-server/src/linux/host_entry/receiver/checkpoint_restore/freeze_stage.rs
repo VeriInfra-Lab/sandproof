@@ -5,7 +5,7 @@ use sandproof_controller_service::{
     application::{ApplicationError, RestoreDrainCheck},
 };
 use sandproof_host_service::checkpoint_material::restore::{
-    RegisteredRestorePlan, RestoreGuestTransport,
+    RegisteredRestorePlan, RestoreFreezeMode, RestoreGuestTransport,
 };
 use sandproof_node::NativeBranchControl;
 use serde::Deserialize;
@@ -16,8 +16,6 @@ use std::{
     sync::{Mutex, OnceLock, mpsc},
     time::Duration,
 };
-
-pub(super) const REVISION: &str = "stable-memcg-session-freeze-evidence-v1";
 
 const MAX_LINES: usize = 64;
 static SINK: OnceLock<Option<Sink>> = OnceLock::new();
@@ -139,8 +137,8 @@ fn evidence_line(operation: &str, guest_operation: &str, detail: &Diagnostic) ->
     )
 }
 
-fn enabled(revision: &str, setting: bool) -> bool {
-    revision == REVISION && setting
+fn enabled(mode: RestoreFreezeMode, setting: bool) -> bool {
+    mode == RestoreFreezeMode::Diagnostic && setting
 }
 
 #[derive(Clone)]
@@ -150,10 +148,7 @@ pub(super) struct Trace {
 
 impl Trace {
     pub(super) fn for_plan(plan: &RegisteredRestorePlan) -> Option<Self> {
-        if !enabled(
-            plan.template_revision().as_str(),
-            crate::restore_freeze_evidence_enabled(),
-        ) {
+        if !enabled(plan.freeze_mode(), crate::restore_freeze_evidence_enabled()) {
             return None;
         }
         let key = serde_json::to_vec(&plan.preparation().reader.operation).ok()?;
@@ -255,16 +250,17 @@ impl RestoreGuestTransport for FreezeTransport<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApplicationError, REVISION, ReadbackError, Sink, control_result, enabled, evidence_line,
-        observed_result, readback,
+        ApplicationError, ReadbackError, RestoreFreezeMode, Sink, control_result, enabled,
+        evidence_line, observed_result, readback,
     };
     use serde_json::json;
 
     #[test]
     fn freeze_evidence_requires_opt_in_and_its_own_media_revision() {
-        assert!(!enabled(REVISION, false));
-        assert!(enabled(REVISION, true));
-        assert!(!enabled("stable-memcg-session-fenced-resume-v3", true));
+        assert!(!enabled(RestoreFreezeMode::Diagnostic, false));
+        assert!(enabled(RestoreFreezeMode::Diagnostic, true));
+        assert!(!enabled(RestoreFreezeMode::Resumable, true));
+        assert!(!enabled(RestoreFreezeMode::Legacy, true));
     }
 
     #[test]
