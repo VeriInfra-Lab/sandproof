@@ -103,6 +103,19 @@ impl RuntimePhysicalObserver {
         self.runtime.observe(id)
     }
 
+    /// Observe an occupied position whose original launch never created a claim.
+    /// The caller supplies the exact terminal binding check, performed before
+    /// and after physical observation while holding the same exclusive slot gate.
+    /// # Errors
+    /// Refuses any claim, retained physical resource, live holder or uncertainty.
+    pub fn require_never_launched<E: From<RuntimeError>>(
+        &self,
+        id: &str,
+        verify_binding: impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.runtime.require_never_launched(id, verify_binding)
+    }
+
     /// Read-only terminal evidence for an exactly reclaimed unlaunched VM.
     /// # Errors
     /// Rejects mismatched markers or surviving physical resources.

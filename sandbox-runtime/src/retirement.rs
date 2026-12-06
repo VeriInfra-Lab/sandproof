@@ -214,6 +214,24 @@ fn capture_claim_files(claim_path: &Path) -> Result<BTreeMap<String, RetiredFile
 }
 
 impl Runtime {
+    pub(super) fn require_never_launched<E: From<RuntimeError>>(
+        &self,
+        id: &str,
+        verify_binding: impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let _gate = self
+            .acquire_helper_gate()?
+            .ok_or(RuntimeError::InvalidConfiguration(
+                "unlaunched observation needs a host slot",
+            ))?;
+        verify_binding()?;
+        let manifest = self.retirement_manifest_locked(id)?;
+        if manifest.claim.is_some() {
+            return Err(RuntimeError::IdentityMismatch("launch claim exists").into());
+        }
+        verify_binding()
+    }
+
     /// Capture the bounded claim deletion plan after physical cleanup.
     /// The caller must durably store it before calling `retire` and retain the
     /// same runtime configuration throughout retries and free-slot observation.
@@ -227,6 +245,11 @@ impl Runtime {
             ));
         }
         let _gate = self.acquire_helper_gate()?;
+        self.retirement_manifest_locked(id)
+    }
+
+    fn retirement_manifest_locked(&self, id: &str) -> Result<RetirementManifest, RuntimeError> {
+        self.validate_network_id(id)?;
         let claim_path = self.config.chroot_base.join(".claims").join(id);
         let mut manifest = RetirementManifest {
             version: 1,
@@ -860,6 +883,79 @@ mod tests {
             inode: 1,
         });
         assert!(!permits_unlaunched_namespace_absence(&manifest));
+    }
+
+    #[test]
+    #[ignore = "requires root for a private physical retirement observation; no KVM or VM"]
+    fn never_launched_is_observable_after_reopen_and_refuses_a_claim_or_network() {
+        assert_eq!(rustix::process::geteuid().as_raw(), 0);
+        let temp = tempfile::tempdir_in("/var/lib").unwrap();
+        let mut config = config(temp.path());
+        config.vm_uid = 4_118_500;
+        config.vm_gid = config.vm_uid;
+        config.private_netns = Some(temp.path().join(ID));
+        let slot = config.host_slot.as_mut().unwrap();
+        slot.uplink_index = 900_001;
+        let gate = File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&slot.helper_gate.path)
+            .unwrap()
+            .metadata()
+            .unwrap();
+        slot.helper_gate.device = gate.dev();
+        slot.helper_gate.inode = gate.ino();
+        let reopen = || Runtime {
+            config: serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap(),
+        };
+
+        let observations = std::cell::Cell::new(0);
+        reopen()
+            .require_never_launched(ID, || {
+                assert!(reopen().acquire_helper_gate().is_err());
+                observations.set(observations.get() + 1);
+                Ok::<(), RuntimeError>(())
+            })
+            .unwrap();
+        assert_eq!(observations.get(), 2);
+        observations.set(0);
+        assert!(matches!(
+            reopen().require_never_launched(ID, || {
+                assert!(reopen().acquire_helper_gate().is_err());
+                observations.set(observations.get() + 1);
+                if observations.get() == 2 {
+                    return Err(RuntimeError::IdentityMismatch("terminal binding changed"));
+                }
+                Ok(())
+            }),
+            Err(RuntimeError::IdentityMismatch("terminal binding changed"))
+        ));
+        reopen()
+            .require_never_launched(ID, || Ok::<(), RuntimeError>(()))
+            .unwrap();
+        let network = config.private_netns.as_ref().unwrap();
+        fs::write(network, []).unwrap();
+        assert!(
+            reopen()
+                .require_never_launched(ID, || Ok::<(), RuntimeError>(()))
+                .is_err()
+        );
+        assert!(network.is_file());
+        fs::remove_file(network).unwrap();
+
+        let claim = temp.path().join(".claims").join(ID);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&claim)
+            .unwrap();
+        assert!(
+            reopen()
+                .require_never_launched(ID, || Ok::<(), RuntimeError>(()))
+                .is_err()
+        );
+        assert!(claim.is_dir());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Original core transitions distinguish never-issued and unknown host work.
-use super::{core, effect_needs_recovery};
+use super::{can_install_host_slot_binding, core, effect_needs_recovery};
 
 fn apply(world: &core::World, input: core::ControllerInput) -> core::World {
     core::handle_controller(world, input).unwrap().next
@@ -79,6 +79,10 @@ fn terminal_intent_excludes_only_never_dispatched_startup_from_recovery() {
         Some(core::EffectStatus::Committed)
     );
     assert!(effect_needs_recovery(&terminal, fence));
+    assert!(
+        can_install_host_slot_binding(&terminal, startup.command().sandbox()),
+        "the original missing binding can be installed for terminal work after an external obstruction clears"
+    );
 }
 
 #[test]
@@ -107,5 +111,9 @@ fn terminal_intent_keeps_dispatched_and_unknown_startup_responsibility() {
         ));
         assert_eq!(terminal.effect_status(&startup), Some(expected));
         assert!(effect_needs_recovery(&terminal, &startup));
+        assert!(!can_install_host_slot_binding(
+            &terminal,
+            startup.command().sandbox()
+        ));
     }
 }

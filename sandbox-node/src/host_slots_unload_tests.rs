@@ -1,7 +1,10 @@
 //! Real flock, inode replacement and durable Releasing replay. No VM is booted.
 use super::*;
 use crate::linux::{Fence, test_support::root_layout_fixture};
-use std::{os::unix::process::CommandExt, process::Command};
+use std::{
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    process::Command,
+};
 
 struct Release {
     worker: LinuxWorker,
@@ -53,6 +56,74 @@ impl Release {
         assert!(backing.is_none());
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires isolated root Linux and SANDPROOF_NODE_AUDIT_TEST_PARENT"]
+fn never_bound_position_resumes_after_owned_staging_obstruction_is_removed() {
+    let (_dir, config) = root_layout_fixture();
+    let worker = LinuxWorker::new(config.clone()).unwrap();
+    let original = super::tests::context(1, None);
+    let position = worker.host_position_path(original.position);
+    let initial = fs::read(&position).unwrap();
+    let secret = worker
+        .retirement_paths(original.binding)
+        .into_iter()
+        .find(|path| {
+            path.parent()
+                .is_some_and(|parent| parent.ends_with("secrets"))
+        })
+        .unwrap();
+    let marker = node_staging::path(&secret).unwrap();
+    let bytes = b"isolated original pre-dispatch staging refusal\n";
+    fs::write(&marker, bytes).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        worker
+            .bind_host_slot(&original, true)
+            .unwrap_err()
+            .to_string(),
+        "unknown node-state entry blocks bounded reuse"
+    );
+    assert_eq!(fs::read(&position).unwrap(), initial);
+    assert_eq!(fs::read(&marker).unwrap(), bytes);
+    assert!(!secret.exists());
+
+    // The owner removes only the file it introduced. The same durable
+    // position and unchanged controller authority must still govern reentry.
+    drop(worker);
+    assert_eq!(
+        LinuxWorker::new(config.clone()).err().unwrap().to_string(),
+        "unknown node-state entry blocks bounded reuse"
+    );
+    assert_eq!(fs::read(&position).unwrap(), initial);
+    fs::remove_file(&marker).unwrap();
+    File::open(marker.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let reopened = LinuxWorker::new(config).unwrap();
+    assert!(reopened.bind_host_slot(&original, false).is_err());
+    assert_eq!(fs::read(&position).unwrap(), initial);
+    reopened.bind_host_slot(&original, true).unwrap();
+    assert_eq!(
+        reopened.host_slot_inventory().unwrap(),
+        vec![(original, HostSlotPhase::Occupied)]
+    );
+    assert!(!secret.exists());
+
+    // Once bound, an obstacle at the same path is recognized as a staging
+    // location but its foreign file type still cannot be admitted or removed.
+    fs::write(&marker, bytes).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        reopened
+            .bind_host_slot(&original, false)
+            .unwrap_err()
+            .to_string(),
+        "untrusted deterministic stage directory"
+    );
+    assert_eq!(fs::read(&marker).unwrap(), bytes);
 }
 
 #[test]

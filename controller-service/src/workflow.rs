@@ -12,7 +12,10 @@ fn run<E, W, P>(
 ) -> Result<core::World, JournalError>
 where
     E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
-    W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
+    W: FnMut(
+        &ControllerJournal,
+        &WorkAction<core::EffectId>,
+    ) -> Result<WorkReceipt<E>, JournalError>,
     P: FnMut(&mut ControllerJournal, core::SandboxId) -> Result<core::World, JournalError>,
 {
     loop {
@@ -25,7 +28,7 @@ where
                 let Some(action) = journal.claim_next(Some(sandbox), &mut NeverCrash)? else {
                     return Err(JournalError::UnresolvedAction);
                 };
-                let receipt = worker(&action).map_err(|_| JournalError::UnresolvedAction)?;
+                let receipt = worker(journal, &action)?;
                 journal.complete(&receipt, &mut NeverCrash)?;
             }
             core::workflow::WorkflowStep::PublishRunning => {
@@ -102,14 +105,19 @@ where
     W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
 {
     startup_operation(journal, sandbox, id)?;
-    let next = run(journal, sandbox, worker, |journal, sandbox| {
-        Ok(journal
-            .apply(
-                core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
-                &mut NeverCrash,
-            )?
-            .next)
-    })?;
+    let next = run(
+        journal,
+        sandbox,
+        &mut |_, action| worker(action).map_err(|_| JournalError::UnresolvedAction),
+        |journal, sandbox| {
+            Ok(journal
+                .apply(
+                    core::ControllerInput::Publication(core::PublicationInput::Running(sandbox)),
+                    &mut NeverCrash,
+                )?
+                .next)
+        },
+    )?;
     if next
         .sandbox_record(sandbox)
         .is_some_and(|row| row.phase == core::Phase::Destroyed)
@@ -135,9 +143,12 @@ where
     C: FnMut() -> Result<i64, JournalError>,
 {
     startup_operation(journal, sandbox, id)?;
-    let next = run(journal, sandbox, worker, |journal, sandbox| {
-        journal.publish_running_at(sandbox, clock()?, &mut NeverCrash)
-    })?;
+    let next = run(
+        journal,
+        sandbox,
+        &mut |_, action| worker(action).map_err(|_| JournalError::UnresolvedAction),
+        |journal, sandbox| journal.publish_running_at(sandbox, clock()?, &mut NeverCrash),
+    )?;
     if next
         .sandbox_record(sandbox)
         .is_some_and(|row| row.phase == core::Phase::Destroyed)
@@ -159,6 +170,24 @@ pub fn finish_compensating_create<E, W>(
 where
     E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
     W: FnMut(&WorkAction<core::EffectId>) -> Result<WorkReceipt<E>, WorkerTransportError>,
+{
+    finish_compensating_create_bound(journal, sandbox, id, &mut |_, action| {
+        worker(action).map_err(|_| JournalError::UnresolvedAction)
+    })
+}
+
+pub(crate) fn finish_compensating_create_bound<E, W>(
+    journal: &mut ControllerJournal,
+    sandbox: core::SandboxId,
+    id: core::OperationId,
+    worker: &mut W,
+) -> Result<core::World, JournalError>
+where
+    E: HostEvidence + Serialize + DeserializeOwned + PartialEq,
+    W: FnMut(
+        &ControllerJournal,
+        &WorkAction<core::EffectId>,
+    ) -> Result<WorkReceipt<E>, JournalError>,
 {
     operation(journal, sandbox, id, core::OperationKind::Create)?;
     run(journal, sandbox, worker, |_, _| {
@@ -202,7 +231,10 @@ where
 {
     operation(journal, sandbox, id, core::OperationKind::Kill)?;
     journal.close_released_lifecycle_execution(sandbox, &mut NeverCrash)?;
-    run(journal, sandbox, worker, |_, _| {
-        Err(JournalError::UnsupportedInput)
-    })
+    run(
+        journal,
+        sandbox,
+        &mut |_, action| worker(action).map_err(|_| JournalError::UnresolvedAction),
+        |_, _| Err(JournalError::UnsupportedInput),
+    )
 }
