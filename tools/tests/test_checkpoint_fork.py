@@ -282,7 +282,7 @@ class HistoricalForkTests(unittest.TestCase):
         scope = self.owner.state / "candidate"
         for name in ("worker", "sdk"):
             leaf = scope / name
-            leaf.mkdir(parents=True)
+            leaf.mkdir(mode=0o700, parents=True)
             (leaf / "cgroup.type").write_text("domain\n")
         candidate = SimpleNamespace(scope=scope, init=keeper, merged=scope / "merged")
         info = scope.stat()
