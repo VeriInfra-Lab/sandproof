@@ -419,7 +419,7 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
         except OSError as error:
             report['first_save_reconciling'] = dict(unavailable=type(error).__name__)
 
-    reply_loss = getattr(runtime, 'save_reply_loss', None)
+    reply_loss = runtime.save_reply_loss if getattr(runtime.args, 'gate_a_save_reply_loss', False) else None
     report['phase'] = 'save-accept'
     try:
         if reply_loss is not None:
@@ -447,10 +447,18 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
          'publicly visible B does not match the original saved result')
     report['operation'] = view
     report['phase'] = 'sqlite-adoption'
-    adopted = runtime._host_snapshot(client.session, deadline,
-        lambda _audit, _local, _lifetime, conn: adoption(
-            conn, Path(runtime.scope_profile['root']), key, request, checkpoint,
-            dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes']), export_plan=True))
+    def read_adoption(conn):
+        return adoption(conn, Path(runtime.scope_profile['root']), key, request, checkpoint,
+                        dict(runtime.material_binding, storage_bytes=runtime.scope_profile['storage_bytes']),
+                        export_plan=True)
+
+    if reply_loss is None:
+        adopted = runtime._host_snapshot(client.session, deadline,
+            lambda _audit, _local, _lifetime, conn: read_adoption(conn))
+    else:
+        # The offline audit restarts host-0. This fault window requires the
+        # original Host process through the final same-key SQLite readback.
+        adopted = reply_loss.store.host(read_adoption)
     report['host_adoption'] = {name: value for name, value in adopted.items() if name != 'manifest_utf8'}
     report['phase'] = 'redis-original-query'
     processes = runtime.services.processes
@@ -470,8 +478,11 @@ def save_current(runtime, client, source, output, deadline, report, *, retention
                              operation=key, checkpoint=cid, result=view)
     host = runtime.services.host_configs[0]
     node = host['inbox']['node']
-    store = Stores(dict(create=client.create_acceptance, database=host['native']['database'], node=node,
-                        redis=runtime.services.center_config['redis']), deadline)
+    if reply_loss is None:
+        store = Stores(dict(create=client.create_acceptance, database=host['native']['database'], node=node,
+                            redis=runtime.services.center_config['redis']), deadline)
+    else:
+        store = reply_loss.store
     [redis_observation['record']] = store.matching(key)
     redis_observation['authority'] = store.last_read
     bundle = dict(kind='gate-a-public-saved-b-v1', candidate=report['identity']['candidate']['candidate'],

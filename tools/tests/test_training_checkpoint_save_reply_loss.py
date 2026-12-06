@@ -7,15 +7,19 @@ import json
 from pathlib import Path
 import socket
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/system'))
 from _save_receipt_barrier import MATERIAL_FIELDS, SAVE_LIMIT, SAVE_PATH, SaveReceiptBarrier
 from training_checkpoint_save_reply_loss_verify import validate_transport
 from _internal_fault_relay import allowed_path
+from _gate_a_save_config import WHOLE_ROOT_SCOPE
+import training_checkpoint_gate_a as gate
 
 
 class Peer:
@@ -189,3 +193,74 @@ class SaveReceiptGateTests(unittest.TestCase):
             validate_transport(dict(evidence, attempts=[first, wrong]), bundle, intent)
         with self.assertRaisesRegex(ValueError, 'differs from the adopted manifest'):
             validate_transport(evidence, dict(bundle, whole_root_material=wrong_material), intent)
+
+    def test_save_current_reads_original_adoption_without_restarting_host(self):
+        client = Mock(session='sandbox-1', owner_key='owner', sequence=1, create_acceptance={})
+        execution = dict(session=client.session, generation=1)
+        checkpoint = dict(checkpoint='saved-a', captured=execution, save_method='physical',
+                          scope=WHOLE_ROOT_SCOPE)
+        client.read_json.return_value = checkpoint
+        view = dict(outcome=dict(state='ready', completion=dict(kind='saved', checkpoint=checkpoint)))
+        key = dict(window=1, sequence=2)
+        request = {'sequence': 2}
+        routes = Mock()
+        routes.key.return_value = key
+        routes.request.return_value = request
+        reconciling = dict(outcome=dict(state='reconciling'))
+
+        def observe(_request, first_reconciling=None):
+            if first_reconciling is not None:
+                first_reconciling(reconciling)
+            return view
+
+        routes.wait.side_effect = observe
+        routes.submit.return_value = {'operation': key}
+
+        witness = dict(counter=12, offset=12, file='twelve', pid=100, start_ticks=200)
+        source = SimpleNamespace(witness=witness, physical={}, workload=Mock(), sdk=Mock(),
+                                 execution=execution, root={}, home_content=None)
+        processes = Mock()
+        redis = Mock(pid=123)
+        redis.poll.return_value = None
+        processes.children = {'redis': redis}
+        processes.observe.return_value = {'redis': {'start_time_ticks': 42}}
+        services = Mock(processes=processes, host_configs=[
+            {'inbox': {'node': 'node'}, 'native': {'database': '/protected/host.db'}}],
+            center_config={'redis': {}, 'checkpoint_save': {'whole_root_material': {}}})
+        store = Mock(last_read={})
+        store.matching.return_value = [{}]
+        original_connection = object()
+        material = {'plan': {}}
+        store.host.side_effect = lambda read: read(original_connection)
+        fault = Mock(store=store)
+        runtime = Mock(services=services, args=SimpleNamespace(gate_a_save_reply_loss=True),
+                       whole_root_packages={}, save_reply_loss=fault,
+                       scope_profile={'scope': WHOLE_ROOT_SCOPE, 'root': '/protected/checkpoint-materials',
+                                      'storage_bytes': 2048}, material_binding={'template': 'original'})
+        runtime._host_snapshot.side_effect = AssertionError('offline audit would restart the original host')
+        stores = Mock(return_value=store)
+        read_adoption = Mock(return_value=material)
+        diagnostic = Mock()
+        report = {'identity': {'candidate': {'candidate': 'fixture'}}}
+
+        with TemporaryDirectory() as tmp, patch.multiple(
+                gate, CheckpointRoutes=Mock(return_value=routes), SaveDiagnostic=Mock(return_value=diagnostic),
+                original_running=Mock(return_value={'current_version': 2}), Stores=stores,
+                adoption=read_adoption, verify_material_version=Mock(return_value={'reader': 'sealed'}),
+                workload_witness=Mock(return_value=witness), match_saved_b=Mock(),
+                checked_file=Mock(return_value={'sha256': [4]*32})):
+            saved = gate.save_current(runtime, client, source, Path(tmp).resolve(), time.monotonic()+30, report)
+            self.assertEqual(json.loads(saved.saved_b.read_bytes())['adoption'], material)
+            self.assertIs(saved.store, store)
+        self.assertEqual(routes.submit.call_args_list[0], routes.submit.call_args_list[1])
+        self.assertEqual(routes.submit.call_count, 2)
+        diagnostic.snapshot.assert_called_once_with('first-reconciling', reconciling)
+        runtime._host_snapshot.assert_not_called()
+        stores.assert_not_called()
+        processes.start.assert_not_called()
+        processes.stop.assert_not_called()
+        fault.arm.assert_called_once_with(client, request, key)
+        fault.lose.assert_called_once_with(routes, request, key)
+        read_adoption.assert_called_once_with(
+            original_connection, Path('/protected/checkpoint-materials'), key, request, checkpoint,
+            {'template': 'original', 'storage_bytes': 2048}, export_plan=True)
