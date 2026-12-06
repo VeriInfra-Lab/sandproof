@@ -1,11 +1,14 @@
 """Exercise one whole-root Gate C mode through the original deployed roles."""
+from contextlib import ExitStack
 from copy import deepcopy
 
 from pathlib import Path
 
 from _gate_c_history_retirement import (
-    GATE_C_MODES, HISTORY_MODES, confirm_after_resume, retire_while_unloaded, start_history_case,
+    GATE_C_MODES, HISTORY_MODES, confirm_after_resume, history_keeps_active_members,
+    retire_while_unloaded, start_history_case,
 )
+from _gate_c_inflight_upload import INFLIGHT_MODE, confirm_drained, finish_upload, hold_upload
 from _training_checkpoint_routes import original_running, path_id, sdk_renewal_advances
 from lifecycle_unload_runtime import checked_source_records, original_process
 from lifecycle_unload_scenario import PREFIX
@@ -27,9 +30,9 @@ def closed_token(client, workload, token):
     require(result.status_code == 401, 'old Gate C credential retained access')
 
 
-def branch_witness(sdk, workload, home, value):
+def branch_witness(sdk, workload, home, value, counter=12):
     before = workload.observe(sdk)
-    content(before, 12, 'twelve')
+    content(before, counter, 'twelve')
     home_view(sdk, home)
     require(sdk.files.read(branch_path(), request_timeout=TIMEOUT) == value,
             'retained branch lost its original whole-root home contents')
@@ -42,7 +45,7 @@ def branch_path():
     return WHOLE_ROOT_SDK_DEFAULTS['workdir'] + '/.sandproof-gate-c-member'
 
 
-def fork_members(saved, packages):
+def fork_members(saved, packages, *, distinct=False):
     client, routes, stores = saved.client, saved.routes, saved.store
     client.sequence += 1
     request = routes.request(client.sequence, dict(
@@ -63,7 +66,10 @@ def fork_members(saved, packages):
         value = 'gate-c-original-' + str(ordinal)
         require(not sdk.files.exists(branch_path(), request_timeout=TIMEOUT), 'initial branch home is polluted')
         sdk.files.write(branch_path(), value, request_timeout=TIMEOUT)
-        before = branch_witness(sdk, saved.workload, saved.root_b['home_content'], value)
+        if distinct and ordinal:
+            saved.workload.observe(sdk, 2)
+        counter = 12 + 2 * ordinal if distinct else 12
+        before = branch_witness(sdk, saved.workload, saved.root_b['home_content'], value, counter)
         require(before['pid'] == saved.b['pid'] and before['nonce'] == saved.b['nonce'],
                 'branch did not recover the original B')
         members[branch] = dict(sdk=sdk, value=value, before=before,
@@ -72,11 +78,11 @@ def fork_members(saved, packages):
     return key, members
 
 
-def resume_members(saved, packages, members, revoked):
+def resume_members(saved, packages, members, revoked, evidence, upload):
     client, workload = saved.client, saved.workload
     retained = [branch for branch in members if branch not in revoked]
     home = saved.root_b['home_content']
-    evidence, clients = {}, {}
+    witnesses, clients = {}, {}
     for branch in revoked:
         client.confirm_sdk_branch_closed(branch)
     for branch in retained:
@@ -84,31 +90,39 @@ def resume_members(saved, packages, members, revoked):
         fresh = client.sdk_branch(branch)
         require(fresh._envd_access_token != original['sdk']._envd_access_token,
                 'restored branch kept old data authority')
-        before = branch_witness(fresh, workload, home, original['value'])
+        counter = original['before']['counter']
+        before = branch_witness(fresh, workload, home, original['value'], counter)
         after = workload.observe(fresh, 1)
-        require(content(before, 12, 'twelve') == content(original['before'], 12, 'twelve')
-                == content(after, 13, 'twelve'), 'retained member lost its RAM nonce, PID, FD or files')
+        require(content(before, counter, 'twelve') == content(original['before'], counter, 'twelve')
+                == content(after, counter + 1, 'twelve'), 'retained member lost its RAM nonce, PID, FD or files')
         defaults = sdk_defaults(fresh)
         system = system_view(fresh, packages, tree=False, marker='twelve')
         require(defaults == original['defaults'] and system == original['system'],
                 'restored sibling changed its whole-root package or SDK-view state')
         clients[branch] = fresh
-        evidence[branch] = dict(before=before, after=after, value=original['value'], defaults=defaults,
-                                system=system, home=home)
+        witnesses[branch] = dict(before=before, after=after, value=original['value'], defaults=defaults,
+                                 system=system, home=home)
+    if upload is not None:
+        for branch, witness in witnesses.items():
+            witness['pre_freeze'] = members[branch]['before']
+        writer, sibling = retained
+        evidence['inflight_upload'] = dict(branch=writer, sibling=sibling,
+            **finish_upload(client, upload, clients[writer], clients[sibling]))
     for index, branch in enumerate(retained):
         fresh = clients[branch]
         run_command(fresh, f'mv -- {branch_path()} {branch_path()}.moved && rm -- {branch_path()}.moved')
         require(not fresh.files.exists(branch_path(), request_timeout=TIMEOUT), 'member home removal failed')
         for sibling in retained[index + 1:]:
             other = clients[sibling]
-            proof = evidence[sibling]
+            proof = witnesses[sibling]
+            counter = proof['after']['counter']
             require(other.files.read(branch_path(), request_timeout=TIMEOUT) == proof['value']
-                    and content(workload.observe(other), 13, 'twelve')
-                    == content(proof['after'], 13, 'twelve'), 'closing one member affected its sibling')
+                    and content(workload.observe(other), counter, 'twelve')
+                    == content(proof['after'], counter, 'twelve'), 'closing one member affected its sibling')
         require(fresh.kill() is True, 'retained member did not accept its original Close')
         client.confirm_sdk_branch_closed(branch)
         closed_token(client, workload, fresh._envd_access_token)
-    return retained, evidence
+    return retained, witnesses
 
 
 def connect_resumed_parent(client, old_token, last_sdk_key=None):
@@ -263,6 +277,11 @@ def idle_new_checkpoint(runtime, saved, parent, parent_before, expected, package
 
 
 def exercise_gate_c(runtime, saved, mode, deadline, probe):
+    with ExitStack() as stack:
+        return _exercise_gate_c(runtime, saved, mode, deadline, probe, stack)
+
+
+def _exercise_gate_c(runtime, saved, mode, deadline, probe, stack):
     client, workload, stores = saved.client, saved.workload, saved.store
     packages = runtime.whole_root_packages
     require(mode in GATE_C_MODES and packages is not None
@@ -274,13 +293,24 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     c = prepare_c(source, packages, workload, saved.root_b)
     home = saved.root_b['home_content']
     home_view(source, home)
-    fork, members = (None, {}) if mode == 'idle' or victim is not None else fork_members(saved, packages)
+    keep_members = mode != 'idle' and (victim is None or history_keeps_active_members(mode))
+    fork, members = fork_members(saved, packages, distinct=mode == INFLIGHT_MODE) if keep_members else (None, {})
     before = deepcopy(runtime.runs[client.session])
     require(original_process(before['source']), 'original source VMM was not live before Unload')
     sdk_renewal = (None if client.current_acceptance == client.create_acceptance
                    else deepcopy(client.current_acceptance))
+    upload = None
+    if mode == INFLIGHT_MODE:
+        limits = runtime.services.center_config['branching']['limits']
+        first = limits['first_port']
+        ports = range(first, first + limits['max_branches_per_vm'])
+        writer = next(iter(members.values()))
+        upload = hold_upload(stack, client, writer['sdk'], runtime.services.native_pools[0],
+                             before, ports, workload.root)
     unload = client.unload(client.query(), concurrent_duplicate=True)
     unloaded = client.wait_unloaded()
+    if upload is not None:
+        confirm_drained(client, upload)
     physical = runtime.unload_evidence(client.session, deadline, unload['key'])
     client.assert_unloaded_facts(unloaded, physical['facts'])
     require(not original_process(before['source']), 'old VMM still consumes the original position')
@@ -335,12 +365,14 @@ def exercise_gate_c(runtime, saved, mode, deadline, probe):
     if victim is not None:
         evidence['history'] = dict(victim=victim, retired=retired,
                                   resumed=confirm_after_resume(runtime, saved, victim, retired))
+        if members:
+            evidence['member_source'] = saved.checkpoint['checkpoint']
     elif mode == 'idle':
         expected = resumed_execution(runtime, saved, resume, recovered, deadline)
         evidence['unloaded_branch_operations'] = 0
         evidence['new_branch'] = idle_new_checkpoint(runtime, saved, parent, parent_after, expected, packages, recovered)
-    else:
-        retained, witnesses = resume_members(saved, packages, members, revoked)
+    if members:
+        retained, witnesses = resume_members(saved, packages, members, revoked, evidence, upload)
         evidence.update(fork=fork, retained_members=retained, revoked_members=revoked,
                         old_credentials_closed=True, member_witnesses=witnesses,
                         branch_settlement=stores.finish_branches(fork))

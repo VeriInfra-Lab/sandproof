@@ -151,20 +151,39 @@ class PublicSavedBTests(unittest.TestCase):
         execution = dict(target=dict(kind='branch', branch='branch-1'),
                          session='sandbox-2', incarnation=1, generation=1)
 
-        def carrier(session, vm, pid):
-            return dict(session=session, local=dict(sandbox=vm, owner=1),
-                        context=dict(position=0, binding=dict(vm=vm, sandbox=vm, owner=1)),
+        def carrier(session, vm, pid, owner):
+            return dict(session=session, local=dict(sandbox=vm, owner=owner),
+                        context=dict(position=0, binding=dict(vm=vm, sandbox=vm, owner=owner)),
                         source=dict(boot_id='host-boot', resource_id=f'vm-{vm}',
                                     pid=pid, start_time_ticks=101))
 
-        parent = bundle['source']['physical'] = carrier(source['session'], 1, 11)
-        child = carrier(execution['session'], 2, 22)
+        parent = bundle['source']['physical'] = carrier(source['session'], 1, 11, 1)
+        child = carrier(execution['session'], 2, 22, 2)
         before = bundle['source']['sdk']
         view = dict(operation=operation, outcome=dict(state='ready',
                     completion=dict(kind='forked', branches=[dict(execution=execution)])))
         witness = dict(operation=operation, execution=execution, carrier=child, old_data_http=401,
                        before=before, after=dict(before, counter=13, offset=13))
         verify_cold_workload(witness, bundle, view, slots=2)
+        verify_cold_workload(dict(witness, carrier=carrier(execution['session'], 2, 22, 1)),
+                             bundle, view, slots=2)
+        for field, different in (('owner', '2'), ('deployment', 'foreign')):
+            mistaken = dict(operation, **{field: different})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'original public owner'):
+                verify_cold_workload(dict(witness, operation=mistaken), bundle,
+                                     dict(view, operation=mistaken), slots=2)
+        for field in ('owner', 'sandbox'):
+            invalid_parent = deepcopy(bundle)
+            invalid_parent['source']['physical']['context']['binding'][field] += 1
+            with self.subTest(older=field), self.assertRaisesRegex(ValueError, 'fresh VMM'):
+                verify_cold_workload(witness, invalid_parent, view, slots=2)
+            invalid_child = deepcopy(witness)
+            invalid_child['carrier']['context']['binding'][field] += 1
+            with self.subTest(newer=field), self.assertRaisesRegex(ValueError, 'fresh VMM'):
+                verify_cold_workload(invalid_child, bundle, view, slots=2)
+        stale = dict(child, source=dict(child['source'], pid=11))
+        with self.assertRaisesRegex(ValueError, 'fresh VMM'):
+            verify_cold_workload(dict(witness, carrier=stale), bundle, view, slots=2)
         for bad, reason in (
                 (dict(witness, operation=dict(operation, sequence=8)), 'original branch'),
                 (dict(witness, old_data_http=200), 'revoked parent credential'),
@@ -216,14 +235,14 @@ class PublicSavedBTests(unittest.TestCase):
         deadlines = dict(startup_timeout_ms=120000, timeout_ms=200000, max_lifetime_ms=240000)
         wrong = deepcopy(host)
         wrong['inbox']['max_sessions'] = 1
-        with self.assertRaisesRegex(ValueError, 'two retained sessions'):
+        with self.assertRaisesRegex(ValueError, 'matching retained session bounds'):
             protected_checkpoint_cold(center, [wrong], deadlines)
         gate_b_center, gate_b_host = deepcopy(center), deepcopy(host)
         gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 2
         protected_checkpoint_cold(gate_b_center, [gate_b_host], deadlines)
         self.assertEqual(gate_b_center['checkpoint_save']['historical_fork']['trust_domain'], 'gate-b-cold')
         gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 3
-        with self.assertRaisesRegex(ValueError, 'one or two exact physical slots'):
+        with self.assertRaisesRegex(ValueError, 'one or two physical slots'):
             protected_checkpoint_cold(deepcopy(center), [gate_b_host], deadlines)
         restore_host = deepcopy(host)
         protected_checkpoint_preparation([restore_host])
