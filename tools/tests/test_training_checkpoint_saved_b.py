@@ -235,14 +235,14 @@ class PublicSavedBTests(unittest.TestCase):
         deadlines = dict(startup_timeout_ms=120000, timeout_ms=200000, max_lifetime_ms=240000)
         wrong = deepcopy(host)
         wrong['inbox']['max_sessions'] = 1
-        with self.assertRaisesRegex(ValueError, 'two retained sessions'):
+        with self.assertRaisesRegex(ValueError, 'matching retained session bounds'):
             protected_checkpoint_cold(center, [wrong], deadlines)
         gate_b_center, gate_b_host = deepcopy(center), deepcopy(host)
         gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 2
         protected_checkpoint_cold(gate_b_center, [gate_b_host], deadlines)
         self.assertEqual(gate_b_center['checkpoint_save']['historical_fork']['trust_domain'], 'gate-b-cold')
         gate_b_host['native']['bounded_host']['maintenance']['max_host_slots'] = 3
-        with self.assertRaisesRegex(ValueError, 'one or two exact physical slots'):
+        with self.assertRaisesRegex(ValueError, 'one or two physical slots'):
             protected_checkpoint_cold(deepcopy(center), [gate_b_host], deadlines)
         restore_host = deepcopy(host)
         protected_checkpoint_preparation([restore_host])
