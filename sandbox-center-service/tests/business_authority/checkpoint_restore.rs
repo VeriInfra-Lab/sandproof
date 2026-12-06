@@ -754,7 +754,7 @@ fn check_dispatched_restore_center_settlement(
 
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (authority, host, key) = queued_restore(&fixture, &proxy);
+    let (mut authority, host, key) = queued_restore(&fixture, &proxy);
     let (dispatch, poll) = authority.checkpoint_restore_dispatch(&host, &key).unwrap();
     assert_eq!(poll, RestorePoll::Start);
     let plan = authority.checkpoint_work(&host, &key).unwrap().plan;
@@ -903,7 +903,7 @@ fn check_dispatched_restore_center_settlement(
         fixture.lease(),
     )
     .unwrap();
-    let authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
+    let mut authority = SharedBusinessAuthority::new(CenterAuthority::attach(ledger).unwrap());
     assert_eq!(
         authority
             .checkpoint_dispatched_restore_exit(&host, &key)

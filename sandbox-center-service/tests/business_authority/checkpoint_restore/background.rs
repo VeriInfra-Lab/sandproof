@@ -1081,14 +1081,14 @@ async fn background_dispatched_terminal_settles_exact_reader_through_registered_
 async fn check_background_dispatched_terminal(prepared: Option<ContentDigest>) {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let (authority, node, key) = queued_restore(&fixture, &proxy);
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
     let center = authority
         .snapshot()
         .unwrap()
         .center
         .center_identity()
         .clone();
-    let (dispatch, terminal) = end_dispatched_restore(&authority, &node, &key, prepared);
+    let (dispatch, terminal) = end_dispatched_restore(&mut authority, &node, &key, prepared);
     let read = || {
         authority
             .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
@@ -1169,7 +1169,7 @@ async fn check_background_dispatched_terminal(prepared: Option<ContentDigest>) {
 }
 
 fn end_dispatched_restore(
-    authority: &SharedBusinessAuthority,
+    authority: &mut SharedBusinessAuthority,
     node: &NodeIdentity,
     key: &OperationKey,
     prepared: Option<ContentDigest>,
