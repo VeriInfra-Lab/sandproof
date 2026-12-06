@@ -180,9 +180,14 @@ pub struct HostBranchRoute {
     parent: HostBranchParent,
     port: BranchRelayPort,
     token: String,
+    migrated: Option<RestoreRouteIdentity>,
 }
 
 impl HostBranchRoute {
+    pub(crate) fn migrated(&self) -> Option<&RestoreRouteIdentity> {
+        self.migrated.as_ref()
+    }
+
     #[must_use]
     pub const fn parent(&self) -> &HostBranchParent {
         &self.parent
@@ -223,8 +228,7 @@ impl BatchRecord {
                                 && route.operation.owner == self.key.operation.owner
                                 && route.operation.deployment == self.key.operation.deployment
                                 && route.execution.session == self.key.batch.parent
-                                && route.execution.incarnation.get()
-                                    < self.key.batch.incarnation.get()
+                                && route.execution.incarnation == self.key.batch.incarnation
                                 && route.execution.generation.get() > 1
                                 && route.execution.target
                                     == (TargetId::Branch {
@@ -538,6 +542,7 @@ pub(super) fn host_branch_port_held(
 pub(super) fn install_restored_branches(
     tx: &WorldTransaction<'_>,
     plan: &crate::capture::BranchInstallPlan,
+    observed: &crate::capture::BranchInstallEvidence,
     old_vm: core::VmId,
     (sandbox, owner, generation, vm): (
         core::SandboxId,
@@ -628,7 +633,20 @@ pub(super) fn install_restored_branches(
                 return Err(JournalError::Conflict);
             }
             token.clone_into(&mut entry.token);
-            entry.migrated_route.clone_from(&member.restored);
+            entry.migrated_route = if member.restored.is_some() {
+                Some(
+                    observed
+                        .restored_routes
+                        .iter()
+                        .find(|route| {
+                            member.matches_successor(route, permit.selection.target_incarnation)
+                        })
+                        .ok_or(JournalError::Conflict)?
+                        .clone(),
+                )
+            } else {
+                None
+            };
         } else {
             entry.phase = BranchPhase::Released;
         }
@@ -704,7 +722,10 @@ pub(super) fn close_restored_members(
         if row.parent != parent
             || row.key.batch != expected
             || row.targets[index] != member.target
-            || row.credentials[index].migrated_route != member.restored
+            || match row.credentials[index].migrated_route.as_ref() {
+                Some(route) => !member.matches_successor(route, incarnation),
+                None => member.restored.is_some(),
+            }
         {
             return Err(JournalError::Conflict);
         }
@@ -1491,6 +1512,7 @@ impl ControllerJournal {
             port: BranchRelayPort::new(entry.current_port(&record.targets[index]).get())
                 .ok_or(JournalError::CorruptStore)?,
             token: entry.token.clone(),
+            migrated: entry.migrated_route.clone(),
         })
     }
 }

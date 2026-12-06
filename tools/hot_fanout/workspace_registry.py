@@ -381,6 +381,34 @@ class WorkspaceRegistry:
         if row["phase"] == "pending":
             self._save(self._selected_key(plan.target), dict(row, phase="available"))
 
+    def rebind_whole_vm_sdk(self, plan, previous_sdk, binding):
+        row = self._selected(plan.target)
+        if row is None or row["phase"] != "available" or row["plan"] != plan.wire():
+            raise ValueError("selected source changed during whole-VM rotation")
+        if row["sdk"] not in (previous_sdk, binding["envd"]):
+            raise ValueError("whole-VM rotation cannot replace an unrelated SDK process")
+        updated = dict(row, sdk=binding["envd"])
+        entry = self._selected_entry(updated)
+        if (not Process(**row["keeper"]).current() or not source_matches(entry.source)
+                or not self._sdk_matches(entry.source, entry.sdk) or not entry.sdk.current()
+                or _pids(entry.gate) != {entry.sdk.pid}
+                or not _owns_tcp_listener(entry.gate, entry.port, observe=True)):
+            raise ValueError("rotated selected source is not current")
+        if updated != row:
+            self._save(self._selected_key(plan.target), updated)
+
+    def close_whole_vm_source(self, plan, sdk):
+        row = self._selected(plan.target)
+        if row is None or row["plan"] != plan.wire() or row["sdk"] != sdk:
+            raise ValueError("selected source changed during whole-VM cleanup")
+        if row["phase"] == "retired" and row.get("retirement") == plan.wire():
+            return
+        if (row["phase"] != "available" or Process(**sdk).current()
+                or Process(**row["worker"]).current() or Path(row["root"]).exists()
+                or Path(row["scope"]).exists()):
+            raise ValueError("selected source is not physically retired")
+        self._save(self._selected_key(plan.target), dict(row, phase="retired", retirement=plan.wire()))
+
     def _selected_retiring(self, plan, target):
         row = self._selected(target)
         if row is None or row["phase"] not in {"retiring", "retired"}:

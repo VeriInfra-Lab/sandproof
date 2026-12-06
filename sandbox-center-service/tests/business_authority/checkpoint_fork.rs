@@ -1520,6 +1520,7 @@ fn historical_fork_resume_preserves_original_reader_and_releases_exact_branch_ch
             &BranchResumeReceipt {
                 retained_receipts: vec![evidence(permit.selection.retained[0].clone())],
                 discard_receipts: vec![evidence(permit.selection.discard[0].clone())],
+                restored_routes: Vec::new(),
                 permit,
                 observation: ResumeObservation {
                     request: resume.clone(),
@@ -1849,6 +1850,7 @@ fn check_selected_branch_resume(close_during_resume: bool) {
             })
             .collect(),
         discard_receipts: Vec::new(),
+        restored_routes: Vec::new(),
         permit,
         observation: ResumeObservation {
             request: resume.clone(),

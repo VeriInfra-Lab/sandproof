@@ -248,15 +248,6 @@ impl SharedBusinessAuthority {
         self.confirm_branch_resume_inner(node, receipt, &[], now, false)
     }
 
-    pub(crate) fn confirm_branch_resume_ready(
-        &self,
-        node: &NodeIdentity,
-        receipt: &BranchResumeReceipt,
-        now: impl FnOnce() -> Result<u64, PortError>,
-    ) -> Result<(), PortError> {
-        self.confirm_branch_resume_inner(node, receipt, &[], now, true)
-    }
-
     /// Publish selected members using exact target-parent listener identities
     /// provided by the authenticated host's whole-machine Resume readback.
     ///

@@ -62,7 +62,7 @@ def _member(value):
     return branch, port
 
 
-def _installed_digest(restore, proof):
+def _installed_wire(restore, proof):
     # Match the field order of the Rust MemberReply serialization. Incoming
     # 770 JSON object order is independent of that typed host serialization.
     def fields(value, order):
@@ -87,11 +87,24 @@ def _installed_digest(restore, proof):
         route["execution"] = execution
         member["restored"] = route
     work["member"] = member
+    if "target_incarnation" in restore:
+        work["target_incarnation"] = restore["target_incarnation"]
     retained = fields(proof, "kind keeper_pid keeper_start_ticks worker_pid worker_start_ticks "
                       "pid_namespace cgroup_device cgroup_inode mount_id listener_port listener_pid "
                       "listener_start_ticks listener_pid_namespace listener_cgroup_inode")
     value = {"version": VERSION, "status": "installed", "restore": work, "proof": retained}
-    return hashlib.sha256(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _installed_digest(restore, proof):
+    return hashlib.sha256(_installed_wire(restore, proof)).hexdigest()
+
+
+def _successor(restore, proof, incarnation):
+    old = restore["member"]["restored"]
+    listener = hashlib.sha256(b"whole-machine-selected-listener-v1\0" + _installed_wire(restore, proof))
+    return dict(old, execution=dict(old["execution"], incarnation=incarnation),
+                listener=list(listener.digest()))
 
 
 class WholeVmGuest:
@@ -123,7 +136,29 @@ class WholeVmGuest:
     def branch_control(self, message):
         if self.historical is None:
             return None
-        return self.historical.branch_control(message)
+        return self.historical.branch_control(message, selected=self._control_selected)
+
+    def _control_selected(self, row, *, release):
+        current = row["whole_vm_selected"]
+        record = current["record"]
+        port = current["route"]["port"]
+        if record["phase"] == "released":
+            return port if release else None
+        if record.get("installed_runtime") != list(self.owner.runtime) or self.blocks_fanout():
+            return None
+        try:
+            plan = Plan.parse(record["plan"])
+            listeners = self.historical.owner.product[1].listeners
+            if release:
+                saved = {"plan": row["plan"], "member": {"restored": current["route"]},
+                         "selected": record, "retired": current["retired"]}
+                return port if self._retire_member(saved, plan, record, listeners) else None
+            if record["phase"] == "ready" and listeners.ready(
+                    plan, record["prepared"], port, record["token"], record["binding"]):
+                return port
+        except (KeyError, OSError, ValueError, http.client.HTTPException):
+            pass
+        return None
 
     def import_materials(self, *args):
         if self.blocks_fanout():
@@ -193,6 +228,12 @@ class WholeVmGuest:
     def _selected_restore_source(self, member, original):
         """Read the already published replacement from the existing Restore journals."""
         route = member["restored"]
+        inherited = original.get("whole_vm_selected")
+        if inherited is not None and inherited["route"] == route:
+            if inherited["record"]["installed_runtime"] != list(self.owner.runtime):
+                raise ValueError("selected member was installed in another runtime")
+            plan = Plan.parse(inherited["record"]["plan"])
+            return plan, inherited["record"], self.historical.owner.product[1].listeners, inherited["retired"]
         execution = route["execution"]
         target = Target(execution["session"], "branch", member["target"]["sandbox"], execution["generation"])
         registry = self.historical.registry
@@ -232,7 +273,48 @@ class WholeVmGuest:
                 active["prepared"]["process"], active["prepared"]["keeper"], active["binding"]["envd"]):
             raise ValueError("selected workspace and Restore listener identify different processes")
         record = dict(active, original={"port": active["port"]})
-        return plan, record, routes.listeners
+        retired = Plan.parse(predecessor["plan"])
+        if retired.target != source or (source == historical.target and retired != historical):
+            raise ValueError("selected branch retired a different historical plan")
+        return plan, record, routes.listeners, [retired.operation_id]
+
+    def _effect_member(self, saved):
+        logical, original = self._historical_row(saved)
+        if "selected" not in saved:
+            return logical, original, self.historical.listeners
+        current = original.get("whole_vm_selected")
+        record = saved["selected"] if current is None else current["record"]
+        if record["plan"] != saved["selected"]["plan"]:
+            raise ValueError("selected member plan changed")
+        return Plan.parse(record["plan"]), record, self.historical.owner.product[1].listeners
+
+    def _save_selected(self, saved, record, route=None):
+        logical, original = self._historical_row(saved)
+        current = original.get("whole_vm_selected")
+        if route is None:
+            route = saved["member"]["restored"] if current is None else current["route"]
+        original["whole_vm_selected"] = {"route": route, "record": record, "retired": saved["retired"]}
+        if record["phase"] == "released":
+            original["phase"] = "released"
+            original.pop("token", None)
+        self.historical._store(self.historical._path(logical), original)
+
+    def _retire_member(self, saved, plan, record, listeners):
+        if "selected" not in saved:
+            return self.historical.retire_frozen(plan).get("status") == "discarded"
+        if record["phase"] == "released":
+            return True
+        pending = dict(record, phase="closing")
+        pending.pop("token", None)
+        self._save_selected(saved, pending)
+        operation = self.owner.state / (plan.operation_id + ".json")
+        self.owner._write(operation, {"phase": "discarding", "plan": plan.wire()})
+        if self.owner.backend.discard(plan) is not True or not listeners.clean(plan):
+            return False
+        self.historical.registry.close_whole_vm_source(plan, record["binding"]["envd"])
+        self.owner._write(operation, {"phase": "discarded", "plan": plan.wire()})
+        self._save_selected(saved, dict(pending, phase="released"))
+        return True
 
     def _historical_row(self, original):
         plan = Plan.parse(original["plan"])
@@ -258,6 +340,10 @@ class WholeVmGuest:
 
     def _settled(self, row):
         settled = {value["plan"]["operation_id"] for value in row["members"].values()}
+        for value in row["members"].values():
+            if "selected" in value:
+                settled.add(value["selected"]["plan"]["operation_id"])
+                settled.update(value["retired"])
         for path in self.owner.state.glob("*.json"):
             operation = json.loads(path.read_bytes())
             plan = Plan.parse(operation["plan"])
@@ -281,12 +367,12 @@ class WholeVmGuest:
         if set(self._historical_rows()) != row["members"].keys():
             return "physical-roster-changed"
         for branch, saved in row["members"].items():
-            plan, current = self._historical_row(saved)
-            if current["phase"] != "ready":
-                return f"branch-{branch}-not-ready"
             try:
-                self.historical.listeners.freeze(plan, current, saved["proof"], apply=apply)
-            except (OSError, ValueError):
+                plan, current, listeners = self._effect_member(saved)
+                if current["phase"] != "ready":
+                    return f"branch-{branch}-not-ready"
+                listeners.freeze(plan, current, saved["proof"], apply=apply)
+            except (KeyError, OSError, ValueError):
                 return f"branch-{branch}-ingress-unconfirmed"
         return None
 
@@ -310,23 +396,6 @@ class WholeVmGuest:
                      if "restored" in member)
         if branches != sorted(set(branches)) or len(set(ports)) != len(ports):
             raise ValueError("noncanonical frozen branch roster")
-        if any("restored" in member for member in freeze["members"]):
-            original = self._historical_rows()
-            for member in freeze["members"]:
-                if "restored" not in member:
-                    continue
-                branch = member["target"]["sandbox"]
-                if branch not in original:
-                    return self._fault("freeze-member", "original-branch-differs", branch=branch)
-                try:
-                    plan, selected, listeners = self._selected_restore_source(member, original[branch])
-                    listeners.evidence(plan, selected, drained=True)
-                except (KeyError, OSError, ValueError) as error:
-                    return self._fault("freeze-member", "selected-restore-member-not-confirmed",
-                                       branch=branch, error=error)
-            # Keep the Full boundary closed until the same selected authority is
-            # consumed by install, readback and cleanup under the Resume permit.
-            return self._fault("freeze-intake", "selected-restore-installation-unavailable")
         row = self._saved()
         if (row is not None and row["freeze"] != freeze and action == _FREEZE
                 and self.owner.runtime != self._runtime(row["freeze"]) and not self.blocks_fanout()):
@@ -346,13 +415,26 @@ class WholeVmGuest:
                 batch = value["selector"]["batch"]
                 if (record["phase"] != "ready" or batch["batch"] != record["original"]["batch_id"]
                         or batch["parent"] != plan.target.session_id
-                        or batch["checkpoint"] != plan.checkpoint_id or record["original"]["port"] != port):
+                        or batch["checkpoint"] != plan.checkpoint_id
+                        or record["original"]["port"] != value["target"]["port"]):
                     return self._fault("freeze-member", "original-branch-differs", branch=branch)
+                saved[branch] = {"member": value, "plan": plan.wire()}
                 try:
-                    proof = self.historical.listeners.evidence(plan, record, drained=True)
-                except (OSError, ValueError) as error:
-                    return self._fault("freeze-member", "original-ingress-unconfirmed", branch=branch, error=error)
-                saved[branch] = {"member": value, "plan": plan.wire(), "proof": proof}
+                    if "restored" in value:
+                        effect, selected, listeners, retired = self._selected_restore_source(value, record)
+                        saved[branch].update(selected=selected, retired=retired)
+                        proof = listeners.evidence(effect, selected, drained=True)
+                    else:
+                        if "whole_vm_selected" in record:
+                            raise ValueError("selected branch cannot use its old Fork listener")
+                        proof = self.historical.listeners.evidence(plan, record, drained=True)
+                    if proof["listener_port"] != port:
+                        raise ValueError("frozen listener uses the wrong port")
+                    saved[branch]["proof"] = proof
+                except (KeyError, OSError, ValueError) as error:
+                    reason = ("selected-restore-member-not-confirmed" if "restored" in value
+                              else "original-ingress-unconfirmed")
+                    return self._fault("freeze-member", reason, branch=branch, error=error)
             row = {"freeze": freeze, "members": saved, "installed": {}, "decision": None}
             try:
                 self._settled(row)
@@ -374,11 +456,16 @@ class WholeVmGuest:
                                           {"operation", "version", "restore", "token"})):
             raise ValueError("invalid frozen branch installation")
         work = request["restore"]
-        if (type(work) is not dict
-                or work.keys() != {"binding", "roster_sha256", "decision_sha256", "member", "credential_sha256"}
+        fields = {"binding", "roster_sha256", "decision_sha256", "member", "credential_sha256"}
+        if (type(work) is not dict or work.keys() not in (fields, fields | {"target_incarnation"})
                 or not all(_sha(work[key]) for key in ("roster_sha256", "decision_sha256"))):
             raise ValueError("invalid original branch restoration")
         branch, port = _member(work["member"])
+        selected = work["member"].get("restored")
+        if (("target_incarnation" in work) != (selected is not None)
+                or selected is not None
+                and _generation(work["target_incarnation"]) <= selected["execution"]["incarnation"]):
+            raise ValueError("selected branch installation requires its exact destination incarnation")
         token = request.get("token")
         digest = work["credential_sha256"]
         provided = "token" in request
@@ -403,7 +490,11 @@ class WholeVmGuest:
         if branch in row.get("cleanup", {}):
             return self._fault("install-intake", "original-member-revoked", branch=branch)
         original = row["installed"].get(branch)
-        plan, record = self._historical_row(row["members"][branch])
+        saved = row["members"][branch]
+        try:
+            plan, record, listeners = self._effect_member(saved)
+        except (KeyError, OSError, ValueError) as error:
+            return self._fault("install-intake", "original-member-unconfirmed", branch=branch, error=error)
         if original is not None and original["restore"] != work:
             return self._fault("install-intake", "original-member-changed", branch=branch)
         if original is None and action == _READ_INSTALL:
@@ -415,13 +506,16 @@ class WholeVmGuest:
             self.owner._write(self.path, row)
             try:
                 if token is None:
-                    self.historical.listeners.freeze(plan, record, row["members"][branch]["proof"], apply=False)
+                    listeners.freeze(plan, record, saved["proof"], apply=False)
                 else:
-                    record["binding"] = self.historical.listeners.replace(
-                        plan, record, token, row["members"][branch]["proof"])
-                    record["token"] = token
-                    record["installed_runtime"] = list(current)
-                    self.historical._store(self.historical._path(plan), record)
+                    binding = listeners.replace(plan, record, token, saved["proof"])
+                    updated = dict(record, binding=binding, token=token, installed_runtime=list(current))
+                    if "selected" in saved:
+                        self.historical.registry.rebind_whole_vm_sdk(plan, record["binding"]["envd"], binding)
+                        self._save_selected(saved, updated, saved["member"]["restored"])
+                    else:
+                        self.historical._store(self.historical._path(plan), updated)
+                    record = updated
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
                 reply = self._fault("install-effect", "original-member-unconfirmed", branch=branch, error=error)
                 original["fault"] = reply["fault"]
@@ -431,20 +525,21 @@ class WholeVmGuest:
             if work["credential_sha256"] is None:
                 if action == _INSTALL and original["proof"] is None:
                     if record["phase"] == "ready":
-                        self.historical.listeners.freeze(plan, record, row["members"][branch]["proof"], apply=False)
-                    self.historical.retire_frozen(plan)
-                    plan, record = self._historical_row(row["members"][branch])
-                proof = self._discard_proof(plan, record, port)
+                        listeners.freeze(plan, record, saved["proof"], apply=False)
+                    if not self._retire_member(saved, plan, record, listeners):
+                        return self._fault("install-effect", "original-member-unconfirmed", branch=branch)
+                    plan, record, listeners = self._effect_member(saved)
+                proof = self._discard_proof(plan, record, port, listeners)
             else:
                 if (record.get("installed_runtime") != list(current)
                         or record["phase"] != "ready"
                         or hashlib.sha256(record["token"].encode()).hexdigest() != work["credential_sha256"]
-                        or not self.historical.listeners.ready(plan, record["prepared"], port,
+                        or not listeners.ready(plan, record["prepared"], port,
                                                                record["token"], record["binding"])):
                     if "fault" in original:
                         return {"version": VERSION, "status": "unknown", "fault": original["fault"]}
                     return self._fault("install-observe", "original-listener-unconfirmed", branch=branch)
-                proof = self.historical.listeners.evidence(plan, record)
+                proof = listeners.evidence(plan, record)
         except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
             return self._fault("install-observe", "original-effect-unconfirmed", branch=branch, error=error)
         if proof is None or (original["proof"] is not None and original["proof"] != proof):
@@ -452,6 +547,9 @@ class WholeVmGuest:
         if original["proof"] is None:
             if action == _READ_INSTALL:
                 return self._fault("install-observe", "original-proof-not-recorded", branch=branch)
+            if token is not None and "selected" in saved:
+                successor = _successor(work, proof, work["target_incarnation"])
+                self._save_selected(saved, record, successor)
             original["proof"] = proof
             original.pop("fault", None)
             self.owner._write(self.path, row)
@@ -487,21 +585,22 @@ class WholeVmGuest:
         if action == _READ_CLEAN and (pending is None or pending["proof"] is None):
             return self._fault("cleanup-observe", "original-cleanup-not-recorded", branch=branch)
         try:
-            plan, record = self._historical_row(row["members"][branch])
+            saved = row["members"][branch]
+            plan, record, listeners = self._effect_member(saved)
             if record.get("installed_runtime") != list(current):
                 return self._fault("cleanup-intake", "original-target-changed", branch=branch)
             if pending is None:
                 if (record["phase"] == "ready"
-                        and self.historical.listeners.evidence(plan, record) != original["proof"]):
+                        and listeners.evidence(plan, record) != original["proof"]):
                     return self._fault("cleanup-intake", "original-member-changed", branch=branch)
                 pending = {"request": work, "proof": None}
                 cleanup[branch] = pending
                 self.owner._write(self.path, row)
             if action == _CLEAN and pending["proof"] is None:
-                if self.historical.retire_frozen(plan).get("status") != "discarded":
+                if not self._retire_member(saved, plan, record, listeners):
                     return self._fault("cleanup-effect", "original-member-unconfirmed", branch=branch)
-                plan, record = self._historical_row(row["members"][branch])
-            proof = self._discard_proof(plan, record, port)
+                plan, record, listeners = self._effect_member(saved)
+            proof = self._discard_proof(plan, record, port, listeners)
             if proof is None or pending["proof"] not in (None, proof):
                 return self._fault("cleanup-observe", "original-proof-unconfirmed", branch=branch)
             if pending["proof"] is None:
@@ -511,9 +610,9 @@ class WholeVmGuest:
             return self._fault("cleanup-effect", "original-effect-unconfirmed", branch=branch, error=error)
         return {"version": VERSION, "status": "cleaned", "cleanup": work, "proof": proof}
 
-    def _discard_proof(self, plan, record, port):
+    def _discard_proof(self, plan, record, port, listeners):
         if (record["phase"] != "released" or "token" in record
-                or not self.historical.listeners.discarded(plan)):
+                or not listeners.discarded(plan)):
             return None
         if any(_process(value).current() for value in record["binding"]["members"]):
             return None

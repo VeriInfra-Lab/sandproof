@@ -5,7 +5,10 @@ use sandproof_controller_service::{
     application::branching::{BranchResumeMemberReceipt, BranchSnapshotMember},
     capture::{BranchCleanupItem, BranchInstallEvidence, BranchInstallPlan, RestoreWorkRequest},
 };
-use sandproof_protocol::{ResourceId, lifecycle::ContentDigest};
+use sandproof_protocol::{
+    ResourceId,
+    lifecycle::{ContentDigest, IncarnationId},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -51,6 +54,8 @@ struct MemberIdentity {
     decision_sha256: String,
     member: BranchSnapshotMember,
     credential_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_incarnation: Option<IncarnationId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,6 +185,7 @@ impl ListenerBinding {
             decision,
             retained: Vec::new(),
             discard: Vec::new(),
+            restored_routes: Vec::new(),
         };
         let mut processes = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
@@ -194,6 +200,11 @@ impl ListenerBinding {
                 roster_sha256: hex(&plan.permit().frozen_members),
                 decision_sha256: hex(&decision),
                 member: target.member.clone(),
+                target_incarnation: target
+                    .member
+                    .restored
+                    .as_ref()
+                    .map(|_| plan.permit().selection.target_incarnation),
                 credential_sha256: target.token.map(|token| {
                     hex(&ContentDigest::from_sha256(
                         Sha256::digest(token.as_bytes()).into(),
@@ -259,6 +270,18 @@ impl ListenerBinding {
                         return Err(
                             "retained branch proof reuses another execution identity".into()
                         );
+                    }
+                    if let Some(source) = &target.member.restored {
+                        let mut route = source.clone();
+                        route.execution.incarnation = plan.permit().selection.target_incarnation;
+                        route.listener = ContentDigest::from_sha256(
+                            Sha256::new()
+                                .chain_update(b"whole-machine-selected-listener-v1\0")
+                                .chain_update(serde_json::to_vec(&reply)?)
+                                .finalize()
+                                .into(),
+                        );
+                        result.restored_routes.push(route);
                     }
                     result.retained.push(digest);
                 }

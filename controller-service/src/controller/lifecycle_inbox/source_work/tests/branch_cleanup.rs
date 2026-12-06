@@ -239,6 +239,7 @@ fn stage_before_activation_receipt(
             ContentDigest::from_sha256([8; 32]),
         ],
         discard: vec![],
+        restored_routes: vec![],
     };
     let revoked = original.selection.retained[0].clone();
     let cleanup = BranchResumeCleanup {
@@ -360,6 +361,7 @@ fn parent_observation_after_normal_close_keeps_original_installation_for_branch_
             ContentDigest::from_sha256([8; 32]),
         ],
         discard: vec![],
+        restored_routes: vec![],
     };
     finish_activation(&mut journal, sandbox, &action, installed.clone());
     assert!(
@@ -650,6 +652,9 @@ fn selected_branch_resume_and_close(append_close: bool) {
     let install = journal
         .lifecycle_restore_work(&permit.resume, &context)
         .unwrap();
+    let mut successor = members[0].restored.clone().unwrap();
+    successor.execution.incarnation = permit.selection.target_incarnation;
+    successor.listener = ContentDigest::from_sha256([11; 32]);
     let evidence = BranchInstallEvidence {
         decision: install.branch_install().unwrap().decision_digest().unwrap(),
         retained: vec![
@@ -657,6 +662,7 @@ fn selected_branch_resume_and_close(append_close: bool) {
             ContentDigest::from_sha256([10; 32]),
         ],
         discard: vec![],
+        restored_routes: vec![successor],
     };
     let parent = access(&permit.resume, permit.selection.target_incarnation);
     assert!(route(&journal, &parent, &context, &members[0]).is_err());

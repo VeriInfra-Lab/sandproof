@@ -29,6 +29,20 @@ impl BranchSnapshotMember {
             .map_or(self.target.port, |route| route.port)
     }
 
+    /// Match a live selected listener after the same member moved to the target VM.
+    #[must_use]
+    pub fn matches_successor(&self, route: &RestoreRouteIdentity, target: IncarnationId) -> bool {
+        self.restored.as_ref().is_some_and(|original| {
+            let mut expected = original.execution.clone();
+            expected.incarnation = target;
+            route.operation == original.operation
+                && route.execution == expected
+                && route.port == original.port
+                && route.listener != original.listener
+                && route.listener.as_bytes() != &[0; 32]
+        })
+    }
+
     fn valid_restored(&self, unload: &OperationKey) -> bool {
         self.restored.as_ref().is_none_or(|route| {
             route.matches_branch_source(&route.execution, &self.selector.operation)
@@ -195,6 +209,8 @@ pub struct BranchResumeReceipt {
     pub observation: ResumeObservation,
     pub retained_receipts: Vec<BranchResumeMemberReceipt>,
     pub discard_receipts: Vec<BranchResumeMemberReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_routes: Vec<RestoreRouteIdentity>,
 }
 
 /// Receipt from the exact native candidate and frozen member under the permit.

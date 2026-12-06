@@ -406,6 +406,28 @@ impl ControllerJournal {
         Ok(RestoreSdkAssignment { port, credential })
     }
 
+    /// Resolve a whole-VM installation through the exact committed batch row.
+    pub(crate) fn checkpoint_migrated_sdk_assignment(
+        &self,
+        root: &Path,
+        route: &RestoreRouteIdentity,
+        branch: &crate::application::HostBranchRoute,
+    ) -> Result<Option<RestoreSdkAssignment>, JournalError> {
+        let Some(migrated) = branch.migrated() else {
+            return Ok(None);
+        };
+        let connection = &self.journal.connection;
+        bound_root(connection, root)?;
+        if migrated != route || !valid(branch.token()) || branch.port().get() != route.port.get() {
+            return Err(JournalError::Conflict);
+        }
+        self.committed_world.check_identity(connection)?;
+        Ok(Some(RestoreSdkAssignment {
+            port: branch.port(),
+            credential: branch.token().to_owned(),
+        }))
+    }
+
     /// Select the confirmed replacement listener on this original lifecycle carrier.
     /// A closed source with no exact replacement is still unobservable.
     pub(crate) fn checkpoint_original_lifecycle_listener(

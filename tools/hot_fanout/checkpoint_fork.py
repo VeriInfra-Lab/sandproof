@@ -608,6 +608,8 @@ class HistoricalForkGuest:
     def _discard(self, request, plan):
         path = self._path(plan)
         row = self.owner._row(path, plan)
+        if row is not None and "whole_vm_selected" in row and row["phase"] != "released":
+            return {"version": VERSION, "plan": plan.wire(), "status": "unknown"}
         if row is not None and row.get("installed_runtime") == list(self.owner.runtime):
             return self.retire_frozen(plan)
         self.owner._check_plan(plan)
@@ -742,7 +744,7 @@ class HistoricalForkGuest:
         selected = [row for row in rows if row["original"]["batch_id"] == batch_id]
         return sorted(selected, key=lambda row: row["original"]["ordinal"])
 
-    def branch_control(self, message):
+    def branch_control(self, message, *, selected=None):
         """Use the original SDK route's Observe and Release on this guest."""
         with self.owner.requests:
             if message.get("operation") not in ("observe", "release"):
@@ -759,8 +761,12 @@ class HistoricalForkGuest:
                 if len(matches) != 1:
                     raise ValueError("historical release changes the original branch")
                 plan = Plan.parse(matches[0]["plan"])
-                self._discard({"operation": "checkpoint_discard", "version": VERSION,
-                               "plan": plan.wire()}, plan)
+                if "whole_vm_selected" in matches[0]:
+                    if selected is None or selected(matches[0], release=True) is None:
+                        return {"status": "pending", "batch_id": batch_id}
+                else:
+                    self._discard({"operation": "checkpoint_discard", "version": VERSION,
+                                   "plan": plan.wire()}, plan)
                 rows = self._batch(batch_id)
             elif message.keys() != {"operation", "batch_id"}:
                 raise ValueError("invalid historical branch observation")
@@ -769,6 +775,10 @@ class HistoricalForkGuest:
                 plan = Plan.parse(row["plan"])
                 if row["phase"] == "released":
                     released.append(plan.candidate_id)
+                elif "whole_vm_selected" in row:
+                    port = None if selected is None else selected(row, release=False)
+                    if port is not None:
+                        active.append({"branch_id": plan.candidate_id, "port": port})
                 elif row["phase"] == "ready" and self._observe_ready(plan, row, {})["status"] == "routed":
                     active.append({"branch_id": plan.candidate_id, "port": row["original"]["port"]})
             if len(active) + len(released) != rows[0]["original"]["count"]:

@@ -4,6 +4,7 @@ import base64
 import copy
 import errno
 import hashlib
+from copy import deepcopy
 import os
 import socket
 import stat
@@ -28,7 +29,7 @@ from tools.hot_fanout.checkpoint_restore import RestoreGuest
 from tools.hot_fanout.checkpoint_restore_resources import digest
 from tools.hot_fanout.checkpoint_restore_detail import RestoreDetail, wrap
 from tools.hot_fanout.service import _dispatch
-from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest, _member
+from tools.hot_fanout.whole_vm import WholeVmGuest, _installed_digest, _member, _successor
 from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
@@ -374,8 +375,8 @@ class HistoricalForkTests(unittest.TestCase):
         self.assertFalse(guest.path.exists())
         self.listeners.freeze.assert_not_called()
 
-    def test_frozen_member_rechecks_selected_restore_and_original_retirement(self):
-        guest, freeze, _ = self.frozen_pair()
+    def test_selected_restore_refreezes_reopened_roster_and_closes_only_selected(self):
+        guest, freeze, binding = self.frozen_pair()
         member, _ = freeze["freeze"]["members"]
         branch = member["selector"]["branch"]
         source = Plan.parse(guest._historical_rows()[branch]["plan"])
@@ -386,7 +387,7 @@ class HistoricalForkTests(unittest.TestCase):
                     "phase": "source_exited", "registered_retired": True,
                     "prepared": {"process": {"pid": 23}, "keeper": {"pid": 24}}}
         active = {name: restored[name] for name in ("plan", "source", "process", "scope", "prepared")}
-        active.update(phase="ready", binding={"envd": {"pid": 25}}, port=31002)
+        active.update(phase="ready", binding={"envd": {"pid": 25}, "members": []}, port=31002, token="0" * 64)
         listener = digest({name: active[name]
                            for name in ("plan", "source", "process", "scope", "prepared", "binding", "port")})
         member["restored"] = {"operation": dict(member["selector"]["operation"], sequence=5),
@@ -403,25 +404,110 @@ class HistoricalForkTests(unittest.TestCase):
         selected_listeners = Mock()
         restore.product = (None, SimpleNamespace(_path=lambda _: path, listeners=selected_listeners), None)
         self.fork.owner = restore
-        prior = {"phase": "retired", "retirement": plan.wire()}
+        prior = {"phase": "retired", "plan": source.wire(), "retirement": plan.wire()}
         current = {"phase": "available", "plan": plan.wire(), "port": active["port"],
                    "worker": active["prepared"]["process"], "keeper": active["prepared"]["keeper"],
                    "sdk": active["binding"]["envd"]}
         rows = {source.target: prior, plan.target: current}
-        self.fork.registry = SimpleNamespace(_selected=rows.get)
+        def rebound(_plan, previous, new):
+            self.assertEqual(current["sdk"], previous)
+            current["sdk"] = new["envd"]
+
+        self.fork.registry = SimpleNamespace(
+            _selected=rows.get, rebind_whole_vm_sdk=Mock(side_effect=rebound),
+            close_whole_vm_source=Mock(),
+        )
 
         prior["phase"] = "retiring"
         self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-member-not-confirmed")
         selected_listeners.evidence.assert_not_called()
         prior["phase"] = "retired"
-        self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-installation-unavailable")
-        selected_listeners.evidence.assert_called_once_with(
-            plan, dict(active, original={"port": active["port"]}), drained=True)
         member["restored"]["listener"] = [1] * 32
         self.assertEqual(guest.dispatch(freeze)["fault"]["code"], "selected-restore-member-not-confirmed")
-        self.assertEqual(selected_listeners.evidence.call_count, 1)
+        selected_listeners.evidence.assert_not_called()
         self.listeners.freeze.assert_not_called()
         self.assertFalse(guest.path.exists())
+        member["restored"]["listener"] = listener
+
+        proof = dict(kind="retained", keeper_pid=11, keeper_start_ticks=12, worker_pid=13,
+                     worker_start_ticks=14, pid_namespace=15, cgroup_device=16, cgroup_inode=17,
+                     mount_id=18, listener_port=31002, listener_pid=25, listener_start_ticks=21,
+                     listener_pid_namespace=15, listener_cgroup_inode=17)
+        selected_listeners.evidence.side_effect = lambda _, row, **kwargs: dict(
+            proof, listener_pid=row["binding"]["envd"]["pid"])
+        selected_listeners.replace.side_effect = [
+            {"envd": {"pid": pid}, "members": []} for pid in (75, 85)]
+        selected_listeners.ready.return_value = True
+        selected_listeners.clean.return_value = True
+        selected_listeners.discarded.return_value = True
+        self.listeners.replace.return_value = {"envd": {"pid": 77}, "members": []}
+        self.effects.discard = Mock(return_value=True)
+
+        def bind(guest, freeze, binding):
+            self.assertEqual(guest.dispatch(freeze)["status"], "frozen")
+            self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_bind_runtime",
+                                             "binding": binding})["status"], "bound")
+
+        def install(guest, freeze, binding, incarnation, token):
+            members = freeze["freeze"]["members"]
+            works = [{"binding": binding, "roster_sha256": freeze["freeze"]["roster_sha256"],
+                      "decision_sha256": "f" * 64, "member": value,
+                      "credential_sha256": hashlib.sha256(token.encode()).hexdigest()}
+                     for value in members]
+            works[0]["target_incarnation"] = incarnation
+            replies = []
+            for work in works:
+                accept = {"version": 1, "operation": "checkpoint_restore_whole_vm_branch",
+                          "restore": work, "token": token}
+                reply = guest.dispatch(accept)
+                self.assertEqual(reply["status"], "installed", reply)
+                replies.append(reply)
+            reopened = WholeVmGuest(self.fork, guest.fanout)
+            for work, reply in zip(works, replies, strict=True):
+                self.assertEqual(reopened.dispatch({
+                    "version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
+                    "restore": work}), reply)
+            self.assertFalse(reopened.blocks_fanout())
+            return reopened, works, replies
+
+        bind(guest, freeze, binding)
+        guest, works, replies = install(guest, freeze, binding, 2, "9" * 64)
+        self.assertEqual(selected_listeners.replace.call_args.args[1]["token"], "0" * 64)
+        successor = _successor(works[0], replies[0]["proof"], 2)
+        self.assertNotEqual(successor["listener"], listener)
+        self.assertEqual(guest._historical_rows()[branch]["whole_vm_selected"]["route"], successor)
+
+        again = deepcopy(freeze)
+        again["freeze"].update(source_runtime_id="vm-d", source_generation=10, roster_sha256="1" * 64,
+                               capture={"original": "next-capture"})
+        for value in again["freeze"]["members"]:
+            value["selector"]["batch"]["incarnation"] = 2
+        again["freeze"]["members"][0]["restored"] = successor
+        following = dict(binding, operation_id="restore-next", previous=binding["runtime"],
+                         runtime={"runtime_id": "vm-e", "generation": 11})
+        bind(guest, again, following)
+        guest, works, replies = install(guest, again, following, 3, "8" * 64)
+        self.assertEqual(selected_listeners.replace.call_args.args[1]["token"], "9" * 64)
+        self.assertEqual(selected_listeners.replace.call_count, 2)
+
+        cleanup = {"binding": following, "roster_sha256": "1" * 64, "original_decision_sha256": "f" * 64,
+                   "member": works[0]["member"], "installed_outcome_sha256": _installed_digest(
+                       works[0], replies[0]["proof"])}
+        close = {"version": 1, "operation": "checkpoint_reconfirm_restored_whole_vm_branch",
+                 "cleanup": cleanup}
+        read = dict(close, operation="checkpoint_observe_reconfirmed_whole_vm_branch")
+        with patch("tools.hot_fanout.whole_vm._port_rows", return_value=[]):
+            self.assertEqual(guest.dispatch(read)["status"], "unknown")
+            closed = guest.dispatch(close)
+            self.assertEqual(closed["status"], "cleaned", closed)
+            self.assertEqual(guest.dispatch(read), closed)
+            self.assertEqual(guest.dispatch(close), closed)
+        self.effects.discard.assert_called_once_with(plan)
+        self.fork.registry.close_whole_vm_source.assert_called_once_with(plan, {"pid": 85})
+        self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
+                                         "restore": works[0]})["status"], "unknown")
+        self.assertEqual(guest.dispatch({"version": 1, "operation": "checkpoint_observe_restored_whole_vm_branch",
+                                         "restore": works[1]}), replies[1])
 
     def test_frozen_roster_installs_one_retained_and_one_revoked_with_read_only_replay(self):
         self.effects.discard = Mock(return_value=True)
