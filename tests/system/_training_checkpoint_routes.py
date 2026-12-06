@@ -28,10 +28,18 @@ def sdk_renewal_advances(previous, successor, last_sdk_key=None):
     return previous['window'] != 2 or sequence > previous['sequence']
 
 
-def original_running(client, *, after_sdk_connect=False, last_sdk_key=None):
+def original_running(client, *, after_sdk_connect=False, last_sdk_key=None, retry_unavailable=False):
     """Refresh the same lifecycle session without allocating an explicit key."""
     previous = client.current_acceptance
-    view = client.query()
+    while True:
+        try:
+            view = client.query()
+        except PublicStatusMismatch as error:
+            if not retry_unavailable or (error.actual, error.expected) != (503, 200):
+                raise
+            time.sleep(min(.1, client.remaining()))
+        else:
+            break
     require(view['session'] == previous['session'] == client.session and view['phase'] == 'running'
             and view['unload_outcome'] is None, 'original checkpoint source is no longer Running')
     observed = dict(session=view['session'], key=view['operation'], accepted_version=view['current_version'])
@@ -82,7 +90,7 @@ class CheckpointRoutes:
         require(value == {'operation': self.key(request)}, 'acceptance changed the original key')
         return value
 
-    def submit_without_reply(self, request):
+    def submit_without_reply(self, request, *, before_close=None):
         """Send the original request once and abandon its HTTP response."""
         address = urlsplit(self.lifecycle.base_url)
         require(address.scheme == 'http' and address.hostname == '127.0.0.1' and address.port,
@@ -92,6 +100,8 @@ class CheckpointRoutes:
             connection.request('POST', self.path(request), body=json.dumps(request).encode(),
                                headers={'X-API-Key': self.lifecycle.owner_key,
                                         'Content-Type': 'application/json', 'Connection': 'close'})
+            if before_close is not None:
+                return before_close()
         finally:
             connection.close()
 
@@ -99,7 +109,7 @@ class CheckpointRoutes:
         key = self.key(request)
         return f"{PREFIX}/operations/{key['window']}/{key['sequence']}"
 
-    def wait(self, request, *, awaiting_acceptance=False, first_reconciling=None):
+    def wait(self, request, *, awaiting_acceptance=False, first_reconciling=None, until_accepted=False):
         key = self.key(request)
         while True:
             try:
@@ -117,6 +127,8 @@ class CheckpointRoutes:
                 if state in ('ready', 'failed'):
                     return value
                 require(state in ('pending', 'reconciling', 'cleaning_up'), 'unknown operation state')
+                if until_accepted:
+                    return value
                 if state == 'reconciling' and first_reconciling is not None:
                     first_reconciling(value)
                     first_reconciling = None

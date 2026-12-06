@@ -511,7 +511,7 @@ class WorkspaceStartupTests(unittest.TestCase):
             scope = Path(directory)
             (scope / "cgroup.procs").write_text(str(process.pid) + "\n")
             source = Source(process, process, scope, Path("/"), (), scope, "/")
-            entry = SimpleNamespace(source=source, sdk=process, port=1234, gate=scope, health=scope / "health")
+            entry = Registration(source, process, scope, 1234, scope / "health", ())
             registry = WorkspaceRegistry.__new__(WorkspaceRegistry)
             registry._entry = Mock(return_value=entry)
             registry.held = Mock(return_value=False)
@@ -529,6 +529,54 @@ class WorkspaceStartupTests(unittest.TestCase):
                 with patch("tools.hot_fanout.whole_root.same_mount_namespace", side_effect=same_namespace):
                     self.assertFalse(registry.prove_cleanup_continuity(plan, source))
                 registry._application_health.assert_called_once_with(entry.health, source)
+
+    def test_sdk_fence_publishes_full_bytes_and_rechecks_original_before_freeze(self):
+        from tools.hot_fanout import workspace_registry as workspace
+
+        plan = Plan.parse(SAMPLES[1]["request"]["plan"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = WorkspaceRegistry.__new__(WorkspaceRegistry)
+            registry.state = root
+            entry = SimpleNamespace(gate=root, source=SimpleNamespace(workspace="/work"),
+                                    identities=(None, (1, 2)))
+            replacement = SimpleNamespace(**vars(entry))
+            replacement.gate = root / "foreign"
+            registry._entry = Mock(return_value=entry)
+            registry._sdk_quiescent = Mock(return_value=True)
+            registry._frozen = Mock(return_value=False)
+            path = registry._fence_path(entry)
+
+            with patch.object(workspace, "_write_control") as write:
+                with patch.object(workspace.os, "fsync", side_effect=OSError("before publication")):
+                    with self.assertRaisesRegex(OSError, "before publication"):
+                        registry.fence(plan, plan.target)
+                self.assertFalse(path.exists())
+                write.assert_not_called()
+
+                # Abandon the staging name as if the owner died mid-write.
+                path.with_suffix(".fence-new").write_text('{"partial":')
+                with patch.object(workspace, "sync_directory", side_effect=OSError("after publication")):
+                    with self.assertRaisesRegex(OSError, "after publication"):
+                        registry.fence(plan, plan.target)
+                self.assertEqual(registry._read_fence(plan, entry), plan.wire())
+                write.assert_not_called()
+
+                registry._entry.side_effect = [entry, replacement]
+                with self.assertRaisesRegex(ValueError, "another plan"):
+                    registry.fence(plan, plan.target)
+                registry._entry.side_effect = None
+                registry._sdk_quiescent.return_value = False
+                with self.assertRaisesRegex(OSError, "drain"):
+                    registry.fence(plan, plan.target)
+                write.assert_not_called()
+
+                registry._sdk_quiescent.return_value = True
+                registry._frozen.side_effect = [False, True, True, True, True, True]
+                registry.fence(plan, plan.target)
+                registry.fence(plan, plan.target)
+                write.assert_called_once_with(root / "cgroup.freeze", b"1")
+                self.assertEqual(registry._read_fence(plan, entry), plan.wire())
 
     def test_failed_capture_holds_the_original_fence(self):
         registry = WorkspaceRegistry.__new__(WorkspaceRegistry)

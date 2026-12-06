@@ -1496,6 +1496,21 @@ impl Runtime {
         request: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, RuntimeError> {
+        self.exchange_hot_fanout_control_with_send(id, expected, request, timeout, || {})
+    }
+
+    /// Observe successful frame writes before reading a reply under the same deadline.
+    ///
+    /// # Errors
+    /// Uses the original validation, connection and bounded exchange.
+    pub fn exchange_hot_fanout_control_with_send(
+        &self,
+        id: &str,
+        expected: &RuntimeProcessIdentity,
+        request: &[u8],
+        timeout: Duration,
+        on_sent: impl FnOnce(),
+    ) -> Result<Vec<u8>, RuntimeError> {
         crate::hot_fanout_wire::request_length(request)?;
         let deadline =
             Instant::now()
@@ -1505,7 +1520,7 @@ impl Runtime {
                 ))?;
         let (original, socket, mut stream) =
             self.connect_hot_fanout_before(id, expected, deadline)?;
-        let reply = crate::hot_fanout_wire::exchange(&mut stream, request, deadline)?;
+        let reply = crate::hot_fanout_wire::exchange(&mut stream, request, deadline, on_sent)?;
         self.verify_original_source(&original, false)?;
         socket.require_current()?;
         Ok(reply)

@@ -286,22 +286,82 @@ fn exists(path: &Path) -> Result<bool, JournalError> {
     }
 }
 
-fn open_exact(path: &Path, seal: &Seal) -> Result<Vec<File>, JournalError> {
+pub(super) enum MaterialOpenError {
+    Unavailable(JournalError),
+    Changed(ContentDigest),
+}
+
+impl From<JournalError> for MaterialOpenError {
+    fn from(error: JournalError) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl From<io::Error> for MaterialOpenError {
+    fn from(error: io::Error) -> Self {
+        JournalError::from(error).into()
+    }
+}
+
+impl From<MaterialOpenError> for JournalError {
+    fn from(error: MaterialOpenError) -> Self {
+        match error {
+            MaterialOpenError::Unavailable(error) => error,
+            MaterialOpenError::Changed(_) => Self::InvalidHostEvidence,
+        }
+    }
+}
+
+fn open_exact(
+    path: &Path,
+    seal: &Seal,
+    classify_change: bool,
+) -> Result<Vec<File>, MaterialOpenError> {
     if Inode::read_private_directory(path)? != seal.directory {
-        return Err(JournalError::InvalidHostEvidence);
+        return Err(JournalError::InvalidHostEvidence.into());
     }
     if entry_count(path, seal.files.len())? != seal.files.len() {
-        return Err(JournalError::InvalidHostEvidence);
+        return Err(JournalError::InvalidHostEvidence.into());
     }
     let mut files = Vec::with_capacity(seal.files.len());
     for (index, expected) in seal.files.iter().enumerate() {
         let entry = path.join(index.to_string());
-        if &FileIdentity::read(&entry.symlink_metadata()?)? != expected {
-            return Err(JournalError::InvalidHostEvidence);
+        let observed = FileIdentity::read(&entry.symlink_metadata()?)?;
+        if !classify_change && &observed != expected {
+            return Err(JournalError::InvalidHostEvidence.into());
         }
         let file = File::open(entry)?;
-        if &FileIdentity::read(&file.metadata()?)? != expected {
-            return Err(JournalError::InvalidHostEvidence);
+        let opened = FileIdentity::read(&file.metadata()?)?;
+        if opened != observed {
+            return Err(JournalError::InvalidHostEvidence.into());
+        }
+        if &opened != expected {
+            // The published directory is still the sealed directory and the
+            // opened private file agrees with its directory entry. A mere
+            // permission, link, device or ctime discrepancy is inconclusive.
+            if opened.device != expected.device
+                || (opened.inode, opened.len, opened.mtime, opened.mtime_ns)
+                    == (
+                        expected.inode,
+                        expected.len,
+                        expected.mtime,
+                        expected.mtime_ns,
+                    )
+                || Inode::read_private_directory(path)? != seal.directory
+            {
+                return Err(JournalError::InvalidHostEvidence.into());
+            }
+            let witness = serde_json::to_vec(&(
+                "sealed-checkpoint-artifact-changed-v1",
+                seal.directory,
+                index,
+                expected,
+                opened,
+            ))
+            .map_err(JournalError::from)?;
+            return Err(MaterialOpenError::Changed(ContentDigest::from_sha256(
+                Sha256::digest(witness).into(),
+            )));
         }
         files.push(file);
     }
@@ -313,10 +373,19 @@ pub(super) fn open_published(
     digest: ContentDigest,
     seal: &Seal,
 ) -> Result<Vec<File>, JournalError> {
+    open_published_with(root, digest, seal, false).map_err(JournalError::from)
+}
+
+pub(super) fn open_published_with(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+    classify_change: bool,
+) -> Result<Vec<File>, MaterialOpenError> {
     if exists(&directory(root, digest, "stage-"))? {
-        return Err(JournalError::InvalidHostEvidence);
+        return Err(JournalError::InvalidHostEvidence.into());
     }
-    open_exact(&directory(root, digest, "adopted-"), seal)
+    open_exact(&directory(root, digest, "adopted-"), seal, classify_change)
 }
 
 pub(super) fn publish(root: &Path, digest: ContentDigest, seal: &Seal) -> Result<(), JournalError> {
@@ -327,7 +396,7 @@ pub(super) fn publish(root: &Path, digest: ContentDigest, seal: &Seal) -> Result
     } else {
         // The private root is exclusively managed under the original journal's
         // host lease. Both names are in this root and on its filesystem.
-        open_exact(&staged, seal)?;
+        open_exact(&staged, seal, false)?;
         fs::rename(&staged, &published)?;
         open_published(root, digest, seal)?;
     }

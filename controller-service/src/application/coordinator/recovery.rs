@@ -5,9 +5,10 @@ use super::{
     ApplicationError, BTreeSet, Clock, ControllerApplication, ControllerHost, ControllerJournal,
     DataLease, Inner, JournalError, NeverCrash, RecoveryReport, WorkAction, WorkReceipt,
     WorkerTransportError, core, data_credentials, finish_accepted_kill,
-    finish_admitted_create_timed, finish_compensating_create, map_admission, map_journal,
-    map_journal_at, same_secret, token,
+    finish_admitted_create_timed, map_admission, map_journal, map_journal_at, same_secret, token,
 };
+
+use crate::workflow::finish_compensating_create_bound;
 
 fn remember(first: &mut Option<FaultRecord>, fault: FaultRecord) {
     first.get_or_insert(fault);
@@ -60,13 +61,14 @@ fn matches_current_reclaim(
 }
 
 fn reclaim_uncertain_actions<H: WorkRecovery>(
-    journal: &ControllerJournal,
+    journal: &mut ControllerJournal,
     host: &H,
     world: &core::World,
     blocked: &mut BTreeSet<core::SandboxId>,
     selected: Option<core::SandboxId>,
     first_fault: &mut Option<FaultRecord>,
-) -> Result<(), ApplicationError> {
+) -> Result<usize, ApplicationError> {
+    let mut recovered = 0;
     // This is a compensating observation, never a replay of PrepareVm. Check
     // the exact current operation and sealed plan before touching the host.
     for action in journal.uncertain_actions().map_err(map_journal)? {
@@ -110,7 +112,32 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
                 host.reclaim_incomplete_terminal_fence(&action)
             }
             core::Command::StopVm { .. } => host.reclaim_incomplete_stop(&action),
-            core::Command::AbortPrepare { .. } => host.reclaim_incomplete_abort_prepare(&action),
+            core::Command::AbortPrepare { .. } => {
+                if let Some(permit) = journal
+                    .unlaunched_abort_permit(&action)
+                    .map_err(map_journal)?
+                {
+                    if let Some(receipt) = host.observe_unlaunched_abort(&action, &permit) {
+                        match journal.reconcile_observed(&action, &receipt) {
+                            Ok(accepted) => recovered += usize::from(accepted),
+                            Err(error) if error.is_local_recovery_failure() => {
+                                remember_journal(
+                                    first_fault,
+                                    FaultStage::RecoverReceipt,
+                                    &error,
+                                    FaultContext::action(&action),
+                                );
+                                blocked.insert(sandbox);
+                            }
+                            Err(error) => return Err(map_journal(error)),
+                        }
+                        continue;
+                    }
+                    Err(ApplicationError::OutcomeUnknown)
+                } else {
+                    host.reclaim_incomplete_abort_prepare(&action)
+                }
+            }
             core::Command::CleanupVm { .. } => host.reclaim_incomplete_cleanup(&action),
             _ => Ok(()),
         };
@@ -128,7 +155,7 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
             blocked.insert(sandbox);
         }
     }
-    Ok(())
+    Ok(recovered)
 }
 
 fn effect_needs_recovery(world: &core::World, effect: &core::EffectId) -> bool {
@@ -711,7 +738,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
         &mut first_fault,
     )?;
     blocked.extend(launch_blocked);
-    reclaim_uncertain_actions(
+    let unlaunched_recovered = reclaim_uncertain_actions(
         journal,
         host.as_ref(),
         &initial,
@@ -736,7 +763,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
     }
     let pending = journal.world().map_err(map_journal)?;
     let mut report = RecoveryReport {
-        receipts_recovered,
+        receipts_recovered: receipts_recovered + unlaunched_recovered,
         first_fault,
         ..RecoveryReport::default()
     };
@@ -848,9 +875,20 @@ fn resume_workflow<H: ControllerHost>(
                 core::OperationStatus::Compensating(_) | core::OperationStatus::Failed(_)
             ) =>
         {
-            finish_compensating_create(journal, sandbox, operation.id, &mut |action| {
-                host.execute(action)
-            })
+            finish_compensating_create_bound(
+                journal,
+                sandbox,
+                operation.id,
+                &mut |journal, action| {
+                    if let Some(permit) = journal.unlaunched_abort_permit(action)? {
+                        return host
+                            .observe_unlaunched_abort(action, &permit)
+                            .ok_or(JournalError::UnresolvedAction);
+                    }
+                    host.execute(action)
+                        .map_err(|_| JournalError::UnresolvedAction)
+                },
+            )
             .map(|_| ())
         }
         (core::Phase::Revoking | core::Phase::Destroyed, core::OperationKind::Kill) => {

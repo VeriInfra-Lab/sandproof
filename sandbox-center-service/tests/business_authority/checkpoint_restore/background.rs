@@ -41,6 +41,21 @@ use std::{
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
 
+fn terminal_reader_digest(dispatch: &RestoreDispatch) -> ContentDigest {
+    let Action::Restore { checkpoint, .. } = &dispatch.request.action else {
+        panic!("expected Restore");
+    };
+    sandproof_controller_service::CheckpointMaterialReaderReleased {
+        operation: dispatch.operation.clone(),
+        node: dispatch.carrier.node.clone(),
+        checkpoint: checkpoint.as_str().try_into().unwrap(),
+        manifest: dispatch.manifest,
+        adoption: dispatch.adoption,
+    }
+    .digest()
+    .unwrap()
+}
+
 struct FixedClock;
 impl Clock for FixedClock {
     fn now_ms(&self) -> Result<i64, PortError> {
@@ -62,6 +77,10 @@ enum TerminalReader {
     #[default]
     Unfenced,
     Fenced,
+    Dispatched {
+        prepared: Option<ContentDigest>,
+        reader: Option<ContentDigest>,
+    },
 }
 
 #[derive(Default)]
@@ -80,6 +99,30 @@ struct HostState {
     ended_before_prepare: Option<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
     terminal_reader: TerminalReader,
     data_calls: Vec<RestoreRouteIdentity>,
+}
+
+impl HostState {
+    fn dispatched_terminal_receipt(
+        &self,
+        dispatch: RestoreDispatch,
+        terminal: Box<sandproof_protocol::lifecycle::TerminalLifecycleObservation>,
+        expected_prepared: Option<ContentDigest>,
+    ) -> Option<RestorePreparationReceipt> {
+        let TerminalReader::Dispatched { prepared, reader } = self.terminal_reader else {
+            panic!("unexpected dispatched reader request");
+        };
+        assert_eq!(prepared, expected_prepared);
+        assert_eq!(self.ended_before_prepare.as_ref(), Some(terminal.as_ref()));
+        reader.map(|reader| RestorePreparationReceipt {
+            dispatch,
+            status: RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                terminal,
+                prepared,
+                reader,
+                evidence: evidence(),
+            },
+        })
+    }
 }
 
 struct Receiver {
@@ -246,7 +289,7 @@ impl LifecycleReceiver for Receiver {
             }
             (_, RestorePreparationAction::ObserveEndedBeforePrepare) => {
                 assert_eq!(state.original.as_ref(), Some(&call.dispatch));
-                if state.terminal_reader == TerminalReader::Fenced
+                if state.terminal_reader != TerminalReader::Unfenced
                     && state.ended_before_prepare.is_some()
                 {
                     return Ok(None);
@@ -270,19 +313,12 @@ impl LifecycleReceiver for Receiver {
             (Some(original), RestorePreparationAction::FinishFencedAfterTerminal { terminal })
                 if original == &call.dispatch =>
             {
-                let Action::Restore { checkpoint, .. } = &call.dispatch.request.action else {
-                    panic!()
-                };
-                let reader = sandproof_controller_service::CheckpointMaterialReaderReleased {
-                    operation: call.dispatch.operation.clone(),
-                    node: call.dispatch.carrier.node.clone(),
-                    checkpoint: checkpoint.as_str().try_into().unwrap(),
-                    manifest: call.dispatch.manifest,
-                    adoption: call.dispatch.adoption,
-                };
+                if matches!(state.terminal_reader, TerminalReader::Dispatched { .. }) {
+                    return Ok(None);
+                }
                 let witness = state.ended_before_prepare.as_ref().unwrap();
                 let reader = if witness == terminal.as_ref() {
-                    reader.digest().unwrap()
+                    terminal_reader_digest(&call.dispatch)
                 } else {
                     evidence()
                 };
@@ -297,6 +333,15 @@ impl LifecycleReceiver for Receiver {
                         evidence: evidence(),
                     },
                 }))
+            }
+            (
+                Some(original),
+                RestorePreparationAction::FinishDispatchedAfterTerminal {
+                    terminal,
+                    expected_prepared,
+                },
+            ) if original == &call.dispatch => {
+                Ok(state.dispatched_terminal_receipt(call.dispatch, terminal, expected_prepared))
             }
             (None, RestorePreparationAction::Observe) => Ok(None),
             _ => panic!("unexpected physical resend or changed original restore"),
@@ -942,6 +987,7 @@ async fn assert_claimed_terminal_receipt(terminal_reader: TerminalReader) {
     let expected_calls = match terminal_reader {
         TerminalReader::Unfenced => 3,
         TerminalReader::Fenced => 5,
+        TerminalReader::Dispatched { .. } => unreachable!(),
     };
     assert_eq!(state.lock().unwrap().calls.len(), expected_calls);
     drop(original);
@@ -1023,4 +1069,146 @@ async fn assert_claimed_terminal_receipt(terminal_reader: TerminalReader) {
     );
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_dispatched_terminal_settles_exact_reader_through_registered_host() {
+    for prepared in [None, Some(evidence())] {
+        check_background_dispatched_terminal(prepared).await;
+    }
+}
+
+async fn check_background_dispatched_terminal(prepared: Option<ContentDigest>) {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let (mut authority, node, key) = queued_restore(&fixture, &proxy);
+    let center = authority
+        .snapshot()
+        .unwrap()
+        .center
+        .center_identity()
+        .clone();
+    let (dispatch, terminal) = end_dispatched_restore(&mut authority, &node, &key, prepared);
+    let read = || {
+        authority
+            .query_checkpoint_operation(&key.owner, key.window, key.sequence, NOW)
+            .unwrap()
+    };
+    let before = read();
+    let before_work = authority.checkpoint_work(&node, &key).unwrap();
+    assert!(before_work.material_reader_held);
+    let state = Arc::new(Mutex::new(HostState {
+        original: Some(dispatch.clone()),
+        ended_before_prepare: Some(terminal),
+        terminal_reader: TerminalReader::Dispatched {
+            prepared,
+            reader: None,
+        },
+        ..HostState::default()
+    }));
+    let (hosts, stop, server) = registered_fixture(node.clone(), center, Arc::clone(&state)).await;
+    let app = application(&authority, hosts);
+    let admission = RequestAdmission::default();
+    let mut cursor = 0;
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    state.lock().unwrap().terminal_reader = TerminalReader::Dispatched {
+        prepared,
+        reader: Some(ContentDigest::from_sha256([67; 32])),
+    };
+    assert_eq!(
+        app.checkpoint_background_round(&admission, &mut cursor)
+            .await,
+        Err(PortError::Conflict)
+    );
+    assert_eq!(read(), before);
+    assert!(
+        authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    state.lock().unwrap().terminal_reader = TerminalReader::Dispatched {
+        prepared,
+        reader: Some(terminal_reader_digest(&dispatch)),
+    };
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    let after = read();
+    assert_eq!(
+        after.outcome,
+        Outcome::Failed {
+            reason: Failure::TargetEnded
+        }
+    );
+    assert!(
+        !authority
+            .checkpoint_work(&node, &key)
+            .unwrap()
+            .material_reader_held
+    );
+    if prepared.is_some() {
+        assert_eq!(after, before);
+    }
+    let resolved = state.lock().unwrap().calls.len();
+    assert_eq!(resolved, if prepared.is_some() { 3 } else { 9 });
+    app.checkpoint_background_round(&admission, &mut cursor)
+        .await
+        .unwrap();
+    assert_eq!(state.lock().unwrap().calls.len(), resolved);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+fn end_dispatched_restore(
+    authority: &mut SharedBusinessAuthority,
+    node: &NodeIdentity,
+    key: &OperationKey,
+    prepared: Option<ContentDigest>,
+) -> (
+    RestoreDispatch,
+    sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+) {
+    use sandproof_protocol::lifecycle::PublicDestroyRequest;
+    let (dispatch, _) = authority.checkpoint_restore_dispatch(node, key).unwrap();
+    if prepared.is_some() {
+        let plan = authority.checkpoint_work(node, key).unwrap().plan;
+        authority
+            .reconcile_restore_selection(
+                node,
+                &CheckpointReceipt {
+                    disposition: super::prepared(&plan),
+                    plan,
+                },
+                NOW,
+            )
+            .unwrap();
+        authority
+            .checkpoint_restore_activation_dispatch(node, key, NOW)
+            .unwrap();
+    }
+    let destroy = authority
+        .accept_public_destroy(
+            &key.owner,
+            dispatch.carrier.session.clone(),
+            &PublicDestroyRequest {
+                window: key.window,
+                sequence: 3.try_into().unwrap(),
+                expected_version: dispatch.carrier.accepted_version,
+            },
+        )
+        .unwrap();
+    let terminal = cleaned_observation(&destroy);
+    authority
+        .accept_lifecycle_terminal_observation(&terminal, NOW)
+        .unwrap();
+    (dispatch, terminal)
 }

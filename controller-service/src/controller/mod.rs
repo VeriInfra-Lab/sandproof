@@ -44,6 +44,7 @@ mod private_build;
 mod registry;
 mod storage;
 mod transaction;
+mod unlaunched;
 
 pub use private_build::{BuildAnchor, BuildRetryConfig};
 
@@ -63,9 +64,8 @@ pub use checkpoint_material::{
     CheckpointMaterialKind, CheckpointMaterialParent, CheckpointMaterialSource,
     CheckpointMaterialTarget, CheckpointMaterialWork, CheckpointPreparation,
     CheckpointPreparationDomain, CheckpointPreparationStatus, CheckpointReadMaterial,
-    FencedRestorePlanInput, FencedRestoreTerminalReceipt, HostCheckpointAdoption,
-    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
-    HostCheckpointMaterialStatus,
+    FencedRestorePlanInput, HostCheckpointAdoption, HostCheckpointMaterialLimits,
+    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
 };
 #[cfg(unix)]
 pub(crate) use checkpoint_material::{PreparationBinding, RestoreBranchScope, RestoreFenceStatus};

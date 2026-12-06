@@ -26,13 +26,33 @@ fn protected_input() -> (
     TemplateBinding,
     WholeRootSaveMaterial,
 ) {
+    registered_input("base", "r1")
+}
+
+fn registered_input(
+    template: &str,
+    guest_revision: &str,
+) -> (
+    BusinessEnvelope<RegistryMetadata>,
+    TemplateBinding,
+    WholeRootSaveMaterial,
+) {
     let state = envelope_with_owners(&["8"]);
-    let mut descriptor = descriptor("base", None);
+    let mut descriptor = descriptor(template, None);
+    descriptor.revision = guest_revision.into();
     descriptor.kernel.sha256 =
         "389fe460c1fafe67ad8af33be30e96ef23c5e85cd6462049f28c85ddb833499e".into();
     descriptor.kernel.size_bytes = 45_435_440;
     let mut encoded = serde_json::to_value(state).unwrap();
     encoded["metadata"]["catalog"]["templates"][0] = serde_json::to_value(&descriptor).unwrap();
+    encoded["metadata"]["registrations"][0] = serde_json::to_value(TemplateRegistration {
+        revision: format!("{template}-{guest_revision}")
+            .as_str()
+            .try_into()
+            .unwrap(),
+        template_id: template.into(),
+    })
+    .unwrap();
     let material = WholeRootSaveMaterial {
         template: ContentDigest::from_sha256(descriptor.canonical_digest().unwrap()),
         base: digest(0x22),
@@ -82,9 +102,26 @@ fn running_standard(
     TargetPrecondition,
     WholeRootSaveMaterial,
 ) {
+    running_registered_standard(fixture, proxy, "base", "r1")
+}
+
+fn running_registered_standard(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    template: &str,
+    guest_revision: &str,
+) -> (
+    SharedBusinessAuthority,
+    usize,
+    TargetPrecondition,
+    WholeRootSaveMaterial,
+) {
     use sandproof_internal::cache::{CacheAvailability, CacheRequest};
-    let (mut state, descriptor, material) = protected_input();
-    let revision: ResourceId = "base-r1".try_into().unwrap();
+    let (mut state, descriptor, material) = registered_input(template, guest_revision);
+    let revision: ResourceId = format!("{template}-{guest_revision}")
+        .as_str()
+        .try_into()
+        .unwrap();
     state.metadata = state
         .metadata
         .with_standard_whole_root_checkpoints(limits(), revision.clone(), material)
@@ -324,4 +361,112 @@ async fn public_standard_whole_root_requires_original_versioned_host_adoption() 
         authority.query_checkpoint(&original.owner, &checkpoint.checkpoint, NOW),
         Ok(checkpoint)
     );
+}
+
+async fn submit_original(router: &axum::Router, request: &Request) -> Acceptance {
+    let response = send_public(
+        router,
+        "POST",
+        SUBMIT,
+        OWNER_KEY,
+        Some(&serde_json::to_value(request).unwrap()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    read_public(response).await
+}
+
+#[tokio::test]
+async fn registered_restore_revision_reaches_the_host_freeze_mode() {
+    use sandproof_host_service::checkpoint_material::restore::RestoreFreezeMode;
+    use sandproof_internal::checkpoint_restore::{
+        RestorePreparationAction, RestorePreparationCall,
+    };
+    use sandproof_protocol::checkpoint::restore::RestorePoll;
+
+    let diagnostic = "stable-memcg-session-freeze-evidence-v1";
+    let resumable = "stable-memcg-session-fenced-resume-v3";
+    for (template, guest_revision, expected_mode) in [
+        ("wholecheckpoint", diagnostic, RestoreFreezeMode::Diagnostic),
+        ("wholecheckpoint", resumable, RestoreFreezeMode::Resumable),
+        (
+            "wholecheckpoint",
+            "stable-memcg-session-active-sdk-v1",
+            RestoreFreezeMode::Legacy,
+        ),
+        ("othercheckpoint", diagnostic, RestoreFreezeMode::Legacy),
+        ("prewholecheckpoint", resumable, RestoreFreezeMode::Legacy),
+    ] {
+        let fixture = Engine::new();
+        let proxy = reply_loss::ReplyLoss::new(fixture.address);
+        let (authority, _, expected, material) =
+            running_registered_standard(&fixture, &proxy, template, guest_revision);
+        let (save, _, _) = save(&expected, 1, "unused");
+        let (_, application, _) = templates::application(&authority, false);
+        let application = Arc::new(application.with_clock(Arc::new(FixedClock)));
+        let router = router_with_admission(
+            Arc::new(CenterCheckpointPort::new(
+                Arc::clone(&application),
+                CheckpointSavePolicy {
+                    writer_revision: None,
+                    scope: WHOLE_ROOT_SCOPE.try_into().unwrap(),
+                    storage_bytes: 100.try_into().unwrap(),
+                    historical_fork: None,
+                    allow_restore: true,
+                    allow_conditional_close: false,
+                },
+            )),
+            public_credentials(),
+            Arc::new(RequestAdmission::default()),
+        )
+        .unwrap();
+        let original = submit_original(&router, &save).await.operation;
+        let host = Host {
+            material: Cell::new(Some(material)),
+            calls: Cell::new((0, 0)),
+            lose_publication_reply: Cell::new(None),
+        };
+        application.drive_checkpoint_save(&original, &host).unwrap();
+        let saved = authority
+            .query_checkpoint_operation(&original.owner, original.window, original.sequence, NOW)
+            .unwrap();
+        let Outcome::Ready {
+            completion: Completion::Saved { checkpoint },
+        } = saved.outcome
+        else {
+            panic!("the registered original checkpoint was not adopted");
+        };
+        let restore = Request {
+            sequence: 2.try_into().unwrap(),
+            action: Action::Restore {
+                expected,
+                checkpoint: checkpoint.checkpoint,
+            },
+            ..save
+        };
+        let accepted = submit_original(&router, &restore).await;
+        let (dispatch, poll) = authority
+            .checkpoint_restore_dispatch(&wire::node("host-a"), &accepted.operation)
+            .unwrap();
+        assert_eq!(poll, RestorePoll::Start);
+        let original = RestorePreparationCall {
+            dispatch,
+            action: RestorePreparationAction::Prepare,
+        };
+        let received: RestorePreparationCall =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        assert!(received.dispatch.valid());
+        assert_eq!(
+            received.dispatch.template_revision.as_str(),
+            format!("{template}-{guest_revision}")
+        );
+        assert_eq!(
+            RestoreFreezeMode::for_revision(&received.dispatch.template_revision),
+            expected_mode
+        );
+        assert_eq!(
+            RestoreFreezeMode::for_revision(&guest_revision.try_into().unwrap()),
+            RestoreFreezeMode::Legacy
+        );
+    }
 }

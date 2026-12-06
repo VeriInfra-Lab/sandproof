@@ -1,6 +1,7 @@
 //! Mandatory production ports share one original facade and trusted cache.
 mod checkpoint_preparation;
 mod checkpoint_restore;
+pub(super) use checkpoint_restore::start_restore_freeze_evidence;
 #[cfg(feature = "fork-acceptance-fault")]
 mod historical_fork_acceptance;
 
@@ -131,9 +132,7 @@ impl LifecycleReceiver for RegisteredHost {
         call: HistoricalPrepareCall,
         context: AuthenticatedCenterContext,
     ) -> Result<HistoricalPrepareReply, ReceiveError> {
-        use sandproof_controller_service::application::{
-            CheckpointPreparationStatus::Prepared, branching::historical::HistoricalPrepareResult,
-        };
+        use sandproof_controller_service::application::branching::historical::HistoricalPrepareResult;
 
         let claim = &call.material;
         let config = self
@@ -158,19 +157,17 @@ impl LifecycleReceiver for RegisteredHost {
             call.branches.action,
             sandproof_controller_service::application::branching::BranchControlAction::Release { .. }
         ) {
-            let (result, failure) = self
+            let result = self
                 .historical_preparation_state(&context, &call, &config.root, &binding)
                 .await?;
             if call.selected.is_empty() {
                 return Ok(HistoricalPrepareReply {
                     original: call,
-                    result: failure.unwrap_or(match result {
-                        Prepared(receipts) => HistoricalPrepareResult::Prepared { receipts },
-                        _ => HistoricalPrepareResult::Pending {},
-                    }),
+                    result,
                 });
             }
-            if !matches!(result, Prepared(ref receipts) if *receipts == call.selected) {
+            if !matches!(result, HistoricalPrepareResult::Prepared { ref receipts } if *receipts == call.selected)
+            {
                 return Err(ReceiveError::Conflict);
             }
         }

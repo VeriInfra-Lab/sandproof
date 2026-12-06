@@ -8,7 +8,7 @@ use crate::{
 };
 use sandproof_protocol::{
     internal::NodeIdentity,
-    lifecycle::{AuthenticatedCenterContext, LifecycleAccessIdentity},
+    lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity},
 };
 use std::{io::Read, num::NonZeroU64, path::Path};
 
@@ -870,6 +870,36 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     root,
                     dispatch,
                     terminal,
+                    context,
+                    project,
+                    &mut crate::NeverCrash,
+                )
+                .map_err(map_journal)
+        })
+    }
+    /// Settle only the issued Restore proved by the original native retirement.
+    ///
+    /// # Errors
+    /// Changed identities, ambiguous evidence and uncertain commits preserve the reader.
+    pub fn finish_dispatched_restore_after_terminal(
+        &self,
+        root: &Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        observation: (
+            &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+            Option<ContentDigest>,
+        ),
+        context: &AuthenticatedCenterContext,
+        project: impl FnOnce(
+            &crate::FencedRestorePlanInput,
+        ) -> Result<crate::application::CheckpointPreparation, JournalError>,
+    ) -> Result<Option<crate::DispatchedRestoreTerminalReceipt>, ApplicationError> {
+        self.with_checkpoint_journal(context, &dispatch.carrier.node, |journal| {
+            journal
+                .finish_dispatched_restore_after_terminal(
+                    root,
+                    dispatch,
+                    observation,
                     context,
                     project,
                     &mut crate::NeverCrash,

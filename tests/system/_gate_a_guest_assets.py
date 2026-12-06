@@ -7,7 +7,8 @@ import re
 
 from _hot_fanout_config import (
     WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION, WHOLE_ROOT_B_ONLY_V7_REVISION,
-    WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_NORMAL_FORK4_REVISION,
+    WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_GATE_C_REVISIONS, WHOLE_ROOT_GATE_C_V3_REVISION,
+    WHOLE_ROOT_FREEZE_EVIDENCE_REVISION, WHOLE_ROOT_NORMAL_FORK4_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION,
     WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION, WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_REVISIONS,
     WHOLE_ROOT_TEMPLATE_ID, descriptor_digest,
@@ -80,6 +81,11 @@ WHOLE_ROOT_CAPTURE_DIAG_V6_RECEIPT = '5c7d38c40ab6e13b22f24b7c6bdf3765a5043eb968
 WHOLE_ROOT_CAPTURE_DIAG_V6_TOOLS = 'c415cee17e45285feeaa00abdda24e927010f0c3b1f7e968ed2bc9b9b0ff7d7b'
 
 SEALED = {
+    WHOLE_ROOT_FREEZE_EVIDENCE_REVISION: (
+        None, '748716b9184cd4ccef7a4a2180aacedfd8bcc3e3104ad1c2978d47650a9b4652',
+        '6b574b01733fcb70da671b4bb87841ed9ccba72a72cdb029a473dca5645dac4e',
+        'Gate B original Restore freeze evidence',
+    ),
     WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION: (
         Path('/var/lib/sandproof-retention/ning/payloads/e6dd00faa2644190bf2392f878a12040/product'),
         'fb964017890bde2d85d04f3713fca6524f35abd4bdd1d07132259ac8018a9a70',
@@ -91,6 +97,12 @@ SEALED = {
         'ee2f272720f11f483dd877e6731bcf2b1dd8f412f112398ecf6d6554b0771b1b',
         'e2639be34caebb34dbe0ff6d7daeb73120c9a4bd43b03838f3c3538b4df5559b',
         'Gate C whole root v2',
+    ),
+    WHOLE_ROOT_GATE_C_V3_REVISION: (
+        Path('/var/lib/sandproof-retention/ning/payloads/c3118771cf274e0ab413006272c6aabe/product'),
+        '70be4f3682deb6a664bd42ff9021a5ee7d2a7d42d9fe47f31df3d9cbb33e90f1',
+        'c85be2446cfe2c1cddf07a166302e9ce2c65f281d9da20581437e39c10dc8a15',
+        'Gate C whole root v3',
     ),
     WHOLE_ROOT_NORMAL_FORK4_REVISION: (None, '9b4cc75541ba38b78b6de5078ce8827e7155b911e3ce718e481e4c1f222fa47e',
                                       'ae67f4822beae20dddb851a87459d9b87e78bec7411072164b0894084b6fca8e',
@@ -129,10 +141,10 @@ def verify_sealed(receipt, manifest, projected_root, sealed_source):
     source, receipt_digest, tools_digest, label = SEALED[revision]
     if source is None:
         if sealed_source is None:
-            raise ValueError('ordinary four-branch donor needs its protected source path')
+            raise ValueError(f'{label} donor needs its protected source path')
         source = Path(sealed_source)
         if not source.is_absolute() or source.resolve(strict=True) != source or source.name != 'product':
-            raise ValueError('invalid protected ordinary four-branch source path')
+            raise ValueError(f'invalid protected {label} source path')
     elif sealed_source is not None and Path(sealed_source) != source:
         raise ValueError('sealed donor source path changed')
     root = source
@@ -166,15 +178,15 @@ def verify_assets(receipt, manifest, *, projected_root=None, gate_b=False, gate_
                 if gate_b or gate_c else receipt.get('isolated_gate_a') is True)
     if gate_c:
         if (gate_b or receipt.get('isolated_whole_vm') is not True
-                or binding['revision'] != WHOLE_ROOT_GATE_C_REVISION
+                or binding['revision'] not in WHOLE_ROOT_GATE_C_REVISIONS
                 or binding['revision'] not in SEALED):
             raise ValueError('unregistered exact whole-root Gate C donor')
-    elif binding['revision'] == WHOLE_ROOT_GATE_C_REVISION:
+    elif binding['revision'] in WHOLE_ROOT_GATE_C_REVISIONS:
         raise ValueError('Gate C media cannot substitute for Gate A/B assets')
     revisions = (MEMCG_REVISION, PREPARE_OBSERVE_REVISION, RESTORE_DETAIL_REVISION,
                  MEMCG_SDK_REVISION, WORK_MODE_REVISION, *WHOLE_ROOT_REVISIONS) if gate_b else ('gate-a-v1', RECYCLE_REVISION)
     if gate_c:
-        revisions = (WHOLE_ROOT_GATE_C_REVISION,)
+        revisions = WHOLE_ROOT_GATE_C_REVISIONS
     whole_root = binding['revision'] in WHOLE_ROOT_REVISIONS
     if (receipt.get('workspace_profile_installed') is not True or not isolated
             or binding['template_id'] != (WHOLE_ROOT_TEMPLATE_ID if whole_root else 'workcheckpoint')

@@ -2,14 +2,16 @@ mod restore_detail;
 
 use super::RegisteredHost;
 use sandproof_controller_service::application::branching::historical::{
-    HistoricalPrepareResult, historical_guest_reply_digest,
+    HistoricalPrepareCall, HistoricalPrepareResult, historical_guest_reply_digest,
 };
 use sandproof_controller_service::{
     CheckpointMaterialBinding, CheckpointMaterialWork, CheckpointReadMaterial, JournalError,
     application::{
         ApplicationError, CheckpointPreparation, CheckpointPreparationAction,
         CheckpointPreparationDomain, CheckpointPreparationIo, CheckpointPreparationStatus,
+        HostBranchParent,
     },
+    capture::SourceProcessIdentity,
 };
 use sandproof_host_service::checkpoint_material::{
     CheckpointPreparationJob, import_guest_request, verify_guest_import, write_guest_import,
@@ -122,12 +124,11 @@ impl RegisteredHost {
     pub(super) async fn historical_preparation_state(
         &self,
         context: &AuthenticatedCenterContext,
-        call: &sandproof_controller_service::application::branching::historical::HistoricalPrepareCall,
+        call: &HistoricalPrepareCall,
         root: &std::path::Path,
         binding: &sandproof_host_service::HistoricalPrepareBinding,
-    ) -> Result<(CheckpointPreparationStatus, Option<HistoricalPrepareResult>), ReceiveError> {
+    ) -> Result<HistoricalPrepareResult, ReceiveError> {
         use sandproof_controller_service::application::branching::BranchControlAction;
-        use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
         let config = self
             .checkpoint_preparation
             .as_ref()
@@ -136,24 +137,7 @@ impl RegisteredHost {
         let guest_plans = binding
             .guest_plans(call)
             .map_err(|_| ReceiveError::Conflict)?;
-        let candidate_plans = guest_plans
-            .iter()
-            .map(|plan| {
-                let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
-                Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
-            })
-            .collect::<Result<_, ReceiveError>>()?;
-        let original = CheckpointPreparation {
-            domain: CheckpointPreparationDomain::Fork,
-            restore_branch: None,
-            source_route: None,
-            reader: historical_fork_reader_work(&call.material)
-                .map_err(|_| ReceiveError::Conflict)?,
-            original_prepare: call.original_prepare,
-            runtime_id: binding.runtime.clone(),
-            runtime_generation: binding.runtime_generation,
-            candidate_plans,
-        };
+        let original = historical_preparation_plan(call, binding, &guest_plans)?;
         let action = match (&call.branches.action, call.selected.is_empty()) {
             (BranchControlAction::Start {}, true) => CheckpointPreparationAction::Prepare,
             (BranchControlAction::Observe {}, true) => CheckpointPreparationAction::Observe,
@@ -179,12 +163,17 @@ impl RegisteredHost {
             .map(|parent| parent.join("fork-restore-raw"));
         let failure = Arc::new(Mutex::new(None));
         let recorded_failure = Arc::clone(&failure);
-        let status = self
-            .checkpoint_preparation(
-                context.clone(),
-                root.to_owned(),
-                original,
-                action,
+        let runtime = original.runtime_id.clone();
+        let job = self
+            .checkpoint_preparation_job(context.clone(), root.to_owned(), original, action)
+            .map_err(|_| ReceiveError::Conflict)?;
+        let observed = self
+            .facade
+            .lifecycle()
+            .drive_historical_checkpoint_preparation(
+                job,
+                call.clone(),
+                checkpoint_candidate_connector(runtime),
                 move |driver, _, permission| {
                     run_historical_candidates(
                         driver,
@@ -205,11 +194,25 @@ impl RegisteredHost {
                 ApplicationError::QuotaExceeded => ReceiveError::Capacity,
                 _ => ReceiveError::Unavailable,
             })?;
+        let status = match observed {
+            ControlFlow::Continue(status) => status,
+            ControlFlow::Break(receipt) => {
+                if !receipt.matches(call) {
+                    return Err(ReceiveError::Conflict);
+                }
+                return Ok(HistoricalPrepareResult::MaterialCorrupt { receipt });
+            }
+        };
         let failure = failure
             .lock()
             .map_err(|_| ReceiveError::Unavailable)?
             .take();
-        Ok((status, failure))
+        Ok(failure.unwrap_or(match status {
+            CheckpointPreparationStatus::Prepared(receipts) => {
+                HistoricalPrepareResult::Prepared { receipts }
+            }
+            _ => HistoricalPrepareResult::Pending {},
+        }))
     }
 
     // Restore and fork orchestration can call the same host authority after
@@ -230,35 +233,78 @@ impl RegisteredHost {
         > + Send
         + 'static,
     ) -> Result<CheckpointPreparationStatus, ApplicationError> {
+        let runtime = plan.runtime_id.clone();
+        let job = self.checkpoint_preparation_job(context, root, plan, action)?;
+        self.facade
+            .lifecycle()
+            .drive_checkpoint_preparation(job, checkpoint_candidate_connector(runtime), guest)
+            .await
+    }
+
+    fn checkpoint_preparation_job(
+        &self,
+        context: AuthenticatedCenterContext,
+        root: PathBuf,
+        plan: CheckpointPreparation,
+        action: CheckpointPreparationAction,
+    ) -> Result<CheckpointPreparationJob, ApplicationError> {
         if plan.reader.node != self.node {
             return Err(ApplicationError::Conflict);
         }
-        let runtime = plan.runtime_id.clone();
         let readers = self
             .checkpoint_preparation
             .as_ref()
             .map(|config| config.readers.clone())
             .unwrap_or_default();
-        self.facade
-            .lifecycle()
-            .drive_checkpoint_preparation(
-                CheckpointPreparationJob {
-                    context,
-                    root,
-                    original: plan,
-                    action,
-                    reader_profiles: readers,
-                },
-                move |host: &NodeHost, carrier, source| {
-                    let driver = host.checkpoint_candidate_control(carrier, source)?;
-                    if driver.runtime_id() != runtime.as_str() {
-                        return Err(ApplicationError::Conflict);
-                    }
-                    Ok(driver)
-                },
-                guest,
-            )
-            .await
+        Ok(CheckpointPreparationJob {
+            context,
+            root,
+            original: plan,
+            action,
+            reader_profiles: readers,
+        })
+    }
+}
+
+fn historical_preparation_plan(
+    call: &HistoricalPrepareCall,
+    binding: &sandproof_host_service::HistoricalPrepareBinding,
+    guest_plans: &[Value],
+) -> Result<CheckpointPreparation, ReceiveError> {
+    use sandproof_host_service::checkpoint_material::historical_fork_reader_work;
+
+    let candidate_plans = guest_plans
+        .iter()
+        .map(|plan| {
+            let bytes = serde_json::to_vec(plan).map_err(|_| ReceiveError::Conflict)?;
+            Ok(ContentDigest::from_sha256(Sha256::digest(bytes).into()))
+        })
+        .collect::<Result<_, ReceiveError>>()?;
+    Ok(CheckpointPreparation {
+        domain: CheckpointPreparationDomain::Fork,
+        restore_branch: None,
+        source_route: None,
+        reader: historical_fork_reader_work(&call.material).map_err(|_| ReceiveError::Conflict)?,
+        original_prepare: call.original_prepare,
+        runtime_id: binding.runtime.clone(),
+        runtime_generation: binding.runtime_generation,
+        candidate_plans,
+    })
+}
+
+fn checkpoint_candidate_connector(
+    runtime: sandproof_protocol::ResourceId,
+) -> impl Fn(
+    &NodeHost,
+    &HostBranchParent,
+    &SourceProcessIdentity,
+) -> Result<NativeBranchControl, ApplicationError> {
+    move |host, carrier, source| {
+        let driver = host.checkpoint_candidate_control(carrier, source)?;
+        if driver.runtime_id() != runtime.as_str() {
+            return Err(ApplicationError::Conflict);
+        }
+        Ok(driver)
     }
 }
 

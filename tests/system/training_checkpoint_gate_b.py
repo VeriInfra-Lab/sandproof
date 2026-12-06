@@ -121,14 +121,15 @@ def attach(profile, deadline):
     return client
 
 
-def submit(routes, client, action, output, label, *, detached=False, fault=None, status=202,
-           on_accepted=None, reply_loss_writer=None):
+def submit(routes, client, action, output, label, *, fault=None, status=202,
+           on_accepted=None, reply_loss_writer=None, abandoned_fork_store=None):
     client.sequence += 1
     request = routes.request(client.sequence, action)
     key = routes.key(request)
     write_once(output / (label + '-request.json'), dict(key=key, request=request))
+    detached = False
     if reply_loss_writer is not None:
-        require(fault is not None and not detached and status == 202
+        require(fault is not None and abandoned_fork_store is None and status == 202
                 and fault.scenario == CASES['selection-reply-loss'],
                 'old writer requires the original selection reply fault')
         intent = dict(key=key, source=action['expected']['execution'], process=reply_loss_writer)
@@ -137,9 +138,12 @@ def submit(routes, client, action, output, label, *, detached=False, fault=None,
     if fault:
         fault.arm(key)
     submission = dict(key=key, state='accepted', status=202)
-    if detached:
-        routes.submit_without_reply(request)
-        submission.update(state='reply-abandoned', status=None)
+    if abandoned_fork_store is not None:
+        from training_checkpoint_fork_reply_loss import abandon_fork_reply
+
+        require(fault is None and status == 202, 'isolated stock Fork required')
+        loss = abandon_fork_reply(routes, request, abandoned_fork_store)
+        submission.update(state='reply-abandoned', status=None, reply_loss=loss)
     elif status == 202:
         try:
             routes.submit(request)
@@ -605,7 +609,9 @@ def exercise(profile, case, deadline, output, report, fault_dir):
     def observe_partial(key):
         report['partial_unpublished'] = observe_hidden_batch(client, fault, cid, count, key)
 
-    request, view = submit(routes, client, action, output, 'effect', detached=case == 'fork-client-cancel',
+    abandoned_fork = case == 'fork-client-cancel'
+    request, view = submit(routes, client, action, output, 'effect',
+                           abandoned_fork_store=stores if abandoned_fork else None,
                            fault=fault, status=429 if denied else 202,
                            on_accepted=observe_partial if case == 'fork-partial-start' else None,
                            reply_loss_writer=writer)
@@ -650,6 +656,13 @@ def exercise(profile, case, deadline, output, report, fault_dir):
                 and content(workload.observe(source, 1), 21, 'twenty') == content(c, 20, 'twenty'),
                 'historical fork changed the live source')
         replay(routes, client, request, view)
+        if abandoned_fork:
+            from training_checkpoint_fork_reply_loss import verify_replay
+
+            verified = verify_replay(stores, output, key, request, view, cid,
+                                     report['material']['manifest_sha256'], count, report)
+            write_once(output/'effect-replay.json', verified)
+            report['fork_reply_loss'] = verified
         close_branches(client, workload, branches, output)
         report['branch_settlement'] = stores.finish_branches(key)
     else:
@@ -671,19 +684,27 @@ def exercise(profile, case, deadline, output, report, fault_dir):
     report.update(phase='complete', complete=True)
 
 
-def main(argv=None):
+def main(argv=None, *, fork_reply_loss_only=False):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--case', choices=SCENARIOS, required=True)
+    destinations = ('profile', 'output')
+    if fork_reply_loss_only:
+        parser.set_defaults(case='fork-client-cancel', fault_directory=None)
+    else:
+        parser.add_argument('--case', choices=SCENARIOS, required=True)
+        destinations += ('fault-directory',)
     parser.add_argument('--plan', action='store_true')
-    for name in ('profile', 'output', 'fault-directory'):
+    for name in destinations:
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--profile-sha256')
     parser.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args(argv)
     if args.plan:
-        print(json.dumps(dict(case=args.case, source='registered Create', source_state='12→Save→20',
-            redis=True, host_sqlite=True, sdk=SDK_COMMIT,
-            fault=CASES[args.case].fault if args.case in CASES else None), indent=2))
+        plan = dict(case=args.case, source='registered Create', source_state='12→Save→20',
+                    redis=True, host_sqlite=True, sdk=SDK_COMMIT,
+                    fault=CASES[args.case].fault if args.case in CASES else None)
+        if args.case == 'fork-client-cancel':
+            plan['reply_loss'] = 'confirm same-key admission while the original reply is unread, close, then query'
+        print(json.dumps(plan, indent=2))
         return 0
     if not (args.profile and args.profile_sha256 and args.output and 0 < args.timeout <= 3600):
         parser.error('approved protected deployment profile, output and finite timeout required')

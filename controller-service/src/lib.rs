@@ -15,7 +15,7 @@ pub mod capture;
 mod checkpoint_retirement;
 pub use checkpoint_retirement::{
     CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
-    CheckpointMaterialRetirement,
+    CheckpointMaterialRetirement, DispatchedRestoreTerminalReceipt, FencedRestoreTerminalReceipt,
 };
 pub mod lifecycle_renewal;
 pub use application::BuildWindow;
@@ -64,9 +64,9 @@ pub use controller::{
 pub use controller::{
     CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
     CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
-    CheckpointMaterialWork, CheckpointReadMaterial, FencedRestorePlanInput,
-    FencedRestoreTerminalReceipt, HostCheckpointAdoption, HostCheckpointMaterialLimits,
-    HostCheckpointMaterialPlan, HostCheckpointMaterialReservation, HostCheckpointMaterialStatus,
+    CheckpointMaterialWork, CheckpointReadMaterial, FencedRestorePlanInput, HostCheckpointAdoption,
+    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus,
 };
 #[cfg(feature = "durable")]
 pub use dispatch::DispatchResult;

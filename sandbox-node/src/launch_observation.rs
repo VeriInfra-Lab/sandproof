@@ -48,6 +48,7 @@ pub(super) fn credential_status(
     generation: core::Generation,
     options: &CreateOptions,
     original_digest: &[u8; 32],
+    verify_boot_pin: impl FnOnce(&GuestSecret) -> NodeResult<()>,
 ) -> NodeResult<LaunchCredentialStatus> {
     options.validate()?;
     let parent = path.parent().ok_or("credential has no parent")?;
@@ -124,7 +125,11 @@ pub(super) fn credential_status(
         }
     };
     File::open(parent)?.sync_all()?;
-    classify(&stored, generation, options, original_digest)
+    let status = classify(&stored, generation, options, original_digest)?;
+    if status == LaunchCredentialStatus::Intact {
+        verify_boot_pin(&stored)?;
+    }
+    Ok(status)
 }
 
 fn classify(
@@ -317,13 +322,13 @@ mod tests {
         let original = secret(&"a".repeat(64));
         let digest = Sha256::digest(original.token.as_bytes()).into();
         assert_eq!(
-            credential_status(&path, 1, &options, &digest).unwrap(),
+            credential_status(&path, 1, &options, &digest, |_| Ok(())).unwrap(),
             LaunchCredentialStatus::Unavailable(CredentialFault::Missing)
         );
         fs::write(&path, b"{").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            credential_status(&path, 1, &options, &digest).unwrap(),
+            credential_status(&path, 1, &options, &digest, |_| Ok(())).unwrap(),
             LaunchCredentialStatus::Unavailable(CredentialFault::Malformed)
         );
         File::options()
@@ -333,30 +338,37 @@ mod tests {
             .set_len(node_staging::MAX_PAYLOAD as u64 + 1)
             .unwrap();
         assert_eq!(
-            credential_status(&path, 1, &options, &digest).unwrap(),
+            credential_status(&path, 1, &options, &digest, |_| Ok(())).unwrap(),
             LaunchCredentialStatus::Unavailable(CredentialFault::Malformed)
         );
         fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
         assert_eq!(
-            credential_status(&path, 1, &options, &digest).unwrap(),
+            credential_status(&path, 1, &options, &digest, |_| Ok(())).unwrap(),
             LaunchCredentialStatus::Intact
         );
         let mut changed = original;
         changed.sha512 = "0".repeat(128);
         fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
         assert_eq!(
-            credential_status(&path, 1, &options, &digest).unwrap(),
+            credential_status(&path, 1, &options, &digest, |_| Ok(())).unwrap(),
             LaunchCredentialStatus::Unavailable(CredentialFault::TokenHashMismatch)
         );
         changed.env_vars.insert("CHANGED".into(), "1".into());
         fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(credential_status(&path, 1, &options, &digest).is_err());
+        assert!(credential_status(&path, 1, &options, &digest, |_| Ok(())).is_err());
         let link = directory.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(credential_status(&link, 1, &options, &digest).is_err());
+        assert!(credential_status(&link, 1, &options, &digest, |_| Ok(())).is_err());
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o770)).unwrap();
         assert!(
-            credential_status(&directory.path().join("missing"), 1, &options, &digest).is_err()
+            credential_status(
+                &directory.path().join("missing"),
+                1,
+                &options,
+                &digest,
+                |_| Ok(())
+            )
+            .is_err()
         );
     }
 }

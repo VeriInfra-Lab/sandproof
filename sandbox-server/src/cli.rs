@@ -16,6 +16,7 @@ pub(crate) enum Command {
     #[cfg(target_os = "linux")]
     RelayBranch(BranchRelayPort),
     ContractVersions,
+    RestoreFreezeEvidence,
     CaptureWorker(String),
 }
 
@@ -39,6 +40,7 @@ pub(crate) fn parse(
             Command::RelayBranch(port)
         }
         Some("contract-versions") => Command::ContractVersions,
+        Some("restore-freeze-evidence") => Command::RestoreFreezeEvidence,
         Some("retire-checkpoint-cache") => {
             if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
                 return Err("retirement requires an absolute protected configuration");
@@ -123,6 +125,10 @@ mod tests {
             parse(arguments(&["contract-versions"])).unwrap(),
             Command::ContractVersions
         );
+        assert_eq!(
+            parse(arguments(&["restore-freeze-evidence"])).unwrap(),
+            Command::RestoreFreezeEvidence
+        );
         #[cfg(target_os = "linux")]
         assert!(
             parse(arguments(&[
@@ -141,6 +147,7 @@ mod tests {
             &["serve", "--config", "relative"][..],
             &["relay", "extra"][..],
             &["contract-versions", "--config", "/private/config"][..],
+            &["restore-freeze-evidence", "1"][..],
             &["serve", "--config", "/private/config", "extra"][..],
         ] {
             assert!(parse(arguments(values)).is_err());

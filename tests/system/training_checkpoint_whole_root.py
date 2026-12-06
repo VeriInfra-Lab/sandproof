@@ -348,7 +348,7 @@ def verify_cold_branches(client, view, bundle, plan, workload, output, *, carrie
             and x['session']!=bundle['source']['execution']['session'] for x in branches),
             'exact ordered branches on a different session required')
     for branch in branches:
-        prove_new_carrier(carrier, bundle['source']['physical'], branch, slots=2)
+        prove_new_carrier(carrier, bundle, view, branch, slots=2)
     ids = [branch['target']['branch'] for branch in branches]
     require(len(set(ids))==count, 'duplicate public branch')
     sandboxes = tuple(connect(client, ident) for ident in ids)
@@ -535,7 +535,7 @@ def run_restore_slice(client, sdk, routes, store, bundle, plan, workload, c, exp
 
 
 
-def open_cold_slice(runtime, client, routes, store, bundle, output, deadline, *, count):
+def open_cold_slice(runtime, client, routes, store, bundle, output, deadline, *, count, reply_loss=False):
     """Open one original B without replacing its material, Save key or reader."""
     source = bundle['source']['physical']['source']
     save = bundle['save']['result']
@@ -547,8 +547,8 @@ def open_cold_slice(runtime, client, routes, store, bundle, output, deadline, *,
     verify_files(bundle, Path(bundle['adoption']['protected_path']), original=True)
     require(client.read_json('GET',PREFIX+'/checkpoints/'+path_id(cid),key=client.owner_key)==checkpoint,
             'original public B missing after parent exit')
-    request, view = submit(routes,client,dict(kind='fork',count=count,source=dict(kind='checkpoint',checkpoint=cid)),
-                           output,'cold-fork')
+    request, view = submit(routes, client, dict(kind='fork', count=count, source=dict(kind='checkpoint', checkpoint=cid)),
+                           output, 'cold-fork', abandoned_fork_store=store if reply_loss else None)
     require(view['outcome']['state']=='ready' and view['outcome']['completion']['kind']=='forked',
             'original cold Fork did not become Ready')
     operation = routes.key(request)
@@ -570,7 +570,14 @@ def open_cold_slice(runtime, client, routes, store, bundle, output, deadline, *,
     [session] = sessions
     carrier = runtime.record_running(session,deadline)
     for branch in branches:
-        prove_new_carrier(carrier,bundle['source']['physical'],branch,slots=2)
+        prove_new_carrier(carrier, bundle, view, branch, slots=2)
+    if reply_loss:
+        from training_checkpoint_fork_reply_loss import verify_replay
+
+        replay(routes, client, request, view)
+        witness = verify_replay(store, output, operation, request, view, cid, manifest, count,
+                                dict(redis=center, host=host), label='cold-fork')
+        write_once(output/'cold-fork-replay.json', witness)
     return view,branches,carrier,host
 
 
@@ -587,14 +594,16 @@ def settle_cold_slice(runtime, client, store, workload, output, deadline, view, 
     return settlement
 
 
-def run_cold_slice(runtime, client, routes, store, bundle, plan, workload, output, deadline, *, whole_root_scope):
+def run_cold_slice(runtime, client, routes, store, bundle, plan, workload, output, deadline, *, whole_root_scope,
+                   reply_loss=False):
     """Cold product path in a deployment already holding the original B."""
     output = private_path(output,directory=True)
     checkpoint = bundle['save']['result']['outcome']['completion']['checkpoint']
     require(whole_root_scope==WHOLE_ROOT_SCOPE
             and checkpoint['scope']==bundle['adoption']['plan']['scope']==whole_root_scope,
             'product-registered whole-root scope required before Fork')
-    view, _branches, carrier, host = open_cold_slice(runtime,client,routes,store,bundle,output,deadline,count=2)
+    view, _branches, carrier, host = open_cold_slice(runtime, client, routes, store, bundle, output, deadline,
+                                                    count=2, reply_loss=reply_loss)
     require(host['reader_runtime_sha256']==bytes(bundle['whole_root_material']['writer_runtime']).hex(),
             'Fork did not use the sealed whole-root self-reader')
     sandboxes = verify_cold_branches(client,view,bundle,plan,workload,output,

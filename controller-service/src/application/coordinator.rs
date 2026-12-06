@@ -32,7 +32,7 @@ use crate::templates::{TemplateBinding, TemplateCatalog, TemplateError};
 use crate::{
     AdmissionError, AdmissionLimits, ControllerJournal, CreateAdmission, CreateOptions,
     JournalError, NeverCrash, WorkerTransportError, finish_accepted_kill,
-    finish_admitted_create_timed, finish_compensating_create,
+    finish_admitted_create_timed,
 };
 use sandbox_controller_core as core;
 use sandproof_protocol::{WorkAction, WorkReceipt};
@@ -58,7 +58,10 @@ mod checkpoint_restore_control;
 mod checkpoint_sdk_data;
 pub use branching::{HostBranchControl, HostBranchPermit};
 #[cfg(unix)]
-pub use checkpoint_restore_control::{CheckpointRestoreControlEvidence, CheckpointRestoreIngress};
+pub use checkpoint_restore_control::{
+    CheckpointRestoreControlEvidence, CheckpointRestoreIngress, RestoreDrainCheck,
+    RestoreDrainObserver,
+};
 #[cfg(unix)]
 pub use checkpoint_sdk_data::RestoredDataPermit;
 mod data_access;

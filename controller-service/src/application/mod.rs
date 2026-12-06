@@ -21,9 +21,9 @@ pub use data::{DataAccessPort, DataAuthorization, DataKind, DataTarget};
 pub use data_drain::DataLease;
 #[cfg(feature = "host-artifacts")]
 pub use host::{
-    ControllerHost, DataRelay, HostBranchParentIdentity, HostCapacity, HostSlots,
-    LaunchConfiguration, LifecycleLaunchTarget, TemplateArtifacts, WorkEvidence, WorkExecution,
-    WorkRecovery,
+    AbortUnlaunchedPermit, ControllerHost, DataRelay, HostBranchParentIdentity, HostCapacity,
+    HostSlots, LaunchConfiguration, LifecycleLaunchTarget, TemplateArtifacts, WorkEvidence,
+    WorkExecution, WorkRecovery,
 };
 #[cfg(feature = "durable")]
 pub use relay_child::{RelayReaper, TrackedRelayChild};
@@ -60,7 +60,10 @@ pub use coordinator::{
     HostBranchPermit, MaintenanceReport, RecoveryReport,
 };
 #[cfg(all(feature = "durable", unix))]
-pub use coordinator::{CheckpointRestoreControlEvidence, CheckpointRestoreIngress};
+pub use coordinator::{
+    CheckpointRestoreControlEvidence, CheckpointRestoreIngress, RestoreDrainCheck,
+    RestoreDrainObserver,
+};
 pub use listing::{InstancePage, ListCursor, ListSelection, Order};
 pub use models::*;
 

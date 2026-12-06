@@ -1,5 +1,8 @@
 //! The registered production host's in-place restore calls.
 
+mod freeze_stage;
+pub(in crate::linux::host_entry) use freeze_stage::start as start_restore_freeze_evidence;
+
 use super::RegisteredHost;
 use sandproof_controller_service::{
     JournalError,
@@ -10,8 +13,8 @@ use sandproof_controller_service::{
     },
 };
 use sandproof_host_service::checkpoint_material::restore::{
-    RegisteredRestorePlan, RestoreGuestEffect, RestoreGuestObservation, RestoreGuestProcess,
-    RestoreGuestTransport,
+    RegisteredRestorePlan, RestoreFreezeMode, RestoreGuestEffect, RestoreGuestObservation,
+    RestoreGuestProcess, RestoreGuestTransport,
 };
 use sandproof_internal::{
     ReceiveError,
@@ -33,10 +36,6 @@ use sandproof_protocol::{
     lifecycle::{AuthenticatedCenterContext, ContentDigest},
 };
 use std::path::PathBuf;
-
-// Registration checks this revision and its protected descriptor against the
-// original accepted Create before this control path can run.
-const FREEZE_IF_UNSTARTED_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
 
 #[derive(Clone, Copy)]
 enum FreezeDispatch {
@@ -65,6 +64,15 @@ impl RegisteredHost {
         if let RestorePreparationAction::FinishFencedAfterTerminal { terminal } = &call.action {
             return self
                 .finish_restore_fenced_reader(&call, context, terminal)
+                .await;
+        }
+        if let RestorePreparationAction::FinishDispatchedAfterTerminal {
+            terminal,
+            expected_prepared,
+        } = &call.action
+        {
+            return self
+                .finish_dispatched_restore_reader(&call, context, terminal, *expected_prepared)
                 .await;
         }
         if call.action == RestorePreparationAction::ObserveEndedBeforePrepare {
@@ -104,16 +112,7 @@ impl RegisteredHost {
                 root,
                 call.dispatch.clone(),
                 terminal.clone(),
-                move |input| {
-                    let (plan, _) = project_restore_plan(
-                        &original_call,
-                        input.runtime_id.clone(),
-                        input.generation,
-                        input.scope.clone(),
-                        input.material_budget,
-                    )?;
-                    Ok(plan.preparation().clone())
-                },
+                move |input| project_terminal_restore(&original_call, input),
             )
             .await
             .map_err(restore_receive_error)?;
@@ -125,6 +124,41 @@ impl RegisteredHost {
                     terminal: Box::new(proof.terminal),
                     reader,
                     evidence: proof.evidence,
+                },
+            })
+        }).transpose()
+    }
+
+    async fn finish_dispatched_restore_reader(
+        &self,
+        call: &RestorePreparationCall,
+        context: AuthenticatedCenterContext,
+        terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
+        expected_prepared: Option<ContentDigest>,
+    ) -> Result<Option<RestorePreparationReceipt>, ReceiveError> {
+        let (root, _) = self.restore_registration(&call.dispatch)?;
+        let original_call = call.clone();
+        let settled = self
+            .facade
+            .lifecycle()
+            .finish_dispatched_restore_after_terminal(
+                context,
+                root,
+                call.dispatch.clone(),
+                (terminal.clone(), expected_prepared),
+                move |input| project_terminal_restore(&original_call, input),
+            )
+            .await
+            .map_err(restore_receive_error)?;
+        settled.map(|proof| {
+            let reader = proof.settlement.reader.digest().map_err(|_| ReceiveError::Unavailable)?;
+            Ok(RestorePreparationReceipt {
+                dispatch: call.dispatch.clone(),
+                status: sandproof_protocol::checkpoint::restore::RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                    terminal: Box::new(proof.settlement.terminal),
+                    prepared: proof.prepared,
+                    reader,
+                    evidence: proof.settlement.evidence,
                 },
             })
         }).transpose()
@@ -216,7 +250,7 @@ impl RegisteredHost {
         }
         let frozen = result.map_err(restore_receive_error)?;
         if matches!(freeze_dispatch, FreezeDispatch::Resume)
-            && original.template_revision().as_str() != FREEZE_IF_UNSTARTED_REVISION
+            && original.freeze_mode() == RestoreFreezeMode::Legacy
         {
             return Ok(None);
         }
@@ -621,6 +655,20 @@ impl RegisteredHost {
     }
 }
 
+fn project_terminal_restore(
+    call: &RestorePreparationCall,
+    input: &sandproof_controller_service::FencedRestorePlanInput,
+) -> Result<sandproof_controller_service::application::CheckpointPreparation, JournalError> {
+    let (plan, _) = project_restore_plan(
+        call,
+        input.runtime_id.clone(),
+        input.generation,
+        input.scope.clone(),
+        input.material_budget,
+    )?;
+    Ok(plan.preparation().clone())
+}
+
 fn project_restore_plan(
     call: &RestorePreparationCall,
     runtime: sandproof_protocol::ResourceId,
@@ -999,37 +1047,75 @@ impl RegisteredHost {
         if progress.next_action() != Some(RecoveryAction::DrainAndFreezeSource) {
             return Err(ApplicationError::Conflict);
         }
-        let ingress = match dispatch {
-            FreezeDispatch::Resume => CheckpointRestoreIngress::ResumePreparation,
-            FreezeDispatch::Initial | FreezeDispatch::Observe => CheckpointRestoreIngress::Drained,
-        };
-        self.restore_control(
-            context,
-            root,
-            original,
-            ingress,
-            move |plan, mut guest, _, _, _, _| {
-                let Some(source) = plan.guest().observe_source(&mut guest)? else {
-                    return Ok(None);
-                };
-                if plan.template_revision().as_str() == FREEZE_IF_UNSTARTED_REVISION
-                    && !matches!(dispatch, FreezeDispatch::Observe)
-                {
-                    return plan
-                        .guest()
-                        .freeze_source_if_unstarted(&progress, source, &mut guest);
-                }
-                plan.guest().drive_registered_effect(
-                    &progress,
-                    source,
-                    None,
-                    None,
-                    !matches!(dispatch, FreezeDispatch::Initial),
-                    &mut guest,
-                )
+        let trace = freeze_stage::Trace::for_plan(&original);
+        let drain = trace.clone().map(
+            |trace| -> Box<sandproof_controller_service::application::RestoreDrainObserver> {
+                Box::new(move |check, result| trace.drain(check, result))
             },
-        )
-        .await
+        );
+        let ingress = match dispatch {
+            FreezeDispatch::Resume => CheckpointRestoreIngress::ResumePreparation(drain),
+            FreezeDispatch::Initial | FreezeDispatch::Observe => {
+                CheckpointRestoreIngress::Drained(drain)
+            }
+        };
+        let outer_trace = trace.clone();
+        let outcome = self
+            .restore_control(
+                context,
+                root,
+                original,
+                ingress,
+                move |plan, mut guest, _, _, _, _| {
+                    let source = plan.guest().observe_source(&mut guest);
+                    if let Some(trace) = &trace {
+                        trace.boundary("source-probe", freeze_stage::observed_result(&source));
+                    }
+                    let Some(source) = source? else {
+                        return Ok(None);
+                    };
+                    if plan.freeze_mode() != RestoreFreezeMode::Legacy
+                        && !matches!(dispatch, FreezeDispatch::Observe)
+                    {
+                        let mut transport = freeze_stage::FreezeTransport {
+                            guest,
+                            trace: trace.as_ref(),
+                        };
+                        let outcome = plan.guest().freeze_source_if_unstarted(
+                            &progress,
+                            source,
+                            &mut transport,
+                        );
+                        if let Some(trace) = &trace {
+                            trace
+                                .boundary("freeze-return", freeze_stage::observed_result(&outcome));
+                            match &outcome {
+                                Ok(observation) => {
+                                    trace.record(&plan, guest, observation.is_some());
+                                }
+                                Err(_) => trace.boundary("guest-diagnostic", "skipped-after-error"),
+                            }
+                        }
+                        return outcome;
+                    }
+                    if let Some(trace) = &trace {
+                        trace.boundary("freeze-path", "observe-only");
+                    }
+                    plan.guest().drive_registered_effect(
+                        &progress,
+                        source,
+                        None,
+                        None,
+                        !matches!(dispatch, FreezeDispatch::Initial),
+                        &mut guest,
+                    )
+                },
+            )
+            .await;
+        if let Some(trace) = outer_trace {
+            trace.boundary("control-return", freeze_stage::control_result(&outcome));
+        }
+        outcome
     }
 
     async fn restore_control<T: Send + 'static>(

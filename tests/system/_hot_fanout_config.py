@@ -24,13 +24,16 @@ WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION = "stable-memcg-capture-diag-v6"
 WHOLE_ROOT_B_ONLY_V7_REVISION = "stable-memcg-b-only-v7"
 WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION = "stable-memcg-a-save-cleanup-r3"
 WHOLE_ROOT_NORMAL_FORK4_REVISION = "stable-memcg-b-only-v7-fork4-v1"
+WHOLE_ROOT_FREEZE_EVIDENCE_REVISION = "stable-memcg-session-freeze-evidence-v1"
 WHOLE_ROOT_FORK_FAULT_REVISION = "stable-memcg-b-only-v7-fork-fault-v1"
 WHOLE_ROOT_GATE_C_REVISION = "stable-memcg-gate-c-v2"
+WHOLE_ROOT_GATE_C_V3_REVISION = "stable-memcg-gate-c-v3"
+WHOLE_ROOT_GATE_C_REVISIONS = (WHOLE_ROOT_GATE_C_REVISION, WHOLE_ROOT_GATE_C_V3_REVISION)
 WHOLE_ROOT_DEFAULTS_REVISIONS = (WHOLE_ROOT_DEFAULTS_REVISION, WHOLE_ROOT_CAPTURE_DIAG_REVISION,
                                  WHOLE_ROOT_CAPTURE_DIAG_V5_REVISION, WHOLE_ROOT_CAPTURE_DIAG_V6_REVISION,
                                  WHOLE_ROOT_B_ONLY_V7_REVISION, WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION,
-                                 WHOLE_ROOT_NORMAL_FORK4_REVISION,
-                                 WHOLE_ROOT_GATE_C_REVISION)
+                                 WHOLE_ROOT_NORMAL_FORK4_REVISION, WHOLE_ROOT_FREEZE_EVIDENCE_REVISION,
+                                 *WHOLE_ROOT_GATE_C_REVISIONS)
 WHOLE_ROOT_REVISIONS = ("stable-memcg-v1", "stable-memcg-boot-v2", *WHOLE_ROOT_DEFAULTS_REVISIONS)
 WHOLE_ROOT_SDK_DEFAULTS = dict(env_vars={}, user="ubuntu", workdir="/home/ubuntu", argv=[])
 

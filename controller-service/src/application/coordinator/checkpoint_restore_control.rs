@@ -1,12 +1,12 @@
 //! Protected control exchange for restore effects outside material preparation.
 
 use super::{
-    ApplicationError, ControllerApplication, ControllerHost, Inner, core, data_credentials,
-    map_journal, token,
+    ApplicationError, ControllerApplication, ControllerHost, Inner, branching::BranchPins,
+    checkpoint_sdk_data::RestoredDataPins, core, data_credentials, map_journal, token,
 };
 use crate::{
     HostCheckpointMaterialPlan, JournalError,
-    application::{HostBranchParent, HostBranchRoute, branching::BranchRelayPort},
+    application::{DataLease, HostBranchParent, HostBranchRoute, branching::BranchRelayPort},
     capture::SourceProcessIdentity,
     controller::{
         CheckpointPreparation, CheckpointPreparationDomain, CheckpointPreparationStatus,
@@ -27,6 +27,16 @@ type Admission<B> = Box<
         + Send,
 >;
 
+/// Two independent drain checks for an original Restore operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreDrainCheck {
+    ResponsePins,
+    HostRoutes,
+}
+
+/// Optional observation of an original drain check and its unchanged result.
+pub type RestoreDrainObserver = dyn Fn(RestoreDrainCheck, Result<bool, ApplicationError>) + Send;
+
 /// Policy for access to the exact original carrier's private control channel.
 pub enum CheckpointRestoreIngress<B> {
     /// Source or admission observation before affecting ingress.
@@ -41,9 +51,9 @@ pub enum CheckpointRestoreIngress<B> {
         admit: Admission<B>,
     },
     /// Require the original durable fence, drain and never create a fence.
-    Drained,
+    Drained(Option<Box<RestoreDrainObserver>>),
     /// Continue only the still-unprepared, exactly fenced original work.
-    ResumePreparation,
+    ResumePreparation(Option<Box<RestoreDrainObserver>>),
     /// Recover only C after confirming the original preparation refusal and
     /// the matching center `KeepSource` decision.
     DiscardCandidate(ContentDigest),
@@ -216,6 +226,15 @@ impl RestoreBranchCredential {
     }
 }
 
+impl<B> CheckpointRestoreIngress<B> {
+    fn drain_observer(&self) -> Option<&RestoreDrainObserver> {
+        match self {
+            Self::Drained(observer) | Self::ResumePreparation(observer) => observer.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 struct RestoreControlPlan<'a> {
     root: &'a Path,
     destination: &'a LifecycleAccessIdentity,
@@ -264,12 +283,18 @@ fn exchange_restore_control<H: ControllerHost, B, T>(
             .map_err(map_journal)?;
     } else if !matches!(ingress, Some(CheckpointRestoreIngress::Read)) {
         let fence = bind_restore_exchange_fence(inner, plan, ingress, driver, &recheck)?;
-        if matches!(ingress, Some(CheckpointRestoreIngress::ResumePreparation)) {
+        if matches!(
+            ingress,
+            Some(CheckpointRestoreIngress::ResumePreparation(_))
+        ) {
             require_restore_resume(&inner.journal, plan, fence)?;
         }
         match fence {
             RestoreFenceStatus::Closed => {
-                require_restore_drain(inner, binding)?;
+                let observer = ingress
+                    .as_ref()
+                    .and_then(CheckpointRestoreIngress::drain_observer);
+                require_restore_drain(inner, binding, observer)?;
             }
             RestoreFenceStatus::SourceOpen if rollback.is_some() => {}
             _ => return Err(ApplicationError::OutcomeUnknown),
@@ -577,50 +602,73 @@ fn revoke_restore_routes<H: ControllerHost>(
     Ok(())
 }
 
+fn observe_restore_drain(
+    observer: Option<&RestoreDrainObserver>,
+    check: RestoreDrainCheck,
+    result: Result<bool, ApplicationError>,
+) -> Result<bool, ApplicationError> {
+    if let Some(observer) = observer {
+        observer(check, result);
+    }
+    result
+}
+
 pub(super) fn require_restore_drain<H: ControllerHost>(
     inner: &Inner<H>,
     binding: &PreparationBinding<'_>,
+    observer: Option<&RestoreDrainObserver>,
 ) -> Result<(), ApplicationError> {
     revoke_restore_routes(inner, binding)?;
     let carrier = binding.carrier;
     if let Some(branch) = binding.branch {
-        let undrained = if let Some(route) = &binding.original.source_route {
+        let pins = if let Some(route) = &binding.original.source_route {
             inner
-                .restored_data_pin(carrier, route)?
-                .is_some_and(|pin| !pin.drained())
+                .restored_data_pin(carrier, route)
+                .map(|pin| pin.is_none_or(RestoredDataPins::drained))
         } else {
-            inner
+            Ok(inner
                 .restore_branch_pin(carrier.sandbox(), &branch.selector)
-                .is_some_and(|pin| !pin.drained())
+                .is_none_or(BranchPins::drained))
         };
-        if undrained
-            || !inner.host.branch_data_gate_drained(
-                carrier.sandbox(),
-                carrier.vm(),
-                carrier.generation(),
-                BranchRelayPort::new(branch.port).ok_or(ApplicationError::Conflict)?,
+        if !observe_restore_drain(observer, RestoreDrainCheck::ResponsePins, pins)?
+            || !observe_restore_drain(
+                observer,
+                RestoreDrainCheck::HostRoutes,
+                BranchRelayPort::new(branch.port)
+                    .ok_or(ApplicationError::Conflict)
+                    .and_then(|port| {
+                        inner.host.branch_data_gate_drained(
+                            carrier.sandbox(),
+                            carrier.vm(),
+                            carrier.generation(),
+                            port,
+                        )
+                    }),
             )?
         {
             return Err(ApplicationError::Busy);
         }
         return Ok(());
     }
-    if inner
+    let pins = inner
         .original_data_drains
         .get(&carrier.sandbox().0)
-        .is_some_and(|drain| !drain.routes_dropped())
-    {
+        .is_none_or(DataLease::routes_dropped);
+    if !observe_restore_drain(observer, RestoreDrainCheck::ResponsePins, Ok(pins))? {
         return Err(ApplicationError::Busy);
     }
-    let slot = inner
-        .journal
-        .host_slot_context(carrier.sandbox())
-        .map_err(map_journal)?
-        .ok_or(ApplicationError::OutcomeUnknown)?;
-    if slot.binding.vm != carrier.vm() || slot.binding.generation != carrier.generation() {
-        return Err(ApplicationError::OutcomeUnknown);
-    }
-    if !inner.host.restore_original_data_drained(&slot)? {
+    let physical = (|| {
+        let slot = inner
+            .journal
+            .host_slot_context(carrier.sandbox())
+            .map_err(map_journal)?
+            .ok_or(ApplicationError::OutcomeUnknown)?;
+        if slot.binding.vm != carrier.vm() || slot.binding.generation != carrier.generation() {
+            return Err(ApplicationError::OutcomeUnknown);
+        }
+        inner.host.restore_original_data_drained(&slot)
+    })();
+    if !observe_restore_drain(observer, RestoreDrainCheck::HostRoutes, physical)? {
         return Err(ApplicationError::Busy);
     }
     Ok(())
@@ -632,5 +680,44 @@ fn revoke_original_routes<H: ControllerHost>(inner: &Inner<H>, sandbox: core::Sa
         for signal in signals {
             signal.send_replace(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplicationError, RestoreDrainCheck, observe_restore_drain};
+    use std::sync::mpsc;
+
+    #[test]
+    fn drain_observer_preserves_an_original_busy_clear_and_failed_result() {
+        let (observed, results) = mpsc::channel();
+        let observer = move |check, result| {
+            observed.send((check, result)).unwrap();
+        };
+        for (check, result) in [
+            (RestoreDrainCheck::ResponsePins, Ok(false)),
+            (RestoreDrainCheck::ResponsePins, Ok(true)),
+            (
+                RestoreDrainCheck::HostRoutes,
+                Err(ApplicationError::OutcomeUnknown),
+            ),
+        ] {
+            assert_eq!(
+                observe_restore_drain(Some(&observer), check, result),
+                result
+            );
+            assert_eq!(observe_restore_drain(None, check, result), result);
+        }
+        assert_eq!(
+            results.try_iter().collect::<Vec<_>>(),
+            [
+                (RestoreDrainCheck::ResponsePins, Ok(false)),
+                (RestoreDrainCheck::ResponsePins, Ok(true)),
+                (
+                    RestoreDrainCheck::HostRoutes,
+                    Err(ApplicationError::OutcomeUnknown)
+                ),
+            ],
+        );
     }
 }

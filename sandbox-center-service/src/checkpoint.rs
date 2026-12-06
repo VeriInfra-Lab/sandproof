@@ -35,7 +35,7 @@ use std::num::NonZeroU64;
 
 mod restore;
 pub(crate) use restore::restore_dispatch_in;
-pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost};
+pub use restore::{CheckpointRestoreHost, CheckpointRestoreRecoveryHost, DispatchedRestoreExit};
 
 // Includes all ordered candidate evidence, final receipt, and retirement
 // state up front, so admitted work is not stranded by a later receipt.
@@ -267,6 +267,8 @@ pub(crate) struct Record {
     source_release: Option<RestoreSourceRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     historical_executions: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    historical_material_corruption: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retirement: Option<MaterialRetirementStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +514,47 @@ impl CheckpointPlan {
 impl Record {
     pub(crate) const fn plan(&self) -> &CheckpointPlan {
         &self.plan
+    }
+
+    pub(crate) const fn historical_material_corruption(&self) -> Option<ContentDigest> {
+        self.historical_material_corruption
+    }
+
+    pub(crate) fn record_historical_material_corruption(&mut self, evidence: ContentDigest) {
+        self.historical_material_corruption = Some(evidence);
+    }
+
+    fn valid_historical_material_corruption(&self) -> bool {
+        self.historical_material_corruption.is_none_or(|confirmed| {
+            self.plan.historical.is_some()
+                && nonzero(confirmed)
+                && match &self.progress {
+                    Progress::CleaningUp { evidence } => *evidence == confirmed,
+                    Progress::Finished {
+                        disposition:
+                            HostDisposition::Cleaned {
+                                reason: Failure::CheckpointUnavailable,
+                                ..
+                            },
+                        ..
+                    } => true,
+                    _ => false,
+                }
+        })
+    }
+
+    fn valid_historical_execution_count(&self) -> bool {
+        self.historical_executions.is_none_or(|count| {
+            self.plan.historical.is_some()
+                && count <= self.plan.charges().1
+                && matches!(
+                    &self.progress,
+                    Progress::Finished {
+                        disposition: HostDisposition::ForkRouted { .. },
+                        ..
+                    }
+                )
+        })
     }
 
     pub(crate) fn material_retirement(&self) -> Option<&MaterialRetirementStatus> {
@@ -1259,6 +1302,7 @@ impl CheckpointLedger {
             .iter()
             .filter(|row| {
                 row.activated() && (row.source_retirement_pending() || row.reader_held())
+                    || row.reader_held() && row.retired_restore_activation().is_some()
                     || !row.settled()
                         && matches!(
                             row.recovery_selection(),
@@ -1516,6 +1560,7 @@ impl CheckpointLedger {
             reader_release: None,
             source_release: None,
             historical_executions: None,
+            historical_material_corruption: None,
             retirement: None,
             restore_activation: None,
         });
@@ -1532,6 +1577,7 @@ impl CheckpointLedger {
                     return false;
                 };
                 plan.valid()
+                    && row.valid_historical_material_corruption()
                     && self.supports_template(&plan.template_revision)
                     && row.expected_whole_root.is_none_or(|material| {
                         (self.whole_root_material(&plan.template_revision) == Some(material)) && matches!(&plan.allocation, Allocation::Save { scope, .. }
@@ -1549,13 +1595,7 @@ impl CheckpointLedger {
                     && row.source_release.as_ref().is_none_or(|release| row.valid_source_release(release))
                     && row.valid_retirement()
                     && row.valid_restore_activation()
-                    && row.historical_executions.is_none_or(|count| {
-                        plan.historical.is_some()
-                            && count <= plan.charges().1
-                            && matches!(&row.progress, Progress::Finished {
-                                disposition: HostDisposition::ForkRouted { .. }, ..
-                            })
-                    })
+                    && row.valid_historical_execution_count()
                     && (!row.reader_held() || self.records[..index].iter().any(|parent| {
                         parent.plan.host == plan.host && parent.plan.operation.owner == plan.operation.owner
                             && parent.retirement.is_none()

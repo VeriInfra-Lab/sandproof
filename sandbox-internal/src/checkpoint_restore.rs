@@ -48,6 +48,11 @@ pub enum RestorePreparationAction {
     FinishFencedAfterTerminal {
         terminal: Box<TerminalLifecycleObservation>,
     },
+    FinishDispatchedAfterTerminal {
+        terminal: Box<TerminalLifecycleObservation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_prepared: Option<ContentDigest>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -77,6 +82,13 @@ impl RestorePreparationCall {
             && match &self.action {
                 RestorePreparationAction::FinishFencedAfterTerminal { terminal } => {
                     self.dispatch.matches_terminal(terminal)
+                }
+                RestorePreparationAction::FinishDispatchedAfterTerminal {
+                    terminal,
+                    expected_prepared,
+                } => {
+                    self.dispatch.matches_terminal(terminal)
+                        && expected_prepared.is_none_or(present)
                 }
                 _ => true,
             }
@@ -114,6 +126,24 @@ impl RestorePreparationCall {
                         RestorePreparationAction::FinishFencedAfterTerminal { terminal: expected }
                             if terminal == expected && self.dispatch.matches_terminal(terminal)
                     ) && present(reader)
+                        && present(evidence)
+                }
+                RestorePreparationStatus::EndedDispatchedAfterTerminal {
+                    ref terminal,
+                    prepared,
+                    reader,
+                    evidence,
+                } => {
+                    matches!(
+                        &self.action,
+                        RestorePreparationAction::FinishDispatchedAfterTerminal {
+                            terminal: expected,
+                            expected_prepared,
+                        } if terminal == expected
+                            && self.dispatch.matches_terminal(terminal)
+                            && expected_prepared.is_none_or(|digest| Some(digest) == prepared)
+                    ) && prepared.is_none_or(present)
+                        && present(reader)
                         && present(evidence)
                 }
             }

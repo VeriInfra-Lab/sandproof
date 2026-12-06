@@ -6,7 +6,9 @@ use super::{
     launch_observation,
 };
 use sandbox_runtime::{RuntimeError, WorkcheckpointKernel};
+use sandproof_controller_service::application::LifecycleLaunchTarget;
 use sandproof_protocol::checkpoint::host::InitialWorkspaceTarget;
+use std::borrow::Cow;
 
 const MEMCG_STABLE_REVISION: &str = "memcg-stable-v1";
 const MEMCG_STABLE_ROOTFS_SHA256: &str =
@@ -83,12 +85,21 @@ const MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256: &str =
 const MEMCG_SESSION_FENCED_RESUME_REVISION: &str = "stable-memcg-session-fenced-resume-v1";
 const MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256: &str =
     "bff3ff33359fb35be848aa3dc74ea6271efa26c4a3bd74cdf5293c535346a7a0";
+const MEMCG_SESSION_FENCED_RESUME_V2_REVISION: &str = "stable-memcg-session-fenced-resume-v2";
+const MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256: &str =
+    "4c28940307e50ce0d3e67ab4c8d9def4ed39ac8a7ef0c54e558c02ceedf1a944";
+const MEMCG_SESSION_FENCED_RESUME_V3_REVISION: &str = "stable-memcg-session-fenced-resume-v3";
+const MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256: &str =
+    "7c9b0be7e6a61ccd6ee9a1adb161e1425f72bb6688a218b12a759a889f4f691e";
 const MEMCG_SELECTED_LISTENER_REVISION: &str = "stable-memcg-selected-listener-v1";
 const MEMCG_SELECTED_LISTENER_ROOTFS_SHA256: &str =
     "b5efa3444531124cc0603cce31bed267988c81a925daf6d82c1409ef2a73719e";
 const MEMCG_SELECTED_LISTENER_V2_REVISION: &str = "stable-memcg-selected-listener-v2";
 const MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256: &str =
     "29102c1d58812291f1a2fdbbc493587c6ff2c5493f405031cb227828c0c93790";
+const MEMCG_SESSION_FREEZE_EVIDENCE_REVISION: &str = "stable-memcg-session-freeze-evidence-v1";
+const MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256: &str =
+    "c153796737353658abaaa7fd454f9b51921161615c69c560837ff279bda83c4d";
 const MEMCG_REPEAT_RESTORE_REVISION: &str = "stable-memcg-repeat-restore-v1";
 const MEMCG_REPEAT_KEEP_TWO_REVISION: &str = "stable-memcg-repeat-keep2-v1";
 
@@ -111,8 +122,11 @@ fn is_whole_root_revision(revision: &str) -> bool {
             | MEMCG_SESSION_RETIRE_SDK_REVISION
             | MEMCG_SESSION_ACTIVE_SDK_REVISION
             | MEMCG_SESSION_FENCED_RESUME_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V2_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V3_REVISION
             | MEMCG_SELECTED_LISTENER_REVISION
             | MEMCG_SELECTED_LISTENER_V2_REVISION
+            | MEMCG_SESSION_FREEZE_EVIDENCE_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     )
@@ -126,8 +140,15 @@ fn memcg_rootfs(revision: &str) -> Option<&'static str> {
         MEMCG_SESSION_RETIRE_SDK_REVISION => Some(MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256),
         MEMCG_SESSION_ACTIVE_SDK_REVISION => Some(MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256),
         MEMCG_SESSION_FENCED_RESUME_REVISION => Some(MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256),
+        MEMCG_SESSION_FENCED_RESUME_V2_REVISION => {
+            Some(MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256)
+        }
+        MEMCG_SESSION_FENCED_RESUME_V3_REVISION => {
+            Some(MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256)
+        }
         MEMCG_SELECTED_LISTENER_REVISION => Some(MEMCG_SELECTED_LISTENER_ROOTFS_SHA256),
         MEMCG_SELECTED_LISTENER_V2_REVISION => Some(MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256),
+        MEMCG_SESSION_FREEZE_EVIDENCE_REVISION => Some(MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256),
         MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_REVISION => {
             Some(MEMCG_WHOLE_ROOT_A_SAVE_CLEANUP_R3_ROOTFS_SHA256)
         }
@@ -174,13 +195,12 @@ fn initial_workspace<'a>(
 
 fn launch_targets<'a>(
     pin: Option<&HotFanoutTemplate>,
-    target: &'a sandproof_controller_service::application::LifecycleLaunchTarget,
+    target: &'a LifecycleLaunchTarget,
     generation: core::Generation,
 ) -> NodeResult<(
     Option<&'a InitialWorkspaceTarget>,
     Option<&'a sandproof_controller_service::capture::RestoreLaunchTarget>,
 )> {
-    use sandproof_controller_service::application::LifecycleLaunchTarget;
     match target {
         LifecycleLaunchTarget::Unmanaged => Ok((initial_workspace(pin, None)?, None)),
         LifecycleLaunchTarget::Create(workspace) => {
@@ -194,6 +214,107 @@ fn launch_targets<'a>(
             Ok((None, restored.then_some(restore)))
         }
     }
+}
+
+fn protected_boot_template<'a>(
+    template: Option<&'a TemplateBinding>,
+    workspace: Option<&InitialWorkspaceTarget>,
+    primary: Option<&HotFanoutTemplate>,
+    retained: &[HotFanoutTemplate],
+) -> NodeResult<Option<Cow<'a, TemplateBinding>>> {
+    let (Some(template), Some(workspace)) = (template, workspace) else {
+        return Ok(template.map(Cow::Borrowed));
+    };
+    let pins = || {
+        primary
+            .into_iter()
+            .chain(retained)
+            .filter(|pin| pin.checkpoint_bootstrap)
+    };
+    if template.owner.is_none() || pins().next().is_none() {
+        return Ok(Some(Cow::Borrowed(template)));
+    }
+    let owner = workspace.create.owner.as_str().parse::<u64>()?;
+    if template.owner == Some(owner) {
+        return Ok(Some(Cow::Borrowed(template)));
+    }
+
+    // The stored descriptor remains the native owner's admission authority.
+    // Only the originally approved complete public descriptor selects a boot pin.
+    let mut original = template.clone();
+    original.owner = Some(owner);
+    let original_digest = original
+        .canonical_digest()
+        .map_err(|_| "invalid original launch descriptor")?;
+    if pins().any(|pin| pin.descriptor_digest == original_digest) {
+        return Ok(Some(Cow::Owned(original)));
+    }
+    let admitted_digest = template
+        .canonical_digest()
+        .map_err(|_| "invalid admitted launch descriptor")?;
+    if pins().any(|pin| pin.descriptor_digest == admitted_digest) {
+        return Err("protected boot approval belongs to a different public owner".into());
+    }
+    Ok(Some(Cow::Borrowed(template)))
+}
+
+fn lifecycle_boot_pin<'a>(
+    options: &CreateOptions,
+    target: &LifecycleLaunchTarget,
+    local_owner: core::TenantId,
+    primary: Option<&'a HotFanoutTemplate>,
+    retained: &'a [HotFanoutTemplate],
+) -> NodeResult<Option<&'a HotFanoutTemplate>> {
+    let workspace = match target {
+        LifecycleLaunchTarget::Create(workspace) => Some(workspace),
+        LifecycleLaunchTarget::Resume(restore) => Some(restore.original_workspace()),
+        LifecycleLaunchTarget::Unmanaged => None,
+    };
+    let template =
+        protected_boot_template(options.template.as_ref(), workspace, primary, retained)?;
+    let pin = approved_deployment_template(primary, retained, template.as_deref())?;
+    if pin.is_some_and(|pin| pin.checkpoint_bootstrap)
+        && workspace.is_some()
+        && options
+            .template
+            .as_ref()
+            .and_then(|template| template.owner)
+            .is_some_and(|owner| owner != local_owner.0)
+    {
+        return Err("launch template owner differs from the occupied slot".into());
+    }
+    Ok(pin)
+}
+
+impl GuestSecret {
+    pub(super) fn boot_template(&self) -> NodeResult<Option<Cow<'_, TemplateBinding>>> {
+        let workspace = self.workspace.as_ref().or_else(|| {
+            self.restore_target
+                .as_ref()
+                .map(sandproof_controller_service::capture::RestoreLaunchTarget::original_workspace)
+        });
+        protected_boot_template(
+            self.template.as_ref(),
+            workspace,
+            self.hot_fanout.as_ref(),
+            &[],
+        )
+    }
+}
+
+fn confirm_deployment_boot_pin<'a>(
+    secret: &'a GuestSecret,
+    primary: Option<&HotFanoutTemplate>,
+    retained: &[HotFanoutTemplate],
+) -> NodeResult<Option<&'a HotFanoutTemplate>> {
+    let Some(accepted) = secret.hot_fanout.as_ref() else {
+        return Ok(None);
+    };
+    let template = secret.boot_template()?;
+    if approved_deployment_template(primary, retained, template.as_deref())? != Some(accepted) {
+        return Err("original hot fan-out template approval changed".into());
+    }
+    Ok(Some(accepted))
 }
 
 fn launch_secret(
@@ -346,8 +467,11 @@ pub(super) fn workcheckpoint_boot(
             | MEMCG_SESSION_RETIRE_SDK_REVISION
             | MEMCG_SESSION_ACTIVE_SDK_REVISION
             | MEMCG_SESSION_FENCED_RESUME_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V2_REVISION
+            | MEMCG_SESSION_FENCED_RESUME_V3_REVISION
             | MEMCG_SELECTED_LISTENER_REVISION
             | MEMCG_SELECTED_LISTENER_V2_REVISION
+            | MEMCG_SESSION_FREEZE_EVIDENCE_REVISION
             | MEMCG_REPEAT_RESTORE_REVISION
             | MEMCG_REPEAT_KEEP_TWO_REVISION
     ) && !template.startup.as_ref().is_some_and(|startup| {
@@ -398,18 +522,20 @@ pub(super) fn workcheckpoint_boot(
 
 impl LinuxWorker {
     pub(super) fn persistent_unload_parent(&self, secret: &GuestSecret) -> NodeResult<bool> {
+        let template = secret.boot_template()?;
         check_persistent_unload_parent(
             self.config.hot_fanout_template.as_ref(),
             &self.config.retained_hot_fanout_templates,
             secret.hot_fanout.as_ref(),
-            secret.template.as_ref(),
+            template.as_deref(),
         )
     }
 
     /// Revalidate the accepted generation against the current protected
     /// `workcheckpoint` approval before deriving snapshot compatibility.
     pub(super) fn require_checkpoint_snapshot_pin(&self, secret: &GuestSecret) -> NodeResult<bool> {
-        let template = secret.template.as_ref();
+        let boot_template = secret.boot_template()?;
+        let template = boot_template.as_deref();
         let accepted = workcheckpoint_boot(secret.hot_fanout.as_ref(), template)?;
         let protected = template.is_some_and(|binding| binding.template_id == "workcheckpoint")
             && self
@@ -492,7 +618,7 @@ impl LinuxWorker {
         options: &CreateOptions,
         target: &sandproof_controller_service::application::LifecycleLaunchTarget,
     ) -> NodeResult<()> {
-        self.credential_context(sandbox, generation)?;
+        let context = self.credential_context(sandbox, generation)?;
         options.validate()?;
         if let Some(template) = &options.template {
             self.validate_template(template)?;
@@ -511,10 +637,12 @@ impl LinuxWorker {
         }) {
             return Err("invalid guest initialization variable".into());
         }
-        let hot_fanout = approved_deployment_template(
+        let hot_fanout = lifecycle_boot_pin(
+            options,
+            target,
+            context.binding.owner,
             self.config.hot_fanout_template.as_ref(),
             &self.config.retained_hot_fanout_templates,
-            options.template.as_ref(),
         )?;
         let value = launch_secret(hot_fanout, target, generation, token, options)?;
         let path = self.secret_path(sandbox, generation);
@@ -646,6 +774,7 @@ impl LinuxWorker {
             generation,
             options,
             original_digest,
+            |stored| self.require_hot_fanout_pin(stored).map(|_| ()),
         )
     }
 
@@ -667,18 +796,11 @@ impl LinuxWorker {
         &self,
         secret: &'a GuestSecret,
     ) -> NodeResult<Option<&'a HotFanoutTemplate>> {
-        let Some(accepted) = secret.hot_fanout.as_ref() else {
-            return Ok(None);
-        };
-        let current = approved_deployment_template(
+        confirm_deployment_boot_pin(
+            secret,
             self.config.hot_fanout_template.as_ref(),
             &self.config.retained_hot_fanout_templates,
-            secret.template.as_ref(),
-        )?;
-        if current != Some(accepted) {
-            return Err("original hot fan-out template approval changed".into());
-        }
-        Ok(Some(accepted))
+        )
     }
 
     /// Check protected inputs and cgroup limits before controller admission.
@@ -877,8 +999,163 @@ mod hot_fanout_tests {
         }
     }
 
+    fn reallocated_boot() -> (TemplateBinding, HotFanoutTemplate, CreateOptions) {
+        let mut registered = descriptor();
+        registered.template_id = "workcheckpoint".into();
+        registered.revision = MEMCG_STABLE_REVISION.into();
+        let (kernel_digest, kernel_bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
+        registered.kernel.sha256 = kernel_digest.into();
+        registered.kernel.size_bytes = kernel_bytes;
+        registered.rootfs.sha256 = MEMCG_STABLE_ROOTFS_SHA256.into();
+        registered.rootfs.size_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        registered.resources.disk_bytes = MEMCG_STABLE_ROOTFS_BYTES;
+        let pin = HotFanoutTemplate {
+            descriptor_digest: registered.canonical_digest().unwrap(),
+            checkpoint_id: "workspace-start".into(),
+            max_branches: 2,
+            checkpoint_bootstrap: true,
+            checkpoint_scope: Some("training-workspace".try_into().unwrap()),
+        };
+        let options = CreateOptions {
+            template: Some(TemplateBinding {
+                owner: Some(2),
+                ..registered.clone()
+            }),
+            ..CreateOptions::default()
+        };
+        (registered, pin, options)
+    }
+
+    fn create_target(owner: &str) -> InitialWorkspaceTarget {
+        InitialWorkspaceTarget {
+            create: sandproof_protocol::lifecycle::OperationKey {
+                deployment: "deployment".try_into().unwrap(),
+                owner: owner.try_into().unwrap(),
+                window: 2.try_into().unwrap(),
+                sequence: 5.try_into().unwrap(),
+            },
+            session: "sandbox-2".try_into().unwrap(),
+            startup_deadline_ms: std::num::NonZeroU64::new(90_000),
+        }
+    }
+
     #[test]
-    fn ordinary_restore_guest_revisions_keep_distinct_exact_boot_pins() {
+    fn lifecycle_boot_keeps_original_pin_after_local_owner_reallocation() {
+        let (registered, pin, mut options) = reallocated_boot();
+        let target = |owner: &str| LifecycleLaunchTarget::Create(create_target(owner));
+        assert!(approved_deployment_template(Some(&pin), &[], options.template.as_ref()).is_err());
+
+        let accepted = target("1");
+        let boot =
+            lifecycle_boot_pin(&options, &accepted, core::TenantId(2), Some(&pin), &[]).unwrap();
+        let credential = launch_secret(boot, &accepted, 1, &"a".repeat(32), &options).unwrap();
+        assert_eq!(credential.template, options.template);
+        assert_eq!(credential.template.as_ref().unwrap().owner, Some(2));
+        assert_eq!(
+            credential.boot_template().unwrap().as_deref(),
+            Some(&registered)
+        );
+        assert_eq!(
+            confirm_deployment_boot_pin(&credential, None, std::slice::from_ref(&pin)).unwrap(),
+            Some(&pin)
+        );
+        assert!(confirm_deployment_boot_pin(&credential, None, &[]).is_err());
+        assert_eq!(
+            workcheckpoint_boot(Some(&pin), credential.boot_template().unwrap().as_deref())
+                .unwrap(),
+            (true, Some(WorkcheckpointKernel::MemcgStableV1)),
+        );
+
+        assert!(
+            lifecycle_boot_pin(&options, &target("3"), core::TenantId(2), Some(&pin), &[]).is_err()
+        );
+        assert!(
+            lifecycle_boot_pin(&options, &accepted, core::TenantId(3), Some(&pin), &[]).is_err()
+        );
+
+        options.template.as_mut().unwrap().rootfs.path = "/protected/substituted-rootfs".into();
+        assert!(
+            lifecycle_boot_pin(&options, &accepted, core::TenantId(2), Some(&pin), &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn resume_boot_retains_original_owner_and_snapshot_identity() {
+        let (registered, pin, options) = reallocated_boot();
+        let original = create_target("1");
+        let restore = serde_json::from_value(serde_json::json!({
+            "original_workspace": original,
+            "generation": 2,
+            "work_binding": sandproof_protocol::lifecycle::ContentDigest::from_sha256([7; 32]),
+        }))
+        .unwrap();
+        let target = LifecycleLaunchTarget::Resume(restore);
+        let boot =
+            lifecycle_boot_pin(&options, &target, core::TenantId(2), Some(&pin), &[]).unwrap();
+        let credential = launch_secret(boot, &target, 2, &"b".repeat(32), &options).unwrap();
+        assert!(credential.workspace.is_none());
+        assert_eq!(credential.template, options.template);
+        assert_eq!(
+            confirm_deployment_boot_pin(&credential, Some(&pin), &[]).unwrap(),
+            Some(&pin)
+        );
+        let reopened: GuestSecret =
+            serde_json::from_slice(&serde_json::to_vec(&credential).unwrap()).unwrap();
+        let source_template = reopened.boot_template().unwrap().unwrap();
+        assert_eq!(source_template.as_ref(), &registered);
+        let cpu = sandproof_protocol::lifecycle::ContentDigest::from_sha256([3; 32]);
+        let compatibility = super::super::full_capture::expected_compatibility;
+        assert_eq!(
+            compatibility(&source_template, [4; 32], [5; 32], cpu).unwrap(),
+            compatibility(&registered, [4; 32], [5; 32], cpu).unwrap(),
+        );
+        assert_ne!(
+            compatibility(&source_template, [4; 32], [5; 32], cpu).unwrap(),
+            compatibility(options.template.as_ref().unwrap(), [4; 32], [5; 32], cpu).unwrap(),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires root and SANDPROOF_ARTIFACT_TEST_PARENT in a trusted private directory; no KVM or VM"]
+    fn reallocated_owner_launch_credential_reopens_under_original_pin() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(rustix::process::geteuid().as_raw(), 0);
+        let parent = std::env::var_os("SANDPROOF_ARTIFACT_TEST_PARENT").unwrap();
+        let directory = tempfile::tempdir_in(parent).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("credential");
+        let (_, pin, options) = reallocated_boot();
+        let target = LifecycleLaunchTarget::Create(create_target("1"));
+        let boot =
+            lifecycle_boot_pin(&options, &target, core::TenantId(2), Some(&pin), &[]).unwrap();
+        let mut credential = launch_secret(boot, &target, 1, &"a".repeat(32), &options).unwrap();
+        let digest = Sha256::digest(credential.token.as_bytes()).into();
+        fs::write(&path, serde_json::to_vec(&credential).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let inspect = |options: &CreateOptions, retained: &[HotFanoutTemplate]| {
+            launch_observation::credential_status(&path, 1, options, &digest, |stored| {
+                confirm_deployment_boot_pin(stored, None, retained).map(|_| ())
+            })
+        };
+        let retained = std::slice::from_ref(&pin);
+        assert_eq!(
+            inspect(&options, retained).unwrap(),
+            LaunchCredentialStatus::Intact
+        );
+        assert!(inspect(&options, &[]).is_err());
+        let mut foreign_local = options.clone();
+        foreign_local.template.as_mut().unwrap().owner = Some(3);
+        assert!(inspect(&foreign_local, retained).is_err());
+
+        credential.workspace.as_mut().unwrap().create.owner = "3".try_into().unwrap();
+        fs::write(&path, serde_json::to_vec(&credential).unwrap()).unwrap();
+        assert!(inspect(&options, retained).is_err());
+    }
+
+    fn restore_boot_descriptor() -> TemplateBinding {
         let mut template = descriptor();
         template.template_id = MEMCG_WHOLE_ROOT_TEMPLATE.into();
         let (kernel, kernel_bytes) = WorkcheckpointKernel::MemcgStableV1.identity();
@@ -894,6 +1171,12 @@ mod hot_fanout_tests {
             workdir: "/home/ubuntu".into(),
             argv: Vec::new(),
         });
+        template
+    }
+
+    #[test]
+    fn ordinary_restore_guest_revisions_keep_distinct_exact_boot_pins() {
+        let mut template = restore_boot_descriptor();
         let pin_for = |template: &TemplateBinding| HotFanoutTemplate {
             descriptor_digest: template.canonical_digest().unwrap(),
             checkpoint_id: "trained".into(),
@@ -933,6 +1216,26 @@ mod hot_fanout_tests {
                 MEMCG_SESSION_ACTIVE_SDK_ROOTFS_SHA256,
             ),
             (
+                MEMCG_SESSION_FENCED_RESUME_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V2_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V2_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V3_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V2_ROOTFS_SHA256,
+            ),
+            (
                 MEMCG_SESSION_RETIRE_SDK_REVISION,
                 MEMCG_SESSION_RETIRE_SDK_ROOTFS_SHA256,
                 MEMCG_SELECTED_LISTENER_ROOTFS_SHA256,
@@ -951,6 +1254,36 @@ mod hot_fanout_tests {
                 MEMCG_SELECTED_LISTENER_V2_REVISION,
                 MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256,
                 "68bb72b8e20031bc51d9030939f6583039b9f95655bcc0e520c6a9c08c0361ad",
+            ),
+            (
+                MEMCG_SELECTED_LISTENER_V2_REVISION,
+                MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V3_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+                MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FENCED_RESUME_V3_REVISION,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+                MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FREEZE_EVIDENCE_REVISION,
+                MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256,
+                MEMCG_SESSION_FENCED_RESUME_V3_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SESSION_FREEZE_EVIDENCE_REVISION,
+                MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256,
+                MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256,
+            ),
+            (
+                MEMCG_SELECTED_LISTENER_V2_REVISION,
+                MEMCG_SELECTED_LISTENER_V2_ROOTFS_SHA256,
+                MEMCG_SESSION_FREEZE_EVIDENCE_ROOTFS_SHA256,
             ),
         ] {
             template.revision = revision.into();

@@ -32,6 +32,18 @@ impl Record {
             .is_some_and(|claim| claim.carrier_exit.is_some())
     }
 
+    pub(super) fn retired_restore_activation(
+        &self,
+    ) -> Option<(&RestoreActivationPermit, &TerminalLifecycleObservation)> {
+        let claim = self.restore_activation.as_ref()?;
+        let terminal = claim.carrier_exit.as_ref()?;
+        claim
+            .permit
+            .dispatch
+            .matches_terminal(terminal)
+            .then_some((&claim.permit, terminal))
+    }
+
     pub(crate) fn activation_permit(&self) -> Option<&RestoreActivationPermit> {
         self.restore_activation.as_ref().map(|claim| &claim.permit)
     }
