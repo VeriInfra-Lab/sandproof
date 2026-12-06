@@ -13,6 +13,16 @@ from training_checkpoint_acceptance import require
 
 SAVE_PATH = '/internal/checkpoint-save'
 SAVE_LIMIT = 8192
+MATERIAL_FIELDS = 'template base tool writer_runtime mount_rules capture_policy'
+
+
+def whole_root_save_material(value):
+    """Validate WholeRootSaveMaterial from sandbox_protocol::checkpoint::host."""
+    material = _fields(value, MATERIAL_FIELDS)
+    for digest in material.values():
+        _bytes(digest, size=32)
+        require(any(digest), 'empty original whole-root material digest')
+    return material
 
 
 class SaveReceiptBarrier:
@@ -78,7 +88,8 @@ class SaveReceiptBarrier:
             return False
 
     def adopted(self, row, reply, raw, connection):
-        _fields(reply, 'intent manifest adoption reserved_bytes physical_parents')
+        _fields(reply, 'intent manifest adoption reserved_bytes physical_parents whole_root_material')
+        whole_root_save_material(reply['whole_root_material'])
         intent = self.dispatch['intent']
         for name in ('manifest', 'adoption'):
             _bytes(reply[name], size=32)
@@ -165,17 +176,33 @@ class SaveReceiptBarrier:
             return
         finally:
             backend.close()
-        require(len(raw) <= SAVE_LIMIT, 'original Save response exceeds protocol budget')
-        reply = json.loads(raw, object_pairs_hook=unique_keys) if response.status == 200 else None
+        with self.lock:
+            row.update(backend_status=response.status, backend_body_bytes=len(raw))
+        try:
+            require(len(raw) <= SAVE_LIMIT, 'original Save response exceeds protocol budget')
+            reply = json.loads(raw, object_pairs_hook=unique_keys) if response.status == 200 else None
+        except ValueError:
+            with self.lock:
+                row['response_failure'] = 'decode'
+            raise
         if reply is None:
-            require(response.status in (200, 503), 'original Save returned unexpected HTTP status')
+            if response.status not in (200, 503):
+                with self.lock:
+                    row['response_failure'] = 'status'
+                raise ValueError('original Save returned unexpected HTTP status')
             sent = handler._reply(response.status, [], raw)
             with self.lock:
                 row.update(backend_status=response.status, reply=None,
                            disposition='pending' if response.status == 200 else 'unavailable',
                            forwarded_header_bytes=sent[0], forwarded_body_bytes=sent[1])
             return
-        if not self.adopted(row, reply, raw, handler.connection):
+        try:
+            deliver = self.adopted(row, reply, raw, handler.connection)
+        except ValueError:
+            with self.lock:
+                row['response_failure'] = 'adoption'
+            raise
+        if not deliver:
             handler.close_connection = True
             return
         header, payload = handler._reply(200, [('Content-Type', 'application/json')], raw)

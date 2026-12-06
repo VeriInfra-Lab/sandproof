@@ -41,6 +41,8 @@ def digest_bytes(value):
 
 
 def validate_transport(evidence, bundle, intent):
+    from _save_receipt_barrier import whole_root_save_material
+
     key = intent['operation']
     adoption = bundle['adoption']
     save_result = bundle['save']['result']
@@ -56,7 +58,11 @@ def validate_transport(evidence, bundle, intent):
             and parent['accepted_version'] == intent['lifecycle_version']
             and parent['operation'] != key and parent['operation']['owner'] == key['owner'],
             'original dispatch parent or execution differs')
+    material = whole_root_save_material(bundle['whole_root_material'])
+    require(material == adoption['plan']['whole_root_material'],
+            'original whole-root material differs from the adopted manifest')
     receipted = dict(intent=intent, manifest=list(bytes.fromhex(adoption['manifest_sha256'])),
+                     whole_root_material=material,
                      adoption=bundle['redis']['record']['progress']['disposition']['adoption'],
                      reserved_bytes=adoption['adopted_bytes'], physical_parents=adoption['plan']['physical_parents'])
     last_id = 0
@@ -218,7 +224,7 @@ def main():
                                      text=True, timeout=10).strip()
     require(commit == args.candidate, 'different audit checkout')
     sys.path[:0] = [str(checkout/'tests/system'), str(checkout)]
-    from _gate_a_saved_b import match_saved_b
+    from _gate_a_saved_b import match_saved_b, verify_material_version
     from lifecycle_unload_runtime import original_json
     from tools.system_acceptance import digest, private_path
     from training_checkpoint_saved_b_verify import verify_sql
@@ -247,6 +253,8 @@ def main():
         verify_sql(path, adoption)
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
             db.execute('PRAGMA query_only=ON')
+            require(verify_material_version(db, adoption['plan'], bundle['whole_root_material'])
+                    == bundle['whole_root_version'], 'original SQLite material version differs')
             [(capture_operation, capture_intent)] = db.execute(
                 'SELECT operation,intent FROM host_checkpoint_capture LIMIT 2').fetchall()
         require(json.loads(capture_operation) == key

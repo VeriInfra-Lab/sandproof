@@ -7,7 +7,8 @@ from pathlib import Path
 import sqlite3
 import time
 
-from _save_receipt_barrier import SaveReceiptBarrier
+from _gate_a_saved_b import verify_material_version
+from _save_receipt_barrier import SaveReceiptBarrier, whole_root_save_material
 from _training_checkpoint_stores import Stores
 from lifecycle_unload_receipt_loss import UnloadReceiptRestart
 from lifecycle_unload_runtime import remaining
@@ -78,10 +79,14 @@ class SaveReplyLoss:
             require(row is not None, 'original Host reply has no durable material row')
             key, plan, checksum, size, seal, phase = row
             manifest = bytes(receipt['manifest']).hex()
+            document = json.loads(plan)
+            material = whole_root_save_material(receipt['whole_root_material'])
             require(phase == 2 and json.loads(key) == intent['operation']
-                    and json.loads(bytes(json.loads(plan)['accepted_request'])) == intent
+                    and json.loads(bytes(document['accepted_request'])) == intent
+                    and document['whole_root_material'] == material
                     and checksum.hex() == manifest == hashlib.sha256(plan).hexdigest()
                     and size == receipt['reserved_bytes'], 'original phase-2 identity differs')
+            verify_material_version(conn, document, material)
             end = 2 + int.from_bytes(seal[:2], 'big')
             require(len(seal) == 8192 and 2 < end <= len(seal) and not any(seal[end:]),
                     'original phase-2 seal invalid')

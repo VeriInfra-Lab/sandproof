@@ -1,5 +1,8 @@
 """Finite Save gate regression using no host, VM, Redis or actual fault relay."""
 from copy import deepcopy
+from email.message import Message
+import hashlib
+import io
 import json
 from pathlib import Path
 import socket
@@ -7,9 +10,11 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tests/system'))
-from _save_receipt_barrier import SAVE_PATH, SaveReceiptBarrier
+from _save_receipt_barrier import MATERIAL_FIELDS, SAVE_LIMIT, SAVE_PATH, SaveReceiptBarrier
+from training_checkpoint_save_reply_loss_verify import validate_transport
 from _internal_fault_relay import allowed_path
 
 
@@ -37,7 +42,9 @@ class SaveReceiptGateTests(unittest.TestCase):
                       scope='training-whole-root-v1', storage_bytes=32, lifecycle_version=2,
                       checkpoint_expires_at_ms=100000)
         self.call = dict(dispatch=dict(intent=intent, parent=parent), observe=False)
-        self.reply = dict(intent=intent, manifest=[1]*32, adoption=[2]*32, reserved_bytes=32, physical_parents=[])
+        material = {field: [i] * 32 for i, field in enumerate(MATERIAL_FIELDS.split(), 3)}
+        self.reply = dict(intent=intent, manifest=[1]*32, adoption=[2]*32, reserved_bytes=32,
+                          physical_parents=[], whole_root_material=material)
         self.gate = SaveReceiptBarrier(node)
         self.gate.arm(key, request, accepted, time.monotonic()+5)
 
@@ -96,3 +103,89 @@ class SaveReceiptGateTests(unittest.TestCase):
         self.assertEqual(self.gate.snapshot()[0]['disposition'], 'peer_gone')
         with self.assertRaises(ValueError):
             self.gate.discard(row['id'])
+
+
+    def test_non_product_material_shape_never_arms_loss(self):
+        row = self.gate.begin(self.call)
+        for bad in (None, {}, dict(self.reply['whole_root_material'], base=[0]*32),
+                    dict(self.reply['whole_root_material'], base=[True]*32),
+                    dict(self.reply['whole_root_material'], extra=[9]*32)):
+            with self.subTest(material=bad), self.assertRaises(ValueError):
+                reply = dict(self.reply, whole_root_material=bad)
+                self.gate.adopted(row, reply, json.dumps(reply).encode(), None)
+        with self.assertRaises(ValueError):
+            old = {name: self.reply[name] for name in self.reply if name != 'whole_root_material'}
+            self.gate.adopted(row, old, json.dumps(old).encode(), None)
+        self.assertFalse(self.gate.ready.is_set())
+
+    def test_forward_preserves_pending_and_bounds_bad_response_diagnostics(self):
+        handler = Mock()
+        handler._reply.return_value = (10, 4)
+        backend = Mock()
+        response = backend.getresponse.return_value
+
+        def forward(call, status, raw):
+            body = json.dumps(call).encode()
+            handler.rfile = io.BytesIO(body)
+            handler.headers = Message()
+            handler.headers['Content-Length'] = str(len(body))
+            response.status = status
+            response.read.return_value = raw
+            self.gate.forward(handler, lambda: backend)
+            response.read.assert_called_with(SAVE_LIMIT + 1)
+
+        forward(self.call, 200, b'null')
+        handler._reply.assert_called_once_with(200, [], b'null')
+        self.assertEqual(self.gate.snapshot()[0]['disposition'], 'pending')
+        observe = dict(self.call, observe=True)
+        for status, raw, stage in ((408, b'', 'status'), (200, b' '*(SAVE_LIMIT+1), 'decode'),
+                                   (200, b'{}', 'adoption')):
+            with self.subTest(stage=stage), self.assertRaises(ValueError):
+                forward(observe, status, raw)
+            row = self.gate.snapshot()[-1]
+            self.assertEqual((row['backend_status'], row['backend_body_bytes'], row['response_failure']),
+                             (status, len(raw), stage))
+            self.assertNotIn('raw_reply_utf8', row)
+        self.assertFalse(self.gate.ready.is_set())
+        handler._reply.assert_called_once()
+
+    def test_independent_verifier_binds_wire_material_to_phase2_manifest(self):
+        reply = self.reply
+        intent = reply['intent']
+        material = reply['whole_root_material']
+        one_digest = bytes(reply['manifest']).hex()
+        identity = dict(device=1, inode=2)
+        request = intent['request']
+        key = intent['operation']
+        acceptance = dict(operation=key)
+        view = dict(operation=key)
+        plan = dict(physical_parents=[], whole_root_material=material)
+        bundle = dict(save=dict(result=view, acceptance=acceptance), whole_root_material=material,
+                      adoption=dict(manifest_sha256=one_digest, plan=plan, adopted_bytes=32,
+                                    seal=dict(directory=identity)),
+                      redis=dict(record=dict(plan={}, progress=dict(disposition=dict(adoption=reply['adoption'])))))
+        bound = dict(database_identity=identity, adopted_directory=identity, capture_sha256='3'*64)
+        held = dict(bound, attempt_id=1, redis_record=dict(plan={}, progress=dict(state='claimed')),
+                    phase=2, manifest_sha256=one_digest, public_ready=False, observed_ns=2)
+        public = dict(bound, view=view, same_request=request, same_acceptance=acceptance,
+                      same_view=view, different_request_status=409, observed_ns=6)
+
+        def attempt(index, disposition, wire_reply):
+            raw = json.dumps(wire_reply)
+            return dict(id=index, path=SAVE_PATH, call=dict(self.call, observe=index > 1), backend_status=200,
+                        disposition=disposition, reply=wire_reply, raw_reply_utf8=raw,
+                        raw_reply_sha256=hashlib.sha256(raw.encode()).hexdigest(),
+                        received_ns=index*3-2, resolved_ns=index*2+1, peer_open_at_discard=index == 1,
+                        forwarded_header_bytes=0 if index == 1 else 100,
+                        forwarded_body_bytes=0 if index == 1 else len(raw))
+
+        first = attempt(1, 'discarded', reply)
+        good = attempt(2, 'delivered', reply)
+        evidence = dict(operation=key, held=held, public=public, attempts=[first, good])
+        self.assertEqual(validate_transport(evidence, bundle, intent), (held, '02'*32, False))
+        wrong_material = dict(material, base=[99]*32)
+        wrong = attempt(2, 'delivered', dict(reply, whole_root_material=wrong_material))
+        with self.assertRaisesRegex(ValueError, 'different original Host adoption reply'):
+            validate_transport(dict(evidence, attempts=[first, wrong]), bundle, intent)
+        with self.assertRaisesRegex(ValueError, 'differs from the adopted manifest'):
+            validate_transport(evidence, dict(bundle, whole_root_material=wrong_material), intent)
