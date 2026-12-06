@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn restored_branches_require_exact_member_proof_and_never_send_tokens_on_observe() {
         let (binding, plan) = branch_install_fixture(false);
-        let exchange = |read_only: bool, valid: bool| {
+        let exchange = |read_only: bool, valid: bool, port: u16| {
             move |bytes: &[u8]| -> NodeResult<Vec<u8>> {
                 let received: serde_json::Value = serde_json::from_slice(bytes)?;
                 let restore = &received["restore"];
@@ -421,7 +421,7 @@ mod tests {
                     serde_json::json!({
                         "kind":"retained","keeper_pid":6,"keeper_start_ticks":84,"worker_pid":7,"worker_start_ticks":86,
                         "pid_namespace":9,"cgroup_device":10,"cgroup_inode":11,"mount_id":12,
-                        "listener_port":31000,"listener_pid":13,"listener_start_ticks":90,"listener_pid_namespace":9,"listener_cgroup_inode":11
+                        "listener_port":port,"listener_pid":13,"listener_start_ticks":90,"listener_pid_namespace":9,"listener_cgroup_inode":11
                     })
                 } else {
                     serde_json::json!({"kind":"discard","processes_gone":true,"mounts_released":true,"listener_closed":valid,"authorization_revoked":true})
@@ -432,16 +432,35 @@ mod tests {
             }
         };
         let written = binding
-            .branch_install(&plan, false, &[], exchange(false, true))
+            .branch_install(&plan, false, &[], exchange(false, true, 31_000))
             .unwrap();
         let observed = binding
-            .branch_install(&plan, true, &[], exchange(true, true))
+            .branch_install(&plan, true, &[], exchange(true, true, 31_000))
             .unwrap();
         assert_eq!(written, observed);
         assert!(observed.matches(&plan).unwrap());
         assert!(
             binding
-                .branch_install(&plan, true, &[], exchange(true, false))
+                .branch_install(&plan, true, &[], exchange(true, false, 31_000))
+                .is_err()
+        );
+
+        let mut value = serde_json::to_value(&plan).unwrap();
+        value["permit"]["selection"]["retained"][0]["restored"] = serde_json::json!({
+            "operation":{"deployment":"deployment","owner":"tenant","window":1,"sequence":3},
+            "execution":{"target":{"kind":"branch","branch":"a"},"session":"session",
+                         "incarnation":1,"generation":2},
+            "port":31002, "listener":vec![23;32]
+        });
+        let plan = serde_json::from_value(value).unwrap();
+        assert!(
+            binding
+                .branch_install(&plan, true, &[], exchange(true, true, 31_002))
+                .is_ok()
+        );
+        assert!(
+            binding
+                .branch_install(&plan, true, &[], exchange(true, true, 31_000))
                 .is_err()
         );
     }

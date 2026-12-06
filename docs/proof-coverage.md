@@ -1071,6 +1071,13 @@ HTTP 方法和请求体。数据请求沿原先的三个前缀分派。上述局
 中心、恢复和传输源码也属于既有批次的保守冻结来源，旧封口继续绑定其原树。
 门 C 的空成员、保留两支和暂停期间撤销仍分别以同一候选的真实现场回执验收。
 
+
+整机名册增加可选的现役分支 Restore 身份，普通成员沿用原编码及摘要。
+来宾复核已登记的替换进程、监听和原源退役。原
+[WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+仍以已确认的名单为前提，不覆盖替换身份的双账本来源、目标代安装或旧凭据撤销。
+原冻结封口保持各自的源输入。本批未更新冻结摘要或添加实现对应。
+
 中心 CI 修订把已随子候选验收的原分支选择参数前移到父提交。关闭键冲突校验抽为同模块方法，
 仍在原位置按部署、生命周期键、检查点键的顺序判定。原 [WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
 及模型输入未变。中心元数据文件属于既有证明冻结输入，旧封口保留其原始适用树；
