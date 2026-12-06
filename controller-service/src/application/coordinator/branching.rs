@@ -198,6 +198,26 @@ impl<H: ControllerHost> ControllerApplication<H> {
         )))
     }
 
+    /// Read the guest ports bound to the current native parent, after checking
+    /// the complete original Fork targets. This grants no new control action.
+    ///
+    /// # Errors
+    /// Refuses absent, changed or stale ownership.
+    pub fn host_branch_effective_targets(
+        &self,
+        parent: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+        targets: &[BranchTarget],
+    ) -> Result<Vec<BranchTarget>, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .host_branch_effective_targets(parent, context, key, targets, self.clock.now_ms()?)
+            .map_err(route_error)
+    }
+
     /// Replay an exact branch release previously committed after physical drain.
     /// # Errors
     /// A stale carrier, changed plan or uncertain journal supplies no receipt.

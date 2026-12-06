@@ -1,7 +1,9 @@
 //! Native training batch ownership. The guest sees only the original host plan.
 use super::{
     ControllerJournal,
-    checkpoint_material::{branch_ingress_closed, restore_sdk_port_held},
+    checkpoint_material::{
+        branch_ingress_closed, restore_sdk_port_held, selected_branch_for_roster,
+    },
     transaction::WorldTransaction,
 };
 use crate::application::branching::{
@@ -13,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sandbox_controller_core as core;
 use sandproof_protocol::{
     SandboxId,
+    checkpoint::{TargetId, restore::RestoreRouteIdentity},
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, AuthenticatedCenterContext, ContentDigest, IncarnationId,
@@ -21,7 +24,7 @@ use sandproof_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fmt::Write as _, num::NonZeroU16};
+use std::{collections::HashSet, fmt::Write as _, num::NonZeroU16};
 
 const RECORD_LIMIT: usize = 65_536;
 const MAX_BATCH_RECORDS: u16 = 1024;
@@ -60,6 +63,10 @@ pub struct HostBranchParent {
 }
 
 impl HostBranchParent {
+    pub(super) const fn node(&self) -> &NodeIdentity {
+        &self.node
+    }
+
     #[must_use]
     pub const fn sandbox(&self) -> core::SandboxId {
         self.sandbox
@@ -120,6 +127,24 @@ enum BranchPhase {
 struct BranchCredential {
     token: String,
     phase: BranchPhase,
+    // A Resume installation moves the selected listener, while the original
+    // Fork plan still names the same logical slot at its original port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migrated_route: Option<RestoreRouteIdentity>,
+}
+
+impl BranchCredential {
+    fn current_port(&self, target: &BranchTarget) -> NonZeroU16 {
+        self.migrated_route
+            .as_ref()
+            .map_or(target.port, |route| route.port)
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.migrated_route
+            .as_ref()
+            .map_or(1, |route| route.execution.generation.get())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -184,12 +209,33 @@ pub enum HostBranchClose<'a> {
 
 impl BatchRecord {
     fn valid(&self, limits: HostBranchLimits) -> bool {
+        let mut ports = HashSet::new();
         self.targets.len() == self.credentials.len()
             && valid_targets(&self.targets, limits)
             && self
-                .credentials
+                .targets
                 .iter()
-                .all(|entry| valid_token(&entry.token))
+                .zip(&self.credentials)
+                .all(|(target, entry)| {
+                    valid_token(&entry.token)
+                        && entry.migrated_route.as_ref().is_none_or(|route| {
+                            route.operation != self.key.operation
+                                && route.operation.owner == self.key.operation.owner
+                                && route.operation.deployment == self.key.operation.deployment
+                                && route.execution.session == self.key.batch.parent
+                                && route.execution.incarnation.get()
+                                    < self.key.batch.incarnation.get()
+                                && route.execution.generation.get() > 1
+                                && route.execution.target
+                                    == (TargetId::Branch {
+                                        branch: target.sandbox.clone(),
+                                    })
+                                && BranchRelayPort::new(route.port.get()).is_some()
+                                && route.listener.as_bytes() != &[0; 32]
+                        })
+                        && (entry.phase == BranchPhase::Released
+                            || ports.insert(entry.current_port(target)))
+                })
             && match self.phase {
                 HostBranchBatchPhase::Pending => self
                     .credentials
@@ -482,7 +528,9 @@ pub(super) fn host_branch_port_held(
                 .iter()
                 .zip(&record.credentials)
                 .any(|(target, credential)| {
-                    target.port == port.nonzero() && credential.phase != BranchPhase::Released
+                    credential.phase != BranchPhase::Released
+                        && (target.port == port.nonzero()
+                            || credential.current_port(target) == port.nonzero())
                 })
         }))
 }
@@ -534,14 +582,53 @@ pub(super) fn install_restored_branches(
             return Err(JournalError::Conflict);
         }
         let entry = &mut row.credentials[i];
+        if member.restored.is_some()
+            && (row.phase != HostBranchBatchPhase::Ready || entry.phase != BranchPhase::Active)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let selected = selected_branch_for_roster(
+            tx,
+            &row.parent,
+            &member.selector,
+            (
+                entry.current_port(&member.target).get(),
+                entry.current_generation(),
+            ),
+        )?;
+        let observed = selected
+            .as_ref()
+            .map(|selection| &selection.route)
+            .or(entry.migrated_route.as_ref());
+        if observed != member.restored.as_ref() {
+            return Err(JournalError::Conflict);
+        }
         if let Some(token) = target.token {
             if row.phase != HostBranchBatchPhase::Ready
                 || entry.phase != BranchPhase::Active
                 || token == entry.token
+                || selected
+                    .as_ref()
+                    .is_some_and(|selection| selection.credential == token)
+            {
+                return Err(JournalError::Conflict);
+            }
+            let destination = HostBranchParent {
+                node: row.parent.node.clone(),
+                sandbox,
+                owner,
+                vm,
+                generation,
+            };
+            let port = BranchRelayPort::new(member.effective_port().get())
+                .ok_or(JournalError::Conflict)?;
+            if host_branch_port_held(tx, &destination, port)?
+                || restore_sdk_port_held(tx, &destination, port)?
             {
                 return Err(JournalError::Conflict);
             }
             token.clone_into(&mut entry.token);
+            entry.migrated_route.clone_from(&member.restored);
         } else {
             entry.phase = BranchPhase::Released;
         }
@@ -613,9 +700,11 @@ pub(super) fn close_restored_members(
             vm,
             generation,
         };
+        let index = row.branch_index(&member.selector.branch)?;
         if row.parent != parent
             || row.key.batch != expected
-            || row.targets[row.branch_index(&member.selector.branch)?] != member.target
+            || row.targets[index] != member.target
+            || row.credentials[index].migrated_route != member.restored
         {
             return Err(JournalError::Conflict);
         }
@@ -677,7 +766,10 @@ fn check_room(
             }
             if credential.phase != BranchPhase::Released {
                 remaining = remaining.checked_sub(1).ok_or(JournalError::CorruptStore)?;
-                if targets.iter().any(|target| target.port == original.port) {
+                if targets
+                    .iter()
+                    .any(|target| target.port == credential.current_port(original))
+                {
                     return Err(JournalError::Conflict);
                 }
             }
@@ -837,15 +929,29 @@ pub(super) fn observe_branch_snapshot(
                 match credential.phase {
                     BranchPhase::Released => (),
                     BranchPhase::Closing => return Err(JournalError::Conflict),
-                    BranchPhase::Active => members.push(BranchSnapshotMember {
-                        selector: BranchAccessSelector {
+                    BranchPhase::Active => {
+                        let selector = BranchAccessSelector {
                             batch: record.key.batch.clone(),
                             operation: record.key.operation.clone(),
                             branch: target.sandbox.clone(),
-                        },
-                        target,
-                        restored: None,
-                    }),
+                        };
+                        let restored = selected_branch_for_roster(
+                            connection,
+                            &record.parent,
+                            &selector,
+                            (
+                                credential.current_port(&target).get(),
+                                credential.current_generation(),
+                            ),
+                        )?
+                        .map(|selection| selection.route)
+                        .or(credential.migrated_route);
+                        members.push(BranchSnapshotMember {
+                            selector,
+                            target,
+                            restored,
+                        });
+                    }
                 }
             }
             Ok(())
@@ -932,6 +1038,28 @@ impl ControllerJournal {
         let (parent, original) =
             self.host_branch_control_record(identity, context, key, targets, now_ms)?;
         Ok((parent, original.map(|record| record.phase)))
+    }
+
+    pub(crate) fn host_branch_effective_targets(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+        targets: &[BranchTarget],
+        now_ms: i64,
+    ) -> Result<Vec<BranchTarget>, JournalError> {
+        let (_, original) =
+            self.host_branch_control_record(identity, context, key, targets, now_ms)?;
+        let original = original.ok_or(JournalError::Conflict)?;
+        Ok(original
+            .targets
+            .into_iter()
+            .zip(original.credentials)
+            .map(|(mut target, credential)| {
+                target.port = credential.current_port(&target);
+                target
+            })
+            .collect())
     }
 
     pub(crate) fn host_branch_release_recorded(
@@ -1082,6 +1210,7 @@ impl ControllerJournal {
                 Ok(BranchCredential {
                     token: mint_token()?,
                     phase: BranchPhase::Active,
+                    migrated_route: None,
                 })
             })
             .collect::<Result<_, JournalError>>()?;
@@ -1226,7 +1355,7 @@ impl ControllerJournal {
                 BranchPhase::Active => return Err(JournalError::Conflict),
                 BranchPhase::Closing => {
                     ports.push(
-                        BranchRelayPort::new(record.targets[index].port.get())
+                        BranchRelayPort::new(entry.current_port(&record.targets[index]).get())
                             .ok_or(JournalError::CorruptStore)?,
                     );
                 }
@@ -1359,7 +1488,7 @@ impl ControllerJournal {
         }
         Ok(HostBranchRoute {
             parent,
-            port: BranchRelayPort::new(record.targets[index].port.get())
+            port: BranchRelayPort::new(entry.current_port(&record.targets[index]).get())
                 .ok_or(JournalError::CorruptStore)?,
             token: entry.token.clone(),
         })

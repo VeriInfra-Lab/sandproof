@@ -165,7 +165,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 parent: parent.clone(),
                 selector,
             };
-            self.observe_host_branch_data_ready(&identity, context, &member.target)
+            let mut effective = member.target.clone();
+            effective.port = member.effective_port();
+            self.observe_host_branch_data_ready(&identity, context, &effective)
                 .map_err(|_| crate::JournalError::UnresolvedAction)?;
         }
         let receipts = |members: &[crate::application::branching::BranchSnapshotMember],
