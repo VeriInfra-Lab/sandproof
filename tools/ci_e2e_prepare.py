@@ -99,7 +99,8 @@ def check_candidate_arguments(command, config):
                                  ('center_host_faults.py', 'harbor_generic_chain.py')}
             or '--check-arguments' in command):
         raise ValueError('original candidate DK or task command required')
-    result = bounded_json_command([*command, '--check-arguments'], build_environment(config),
+    env = dict(build_environment(config), PYTHONPATH=str(checkout))
+    result = bounded_json_command([*command, '--check-arguments'], env,
                                   timeout=15, max_bytes=1024)
     if (type(result) is not dict or result.get('arguments_valid') is not True
             or result != dict(entry=Path(command[1]).name, arguments_valid=True)):

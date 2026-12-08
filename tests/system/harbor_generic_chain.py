@@ -12,6 +12,11 @@ _require_assertions = _runpy.run_path(
 )["require_assertions"]
 _require_assertions()
 
+import sys
+_ROOT = _GuardPath(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 from tools.template_build_config import acceptance_build_policy, apply_acceptance_build_policy, protected_json
 from tools.bounded_acceptance import (
     acceptance_disk_budgets, bounded_acceptance_layout, completion_build_observation,
