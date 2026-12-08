@@ -8,12 +8,12 @@
 |---|---|---|---|
 | 总体 | [项目蓝图](project-blueprint.md) | 做什么、不做什么、功能编号、分工和里程碑 | A/B/C |
 | 总体 | [系统架构](ARCHITECTURE.md) | 组件关系、运行路径、存储用途和 E2B 架构对应 | A/B/C |
-| 工程 | [模块合同](module-contracts.md) | 请求、执行、回执、持久化与失败语义 | 接口两端 |
-| 工程 | [系统验收清单](testing-plan.md) | 本地系统场景、分布式组件/双服务故障场景、兼容与评测判据 | C 汇总，A/B 负责各自场景 |
+| 工程 | [模块合同](module-contracts.md) | Stage1 核心请求、执行、回执、持久化与失败语义（扩展专题：[DeltaBox](module-contracts-deltabox.md) · [Rust envd](module-contracts-guest-envd.md)） | 接口两端 |
+| 工程 | [系统验收清单](testing-plan.md) | Stage1 系统场景（S01–S13）、KVM 与 Terminal-Bench 判据（专题：[DeltaBox](testing-plan-deltabox.md) · [Rust envd](testing-plan-guest-envd.md) · [历史组件流水](testing-plan-component-log.md)） | C 汇总，A/B 负责各自场景 |
 | 设计总览 | [形式化验证设计](formal-verification-design.md) | 最终目标与边界、V0–V9责任、性质索引和推进顺序 | A/B/C |
 | 规范 | [状态机说明](state-machine.md) | 既有本地模型的状态、步骤、安全性质与抽象边界 | A/B |
-| 证明 | [覆盖与剩余义务](proof-coverage.md) | 哪些真实输入已对应、前提和未完成证明 | 改动对应模块的人 |
-| 证明 | [证明操作流程](proof-workflow.md) | 目标读取、隔离试验和完整验收的专门做法 | 证明开发者 |
+| 证明 | [覆盖与剩余义务](proof-coverage.md) | 当前 v0.3 内核基线、适用范围与未完成证明（[历史覆盖流水](proof-coverage-history.md)） | 改动对应模块的人 |
+| 证明 | [证明操作流程](proof-workflow.md) | 目标读取、隔离试验、完整验收与 `qedup` v1.0 渐进接入做法（[QEDup 试点说明](../verification/qedup/README.md)） | 证明开发者 |
 | 工程 | [CI 运行环境](ci.md) | 普通隔离执行环境、通用宿主要求及私有运维配置 | CI 维护者 |
 | 工程 | [整根来宾离线构建](whole-root-guest-build.md) | 固定来宾镜像的输入、离线入口和封存读回 | 来宾构建维护者 |
 | 评测工具 | [Terminal-Bench 评测](../benchmarks/README.md) | 2.0/2.1 的独立版本锁与工具入口；验收判据和两题晋升范围链接至测试清单 | C |
