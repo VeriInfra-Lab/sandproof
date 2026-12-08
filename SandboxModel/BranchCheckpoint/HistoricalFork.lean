@@ -105,7 +105,7 @@ inductive Admission
 
 /-- A prior record comes from the original operation lookup. The candidate is
     considered only if lookup authoritatively returned absent. -/
-def admit (key checkpoint count : Nat) (original : Option Plan) (candidate : Plan) :
+def admitOperation (key checkpoint count : Nat) (original : Option Plan) (candidate : Plan) :
     Admission :=
   match original with
   | none => .reserve candidate
@@ -114,14 +114,14 @@ def admit (key checkpoint count : Nat) (original : Option Plan) (candidate : Pla
     then .replay plan else .conflict
 
 theorem replay_uses_original (original candidate : Plan) :
-    admit original.key original.checkpoint original.targets.length (some original) candidate =
+    admitOperation original.key original.checkpoint original.targets.length (some original) candidate =
       .replay original := by
-  simp [admit]
+  simp [admitOperation]
 
 theorem existing_operation_cannot_reserve (key checkpoint count : Nat)
     (original candidate : Plan) :
-    admit key checkpoint count (some original) candidate ≠ .reserve candidate := by
+    admitOperation key checkpoint count (some original) candidate ≠ .reserve candidate := by
   by_cases hRequest : key = original.key ∧ checkpoint = original.checkpoint ∧
-      count = original.targets.length <;> simp [admit, hRequest]
+      count = original.targets.length <;> simp [admitOperation, hRequest]
 
 end SandboxModel.BranchCheckpoint.HistoricalFork
