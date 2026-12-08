@@ -2,7 +2,1705 @@
 
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
-## 当前唯一协议与正式装配候选：尚未验收
+## 原载体仍存活时接续已围栏的 Restore（#1183）
+
+中心保留原 Redis Claim 与 Observe 的授权顺序。宿主在原 VMM gate 内核对同键闭合围栏、
+原材料 reader、开放历史与未认领准备，再调用原数据排空检查。新增来宾动作在原请求锁内将
+首次冻结意图落盘后才发信号，存在同键意图时只观察。旧媒体的源探针响应保持原格式，
+其认领后的续办只读，首次 Prepare 仍受原 SQLite dispatch 许可约束。
+
+本片新增 `checkpoint_restore_control.rs` 至 `restore_fence.rs` 的续办调用，以及宿主经
+原受保护 770 调用来宾冻结的传输闭包。原 `DataLease::routes_dropped/drained` 读体、
+Tunnel 的生成根、`WorldTransaction::commit`、`StandardRecord<D>` 与
+`original_source_using` 的实现和冻结清单均未修改。旧 B1、B3、A6 与 V3 收据继续绑定
+各自已登记来源。新增组合仍缺原 reader／围栏双绑定、物理排空、冻结意图崩溃及
+迟到 Prepare 的形式对应；本片未新增 Lean、未刷新历史摘要。当前仓库级原生封口
+仍须按实际跟踪输入检查，单项工程回执不充当新的 Stage1 封口。
+
+宿主与来宾可为独立验收显式启用同一冻结阶段诊断。宿主沿原 VMM gate 读取同计划的
+有界诊断，输出固定阶段、结果及操作摘要；来宾默认不保留诊断，旧的控制回复格式保持。
+新增选择性读回及来宾记录未纳入既有传输证明，原 DataDrain/Tunnel 生成根和冻结摘要
+保持原登记。受控的来宾盘及 Host 输出分别按实际候选验收。
+
+冻结诊断的后继在同一原操作记录内存响应 pin、宿主排空、来宾源探测、
+请求帧完整写出、Freeze 返回及诊断读回分类。日志使用有界队列，错误和重复照原结果处理，
+不会补造 guest 回执。原 DataDrain 查询体、核心决定和登记的 Lean 生成根保持原内容。
+本次修改了应用排空调用点和 770 帧传输外层，工程回归分别覆盖返回分支和明确的帧发送边界。
+旧证明仍绑定原冻结版本，本次没有新增传输或诊断控制流的形式对应。
+
+## 已派发 Prepare 后原载体结束的 Restore（#1183）
+
+原宿主退役事务将已派发 Prepare 的持久证据与原 native carrier、Destroy、围栏和 B
+读者绑定。中心经原注册节点的 mTLS 路由读回结算回执，复核已独立确认的终态、原计划
+和完整读者摘要。已领取但未选择的原键持久结算为 `TargetEnded` 并解除读者；已由
+Destroy 公布 `TargetEnded` 且中心曾持久记录 Prepared 的原键只结清原读者，保留结果
+和保留期。未知、身份不符或缺少原退役记录时继续占责。该结算限原 native carrier 的
+受支持情形，摄入旧宿主仍用原未 Prepare、未派发回执路径。
+
+本片改变 `controller/lifecycle_inbox/window.rs` 与 `controller/checkpoint_material.rs`，
+触及 V3 收件、native-retirement、transaction-source 及有界 Writer 的历史文件级输入。
+原历史冻结及结果继续绑定各自原候选；原 DataDrain、Tunnel 抽取根和生成体未改。
+新的已派发退役见证、受保护回执及 Redis 结算组合尚无形式对应；本片未刷新冻结摘要，
+也未建立新的 Stage1 原生封口。
+
+## 已关围栏且未 Prepare 的 Restore 宿主收尾（#1183）
+
+原 native Retire 事务在删除详细发布见证前钉住同一 original Restore fence/reader、
+原 Destroy、宿主本地 owner、sandbox、VM 和 generation。宿主只对原已确认终态生命周期，
+且无 Prepare 或派发资格的同一个围栏和 reader 原子提交结算，保留原关闭语义。
+旧原件已丢失时继续占责。本批新增关联见证、回执及受保护入口尚无形式对应；
+涉及既有 V3/SQLite 文件冻结，旧证明和反例继续绑定原范围，未刷新历史登记。
+中心的受保护结清动作携带原 Destroy，在 Redis 同键仍未选择时校验宿主已关闭的原 reader
+摘要，并以同一提交记录终态和结清责任。旧只读观察保留其原边界；传输、SQLite 与 Redis
+组合尚无形式对应，定向和产品实测按各自原始回执签收。
+
+## 原载体结束时尚未 Prepare 的 Restore（#1183）
+
+本批保留原生命周期 Destroy 的确认与窗口退休证据。宿主在原协调器锁及同一 SQLite
+读事务内核对原操作、完整节点身份、开放的 checkpoint 历史和 Prepare 相关行的缺席。
+中心仅在原 Redis 领取、准确载体和先前已确认的 Destroy 均匹配时，接受受保护的终态
+回执并释放该 Restore 的执行额度与逻辑 B 读者。旧宿主结果不明、终态证据老化、
+历史已截断或已有准备时，保持原责任。B 的公开 Save、存储额度和到期时间沿用原登记。
+
+现有证明登记继续绑定原来源。变更触及 V3 transaction-source 中的
+`controller/checkpoint_material.rs`，以及历史 lifecycle 和 bounded-writer 的文件级
+冻结输入。原 lifecycle 确认/退休函数保持原顺序。新增只读回执、同一宿主锁上的
+迟到 Start 顺序和 Redis 结算组合尚无形式对应，使用定向 SQLite、mTLS 和 Redis 回归；
+历史摘要未刷新，完整证明与产品 KVM 不计入本批。
+
+## 派生分支重复原地 Restore（#1183）
+
+验收结果绑定实际候选及组件输入。第一代分支仍使用初始监听器。后继操作在中心原计划
+冻结先前选中的路由和退役证据，在宿主同一原载体上核对持久安装与旧源退出。宿主 SQLite
+保持永久拒绝旧代，并独立约束每个原 VMM 同时最多一个仍在切换的 Restore。已选中路由
+使用独立撤销和排空持有者，父载体清退仍等待所有请求。来宾注册、独立 cgroup、旧流
+排空与再次冻结/继续/退役尚无形式实现对应。
+
+原 `DataLease::routes_dropped/drained` 与双向中继生成根沿用各自原登记输入。新增
+`RestoredDataPins` 和后继围栏可能拒绝仍有原在途持有者、撤销接收端或真实 relay 的
+旧代。该组合判断、SQLite 事务与来宾接线需要新证据。共享 `coordinator.rs` 变化命中
+既有文件冻结输入，包括有界 Writer、SQLite Statements 和相关 V3 收件及 OS 边界盘点。
+原登记版通过记录仍限定于各自精确输入。此批未刷新冻结摘要、未完成新候选原生封口和
+Lean 准入。工程组件与实机结果必须按其实际源码、镜像、绑定和清理回执另行签收。
+
+## 原会话 Restore 后的 SDK 续期（#1183）
+
+续期仍用原生命周期收件、期限和确认事务。原入口有持久围栏时，宿主只能用同一原载体上已安装的替代监听器做带凭据的文件探测。已发布的原 Restore 键、目标代、端口和监听证据通过认证观察请求及回执绑定，宿主复核原 VMM 身份和持久行后才返回原执行观察。已发布退役可以跟随同一物理载体上的新续期查找管理入口，实际操作仍核对原 Restore 围栏、材料读者和监听器绑定。冷 Fork 及无围栏的首次 Create 保留原路径。
+
+本批触及生命周期只读观察、宿主边界与 SQLite 宽冻结输入。既有证明沿用各自登记版本。已选监听器探活、续期与已发布旧源退役的组合目前由定向组件和同候选实机验收承接。
+
+中心 `5077de04` 将普通 Create 的内部读回与 SDK 投影分开。启用检查点时，Renew 在同一
+确认 envelope 中取生命周期和 Restore 路由事实，在宿主探活返回后复核当前原键、围栏与监听
+身份。本改动触及 Stage1 协议记录冻结的 `contracts.rs` 和 `lifecycle_dispatch.rs`，
+并改变此前已与部分历史冻结件失配的 `business/authority.rs` 和 `public_snapshot.rs`。
+原冻结件及证明继续用于其登记来源。此中心读回顺序及换代拒绝目前以定向工程回归验收，
+尚无该候选上的 Stage1 原生封口和形式对应。
+
+## 训练检查点首次激活
+
+宿主从原已接受 Create 的绑定读取启动期限。受保护首次启动只在该期限内重试只读 donor 探测，
+后续 Observe 保持只读，首次绑定与工作区登记仍使用原身份。原 V3 证明留在其登记版本和调用边界。
+首次启动的期限、探测重试、文件和原 VMM 身份检查目前由定向工程测试覆盖，尚无形式对应证明。
+
+## 宿主管理重开后的原分支首次派发（#1183）
+
+宿主仍从原持久路由验证当前分支、父载体代次、期限及恢复围栏。仅当该路由匹配且缺少进程内
+监听观察时，原数据请求在首次派发前等待受保护 Observe。重验以同一请求和原路由为边界，
+并沿用原网关期限、原撤销检查与 relay 启动入口。等待期间不取得分支派发许可。
+
+本节的产品与原生组件证据绑定提交 `97c084c65255d9eef06fe9f5835e699d987605ac`、
+树 `8c3575ee796d8acb295473fa4641e09d3307e594`，基线为 `d5ff36fe1e22b5de6252c623ac14411d1f98079a`。
+ning 定向 Rust 实际通过 8 项，清退后构建剩余 0 字节。原回执为
+`/data2/sandproof/runs/lane5-branch-pin-wait.ZtLou5Z5/result.json`，
+SHA-256 为 `fd09e5f6ec3f8dea9c9bd61b8ca5ed441b1301cf8b737cf3334138c2ec1a0a63`。
+新增回归经真实 SQLite 重开与 mTLS 数据入口，验证陈旧身份、等待中关支、未观察到期均不启动 relay，
+以及同一支原可信 Observe 后仅启动一次原端口的 relay。夹具使用空正文和受控 relay。
+真实 SDK 命令正文、首帧 PID、默认用户、双支隔离与资源回收由同一候选的完整 cold Fork KVM
+另行验收。本节只登记本次原生组件。阻塞授权期间取消或到期、随后检查迟到时的派发与额度
+归还，仍缺新等待路径的专门组件回归。
+
+实际登记的相邻义务包括 [B1 原任务持额](formal/dependencies.md#b1-host-任务与原许可池的逐符号可信适配)、
+[B3 原撤销等待](formal/dependencies.md#b3-撤销等待的逐符号可信适配)、
+[A6 排空只读接口](formal/dependencies.md#a6-datalease-只读观察接口)和
+[原双向中继](formal/dependencies.md#a6b3b4-双向字节中继与结果处理隔离候选)。
+B1 的原登记覆盖 Host work/status 池。新增等待需要调用点证据来连接同一入站
+`RequestLease` 和实际阻塞检查退出。B3 覆盖已取得原许可后的同一撤销接收端。
+新增等待在许可前，靠原持久路由及围栏重查处理关闭或换代。
+原 DataDrain 只读计数和 Tunnel 字节中继的实现未改，对应结论继续限于各自原登记条件。
+V3 `protocol-record` 和 `unload-parent-link` 继续承担各自的实际持久事务及授权撤销接线义务。
+本次没有修改原 Unload 材料门闩、持久检查顺序、撤销发出或 SQL。
+
+共享网关和原生测试夹具字节变化命中 B1/B3/Tunnel 按文件冻结的输入及 Stage1
+已登记输入。精确候选的直接与传递输入须按原准入核对。旧 B3 调用盘点已在本修复前漏列
+`gate_wait.rs` 内原 `until_revoked` 调用；本次调用点数量保持原样，网关授权闭包已改，
+仍需核对原信号、工作、调用范围并按正式入口验收。整批工作区 Rust 键和原生封口按实际
+候选检查。旧定理、反例与运行回执继续绑定其原版本及精确输入。未对本候选执行登记 Lean
+验收，且新增等待、重新授权、首次派发与取消的连接尚无形式对应证明。
+
+## 训练检查点节点缓存清退（#1185）
+
+原 RetirementLifetime 只证明引用和截止手续。中心 Redis 的节点副本截止、
+注册 mTLS 读回、SQLite 副本 Pending/Completed 和 XFS 实体同步当前由定向
+工程验收承接。中心改动涉及动态模板准入、候选分发、固定源读回、原 Save 与冷派生责任的
+联合检查。宿主改动涉及已登记材料根、版本/依赖退出、原 cache manifest 和 HostLease/CacheLease。
+这些边及跨两个持久引擎的中断恢复没有形式对应证明。历史生成物及原反例继续绑定原源码，
+共享冻结输入须按实际导入和源码坐标另行核对。
+宿主缓存清退在原租约下区分历史模板 pin 与当前 Save 写者和读者的描述摘要。
+本地和全局摘要的跨修订保护、静态路径和引导路径校验属于定向工程范围。
+原 Save 的持久精确接管将捕获占用交给材料生命周期。未接管的捕获与仍有引用的
+材料继续挡住宿主版本退休。SQLite 的实际接管判定由定向工程验收承接。
+
+节点级截止另沿原 Save 已接管版本的 descriptor 与文件基底、原 reader 的
+checkpoint/manifest/adoption 链、原 Create 首绑和分支的父会话检查实际依赖。
+加入 cutoff 后的 Restore/Fork/Save 新准入须维持原物理边界。同节点两修订的
+独立性和文件基底共享由定向组件检验，尚无形式对应证明。
+
+## 双来宾配置切换的宿主映射（#1184）
+
+物理模板集合及其顺序保留在出生时的原 NodeConfig 中。默认 Save 写者按保护配置
+在该集合中匹配，派发再核对实际运行代使用的描述摘要。原宿主 lease 序列化及 inode
+核对沿原实现。此变更涉及宿主配置、来宾派发和相应宽冻结输入，既有结果保留原版本。
+定向组件核对同一映射及错配置，实际同部署重开、Save 与冷派生仍由同候选实机检查。
+
+## r3 的固定宿主模板准入
+
+原材料版本的 SQLite 选择、持久读者和正式证明目标保持原实现。本批只在 `workcheckpoint_boot`
+现有保护入口登记 r3 的固定系统盘、内核约束和 SDK 默认启动资料。模板准入分支触及引用
+`sandbox-node/src/linux/credentials.rs` 的宽冻结输入，既有结果保留各自冻结版本。
+固定模板错摘要、已登记的 v7 读者不能替代原 r3 自读者，以及原 SDK 的实际消费，分别依赖
+宿主定向回归、真实 SQLite 原操作用例和同候选实机。登记未扩展材料模型的实现对应。
+
+## 正常四路整根载体（#1184）
+
+独立 `stable-memcg-b-only-v7-fork4-v1` 修订采用标准 MEMCG、SDK 默认参数和固定
+根盘指纹。新旧 v7 镜像与对方修订的配对均拒绝，SQLite 材料读者仍在各自完整版本中选择。
+聚合导入预算及实测运行余量由保护来宾配置和实际 ext4 探测执行。此项触及
+`credentials.rs` 的宽冻结输入，原组件和局部证明保留原精确来源；新增来宾空间保证没有形式证明。
+
+## 冷载体原登记所有者与重开核对（#1185）
+
+启动源码候选 `af40eb0f` 将公开所有者的投影限在已有受保护模板 pin 的选择与复核。
+本地归属、原启动凭据格式和 SQLite 账本继续使用原本地描述符。
+`workcheckpoint_boot`、`observation_config`、`expected_compatibility` 的规则保持原实现，
+运行时、Full 与 Resume 用原 Create/Resume 绑定提供公开所有者。原 `credential_status`
+继续核对原文件、代、描述符和凭据摘要，并在同一次读取中复核部署 pin。
+有界 Writer 环境、V3 `fixed-originals` 及 Unload 来源清单中的宽源码输入已变化，
+其既有证明仍适用于各自原登记版本。OS 边界目录中的原 `credential_status`
+条目也仅覆盖原登记片段。当前所有者投影、重开 pin 复核及其与 Full/Resume 的生产组合
+已做定向工程回归，尚无完整实现对应证明；本次未刷新历史冻结摘要。
+
+## 分支 SDK 监听核对及固定来宾修订（#1185）
+
+历史 Fork 的已选 SDK 监听按原 PID 和网络命名空间核对，保留原准备、故障清退与材料 reader 的线协议。
+标准来宾修订 `stable-memcg-selected-listener-v2` 将候选 cgroup 修复装入独立固定根盘。
+原 `stable-memcg-selected-listener-v1` 继续绑定历史根盘及对应材料读者。分支监听采样盘保留其
+独立受保护入口，`stable-memcg-session-fenced-resume-v3` 的 Restore freeze 观察也须由专用来宾
+明确开启。各修订使用原保护登记的根盘摘要。该准入触及 `sandbox-node/src/linux/credentials.rs` 的宽冻结输入。
+现有局部证明保留原冻结来源；来宾监听及新修订的实体准入由定向组件和实机验证，尚无形式对应。
+
+## 分布式 Create 的同编号模板修订（#1184）
+
+原模板编号首行继续约束本地 Create。认证分布式 Create 可在相同所有者下将另一个已批准修订的完整注册绑定写入同一原生准入事务，按编号和修订拒绝不同绑定。已有行、实例创建参数与检查点读者登记保持原格式。此项改变 `admission.rs` 的实际 SQLite 准入分支，涉及 Create 交付、SQLite 语句及 V3 事务来源冻结输入。既有局部证明仍绑定原来源，新增修订写入和拒绝分支尚无形式对应。原冻结摘要和 Lean 来源未更新。
+
+## 训练检查点宿主存储退额（#1180）
+
+明确的宿主输出空间错误只有在确切暂存清理和同步后才提交失败身份并结算本地名额。
+失败终态复制原 SQLite 计划全文。同键原文经完整比较后读回失败，旧摘要行继续围住原键及存档。
+该工程切片未抽取 SQLite、文件系统、失败退额及旧行迁移，材料条件模型保持原范围。
+
+在 `dcc2d979`（树 `655391d9`）按原入口核对了两项下游。生产 JSON 两个提供方的四份生成文件与原登记逐字节一致。原入口复核了 10 份物理文件及 30 项审计，ning 回执 `pr1197-consumer-json-exact.1bG1wwR5`，SHA-256 为 `ca549c8a78f6233e7a3e98007e46db861fd01fe9b3e93d6e3bc315d29dbe2b80`。
+
+StandardRecord 的两条读路径从当前 Rust 重新抽取并核对六个外部调用。11 份 Lean 文件经内核和登记服务检查，9 项审计通过。原作业 `pr1197-consumer-standard-read.DudWEQqo`，结果 SHA-256 为 `6a277731d00715dbb99503cb96faa43d2589ed41421bdbcae62166222c7e780c`。源文件多一个字节时原准入拒绝，恢复原字节后通过。下游清单之前仍引用 `3bb50958d` 的捕获登记，此次按上述实际重抽结果更新相应条目。Stage1 注册仍在基线已有的 access-identity 协议来源差异处停止。SQLite commit、BLOB 及完整 Stage1 单独跟踪。
+
+#1197 的来源比对绑定宿主候选 `05805cd23fc8faf07362b75a829aa887bb267a3c`、
+树 `73d93d39f9466902fa62a3dbed69d909468dc2cb` 和官方基线 `d18303a1`。
+固定工具实际重抽 StandardRecord、首次 Unload 分类器和公开 journal。
+三个 Funs 及分类器 Types 与旧输入逐字节相同。另两份 Types 仅
+`CrashPoint`、`CrashInjector` 的源码坐标变化，当前输入登记原重抽字节，
+保留历史生成文件和历史来源行的私有名称视图。
+
+正式快进头 `cb8f4ed22f0495223070759bc719d878bf1c6ef6`，树
+`c029417abe05fae41748c34e6e0b33c702f81d66`，在 ning 用同一工具重抽三根。
+事务调用方、首次 Unload 和公开 journal 的生成目录分别为 5、4、5 份，均与
+`05805cd2` 的实际生成目录逐字节一致。两次新运行分别保留在
+`pr1197-final-tx-4s7ouqgn` 和 `pr1197-final-public-yb9fu0fe`。
+
+独立准入提交 `a6a5d5ff96614338924297b1370f64018f44393e` 未修改生产 Rust。
+ning 的 `pr1197-tx-current-kernel-aihf8y44` 构建原事务六根，52 份实际文件的
+Lean 内核与注册服务诊断完成，原 result SHA-256 为
+`e26dc90138fb98ba90da513d483357a4ddceac73cc3021cf67376ef51ed9ff40`。
+来源行的 `pr1197-source-rows-kernel-1gxcyd17` 检查了原三根及其导入闭包，
+共 29 份实际 Lean 文件及 35 项审计，内核和注册服务诊断通过。原 result
+SHA-256 为 `08cd51f38e15a31b5a2a7ee4085a93e0fc9da31e0ca5cb347279f749b9308a7a`。
+`pr1197-tx-native.1L2Xm5lb` 保留原正确版、交换单元和前移鉴权错误版的
+原断言及恢复版，以及九项来源行断言。两个错误实现均实际编译并在原断言退出
+101。上述结果是原事务及来源行的定向证据，公开 Unload 的联合调用与全部登记下游
+仍按对应入口验收。完整 V3 事务来源范围仍需要同一树的完整原生封口。
+此节不签收 #1197 的失败重放全文、来宾和实际产品冷恢复。
+
+## 训练检查点公共协议与既有 V3 证明
+
+#1178 的共享消息候选为 `d5bde4d82551c065c40dfe36175882e33fee9a64`，
+树为 `ddd7898f0195c1907bc0d6fa9a5843e3465fdb04`，基线为 `e58a7cea`。
+新增模块在协议 crate 根的末尾导出，原生命周期协议的定义、调用及源码位置保持原样。
+
+ning 从该提交重新编译协议库和抽取包，对 request、manifest、carriers 三个原入口
+运行登记版本的 Charon 和 Aeneas。三个规范 LLBC 及全部 11 份生成文件（含翻译清单和外部
+模板）与既有登记逐项一致。原始目录为
+`/data2/sandproof/runs/pr1191-v3-extract.1GeM8snL`，抽取 `result.json` 的 SHA-256 为
+`5e32b0337bd209e032a03e4c0773db2cc5fd4bf8a80ded3208e5a651f59e76f1`。
+该比较适用于原 V3 的上述三个入口。新消息的业务操作和宿主、来宾、中心之间的持久决定需各自提供证据。
+
+同一源码的原生负例保存在 `/data2/sandproof/runs/pr1191-original-negatives.hfiQi9HR`；
+`negative/result.json` 的 SHA-256 为 `b25028b1dc12b53bcca69ef83d698b65d115fed74ddb7d66c898c98f1f5b6d4c`。
+same-incarnation、key-only-replay、skip-capture-binding、session-only-envelope 四项使用原断言，
+正确版和恢复版均退出 0，错误版均退出 101。该试次覆盖原 Rust 错误分支。
+统筹验收提交为 `c4eab160fa8549d71b8c1b34d3a016bc332a48b5`，业务源码仍为上述候选。
+更新当前 V3 输入集合后，`formal.py --case correct` 通过三份正确视图的 Lean 内核、
+服务及审计；carriers、request、manifest 各检查 6、22、19 份文件。原结果在
+`/data2/sandproof/runs/pr1191-formal-correct.pZ2xN29h/formal/result.json`，
+SHA-256 为 `b7e3a6a642195bbcbb99d32ed4e75eb44735d96ffc062f96529017987385917a`。
+四个配对的原形式错误版在 `/data2/sandproof/runs/pr1191-formal-negatives.Pb5as840`
+按用例名保存原结果，每路 4 核、两路并行。各入口从原生错误版本和归档重建对应视图，
+通过各自的内核、原服务和依赖审计。此次范围限 V3 协议组件的上述五个 case。
+同一业务源码的生产 JSON 检查在 `/data2/sandproof/runs/pr1191-json-sources.pQDzPvPB`
+重新生成 accepted 入口和 schema-result 的四份物理 Lean 输入，全部与历史视图逐字节一致。
+`984f3f0a` 的正式读回从原目录核对 15 份登记文件和 10 份物理文件，结果保存在
+`/data2/sandproof/validation/pr1191-json-readback.kqL0VGL2/readback/result.json`，
+SHA-256 为 `45c3b0088696028a0d4664ee76f59a2c332b116e99cd12f38a941640fd68cb29`。
+
+`fd5c103e` 将新增协议模块纳入 StandardRecord 编译输入，对 `releasing` 和
+`current_operation` 两个只读方法执行原捕获、内核和服务检查。
+`/data2/sandproof/runs/pr1191-standard-read.z3FQ6zze/standard-read/result.json`
+记录实际运行，SHA-256 为 `433ef39519f19e61120a82c835c86063c93d96549813a543e2fbff7cc5df8dbf`。
+此候选的 full、protocol-convergence 和 create-delivery 均可列出登记计划。
+`1f7652fe` 的首次 Unload 来源流定向夹具在 ning 从原 World 与独立 SQL 读回原始请求：
+`/data2/sandproof/runs/pr1191-startup.T4UIEIAH` 中的原 Rust 断言与
+`StartupProviderParent.lean` 通过。相对 `e58a7cea`，十份关联外层校验表均已核对
+新增失配集合为空；此前存在的失配保留原身份，详见
+`/data2/sandproof/validation/pr1191-remaining.fufwPXKw/comparison.json`。
+
+当前事务编译的协议根覆盖项及新增成员另登记在 `652701e5`。
+同一原工具对事务调用方和 Unload 分类器各重抽一次，两组 Types/Funs 均逐字节匹配原输出；
+来源行的两个入口也重新抽取为透明函数，通过原实现审查及历史标识符提供者的连接检查。
+对应比较文件分别在 `/data2/sandproof/runs/pr1191-tx-capture-synmwlss` 与
+`/data2/sandproof/runs/pr1191-rows-capture-lyt4e725`。二者保留各自的原始 LLBC 和命令证据。
+`/data2/sandproof/runs/pr1191-tx-native.iGI4sYyl` 的原生事务组件包含正确版、交换单元、
+鉴权顺序错误版和恢复版，原生来源行组件的九项断言通过。
+完整 V3 事务来源包仍要求同候选普通功能及原生组件回执。该包、分支持久化与产品系统验收分别记录。
+
+## 宿主候选准备与 Unload 事务边界（#1202）
+
+宿主从原 SQLite 的有序持久回执确认准备结果。读者 pin 与准备计划在同一事务提交。首次 Unload 在提交前读取原材料与读者。相反顺序的新准备或采集检查原 Unload 状态。旧材料登记仍须通过原格式与目录身份核对。
+
+原 MaterialAdoption 模型覆盖其抽象合同。首次 Unload 的实际顺序对应及其错误版见下节。注册 mTLS、VMM 代门闩、来宾 import v2、准备记录及材料扫描的实际行为仍以各自的真实组件或产品回执核对。
+
+## 首次 Unload 的分支和材料检查顺序
+
+#1201 在原收件事务暂存之后、提交之前追加材料检查。
+`StandardRecord::check_before_commit` 将同一 `WorldTransaction`、原 binding 和原
+source incarnation 交给两条现有检查。`unload_guards::branch_then_material`
+保留原分支检查的首错，分支通过后原样返回材料检查结果。已经受理的同键全文重放仍先于两条检查。
+
+[首次 Unload 检查顺序](../verification/experiments/unload-material-guard/README.md)
+的实际源码及两个生成视图绑定 `860d4897057f809ce8ffa26b56a4a313e23b244c`
+与树 `802fe1b3bf831ba1550f8365084e5d2a8ea9fc77`。ning 正常和恢复版真实 SQLite
+用例均通过。只交换两条原调用的错误版成功编译，在同一断言观察到
+`QueryReturnedNoRows` 盖过原 `Conflict`。正反版原目录
+`/data2/sandproof/runs/pr-scope-1201-material-order-luqn5fbg`。
+同源生成体的内核和注册 Lean 服务在 `/data2/sandproof/runs/pr1201-material-order-lean.nTvWrD3E`
+通过，审计三条定理，每条仅使用三个标准逻辑依赖。后继仅调整调用括号和测试格式，
+独立顺序函数保留原字节。
+
+旧 SQLite 缓存根、首次 Unload 来源读回和已证公开 BEGIN 保留各自原条件。
+新结论只确认效果调用顺序、错误传递和调序反例。材料表扫描及 reader/retirement 的
+实际返回语义、整笔 SQL 回滚到 Lean 的连接、公开撤销和完整 Stage1Protocol
+仍需同候选的对应和原原生封口。历史冻结记录未变更。
+
+## 历史 Unload 重放与当前连接的授权撤销
+
+Refs #641。基线为 `6022d5a263b14a473678ddebee62379e9af7a484`。
+控制器持原账本锁记录 Unload 或 Destroy 时，只在返回的操作仍为当前操作时撤销本地数据连接。
+旧请求仍可读回自身的历史状态。提交结果不确定时沿用原撤销行为。
+原账本的重放与状态定理继续适用其已登记的源码。应用层重构与局部证明由下述独立候选提供。
+
+默认 Stage1 的当前输入登记已对齐 #1056 的合入源码 `d642a5f4`。本次从已有验收取回的
+51 份正确视图原始 LLBC 均未抽取应用层撤销入口或相应源码文件。相关定理的实际入口仍是
+账本状态、入库、读写及各自的调用函数。应用层文件继续作为当前源码快照的一部分核对，
+历史捕获及定理的适用版本保留各自登记。同一生产源码上的定向 Rust 回归另行检查旧 Unload
+重放、当前 Unload 和当前 Destroy 的授权信号。
+
+LC-G4 的原组件回执绑定提交 `8460ede86b33bf0a06cb450a055f466527f16952`、树
+`fd91309888b7a957393141ca19cd69f2e8c9e273` 的 `stage1-unload-parent-transaction/begin`。
+该回执包括实际 Rust 事务抽取、266 个物化 Lean 文件、926 个不同具名审计、10 个锁定依赖，
+以及逐项移除六个必需审计的拒绝。见[原形式回执交接](https://github.com/VeriInfra-Lab/sandproof/issues/635#issuecomment-7249163840)。
+在 `SandproofActualRecordRust` 下，`ValidatedUnloadMapping.no_action_iff_older` 和
+`UnloadRetainedRoutes.success_none_iff` 将成功后的无动作连到同次读取、全文相同的历史操作和严格落后的接受版本；
+`ValidatedUnloadMapping.target_iff_current` 将定向动作连到同次成功、相等版本及返回的本地映射。
+这些结论沿用 V7 认证与连接绑定、V5 SQLite 事务，以及已登记的 `FileHandle`、`DecodeCalls`、
+`PublicCalls` 和各实际库调用条件。发送边由真实 Charon 父方法核对锁内调用及定向发送或广播；
+网关收到通知后的退出、其他撤销原因及两会话实机场景仍各自需要提供证据。
+
+[A 候选](https://github.com/VeriInfra-Lab/sandproof/pull/1128)保留实际协调器和联合抽取输入。
+[B 候选](https://github.com/VeriInfra-Lab/sandproof/pull/1129)的五项正常 Cargo 用例覆盖真实 SQLite
+重开、双路 watch、普通拒绝、有针对性的重试和提交不确定时广播。其八项验证另外采用了三份
+原测试补丁，绑定独立测试树 `644b605905fa033a7e1de38b734dc4a74ce8a6ea`。
+公共登记增加协调器和 BEGIN 物化的审计入口。最终组合的证明与系统状态以[主交付](https://github.com/VeriInfra-Lab/sandproof/issues/1122)
+中绑定同一候选的原生、抽取、内核和实机回执为准。
+
+[#1128 的组合复验](https://github.com/VeriInfra-Lab/sandproof/pull/1128#issuecomment-7256224635)
+绑定 `ee129d747a1a7c91f16c9cdc25391809e9e10ddf` 的公开 BEGIN，内核核验 266 个文件，
+审计 926 个不同声明，10 个固定依赖和四个逐项遗漏反例均按原入口核对。
+随 #1030 合入，应用层的定向撤销还处理同一沙箱的热分支，提交不确定时经
+`Inner::revoke_all_data` 广播到普通连接及热分支。`record_transaction_using`
+只对新录入在原写入后、提交前调用 `check_before_commit`，拒绝时放弃同一笔事务，
+原重放仍在该调用之前返回。`bf06559b173212f85ef72a197d7649bac9fed924` 的适配
+登记了 `fresh_unload_gate_conflict`、`broadcast_iff_finish` 和带检查通过前提的
+`broadcast_iff_commit`。活动分支导致的 `Conflict` 由原 SQLite 入口复验，公开事务证明
+读实际检查的返回，确认拒绝时无撤销。新候选的整体结论以同树的内核、审计和原生回执
+为准。上文两个 BEGIN 回执分别保持原版本。
+
+[#1132 的网关 KVM 回执](https://github.com/VeriInfra-Lab/sandproof/pull/1132#issuecomment-7267901254)
+绑定 `fb7e8fbe403681eec1d1be9ad17fa1531a9e8014`。合入 #1030 后，普通会话和热分支
+共用网关准备、撤销等待及中继启动入口。普通会话场景保留原路由身份筛选，当前组合的
+网关定向结果和晋升 E2E 以各自报告的实际候选为准。
+
+本批验收使用默认 Stage1 入口，并保留 #1030 更新的独立 `verify-v3-transaction-source.sh`
+输入范围。`441b3b5c` 上两张冻结表均与源码逐文件匹配；整合后，相关发送者、物化输入
+和审计登记须按各自入口复验。历史 `create-delivery` 和 `protocol-convergence` 的原冻结表
+分别在 `9c50da7c` 和 `d3004a46` 逐文件匹配，独立 v3 的历史版本在 `fe2b7b51` 逐文件匹配。
+复现历史测试和证明使用各自原源码及回执。
+
+## Full 快照校验交接（#1026）
+
+运行时改动起点为 `5e7fd9309089da104eba26011c15c091a934ba6c`。原 Full 捕获、私有回复和封存材料
+校验的机器证明适用版本沿用各自已有记录。新候选增加同一作业的临时测量交接、原排他保护与
+持久完成记录核对，以及失去交接后按原清单重新测量。原版证明不覆盖这些新增分支。
+后续证明需要建立文件身份与保护连续性如何保证测量仍适用，并覆盖替换、重启和迟到回执。
+组件检查及原生 KVM 证据分别记录在任务 PR。
+
+## 内存 Diff 捕获（#1026）
+
+运行时实现见 `d84e3d74`，捕获模式和恢复父本的绑定见 `5f5056b9`。配置缺省使用 Full。
+原 Full 对应证明仅覆盖此前记录的源码和依赖合同。Diff 需新增证据，从原恢复映像与一次运行代的
+脏页连续性，推出克隆文件覆盖后的字节与同一冻结点 Full 相同，并证明消费标记先于派发、
+未知结果不会再次派发，以及产物与原冻结点设备状态和磁盘配套。锁定 Firecracker 的启动、恢复、
+初始设备队列标脏和可写克隆都是外部依赖。组件、实机与新增证明按各自范围登记。
+
+## 恢复期限补偿关闭未来恢复资格（工程修复，尚未证明）
+
+Refs #14、#641。相对 integration `b60078c288a86a99219a4cd67bf2797dc36997ab`，
+`controller-core/src/transition.rs` 的非 Pause 终止补偿复用原 Kill 的捕获资格撤销逻辑。
+原 Resume 期限补偿不会创建新的 Kill，但进入终止后也必须撤销已有来源的未来恢复资格；
+否则原快照历史检查继续拒绝资源释放，出现原生 Destroyed 而材料使用和公开终止未完成。
+本修改不关闭材料使用登记、不提供物理退出或删除依据、不修改原退休检查；普通 Pause
+失败仍走原保留状态分支。工程正反回归及实机结果以本批 PR 的精确提交为准。
+
+本批不进行抽取或 Lean 验收。旧 `begin_compensation` / `begin_kill` 相关证明保留原适用
+源码，不能直接背书新增资格撤销调用及其与退休检查的组合；后续对应批次须重新核对生成体、
+状态对应和材料责任保留，不能仅更新冻结摘要宣称已证。
+
+同批 `application/coordinator/execution.rs` 的逐轮恢复入口，在原 Stop 观察仍缺失时，
+复用现有 `matches_current_stop` 与 `reclaim_incomplete_stop`：只继续当前 Create/Kill
+终止计划中的同一停止责任，宿主 I/O 在账本锁外；重新观察实际停止结果后才记录回执。
+该接线及锁外身份保持尚未证明，不由旧串行恢复入口的证明或普通测试自动背书。
+未扩展原谓词支持的操作种类；未知 Resume/Pause Stop 的其它交错不因此声称完成。
+
+相对 `eef8abc3`，`revoke_capture_eligibility` 将局部绑定命名为 `handoff`，使生成的 Lean 能解析模块 `capture` 中的 `CaptureHandoff.terminate`。该改名已在源文件相同的隔离副本通过原 20 个正确版入口的抽取及 `CaptureCaller.Funs` 编译。补偿与材料退休的组合证明仍待完成。
+
+## 单机存储第一阶段整合与公共登记
+
+Refs #775、#776、#777、#778、#780、#781。本批功能代码与实机候选
+`bcfe1b118eddc8bbc87ac011e3febff7c0813956` 保持一致，另接入 #776 已有的
+四批卸载原生/形式任务登记。登记将缺失的任务与审计纳入原入口，不减少原义务，
+也不代表这些任务已在新实现上完成抽取或 Lean 验收。新普通检查与 CI 按统一候选
+记录；原实机结果保留原提交身份及复用范围，不改写成当前提交实跑。
+已有 Rust 变更的未证范围仍按下列各节处理。标准读取旧生成物及四批完整证明的
+实现连接继续后置，不因功能合入或登记回归通过而更新为已证明。固定单题的原解答/
+原评分通过只说明有限工程可运行性，不覆盖更多任务、模型、并发或故障矩阵。
+
+## 有界宿主观察等待（功能修复，尚未证明）
+
+Refs #775、#781。相对 `cd07ae6cee5d058d2d8790211350466bad4b71c3`，
+宿主观察增加最多两个等待位置，原两个执行名额、单个健康预约与控制/清理预算不变。
+等待取消、执行持额到真实退出、FIFO 与满队列拒绝属于待连接的异步适配义务；
+原非等待准入的证明不能背书这段修改。组件测试和实机结果以 PR 精确提交记录为准，
+不声称已完成 Rust→Lean 抽取或形式化证明。
+
+## V3 卸载观察读取原 Create 选项
+
+Refs #635。基线为 #773 合入的 `97fc4a2984e12928ce59222f6d8cc5a1ec13ed95`。
+实际 `CreateOptions::encoded` 的模板检查、env 和 metadata 循环、完整序列化结果
+以及 65536 字节上限接到真实 `admission::read_create_options` 的原 BLOB 比较。
+同一原键、原行和解码条件成立时，实际读函数只在完整重编码等于原 BLOB 时接受。
+模板调用结果保留具名项目提供方，SQLite、Serde、字符串及原有序 map 实例条件继续适用。
+
+ning 上原版和候选各过同一两项定向回归，候选通过格式与严格 Clippy；隔离错误版真实编译，
+被同一非法环境键断言拒绝。msra 的公共投影 119 个输入模块逐字节匹配已检查原件，
+复用三个原根结果。实际编码及读回连接的九条定理均已通过内核、严格依赖审计和 Lean
+服务诊断。后续仍须把实际选项结果与同一观察父调用及持久登记组合。
+[复现入口](../verification/experiments/stage1-protocol/unload-stored-options/README.md)。
+
+## V3 继续卸载的原回执读取
+
+Refs #635。基线为 #772 合入的 `9ce0d22bb69d2dcae9d0033a1beb873051a2a7ae`。
+`ready_records` 通过原 SQL、原 operation_id 绑定和同一 query_map 游标读取回执。
+实际 Rust 循环已由原工具透明抽取。五条定理将实际循环体和完整循环接到 #770 的逐行
+驱动，覆盖读完保留当前状态、成功更新游标与回调状态，以及首错停止。实际入口调用
+该循环，返回原错误、无匹配的 UnresolvedAction 或完整匹配结果。
+
+ning 上原版和候选通过同一实际 SQLite 对照用例，保留完整工作、动作和原回执字节，
+并核对 JSON／列首错及重复回执拒绝。最终候选另过格式、严格 Clippy 和四项
+continued-exit 回归。忽略首错的隔离错误版编译成功，被同一 JSON 首错断言拒绝。
+msra 使用公开复现源码投影核对 21 个模块，执行 20 个并复用原
+逐行驱动。六条严格审计各只含三个标准逻辑依赖。最终候选仅格式调整，实际重抽后的
+四份 Lean 与已检查的原始输入仅差源码位置注释。
+
+结论仍以原 SQLite、Serde、HostEvidence 条件和实际历史身份、记录定位与动作／回执
+读取条件为前提。它补齐这一入口的循环对应，后续仍需把来源判断接到完整观察请求，
+再与 #637 的登记事务组合。原 #770 Rust 驱动维持自己的旧覆盖。
+[可复现证明与调用边界](../verification/experiments/stage1-protocol/unload-continued-observation/README.md)。
+
+## V3 首次卸载使用同一条原执行记录
+
+Refs #635。基线为 #771 合入的 `4d5c1db07c8f1b91504c2c7eb9efe5183b0f2421`。在原 Create 后首次卸载的
+正常读取路径，`actual_first_work_uses_refound_world_record_and_sealed_plan` 通过实际收件读取和查找，
+推出 `base_snapshot` 重查到父调用所选的同一个本地身份。两侧使用同一个 World 的同一条沙箱记录
+及同一键下的详细操作账本。原启动命令校验与后续回执读取使用同一份已封存计划，父输出保留原
+本地身份和由该记录构造的观察值。
+
+定理沿用同一活动读快照、SQLite 操作与 Serde 解码、原 HostEvidence、回执字节和摘要条件。
+它还依赖已选中的正常 `FirstRead` 分支、详细账本存在，以及寿命、选项、凭据、运行来源和其余
+观察对应。后续仍需连接实际观察调用和 #637 的持久登记事务。继续卸载、恢复、终局及真实暂停
+或物理回收分别验收。
+
+实际 Rust 只做有序借用查找、显式 Option 分支和私有 helper 拆分。原启动选槽、原账本查找和
+父 `source_work::snapshot::current` 保持；先前证据沿用其原适用版本。源码、依赖、审计和
+[复现说明](../verification/experiments/stage1-protocol/unload-base-provenance/README.md)
+记录本切片的对应范围。历史全局冻结继续单列。
+
+## V3 首次卸载的原启动回执
+
+Refs #635。基线是 #770 合入的 `9b82954c68c85bb9c95831865fed7a278d455cb5`。本切片对实际
+`source_work::snapshot::current` 和 `readiness::snapshot::startup_records` 给出条件组合定理
+`actual_first_work_uses_sqlite_startup`。正常成功时，第二槽来自同一事务游标实际处理的原 SQL 行，
+动作是同一原 Create 计划的完整 `PrepareVm`，资源来自原身份检查。父输出在同一位置保留动作标识和
+该行原始回执字节的 SHA-256。原字节有独立见证。父调用符号、原 `tx`、namespace、World、已选
+local 和 `E` 的来源核对过 Rust、LLBC 和生成调用。已装配的生成代码组合通过 Lean 内核检查与依赖审计。
+
+| 复用或接线 | 结论及条件 |
+|---|---|
+| #768 存活条件、#770 来源行与机械迭代 | 分别供应存活和来源读取相关事实。B4 沿用按序读行、传递完整状态和首错停止；实际新驱动的对应由源码及 LLBC 对照提供 |
+| 同一 SQLite 读取与原 Serde/Host 实例 | 复用逐操作合同。物理事务快照、SQL 实际结果、完整解码和 HostEvidence/ResourceEvidence 的含义是具名条件 |
+| 其余 `FirstRead` | 本批原定理要求 `base_snapshot` 与父已选 local 同源。上一节补齐本地身份、原记录和封存计划，选项、凭据等实际观察仍待连接 |
+
+ning 的最终 Rust 候选通过独立取原行的定向断言和严格 Clippy，另外复用四项受影响回归的通过记录。
+旧 #768/#770 的原执行记录保持。其独立入口的当前文件准入通过逐函数和原夹具比对更新，
+没有把旧执行记作新版本的完整执行。原 V3 成功的附加条件、独立验证入口和精确源码绑定见
+[复现说明](../verification/experiments/stage1-protocol/unload-startup-source/README.md)。全局历史冻结仍按原版本处理。
+
+## V3 真实录入事务与来源行
+
+Refs #635、#637。当前组合从 integration `3c1f9b8f9f998430135d78c4e810e0529a702366` 装配。
+事务部分保留隔离 Rust `14493ee37094da6b1220d6d22d23c7310f3edb0c` 的录入、事务与 Codec，
+并对实际消费的 Rust 文件核对原字节。来源行部分采用 `10037e47c3f78f258eba4683c5b8db2eeab7e7e6`
+的实际捕获与测试文件。以下通过结果属于各自隔离执行。当前组合的公共执行结果以交付 PR 的精确提交和回执为准。
+
+| 入口及原记录 | 已检查的性质 | 仍需履行 |
+|---|---|---|
+| 真实 `WorldTransaction.commit`，Parent finish07 | 四个真实校验方法的先后顺序、成功和提交不确定时的原缓存观察。32 个实际文件中 4 RUN、28 严格复用，新增 22 项审计 | 同一事务和缓存的物理观察条件，四个 V5 检查的业务实现与正常 Ok、Err 的后态 |
+| 真实 `StandardRecord<D>`，A10 与 capture04/provider04/branch04–06 | 12 个真实 IO 方法、完整 D 与 owner 后态、从完整认证和请求匹配到 Replay 提前返回，以及从新 Create 的追加和保存到同一后继 owner 的真实提交。Create 不调用三个 Destroy 方法 | 真实 BEGIN 成功产出同一事务的连接、Serde 和生产字典的接口条件、正常自动 Drop 与回滚、外层服务调用 |
+| 真实 `original_source_using`，C source final01 | 正常成功返回的原 SQL、完整参数、同一游标的实际行证据与两个来源槽位。29 文件中 3 RUN、26 严格复用，新增 13 项审计 | A4/A6/B4 库与机械驱动的对应、真实 HostEvidence/ResourceEvidence。数据库记录不保证 VM 仍存活，也不授予暂停或 Stop 权限 |
+
+[逐接口条件](formal/v3-transaction-source-boundaries.md)沿用原依赖登记。
+`validate_candidate`、`lifecycle_inbox::codec::validate`、`capacity::validate` 和
+`validate_transaction` 保持内部未履行合同。当前有限入口不完成整个 V3。
+
+[真实事务录入](../verification/experiments/create-transaction-link/current/README.md)与
+[来源行](../verification/experiments/stage1-protocol/original-source-rows/README.md)
+共用 `stage1-v3-transaction-source`。ning 侧固定为完整普通检查、事务原断言与单元格错接的
+拒绝/恢复、来源行 9 项。MSRA 侧检查当前实际抽取、各自 Lean 视图与原文件服务。旧全局
+固定原件及先前 SourceLive 的执行身份继续单独保存。
+
+## V4 暂停回执：共享回执入口的有限证明范围
+
+Refs #636。Rust 起点为 `9af6dd0cda1c786fff096147fc557eda0f9de05a`，承接
+integration `2be04389e45482cb056c54e716dd097456d6168a` 的 #767 派发/确认及 #749 发布。
+本片唯一生产变更在 `controller-core/src/effect.rs`：共享首次回执准入与原账本写回，
+`receipt_pause` 限定 StopVm/CommitSnapshot；保留其它原回执路径及实际拒绝顺序。
+本候选的生产变更仅为上述共享重构；未修改 Charon/Aeneas，新增了本片的验收接线。
+旧定理仍限原版本，本节不将旧批结论改签为当前通过。
+
+本次完整原生及公共形式验收均实际运行在 `a2449b45380d2d4f8109ab9a48166d7414f746b7`，
+tree 为 `0300e2a475c0895f190e45fb2a9dc9be08cf3f02`。本段记录原执行，
+后续纯文档更新不把这些收据改签为文档提交的新执行。
+
+- 原 CaptureCaller 的十九根加 `receipt_pause` 共二十根，正确/唯一跳过首次成功检查的
+  错误版均已由固定原 Charon/Aeneas 抽取；完整 World 与原十一项库模型保持，自有业务透明。
+- Conditions/Model、Observations/Admission/Acceptance 和错误证书已通过正式公共入口。
+  本片新增38项正例、4项反例审计声明，含辅助引理和正常见证；正例项目实际检查65个
+  Lean文件、50项审计，错误项目为63个文件、16项审计。声明或文件数量不表示覆盖率。
+- 一般首次成功/失败证据、精确原 Ack 写回、相同重复/冲突、缺行/未派发/退休拒绝、
+  旧尝试不污染当前逻辑结果，以及同一 World 的两次实际准入到原发布，是本片的有限性质范围。
+  正误版本使用相同 `RequiresOutcomeEvidence` 条件和 Model 字节，在独立项目检查。
+- 原正确捕获复用、受共享根影响的三个旧错误视图必要重新生成，以及本片错误的唯一实际
+  突变分别保留来源。开发阶段的成功、失败、源码与执行身份均保留，不代替本次正式结果。
+
+[有限组件与入口](../verification/experiments/pause-receipt/README.md)固定包含完整 Linux
+functional 和 capture-caller、pause-publication、pause-stop、pause-dispatch、pause-receipt。
+2026-11-06 读取的原普通测试环境的原始结果确认六项全部通过，6 RUN / 0 REUSE，
+完整入口退出码为0，总耗时1081.019秒；其中 functional 为909.550秒。
+本片原始八项回归断言未修改：正确与恢复版本各8/8通过；错误版本先完成新编译及严格
+Clippy，再准确触发原定五项断言失败，另外三项通过。编译失败或其它错误不充当反例成立。
+
+原始完整收据的 scope 为 `pause-receipt`，`complete=true`；
+`full_native_suite_complete=false`，不表示全项目 `all` 范围通过。
+原证明环境的五个公共形式范围均通过，顶层为5 RUN；嵌套子组件按原准入复用本批
+已封口的收据。完整形式入口退出码为0，总耗时2062.887秒；正确与错误项目的构建、
+内核检查、完整服务及审计均通过，源码、原生证据、工具环境和审计后置核对也通过。
+五个范围共执行583条审计命令，涉及511个不同目标；这不是全系统证明完成率。
+原生完整收据 SHA-256 为
+`5a321b3f622e5278438ce666adfce9d781215594e6618dfcb6aefe61c3ddbcd4`；
+本片公共形式模块收据 SHA-256 为
+`451451dcade291307d61291fa63ee65602d68541ca46c76c138ca2a1a46a115b`。
+完整原始执行记录及各范围明细见对应 PR 和 #636。
+CI 与合入状态见对应 PR 和 #636；本节只记录本片原生与形式范围，不代替整个 V4
+或完整系统验收。
+
+本片机器证明的入口为共享 `receipt_pause`。原外层一般回执处理器的接线有源码复核和
+原生回归支持，其完整函数证明仍属 V4 后续义务，不属于本片已完成范围。
+逻辑 Stopped/Reclaimed 与 Durable/immutable 不证明物理 VM 已退出或文件耐久。
+V5 的真实事务、V6 的物理宿主事实、V9 的历史与进展连接仍须分别完成。
+不新增 controller_up、身份或非零守卫，不把它们当作本函数已检查的条件。
+本片不完成整个 V4，也不启动暂停的 V3 事务探索、Resume/GC 或 test/main 晋升。
+
+<a id="current-status"></a>
+## 单 VM 训练热分支（#1026，开发候选）
+
+#1183 的 `574323f0` 后继在原宿主管理锁及 VMM gate 内解析派生分支的持久选择器，
+按原 Restore 操作记录旧端口与排空责任。已有窗口证明仍适用于原冻结版本。
+分支 Restore 的 SQLite 原操作重放、单分支入口隔离、来宾注册与中心公开路由换代待补实现对应。
+本次不刷新旧证明的源码或抽取清单。
+
+
+本候选继承 integration `6d24b49c` 的 Stage1 准入和 SQLite 反例读取。当前 SQLite 错误版
+必须来自已封口的同一批原生 SQLite 组件，工具、运行身份、调用参数、变异源码与证据位置均参与核对。
+原归档继续按其历史身份判定。合并后登记的准确源码和派生输入用于本候选的定向验收。
+下列已执行结果保留原提交及原边界，当前候选的受影响抽取、正反例、内核检查和 KVM 结果见
+[PR #1030](https://github.com/VeriInfra-Lab/sandproof/pull/1030) 的精确候选记录。
+
+分支开发线包含 `4ff6d0f7` 的批次预留与 SDK 分支投影，以及 `af8e43e8` 的宿主控制接线。
+父 VMM 的确切退出观察、持久证据重放、中心收到证据后的整代授权撤销与旧配额保留，以及热分支
+后台控制预算均需新的组合证据。原观察器和原会话的证明不能推出其在这些新增调用点的正确性。
+热分支内网转发仅删除已被受保护身份取代的 E2B 选路提示，保留原头部预算。固定命令请求的
+mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和排空仍需组合证据。
+保护配置、SQLite 批次落盘、原会话访问核对、端口归属持久记录、终止、排空和控制观察的新增分支均待证。已有 VM 数据通路的
+授权与撤销证明沿原适用版本登记。分支引入的批次原子发布、父会话与分支并发准入、逐分支凭据与
+排空、以及同一来宾内的进程和挂载隔离属于待覆盖义务。组件检查独立于从原版 SDK 经正式入口的
+系统验收。来宾专用 vsock 的启动和活进程绑定也需要新的实现对应证据。
+宿主随原生命周期窗口终局事务回收分支记录及排空引用（`1a818859`）。该事务耦合、
+提交回执丢失后的分支记录保留，以及释放后旧分支凭据无效的连接均待证。
+候选 `54592dfe` 在原事务内完成鉴权、同键重放与暂存写入后，再做新 Unload 的分支检查，
+检查通过才进入原提交。首次 Unload 父事务入口原先固定的六个源码文件与候选逐一匹配。
+此候选的同树版本通过本地 204 个生命周期测试。新版 `StandardRecord` 包含新增提交前检查；
+旧 SQL、Rust 到 Lean 映射和 V3 事务结论仍按原版本登记。
+候选 `0b3014ea` 将分支准入检查显式绑定原事务所有者、请求身份和源代。真实 Linux 抽取与本地
+调用方生成文件一致，调用方证明在既有提交和正常 Drop 合同下检查鉴权/重放/保存的原错误顺序，
+以及新增分支拒绝时的事务边界。分支 SQL 扫描在该片中是显式观察合同。
+首次 Unload 的原始六组原生对照在较早候选 `e3f9eeb5` 执行，包含两个调序反例。完整形式验收、
+当前候选的关联重跑，以及与分支预留互斥、窗口关闭和额度回收的实现对应证明仍待完成。
+
+候选 `1388de447126e025c9080557261d41baca48bbb4` 在 msra 通过[热分支窗口关闭的局部证明](../verification/experiments/hot-branch-close/README.md)。
+同一候选的三份实际 Linux 抽取连接分支关闭与占额状态、窗口退休和保存路径，17 份实物 Lean 文件的内核检查及原服务读回通过 22 项审计。
+真实 SQLite 正常、提前提交错误版与恢复版独立编译，错误版在重开后的原额度断言被拒绝。六项宿主路由回归另行通过。
+同一次物理 SQL 调用、活动事务、SELECT 五列观察与 DELETE 的准确行状态、受保护重开仍是待连接的实现条件。
+正式登记完整验收和当前候选的 KVM 系统验收继续单列。
+重启后未重新观察到来宾监听器时，仅对已经匹配原持久身份的分支返回暂时不可用。
+该调整位于分支数据授权的易失观察层，适用源码登记在 StandardRecord 输入清单。
+恢复可用和已撤销凭据继续拒绝分别由组件和 KVM 场景验证，此处未增加这些 HTTP 行为的机器证明。
+同一候选的原 Linux 退休抽取进一步确认 SELECT 实参为从原条数上限加一得到的 `u32`，DELETE 实参为原退休向量中操作键的完整 32 字节摘要。
+受保护 SQLite 夹具在现有记录多出一条时验证原实现拒绝并保留行和收件箱。把上限改为 `LIMIT max` 的错误版在指定断言处被拒绝，还原后再次通过。
+在同一生产源码的原 Linux 抽取上，检查器沿 `query_map` 的回调及实际 `FnMut` 字典定位同一行，
+核对按顺序调用 `Row::get<usize, Vec<u8>>` 的第 0 至 4 列。重复第 3 列的 LLBC 检查器负例被原断言拒绝。
+收到校验过的回执后，`actual_retirement_statements` 核对原 SQL、列序、上限增量和操作键摘要字节数。
+`msra` 复用原窗口与退休抽取及不变依赖，受影响的三个实际 Lean 文件通过内核及原服务读回。
+回调的原 LLBC 另经过六条返回路径检查，五条失败路径在首错处保留原错误，成功路径按顺序返回五个原值。
+隔离 LLBC 错误版分别提前读取后列和交换成功元组的两列，均在各自原断言处被拒绝。
+回调生成体的 Lean 精化、同一活动 SQLite 事务里的实际行更新与受保护重开仍待连接。
+
+组合候选 `e8b60d1a` 准备了两类当前源码检查。原生夹具从同一 SQLite 连接见证有界读取、
+按原操作键 DELETE、收件值与摘要的同事务 UPDATE，再从独立连接和受保护重开观察提交前后。
+提前提交以及省略操作键比较分别有专用错误版。形式侧补充原整数参数、已发行游标、五列原值
+和完整操作键字节的条件定理，并对透明 `load` 的实际抽取检查解码值、比较与原 DELETE 参数。
+候选 `4940a142cde23821a4aaf7a676d82b15a136fd60` 的 StandardRecord 重新抽取并通过内核和原服务的
+11 个文件、9 项审计。同一候选的 SQLite 原生夹具逐个编译并检查正常、提前提交、省略键比较和恢复，
+两个错误版分别触发原提交可见性和键匹配断言。原结果同时检查活动连接、提交前独立读回和受保护重开。
+候选 `3412755ca1f979d726c425b9419bd40e3bd34758` 通过 RecordReply 的真实生成体与两种错误版、JSON Wire 的真实生成体
+与信封错误版，以及解析器的正确和两份键顺序源码抽取。这些是各自原始输入上的定向结果。
+
+当前退休检查器额外核对原操作摘要的两次调用选择同一个 `digest::<OperationKey>` 和派生
+`Serialize` 字典，并核对原比较选用 `Vec<u8>` 与 `[u8; 32]` 的 `PartialEq::ne`。
+值定理在已审查的标准库切片比较、JSON/SHA 确定性和同一 SQL 活动连接条件下解释原 BLOB。
+原真实抽取、Lean 内核和原服务回执各自绑定其源码版本。完整选择条件、每个物理行效果与任意未知
+提交后的受保护读回仍是条件模型的提供方义务。有限的 SQLite 场景覆盖与正式 Stage1 验收分别登记。
+
+候选 `fac45fd9` 的游标与操作键两页复用原四份实际抽取，Lean 内核和已注册服务通过 14 项审计。候选 `5cfa5d39` 的操作键检查用同一份真实 LLBC 验证比较方法及摘要字典，比较长度和替换序列化字典的两份错误副本均被拒绝。
+热分支父引用也改变了 `DataLease` 的已抽取结构。由 `5cfa5d39` 实际重抽的运行体仍只读取本租约的计数与 `unknown`，两项读方法的生成代码仅更新原位置。原 A6 读合同与原缺失 unknown 的反例继续保留。父子引用流转、未知退出传播与实际资源释放由本轮组件和 KVM 场景单独验证。
+
+## 当前实现、工程验收与证明边界
+
+本节以 integration `216d038934e776b2c2f396ae6be90810046d9a97`
+（[#749](https://github.com/VeriInfra-Lab/sandproof/pull/749)，承接
+[#748](https://github.com/VeriInfra-Lab/sandproof/pull/748)）为本地证明切片的已交付基线；
+新增普通 Commit/Stop 路径的实测与未完成项在下文单独记录，不沿用旧输入结论。
+[#741](https://github.com/VeriInfra-Lab/sandproof/pull/741) 及
+[#742](https://github.com/VeriInfra-Lab/sandproof/pull/742) 的历史证据仍按原版本保留：
+后者候选 `29803da56dc7a5ecff0281a5efe4206e8be9e89f` 的完整普通入口已在 ning 通过
+（776.718 秒），四项普通 CI 通过；这些结果不等于全部形式任务或系统证明完成，
+也不替代 #743 后续修改的受影响检查。
+本页后续段落按各自源码保留历史证据；其中的“当前”“尚未”只适用于该段版本，
+不得用旧开发候选的缺口判断最新入口是否存在，也不得把旧实机结果外推到任意新修改。
+
+| 模块 | 已有实现与工程证据 | 证明、公共接线与剩余验收 |
+|---|---|---|
+| V0 公共底座 | 类型/算术、容器、JSON/Writer、并发/任务、存储与 OS 已有指定版本公共合同及局部证明 | 按实际调用补最小公共能力与实例连接；T0–T8 及 V0 未全部闭合，不先建设完整标准库或异步翻译器 |
+| V1/V2 中心决定与 Redis | 正式生命周期、继续/确定丢失、续期后再次卸载已接通；#683/#693/#700/#712 有对应工程证据。#729 已优化 Unloaded 查询，七个生命周期确认方法的无变化路径也已采用 | 新选择规则、原 Lua/CAS 参数与 Redis 调用、确认/未知提交、重启及纯决定到存储调用的对应仍须证明；工程结果不证明任意存储故障下可用 |
+| V3 协议与收件 | 唯一同步 load→完整查找/record→validate→save 链已采用；本批固定收敛沿用实际 Rust 和原证明提供方，SQL/摘要/memo 的局部结果见下表 | `protocol-convergence` 固定20包+3额外入口、27形式任务；完整封口还须同一候选的22 native组件、完整functional和公共形式入口，实际结果按 #635 的精确提交与原记录核对。该有限范围不替代原full/all，也不表示全部V3完成 |
+| V4 本地决定 | Pause/Resume、多代检查点、失败继续、未知恢复中的终止及已释放执行的 Destroy 均有生产路径；#748/#749/#750 的有限证明已交付，真实 Stop 派发与回执已接入，本片固定五项原生范围通过 | 一般派发绑定与同一轨迹正常接受见证已在原 3150 候选上通过四个有限范围的公共形式验收；完整 reducer/World、全部转换与 V4 系统范围仍未闭合 |
+| V5 SQLite 与编排 | 原事务已接 capture 授权/完成、唯一恢复、材料责任和精确终止；#712 的有限丢回执/重启代表已验收 | 实际 SQL、同事务快照、回调、提交未知、恢复/引用/退休以及原生动作的连接仍须证明；数据库行不自证物理效果 |
+| V6 真实宿主 | Full、旧 VMM 退出、LoadPaused、原候选激活、确定退出、精确回收均已接通；#693/#700/#712 提供有限真实 KVM 证据 | 文件/进程/围栏算法及实际调用的形式对应、未覆盖准备断点与其它 I/O 故障组合仍开放；不重复列为主体功能未开发 |
+| V7/V8 公开入口与数据 | 正式 create/query/unload/resume/destroy、owner/运行代校验、旧凭据拒绝与恢复重授权已接通；#712 真实在途写入撤销/排空代表已通过 | 完整鉴权/参数/Writer、锁/任务/SQL/relay 到实际调用及业务不变量仍须证明；不覆盖全部 Guest 协议或任意断线交错 |
+| V9 系统组合 | #683 正常两用户/两会话/两轮链，#693/#700 的恢复/继续分支及 #712 有限工程清单均有精确版本证据 | LC-G1–6、LC-P1–14、LC-I1–10 的真实系统组合与条件进展未闭合；完整 E1–E16/论文矩阵、两题发布验收及 test/main 晋升分别后置 |
+
+#1181/#1185 的中心候选继续调用原 `CenterAuthority::decide` 和 Redis 整包络 CAS。
+#1183 的恢复后台按原 Redis 操作保留唯一激活许可，只有原宿主的选定代、实际 SDK 监听及旧凭据拒绝
+事实同时核对成功才在同一 CAS 保存完成与新资料路由。新凭据绑定原 Restore 键和目标代。
+原 Destroy 的确切 Cleaned 可在同一 CAS 结清尚未发布的激活许可。已退出的执行不能发布，
+备料 reader 继续等待原宿主独立关闭。Redis、注册 mTLS、宿主来宾事实生产及公开 SDK 消费的
+实现对应尚未由局部模型覆盖。
+[CenterPublication](../SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
+其阶段投影来自 [中心记录](../sandbox-center-service/src/checkpoint.rs) 的
+`Record::is_duplicate`、`Record::observe` 和 `Record::view`。
+检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
+读者、物理后继和精确退额的实际 Redis 变更在
+[material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+历史 Fork 的确定损坏将证据保留在原操作行，按同一 Redis CAS 先进入清退，再凭原批次全量清理
+与同一 B 读者释放回执提交既有 `checkpoint_unavailable`。宿主损坏分类、持久回执和
+这条清退终局联结尚未纳入 CenterPublication 的定理；原局部模型的阶段投影函数未改动。
+中心仅在原 Save 和关联 Delete 的结果期限及各自窗口均结束、原宿主物理退役确认后，
+回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
+原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，
+现有局部模型尚未连接这些 Rust 转换、持久窗口前沿和宿主调度。
+原 Save 空间失败由 [save_cleanup.rs](../sandbox-center-service/src/checkpoint/save_cleanup.rs)
+保留持久的宿主清理阶段。只有同一意图、清单和宿主事实对应的来宾 staging 收尾及 C 继续
+回执才提交失败终局并释放中心额度。线上的宿主/来宾证据生产、稳定摘要、Redis 转换和
+旧 Save wire 兼容由定向工程验收覆盖，局部 Lean 尚无这些接线的实现对应。
+[#1182 原 Save 退出后终局](../SandboxModel/BranchCheckpoint/SaveExitSettlement.lean)是待验收的条件模型。
+中心首次认领原 Save 派发时保留父身份。原 Create 或 Resume 运行代的 Destroy Cleaned，
+或原批次、原成员、原始逻辑代的认证 Release 响应，在各自的 Redis 事务中保存退出事实。
+原父行回收后，这两项记录只允许 Observe 原键。若先前回包丢失，先提交原宿主失败清退，再提交终局。
+旧记录没有父身份时继续保留责任。
+历史入口的 Lean 义务对原父身份、载体代及成员证据采用布尔前提。Redis 重开、兄弟 Release、
+整机恢复后的旧物理代拒绝由定向工程用例覆盖。分支 Release 缺少逻辑 Restore 代时继续留责。
+旧 VMM 进程、原 staging 实体及精确源代的持久连接仍待宿主提供，原输入不足时保留原责任。
+
+模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
+中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
+线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。
+`checkpoint_fork_routes` 再核对原载体和版本，SDK 及实际宿主路由登记需在组合候选验收。
+`finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
+中心 `confirm_checkpoint_reader_release` 绑定这些字段及稳定摘要。
+这两条桥接暂沿用条件模型，未产生 Rust 抽取或 Lean 实现对应。
+历史 Fork 的确定性封存变化另由原宿主准备事务提交。局部模型仍复用原认证节点、
+原操作和读者释放条件。原 SQLite 派发标记、封存文件身份读回、PID 与启动时钟的
+守卫、损坏回执重开及私有传输在这一后继上没有完整实现证明。
+损坏回执的 wire 载体字段在普通与 durable 构建中共用，宿主仍由原 journal 解析原生载体。
+旧序列化字节与新回执的相等性由回归检查，不属于局部模型的定理。
+实际的 Redis、SQLite 与材料目录组合回归及分段回执证据按候选在 PR 记录。
+局部模型没有抽取这些 Rust 函数，也没有证明认证宿主端实际关闭读者、同步文件或持久 SQLite 退役。
+[#1185 退役寿命](../verification/experiments/checkpoint-retirement-lifetime/README.md)增加待验收的局部轨迹及退额见证，
+绑定 `752de856` 上原宿主读者/父边 SQL 和中心许可、认证回执及 CAS 调用的定向检查。
+目前未登记本页的内核、注册服务和原生错误版通过收据。SQLite/Redis/物理文件的完整实现对应及共享依赖实体回收仍开放。
+门 B 物理退役适配在原中心后台选择到期或已删除的保存键，经注册 mTLS 调用同一宿主退役许可。
+这段中心选择和认证传输尚未抽取或证明实现对应。
+关闭回复重放读取原 SQLite 中精确目标的 Released。仍处于 Closing 的目标继续核对来宾与中继。
+此读取路径尚未抽取或证明实现对应。
+公共 Close 的原参数重放、路由撤销和原点查询复用同一 Redis CAS 的分支行。
+此生产接线未抽取或证明为实际 Rust 实现。
+原中心、Redis 和宿主证明继续按下文各自的精确版本使用。
+当前候选的局部验证与待接线边界见 [#1199](https://github.com/VeriInfra-Lab/sandproof/pull/1199)。
+
+#1180 的宿主后续在原 SQLite 强制保留失败身份，并在原写者确认本地空间拒绝、精确临时文件及
+目录收尾后移除 Reserved 子材料和父边。未确认的传输、文件身份、同步或提交仍持原责任。
+Restore/Fork 按原候选序号和私有计划摘要提交 Prepare 许可。旧库已有未知记录没有新许可；
+Restore 还要在原 carrier gate 内核对 C 围栏和排空。上述实际文件系统、SQL 联动及来宾发送
+边界未抽取，既有局部模型和旧候选的 KVM 结果不能作为这次修改的证明。
+终态历史缩减依赖原中心确认关闭的公开请求窗口及其准确释放键。宿主按原窗口拒绝再接管，
+保留未确认阶段和仍关闭的原 C 围栏。中心窗口发布、清理调度及该事务的形式对应仍待验收。
+公开 Save 的空间失败经认证宿主返回原失败清单，使 Redis 进入原键 CleaningUp。
+只有同一捕获的清理回执持久后才允许 Redis 结算。来宾回收、宿主提交未知读回以及
+Redis 结算之间的实现对应不在原局部证明范围内。
+
+#1184 的 [HistoricalFork](../SandboxModel/BranchCheckpoint/HistoricalFork.lean)
+保持以原候选回执为前提的局部义务。注册宿主叠加候选以实际 Redis、SQLite 和原
+VMM gate 接口组合派发，准备、逐路丢弃及读者结算经过受控提供方回归。
+当前对应缺口包括新 mTLS 调用、实际文件流和来宾候选回执到形式假设的连接，
+以及候选 envd 激活、原 SDK 数据授权和实际 VMM 退出的组合证明。
+旧预备起点和历史派生的原证据分别绑定实际候选，详见 [#1201](https://github.com/VeriInfra-Lab/sandproof/pull/1201)。
+
+严格 Clippy 后继把原准备 claim、Restore 围栏及首次启动凭据复核拆为同一作用域内的步骤。原顺序仍由实际 Rust 和事务组件验收。
+`execution.rs` 与 `snapshot_restore.rs` 的字节变化进入若干 V3 冻结清单，原收据适用原已登记版本。
+后继的相关抽取入口、负例和冻结闭包须依原准入重新核对，SDK 与 Clippy 检查只覆盖工程入口。
+
+#1184 的历史激活候选把实际宿主准备、来宾 pidfd、固定 envd 原凭据探测和
+中心全批发布连接到原权威。此前局部模型只把认证回执与全批选择作为前提。新增
+mTLS、SQLite 准备/释放、实际来宾 cgroup/网络与分支 SDK 对应仍须针对精确组合
+验证。原回执、故障对照及实际 KVM 状态见 [#1201](https://github.com/VeriInfra-Lab/sandproof/pull/1201)。
+
+#1184 的保留载体选型在中心以原 B 修订解析受保护 Create 登记，并在宿主绑定
+实际本地模板 descriptor、原 scope 与原读者。替换默认写入配置仍要求同一中心受保护
+登记，原配置中未预登记的版本需另行迁移。HistoricalFork 局部模型继续以正确载体
+身份为前提。受保护部署允许同一整根模板名登记多个准确修订和对应材料身份，默认写入
+配置可单独切换，持久记录仍以原修订验证。该登记和解析实现的形式对应、完整冷启动链及
+同部署切换/回退的隔离实机仍待独立验收。
+
+#1199 的独立中心栈 `713fa579` 与快进候选 `643f4891` 的 Rust、测试、Cargo 和局部 Lean
+源码逐字节相同。后者只继承 #1197 的 `e321550c` 对 Stage1 总冻结清单的三条摘要调整。
+两条历史模型证据适用于同字节的 `CenterPublication.lean` 与 `MaterialAdoption.lean`。
+V3 transaction-source 的 `controller-service/src/lib.rs` 共享收据导出需要原来源准入复核。
+Create、capture-caller、四处 pause 及 protocol-convergence 的冻结还列出已扩展的中心测试
+根和 Redis 丢回包夹具。夹具变化要按实际调用核对，局部模型不关闭 Rust、两库事务、物理
+回执或完整 Stage1 对应的证明缺口。
+
+#1182 的公开 Save 接线合成后，专用 Save 领用仍验证原动作，旧工作区范围限制
+也在领取及发布前生效。真实 Redis/宿主接管和阶段 A 产品回执按实际候选登记。
+启动凭据复核拆分后继续持同一原锁并保持选项、执行代、工作区及凭据的拒绝顺序。
+该文件列入 V3 Create 与协议冻结输入，旧覆盖继续绑定原收据，当前候选需要按
+原抽取、运行时调用方和证据复用规则复核。局部发布模型仍以已确认宿主接管为前提。
+
+#1185 的宿主依赖释放准备新增原 SQLite 中按本地副本身份持久登记 Pending 与
+Completed 的组件边界。版本 cutoff 和准确副本身份共同约束同键重开。中心模板的耐久
+停用、宿主管理器的原物理锁、真实删除和目录同步仍须由可信生产消费者验证。该事务
+尚无正式证明，状态记录也不构成物理退额回执。
+
+#1185 的部署装配将 `owner_retention` 与所有冷载体一同交给原登记检查。省略、空列表、
+合法租户覆盖、非法配置及追加时的策略漂移由部署回归核对。此路径到实际 B 截止时间的对应尚未形式化证明。
+#1185 的离线追加入口从原 Redis 包络保留动态事实，只增加受保护静态登记，并使用原
+WriterLease、整包络 CAS 与未知后的原 payload 耐久确认。原 CAS 函数体保持不变。新增
+`append_checkpoint_carrier`、登记增量和实际宿主物理读者的对应尚未形式化证明。原
+Redis 和 HistoricalFork 局部证明继续按其原精确输入使用。单登记起点的真实宿主升级
+及回退另取受控实机证据。
+
+#1199 的独立中心栈 `713fa579` 与快进候选 `643f4891` 的 Rust、测试、Cargo 和局部 Lean
+源码逐字节相同。后者只继承 #1197 的 `e321550c` 对 Stage1 总冻结清单的三条摘要调整。
+两条历史模型证据适用于同字节的 `CenterPublication.lean` 与 `MaterialAdoption.lean`。
+以合入 #1197 的 `53a36abf` 为基线，#1199 正式树 `6260c5c9` 的 Capture 与四个普通
+Pause 原抽取根及错误变体仍使用逐字节相同的 `controller-core`。宿主 crate 根重导出和
+两个测试夹具改变了仓库级输入。宁上 `pr-scope-65nekzfx` 对精确 `933a7740` 运行四项
+真实 Redis Rust 回归及 `CenterPublication` 局部检查，构建已回收。未知提交用例覆盖
+真实 Redis noeviction 拒绝及提交后响应中断，均以原键观察原决定。
+
+同树重新抽取了首次 Unload 分类器、事务 caller 和公开 journal。分类器生成文件相同，
+事务与公开 journal 的主生成页差异限于原源码注释坐标。事务原生正确版和恢复版通过，
+单元交换、鉴权前移由各自原断言拒绝。两份 Production JSON 提供方生成的四页与原固定
+页逐字相同。Actual BLOB 七个独立视图经原 Charon/Aeneas 实抽，完整 IR 的变更限于
+宿主源嵌入字节及原注释位置，恢复视图完整值与正确版相同。相关物证、组件内核及
+现行准入仍按各自的实际候选记录。StandardRecord 的两条实际读根和六个外部调用以
+`30823332` 重抽，五份输出只改变私有捕获路径，原证明保持其 #1197 适用范围。
+首次 Unload 的局部证明以当前原分支顺序为条件，未覆盖后续组合新增的材料检查。
+局部模型没有关闭 Redis CAS、SQLite、物理回执或完整 Stage1 的实现对应。
+
+上述回执绑定独立中心候选。与历史分支候选 `752de856` 组合后，实际 Rust 与中心栈不同；
+SQLite、StandardRecord、原来源行、事务调用者、公开 JSON 和 BLOB 使用各自实际输入重新确定范围。
+合成树上的冻结清单和已有生成物须经原入口核验后才能登记该组合。
+
+与实际已合 #1199 的 `00b2f981` 合成后，`6b23effb` 全树与获准抽取的 `357c5dba`
+相同，树为 `b9459dd6`。宁上 `pr-scope-1201-cold-fork-leaves-zbgq6y8o` 的四个
+实际抽取组退出 0，原回执中保留各自精确输入和配对结果。SQLite core/wrapper 的 32 个
+直接输入及模式与 #1201 已验版本相同，配对哈希和 18 项审计用原双 IR 读回通过。新抽取
+的两个 StandardRecord 转发器仍调用原两个透明方法，六处外部调用和生成 Lean 的标记序列
+通过原准入检查。与此前内核项目逐文件核对时两份生成页的原字节不同，内核检查与抽取分开。
+来源行两页和翻译表与 #1199 已验输出逐字节相同。公开 JSON 两个生成方的四个原页面相同。
+BLOB 七个输出的生成 Lean 和翻译表也相同，完整 IR 的变更仅为三个宿主源文件的嵌入字节。
+两项原错误变体保持各自身份，恢复视图的完整 IR 值与正确视图一致。
+
+组合的事务 caller 新增透明的 `branch_then_material` 和对材料守卫的不透明实际调用。
+公开 journal 同样抽取出这一变化，首次 Unload 分类器的正文保持一致。既有局部证明及
+真实 SQLite 首错、放弃未提交事务、原键重放的原回执覆盖对应的顺序与调用。当前 Lean 开发检查核对了实际调用方的首错顺序、新材料错误到公开返回、记录与重放分流，
+以及两道守卫通过后使用原 owner 的提交。公开开发工程从本组真实抽取取得 journal，
+将原 profile 暴露的 helper 接到同组调用方真实生成的完整定义。替换为原实抽调序定义后，
+两项顺序定理被拒绝，逐字节恢复后原公开页再次通过。保留这三份开发原件和先前
+52 页的实际运行身份。新版公开 profile 的直接抽取和原服务签收另行记录。物理材料表、
+原读者和退役行的实际读取结果仍是具名前提。完整 Stage1 及两库同一原产品流程仍分别
+按各自入口验收。
+
+#712 的有限工程清单已全部交付，合入 `d97ac5cbcaad7855706e6467db242a4c4c1fb407`，
+与验收候选 `b81ae43e` 同树：七个代表场景为六场在 b81 实跑、一场 g 保留 `3f737da4`
+身份按明确影响核对复用，不称七场都在 b81 重跑。续期组合另有真实 Redis 正反回归。
+原始结果、普通入口的分阶段复用及历史失败见 [#712 最终验收](https://github.com/VeriInfra-Lab/sandproof/pull/712#issuecomment-6420507481)。
+“有限工程清单完成”不表示全部允许交错、全部边界函数或形式化证明完成。
+
+owner 已关闭 [#676](https://github.com/VeriInfra-Lab/sandproof/issues/676)，按 Redis 超时及
+保护性拒绝结论结束旧现场跟踪；#729 的查询优化已合入。历史证据和首次错误关联不足
+仍保留，不作为当前开放阻断，也不声称历史物理起因已经唯一还原。
+
+### 本批 V3 固定收敛：范围与局部证据
+
+本批共同生产 Rust 为 `8fc694185a4ccbe2ea181564ba860b14bea9f6e1`；后续
+证明/接线提交保留各自身份。下表只记录相应叶子的结果，不能相加作为公共验收通过。
+完整范围须核对 [#635](https://github.com/VeriInfra-Lab/sandproof/issues/635)
+及其交付 PR 中同一候选的普通封口、公共27项结果、CI和原始归档摘要；缺项不算通过。
+范围和复现入口见[第一阶段说明](../verification/experiments/stage1-protocol/README.md)
+及[原证明读回](../verification/experiments/stage1-protocol/original-readback.md)。
+
+| 视图及动作 | 已有的实际结果 | 尚未完成或不涵盖 |
+|---|---|---|
+| 原10包、11份原结果：REUSE | 36物理视图、462物理页；465项当前绑定相符，`ca2e4338` 根的11份原结果严格读回通过，原提交/CPU/revision/日志不变 | 不计为462个唯一文件或本轮新编译；直接读回不代替27任务及23项普通验收的总封口 |
+| 标准BLOB：捕获REUSE、数学RUN | `06835588` 原执行1612.203628秒；正确版及两错误版共177次物理文件检查、554次审计，完整内核/服务/结束检查通过，两错被同一性质拒绝 | 原3视图的执行身份保留；不是177个唯一文件，不覆盖异步外壳或任意BLOB调用 |
+| 标准Digest：捕获REUSE、数学RUN | `bc22dc2c` 原执行1887.184891秒；正确版及两错误版共217次物理文件检查、635次审计，完整内核/服务/结束检查通过，两错被同一性质拒绝 | 原3视图不包含SHA库实现证明或哈希单射；完整字节域与库条件仍保留 |
+| 标准Save：捕获REUSE、数学RUN | `bc22dc2c` 原执行2162.322943秒；正确版及三个错误版共257次物理文件检查、590次审计，完整内核/服务/结束检查通过，三错被同一性质拒绝 | 原4视图包含save-input-empty、save-tail-zero和delegate-input-empty；不由此推出SQL耐久提交或事务恢复 |
+| 双BLOB保存桥：REUSE | 当前真实数组调用6物理页、4审计原内核及严格同服务通过；服务补跑02为28.870443秒 | 这是上述10视图之外的桥；有限联合A4/B4只描述当前两个完整有序BLOB的整次SQL调用，不保证独立raw bind成功、恰一行或耐久提交 |
+| 当前Writer/JSON：REUSE | 原10页30审计的实际检查为91.6117766秒；`ca2e4338` 根的0.121338秒为原结果的严格读回 | 不是重新运行91秒；任意schema/库实现和async外壳不因此已证 |
+| SQLite缓存核心：正确结果REUSE、正式负例RUN | 正确8页18审计保持原35.816067秒服务身份；真实错误版被同一4项性质拒绝，3反例内核通过，末段服务补跑11.787844秒完整通过；`ca2e4338` 根逐字节消费原结果为REUSE。Ning原16测试及严格Clippy通过 | 原缺服务helper失败保留；局部组件不代替27/23总封口，也不覆盖同事务来源、完整提交/恢复和派发 |
+| 两个真实World读取：RUN | 原Charon→Aeneas通过21.415779秒；正式7物理页的内核检查及9审计完整服务通过62.534471秒，其中8项为本次读取目标 | 正常借用／候选为some的条件保留；不覆盖候选来源、终止作用、跨调用同一快照或完整端点。最终公共范围仍须准入 |
+
+生产已采用唯一 `lifecycle_inbox::sha256::digest`，Load/Save和所选旧调用交给同一原语；
+不是形式化证明了sha2实现或哈希单射。固定正常字节域、完整32字节、库及机械接线条件见
+[依赖合同](formal/dependencies.md)。`source_work`清材料时另一个空摘要调用不纳入所选六方法。
+
+生产 `WorldTransaction::commit_with/Drop` 已实际委托原41行memo核心，四个提交前验证器、
+begin/advance、SQL和恢复未被换成可信桩。已证核心负责清空先于提交、CommitUncertain不发布、
+确认成功才移交原candidate、rollback失败失效；原RefCell/句柄/回调的有限接线仍按B2/B4使用。
+候选来源、同一实际连接/事务快照、完整SQL/outbox/额度/寿命、data_version/autocommit及恢复、
+真实动作、panic/unwind/崩溃和async外壳仍为V5及调用方的开放义务，不转为外部假设。
+
+三标准包共10个视图、651次物理文件检查、1779次审计；这些是含重复的检查次数，
+不是独立业务定理或唯一文件数量。最早因72 GiB守卫而未启动数学的记录保留；
+环境恢复后使用原守卫完成上述执行。Digest两次数学前的接线失败也保留：一次为
+Blob提供方摘要陈旧，一次为私有捕获读回键未对应原目录；修正后在新输出完成，
+没有重跑已成功的Blob或Save，也不把失败父结果改写为成功。
+
+原服务启动失败、原旧生成比较false和839读回装载失败均保留；补跑/修正分别记录真实新结果。
+同一项的工具已安装、实际抽取、局部数学通过、原生范围通过、CI和全项目验收分别报告。
+
+### 捕获调用方：原版本公共交付已完成
+
+[#748](https://github.com/VeriInfra-Lab/sandproof/pull/748) 已合入
+`ae8e5a564ab3d81652a23acb2b99e242193fa3a2`，接通当前六字段 CaptureHandoff 的真实
+补偿与迟到 Commit 调用方。固定 [capture-caller 入口](../scripts/verify-capture-caller.sh)
+和 `proof_native_suite.py run --scope capture-caller` 已交付，不再标为仅待验收接线。
+后续 #749 在精确输入 `00d57c64aa8b46205bda291ebdb93c19c4d53862` 再次完成受影响
+capture-caller 的原生封口及公共形式入口，覆盖 36 份实际文件、131 条审计命令
+（119 个不同目标，包含重复审计，不是 131 项独立业务性质）。
+完整 Linux 基础检查在该稳定输入执行一次，另一有限范围依原完整凭据核对复用；
+实际重抽取、正确/错误版、内核和同一服务的完整文件诊断均保留。
+
+历史开发身份仍各自保留：隔离值层 `a00304af8e393c90b35f106017cff13c92f4ebc9`
+当时的 88.116 秒结果不替代上述公共交付；`d38f7667e6be7f36be55c977695455238eab6476`
+及 `d663c82587e2dd02d5651fc4cc372b62e1b8f949` 是后续接线前的开发输入。
+旧 `b6c54f7` 在负例证明处失败的完整 CLI 记录也保留，后来的成功不改写那次失败。
+四字段历史值层和生成物继续保留原适用身份，不以迁移它们为本入口前提。
+
+这些成果只覆盖所列真实 caller 的有条件结论；不表示完整 World、整个 worker、
+SQLite、物理 VM 或 V4 已验证。新增普通 Commit/Stop 根改变共享生成闭包后，
+旧交付仍适用于原输入，新组合须重新取得受影响范围的正式结果。
+
+### 暂停成功发布：原版本公共交付已完成
+
+[#749](https://github.com/VeriInfra-Lab/sandproof/pull/749) 已合入
+`216d038934e776b2c2f396ae6be90810046d9a97`。其最终验收输入为
+`00d57c64aa8b46205bda291ebdb93c19c4d53862`，完整普通检查、pause-publication 原生
+组件及公共形式入口均已通过，并复验受影响的 capture-caller；两份有限封口分别保留。
+暂停发布的实际导入闭包为 44 份文件、68 条审计命令，包含 32 项正确版和
+24 项错误版相关定理（含辅助引理，审计命令还包含导入依赖）。
+真实 Rust 仍由固定原 Charon/Aeneas 抽取，不是手写替代发布函数。
+原业务开发提交 `84ad4cb722f2915ce5baf464ebe92c08a0d489db` 与其检查记录保留，
+不把旧开发执行改写为最终候选执行。
+
+本片连接真实 `handle_publish_paused` 的以下性质：
+
+- 成功返回要求实际代码检查的记录、快照、围栏、命令回执、索引关闭及原计划条件成立。
+- 当前 Stop 回执绑定完整命令身份及当前尝试号；缺少逻辑效果行时保留原实现查询第 0 次尝试的行为。
+- 发布事件和两张表的更新与原函数一致，其余 World 字段不变；清除记录中的句柄不等于删除物理资源。
+- 满足正常输入条件时能够成功，并有 VM/槽索引均非空的具体见证；该见证属于函数输入域，不宣称从系统初态可达。
+- 唯一真实错误版仅绕过 Stop 拒绝检查；其实际生成函数能够在当前 Stop 为未知结果时成功，因此违反与正确版相同的 `RequiresStop`。
+
+[公共交付入口](../verification/experiments/pause-publication/README.md)使用同源
+`pause-publication` 与受影响的 `capture-caller` 两个有限范围，分别保留原生准入、
+实际重抽取、内核、完整导入闭包服务诊断和依赖审计。公共总根仅导入纯 `Conditions`，
+正错生成环境独立。上述通过结果只适用于该精确输入、工具和环境；新增共享根的
+候选不自动继承其通过结论。两份有限封口均不能称为 `all`、整个 V4 或已部署系统的证明。
+
+本片不建立 `ledger.input` 的完整请求绑定、特定操作状态合法性、全局索引完备、
+SQLite 持久提交或物理 VM 退出事实。这些连接仍由实际调用方、V5/V6 和 V9 负责；
+逻辑成功回执、快照字段及状态标记不能自行证明它们。
+
+### 普通暂停登记与 Stop：真实函数局部证明与公共验收边界
+
+数学和原始生成物基线为 `8578d9cb51dbb26b5fb764a323b197f267a51757`。
+真实生产 `worker::pause_stop::record` 处理 Commit/Stop，原 `handle_worker` 只有一处
+优先转发；旧两分支算法已迁入此处。机器对应针对 `record`、`execute`、
+`commit_snapshot`、`stop_vm` 及其实际调用体，不是手写替代业务函数。
+准确条件见 [V4 规格](formal/04-local-core.md#普通暂停登记与-stop-的函数边界)，
+运行规则见[登记与 Stop 组件](../verification/experiments/pause-stop/README.md)。
+
+局部检查覆盖 13 份正例源页，其中 `Conditions` 没有定理声明，其余 12 页共 91 个公开
+定理；正例 `Audit` 逐项审计这 91 个声明。唯一实际 Rust 错误版及其证书另有 65 个
+公开声明与审计，数量包含复制、查询和有限见证等辅助引理，不是 65 种错误。
+实际源文件经过原 Lean 服务检查；这些局部结果不替代完整导入闭包和公共批次验收。
+19 个正例、3 个错误版关键目标用于防漏，不能替代全部声明和审计。
+
+本片的函数结论分别为：
+
+- `record` 的域内/域外返回形状及成功执行的当前尝试、队列、待处理状态前缀；缺少逻辑效果行时保留原查询尝试 0 的行为。
+- 普通 Pausing Stop 成功推出代码实际核对的 VM、命令身份、非终止记录、冻结状态、栅栏、计划、交接许可及目标快照身份与 Durable/immutable 字段；实际 VM 表首匹配更新和 VM/资源索引两字段 frame 与真实 writer 一致。
+- 普通 Commit 成功推出实际快照/记录首匹配、参数、Pausing、原 VM、LocalSealed、计划/完整目标、当前交接及观察成功条件；没有加入 snapshot.owner 或 record 非终止守卫。
+- Commit 的原计划和快照更新、登记后的资格，以及按真实许可条件调用精确 Stop 入队；完整 frame 只允许计划、快照、资源索引及四个效果/队列字段变化。已有初始效果和逻辑行的保留结论单独检查，不把初始尝试 0 当作任意现有行的当前尝试。
+- 已实际撤销的普通 Commit 只改变三个材料登记字段，保持队列、VM 和访问状态；登记后的普通失败不一定撤销资格，不能把两种情形混写。
+- Commit 到后来 Stop 的原 generation 连接明确以中间 sandbox/VM 两表保持、后来使用相应完整 Stop 且实际成功为条件。后述派发切片已证明实际 Stop 派发步骤仅更新 effects，从而保持这两表并保留完整 Stop 绑定；这不覆盖任意中间动作或完整 reducer 轨迹，也不是 Tokio 自动提供的保证，不证明最终派发。
+
+正常接受有两类具体接口见证：Stop 的有效登记/许可输入能被真实 `record` 接受；
+Commit 的输入原先没有该 Stop 的 effects/logicals 行，实际登记后新建 Committed
+效果和完整逻辑行（原操作 origin、初始尝试、重试字段），并把精确 Stop 放入
+`effect_keys` 与 `inflight`。这是有限输入的非空见证，**不是所有合法 World 都成功**，
+也不是 V9 从系统初态可达或最终进展的证明。通用成功后更新结论与这些具体见证分别保留；
+索引成员保持等容器引理按自己的容量前提使用，不能暗中假设全局唯一或无限容量。
+
+错误版与 ning 的原生检查共用唯一 `native.mutate`。它只忽略真实许可的布尔结果，
+保留交接查询、None 拒绝和其它守卫。实际生成的错误 `record` 在其它守卫满足而
+交接 Revoked 的有限状态下成功；其成功、缺少许可及违反正确版同一个
+`RequiresPermission` 均有内核证书。它不是由工具、格式或编译失败代替的反例，
+也不宣称该受控状态从系统初态可达。
+
+原生组件的开发结果固定于 `c0d973193e83ffbc70c7eb81b30f18e1e93c43c9`：正确/恢复版
+各 9 项通过，错误版新编译成功且仅指定许可断言失败、其余 8 项通过，三版严格 Clippy
+和 7 个原回归通过。此前注释/格式失败的原记录保留。该微型结果不包含完整 `functional`。
+原 Charon/Aeneas、87 个既有类型声明及 11 个已审核外部模型的信任范围保持；
+正错模型仅作相应命名空间实例化，不引入新的业务公理。
+
+公共登记保留 `pause-stop`、`capture-caller`、`pause-publication` 三个独立有限范围；
+公共总根仅导入纯 `Conditions`，正例 Audit 和错误证书各自检查。候选冻结只绑定输入，
+不表示验收成功。**完整公共入口的结果、精确候选及原始凭据以
+[#636 本片验收记录](https://github.com/VeriInfra-Lab/sandproof/issues/636) 为准**；
+不能用本文局部结果替代该记录。同一稳定候选完整 `functional` 一次，另两范围仅在
+原键及全部证据校验一致时复用；不把三份有限封口称为 `all`、V3 或整个 V4 完成。
+
+外层唯一 `handle_worker` 转发由源码审查和原生连接回归支持，**不是整个 worker
+的一般等价机器证明**；Revoking 等原路径的保留也不扩展为全部终止逻辑已证明。
+V5 持久事务/回执、V6 完整 bundle/宿主退出与 V9 历史、身份/索引不变量及进展仍须连接。
+`Durable`、逻辑回执和 `Stopped` 标记不自证物理事实，派发两表保持等自有条件也不能
+整体移入依赖信任边界。
+
+### 暂停实际派发与确认：四范围公共验收通过
+
+原生和公共形式验收均绑定实际候选 `3150d354c068ff19d29ee1bfc85cc1b5074776e3`，
+源码树 `8db5a2c0491a1530f05fd0903c453bab77143c27`。报告更新只改变本页；上述执行身份、
+源归档和原收据保持不变，不声称报告修改后的源码树重新运行了完整入口，也不使用仅适用于
+两个 inbox-state 任务的跨报告复用例外。
+
+原 `pause-dispatch` 原生父范围恰五项全部通过：完整 Linux functional 一次，以及
+capture-caller、pause-publication、pause-stop、pause-dispatch 四组件。原入口耗时
+1064.597 秒，外层命令 1066.324 秒，原五项均实际执行（`uses.reused=false`）。
+本次形式验收复用这五项已成功的原生结果，没有重跑 Rust 测试；原封口及 5732 个证据成员
+逐项回读核验，原生 complete 摘要为
+`6e9c3e6cf84ae36cbbebe0cd798d9dbcec19b40c90c97dd5d53d0e9e27f557a0`，不传 Rust target。
+
+2026 年 11 月 4 日，原 `proof_batch step pause-dispatch` 及其 capture-caller、
+pause-publication、pause-stop 三个依赖范围完成首次公共形式封口，四范围均为实际 `RUN`。
+外层总耗时 1446.695 秒，`complete` 与 `formal_scope_complete` 均为 true；
+capture-caller、pause-publication、pause-stop 原模块分别为 278.988、328.169、363.465 秒，
+最外层 pause-dispatch 为 1401.565 秒且已包含前三项，不能重复相加。
+原重抽取、正确/错误生成字节对照、全部实际文件及本地导入闭包、同一固定 Lean 服务完整诊断
+和标准依赖审计均通过。四份独立收据保留各自范围；该结果不能作为 V3、默认 all、整个 V4
+或部署系统的完整证明。此前磁盘准入不足只保留为未启动的历史记录，不再列为本片当前阻断。
+
+本片基于 integration `d3004a46449c0a11982fb21a6853f56a43f3f689`，采用
+`edfeb932c808b03e4e2c8505c174646566d41efd` 的唯一 Stop 派发分支和
+`e5bbe04f67d979e2f4a54771c547b01937e128ec` 的可选共享借用及单点原方法判断。
+非 Stop 仍先执行原退休检查；Stop 进入共享的原守卫和更新体。释放记录的真实
+`command` 只构造终止 InstallFence，不能由此把完整退休验证算法当作已证明。
+
+固定原 CaptureCaller 的 19 个抽取根包含新增的 `effect::dispatch_stop`、
+`ReleasedExecution::command` 和 `effect::acknowledge_effect`。派发唯一更新体、
+回执写回及 `effect::insert_unique` 的两个原循环保持透明；Types、Funs 和 translation
+通过原完整产物逐字节比较。原 11 个外部符号及其模型不变，没有修改生成正文、引入模板公理
+或增加业务可信条件。`Option::as_ref` 使用原标准库函数体的透明抽取，正常 None/Some
+共享读取与实际调用体一同保留，不将参数改写当作新授权或资源所有权结论。
+本片改变共享生成闭包，因此 #748/#749/#750 的旧结论仍限原输入；当前候选由本次四范围
+重抽取、对应证明与完整诊断支持，不能把新成功追写成旧候选的新执行。
+
+前序数学候选 `283fb67991afd39fe10cff90374b510436230eeb` 及 `316a9272` 的
+局部实例唯一命名修正保留原 18 个直接文件、115.257 秒的局部结果；其数学/生成页连同
+清单、说明和工具链共 22 份输入与原生候选逐字节相同，但不以该局部结果冒充本次公共封口。
+10 个正向证明页列出 81 项声明，独立真实错绑页列出 57 项声明，含辅助与反例，不能折算
+业务覆盖率。同一轨迹的正常接受见证连接真实 Commit 从 Stop 初始缺失状态创建完整行、
+逻辑记录及两条队列，再把实际派发返回的同一 World 交给 Stop、两次实际确认及发布。
+这是有限合法输入域中的存在性结论，不是任意合法 World 必成功，也不是从系统初态出发的
+全部历史可达性。一般绑定性质不限制 effects 内其他行；修改范围同时依靠实际精确
+`Store.put` 更新定理及其列表对应。完整 World 不变量、外层 reducer 和最终进展仍须后续组合。
+
+原始命名冲突失败、`19c1563f` 无公共封口的局部组件、`79827648` 的 162 项限定准入回归，
+以及 `ce623c56` 首次 functional 失败和后续 355/63 项修复回归均保留各自来源与原结果。
+本次不重新运行这些历史探索，不补造旧 runtime/key/收据；稳定 3150 的原生封口与本次公共
+形式封口分别记录。四份有限冻结清单已由本次实际重抽取和证明验收确认；其余全局清单保持
+原版本及准确阻断，不因这四范围成功而直接刷新摘要。
+
+生产 `effect.rs` 和 `capture/continuation.rs` 还被
+`verification/create-delivery-inputs.sha256` 与
+`verification/protocol-convergence-inputs.sha256` 按整文件收录；这两条生产输入在
+两份清单的本片起点 `d3004a46` 均匹配，本片修改后新增失配，不能归为原有阻断或
+直接刷新摘要。Create 整张清单还保留原先其它 41 项失配，不能称整张清单此前一致。
+已静态检查的 21 份现存 stage1 翻译元数据未发现这两个文件的函数体，仅有未修改的
+`CaptureReject` 类型来源；这支持区分保守来源指纹与已发现的业务调用，但不是全部
+历史私有捕获的完整调用闭包证明。原 V3 结果仍限原输入；后续事务切片须逐包核对
+实际来源和适用性后处理两份清单，本派发片不重复运行完整 V3，也不称全局入口已通过。
+
+实际 `handle_effect_dispatch` 到 Stop 选择入口、Stop 回执到确认写回的外层调用连接，
+须分别说明机器证明与源码/原生回归证据；不称一般 receipt handler 已机器精化。
+确认写回不会自行证明物理 VM 退出、持久提交或系统最终进展。V5/V6/V9 的原义务保留，
+本片不采用并行事务线尚未验收的生产改动，也不扩大为整个 V4 或部署系统已验证。
+
+这里维护跨文档唯一的实现/验收状态摘要。目标和优先级见蓝图，接口规则见模块合同，
+故障矩阵与验收入口见测试清单；这些页面链接本节，不重复维护阶段状态表。
+
+#1187 的中心整机发布候选把原 Unload 冻结名单、宿主捕获回执和原 Resume 发布写进
+已有 Redis 包络。[整机发布事务](../sandbox-center-service/src/business/authority/branch_restore.rs)
+在同一 CAS 重查寿命、原捕获和活动分支，同时提交目标代、撤销成员的退额与新路由。
+普通观察走同一围栏。原 Unload/Resume 部分合同和历史冻结范围继续按登记版本使用。
+原批次名单表示、Redis/宿主分布式对应与新 VMM 的实际回执生产者仍需联验；
+中心定向回归使用真实 Redis 与受控的宿主回执。
+无活分支时原名册仍按原 Unload 持久化；空名册使用同一捕获摘要、目标身份及持久 Resume 许可。
+该回归的宿主回执由夹具提供，实际空名册的来宾就绪另走实机验收。
+[WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+在确认名单槽位的假设下建模撤销、到期与原选择重查。该局部条件不提供 Rust、Redis 或宿主实现对应。
+
+传输修订 `97298cd1` 将两种可选回执装箱，在已鉴权的命令读取入口依次检查查询串、
+HTTP 方法和请求体。数据请求沿原先的三个前缀分派。上述局部模型的输入未变。
+原传输源码在 19 份冻结清单中有 37 条引用，在修订前的 `b025a80d` 已与登记摘要有差异。
+这些登记版本的结论仍限于各自原输入。原 JSON 格式回放、实际 mTLS 分派和来宾实机回执
+分别按工程用例验收，新传输源码与形式模型的对应仍待验证。
+
+中心的 CI 整理从原查询投影抽出 Create 观察结果的错误映射，从配置装配抽出私有构建解析和
+整根登记归一化。原授权、错误顺序和局部模型均未变。查询与部署文件属于既有全树冻结输入，
+其登记摘要在整理前已不同。该版本以公开 API 查询和受保护配置的工程回归核验，未更新冻结摘要。
+公开查询若驱动受保护 Resume 完成，在同一回复期限内对原恢复操作做当次宿主观察，再返回 Running。
+空名单 Redis 回归覆盖这条调用边，局部发布条件仍按原输入与假设解释。
+
+后继中心候选持久保留首次安装许可，并以原 Resume 和分支关闭选择器记录追加清理。
+局部模型另外区分追加撤销的路由和额度。初始宿主安装回执只能发布现行保留成员，
+已经追加的清理仍要求目标代对精确成员给出消除回执。真实宿主增量 770 和 Redis
+持久模型与实现的对应仍待联合验收。
+
+产品接线将空名单与非空名单写入同一原 Unload 事务。原 Resume 先以受保护调用驱动
+原宿主许可和逐成员清理，再经独立设备观察与发布事务重查原父代、当期选择和实际收尾回执。
+部署默认关闭，仅显式装配已登记的门 C 整根修订。此批保持 WholeMachinePublication、
+首次卸载 guard 的 Rust 抽取根、原正反例和生成 Lean 字节；它们只覆盖各自的原条件。
+新的中心应用、受保护传输、宿主恢复和 Redis 联合轨迹没有 Rust 对应定理。
+中心、恢复和传输源码也属于既有批次的保守冻结来源，旧封口继续绑定其原树。
+门 C 的空成员、保留两支和暂停期间撤销仍分别以同一候选的真实现场回执验收。
+
+中心 CI 修订把已随子候选验收的原分支选择参数前移到父提交。关闭键冲突校验抽为同模块方法，
+仍在原位置按部署、生命周期键、检查点键的顺序判定。原 [WholeMachinePublication](../SandboxModel/BranchCheckpoint/WholeMachinePublication.lean)
+及模型输入未变。中心元数据文件属于既有证明冻结输入，旧封口保留其原始适用树；
+这个源码重构和原 Redis 事务的实现对应仍待验证。
+
+原分支安装回执持久化后，公开父会话查询只重查原进程、原恢复绑定、安全围栏、新凭据和管理监听；
+首次及重复分支发布仍逐成员复核原安装，追加清理仍独立使用原成员回执。原 SQLite 分支正常关闭和重开
+验证两种查询范围及原绑定保留。正常关闭后的父进程观察和首次分支发布的端到端对应仍待实机与证明。
+
+宿主整机恢复在 Full 捕获和重载时重新核对受保护启动计划、内核身份和恢复后配置。
+门 C 的 MEMCG 模板按独立修订、固定根盘摘要与原 SDK 默认值登记。
+[宿主启动准入](../sandbox-node/src/linux/credentials.rs)和
+[快照重载](../sandbox-runtime/src/snapshot_restore.rs)的 Rust 定向回归覆盖旧启动计划、
+错误材料和目标代监听拒绝。旧冻结结果仍绑定原登记输入。本次 Rust 路径、实际
+Firecracker 配置读回和宿主回执到中心发布的组合尚无实现对应证明。
+
+源观察对携带热分支启动标记的父 VM 仅接受已封存的 Gate C 来宾，并重查原代描述符和当前受保护登记。
+普通热分支父 VM 和其他整根修订仍被拒绝。该节点准入条件由定向 Rust 回归检查。
+名单局部模型、首次卸载 guard 的 Rust 抽取根和 SQL 顺序没有变化。
+源观察及凭据文件进入捕获调用方、暂停派发/发布/收据/停止、Create 投递和协议汇聚的保守冻结，
+凭据文件另进入有界写者和使用点清单。旧收据继续绑定原输入，未重签这些冻结。
+从源观察的新模板准入到空名单物理退出和后续恢复仍以真实门 C 轨迹核验。
+
+Full 子工作器在 Ready 前以同一受保护模板登记核对启动内核、根盘和设备计划。来宾
+范围、已接受原动作和原 SQLite 放行继续走原入口。原 Gate C 帧已证实空名单冻结，
+旧子工作器在 Ready 前拒绝实际整根模板，并留下 `NeverReleased`。新定向核对同一
+有限帧的普通模板、Gate C 及错误登记、设备、预算和来源。旧保守冻结继续绑定原树，
+子工作器的模板和管道握手未新增 Lean 实现对应。实际 Full 派发、原 VM 退出和恢复
+仍需新候选的完整设备轨迹。
+
+节点独立库通过宿主应用合同读取原 `HostBranchParent` 的 sandbox、VM 和执行代。
+仅持久日志的原父类型实现此合同，原序列化、事务和身份解析保留。
+此变更触及包含宿主合同、模块入口和节点适配的保守冻结。旧收据仍绑定原输入，
+独立库的依赖边界和三个宿主适配入口须由原生构建核验。
+
+## 单机模板缓存与评测容量：实现变更的证明边界（#775）
+
+`PhysicalTemplateCache::peak_bytes` 和 Python 安装预算按同一公式计算：宿主模板缓存的
+有效负载按一份总额计，元数据另计。准入时，`TemplateCache::prepare` 在同一状态锁下检查
+已发布模板与所有在途下载的完整声明之和。重启扫描也按该总额检查，并分别核对在途
+文件的实际长度。`artifact_client::download_to` 以声明的长度为写入上限；发布使用原目录
+改名，没有同时存在的第二份有效负载。结果不明时，原在途预留继续计入总额。在途下载
+子限额、元数据、inode 和启动余量仍由原检查约束。
+
+预建原题使用中心独立计费的静态模板目录，且不启用私有构建发布入口。动态模板登记库
+保留元数据预算，产物上限设为正数 1 字节，无法录入包含内核和磁盘的构建产物。这个
+设置只用于预建原题运行入口。
+
+当前依据是 Rust 调用链、同一文件系统的目录改名合同和针对性验收。尚未机器证明实际
+写入、改名及恢复观察共同保持该总额。Create、协议汇聚、Pause、SQLite 和公共来源
+清单等仍包含 `controller-service/src/physical_storage.rs` 的旧输入摘要；适用新实现的
+证明须先核对实际抽取和调用范围，再更新摘要。
+
+单运行池的快照项目不再计入固定启动字节峰值。原捕获事务从原规格和未退休记录计算
+新增物理写入及后续恢复写时复制责任，独立检查逻辑材料额度、卷总容量和即时空闲。
+原快照字节、摘要、资格与结算凭据继续按原合同核对。此改动涉及 Pause 的实际准入、
+失败前置条件和 LC-P11，A3 需要覆盖同卷整文件克隆的空间效果及部署开销上界。
+新准入与 Rust 调用对应须重新核对，原证明仅适用于原输入。
+
+恢复后的探测与数据连接可以竞争同一个宿主 helper 锁。#775 的数据入口新增有界等待，
+仅接受启动前确定的锁争用。重新尝试走原授权，原撤销继续生效，请求体和已经启动的中继
+沿用原所有权规则。V7/V8 仍须连接实际锁、等待、权限核对和精确派发；历史数据许可试点
+适用于各自冻结的 Rust。单机空间准入和 LC-P11 的实现对应仍按前述范围核对。
+
+## 当前就绪观察按原沙箱修订号复核（#775）
+
+基于 `5c9000ccb7e45b38c9545226fc7319dfc95605e1` 的服务修复复用原 SQLite
+`sandboxes.revision`，在宿主 I/O 前后核对同一沙箱的修订及原完整候选字段。
+全局原生输入流水号保留单调检查和最终审计输出，但其他沙箱的增长不再使本次观察
+自动失效。寿命、凭据、意图及现场核对仍独立执行，不新增持久状态或修改核心规则。
+节点另区分已分类的可选 helper/route 标记消失与永久登记缺失；前者不提供排空或释放证据，原名称、位置、父路径、属主/权限及实际退休检查保持。该并发文件观察连接尚未证明。
+此范围缩小后的前后对应、原 SQL 修订单调性及其他维护输入不影响相关事实的连接尚待
+抽取和证明；旧要求全局流水号完全相同的证明不能直接背书新代码。
+
+## 原 Pause 请求前失败分类（#775）
+
+基于 `74a19d4e3d7987cb110d4ff86cc925c7cbed5fc4` 的节点修复在原 Pause 调用点
+区分只读准备失败与 API/后置核对失败。前者通过模块内错误类型进入既有明确失败回执，
+后者仍保留 Unknown；不改变核心未知冻结、捕获和终止的限制，不回填历史未知回执。
+该分界、闸门在请求期间的所有权、错误类型不能由外部输入构造及真实原调用链的连接
+尚未抽取或证明。原 SQL/核心回归与 KVM 验收分别提供功能证据，不构成形式化完成声明。
+
+## 快照校验失败使摘要缓存失效（#775）
+
+基于 `74a19d4e3d7987cb110d4ff86cc925c7cbed5fc4` 的修复让原 SnapshotStore
+核对持有自身缓存锁，并先取走旧记录；所有核对成功后才写回。任何失败都使下一次重新
+测量，另一并发打开不能在失败之后写回其更早的缓存。仍依赖原封存材料不可变及可信
+写者关闭的合同；不将时间戳当作任意写者环境下的内容证明。新互斥、失败失效和成功
+发布路径尚未抽取或证明，功能回归不能替代实现连接证明。
+
+## 节点 JSON 文件缓冲读取（#775）
+
+基于 `ef36ad115d4755c6c571227d2e14d5b5a1372fb5` 的并发性能候选仅在节点原文件
+读取与 Serde 解析之间加入固定 8 KiB 缓冲。路径、权限、字段/身份检查、原锁和同步顺序
+保持，超时及健康判断未调整。实际底层读取粒度变化，旧按读取调用描述的连接不能自动
+沿用为新实现证明；后续需连接完整文件字节、EOF/错误传播与原字段解析条件。
+同一候选还将工作目录的槽位定位改为原位置表中的唯一沙箱/代际及指定文件完整绑定核对；
+保留原位置表与未知文件检查。后续实现连接需覆盖此查找路径，不直接沿用目录遍历的结论。
+本批以功能回归和实机对照验收，不新增公理、不修改 LLBC/Lean 或工具。
+
+## 按操作核算物理余量（#775）
+
+基于 `f60c279f496ec1e5cb47915b13f7461dd4ab2776` 的功能候选调整启动、创建、
+恢复准入、模板下载、公开发布和健康报告使用的物理余量。固定完整增长及原逻辑额度不变，
+即时空间检查使用具体操作的新增上界和公共收尾余量。暂停继续使用同事务计算的材料责任。
+这一批没有更新 LLBC/Lean 或冻结记录；旧“完整峰值空闲”相关结论仅适用于原冻结输入。
+后续须证明新计算的算术界、各入口使用同一配置，以及逻辑额度、并发准入与物理责任的组合。
+测试与实机结果按交付 PR 的精确提交记录，不据此声明机器证明已经迁移。
+
+## 普通创建的写时复制（#775）
+
+基于 `cab5efee205ec52706c417a841bf192f8047c9bd` 的性能候选在同一运行中布局内复用
+最近一份未变化封存材料的摘要。实际文件重新打开、清单读取和身份/预算检查仍执行。
+该缓存及其与重开、退休的对应待后续证明，旧快照读取证明适用于原冻结输入。
+成功发布还传递该次实际校验结果；恢复时依赖原整文件克隆原语的内容保持合同传递源摘要，
+目标新 inode、长度、权限、同步和前后源身份检查仍执行。中心模板检查复用当前进程的
+最后一份不可变材料记录。这些性能改动只有工程验收，未新增机器证明或刷新冻结输入。
+
+普通创建的实际调用链已接入原 A3 整文件克隆原语。节点在 VM claim 创建前将
+`Runtime::launch_verified` 打开的模板 FD 与原摘要核验所得的文件身份比较。
+从该 FD 克隆到原 jail 的新 inode。目标目录 FD 直接来自原 jail 登记核对，
+受保护模板允许组及其他账号只读，原快照材料仍要求仅所属账号可访问。
+原属主、权限、文件和目录同步及失败后清理
+仍由自有 Rust 实现。旧逐块复制及其专用测试已移除。完整调用对应、异常结果
+与清理组合仍属于 V6，逻辑容量上界不按共享块缩减。
+
+本批功能改动基于 `c265145f5614535c068c464bc37b6162edcdc45c`。
+Runtime 和 Node 修改涉及捕获调用方、Create、暂停派发、发布、回执、停止及协议
+收敛的整文件冻结输入，原结论仅适用于原输入。本批不刷新证明冻结记录。
+实际 KVM、磁盘峰值和本调用链的实现对应仍待验收。
+
+## CoW 捕获与恢复：实现变更的证明边界（#744）
+
+基于 integration `84a6a4663619c6fc9d9fed9d957bd83b47f2c206`，捕获 store 与恢复私有文件
+改用同一原 FD 整文件 FICLONE。恢复使用 `SnapshotBundle::clone_for_restore`，按原长度
+读取实际目标并核完整 SHA-256，保留原 source stamp/entry、独立 inode、UID/GID、模式及
+文件/目录同步。File backing、原 claim、具名 pin、不可逆执行标记与回收资格不因克隆
+成功改变；logical Full 仍是自包含文件集，允许文件系统共享块，不是增量链。
+
+同挂载是自有策略：`require_same_xfs_mount` 对原 FD 核对 XFS、设备及可用且相等的
+当次 MNT_ID；内核允许同文件系统的更宽范围不直接授予本项目权限。内部布局记录
+version 2 只在真实克隆探针、读回、同步、精确删除及原目录同步成功后发布；旧布局
+version 1 拒绝，不自动迁移。原配置/目录身份保留，重开不再写探针，也不持久化 mount ID。
+`MaterialProject` 保留原 store FD 并对目标目录复用同一挂载检查。上述源目标绑定、
+探针失败锚点保留、版本拒绝、标签与重开连接均为新增/变更的自有 Rust 证明义务。
+
+Linux/XFS 的写入隔离按[精确 A3 合同](formal/dependencies.md#a3整文件-cow-克隆的准确边界)
+采用外部条件；同挂载/reflink/项目配额的预检、原源目标绑定、摘要/尺寸、冻结无写者、
+发布与错误后持久责任仍是 V5/V6 的自有证明义务。本批修改过的 Runtime/Node 调用不能
+由旧复制实现的定理或实机结果自动背书；旧值层身份/重放及 Metadata 守卫只按其原输入
+复用，新生成体与边界实例仍须在后续证明批次重查。
+
+本节登记的是新实现和未证范围，没有新增 Lean 定理或更新公共生成物/冻结记录。
+受影响普通测试、真实文件与 KVM 是否通过只按 #744 交付 PR 的精确候选记录，不以
+helper 可编译或新合同已写完报告验收通过。逻辑预算保持保守全量上界，不从共享块占用
+推导允许提前删除、退额或后续 CoW 写入不会失败；#745 自动回收仍单独处理。
+
+## E9 位置复用后迟到动作的工程验收范围
+
+[E9 验收场景](testing-plan.md)的独立增量覆盖位置复用后的旧材料回执及旧 Stop/Cleanup
+重放，来源见 [#641](https://github.com/VeriInfra-Lab/sandproof/issues/641)。改动的 Rust
+只在 `controller-service` 的 `source_work/tests/material_retirement/application.rs` 测试中。
+真实 SQLite 回归使用受控宿主回执，检查数据库重开后旧回执只能结算原材料计划；物理
+位置复用、同伴仍能执行命令及实际资源回收以各自 KVM 场景在最终候选上的记录为准。
+
+七份既有冻结清单收录上述 Rust 测试文件，其中五份也收录实机场景共用的
+`tests/system/lifecycle_unload_retirement.py`。该工程增量分别新增一条或两条输入失配。
+历史定理保留各自原输入和适用版本；相应证明批次核对完整闭包并执行原有验收后，
+才能更新冻结记录。迟到回执的实现对应和系统组合仍按原证明计划追踪。
+
+## 后继接管后的材料退休：变更与待证边界（#745）
+
+本批基线为 integration `da45aa1e934ee6931f6c45ea517419992811757d`（[#746](https://github.com/VeriInfra-Lab/sandproof/pull/746)），
+其源码树为 `3dc632b2bd43c738564f43da83c81b4cfe268ece`。目标是在原 SourceWork、SQLite、
+后台维护和 Node/Runtime 删除链中统一终止与后继持久接管两种退休原因，按材料身份
+推进 Held→Retiring→Settled。旧释放事实须在原 R1 释放与 B 成为 Unloaded 的同一事务
+固定；新引用关闭、具名使用结束、固定删除计划、锁外物理 I/O 及回执结算均是实际
+自有实现的证明义务，不由当前终态证书、文件缺席或独立 CoW inode 性质提供。
+
+新退休选择、原释放事实保存、恢复 material-use 关闭、持久结构/编码校验、计划续做、
+原后台调度及精确结束/删除提供方须按最终修改的 Rust 和实际调用闭包重新核对。
+特别需连接后继再演进或续期不使旧合法计划失效、未知仍保留责任/额度、旧 Resume
+不重载、重复结算不双退额及回收受阻后的原容量拒绝。V3 原完整请求绑定和重放结果
+只能按其适用版本作为条件来源，不能推出物理无引用；相关编码/校验若改变，受影响
+检查仍须由对应负责人核对。
+
+本批没有新增 Lean 定理、不迁移历史证明、不刷新公共生成物或冻结摘要。
+CaptureHandoff 既有值方法及历史定理只保留原输入和 Step 闭包的适用范围，新 GC 不
+自动进入其覆盖；改变相关字段或转换时须另行重新抽取并检查对应引理。新增材料级
+业务不能整体列为外部可信假设。普通/组件/定向真实系统的实际结果只按 #745 交付 PR
+的精确候选记录；本节的合同和入口说明不表示已实测、局部机器证明或整套验收通过。
+
+### E11 材料故障回归的证明输入范围
+
+Refs #641、#888、#896、#897。相对 integration `43d19a9fa6ee85eb8b0990dea3661e3afae44277`，
+XFS 配额、清单短写和删除续做的 Rust 改动限于 `cfg(test)` 下的
+`snapshot_store_tests.rs` 与 `snapshot_material_retirement_tests.rs`。
+`capture-caller`、`create-delivery`、`pause-dispatch`、`pause-publication`、`pause-receipt`、
+`pause-stop` 和 `protocol-convergence` 的冻结清单按整文件收录这两条路径。七份清单在父版本
+已有其他失配，本批各新增这两条。历史形式结果继续按各自原输入和已验收提交使用。
+后续相应证明批次核对实际输入闭包并完成原验收后，再更新冻结记录。工程用例的范围见
+[验收清单](testing-plan.md)的 CoW 文件与后继材料回收章节。
+
+## V3 Create 的固定交付范围
+
+固定同事交付点 `083580e59f66d185bb1d7a8a7c4a222a19cca17f` 的 12 个 Create 包，
+经 `create-delivery` 公共 profile 登记为独立有限批次；不包含未发布的 identity/SQL
+后继候选或 Resume。生产只使用当前一条 Create 实现，selection/successor 的旧
+`candidate.patch` 保留来源，不再套用到当前正确版。各独立生成库保留各自命名和导入环境。
+
+登记范围为真实调用的选择/全文重放、owner 检查及排除自身后的后继计算、完整字段安装、
+容量与高水位、deadline 受检转换、泛型调用次序、固定 ID、两个 SQL 参数及标准适配的
+完整值读取和两个阶段 receiver 绑定。正错版共用同一性质；adopted 两个正例另与普通侧
+13 个真实变异对应。42 个形式视图和 66 个普通视图是验收义务数，不能当作独立定理数。
+
+公共接线、冻结清单和开发记录不自动构成证明通过。精确稳定候选的 RUN/REUSE、
+原始文件/内核/服务检查及普通机封口由 [#635](https://github.com/VeriInfra-Lab/sandproof/issues/635)
+与本批交付 PR 记录；只有这些原始证据全部通过的提交才能采用本范围结论。
+本批还须保持既有 capture-caller、pause-publication、pause-stop 三个有限公共入口
+在同源候选可用；它们各自保留原范围，不与 Create 拼成 full/all。
+
+结论以[Create 接口条件](formal/dependencies.md#v3-create-同步流程的接口条件)为前提。
+RefCell 的有效只读区间、固定格式与 SQL Params 使用条件仍属 A6，物理数据库执行属 A4，
+当前 candidate/事务/连接的实际来源与连贯历史归 V5。泛型流程与标准适配分开检查，
+值相等不证明物理事务同一性；不认领持久提交、恢复、JSON/TLS 或部署系统完整正确。
+默认 full 保留全部原目标及新登记；旧全局冻结、旧包来源失配与 #337 不因本范围通过而消失。
+
+## V3 同步收件链采用：已合入与待验收范围
+
+基于 integration `9be262ea99f59726df1572ec5e76345da0ec0f3c`，
+`codex/proof/635-inbox-integration`（[采用 PR #741](https://github.com/VeriInfra-Lab/sandproof/pull/741)）收拢 #723–#728、#731、#733–#738、#740
+自身增量，已由 squash 提交 `41129b1d278e5bba7e69ce57be97d5fb40ad37b1` 合入 integration，
+继承 #739 已采用的实现；历史源码与回执不改写。代码合入不表示完整证明或正式验收完成。完整切片为 load、全文
+查找/重放/record、完整 validate、编码/预算/digest/save 结果分类，规格和未闭合条件见
+[V3 采用边界](formal/03-protocol-inbox.md#6-同步收件链的采用边界)。
+
+该合入提交的生产改动限 `controller-service` 的 capture、capacity、checkpoint/config
+及 lifecycle_inbox 的 codec/model/native_retirement/renewal_confirmation/unload_resolution。
+采用完整校验所需具名循环、Graphic/Terminal/Retirement 编码接口及 load/save
+效果接口，标准实例继续调用原 JSON/SHA/SQLite。保留当前全文查找与 record 辅助函数，
+收据/shape 与 record 共用原 Session.last_entry；没有第二条业务算法或备用写入口。
+Maintenance/Capacity 的必要改动限配置读取与纯值校验表达，不改状态、事务或物理算法。
+
+开发证据仍绑定 `5d88c98062e0ad99b91639c7c210dfc0606035cd` 的采用源码，
+不因 squash 合入自动迁记为 `41129b1d` 或后续组合提交的正式验收：
+controller-service 局部编译、87 个准备视图的源变更核对及登记回归通过。
+公共 load/authenticated/record/validate/save/state 共同视图重新抽取后，
+184 个真实文件的内核检查通过；原同服务诊断及 743 项唯一审计也已完成。
+首次服务初始化超时的 `complete=false` 报告保留，成功服务续验另记，未重写原失败。
+执行来源的正确版和三个实际 Rust 错误版均完成原驱动检查；错误版在编译、抽取后
+以同一完整合同取得反例。配置改动文件及其三个实际错误版的局部检查也已通过。
+这些结果是限定的开发证据，不能代替登记的全部正式义务或 ning 封口。
+
+[本包根级输入清单](../verification/stage1-protocol-inputs.sha256) 已补齐本批组件，
+仅作为新批验收的准入输入；模块清单迁移字段也不充当成功回执。#742 候选的普通入口
+已通过，范围见本页摘要；当前 43 组件的正式原生封口、完整 V3 形式入口与共享受影响
+证明验收仍未完成，原始证明证据的可读交接仍待确认。
+未完证明、适用版本核对及相关测试由 V3 负责人补齐，主控仅负责集成与准确登记，
+不以合入替代 V3 交付；E2E 与发布晋升后置。旧候选通过不迁记为合入版通过；
+全局冻结与旧首链阻断及本批新增影响分别报告。
+
+## V3 统一集成：#739 历史续验范围
+
+本批从 integration `d97ac5cb` 导入 #686–#722 中冻结的 34 个 V3 PR 自身增量，
+并合并 integration `054d9f04` 的中心确认更新；不导入旧工程基线。采用 #698 的现行
+Continued-Unload / StateLost 合同，保留原版本负例的来源。收件查找/记录、寿命、
+续期确认、卸载决议、有界编码和实际封套路由采用必要同步拆分，生产保留唯一实现。
+真实 Rust、固定 Charon/Aeneas 生成体、接口条件及错误版分别由原驱动检查。
+
+实现与验收接线冻结于 `4fc3689f787eff8b51826e9932bb129406a9cb4e`，
+树为 `154abfde329b16c29a3f90641b65f1b41ef3d179`。本批已完成有限范围的分阶段验收：
+
+- ning 原 `stage1-protocol` 原生入口 30/30 组件通过，包含完整 Linux 基础检查、
+  工作区测试/文档测试、工具回归、严格 Clippy 和诊断特性检查。耗时 2557.083 秒，
+  39 条独立执行、1 次同批复用；原范围准入退出 0。完成记录 SHA256 为
+  `60dceab750ef0ade2300eaadde886375968bd437d7525193898257f67653247f`，
+  `scope_complete=true`，`full_native_suite_complete=false`。
+- msra 的原 `83851583` 批次完成保留组件 5/5、登记任务 63/63 和三组来源准入回归。
+  最后的汇总器漏收保留组件两条已实际通过的 Request 错误版审计，原入口退出 1，
+  原父记录仍是 `complete=false`；未把它改成成功。
+- `83851583` 到 `4fc3689f` 只改汇总器、其回归及对应输入摘要；Rust、Lean 定理、
+  生成物和 63 个驱动未改。按本批批准的续验，已核对 63 份完整子结果及其摘要、
+  95 个实际视图中的 2715 条文件摘要记录和 95 份服务日志。工具环境、LLBC 和生成物
+  另按 owner 明确确认未变处理，没有把该确认写成新一轮全量实测。
+- ning 的续验控制脚本 8 项正常/拒绝测试通过。msra 独立续验复用上述 63 项成功
+  子结果，重新执行汇总；621 个必需唯一审计名称全部覆盖（162 个模板、623 个声明
+  位置），实际汇总 1013 个唯一名称，62 个保留 Protocol 文件具有正确视图覆盖。
+  续验退出 0、耗时 3.073 秒，没有执行新的叶子证明。新报告 SHA256 为
+  `a754314c51b93431381a358e58f5408acde5e0608e8ca0667ec41cdae910d7b7`。
+  这是本批证据续验，不是重新执行 63 项，也不生成全项目成功回执。
+
+本批覆盖同步值、当前生成函数和收件纯核心的条件性合同；不是完整 V3 或部署系统
+证明。标准 Serde 实例尚未采用，容器/借用与薄适配条件仍须由调用方满足；事务
+load/save/commit、未知提交和重启、认证上下文、异步交接及真实 VM/材料事实的连接
+仍开放。后续证明 PR 不在这 34 项范围内。CI、合入与逐项来源见 #635 和汇总 PR。
+
+全局入口继续单列：`4fc3689f` 的原 `verify-controller.sh` 仍退出 1，首份冻结清单
+有 8 处不符：2 处为基线已有且本批未改、5 处为基线已有且本批也修改、1 处本批新增。
+不能统称为历史差异，也未批量改摘要。早先原生全局入口还在旧 first-chain 抽取 crate
+导入已不存在的 `Operation`、`ResponseDisposition` 时失败；相关三个子树与 `d97ac5cb`
+相同，未重跑基线编译，不将静态比较当作基线实测。本批未迁移或删除旧首链；上述
+有限验收不能满足全项目门槛，不能据此声称 `verify-controller.sh` 或 LC-G1–6 全部通过。
+
+## 七个生命周期方法的无变化确认（#730）
+
+基于上述 integration，`sandbox-center-store/src/authority/lifecycle.rs` 的恢复观察、
+续期确认、创建拒绝、到期扫描、创建观察、卸载观察和终态观察只在完整状态变化时
+继续提交。每次调用仍先持久确认，纯计算期间保持同一独占账本借用；无变化分支
+由两次 CAS 降为一次，真实更新仍为两次。首次确认失败、提交未知及原恢复流程保留。
+已经 Cleaned 但需要补建结果保留期限仍属于真实更新，不能只按阶段名称跳过提交。
+
+这批 wrapper 的调用组织变化尚无新的 Lean 对应证明；未变的纯决定和实际 Lua 文本
+仅按原适用输入复用，不能自动背书新 wrapper。新增真实 Redis 确认次数、重复回执、
+未知结果及恢复回归的实际结果以 #730 关联 PR 的精确候选为准，不用工程测试替代证明。
+
+## Unloaded 查询的单次确认：实现与证明边界（#676）
+
+以 integration `d97ac5cbcaad7855706e6467db242a4c4c1fb407` 为基线，
+`CenterApplication::query_lifecycle` 和共享业务账本的查询接线改为：在原内部互斥锁下
+复用本次已确认包络，完成 Unloaded 到期判断和公开投影。无状态变化为一次 CAS，
+存在原全包络到期更新时最多两次；有更新时须等待原提交确认后才发布结果。
+原 RedisLedger、Lua、到期 reducer、HTTP 映射、超时及后台恢复算法未改。
+
+新增服务接线及纯投影提取尚无 Lean 对应证明；既有中心纯状态机、Redis 或旧 handler
+定理不自动覆盖本次调用组织。组件回归仅覆盖真实 Redis 与受控 Host，不能代替
+物理卸载、存储持续长延迟或整个系统的验收。历史 652b 首次错误关联仍缺失，
+#676 后由 owner 决定关闭并结束旧现场追查；#729 的确认优化已合入。原历史原因未唯一确认，不能由关单宣称所有实机 HTTP 500 已消失。
+
+## 已卸载执行的专用终止：实现与证明边界
+
+以 `42b07d0a` 为修改基线，在原 Core/Journal 增加 `ReleasedExecution` 终止依据，
+连接正式 Unload 的成功 Pause、精确 ConfirmRelease 见证和当前完整 Destroy。
+它只消解原执行已释放后的本次终止 fence，保留原 Unknown 状态与回执；不产生物理
+fence 成功，不改变 Node 的占用位置检查，也不提前删除材料或释放材料额度。
+持久依据须在原 SQL 事务、恢复快照和输入重放中核对完整释放 context 与输入序列。
+该窄分支只接受本次终止 fence 的单个当前 attempt；已有旧重试 attempt 时保守拒绝，
+不据此放宽一般重试规则。当前生产自动重试只用于创建失败，不为 Kill fence 新建重试。
+
+实现与必要回归冻结于 `a3d1a6289eb027197291e98b7b725b762eeffca5`。
+ning 的 42 项组件及相邻回归、格式和三包严格 Clippy 已通过，完整批次 40.610 秒。
+原实现的同一终止性质先在 `96d0b5ca` 成功编译后被拒绝；修复不改该断言。
+组件包含原 SQL/释放记录、Node 原位置守卫、他人复用后的隔离、Unknown 不变、
+损坏释放序列的 root/tail 恢复拒绝、提交未知、新代恢复，以及材料结算和 native
+Retire 后才可 Cleaned 的重开结果。物理捕获/退出/删除输入仍是受控提供方，
+这些组件不执行 VMM，不代替统一候选的完整入口、CI 或受影响实机场景。
+
+这部分新增 Rust reducer、Journal producer、恢复与终态校验尚无 Lean 对应证明。
+旧终止/fence、发布、checkpoint 或整控制器定理不自动覆盖新增分支；本批不迁移 Lean，
+不修改 Charon/Aeneas 或生成物。普通组件结果、固定提交及系统验收另据实际记录报告，
+不能用受控退出/捕获输入的测试代替真实 VMM 与完整部署验收。
+
+## 协议 4 清单长度与文件集合的局部证明
+
+本包基于 #683 的 `236d40db71fdf06e5ffce3968cabf69eb5244325`，选择性接回旧 #671/#675
+的独有清单证明，生产 Rust 不变。[清单目录](../SandboxModel/Lifecycle/Manifest/ManifestFiles.lean)
+与[复现入口](../verification/experiments/stage1-manifest/README.md)独立于原 request/Accepted/Recorded
+入口；旧证明堆叠、公共生成物、根导入和历史冻结未整体迁入或刷新。
+
+`ManifestLengthModel` 与 `ManifestFilesModel` 只导入生成类型，仍以自然数求和、逐文件非零、
+文件数量、位置、完整 drive ID 和十进制路径规定独立合同。任意可表示清单成功返回时，总长
+精确且不回绕；profile 有 1–16 盘，文件恰为盘数加 2，state/memory 各一次且位置/路径固定，
+全部磁盘按 profile 顺序匹配 ID 和 `disk-N.img`。保留首个错误、最大合法总长、零长度及
+缺失/多余/错 ID/错路径见证。上述成功结果必要条件不预设输入合法，也不声称完整接受域。
+
+原保留生成体的协议常量为 3，而本候选实际为 4。共用夹具改为采用本次生成的协议常量；
+本包入口明确检查当前为 4，在每个私有副本重新抽取真实 Rust，保留完整 IR 和实际产物。
+四个单表达式错误版分别回绕累加、跳过 ID、路径或数量拒绝；实际错误接受与合同否定使用
+正确版逐字相同的两份模型。正向 66、各错误视图 25/25/25/21 项审计包含公共辅助，
+不是业务覆盖率。准确顺序、文件闭包、源码摘要、实际结果与耗时以该入口和精确候选 PR 为准。
+
+作者在 [#684](https://github.com/VeriInfra-Lab/sandproof/pull/684) 报告 `41c26d16` 的五视图局部形式入口通过；本次集成审查没有重新运行 Lean，不能称整套重证。
+普通机在组合 `17c87040` 上实测 7 项清单回归通过；四份实际新编译原生错误版各自为正确版通过、同一断言拒绝错误版、恢复正确版通过（退出码 0/101/0），共 23.15 秒。每个变体均核对实际库和测试程序重新编译；协议实现、合同和这些检查的输入未因后续 Node 观察修复改变。精确输入与结果见关联 PR。
+形式局部结果不提供共享原生封口或整套验收：完整入口仍保留原失败，不能只更新摘要取得通过。
+任意 profile 的 ID 唯一性/jail 路径合法域、可信配置来源、字节/Serde、真实文件/摘要、
+持久发布、恢复资格以及事务/异步/物理执行组合继续未闭合。
+
+## 原恢复候选退出观察：实现连接与证明边界
+
+基于 integration `29b0661e3424960922752bc122c622bb2f20026b` 的后继增加内部
+`WorkRecovery::observe_lifecycle_restore_exit`，要求每个实现明确处理该观察；真实 Node
+沿原恢复工作、来源、宿主启动身份、围栏和 Runtime 加载记录检查，只有两次观察均确认
+同一 PID/start/boot 的原候选已退出，才返回带完整 action/work digest 的事实。
+原 Runtime 的内核退出检查保持不变；超时、记录缺失、身份不符或观察错误不产生退出事实。
+该观察本身不授予再次加载、激活、释放位置、删除材料或退额的资格。
+
+服务连接以原持久激活标记为前提，在锁外观察前后核对同一当前请求、运行代、
+终止状态和期限，再向已有协议提供 `StateLost`。这部分新增调用与并发重核尚无 Lean
+对应证明；旧纯核心的不可复活性质不能代替真实提供方及持久/物理连接的证明。
+本批组件、真实候选死亡、公开结果和最终回收是否通过，以 #637/#641 及交付 PR 的精确
+候选记录为准，不将受控退出值的测试当成真实 VMM 退出验收。
+
+上述连接已随 [#693](https://github.com/VeriInfra-Lab/sandproof/pull/693) 合入 integration
+`5bc4246c6b8139571eb08eae5600f4af4de8beb9`，与实际验收 `b6dab1f7` 的源码树相同。
+死亡分支和原存活分支均完成产品回收，分别为 116.400 秒和 167.058 秒；这些是工程
+证据，新增观察和停止覆盖规则仍没有本批 Lean 证明。
+
+#693 的连接覆盖直系 Resume 及其已应用续期；[#700](https://github.com/VeriInfra-Lab/sandproof/pull/700)
+补齐失败 Unload 继续后的退出连接，固定 `91ba3489` 的两类实机场景均已通过。
+`BeforeAdmission` 尚未产生本次本地
+Pause/Full，只沿已保存的原执行资格取证；该执行也可能来自更早的真实继续。
+`AfterCapture` 则使用原 OriginalContinueWork、结束/继续事实及失败 Pause 的新围栏。
+旧 Resume 的资格检查不放宽，也不为未准入请求构造不存在的继续工作。
+
+内部
+`OriginalContinueExitObservation` 只携带原动作、工作摘要和进程身份，Node 的正面退出
+观察不提供业务授权；Controller 必须在锁外观察前后重建同一个完整当前资格，中心
+再沿原持久 CAS 接受结果。新增候选选择、前后重核、持久消费及材料准入拒绝分类都是
+待证明的自有代码，不能整体转成依赖假设。
+
+生产候选 `c9a883f4` 已通过受影响普通检查；消费者修正后的 `fd8dc6a9` 只改变两个 Python
+文件，复用经过输入核对的原 Rust/二进制证据。该版本的 AfterCapture 实机已通过原
+NoRequest、原 VM 继续、确定退出、StateLost、重放/双管理重开和产品销毁回收。
+BeforeAdmission 实机已达到三份真实持额，但下一次公开卸载返回 503，尚未到达本次
+未准入继续结果或退出注入；不能将该场景计为通过。
+
+后继 `fd530c40` 修正两处实际中心逻辑：`is_resumed_execution` 按当前完整记录中的真实
+执行来源选择观察，不把失败 Unload 标签当成 Create；恢复观察读取 `current.running()`
+提供的既有事实，比较原寿命而不为历史 Unload 补写非法的 `running` 字段。原代码的
+真实 Redis 公开流程和核心回归分别复现 Busy、Invalid，修正后的组件及受影响四个
+中心包检查通过。新增 Center 已构建；Host 经完整依赖/输入/特征与字节核对沿用 c9。
+这两处修正也没有 Lean 对应证明，旧 fd8 实机不能自动背书新 Center。
+后续实机固定 `91ba3489`（仅在 fd530 上更新文档），实际使用新 Center 与已核对复用的
+Host；AfterCapture 和 BeforeAdmission 场景分别通过，场景耗时 112.978 秒和
+172.308 秒。前者核对真实 NoRequest 后原 VM 继续，后者实际形成三份材料持额，
+验证新卸载在新增 Pause/Full 前因材料额度拒绝并继续原执行。两者均检查随后原候选
+确定退出、StateLost、历史结果/引用保留、重放及双管理服务重开、另一 owner 不受影响，
+最后沿原 Destroy 完成产品资源、材料和 pin 归零。有限实机不代替任意交错或 Lean
+对应证明；各来源回执、未执行项和合入状态见 #633/#634/#637/#641 及 #700。
+
+`Renew → 失败 Unload 继续 → 再次 Unload` 的回归在原中心实现上复现：当前寿命已续长，
+但越过旧恢复来源期限后的新键卸载被拒绝。后继中心修复以同一真实 Resume 为历史边界，
+有限逆扫最近已应用的 Renew，并沿原寿命匹配函数和当前运行事实检查，不改写来源或
+继续历史。该选择与真实 Redis 的调用连接是新增证明义务；组件红绿结果不等于 Lean
+证明，旧生成物及无续寿路径的定理不能自动覆盖此修改。精确候选、缩短期限及拒绝条件
+的验收记录归 #641 和本批 PR。
+
+在途数据与卸载的组合回归连接原 SQLite 生命周期、实际中继进程、正文持有者及
+`RelayExit`，检查两种释放顺序都不能提前派发 Freeze/Seal。新增隔离实机探针使用
+调试构建中的只读子进程身份、撤销后停止前的有限屏障和原驱动 Busy 回执；它们不提供
+业务权限、成功退出或退额事实。该代码与实际 HTTP/VM 的组合没有本批 Lean 证明，
+组件、探针自测和物理验收须分别记录；新增 Rust 输入不能直接沿用旧冻结声明为已证。
+真实物理结果及范围归 #640/#641，本段不因探针已存在而认领在途写者实机通过。
+
+协议值合同在历史基线有明确版本变化：[#691](https://github.com/VeriInfra-Lab/sandproof/pull/691)
+的固定 `4f52d972` 将 continued-Unload 的 StateLost 判为非法，其完整对应及一个真实
+错误版不能用于允许该形状的新代码。后继 #698 的迁移已由 #739 采用，#741 继续接入
+当前同步链；实际开发证据与正式验收缺口见本页 V3 采用记录。复用仍须核对状态分支、合法见证和同性质反例，
+保留原/当前全文、来源运行代、版本、键及时间条件；不能删除旧反例来获得通过。
+请求/封套和 ReadyFacts 的不变引理可复用，但实际抽取闭包收录整个协议源码，输入
+变化仍需按原规则重新准入，不以只刷新冻结摘要代替验收。
+
+真实退出验收还发现：原销毁规则只允许接管 Create 的未知激活，Resume 的旧未知动作会
+挡住后继终止围栏和 Stop。后继修改本地核心 `activation_in_current_abort` 与
+`activation_coverage_origin`，仅对原已封定的 Resume 计划、相同来源/VM/网络位置/运行代/
+围栏，以及已有成功 Prepare 回执的候选，沿既有后继 Kill 和精确 Stop 规则收口。
+未确认 Prepare/Load 不进入这条例外，通用启动动作的迟到成功规则保持不变。
+`RetiredByStop` 表示旧动作的责任由原停止事实覆盖，不表示激活成功，也不直接释放资源。
+
+服务保存的恢复标记继续保留，通过新增只读入口 `checkpoint::retired_activation_valid`
+复用原检查点完整停止记录校验，才接受对应的已退休状态。它继续核对原逻辑动作、停止
+操作/当前尝试/成功摘要、VM/网络状态和终止围栏；没有另造宽松状态白名单或清除 pin。
+此前从全部激活回执成功开始的清理测试不覆盖这个窗口；新增真实 SQLite 回归检查未知
+激活到 Destroy 的同一链，且停止回执未知时不得 Cleaned，确认后才退休并回收。
+相关红/绿组件与新实机的准确结果见 #636/#637/#641，不互相替代。
+
+上述两个核心谓词、只读校验入口及服务持久对应均是新的证明义务，尚无本批 Lean 证明；
+旧生成体和旧终止定理不自动覆盖它们。#693 不声称已解决所有未知恢复效果或 E6/E8 的
+加载中终止窗口；失败 Unload 继续后的后继范围与验收状态按本节分别记录。
+
+后继未知加载组合定位了两个独立的实现缺口。`startup_effect_in_current_abort` 原先
+拒绝终止后的原 Resume Prepare 确定观察；后继仅在完整来源、manifest、代数及原终止
+条件匹配时接收该观察，复用原 `late_prepare` 收尾，不把未知改为成功。另一个缺口是
+已回收旧代资源仍留在 Resume 的补偿清理计划，使到期补偿无法满足本代资源关闭检查。
+后继只在原 `begin_compensation` 进入终止时整理这部分历史责任，正常恢复计划、
+全局资源索引、停止回执及 publication 守卫保持不变。两处选择规则及其持久恢复连接仍待形式化证明；旧生成物、
+创建路径或仅 Prepare 已确认的旧证明不能自动覆盖。真实 SQLite 两阶段红绿、保留责任
+的负例和物理 LoadPaused 场景在 #636/#637/#641 按精确候选分别登记。
+
+真实 Node 连接另有独立缺口：原只读 Prepare 观察也要求旧非终止围栏，因而在合法终止
+围栏安装后无法取得原加载事实；直接提供受控 `FullEvidence` 的 SQLite 测试不覆盖此处。
+后继只给原带来源 Prepare 的只读分支接入独立围栏判定，保留原完整来源/动作/加载校验，
+并复查两次物理观察与前后围栏。执行加载和激活仍使用原精确非终止围栏。该真实调用
+连接及其围栏规则是新增待证自有逻辑；原 Node 守卫的确定性红绿与新增公开 Destroy
+实机场景分别记录，不由单元测试通过或 `3852b92f` 的完整普通检查通过推断已实机完成。
+
+捕获验收还给原 Node capture 回执路径接入已有的调试故障出口，并在实际 Memory
+复制块写入后加入有界观察点。Runtime 的原 Full、复制、摘要、同步与发布步骤共用；
+观察点不能制造 Full End、材料登记、Stop 或释放事实。新增回执整理和复制调用连接
+尚无本批抽取/Lean 证明，测试版本的插桩也须随具体构建标志记录；release 或关闭故障
+环境的行为不能凭调试场景通过而被无条件称为已证明。
+
+此前基线 `29b0661e` 的既有 E7 存活分支已实机通过：激活后的最新 RAM 状态在管理服务
+退出86、重启后由同一原 VMM 继续，随后完成第二轮卸载/恢复及产品回收。它是工程证据，
+既不证明新增退出观察，也不覆盖 E7 的原候选死亡分支或完整 E1–E16；配置与原报告摘要
+见 [#641 的 E7 记录](https://github.com/VeriInfra-Lab/sandproof/issues/641#issuecomment-6400237239)。
+
+## 历史：2026-10-25 开发候选与证明开工记录
+
+#683 的恢复绑定后继修改 `can_install_host_slot_binding`：从原操作计划/维护动作区分已结束的旧代历史与当前代可能派发的动作。该谓词变更尚无新 Lean 证明；真实 SQL 的新代准入、重开及当前代派发/未知反例和实机槽位复用须分别报告，旧证明不自动覆盖。
+
+#683 的 Node 文件策略修正（`c40badbf`）：原恢复计划在激活后执行 `ApplyFilePolicy`，对应观察改为要求同一 Running 候选，检查前后完整进程身份与状态相等；策略摘要、私有盘类型/权限/属主/inode 检查保留，网络配置仍要求 Paused。此适配变更没有新增 Lean 对应证明。受控 SQL 的未知激活与后继派发、Node 观察组件，以及两轮真实恢复/销毁/材料回收须分别验收，不能互相替代。
+
+#683 的只读就绪观察修正（`d461dd88`）：Prepare/网络执行仍要求 Paused；只读复查可返回同一已加载候选的 Paused 或 Running 准备/网络事实，Exited 拒绝。原运行时先核对加载意图、manifest/work 和进程身份；该观察不执行 load、网络配置或激活，也不产生激活许可。完整成功回执、新鲜观察与当前授权仍由原 Ready 检查要求。此 Node 连接变化没有新增 Lean 对应证明。
+
+#683 的后台材料维护与历史查询连接（`c5406e48`）：没有业务候选时也调度原有限维护入口，维护与终止沿原清理许可轮转，并由实际阻塞回调持有许可直到退出；不新增删除旁路，不提前清除材料 pin。原生明细退休后，历史结果经原核心查询读取有限保留记录，继续检查属主和到期，正常在役查询保留原路径。原 driver 的真实 SQLite 回归、取消/关停持额、错误删除回执保留责任及回收后历史查询检查已通过；有效行为为 inbox 142 项与 Host 62 项，早期空过滤阶段不计通过。两处连接尚无新增 Lean 对应证明。`c5406e48` 的严格两会话正常实机已完成两轮恢复、最终 Cleaned、原材料删除及资源/材料额度与 pin 归零；该工程证据仅覆盖正常场景，不覆盖完整 E1–E16 或 LC-G1–6。精确配置、日志摘要和后续故障验收见 #683/#641。
+
+#683 的运行位置选择修正（`10f3fe34`）：原分配器优先选择保留同一沙箱历史且已经 Free 的位置；没有该位置时仍选第一个可用位置。原 `expected_previous`、派发前安装许可、宿主退休记录/物理释放及 VM/网络身份检查不变，不允许同一沙箱的历史跨位置共存。真实 SQLite 的两用户两轮恢复回归在旧算法上选错位置，修复后经重开、原请求重放与受控执行回执通过；Occupied/Releasing 负例保留。此分配器变化尚无新增 Lean 对应证明；受控 Host 回执不能替代实际第二轮恢复和材料回收验收。
+
+#683 的恢复查询接线修正（`0c7641de`，组件候选 `bb641e57`）：正式宿主接收器、`HostFacade` 和 `RejectTemplateCache` 原样转发完整恢复请求与鉴权上下文；`LifecycleReceiver::observe_resume` 必须显式实现，避免遗漏后静默返回不可用。原恢复资格、持久记录、当前请求和 Ready 判断未放宽。真实 TLS 与原 journal 的 Pending 正例、将转发改回不可用的同断言反例及恢复正例已在普通测试机通过；受影响组件、严格检查和真实产品构建通过。此接线尚无新增 Lean 对应证明，组件结果不替代完整恢复与物理回收实机验收。
+
+#683 的卸载入口后继对已校验的 `Pending` 观察使用原绝对期限等待，并在每轮核对同一完整请求是否已经接受。只有这一未就绪分支可等待；未知提交及其它拒绝不重试。接受前只读观察截止的后继修正（`daa40463`）仅在原完整请求重查明确无接受时返回 Busy；同键已有接受优先返回原结果，真实共享存储或 Host 未知仍保持未知。原代码在显式观察预算耗尽的同一断言下失败，修复及三类边界回归通过。该真实服务循环、错误分类与剩余时间传递尚无 Lean 对应证明，不能由旧核心定理背书；具体正反组件与实机结果按 PR 精确提交记录。
+
+#683 后继补充公开卸载的有限错误分类与同步调用关联，仅接入原诊断输出，不改变接受、重放或错误返回。此诊断接线尚无 Lean 对应证明；实机拒绝根因和实际通过范围按精确候选证据报告。
+
+#683 的后继修改涉及 [`CenterApplication::unload_lifecycle`](../sandbox-center-service/src/lifecycle.rs)：锁外宿主观察期间发生同键接受时，错误返回前重查原完整请求的已确认接受。该服务入口及新增重查目前没有 Lean 对应证明；先前 Continue 薄根、中心纯核心或旧服务的结论不能覆盖这一变化。组件与实际 VM 的验收状态按 #683 的精确提交分别记录，不把组件通过当作恢复/GC 全链路通过。
+
+统一开发候选 `4253662a79807db43ac4b5444975338bd7423151` 已组合失败继续、工作器 Ready/Release、终态排空、材料退休及原生元数据退休接线。最新定向组件已通过原 Destroy 登记、运行位置释放及实际维护入口回归；核心与服务严格 Clippy 通过。尚未完成全仓基础入口、实际 VM/材料删除与整套生命周期验收，不能把组件结果解释为系统已经部署或全部证明。
+
+修复来源 `b24b6db5e9274f401d62eb59a0e2bf309fe72fd8` 在 ning 格式与双包编译通过，新核心历史检查 3 项、GC 7 项、继续 5 项、终态排空 8 项通过；结束流水线 7 项中 6 项通过。剩余维护用例曾在应用仍持有独占写锁时重开 journal，得到 `ControllerBusy`；后继 `78bce3ca7b04a1edb61c17f452e70082b4e6a148` 只修正该测试的释放/重开顺序及删除未用导入，保持生产租约和所有断言，单例、格式、双包编译与双包全目标严格 Clippy 均通过，前后输入一致。其核心、服务、Node/runtime 与上述统一候选逐字相同；未重跑的组按未变输入复用原结果，原失败记录保留。
+
+组件检查区分两步：原应用终态用例核对受控 Host 的实际接口调用、位置 Free、快照历史保留、材料继续计费和 Cleaned 为假；维护用例经原应用入口与真实 SQLite，错误删除回执保持全额，应用重启后复用同一已保存计划，正确回执才原子退休 Source/native 元数据并发布 Cleaned。物理删除由受控 Host 提供，不能由此推出真实文件、FD、配额已回收。已 Free 的历史有效性不授予新释放许可；正在 Releasing 时的新 Destroy 在本地记录前返回可重试拒绝，原释放确认后同请求可重放。新增接线、历史判定和维护选择均未建立 Lean 对应证明，先前 Continue 薄根抽取不证明这些新增函数。
+
+前序服务来源 `04b7e01723ff432bb91881788dd0401c63ed2762` 在 ning 格式、编译及终态排空 8 项通过，包括公开事务重开、提交未知及真实恢复入口拒绝 SQL End 与原生覆盖摘要错配。GC 单例仍在 Unloaded→Destroy 登记返回 `CorruptStore`，尚未进入退休算法；测试固定标签未命中，不能声称已定位到释放记录的阶段条件。前序 `d11d669b` 的继续 5 项通过，GC 1/7、结束流水线 2/4 和三处测试 Clippy 错误均保留为未通过。本候选仅将来源的完整服务与两个 Python 消费者合入，保留已验收的更新核心和 Node/runtime，故来源组件成绩不能代替最终组合回归。新增计划许可、物理结束验证、结算和元数据退休均尚无 Lean 对应证明；原 SQL/GC 定理不覆盖此改动。
+
+- 核心 `5997fb764b73e4a5f053feb0b78c81a84990ab29` 在 ning 通过 193 项及严格 Clippy。`NeverReleased / Returned` 精确绑定原 Seal，`RetiredByCaptureEnd` 不冒充 Host 回执；同一个 Prepare 输入先核条件，再经原补偿准备继续，覆盖 Pending/OutcomeUnknown 的实际可达路径。原 `3cc9` 的 188 项仅是前序证据，不覆盖后继规则。
+- 服务 `2b3eee845497af82e0c531b96473d4688c5eea1d` 在 ning 通过生命周期 109 项、容量 17 项及严格 Clippy，共 109.574 秒。原事务同时保存 typed End、native 输入和 outbox；未知提交的两种持久结果、错误 End、到期、Destroy 与未知 Freeze 均经公开 journal 入口检查。12 个变更文件及三份日志摘要已核对。它不提供已接通的 application 执行许可或实际激活证据。
+- Node `d13796b6d5af1b529eeb3d0af9d9e4ef1e5fc5ca` 与上述服务/核心组合，在 ning 通过 125 项及全目标严格 Clippy，原 8 项环境用例未运行，总 21 秒。5 个变更文件与实测源码一致；同实例继续要求原许可、策略、位置、进程和凭据事实。没有真实 VM、SDK、E2E 或新 Lean 结论。
+- 消费者 `862a6d3893871d9176afbd71d0697a02dc49a345` 的中心新鲜查询 19 项、协议 21 项及 envelope 10 项通过，七包严格 Clippy/格式通过。19 个交付文件与组合候选一致；使用受控 Host，不证明真实 producer 已提供所需事实。
+
+服务后继 `5ee59662682a6a30f99c2da330bf876467216e58` 在 ning 通过原生继续 11 项、收件处理 115 项（包含 5 项新增应用回归）、公开应用入口 7 项及服务全目标严格 Clippy，耗时 52.60 秒；28 个交付文件和原始日志与实测输入已核对。实际应用先持久派发同 VM 的继续许可，确认后发布新鲜状态，避免继续成功仍进入旧暂停调度；后继 Unload 依据保存的同实例继续记录连接原启动与新操作轮次，保持原 VM、generation、owner 和启动计划绑定。检查包括未冻结/已冻结、SQL 授权与受控工作器返回、未知提交、旧 Access 拒绝及再次卸载。唯一 `CaptureRequestEndObservation` 和 `WorkerEnded` 持久投影取代旧 API-end 类型，`NoRequest` 使用受控提供方输入；本批未执行真实工作器、VM、终止 GC 或 Lean，不用这些组件背书物理结束事实。
+
+Full worker 后继 `a344225cec1119179e2e712b9abfc3c817605364` 已按 8 个 runtime 文件集成为 `36789be5`。ning 同一输入通过两包全目标严格 Clippy、52 项定向组件及格式检查；覆盖已交接工作 timeout/Drop 不 kill、原进程名额保持、父句柄丢弃后真实 helper 锁仍被占用、同 HTTP 解析器跨 socket timeout、EOF 拒绝，以及原受保护 stage 在短写/ENOSPC/EIO 后完成同 inode 的完整记录发布。原 Full shell 的 `exec 2>&1` 曾关闭 worker 的锁 FD，此后继显式保留 FD，不能把前序源码描述为已有该保证。组件使用真实进程、锁、回环连接和文件；没有产品 VM、完整基础入口或 Lean 证据。完整 job 截断、API-end 前任意 worker 死亡/真实断连仍为未解 Unknown；显式终止的实际 Stop 路由与 writer 排空须组合，不能由单独组件推出无等待环。旧 Child/锁/记录对应证明不自动覆盖本次所有权与发布改动。
+
+后继工作器 `3c2e08447193100f8789ac8db7486a4ce4b94c53` 已接完整 job→精确 Ready→原 SQL 授权→同管道 Release，替换旧 API-end 类型及消费者，实际未释放分支写带标签的 `NoRequest`。ning 同一输入通过 59 项定向组件（Child 16、helper gate 25、原 FD 完成发布 8、RequestEnd 3、Node 协议 7）、两包全目标严格 Clippy 和格式检查，零跳过；受测 Node/runtime 与统一候选逐字相同。负例曾发现 Release 恰填满缓冲后用零长度读取误判 EOF、接受多余字节，现保留负例并增加实际探测位修复。原编译/Clippy/行为失败日志保留。测试涵盖真实子进程与锁、记录重开及协议边界，但未运行产品 VM、全仓入口、服务与真实工作器的完整调用链或 Lean；可能发送 Full 后的真实断连、结束记录持久前任意工作器死亡仍为 Unknown，不能从这些组件推出终止与 GC 已闭合。
+
+终止捕获核心 `295fa66f7aa4fedf5b7af5643c9b1f2f9a92bf0b` 的 196 项原生测试及严格 Clippy 通过，覆盖依据绑定的停止、写者和描述符排空事实退休旧捕获责任；这些事实在核心测试中是输入，不证明真实进程已排空。Node `9a140ad76a7bfc9b3d20a1a97b08b188977f9839` 接入原 VM、工作器退出和 helper 门观察：127 项组件通过、原 8 项环境用例未运行，最后测试格式修正后两项相关用例及严格 Clippy 通过。该轮服务仍显式拒绝 `RetireTerminatedCapture` 输入；本节顶部的后继服务接线及组件结果不等于真实终止回收已通过验收。
+
+核心 `0cc0bae2096c61975c43a6ec0f6606dcdc5d2e24` 区分 `NeverReleased / NoRequest / Returned`，11 项继续相关测试及严格 Clippy 通过。`NoRequest` 需要原工作器明确且持久的未发送事实；不能由 EOF、无工作器或等待超时推出。真实 Ready/Release 交接及该结果的 SQL、调用方接线仍在开发，不包含在这份核心证据中。
+
+继续入口的抽取历程：`15b89681` 因循环内提前返回未生成 Lean；`c102534b` 改写后仍在资源查询借用分支失败；`295fa66f` 经总派发入口还引入了终止排空分支的翻译障碍。后继 `0cc0bae2` 的薄根直接调用生产派发器使用的 `prepare_original_continue` 和 `publish_original_continued`，资源查询返回自有布尔值。msra 单轮 Charon（1.40 秒）及 Aeneas（12.22 秒）均成功，新生成 Types、Funs 和外部声明模板，LLBC 无错误；固定工具、库模型及冻结记录均未改。47 个核心源文件与当时统一候选一致。
+
+上述 `0cc0bae2` 轮仅 Types 通过内核和原服务完整检查，Funs 缺外部模型且 `Option.map` 审计未通过。后继 `39fb602741551b7ddf484fabcc40e3d45c6eae5f` 将继续发布的两处 `map/and_then` 改为保持短路和调用顺序的匹配，单轮 Charon（1.35 秒）及 Aeneas（11.97 秒）成功；实际生成体不再含这两个调用。其余 12 个外部接口复用原 A6 已登记的标准库模型，不新增语义或假设。直接导入旧 Network.Types 曾因全局辅助名 `instDiscriminantProtocolIsize` 冲突失败；最终仅在新命名空间实例化原 12 项函数声明和函数体，逐项与原文件字节核对，生成 Types/Funs 原样保留，模板公理未导入。
+
+该后继的 Types、模型实例化、Funs 均通过内核检查；12 项模型和两个真实薄根的依赖审计及原服务完整诊断通过，无原审计规则外公理。其核心源与 `5ee59662` 的受测核心相同，原生继续 11 项另在 ning 通过。此结论是代表性真实业务核心可抽取并检查，不是新增业务定理：总派发器连接、终止排空算法、实际异步与资源事实、标准库符合性及具体回调条件仍按原边界处理，完整证明入口未运行。
+
+上述新核心和真实连接需要对应证明；旧 capture-handoff、多代核心、SQL 和查询定理不自动适用。外部结束事实及实际运行、网络、文件策略和授权仍需各提供方落实。准入前无 native Pause 的失败关闭、API-end 丢失、终止排空及最终引用结算均保留为未完成义务。
+
+
+后继开发候选 `5e58fb01` 已接入按原工作分行的 SQLite 布局与普通卸载失败继续的唯一结果合同，外层宿主持久发布、授权接线和 GC 尚在实现，仍未完成统一验收。`8b974036` 的逐工作存储在 ning 通过生命周期 99 项和严格 Clippy，8 个改动文件与实际输入一致；`8e2ac215` 的 `Pending / Unloaded / OriginalContinued` 协议及中心纯核心在 ning 分别通过 89 / 87 项、严格 Clippy 和格式，11 个改动文件与实际输入一致。这些是两个独立组件结果，不是组合检查或真实 VM 证据。
+
+新继续结果保留失败 Unload 的当前请求版本、原 incarnation 与寿命；中心从唯一结果派生 Running，不双写第二份运行事实。宿主仍须证明该结果确实来自原失败操作、旧捕获责任结束及原 VM 安全继续；值合同本身不证明这些物理事实。生命周期协议 4、中心检查点 profile 8 以及组合候选 CENTER11/HOST23 明确拒旧，无兼容路径。本批没有新增 Lean 定理；旧 Create/Resume 或旧 Unload 证明不自动覆盖新结果分支和数据布局，前述恢复薄根抽取也只适用于其记录的原精确源码。
+
+
+本节区分已合入基线 `4f35e13b0bceca9bb76bac2d21f13c5a27078fae` 与恢复开发候选 `9770891628a99fccbc808056fb7d1e810345255e`。后者组合了恢复接口、中心决定、本地多代检查点、SQL 多轮恢复责任、有限操作容量、运行代凭据、运行时加载、精确材料删除及验收消费者，仍在接线，尚未完成统一编译和实机验收。不能仅凭分支名认领实现证明或把各模块成绩拼成整套通过。任务认领、最终源码及晋升状态以 #1、#632–#641、#681 为准；以下不自动覆盖未来提交。
+
+原候选的逐模块状态表已由本页[当前摘要](#current-status)取代，不再维护第二份动态状态。
+下文保留各提交的实际检查、失败及证明输入；V0–V9 的职责与待证性质见[验证设计索引](formal-verification-design.md#3-按真实模块划分证明责任)，不能把历史“待接线”当作当前实现缺失。
+
+旧基线 `68a2569a` 的 V3 冻结比对曾有 113 项中 109 项相同；该比对不覆盖本候选新增的恢复协议和校验。原生成体/定理保留原适用版本，不直接替换摘要。旧 #671/#675 的 manifest 独有引理已进入本页顶部的局部移植包，共享封口及整套验收仍须另行完成。
+
+开发候选的工程证据有明确范围：`4a15cb387a06b0f38f266a4e43d716eaed34867a` 的 10 个目标场景与 182 项本地 Core 测试、严格 Clippy 通过，覆盖两次 Resume 到第三代、逐步检查点、销毁/释放/元数据退休及错误来源拒绝；它不包含物理材料回收或机器证明。`7b4b6f75812e018097fec46d1690a13570fd1a06` 的服务层检查覆盖显式 generation 凭据、原事务责任和恢复寿命，Node 对应实现仍需组合。`3d18c5de3d59edc46c395b0ff49d280726ca2599` 仅交付原材料身份和有界计划接口，未提供 GC 许可构造路径，不得因此删除材料或退额。
+
+后继 `b82684a054819d11eab1ba4b9939a2bfdc24d7b2` 在 ning 对原 Rust/SQLite 检查了唯一后继、旧凭据索引撤销、重开重放，以及提交未知的两种持久结果；SourceWork 组 24 项和服务严格 Clippy 通过。它修正 Resume 输入映射，并将历史 outbox 校验绑定原 operation plan 与动作来源，篡改旧动作 generation/epoch 仍被拒绝。Full 完成和物理释放在这些组件中是受控输入，结论止于恢复受理和 Starting，不是虚拟机恢复成功。`25f6f0e98fc601b9b63f4959b62f36f887587c18` 将 Node 七个凭据接口及运行时读取接到显式运行代；ning runtime 183 项、Node 115 项和两包严格 Clippy 通过，原 13/8 项特权用例未运行。只有原唯一占用位置允许公开凭据访问，缺失/错代拒绝，旧 Free 位置不能遮蔽新位置，清理仍使用原文件身份。两批代码已组合进上述候选，但尚无统一入口、真实 SDK/VM 凭据轮换或当前生成体证明。
+
+E7 消费者后继 `139c89eb2753e97e711c1ebdc85d34c25cbe12ed` 增加门内与恢复后原宿主 VMM 和网络命名空间身份相等检查，不只依赖可随快照恢复的 guest PID/nonce。该消费者仅完成源码接线，测试和故障实机尚未运行。
+
+物理删除批次 `7d22e346aeea5266f7d6d4fbddfbc2db61471cec` 将完整包、未封口阶段、四个捕获记录和原 jail Full 输出收敛为同一有限计划，删除了无生产消费者的旧包退休入口，并迁移原三个严格回归。实际临时文件/受保护 FD 检查覆盖部分删除重放、换物/迟到文件拒绝、原 rootfs 保留及源 jail 已清理后的继续处理。ning 全组件为 runtime 192 项和 Node 115 项通过，原 13/8 项特权用例未运行；最终增加父目录 fsync 后，受影响 layout 8 项、jail 12 项及两包严格 Clippy 再通过，另 1 项原特权用例未运行。对应 18 项源码/依赖摘要已核对。Node 要求原私有许可绑定工作身份和持久计划字节摘要，但服务尚未提供许可构造与最终结算：这不是 GC 已启用，不证明写者/加载者/运行 backing 已退出，也没有真实 VM、配额回收或 Lean 结论。
+
+有限操作容量批 `f5fd99f0ef17c100a3b3ad8110b536d632291330` 新增必填上限，按当前操作图预留动作/回执/SQL/策略和历史计划引用，保留最后一个终止位置；重放/补偿不消耗新操作位置。ning 生命周期 92 项和容量 17 项通过，包括原 SQL 恢复到 Activate、未知后只重取原许可、错绑/到期拒绝和重开后须重新完成宿主登记。15 项源码与测试副本对应。它不覆盖尚未实现的 Continue 新动作、多轮 SourceWork 或最终 GC。外部配置字段与中心八操作上限已接入，实际 SQL/检查点/物理包络仍在按阶段会话峰值重新核算，不能只补字段便声明部署可用。
+
+在源码 `55145339d2c1aaef72daef6dd3fd109d311e4512` 上，固定 Charon/Aeneas 对真实 `ResumeObservation::matches_request`、`CurrentReadyFacts::matches_resumed` 与 `matches_resumed_renewal` 的有限薄入口成功生成 LLBC/Lean。原审计随后拒绝三个新增标准库 opaque：`Result::is_err`、`Result::is_ok_and`、`u64::try_from(i64)`。只有生成 Types 完成内核及原服务检查；Funs 未检查、未证明，外部模板没有导入。后继以显式分支与受限转换保持原短路和负值拒绝；`5fdf8707` 的 ning 工具 77 项、协议 17 项和严格 Clippy 通过，原格式失败经 `ed6dc440` 两文件纯排版修正后复验通过。最初错误过滤的零测试输出保留，不计入通过数量。
+
+`16bfc1c9` 对上述同三个薄入口完成一次新的 msra 抽取：Charon 成功且三项 opaque 已从实际 IR 消失，Aeneas 随后在 `ResumeObservation::matches_request` 的原 Resume 种类守卫报告上下文合并失败。本轮未生成 Lean 文件，不能复用上一版 Types 或声称 Funs 已检查。该次失败定位至联合拒绝条件，由下述后继保持判断次序的重构修复；没有扩白名单、添加业务公理或修改 Charon/Aeneas。
+
+后继 `1cc69db9fa148134328603e3fefd08c5ccc3c22b` 只拆分上述联合拒绝语句，保留原全文、操作种类、请求验证及绑定校验的短路次序。ning 原 17 项和新增 2 项协议测试、严格 Clippy、格式检查通过；msra 对同三个薄根一次抽取成功，原四个 A6 库模型与 opaque 白名单不变，新生成 Types/Funs 的内核检查及原服务两文件完整、非陈旧诊断通过，没有导入外部公理模板。该结果解决了本入口的翻译障碍，未新增业务定理、未刷新冻结记录、未执行整套证明；前两次失败仍按各自源码保留。
+
+`63d1c03416152187d9f98f072d453dc0aff387e2` 将原 SourceWork 按操作身份保留，按每会话最多 `N−2` 条记录预留，拒绝旧的较小包络；不会以第二轮捕获覆盖第一轮仍在使用的 backing 责任。ning 原 Rust/SQLite 生命周期 95 项与严格 Clippy 通过，包括恢复到 Running 后再次 Full、重开、跨轮动作串绑拒绝和提交未知的两种持久结果。物理事实仍由组件控制，未运行虚拟机或最终材料删除，当前改动没有 Lean 对应证明。
+
+`1c2b344143fa33a1d932ac2b74fea51634b57ca7` 接入仅 debug 可用的恢复授权后故障门，记录原候选与实际新凭据的私有观察。ning Node 123 项通过、原 8 项特权未运行；另有真实 release 子进程两项检查确认相同故障环境不触发退出。它支持后续 E7 定位，尚未执行真实 VM/RAM 观察及重启接续，不能当作 E7 已通过。
+
+可认领包由对应 issue 给出：V3 manifest 长度/溢出/文件集合，V1 当前版本后继及完整重放，V4 捕获值方法与真实调用条件；V2 原 Lua 正常控制路径可独立推进。每包先完成当前根预检、前提和共享文件边界，按证明工作流登记。不得以新规格或公理代替缺失的 Resume/GC 实现。
+
+工程门槛分别保留：#682 在 `9dd08ca95979088f80695bcd6c0a50e0f4e2ebd6` 完成原 Linux 基础入口和必需 CI，正常合入上述 `4f35e13b` 基线。它隔离了历史验证器测试数据，保留原 69 个失败/23 个错误证据，没有使实际新 Rust 自动通过旧冻结准入。此结果不覆盖恢复开发候选。#681 普通 CI 通过但正式 E2E 未通过；新配额布局、真实容量与消费者装配仍须验收，不能用普通 CI 代替。#676 当时保留原 CAS 超时与失败 GET 关联缺口；后续处理和 owner 关单决定见本页当前摘要。
+
+下文按原源码保存历史工程和证明证据。段落中的“当前/尚未”仅指该段明确提交；不能用旧中间批状态覆盖本节，也不能将旧冻结成功外推至现版 Rust。本开发批新增 Lean 定理为零，未刷新任何冻结记录。特别是本地 workflow/checkpoint/retirement、服务 SQL/凭据和运行时的改动，不沿用旧模型或旧实现定理作为新代码的证明。
+
+## 历史：首次卸载装配及其证明边界
+
+本节记录 #677 时的交付范围：create→unload→Center/Host 双管理服务重启后查询同一 Unloaded。
+候选 `69fd7a6bf6da71d4b300a3c6bac9f9819fece6b3` 在普通测试机的获准单轮实机场景
+完整通过（60.947 秒），原身份、材料、寿命、请求重放及授权拒绝断言保持。
+真实 Full 材料登记、原 VMM/助手退出和位置 Free 均有该轮物理证据；不包含 Resume 或最终材料 GC。
+这批功能与诊断已通过 #677 合入 integration，当时的历史查询偶发 500 由
+[#676](https://github.com/VeriInfra-Lab/sandproof/issues/676) 单独跟踪；后续处理和关单结论见本页当前摘要。
+本次成功不覆盖旧失败，也不建立持续可用性或任意并发/故障历史的保证。
+
+69fd 的 6 项卸载组件、2 项诊断测试及相关严格 Clippy/格式检查通过；
+工作区普通测试的较早成功候选为 `e04fd2c659e611048855a1d13f1164e1db94c945`
+（2299 通过、137 原有忽略项），后续变化由对应增量检查及本次实机结果覆盖，不能称整仓在 69fd 重跑。
+原完整 `check-function.sh` 的历史证明冻结/路径检查保留 92 条失败/错误记录，未因此修改摘要或迁移旧证明。
+本批新增 Lean 定理为零，新增和改动的 Rust 尚未完成对应抽取/证明。
+以下历史批次记录继续限定在各自源码与检查范围；本次工程交付不提升它们的形式证明结论。
 
 中心单行收敛候选已替换原 `Sandbox.operations` 与 `LifecycleProfile.sessions` 的重复权威：
 只保留一张会话表、完整当前操作和原分配前沿；当前 Ready/Renew 事实直接写该行，
@@ -39,7 +1737,7 @@ Renew 保存原前驱有效期限，不能用 Create 的期限替代；下一 SD
 
 当前生产中心服务已改用完整 `AcceptedLifecycleIntent` 与真实终态观察；私有创建、验证证据和终止
 沿同一原 Redis/CAS，公开查询、卸载和销毁从同一业务包络排除私有实例。
-旧 `wait/send/confirm` 派发路径已从生产中心服务移除；中心核心和中心服务有限单元消费者已有下述当前合同迁移结果；其余未纳入下述有限验收的 Redis/SDK 夹具仍需迁移，
+旧 `wait/send/confirm` 派发路径已从生产中心服务移除；中心核心和中心服务有限单元消费者已有下述当前合同迁移结果；下文各历史候选未纳入的 Redis/SDK 夹具当时仍需迁移；后续 #677/#678 的适用结果见本页顶部，不倒改旧失败，
 保留原安全、未知、迟到和退休竞争断言，未迁移用例不能计为通过。
 
 中心原核心/退休窗口/结果分类消费者在 `ccde8ee010dbef0f4bf1ca216977cb41f9a562bf` 完成当前合同迁移：原11＋13＋2场景仍为26，ning实际24＋2全部通过，严格Clippy与格式通过，3.545秒。使用真实同步核心，保留完整原/当前身份、保留时间、重复终态、SDK确认、32轮位置退休、耗尽和损坏恢复；旧观察版本/rank算法对照改为当前合同的绑定与终态重放检查。此次只改测试，宁实际格式字节按前后摘要导回；未重跑既有decisions8、生命周期36和Host21＋1，未取得新增Lean或完整组合结论。
@@ -161,20 +1859,20 @@ Aeneas已越过早退循环和原切片`find`的生命周期约束，进入192�
 后续由统一候选按实际变化重抽取、审计并运行相关验收。
 
 
-## 第一阶段适用性：重新定目标，不迁记旧结论
+## 历史：2026-10-21 目标调整及首批候选
 
-本次 `stage1` 是基于 integration `56b14d642c392316043dfbdbe4d26bacc663fb30` 的文档与任务调整，不修改 Rust、Lean、抽取物、工具或冻结摘要。该基线已包含 [#631](https://github.com/VeriInfra-Lab/sandproof/pull/631) 的组合；完整普通检查、证明验收与 CI 证据在该 PR 的精确候选上，合入树对应已核对。下面原有局部证明和限制保留，不能把它们升级为本阶段已完成。
+以下为当时的范围调整记录，不是现版实现状态。该次 `stage1` 基于 integration `56b14d642c392316043dfbdbe4d26bacc663fb30` 的文档与任务调整，不修改 Rust、Lean、抽取物、工具或冻结摘要。该基线已包含 [#631](https://github.com/VeriInfra-Lab/sandproof/pull/631) 的组合；完整普通检查、证明验收与 CI 证据在该 PR 的精确候选上，合入树对应已核对。下面原有局部证明和限制保留，不能把它们升级为本阶段已完成。
 
 | 第一阶段目标/连接 | 可以复用的基础 | 当前真实缺口 |
 |---|---|---|
-| LC-G1 状态连续 | 原本地状态模型、身份/回执等引理 | 真实 Full 捕获/磁盘截面/封存不存在；旧暂停补偿须重审；完整连续性未证 |
+| LC-G1 状态连续 | 原本地状态模型、身份/回执等引理；下述真实 Full/封存的工程证据 | Full/磁盘截面/封存连接尚未形式证明；旧暂停补偿须重审；完整连续性未证 |
 | LC-G2 唯一恢复执行 | 围栏、代次、原实例观察/授权规则 | 新 claim、激活前不可逆消费、重启继续同候选及真实激活连接未交付 |
 | LC-G3 卸载与材料回收 | 位置复用、原清理/任务责任局部基础 | bundle 独立存储、持久 pin、File backing 实际使用、retire/取 pin 竞争未闭合 |
 | LC-G4 重试/崩溃安全 | Redis/SQLite、JSON、原回调/持额及首链的有限组件 | 公开操作键、新协议、文件/库非原子窗口、各新状态恢复和实际接线未证 |
 | LC-G5 正常接受 | 有界类型/检查与部分正常分支 | 新完整合法域、实际新 handler/状态转换接受性未证 |
 | LC-G6 条件完成 | 部分有限循环与模型进展基础 | 新驱动启用/预算/无环等待和实际全历史提升未证 |
 
-新 V0 的 T0–T9 仅按本阶段实际根重新分类：[详细清单](formal/00-foundations.md)。已交付基础不能按定理数量换算阶段完成百分比；只有公共来源登记也不是实现行为证明。当前 snapshot restore 在真实节点拒绝，内部 Intent 没有 Pause/Resume；核心中的枚举/定理不构成产品支持。
+新 V0 的 T0–T9 仅按本阶段实际根重新分类：[详细清单](formal/00-foundations.md)。已交付基础不能按定理数量换算阶段完成百分比；只有公共来源登记也不是实现行为证明。当时 snapshot restore 在真实节点拒绝，旧内部 Intent 没有 Pause/Resume；当前首次卸载接线及仍拒绝的 Resume 以本页顶部为准。核心枚举/定理不构成产品支持。
 
 原 P1–P4/C1–C7/D 类清单以下保留为**旧范围的证据索引**，不是新阶段无条件前置。生命周期所需 open_checked、资源移动和新 schema 等仍要补；完整 Guest 编解码、无关容器、完整查询、两执行保密等归后续。准确新待办见 [#632](https://github.com/VeriInfra-Lab/sandproof/issues/632) 与 V1–V9，不从关闭旧 issue 推断完成。
 
@@ -249,6 +1947,124 @@ Recorded 回执保留完整原请求及当前/终态数据，不表示 Ready、V
 不称公开请求已经由正式后台自动派发。原 worker、中心持久待办的重观测/发布、
 当前 Ready、新 Unload 和完整 Unloaded 均尚未接通；正式 profile 不默认启用。
 内部到期仅有设计，未实施前不能启用该 profile；Resume/GC 和真实部署输入仍开放。
+
+### 卸载结果连接：工程证据与未证明范围
+
+从 integration `14cfd421` 开始的卸载功能切片新增真实 `UnloadObservation` / `UnloadedFacts`、
+中心原操作行的必填卸载结果、mTLS 观察与原 Redis CAS/授权查询连接。中心格式升至 9，
+生命周期 profile 升至 6，旧格式明确拒绝；Host 格式升至 21，新增宿主材料持久责任字段由本地持久层提供。
+已保存的完整结果可投影为 Unloaded；生产提供方从原 SQLite 登记及物理见证核对材料接管、
+原执行及相关工作退出和运行位置安全释放。这些调用尚未形式证明；Pending、接收回执及快照存在均不能代替它。
+原寿命不重算，原请求版本与查询时的当前操作另行核对；Destroy/到期不被迟到卸载覆盖。
+已确认卸载释放中心运行 instances/CPU/RAM，逻辑记录、保留位置和原磁盘额度保留；
+material_bytes 只是原完整 bundle 的计量事实，不证明宿主的事前空间预留。
+
+功能源码 `0157e52af636946771918285e70c59f029352584` 在普通测试机通过本组格式检查、
+中心核心/Redis 组件/内部传输的严格 Clippy，以及 `business_authority` 全部 37 项真实 Redis
+组件测试（串行执行，零忽略、零筛选）。其中两项新增用例核对 Pending 不发布、完整结果保存、
+原 Redis 重开后的原所有者查询与完整重放，以及 Destroy/到期不被迟到结果覆盖。
+宿主结果在这些测试中受控提供，不是真实 SQL 材料接管、VM 退出或两个 manager 进程重启验收。
+同组默认并行首次有两项在业务断言前因 Redis 端口被占用而失败；原日志保留，
+随后保持全部源码和断言不变，仅控制测试线程数通过，未修改共享夹具或身份检查。
+
+正式中心监听器现把原 SDK 与生命周期路由接在同一应用、用户凭据和请求预算上。
+源码 `0bc9bbfac44c3738e03b7ec689864574c821d2b0` 在普通测试机通过格式、中心测试目标严格 Clippy
+及实际 `boundaries::bind` 的回环 HTTP 组件回归：从原 Redis 登记读取窗口 9，无凭据返回 401，
+占满原普通请求额度后返回 429，释放后恢复 200。此回归不使用独立路由替身，也没有启动宿主或 VM。
+首次因原审计测试漏填新 `unloaded` 字段而编译失败的结果保留，补齐 None 后才实际运行上述用例。
+[卸载重启场景](../tests/system/lifecycle_unload_scenario.py) 已编写公开创建、原所有者详情取得数据令牌、
+固定 SDK 原构造器负载、卸载及原令牌拒绝、双 manager 重启后完整查询和原请求重放的断言。
+它依赖同目录 runtime helper 的原服务配置、物理见证及精确测试收尾。
+69fd 的获准单轮已实际执行固定 SDK 写入/sync/read、真实卸载、双 manager 重启和完整查询，
+保持原 Redis/SQLite、材料、寿命及身份，场景 exit 0、complete=true；收尾后 CI 准入恢复。
+原 300000ms 寿命、900s 场景期限、安全检查和断言未放宽。本次完整 Center 日志没有存储错误，
+但没有复现旧 652b 候选在 wait-unloaded 阶段的 HTTP 500；旧失败与本次成功分别保留，见 #676。
+旧故障 AOF 的 146 次完整记录写入通过原 codec/profile/model 校验，不能据此排除提交前失败或瞬态故障。
+69fd 的无故障组件覆盖真实 Redis 和后台刷新/协调/历史收尾调用之间的明确交错；
+人为丢回复/改变配置触发的 500 检查仅验证原拒绝与显式恢复语义，不是现场故障的根因复现。
+
+宿主连接继续复用原 `SourceWork`、SQL 事务、outbox、领取和完成入口。材料预算在 Pause 前保存；
+同一次 Full 的原 worker 身份确定提交后才放行，结果未知时保留责任，不重新派发或退还材料预算。
+材料登记后仍须原 VM 退出、VM/网络清理和原位置释放见证，才能保存可查询的 Unloaded；
+释放见证属于原沙箱，因此位置被另一沙箱复用后仍可核对原结果。只归还已释放的运行 instances/CPU/RAM，
+原磁盘、材料、逻辑记录和保留位置责任不因此消失。SQL 计数不等于文件系统已强制执行硬限额，
+`material_bytes` 是所核对完整清单中的有效载荷长度之和，不表示分配块数或构建期间峰值占用。
+
+宿主源码冻结 `f7cb8358fde76e08f77e802f0ea738c0664645e4` 的 ning 格式化快照
+（上传包 SHA-256 `8a4c8a55949cd70a6c398459cdfd7fd9f05f306c889bdb4ef686c813d5f8317c`）
+通过五项原 SQL 组件回归：Pause 前预算拒绝、来源不一致拒绝、完整请求重放只预留一次、
+提交回执丢失后重开区分耐久与未提交结果，以及只允许一份运行额度时 A 卸载、B 复用位置后重开仍可查询 A。
+五项均实际执行且未忽略；物理回执由受控宿主提供，不能据此宣称真实 Full、VM 清理或双管理进程重启通过。
+后续 CleanupVm/CleanupSlot 分流属于待组合检查的实现，不能沿用上述回归背书其新增路径。
+
+Destroy/到期优先撤销可恢复资格；迟到的原 Freeze/Seal/Commit 只登记其真实责任，不恢复授权，
+也不生成旧卸载的 Stop。已经产生或可能产生材料时，本批保留原材料、保留责任和预算，
+公开结果保持终止中或未知；没有实现最终 GC，不能承诺 Cleaned 或材料额度全部归还。
+组合源码 `db9eb8022d4d8cb81c02bc400b7f47019000abe6` 在 ning 实际通过原 SQL 的单项三阶段回归：
+分别在已领取的 Freeze、Seal、Commit 回执到达前记录 Destroy，再从原完成入口登记迟到事实并重开 SQL。
+回归核对当前终态行不变、恢复资格撤销、不生成旧 Stop，材料责任、保留责任和预算不释放，
+旧卸载不发布 Unloaded、Destroy 不冒报 Cleaned；Seal/Commit 的有效载荷事实仍保存。
+该用例使用受控物理回执，未运行 VMM，不构成真实异步交错、物理持久化或 GC 的形式证明。
+
+宿主 Full 的 Commit 专用入口继续以原 SQL 保存的 Seal、完整 Full/来源和实际材料为依据。
+普通宿主派发仍拒绝不带这些证据的 `CommitSnapshot`；专用入口复用原动作身份检查，
+按保存 Seal 中的原 VM 核对 Occupied 位置，并保留围栏、来源、助手门、启动登记及材料复核。
+此连接修复基于 `f7c51e5148ce11553dd06106939b13b655626d24`，尚未抽取或形式证明；
+新增受控入口守卫回归不等于真实捕获和双管理服务重启通过，实机结果须单独绑定精确提交。
+
+原纯核心的 workflow、worker 迟到处理、暂停位置释放和检查点校验，以及宿主原 SQL/额度连接均有新增行为，
+尚未重新抽取和形式证明。既有 Lean 定理只对原适用源码有效，不能证明这些新路径；
+编译、组件回归、实际 KVM、完整普通入口和形式验收分别记录，当前没有新增 Lean 定理。
+
+恢复扫描对已终止对象的分类另有有限修正：只有原状态仍为 Committed、且原核心已明确禁止再派发的
+旧启动动作，才不再作为待恢复物理工作阻挡位置释放。Dispatched、OutcomeUnknown 和其它预览错误
+继续保留责任；实际释放仍须原资源关闭、终态及宿主排空/释放证据。此修改尚未重新抽取或形式证明，
+原定理不覆盖它；新增纯核心转换回归与原 API 释放回归的实际结果另按精确提交记录。
+
+当前 Create 补偿中的原 Prepare 仍未知时，业务失败发布与物理责任结清分别判断：只有完整原属匹配、
+且原失败发布函数已核对准确终止围栏、停止/中止回执和资源关闭，调度器才不再为该 Prepare 的
+后续观察阻挡失败发布。其它未知动作及原 Activation 退休顺序不变；Prepare 未知、原运行位置和预算
+继续保留，后续仍须实际观察才能结清。此调度修改尚未重新抽取或形式证明，工程回归不替代新定理。
+
+普通与 Gate C Resume 共用 `initial_workspace_target` 的启动凭据准备和重开查询。
+当前已持久接受、原生键及目标代均相符的 Resume 走原恢复计划，返回无首次 Create 工作区；
+Create 仍读取其原接受键与启动截止时间。终止、拒绝、错键或错代仍不能经此取得工作区。
+此修复的真实 SQLite 组件入口检查原非终止围栏的领取与回执，使用受控宿主。
+该入口的实现对应、恢复观察与实际 VMM 恢复须单独核验。冻结输入摘要及既有证明的适用版本保持原记录。
+
+受保护整机 Resume 的凭据准备在原 SQLite 读取事务中区分 Create 与后继代。
+原 Create 工作区作为独立恢复来源保留，原 RestoreClaim 的源、捕获、操作和目标代摘要随新秘密持久化。
+该记录只供原恢复工作，冷启动和冷工作区初始化拒绝它。普通 Resume 保留原凭据表示。
+真实 SQLite 至节点的组件回归覆盖来源投影、重新打开、不同凭据和错误工作摘要；
+受保护宿主文件、真实 VMM Load、新代 770 与公开路由尚需独立验收。本入口尚无 Lean 实现对应。
+
+原 Resume 的 Prepare 仍未确认、当前已接受 Kill 时，调度器另有仅针对当前终止围栏的派发例外。
+它复用原加载身份检查，要求当前关闭授权、同沙箱/owner/运行代、原来源与密封计划及当前尝试匹配，
+并拒绝其它未知动作；围栏可先行，原 Prepare、材料使用引用和预算仍保留。
+原 Create 补偿判定及 Stop、AbortPrepare、Cleanup、失败发布和退额条件不变。
+
+### 原 Create 启动未派发的宿主清退
+
+现有 `DispatchPrepare` 的打开围栏前置、终止后的派发撤销及原 `AbortPrepare`
+回执归约沿用原入口。在线和启动恢复在领取后读取同一 SQLite 的原操作、
+第一打开围栏 `Ready` 行、终止围栏成功与已领取的 `AbortPrepare`；同一 VM
+或网络槽有 `PrepareVm` 记录即拒绝。宿主持续持有原物理槽位门，复核原代
+围栏、现存槽文件全坐标及空槽物证。持许可但物证不足时保持原动作未知。
+原回执仍由原归约接受。该读回许可、宿主围栏与资源观察的组合
+尚无完整证明。已有原归约与历史冻结记录仅覆盖各自登记的输入。
+
+此修改基于 `7651acbae52f5b076910bb1a40b4a13b751dc780` 的新 Rust 实现，尚未重新抽取或形式证明；
+真实 SQLite claim、受控物理回执组件、实机和完整入口的结果必须分别绑定后续精确提交，
+不能由既有定理或先前候选的绿灯推导本修改已通过。
+
+原启动包装另限制为当前 Starting 或同操作已完成 Running 的只读重放；已终止或补偿状态必须使用
+原补偿入口，不得借启动重试执行收尾或重采 Running 时间。完成入口在完整身份核验及相同已确认回执
+重放判断后，拒绝已终止原 Activate 的新观察并返回 ObsoleteReceipt；其它迟到动作不套用此规则。
+这两处实现修正尚未重新抽取或形式证明，新增工程回归和原断言的实际结果按精确候选另行记录。
+
+这些修改已有按源码绑定的普通组件与上述单轮实机证据；历史偶发 500 和完整普通入口的历史阻断仍开放，
+未取得本功能切片的形式验收。已有同步协议与旧中心核心定理仅对原适用版本有效，
+不得用旧生成体证明新增状态、字段或运行额度归还，未启动旧证明迁移。
 
 ### 当前同步封套切片与正式入口接线范围
 
@@ -598,9 +2414,13 @@ SDK 修复的可执行代码冻结于 0a80a9468cf6f3c35a42446e51e9844f3a094020�
 
 本项只加强已观察源码的清单与可复现定位。动态回调实际实例、结构体字段/合法域、future 取消时的编译器清理、嵌套库析构及外部脚本/配置的完整绑定仍按[依赖登记](formal/dependencies.md#真实使用点的来源清单)和 #333 继续处理。额外 VM 运维入口只作防漏观察，不增加历史工具证明前置；模板范围与 T9 排除不扩大。**T0 全部使用连接、T1–T8 其余义务和整个 V0 均未因此完成。**
 
-## T7 边界：SQLite 提交回执与缓存发布（隔离候选）
+## T7 边界：SQLite 提交回执与缓存发布（历史隔离候选）
 
-[#570](https://github.com/VeriInfra-Lab/sandproof/issues/570) 的 Rust 输入固定为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`；本批验证代码冻结于 `c47c42329560cd226ae1ca48674d206f5d509fc3`，依赖固定 PR #556（398b114d）的最新 B1 接线复核。候选仅在私有副本应用[固定补丁](../verification/experiments/sqlite-commit/candidate.patch)，原 WorldTransaction::commit_with/Drop 实际调用新增同步核心。生产 Rust、锁文件和 Charon/Aeneas 没有因此改动。正式源、生成物和条件分别见[候选清单](../verification/experiments/sqlite-commit/candidate.json)、[环境与完整析构登记](../verification/experiments/sqlite-commit/environment.json)及[接口保证](formal/dependencies.md#a4b2b4-sqlite-提交回执与缓存发布接口隔离候选)。
+本节记录 #570 旧隔离版本的证据。当前生产已采用同一 memo 核心，当前适用范围与
+收敛验收状态见本文开头的“本批 V3 固定收敛”；以下旧提交与耗时保持原身份，
+不表示当前实现仍未采用该核心，也不自动背书当前完整入口。
+
+[#570](https://github.com/VeriInfra-Lab/sandproof/issues/570) 的 Rust 输入固定为 integration `8a33bc230dbbaefd7bc6855e715c1dd5e63c1173`；本批验证代码冻结于 `c47c42329560cd226ae1ca48674d206f5d509fc3`，依赖固定 PR #556（398b114d）的最新 B1 接线复核。候选仅在私有副本应用[固定补丁](../verification/experiments/sqlite-commit/candidate.patch)，原 WorldTransaction::commit_with/Drop 实际调用新增同步核心。生产 Rust、锁文件和 Charon/Aeneas 没有因此改动。正式源、生成物和条件分别见[候选清单](../verification/experiments/sqlite-commit/candidate.json)、[环境与完整析构登记](../verification/experiments/sqlite-commit/environment.json)及[接口保证](formal/dependencies.md#a4b2b4-sqlite-提交回执与缓存发布接口)。
 
 [Results](../verification/aeneas/sqlite/SandproofSqlite/Results.lean) 的 13 条核心/通用状态性质连接原清空、回调结果分类、事务槽消耗、原候选发布和 rollback 分支；正常返回须取得原 live 事务，正常成功必须由原回调确认。[Examples](../verification/aeneas/sqlite/SandproofSqlite/Examples.lean) 的 5 条允许输入/结果见证分别保留提交未知的写前、写后结局，两者都不能保留旧缓存。18 项声明由原标准依赖命令与真实物理 Audit 文件检查，不增加自定义假设。这些是隔离候选真实核心的条件性质，不是整个生产事务外壳已证。
 
@@ -1074,7 +2894,7 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 | P7 系统组合 | 邻接前提、共同不变量、消息、独立恢复与实际组装精化 | 未交付组合定理 |
 | P8 容量/保密/完成性 | 中心预留覆盖节点潜在占用、安全保留/退休、双执行关系及条件推进 | 历史内部义务仍开放；新系统结论未证明 |
 
-[#334](https://github.com/ningZhang-cs/sandproof/issues/334) 的后续试验基线为 [#347](https://github.com/ningZhang-cs/sandproof/pull/347) 的 `74a863e564e6e4252b01933312699d93f2765152`。精确源码 Git blob：[model.rs](../sandbox-center-core/src/model.rs) 为 `8dd95d0be671d2fca695488c6e869d8128f69d4c`，[window.rs](../sandbox-center-core/src/window.rs) 为 `e403d417f5548afe33472a39ab46474f4978df97`，[decision.rs](../sandbox-center-core/src/decision.rs) 为 `68670cb926451457c7c8c6582de29275734c198e`，[validation.rs](../sandbox-center-core/src/validation.rs) 为 `ca4743d9e29286f50f6afe5640802ec6eca8c9f9`。五段校验仍共用原去重集合；借用查询改为原谓词的首个位置再取值，资源预留按原顺序累加且溢出仍返回 None，方法项回调改为调用同方法的闭包。条件、拒绝顺序和字段不变，工程回归不代替 Rust 语义等价定理。
+[#334](https://github.com/VeriInfra-Lab/sandproof/issues/334) 的后续试验基线为 [#347](https://github.com/VeriInfra-Lab/sandproof/pull/347) 的 `74a863e564e6e4252b01933312699d93f2765152`。精确源码 Git blob：[model.rs](../sandbox-center-core/src/model.rs) 为 `8dd95d0be671d2fca695488c6e869d8128f69d4c`，[window.rs](../sandbox-center-core/src/window.rs) 为 `e403d417f5548afe33472a39ab46474f4978df97`，[decision.rs](../sandbox-center-core/src/decision.rs) 为 `68670cb926451457c7c8c6582de29275734c198e`，[validation.rs](../sandbox-center-core/src/validation.rs) 为 `ca4743d9e29286f50f6afe5640802ec6eca8c9f9`。五段校验仍共用原去重集合；借用查询改为原谓词的首个位置再取值，资源预留按原顺序累加且溢出仍返回 None，方法项回调改为调用同方法的闭包。条件、拒绝顺序和字段不变，工程回归不代替 Rust 语义等价定理。
 
 固定 Charon 对真实 `CenterState::create` 调用及全部可达自有逻辑抽取成功，自有不透明函数为零；固定 Aeneas 已越过循环、`find`、`try_fold` 及高阶函数项障碍，目前在 `core::str::pattern` 的类型翻译处失败。实际 `lane` 可生成 Lean，但其标准库 NonZero 相关 trait 生成重复 `markerCopyInst` 字段，未通过 Lean 编译；完整单态化试验也未完成生成，未以手改产物获得通过。另在隔离 Rust 探针中，真实下标查找已完成抽取、未改生成文件的 Lean 编译及对独立 `List.findIdx?` 模型的对应、首个匹配和条件终止证明；首个位置再取值的通用模型引理也通过依赖审计。**探针不是产品的 `lane/create`，通用模型引理不等于真实标准库 position 已被证明；这些局部成果未接入正式证明验收。** 版本、生成清单、完整源码/产物指纹与命令归关联 PR/忽略的 artifacts。未升级工具、未扩大自有可信边界、未覆盖正式 LLBC/Lean；中心创建与标准库连接仍未闭合，不宣称完整证明验收通过。
 
@@ -1094,11 +2914,11 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 实际 Rust 对应须包含锁/事务/异步/回调及微步骤，固定 Charon/Aeneas 支持子集不覆盖任意 Rust。手写可计算库模型无公理不等于已证明真实库等价；库模型前提、工具/编译器、平台/features/cfg、源码/生成入口及指纹须逐批列明。模型安全、实现精化、系统组合分别验收，有限步安全不直接推出最终完成性。
 
-[#328](https://github.com/ningZhang-cs/sandproof/issues/328) 的查询与模板分发修复不修改已证明纯核心或 LLBC/Lean。当前 `PublicSnapshot` 同时投影原包络的生命周期、隐藏对象及不可变模板绑定，get/list 字段只消费这一视图；后续 V7 对应须连接精确绑定、资源形状与原筛选/排序/分页，而非把模板提供者的另一时刻读取当作同一快照。原 Redis 重确认和未知围栏不变。模板缓存新增按受管修订/摘要的有限轮转提示，只有原可用回执提交产生缓存事实；提示的键清退、有界性及重启不改变责任属于工程检查，模板子系统整体排除边界不变，不新增形式化完成性结论。
+[#328](https://github.com/VeriInfra-Lab/sandproof/issues/328) 的查询与模板分发修复不修改已证明纯核心或 LLBC/Lean。当前 `PublicSnapshot` 同时投影原包络的生命周期、隐藏对象及不可变模板绑定，get/list 字段只消费这一视图；后续 V7 对应须连接精确绑定、资源形状与原筛选/排序/分页，而非把模板提供者的另一时刻读取当作同一快照。原 Redis 重确认和未知围栏不变。模板缓存新增按受管修订/摘要的有限轮转提示，只有原可用回执提交产生缓存事实；提示的键清退、有界性及重启不改变责任属于工程检查，模板子系统整体排除边界不变，不新增形式化完成性结论。
 
 ## R2 与持续输出的待证明连接
 
-[#290](https://github.com/ningZhang-cs/sandproof/issues/290) 的宿主辅助执行与命令输出策略依[模块合同](module-contracts.md)区分。Start/Connect 不再要求累计输出 `nr ≤ B`；只要求任意有限执行前缀内已写字节不超过已读字节、保持顺序，并分别约束在途队列、单消息、并发与撤销。文件、一元回复和宿主辅助输出仍有各自累计预算。幽灵历史可以增长，不能因此要求实现保存完整历史；执行期限不能替代内存边界。固定 envd、HTTP 库和内核缓冲的可信前提，以及客户端累计输出不在宿主保障内，均须明确。
+[#290](https://github.com/VeriInfra-Lab/sandproof/issues/290) 的宿主辅助执行与命令输出策略依[模块合同](module-contracts.md)区分。Start/Connect 不再要求累计输出 `nr ≤ B`；只要求任意有限执行前缀内已写字节不超过已读字节、保持顺序，并分别约束在途队列、单消息、并发与撤销。文件、一元回复和宿主辅助输出仍有各自累计预算。幽灵历史可以增长，不能因此要求实现保存完整历史；执行期限不能替代内存边界。固定 envd、HTTP 库和内核缓冲的可信前提，以及客户端累计输出不在宿主保障内，均须明确。
 
 同步辅助命令新增非阻塞三管道交换、分层期限、累积缓冲前输出检查、启动前额度和固定未知退出回收器。后续局部证明应分别连接额度守恒、错误不产生成功证据、精确进程退出观察、未知保留持久身份及物理资源占用，再连接节点回执与控制器发布。不能把超时视为未执行或已回收，也不能依赖 Drop 的无限等待证明终止；退出仍未知时继续占额，最终完成需要外部恢复/调度前提。这些适配层改动尚未抽取或形式化证明，历史纯核心定理不背书它们；本批未改已证明核心或正式 LLBC/Lean 产物。
 
@@ -1106,7 +2926,7 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 ## 模板子系统排除边界
 
-按[蓝图](project-blueprint.md)与 [#123](https://github.com/ningZhang-cs/sandproof/issues/123)，整个模板构建与转换子系统采用工程测试，不做形式化证明：第三方构建器、Dockerfile 执行、OCI 获取/解包、镜像制备，以及自有构建编排、查询/别名/登记和发布胶水均排除。
+按[蓝图](project-blueprint.md)与 [#123](https://github.com/VeriInfra-Lab/sandproof/issues/123)，整个模板构建与转换子系统采用工程测试，不做形式化证明：第三方构建器、Dockerfile 执行、OCI 获取/解包、镜像制备，以及自有构建编排、查询/别名/登记和发布胶水均排除。
 
 #311 在 `036e2b7` 之后调整[宿主缓存回执](../sandbox-server/src/linux/host_entry/cache.rs)：完整原校验产生的进程内记录与有限条目绑定，重复请求核对原描述、可信路径和实际文件身份；记录不序列化，恢复仍完整重算。`ff18f12` 之后增加同一宿主驱动到原节点摘要缓存的进程内记录交接，并在下载临时文件中保留全零数据的空洞；完整流摘要、逻辑长度、预算和原节点校验仍执行。上述应用/I/O 适配层只有工程回归，没有新增抽取或证明。既有定理适用提交、纯核心和正式 LLBC/Lean 未改变，不能用于背书这段新连接。后续核心组合仍须连接原已校验描述的准确使用、回执拒绝不授予执行资格、不抹除原实例责任及独立精确清理；模板排除边界不免除这些义务。
 
@@ -1373,7 +3193,7 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 ### 当前串行实现的模块交接
 
-#262 B8 的代码定位基线为 `beb46514cc1b99d1731616e9d5bd8f4dd143270a`。以下是实际实现的输入、输出和待证明连接，不是新增规约或已完成定理；后续 #101 证明批次必须重新冻结实际源码、抽取产物和工具链。本批保持原管理锁、单控制进程租约、派发顺序和 SQLite，不改产品行为。跨实例有限并行另列 [P2 待办 #284](https://github.com/ningZhang-cs/sandproof/issues/284)，不作为本次重构的前置条件。
+#262 B8 的代码定位基线为 `beb46514cc1b99d1731616e9d5bd8f4dd143270a`。以下是实际实现的输入、输出和待证明连接，不是新增规约或已完成定理；后续 #101 证明批次必须重新冻结实际源码、抽取产物和工具链。本批保持原管理锁、单控制进程租约、派发顺序和 SQLite，不改产品行为。跨实例有限并行另列 [P2 待办 #284](https://github.com/VeriInfra-Lab/sandproof/issues/284)，不作为本次重构的前置条件。
 
 | 局部边界与实际入口 | 输入、输出及当前责任 | 后续对应证明需要连接的事实 |
 |---|---|---|
@@ -1526,3 +3346,115 @@ V0/共享状态及首链抽取的输出路径按实际驱动工作目录冻结�
 此前完整入口检出的两次失败均保留：一次为字节LLBC嵌入的整份验证文件测试文本过期，按完整字段重新生成后增加提前源码身份检查；另一次为两个旧检查器私有夹具漏复制新公共依赖，19项在原断言前缺文件。修复只补13行夹具依赖和六份摘要，19个测试方法AST、全部检查器及原输入集合未变，最终完整套件中的19项均通过。没有放宽断言、安全检查或AST准入，也未改变生产Rust、Charon/Aeneas、工具版本或清理`.lake`。
 
 原opt-in/特权忽略项未计为已运行；完整VM、部署TLS/网络、授权/存储/宿主效果、真实排空及系统完成性未由本批验收。本项提供代表性完整请求的有条件接入，不关闭T1/T2的其它使用点、T0–T8或整个V0，T9继续排除。
+
+### V3 卸载来源存活检查的独立生成环境（#635）
+
+[source-live](../verification/experiments/stage1-protocol/source-live/README.md) 对应未改动的
+`snapshot.rs::live_native`、实际 `SourceObservationGuard::allows` 和启动时间闭包。
+`FullLiveContract` 对任意完整已解码输入给出同步结果等式，包含接受/拒绝、总性、
+未读字段及合法边界；不增加原 Rust 没有的 owner/VM 非零、start 非负等条件。
+Option 按原 A6 逐符号模型接入，业务守卫和闭包保持透明，没有新增业务公理。
+
+执行版本 `2486427043e142c5ed8a9ee17bc91058deddcd1c` 已取得固定
+`stage1-source-live` 的完整普通原生封口：完整 Linux `functional` 及原版、三错、
+实际恢复版五视图均经原入口完成。每个视图保留相同十一项断言；原版/恢复版全过，
+三个错误版各成功编译并只在预期的版本、期限或 startup 拒绝断言失败。封口包含
+原始命令、源码归档、程序/库身份和全部日志后置检查，范围不是默认 `all`。
+
+同一执行版本的独立公有 `source-live` 模块以 `RUN` 完成四个真实 Rust 视图重抽、
+生成体逐字节比较、内核、实际文件服务及依赖审计：55 份物理 Lean 文件、57 次
+逐环境审计，覆盖 42 个独立声明。三个真实错误生成体均违反同一 `FullLiveContract`；
+编译/翻译失败不计为反例。原模块收据摘要为
+`97e90f1104717c83a8c96b1cdbda409fd97e91dfc212a369a81e64bdd50d51a7`。
+历史局部执行 `2785011b2dec4004dd58756f5cf91677d119ec89` 的原私有证据不可访问，
+未用它改签本次结果。
+
+真实公共根检查发现 `SandproofSourceLive.Types` 与 `CaptureCaller.Types` 的生成
+辅助声明 `instDiscriminantProtocolIsize` 重名；这是组合导入环境冲突，不是合同定理
+失败。候选 `0c3acb69d6f0527208fa9d6e524e621ee96d7aed` 仅恢复两个共享根的原导入，
+并更新本包叶冻结中的两项摘要。生成体、Rust、实际四视图证明、模型、工具和父冻结
+均未变；没有改生成代码、工具版本、内核检查或引入空条件页。独立 Lake 库、原 V3
+完整登记中的唯一任务、全部真实文件服务和全部审计继续保留，默认 `all` 没有削减
+原义务。
+
+`0c3acb69` 的真实两个公共根及本包八份公共模型、三份正确生成库文件已分别完成
+增量内核和同服务诊断，共十三份实际文件、51 项实际审计（原根十五项及本包正确
+环境三十六项，不是新增 51 个定理）。两套不兼容的生成环境分别检查，不合并到同一
+导入环境；旧缓存只在原工具/包和不变输入下沿正常 Lake 依赖检查复用。
+
+精确键读回确认：`source-live` 原生组件仍与原 `24864270` 键完全相同，既有入口可
+严格复用并保留原执行身份；`functional` 的全仓键及形式模块的叶输入键仅因上述
+三个接线文件变化而失效。它们仍须按原完整有限入口取得当前候选封口，不重签旧
+结果，也不新增复用例外。该后继封口的精确执行版本、`RUN`/`REUSE` 和原始结果见
+[PR #768](https://github.com/VeriInfra-Lab/sandproof/pull/768)；本报告后继不声称重新执行
+原 Rust 或四视图证明。
+
+结论限于完整已解码值上的同步谓词。认证、持久接受、外层 current 来源、同事务与
+历史、重启、物理资源及 V4/V5/V6/V7 条件没有因此证明；JSON/SHA/SQLite 的既有依赖
+合同不升级为第三方内部证明。公共登记、独立实现对应和本有限封口不表示整个 V3、
+旧 `full`/全项目或部署系统已完成。
+
+## V3 首次 Unload 的读回、登记与提交顺序候选
+
+本批整理 [#779 至 #939 的首次卸载证明](../verification/experiments/stage1-protocol/unload-parent-link/README.md)。
+证明开发证据保留原提交和生成物身份。父调用的来源行、完整原选项及回执连接以
+`c265145f` 为生产基线。当前 revision 读取、事务开始、首错前缀及保存后段各有
+独立生成环境。[保存与提交说明](../verification/experiments/stage1-protocol/unload-parent-link/finish/README.md)
+列出 `7b278764` 上的三个抽取入口、实际 Lean 文件与调序反例。其合同在既有 V5
+条件下连接同一事务、原 SQLite 错误及提交后钩子的原结果。提交未知仍需经原账本
+读回判断。保存内部的 SQL 与编解码、Drop 的物理回滚及完整父调用的实现连接仍待完成。
+
+[#935](https://github.com/VeriInfra-Lab/sandproof/pull/935) 和
+[#962](https://github.com/VeriInfra-Lab/sandproof/pull/962) 提供原 SQLite
+登记、revision 首错、写锁、选槽与回滚的工程对照。完整普通入口、保存前缀和后段的
+原生对照、当前实际抽取、正式登记和 Lean 审计取本批候选的独立收据。
+
+### V3 来源记录保存的首错顺序（#635）
+
+[保存顺序的独立验收入口](../verification/experiments/source-save-order/unload-parent-link/README.md)
+固定生产来源 `3ac27735` 的源码树。适用函数为 `source_work::codec::save`。原顺序
+的机械分段由源码审查和真实 SQLite 原生对照核对。Lean 视图覆盖该分段的实际生成体，
+并检查父入口转发原连接、各阶段原参数和原返回值。
+
+旧责任核对返回拒绝时，正确视图在任何行写入前返回 `Conflict`。调序视图在同一组
+前提下可以先返回 `Sqlite`，其独立反例和原生测试均沿原给定断言验收。证明条件包括
+所列读取、配置、节点、会话、容量、编码和旧责任核对结果。首次完整匹配、真实逐行 SQL、
+JSON/SHA 及事务持久性沿各自接口继续验证。适用版本、三份原生收据、实际抽取、物理文件
+和审计结果以该批 PR 的验收记录为准。
+
+## #1201 历史分支首授权等待
+
+[局部实现对应](../verification/experiments/branch-observation-wait/README.md)以实际
+#1201 集成后继 `e7b4351b` 为父，生产守卫为 `1ec391fb` 和 `739b1381`。
+[生成体对应](../verification/experiments/branch-observation-wait/Transition.lean)
+覆盖同步 `pre_dispatch::decide` 的及时资格、初授权重试保留同一观察对象、拒绝及
+两个错误版。原中心守卫对应完整父载体的同节点／沙箱／owner／VM／原生代比较。
+合取资格依真实持久路由来源、管理锁、原凭据、可信 listener 观察和时钟采样。
+
+QEDup 在提交 `abe386f87c37d67a23e3b24f48e2b524746d7796` 上验证了这个守卫中的布尔判断。
+Rust 用例穷举请求、中心、操作种类、父 VM 和端口是否匹配的 32 种组合。
+[业务定理](../verification/qedup/sandproof-controller-service/application/branching/authorization/observation_guard/Refines.lean)
+证明实际 Rust 抽取函数对每种输入都返回规格的结果。固定上游 `dffb0fc`，原四页 Lean 已通过内核和注册服务核验。
+在真实 Rust 中移除父 VM 比较，原用例与使用错误生成函数的原定理分别失败。
+五个比较值的来源、请求时序和实际派发仍由本节的调用方核对、mTLS 和 SQLite 回归覆盖。
+[原始结果、错误版及适用提交](https://github.com/VeriInfra-Lab/sandproof/pull/1216#issuecomment-7351800832)
+同步后的独立 Rust 验收目标和工具入口见 [QEDup 试点说明](../verification/qedup/README.md)。
+
+原 Tokio 边界的源码核对覆盖 join 结果进入同步决策、先授权后正文、唯一转发入口，
+以及只有明确在启动前受阻的 `DataGateBusy` 才能重取原资格。新的确定性组件检查
+把真实阻塞检查留在飞行中，覆盖调用者取消、截止后实际取得迟到资格、原额度在工作
+退出前仍占用，以及按时资格下非空正文和单一受控中继。原 mTLS/SQLite 重开回归保留
+旧管理代拒绝和可信 Observe 后同路由接线。
+
+B1/Task、B3/Revocation 和 DataDrain 的既有义务保持其原输入和边界。新增调度接线
+依固定 Tokio 接口、源码核对及原生组件结果。一般异步调度、真实来宾执行及物理栈、
+完整 SDK／KVM 和晋升全量冻结仍需对应版本的独立证明或回执。
+
+
+## #1182 宿主 Save 退出见证候选
+
+中心的条件结算继续绑定原版本。基于 `304b8db5` 的宿主候选增加原 SQLite 保存和
+释放结合点，并将实际私有盘清退与原 VMM 进程、节点代和槽位绑定。原套中的 SQLite
+语句和捕获／暂停／Create 共用来源清单涉及本次改动，原冻结只适用于原字节。
+新语句、进程和盘 I/O、实际物理释放与中心条件模型的对应仍需单独登记。历史证明
+与未具备原身份的活动试次不转签。当前定向与实际 KVM 状态以本任务候选回执为准。

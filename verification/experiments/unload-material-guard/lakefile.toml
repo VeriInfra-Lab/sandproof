@@ -1,0 +1,19 @@
+name = "unload-material-guard"
+version = "0.1.0"
+
+[[lean_lib]]
+name = "UnloadMaterialGuard"
+
+[[lean_lib]]
+name = "SandboxModel"
+
+[[lean_lib]]
+name = "UnloadGuardsGood"
+
+[[lean_lib]]
+name = "UnloadGuardsWrong"
+
+[[require]]
+name = "aeneas"
+git = { url = "https://github.com/AeneasVerif/aeneas", subDir = "backends/lean" }
+rev = "505b6ca35217e7be5c96c3e2f8045edfbdf47291"

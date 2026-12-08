@@ -1,6 +1,8 @@
 //! Actual fixed Redis and original journal certificates. Physical effects in
 //! certificate fixtures are controlled; these tests do NOT claim KVM.
 #![cfg(unix)]
+#[path = "business_authority/checkpoint.rs"]
+mod checkpoint;
 #[allow(
     dead_code,
     reason = "shared fixed Redis fixture exposes other storage scenarios"
@@ -27,6 +29,8 @@ mod registration;
 mod reply_loss;
 #[path = "business_authority/workflow.rs"]
 mod templates;
+#[path = "../../sandbox-internal/tests/support/tls.rs"]
+mod tls;
 #[path = "../../sandbox-protocol/tests/support/lifecycle.rs"]
 mod wire;
 
@@ -194,6 +198,9 @@ fn validation_policy() -> sandproof_center_service::LifecyclePolicy {
     }
 }
 fn envelope() -> BusinessEnvelope<RegistryMetadata> {
+    envelope_with_owners(&["8"])
+}
+fn envelope_with_owners(owners: &[&str]) -> BusinessEnvelope<RegistryMetadata> {
     let metadata = RegistryMetadata::new(
         TemplateCatalog {
             templates: vec![descriptor("base", None)],
@@ -246,18 +253,24 @@ fn envelope() -> BusinessEnvelope<RegistryMetadata> {
                 protocol_version: 2,
                 templates: vec![],
             }],
-            vec![TenantBudget {
-                tenant: "8".try_into().unwrap(),
-                limit: resources(2),
-            }],
+            owners
+                .iter()
+                .map(|owner| TenantBudget {
+                    tenant: (*owner).try_into().unwrap(),
+                    limit: resources(2),
+                })
+                .collect(),
             sandproof_protocol::lifecycle::CenterIdentity {
                 deployment: engine::deployment(),
                 center: "center".try_into().unwrap(),
             },
-            vec![sandproof_center_core::LifecycleWindow {
-                owner: "8".try_into().unwrap(),
-                window: 1.try_into().unwrap(),
-            }],
+            owners
+                .iter()
+                .map(|owner| sandproof_center_core::LifecycleWindow {
+                    owner: (*owner).try_into().unwrap(),
+                    window: 1.try_into().unwrap(),
+                })
+                .collect(),
         )
         .unwrap(),
         metadata,

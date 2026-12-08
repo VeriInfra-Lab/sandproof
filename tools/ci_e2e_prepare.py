@@ -22,8 +22,9 @@ def build_environment(config):
     caches = {name: str(private_path(config[name], directory=True))
               for name in ('cargo_home', 'uv_cache', 'rustup_home', 'cargo_target')}
     tools = str(private_path(config['toolchain_bin'], directory=True))
+    build_jobs = str(max(2, min(32, (os.cpu_count() or 2) // 2)))
     return dict(PATH=tools + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-                CARGO_BUILD_JOBS='2', CARGO_NET_OFFLINE='true', UV_OFFLINE='true',
+                CARGO_BUILD_JOBS=build_jobs, CARGO_NET_OFFLINE='true', UV_OFFLINE='true',
                 # One controlled test build for DK and Harbor alike. Ordinary
                 # deployment releases do not include these debug-only faults.
                 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='true',
@@ -86,7 +87,36 @@ def contract_versions(binary, env):
     return bounded_json_command([binary, 'contract-versions'], env, timeout=5, max_bytes=1024)
 
 
-def prepare(config):
+def check_candidate_arguments(command, config):
+    """Parse this exact DK/task argv without starting any product action.
+
+    This only checks the candidate's command-line interface. It is neither
+    host admission, resource cleanup nor a successful runtime result.
+    """
+    checkout = Path(config['checkout'])
+    if (len(command) < 2 or command[0] != str(checkout / 'benchmarks/.venv/bin/python')
+            or command[1] not in {str(checkout / 'tests/system' / name) for name in
+                                 ('center_host_faults.py', 'harbor_generic_chain.py')}
+            or '--check-arguments' in command):
+        raise ValueError('original candidate DK or task command required')
+    env = dict(build_environment(config), PYTHONPATH=str(checkout))
+    result = bounded_json_command([*command, '--check-arguments'], env,
+                                  timeout=15, max_bytes=1024)
+    if (type(result) is not dict or result.get('arguments_valid') is not True
+            or result != dict(entry=Path(command[1]).name, arguments_valid=True)):
+        raise ValueError('candidate argument preflight response differs')
+
+
+def require_restore_freeze_evidence(binary, env):
+    profile = bounded_json_command([binary, 'restore-freeze-evidence'], env,
+                                   timeout=5, max_bytes=128)
+    if not isinstance(profile, dict) or profile.keys() != {'enabled'} or profile['enabled'] is not True:
+        raise ValueError('candidate Host did not attest the restore freeze evidence build')
+
+
+def prepare(config, *, restore_freeze_evidence=False):
+    if type(restore_freeze_evidence) is not bool:
+        raise ValueError('restore freeze evidence build requires a boolean selection')
     checkout = private_path(config['checkout'], directory=True)
     if git('rev-parse', 'HEAD', cwd=checkout) != config['candidate'] or git('status', '--porcelain', cwd=checkout):
         raise ValueError('candidate checkout changed')
@@ -102,8 +132,14 @@ def prepare(config):
     for package, binary in (('sandproof-center', 'sandproof-center'),
                             ('sandproof-server', 'sandproof-host'),
                             ('sandproof-controller-service', 'sandproof-window-reducer')):
-        subprocess.run([config['cargo'], 'build', '--release', '--locked', '--offline',
-                        '-p', package, '--bin', binary], cwd=checkout, env=env, check=True, timeout=900)
+        role = ['--release', '--locked', '--offline', '-p', package, '--bin', binary]
+        build_env = env
+        if binary == 'sandproof-host' and restore_freeze_evidence:
+            build_env = dict(env, SANDPROOF_RESTORE_FREEZE_EVIDENCE='1')
+            subprocess.run([config['cargo'], 'clippy', *role, '--', '-D', 'warnings'],
+                           cwd=checkout, env=build_env, check=True, timeout=900)
+        subprocess.run([config['cargo'], 'build', *role],
+                       cwd=checkout, env=build_env, check=True, timeout=900)
     subprocess.run([config['cargo'], 'build', '--release', '--locked', '--offline',
                     '-p', 'sandproof-node', '--example', 'stale_host_actions'],
                    cwd=checkout, env=env, check=True, timeout=900)
@@ -119,6 +155,8 @@ def prepare(config):
     versions = contract_versions(paths['center'], env)
     if contract_versions(paths['host'], env) != versions:
         raise ValueError('center and host contract versions differ')
+    if restore_freeze_evidence:
+        require_restore_freeze_evidence(paths['host'], env)
     if (git('rev-parse', 'HEAD', cwd=checkout) != config['candidate']
             or git('status', '--porcelain', cwd=checkout)):
         raise ValueError('candidate modified during preparation')
@@ -131,5 +169,7 @@ def prepare(config):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
+    parser.add_argument('--restore-freeze-evidence', action='store_true',
+                        help='build and attest the diagnostic Host in this acceptance preparation')
     args = parser.parse_args()
-    prepare(json_file(private_path(args.config)))
+    prepare(json_file(private_path(args.config)), restore_freeze_evidence=args.restore_freeze_evidence)

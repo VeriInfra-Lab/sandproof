@@ -20,21 +20,13 @@ type Templates = BusinessTemplates<artifacts::ProtectedCandidates, RegisteredHos
 type Application = CenterApplication<SharedBusinessAuthority, RegisteredHosts, Templates>;
 
 pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
-    let lease = WriterLease::acquire(
+    let authority = open_authority(
         &inputs.writer_root,
-        inputs.provisioning.center.deployment().clone(),
-    )
-    .map_err(|_| "center writer lease unavailable")?;
-    let (ledger, original) =
-        RedisLedger::<Envelope>::open(inputs.redis_endpoint, inputs.store, lease)
-            .map_err(|_| "original center authority unavailable")?;
-    if !registration_matches(original.state(), &inputs.provisioning) {
-        return Err("original center registration does not match protected configuration");
-    }
-    let authority = SharedBusinessAuthority::new(
-        CenterAuthority::attach(ledger)
-            .map_err(|_| "original center authority could not be durably confirmed")?,
-    );
+        inputs.redis_endpoint,
+        inputs.store,
+        &inputs.provisioning,
+    )?;
+    validate_checkpoint_writer(&authority, inputs.checkpoint_save.as_ref())?;
     let hosts = RegisteredHosts::new(inputs.hosts, tokio::runtime::Handle::current())
         .map_err(|_| "registered host transport rejected")?;
     let prepared = artifacts::assemble(
@@ -46,7 +38,13 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
     .map_err(|_| "protected artifact service rejected")?;
     let background_candidates = prepared.candidates.clone();
     let templates = BusinessTemplates::new(authority.clone(), prepared.candidates, hosts.clone())
-        .map_err(|_| "template authority assembly rejected")?;
+        .map_err(|_| "template authority assembly rejected")?
+        .with_checkpoint_writer(
+            inputs
+                .checkpoint_save
+                .as_ref()
+                .and_then(|policy| policy.writer_revision.clone()),
+        );
     let background_templates = templates.clone();
     let observation = ObservationWork {
         authority: authority.clone(),
@@ -65,8 +63,10 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         )
         .map_err(|_| "center application assembly rejected")?
         .with_lifecycle_observation_policy(inputs.node_observation)
-        .map_err(|_| "center lifecycle observation policy rejected")?,
+        .map_err(|_| "center lifecycle observation policy rejected")?
+        .with_whole_machine_branch_lifecycle(inputs.whole_machine_branch_lifecycle),
     );
+    let checkpoint_save = inputs.checkpoint_save.is_some();
     let boundaries = crate::boundaries::bind(
         Arc::clone(&application),
         inputs.bind,
@@ -74,6 +74,7 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
         inputs.private_build_boundary,
         Arc::clone(&inputs.admission),
         inputs.transfers.clone(),
+        (inputs.branching_enabled, inputs.checkpoint_save),
     )
     .await?;
     let artifact_listener = prepared.service.listen().await?;
@@ -109,11 +110,60 @@ pub async fn serve(inputs: CenterAssemblyInputs) -> Result<(), &'static str> {
             admission: inputs.admission,
             deadline: material_deadline,
             interval: inputs.expiry_scan_interval,
+            branching: inputs.branching_enabled,
+            checkpoint_save,
         },
         observation,
         &shutdown,
     );
     supervise(tasks, shutdown).await
+}
+
+fn validate_checkpoint_writer(
+    authority: &SharedBusinessAuthority,
+    policy: Option<&sandproof_center_service::CheckpointSavePolicy>,
+) -> Result<(), &'static str> {
+    let Some(writer) = policy.and_then(|policy| policy.writer_revision.as_ref()) else {
+        return Ok(());
+    };
+    let original = authority
+        .snapshot()
+        .map_err(|_| "original checkpoint authority unavailable")?;
+    let role = original.metadata.artifact_role(writer);
+    let matching = original
+        .center
+        .nodes()
+        .iter()
+        .filter(|node| node.role == role);
+    if matching
+        .clone()
+        .any(|node| original.metadata.cache_is_cut_off(&node.identity, writer))
+        && matching
+            .clone()
+            .all(|node| original.metadata.cache_is_cut_off(&node.identity, writer))
+    {
+        return Err("the selected checkpoint writer has no unretired carrier node");
+    }
+    Ok(())
+}
+
+fn open_authority(
+    writer_root: &std::path::Path,
+    endpoint: sandproof_center_store::RedisEndpoint,
+    store: sandproof_center_store::StoreConfig,
+    provisioning: &Envelope,
+) -> Result<SharedBusinessAuthority, &'static str> {
+    let lease = WriterLease::acquire(writer_root, provisioning.center.deployment().clone())
+        .map_err(|_| "center writer lease unavailable")?;
+    let (ledger, original) = RedisLedger::<Envelope>::open(endpoint, store, lease)
+        .map_err(|_| "original center authority unavailable")?;
+    if !registration_matches(original.state(), provisioning) {
+        return Err("original center registration does not match protected configuration");
+    }
+    Ok(SharedBusinessAuthority::new(
+        CenterAuthority::attach(ledger)
+            .map_err(|_| "original center authority could not be durably confirmed")?,
+    ))
 }
 
 struct BackgroundWork {
@@ -123,6 +173,8 @@ struct BackgroundWork {
     admission: Arc<RequestAdmission>,
     deadline: Duration,
     interval: Duration,
+    branching: bool,
+    checkpoint_save: bool,
 }
 
 fn spawn_backgrounds(
@@ -131,6 +183,22 @@ fn spawn_backgrounds(
     observation: ObservationWork,
     shutdown: &watch::Sender<bool>,
 ) {
+    if work.branching {
+        tasks.spawn(coordinate_branches(
+            Arc::clone(&work.application),
+            Arc::clone(&work.admission),
+            work.interval,
+            shutdown.subscribe(),
+        ));
+    }
+    if work.checkpoint_save {
+        tasks.spawn(coordinate_checkpoints(
+            Arc::clone(&work.application),
+            Arc::clone(&work.admission),
+            work.interval,
+            shutdown.subscribe(),
+        ));
+    }
     let mut background_shutdown = shutdown.subscribe();
     let mut material_shutdown = shutdown.subscribe();
     let material_application = Arc::clone(&work.application);
@@ -157,6 +225,47 @@ fn spawn_backgrounds(
         )
         .await
     });
+}
+
+async fn coordinate_branches(
+    application: Arc<Application>,
+    admission: Arc<RequestAdmission>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let mut cursor = 0;
+    while !*shutdown.borrow() {
+        let deadline = tokio::time::Instant::now() + interval;
+        // The ledger owns unknown work until the next confirmed round.
+        let _ = application
+            .branch_background_round(&admission, &mut cursor)
+            .await;
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => break,
+            () = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn coordinate_checkpoints(
+    application: Arc<Application>,
+    admission: Arc<RequestAdmission>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let mut cursor = 0;
+    while !*shutdown.borrow() {
+        let deadline = tokio::time::Instant::now() + interval;
+        let _ = application
+            .checkpoint_background_round(&admission, &mut cursor)
+            .await;
+        tokio::select! {
+            () = wait_shutdown(&mut shutdown) => break,
+            () = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+    Ok(())
 }
 
 async fn supervise(
@@ -219,24 +328,14 @@ async fn coordinate(
         let app = Arc::clone(&application);
         let observation = observation.clone();
         let keep_running = observation_round(&admission, interval, shutdown, move || {
-            if observation::refresh(
-                &observation.authority,
-                &observation.hosts,
-                observation.policy,
-                &observation.handle,
-            )
-            .is_err()
-            {
-                let _ = app.recover_authority();
-                return;
-            }
-            if app.reconcile_once().is_err() {
-                // Only the original durable authority is recovered. An absent
-                // or corrupt block is never reinitialized or cached away.
-                let _ = app.recover_authority();
-                return;
-            }
-            let _ = app.retire_terminal_history_once();
+            app.lifecycle_background_round(|| {
+                observation::refresh(
+                    &observation.authority,
+                    &observation.hosts,
+                    observation.policy,
+                    &observation.handle,
+                )
+            });
         })
         .await?;
         if !keep_running {
@@ -282,6 +381,10 @@ async fn coordinate_material(
         let templates = templates.clone();
         let candidates = candidates.clone();
         blocking_round(&admission, RequestClass::Material, move || {
+            let _scope = sandproof_center_store::DiagnosticScope::enter(
+                sandproof_center_store::DiagnosticFlow::Background,
+                sandproof_center_store::DiagnosticStep::Material,
+            );
             let _ = candidates.prepare_static(deadline);
             let _ = templates.reconcile_once(app.as_ref());
         })

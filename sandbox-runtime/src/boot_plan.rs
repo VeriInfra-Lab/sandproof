@@ -1,6 +1,6 @@
 //! One source for actual startup configuration and source-profile checks.
 //! Mutable credentials and `InstanceStart` are deliberately separate effects.
-use super::{RuntimeConfig, RuntimeError};
+use super::{HOT_FANOUT_VSOCK, RuntimeConfig, RuntimeError, WorkcheckpointKernel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,6 +15,10 @@ pub(super) struct BootPlan {
     root_drive: RootDrive,
     network: Option<Network>,
     mmds: Option<Mmds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vsock: Option<Vsock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workcheckpoint_kernel: Option<WorkcheckpointKernel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,10 +59,17 @@ struct Mmds {
     network_interfaces: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vsock {
+    guest_cid: u32,
+    uds_path: String,
+}
+
 impl BootPlan {
     pub(super) fn for_runtime(config: &RuntimeConfig) -> Self {
         let networked = config.access_token_hash.is_some();
-        Self {
+        let mut plan = Self {
             machine: Machine {
                 vcpu_count: config.vcpu_count,
                 mem_size_mib: config.memory_mib,
@@ -82,7 +93,32 @@ impl BootPlan {
                 version: "V2".into(),
                 network_interfaces: vec!["eth0".into()],
             }),
+            vsock: None,
+            workcheckpoint_kernel: None,
+        };
+        if config.workcheckpoint_legacy_mmio {
+            plan.boot.boot_args.push_str(" acpi=off");
+            plan.enable_hot_fanout();
+            plan.workcheckpoint_kernel = config.workcheckpoint_kernel;
         }
+        plan
+    }
+
+    pub(super) fn for_hot_fanout(config: &RuntimeConfig) -> Self {
+        let mut plan = Self::for_runtime(config);
+        plan.enable_hot_fanout();
+        plan
+    }
+
+    fn enable_hot_fanout(&mut self) {
+        self.vsock = Some(Vsock {
+            guest_cid: 3,
+            uds_path: format!("/{HOT_FANOUT_VSOCK}"),
+        });
+    }
+
+    pub(super) fn has_checkpoint_device(&self) -> bool {
+        self.vsock.is_some()
     }
 
     pub(super) fn digest(&self) -> Result<[u8; 32], RuntimeError> {
@@ -104,6 +140,9 @@ impl BootPlan {
         }
         if let Some(mmds) = &self.mmds {
             put("/mmds/config", &serde_json::to_value(mmds)?)?;
+        }
+        if let Some(vsock) = &self.vsock {
+            put("/vsock", &serde_json::to_value(vsock)?)?;
         }
         Ok(())
     }

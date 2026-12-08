@@ -66,19 +66,27 @@ impl ControllerJournal {
                     && entry.intent.request.binding.node == identity.node
             })
             .ok_or(JournalError::Conflict)?;
-        // Resume is enabled only with its explicit incarnation/native mapping
-        // in batch C. A valid header cannot enable that unsupported transition.
+        let local = session.local.ok_or(JournalError::Conflict)?;
+        // A continued Unload retains this execution/incarnation but has its
+        // own exact current access key. Historical Ready alone grants nothing.
         if !(matches!(
             entry.intent.request.operation,
-            LifecycleOperation::Create { .. }
-        ) || matches!(
-            entry.intent.request.operation,
-            LifecycleOperation::Renew { .. }
-        ) && entry.applied_deadline.is_some())
+            LifecycleOperation::Create { .. } | LifecycleOperation::Resume { .. }
+        ) && entry.local_operation == Some(local.operation)
+            || matches!(
+                entry.intent.request.operation,
+                LifecycleOperation::Renew { .. }
+            ) && entry.applied_deadline.is_some()
+            || matches!(
+                entry.intent.request.operation,
+                LifecycleOperation::Unload { .. }
+            ) && entry
+                .unload_resolution
+                .as_ref()
+                .is_some_and(|r| r.result().is_some()))
         {
             return Err(JournalError::Conflict);
         }
-        let local = session.local.ok_or(JournalError::Conflict)?;
         let record = world
             .sandbox_record(local.sandbox)
             .ok_or(JournalError::CorruptStore)?;
@@ -90,6 +98,105 @@ impl ControllerJournal {
         }
         tx.commit()?;
         Ok(local)
+    }
+
+    /// Resolve the same physical incarnation after an adopted Save. A newer
+    /// access key may select that incarnation, but never a replacement VM.
+    /// A missing/currently inaccessible execution alone is not exit evidence.
+    pub(crate) fn checkpoint_staging_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        self.checkpoint_management_route(original, context, false)
+    }
+
+    // Only published retirement may use a compacted Renew as a lookup hint.
+    // Its caller also compares the full original Restore fence, preparation
+    // and selected listener under the native gate before any guest action.
+    pub(crate) fn checkpoint_restore_retirement_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        self.checkpoint_management_route(original, context, true)
+    }
+
+    fn checkpoint_management_route(
+        &self,
+        original: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        allow_compacted_renew: bool,
+    ) -> Result<Option<LifecycleAccessIdentity>, JournalError> {
+        use sandproof_protocol::lifecycle::TerminalStatus;
+
+        original
+            .validate(context)
+            .map_err(|_| JournalError::Conflict)?;
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        codec::validate(&tx, &world)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        inbox.verify_context(context)?;
+        let Some(session) = inbox.sessions.iter().find(|session| {
+            session.id == original.session && session.owner == original.operation.owner
+        }) else {
+            if inbox.lanes.iter().any(|lane| {
+                lane.last_retired.as_ref().is_some_and(|last| {
+                    let binding = &last.request.request.binding;
+                    last.status == TerminalStatus::Cleaned
+                        && last.request.center == original.center
+                        && binding.session == original.session
+                        && binding.key.owner == original.operation.owner
+                        && binding.node == original.node
+                        && last.request.accepted_version > original.accepted_version
+                })
+            }) {
+                return Ok(None);
+            }
+            return Err(JournalError::UnresolvedAction);
+        };
+        let retained = session
+            .entries
+            .iter()
+            .find(|entry| entry.intent.accepted_version == original.accepted_version);
+        let readback = match retained {
+            Some(entry) => {
+                entry.intent.request.binding.key == original.operation
+                    && entry.intent.request.binding.node == original.node
+            }
+            None => {
+                allow_compacted_renew
+                    && original.operation.window.get() == 2
+                    && session
+                        .compacted_sdk_through
+                        .is_some_and(|through| original.accepted_version <= through)
+            }
+        };
+        if !readback {
+            return Err(JournalError::Conflict);
+        }
+        let current = &session
+            .last_entry()
+            .ok_or(JournalError::CorruptStore)?
+            .intent;
+        if session.terminal {
+            return if destroy_cleaned(&tx, &world, &inbox, current, context)? {
+                Ok(None)
+            } else {
+                Err(JournalError::UnresolvedAction)
+            };
+        }
+        if session.incarnation != Some(original.incarnation)
+            || current.request.binding.node != original.node
+        {
+            return Err(JournalError::UnresolvedAction);
+        }
+        let mut route = original.clone();
+        route.operation = current.request.binding.key.clone();
+        route.accepted_version = current.accepted_version;
+        Ok(Some(route))
     }
 }
 
@@ -122,6 +229,9 @@ pub(super) fn destroy_cleaned(
     if super::source_work::retains_session(connection, &intent.request.binding.session)? {
         return Ok(false);
     }
+    if super::native_retirement::cleaned(&inbox.sessions[s], world)? {
+        return Ok(true);
+    }
     let Some(local) = state.local else {
         return Ok(true);
     };
@@ -143,4 +253,118 @@ pub(super) fn destroy_cleaned(
                 )
         });
     Ok(no_extended_work && super::internal_inbox::native_cleaned(connection, world, local)?)
+}
+
+impl ControllerJournal {
+    /// Check the global descriptor from the original accepted Create. The
+    /// caller already checked access to this parent and holds its authority lock.
+    pub(crate) fn checkpoint_validation_template_matches(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        revision: &sandproof_protocol::ResourceId,
+        digest: &sandproof_protocol::lifecycle::ContentDigest,
+    ) -> Result<bool, JournalError> {
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        let session = inbox.sessions.iter().find(|session| {
+            session.id == identity.session && session.owner == identity.operation.owner
+        });
+        let matches = session.is_some_and(|session| {
+            session.entries.iter().any(|entry| {
+                matches!(&entry.intent.request.operation,
+                    LifecycleOperation::Create { create, .. }
+                    if create.template_revision == *revision
+                        && &create.template_digest == digest.as_bytes())
+            })
+        });
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(matches)
+    }
+
+    /// Resolve the current native operation and its exact credential purpose.
+    /// # Errors
+    /// Stale work, a mismatched generation or missing `RestoreClaim` is refused.
+    pub fn lifecycle_launch_target(
+        &self,
+        key: sandbox_controller_core::OperationKey,
+    ) -> Result<crate::application::LifecycleLaunchTarget, JournalError> {
+        use crate::application::LifecycleLaunchTarget;
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let Some(inbox) = codec::load(&tx)? else {
+            return Ok(LifecycleLaunchTarget::Unmanaged);
+        };
+        codec::validate(&tx, &world)?;
+        let Some(session) = inbox.sessions.iter().find(|session| {
+            session
+                .local
+                .is_some_and(|local| local.sandbox == key.sandbox)
+        }) else {
+            return Ok(LifecycleLaunchTarget::Unmanaged);
+        };
+        let entry = session
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.intent.accepted_version == session.current_version
+                    && entry.local_operation == Some(key.operation)
+            })
+            .filter(|_| !session.terminal && session.refusal.is_none())
+            .ok_or(JournalError::Conflict)?;
+        let target = match &entry.intent.request.operation {
+            LifecycleOperation::Create {
+                target_incarnation, ..
+            } if session.incarnation == Some(*target_incarnation) => {
+                LifecycleLaunchTarget::Create(create_workspace(&entry.intent)?)
+            }
+            LifecycleOperation::Resume {
+                target_incarnation, ..
+            } if session.incarnation == Some(*target_incarnation) => {
+                let original = session
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        matches!(
+                            entry.intent.request.operation,
+                            LifecycleOperation::Create { .. }
+                        )
+                    })
+                    .ok_or(JournalError::CorruptStore)?;
+                LifecycleLaunchTarget::Resume(super::source_work::restore::launch_target(
+                    &tx,
+                    &world,
+                    &entry.intent,
+                    key,
+                    create_workspace(&original.intent)?,
+                )?)
+            }
+            _ => return Err(JournalError::Conflict),
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(target)
+    }
+}
+
+fn create_workspace(
+    intent: &sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+) -> Result<sandproof_protocol::checkpoint::host::InitialWorkspaceTarget, JournalError> {
+    let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
+        return Err(JournalError::CorruptStore);
+    };
+    Ok(
+        sandproof_protocol::checkpoint::host::InitialWorkspaceTarget {
+            create: intent.request.binding.key.clone(),
+            session: intent.request.binding.session.clone(),
+            startup_deadline_ms: Some(
+                create
+                    .startup_deadline_ms
+                    .try_into()
+                    .map_err(|_| JournalError::CorruptStore)?,
+            ),
+        },
+    )
 }

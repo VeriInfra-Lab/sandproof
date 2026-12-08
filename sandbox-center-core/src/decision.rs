@@ -29,6 +29,7 @@ impl CenterState {
         create: &CreateBinding,
         now_ms: u64,
         role: NodeRole,
+        required: Option<&NodeIdentity>,
     ) -> Result<NodeIdentity, DecisionError> {
         let mut available = false;
         let mut candidates = self
@@ -36,7 +37,8 @@ impl CenterState {
             .iter()
             .filter_map(|node| {
                 let used = self.reserved(None, Some(&node.identity))?;
-                let registered_ready = node.role == role
+                let registered_ready = required.is_none_or(|identity| identity == &node.identity)
+                    && node.role == role
                     && node.mode == NodeMode::Accepting
                     && node.healthy_until_ms > now_ms
                     && node.protocol_version == INTERNAL_PROTOCOL_VERSION
@@ -74,6 +76,7 @@ impl CenterState {
         create: &CreateBinding,
         now_ms: u64,
         role: NodeRole,
+        required: Option<&NodeIdentity>,
     ) -> Result<SessionAllocation, DecisionError> {
         if !self.is_valid()
             || !create.is_valid()
@@ -102,7 +105,7 @@ impl CenterState {
         {
             return Err(DecisionError::Capacity);
         }
-        let node = self.select_node(create, now_ms, role)?;
+        let node = self.select_node(create, now_ms, role, required)?;
         let lane = self.available_lane(&node).ok_or(DecisionError::Capacity)?;
         let retention = RetentionBinding {
             slot: lane.retention_slot(),

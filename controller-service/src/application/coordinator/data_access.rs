@@ -161,7 +161,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
             signals.push(watch::channel(false).0);
         }
         let revocation = signals.last().ok_or(ApplicationError::Busy)?.subscribe();
-        let drain = inner.data_drains.entry(sandbox.0).or_default().clone();
+        let aggregate = inner.data_drains.entry(sandbox.0).or_default();
+        let drain = inner
+            .original_data_drains
+            .entry(sandbox.0)
+            .or_default()
+            .with_parent(aggregate);
         Ok(DataPermit {
             sandbox,
             kind,
@@ -184,6 +189,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
     ) -> Result<TrackedRelayChild, ApplicationError> {
         let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         if *permit.revocation.borrow() {
+            return Err(ApplicationError::NotFound);
+        }
+        #[cfg(unix)]
+        if inner
+            .journal
+            .checkpoint_restore_ingress_closed(permit.sandbox, permit.target.generation)
+            .map_err(map_journal)?
+        {
             return Err(ApplicationError::NotFound);
         }
         if let Some((identity, context)) = &permit.lifecycle {
@@ -266,6 +279,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if record.phase != core::Phase::Running || record.generation != generation {
             return Err(ApplicationError::NotFound);
         }
+        #[cfg(unix)]
+        if inner
+            .journal
+            .checkpoint_restore_ingress_closed(sandbox, generation)
+            .map_err(map_journal)?
+        {
+            return Err(ApplicationError::NotFound);
+        }
         let token = data_credentials::verify_target(inner, sandbox, generation)?;
         if !same_secret(supplied.as_bytes(), token.as_bytes()) {
             return Err(ApplicationError::NotFound);
@@ -274,7 +295,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .create_options(sandbox)
             .map_err(map_admission)?;
-        if !inner.host.has_bound_launch_config(sandbox, &options)? {
+        if !inner
+            .host
+            .has_bound_launch_config(sandbox, generation, &options)?
+        {
             return Err(ApplicationError::Busy);
         }
         let actor = core::Actor::Tenant(record.owner);

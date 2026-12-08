@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod diagnostics;
+pub(crate) mod diagnostics;
 use diagnostics::{Failure, Phase};
 
 const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
@@ -15,6 +15,7 @@ const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 /// Supplied only by protected center assembly. Remote Redis is not supported by
 /// this initial adapter: only a literal IPv4 loopback address plus ACL, without
 /// URL/DNS, sentinel or failover. The co-located host is a trusted boundary.
+#[derive(PartialEq, Eq)]
 pub struct RedisEndpoint {
     address: SocketAddrV4,
     username: String,
@@ -46,7 +47,7 @@ impl RedisEndpoint {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StoreConfig {
     deployment: DeploymentId,
     max_block_bytes: usize,

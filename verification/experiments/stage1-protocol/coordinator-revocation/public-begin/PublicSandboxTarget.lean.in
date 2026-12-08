@@ -1,0 +1,334 @@
+import SandproofActualRecord.PublicUnloadBroadcast
+
+open Aeneas Aeneas.Std
+open SandboxModel.Stage1Protocol
+open SandproofParentCommitRust.ErrorTransport
+open SandproofStage1RequestRust.sandproof_controller_service.application.coordinator.lifecycle_intent
+
+namespace SandproofActualRecordRust.PublicSandboxTarget
+open controller.lifecycle_inbox recording PublicBegin PublicReplay SourceFlowLink UnloadCommitOrigin
+noncomputable section
+set_option autoImplicit false
+
+variable [FileHandle] [env : PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+
+abbrev Begun := SandproofUnloadWorldBegin.controller.transaction.WorldTransaction
+
+/-- A replay supplies its work state immediately. A new recording must also
+commit the parent transaction of the holder produced by that very recording. -/
+def RecordedOrReplayed (begun : Begun) (ns : Str) (value : model.LifecycleWorkState) : Prop :=
+  ∃ owner : StandardRecord Unit,
+    originalRecording intent context begun ns = .ok (.Ok (.Replay value), owner) ∨
+    (originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner) ∧
+     PublicUnload.finishRecording owner intent = .ok (.Ok ()))
+
+omit [FileHandle] in
+theorem transaction_success_iff (begun : Begun) (ns : Str) (value : model.LifecycleWorkState) :
+    record_transaction_using retirement terminal renewal unload graphic (CallerBranches.actualEffects codec)
+      hook (holder begun ns) intent context () = .ok (.Ok value, ()) ↔
+      RecordedOrReplayed intent context begun ns value := by
+  unfold RecordedOrReplayed
+  rw [PublicUnload.record_with_gate]
+  change (originalRecording intent context begun ns >>= _) = _ ↔ _
+  constructor
+  · intro completed
+    obtain ⟨⟨result, owner⟩, observed, rest⟩ := InboxLoad.bind_success_value _ _ _ completed
+    refine ⟨owner, ?_⟩
+    rw [observed]
+    cases result with
+    | Err err => simp at rest
+    | Ok outcome =>
+      cases outcome with
+      | Replay state =>
+        simp at rest
+        simp [rest]
+      | Recorded state =>
+        simp only [uncurry_apply_pair] at rest
+        obtain ⟨reply, committed, done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+        cases reply with
+        | Err err => simp at done_
+        | Ok u =>
+          cases u
+          simp at done_
+          simp [done_]
+          exact committed
+  · rintro ⟨owner, replay | ⟨recorded, committed⟩⟩
+    · simp [replay]
+    · rw [recorded]
+      simp [committed]
+
+/-- The successful public reply fixes the BEGIN connection, the borrowed
+namespace, the exact work state, and the rest of the returned journal. -/
+def Success (value : model.LifecycleWorkState) (returned : controller.ControllerJournal) : Prop :=
+  ∃ (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str),
+    UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after) ∧
+    alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns ∧
+    RecordedOrReplayed intent context begun ns value ∧
+    returned = {journal with journal := ⟨after.base⟩}
+
+theorem journal_success_iff (value : model.LifecycleWorkState) (returned : controller.ControllerJournal) :
+    proof_public_journal hook journal intent context () = .ok (.Ok value, returned, ()) ↔
+    Success journal intent context value returned := by
+  constructor
+  · intro run
+    unfold proof_public_journal ControllerJournal.record_lifecycle_intent at run
+    obtain ⟨entry, beginCall, rest⟩ := InboxLoad.bind_success_value _ _ _ run
+    unfold controller.transaction.WorldTransaction.begin at beginCall
+    obtain ⟨⟨tag, after⟩, started, mapped⟩ := InboxLoad.bind_success_value _ _ _ beginCall
+    change UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (tag, after) at started
+    cases tag with
+    | Err err =>
+      simp only [uncurry_apply_pair, Result.ok.injEq] at mapped
+      subst entry
+      simp [core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+    | Ok begun =>
+      simp only [uncurry_apply_pair, Result.ok.injEq] at mapped
+      subst entry
+      simp only [uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at rest
+      obtain ⟨ns, borrowed, next⟩ := InboxLoad.bind_success_value _ _ _ rest
+      obtain ⟨⟨result, u⟩, recorded, finish⟩ := InboxLoad.bind_success_value _ _ _ next
+      simp only [uncurry_apply_pair, Result.ok.injEq, Prod.mk.injEq, and_true] at finish
+      cases u
+      obtain ⟨rfl, rfl⟩ := finish
+      exact ⟨begun, after, ns, started, borrowed,
+        (transaction_success_iff intent context begun ns value).mp recorded, rfl⟩
+  · rintro ⟨begun, after, ns, started, borrowed, finished, rfl⟩
+    apply started_reply hook journal intent context () begun after ns started borrowed _ ()
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    exact (transaction_success_iff intent context begun ns value).mpr finished
+
+/-- This is a property of the actual returned state, including its mapping.
+The action only retains the sandbox identifier from that mapping. -/
+def CurrentTarget (value : model.LifecycleWorkState) (sandbox : U64) : Prop :=
+  value.current = true ∧ ∃ binding, value.local = some binding ∧ binding.sandbox = sandbox
+
+omit [FileHandle] env [SandproofStandardRecordCodec.DecodeCalls] in
+private theorem selected_target (value : model.LifecycleWorkState) (sandbox : U64) :
+    CoordinatorRevocation.selected intent.request.operation value.current value.local = .Sandbox sandbox ↔
+    CoordinatorRevocation.endsAccess intent.request.operation = true ∧ CurrentTarget value sandbox := by
+  cases mapping : value.local <;> cases active : value.current <;>
+    cases ends : CoordinatorRevocation.endsAccess intent.request.operation <;>
+    simp [CoordinatorRevocation.selected, CurrentTarget, mapping, active, ends]
+
+theorem sandbox_iff (reply : JournalReply) (sandbox : U64) :
+    journalDecision journal intent context = .ok (reply, .Sandbox sandbox) ↔
+    CoordinatorRevocation.endsAccess intent.request.operation = true ∧
+    ∃ value returned, reply = (.Ok value, returned, ()) ∧ CurrentTarget value sandbox ∧
+      Success journal intent context value returned := by
+  constructor
+  · intro observed
+    unfold journalDecision at observed
+    obtain ⟨⟨result, returned, u⟩, called, next⟩ := InboxLoad.bind_success_value _ _ _ observed
+    cases u
+    cases result with
+    | Err err =>
+      simp only [toRequestRustResult, CoordinatorRevocation.failure, bind_tc_ok, Result.ok.injEq,
+        Prod.mk.injEq] at next
+      cases h : toRequest err <;> simp [h] at next
+      split at next <;> simp_all
+    | Ok value =>
+      simp only [toRequestRustResult, CoordinatorRevocation.success, bind_tc_ok, Result.ok.injEq,
+        Prod.mk.injEq] at next
+      obtain ⟨ends, target⟩ := (selected_target intent value sandbox).mp next.2
+      exact ⟨ends, value, returned, next.1.symm, target, (journal_success_iff journal intent context _ _).mp called⟩
+  · rintro ⟨ends, value, returned, rfl, target, origin⟩
+    have called := (journal_success_iff journal intent context value returned).mpr origin
+    simp [journalDecision, called, toRequestRustResult, CoordinatorRevocation.success,
+      (selected_target intent value sandbox).mpr ⟨ends, target⟩]
+
+local notation "admits" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.authenticated
+local notation "sourceRecord" =>
+  SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+
+omit [FileHandle] env [SandproofStandardRecordCodec.DecodeCalls] in
+private theorem full_hit (inbox : model.Inbox) (s e : Usize) (value : model.LifecycleWorkState)
+    (found : inbox.find intent = .ok (.Ok (some (s,e)))) (read : inbox.state s e = .ok value) :
+    ∃ (session : Session) (entry : Entry), inbox.sessions.val[s.val]? = some session ∧
+      session.entries.val[e.val]? = some entry ∧ entry.intent = intent ∧ value = InboxState.workState session entry := by
+  obtain ⟨session, entry, hs, he, full, state, _⟩ := CoordinatorRevocation.replay_decision inbox intent s e found
+  rw [read] at state
+  exact ⟨session, entry, hs, he, full, by simpa using state⟩
+
+/-- Indices, inboxes and holder are the results of the actual operations.
+On a miss the state comes from the updated inbox and the owner comes from saving it. -/
+inductive UnloadPath (begun : Begun) (ns : Str) : RecordOutcome → StandardRecord Unit → Prop where
+  | replay (inbox : model.Inbox) (owner : StandardRecord Unit) (s e : Usize) (value : model.LifecycleWorkState)
+      (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner))
+      (admitted : admits inbox intent context = .ok (.Ok ()))
+      (found : inbox.find intent = .ok (.Ok (some (s, e))))
+      (read : inbox.state s e = .ok value)
+      (full : ∃ (session : Session) (entry : Entry), inbox.sessions.val[s.val]? = some session ∧
+        session.entries.val[e.val]? = some entry ∧ entry.intent = intent ∧
+        value = InboxState.workState session entry) : UnloadPath begun ns (.Replay value) owner
+  | recorded (inbox next : model.Inbox) (afterLoad owner : StandardRecord Unit) (s e : Usize)
+      (value : model.LifecycleWorkState)
+      (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+      (admitted : admits inbox intent context = .ok (.Ok ()))
+      (absent : inbox.find intent = .ok (.Ok none))
+      (appended : inbox.record intent = .ok (.Ok (s, e), next))
+      (saved : PublicUnload.originalSave next afterLoad = .ok (.Ok (), owner))
+      (read : next.state s e = .ok value) : UnloadPath begun ns (.Recorded value) owner
+
+omit [FileHandle] in
+theorem recording_iff (begun : Begun) (ns : Str) (outcome : RecordOutcome) (owner : StandardRecord Unit)
+    (unloading : ∃ source capture, intent.request.operation = .Unload source capture) :
+    originalRecording intent context begun ns = .ok (.Ok outcome, owner) ↔
+    UnloadPath intent context begun ns outcome owner := by
+  constructor
+  · intro ran
+    obtain ⟨source, capture, operation⟩ := unloading
+    change liftResult transferOutcome (sourceRecord (oldRetirement retirement) (oldTerminal terminal)
+      (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic) (ScopeTransport.recordEffects reads)
+      (holder begun ns) intent context) = _ at ran
+    unfold liftResult at ran
+    obtain ⟨⟨src, holderOut⟩, original, mapped⟩ := InboxLoad.bind_success_value _ _ _ ran
+    rcases src with _ | error
+    case Err => simp [transferOutcome, convertOutcome] at mapped
+    simp only [transferOutcome, convertOutcome, Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq] at mapped
+    obtain ⟨rfl, rfl⟩ := mapped
+    unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using at original
+    obtain ⟨⟨loaded, afterLoad⟩, load, rest⟩ := InboxLoad.bind_success_value _ _ _ original
+    cases loaded with
+    | Err err =>
+      simp [core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+    | Ok opt =>
+      cases opt with
+      | none =>
+        simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+          core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+      | some inbox =>
+        simp only [uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch, core.option.Option.ok_or, bind_tc_ok] at rest
+        obtain ⟨auth, admitted, rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+        cases auth with
+        | Err err =>
+          simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+        | Ok u =>
+          simp only [bind_tc_ok] at rest
+          obtain ⟨lookup, found, rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+          cases lookup with
+          | Err err =>
+            simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+          | Ok index =>
+            cases index with
+            | some pair =>
+              rcases pair with ⟨s,e⟩
+              simp only [bind_tc_ok] at rest
+              obtain ⟨value, read, done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+              simp only [Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq] at done_
+              obtain ⟨rfl, rfl⟩ := done_
+              exact .replay inbox _ s e value load admitted found read (full_hit intent inbox s e value found read)
+            | none =>
+              simp only [bind_tc_ok,
+                SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy,
+                operation, Bool.false_eq_true, if_false, uncurry_apply_pair] at rest
+              obtain ⟨⟨added, next⟩, appended, rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+              cases added with
+              | Err err =>
+                simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+              | Ok indices =>
+                rcases indices with ⟨s,e⟩
+                simp only [uncurry_apply_pair, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok,
+                  SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.attach_destroy,
+                  operation, Bool.false_eq_true, if_false] at rest
+                obtain ⟨⟨written, afterSave⟩, saved, rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+                cases written with
+                | Err err =>
+                  simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+                | Ok _ =>
+                  simp only [bind_tc_ok, uncurry_apply_pair] at rest
+                  obtain ⟨value, read, done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+                  simp only [Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq] at done_
+                  obtain ⟨rfl, rfl⟩ := done_
+                  exact .recorded inbox next _ _ s e value load admitted found appended saved read
+  · intro path
+    cases path with
+    | replay inbox _ s e value loaded admitted found read _ =>
+      exact (PublicLoaded.replay_return intent context begun ns owner inbox loaded s e value admitted found read).1
+    | recorded inbox next afterLoad _ s e value loaded admitted absent appended saved read =>
+      exact PublicUnload.record_after_save begun ns intent context inbox next afterLoad owner s e value
+        loaded admitted absent unloading appended read (.Ok ()) saved
+
+/-- For an Unload the returned reply and all observations belong to one BEGIN.
+A hit returns the exact loaded entry and mapping. A miss must save the new
+inbox, return its work state, and successfully commit the resulting owner. -/
+def UnloadTarget (reply : JournalReply) (sandbox : U64) : Prop :=
+  ∃ (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
+    (value : model.LifecycleWorkState) (owner : StandardRecord Unit),
+    UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after) ∧
+    alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns ∧
+    reply = (.Ok value, {journal with journal := ⟨after.base⟩}, ()) ∧
+    CurrentTarget value sandbox ∧
+    (UnloadPath intent context begun ns (.Replay value) owner ∨
+      (UnloadPath intent context begun ns (.Recorded value) owner ∧
+       PublicUnload.finishRecording owner intent = .ok (.Ok ())))
+
+theorem unload_sandbox_iff (reply : JournalReply) (sandbox : U64)
+    (unloading : ∃ source capture, intent.request.operation = .Unload source capture) :
+    journalDecision journal intent context = .ok (reply, .Sandbox sandbox) ↔
+    UnloadTarget journal intent context reply sandbox := by
+  rw [sandbox_iff]
+  obtain ⟨src, cap, op⟩ := unloading
+  simp only [op, CoordinatorRevocation.endsAccess, true_and]
+  constructor
+  · rintro ⟨value, returned, answer, target, begun, after, ns, started, borrowed, ⟨owner, route⟩, rfl⟩
+    refine ⟨begun, after, ns, value, owner, started, borrowed, answer, target, ?_⟩
+    simpa only [recording_iff intent context begun ns _ owner ⟨src, cap, op⟩] using route
+  · rintro ⟨begun, after, ns, value, owner, started, borrowed, answer, target, route⟩
+    refine ⟨value, _, answer, target, begun, after, ns, started, borrowed, ⟨owner, ?_⟩, rfl⟩
+    simpa only [recording_iff intent context begun ns _ owner ⟨src, cap, op⟩] using route
+
+omit [FileHandle] in
+/-- At the same owner an exact replay and a new write are mutually exclusive,
+even if both could return the same mapped work state. -/
+theorem replay_excludes_recorded (begun : Begun) (ns : Str) (value other : model.LifecycleWorkState)
+    (first second : StandardRecord Unit)
+    (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
+    (hit : UnloadPath intent context begun ns (.Replay value) first) :
+    ¬ UnloadPath intent context begun ns (.Recorded other) second := by
+  intro miss
+  have replay := (recording_iff intent context begun ns _ first unloading).mpr hit
+  have write := (recording_iff intent context begun ns _ second unloading).mpr miss
+  rw [replay] at write
+  simp at write
+
+open InboxState.Values in
+/-- Both replays read the same two-entry inbox and live mapping. The older
+request has no possible target, and the newer one has exactly target 10. -/
+theorem two_versions (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
+    (afterLoad : StandardRecord Unit)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (represented : InboxLoad.DecodedStringsRepresentable (ScopeTransport.recordEffects reads).codecInboxLoadEffectsInst)
+    (loaded : loadPrefix retirement terminal renewal unload reads (holder begun ns) =
+      .ok (.Ok (some InboxState.Values.inbox), afterLoad)) :
+    (∀ reply sandbox, ¬ UnloadTarget journal older EnvelopeValues.context reply sandbox) ∧
+    (∀ sandbox, UnloadTarget journal newer EnvelopeValues.context
+      (.Ok (InboxState.workState session newEntry), {journal with journal := ⟨after.base⟩}, ()) sandbox ↔
+      sandbox = 10#u64) := by
+  obtain ⟨oldRun, newRun⟩ := PublicReplay.mapped_unloads journal begun after ns started borrowed represented afterLoad loaded
+  dsimp only at oldRun newRun
+  constructor
+  · intro reply sandbox origin
+    have observed := (unload_sandbox_iff journal older EnvelopeValues.context reply sandbox ⟨_, _, rfl⟩).mpr origin
+    rw [oldRun] at observed
+    simp at observed
+  · intro sandbox
+    rw [← unload_sandbox_iff journal newer EnvelopeValues.context _ sandbox ⟨_, _, rfl⟩, newRun]
+    simp only [Result.ok.injEq, Prod.mk.injEq, DataRevocation.Sandbox.injEq, true_and]
+    exact eq_comm
+
+end
+end SandproofActualRecordRust.PublicSandboxTarget
+
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.transaction_success_iff
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.journal_success_iff
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.sandbox_iff
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.recording_iff
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.unload_sandbox_iff
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.replay_excludes_recorded
+#audit_controller_proof SandproofActualRecordRust.PublicSandboxTarget.two_versions

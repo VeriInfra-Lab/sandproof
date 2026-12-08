@@ -1,7 +1,9 @@
 //! Read-only evidence collection; never dispatch execution.
+use super::execution::{ActivationCheck, ActivationResult, activation_error};
 use super::{
     FailureCode, HostObservation, LinuxWorker, MetadataExt, NodeResult, ObservedResult, Path,
-    VmState, WorkAction, WorkOutcome, WorkReceipt, core, fs, require_absent,
+    RuntimePhysicalObserver, VmState, WorkAction, WorkOutcome, WorkReceipt, core, fs,
+    require_absent,
 };
 
 impl LinuxWorker {
@@ -11,16 +13,40 @@ impl LinuxWorker {
     /// leaves the dispatched outcome unknown.
     /// # Errors
     /// Returns the exact failed observation check for operator diagnosis.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "each V1 command needs its own read-only physical observation without sharing mutating worker paths"
-    )]
     pub fn observe_action(
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> NodeResult<WorkReceipt<HostObservation>> {
-        self.validate_action(action)?;
+        self.observe_action_with_listener(action, None)
+    }
+
+    pub(crate) fn observe_checkpoint_activation(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        assignment: &sandproof_controller_service::application::RestoreSdkAssignment,
+    ) -> NodeResult<WorkReceipt<HostObservation>> {
+        if !matches!(action.command.command(), core::Command::ActivateVm { .. }) {
+            return Err("checkpoint listener requires original activation identity".into());
+        }
+        self.observe_action_with_listener(action, Some(assignment))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "readonly physical observation follows the exact command"
+    )]
+    fn observe_action_with_listener(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        selected: Option<&sandproof_controller_service::application::RestoreSdkAssignment>,
+    ) -> NodeResult<WorkReceipt<HostObservation>> {
         let command = action.command.command();
+        if matches!(command, core::Command::ActivateVm { .. }) {
+            self.validate_action(action)
+                .during(ActivationCheck::ActionIdentity)?;
+        } else {
+            self.validate_action(action)?;
+        }
         let result = match command {
             core::Command::InstallFence {
                 sandbox,
@@ -38,8 +64,12 @@ impl LinuxWorker {
                 generation,
                 vm,
                 slot,
+                source,
                 ..
             } => {
+                if source.is_some() {
+                    return Err("restore observation requires original durable source work".into());
+                }
                 self.require_slot(*sandbox, *generation, *vm, *slot)?;
                 if self
                     .runtime(*sandbox, *vm)?
@@ -107,18 +137,56 @@ impl LinuxWorker {
                 vm,
                 ..
             } => {
-                if self.vm_for_workspace(*sandbox, *generation)? != *vm {
-                    return Err("activation VM binding mismatch".into());
+                let binding = self
+                    .binding_for_workspace(*sandbox, *generation)
+                    .during(ActivationCheck::SlotBinding)?;
+                if binding.vm != *vm {
+                    return Err(activation_error(
+                        ActivationCheck::SlotBinding,
+                        "activation VM binding mismatch".into(),
+                    ));
                 }
-                let observed = self.running(*sandbox, *vm)?;
-                let token = self.secret(*sandbox)?.token;
-                if self.guest_file_status(&self.vm_name(*vm), &token)? != "200" {
-                    return Err("guest authentication not observed".into());
+                let observed = self
+                    .running(*sandbox, *vm)
+                    .during(ActivationCheck::RunningVm)?;
+                let name = self.vm_name(*vm);
+                if let Some(selected) = selected {
+                    let status = self
+                        .guest_file_status_on(
+                            &name,
+                            selected.port().nonzero().get(),
+                            selected.credential(),
+                        )
+                        .during(ActivationCheck::EnvdFileAccess)?;
+                    if status != "200" {
+                        return Err(super::execution::guest_status_error(
+                            ActivationCheck::EnvdFileAccess,
+                            &status,
+                        ));
+                    }
+                    let after = self
+                        .running(*sandbox, *vm)
+                        .during(ActivationCheck::RunningVm)?;
+                    if !super::decisions::process_identity_matches(&observed, &after) {
+                        return Err(activation_error(
+                            ActivationCheck::SourceIdentity,
+                            "VM changed while observing the selected guest listener".into(),
+                        ));
+                    }
+                } else {
+                    let secret = self
+                        .secret(*sandbox, *generation)
+                        .during(ActivationCheck::GuestCredential)?;
+                    self.require_guest_file_access(&name, &secret.token)?;
+                    self.observe_initial_guest_binding(&binding, &secret, &observed)?;
                 }
                 ObservedResult::Activated {
                     pid: observed.pid,
                     start_ticks: observed.start_time_ticks,
-                    boot_id: self.source_boot_id(*sandbox, *vm, &observed)?,
+                    boot_id: self
+                        .source_boot_id(*sandbox, *vm, &observed)
+                        .during(ActivationCheck::SourceIdentity)?,
+                    branch_install: None,
                 }
             }
             core::Command::StopVm {
@@ -189,6 +257,56 @@ impl LinuxWorker {
         })
     }
 
+    pub(crate) fn observe_unlaunched_abort(
+        &self,
+        action: &WorkAction<core::EffectId>,
+        permit: &sandproof_controller_service::application::AbortUnlaunchedPermit,
+    ) -> NodeResult<WorkReceipt<HostObservation>> {
+        let command = action.command.command();
+        let core::Command::AbortPrepare {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+            slot,
+        } = *command
+        else {
+            return Err("expected original AbortPrepare".into());
+        };
+        if !permit.matches(action) {
+            return Err("unlaunched permit differs from original AbortPrepare".into());
+        }
+        let config = self.observation_config(sandbox, vm, None)?;
+        RuntimePhysicalObserver::for_existing(config.clone())?.require_never_launched(
+            &self.vm_name(vm),
+            || -> NodeResult<()> {
+                // Rebind the unchanged physical position, original owner and
+                // generation while the same physical helper lock is held.
+                self.validate_action(action)?;
+                self.require_fence(sandbox, epoch, true)?;
+                match fs::symlink_metadata(self.slot_path(slot)) {
+                    Ok(_) => self.require_slot(sandbox, generation, vm, slot)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+                if self.observation_config(sandbox, vm, None)? != config
+                    || self.has_secret_record(sandbox, generation)?
+                {
+                    return Err("original unlaunched slot or credential changed".into());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: WorkOutcome::ObservedSuccess(HostObservation {
+                resource: action.identity.resource.clone(),
+                command: command.clone(),
+                result: ObservedResult::PrepareAborted,
+            }),
+        })
+    }
+
     pub(super) fn observe_aborted_prepare(
         &self,
         sandbox: core::SandboxId,
@@ -222,6 +340,19 @@ impl LinuxWorker {
         self.require_fence(sandbox, epoch, false)?;
         self.require_slot(sandbox, generation, vm, slot)?;
         self.running(sandbox, vm)?;
+        self.observe_network_after_candidate(sandbox, generation, vm, slot, policy)
+    }
+
+    // Caller has just checked this running or loaded-paused original candidate.
+    pub(super) fn observe_network_after_candidate(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        vm: core::VmId,
+        slot: core::NetSlotId,
+        policy: &core::NetworkPolicy,
+    ) -> NodeResult<ObservedResult> {
+        self.require_slot(sandbox, generation, vm, slot)?;
         let name = self.vm_name(vm);
         let runtime = self.runtime(sandbox, vm)?;
         let namespace_inode = match policy {
@@ -273,6 +404,16 @@ impl LinuxWorker {
         }
         let vm = self.vm_for_workspace(sandbox, generation)?;
         self.running(sandbox, vm)?;
+        self.observe_private_disk_after_candidate(sandbox, generation)
+    }
+
+    // No execution or policy grant; same registered disk after candidate check.
+    pub(super) fn observe_private_disk_after_candidate(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+    ) -> NodeResult<ObservedResult> {
+        let vm = self.vm_for_workspace(sandbox, generation)?;
         let disk = self
             .config
             .chroot_base

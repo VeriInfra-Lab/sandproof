@@ -5,9 +5,10 @@ use super::{
     ApplicationError, BTreeSet, Clock, ControllerApplication, ControllerHost, ControllerJournal,
     DataLease, Inner, JournalError, NeverCrash, RecoveryReport, WorkAction, WorkReceipt,
     WorkerTransportError, core, data_credentials, finish_accepted_kill,
-    finish_admitted_create_timed, finish_compensating_create, map_admission, map_journal,
-    map_journal_at, same_secret, token,
+    finish_admitted_create_timed, map_admission, map_journal, map_journal_at, same_secret, token,
 };
+
+use crate::workflow::finish_compensating_create_bound;
 
 fn remember(first: &mut Option<FaultRecord>, fault: FaultRecord) {
     first.get_or_insert(fault);
@@ -60,13 +61,14 @@ fn matches_current_reclaim(
 }
 
 fn reclaim_uncertain_actions<H: WorkRecovery>(
-    journal: &ControllerJournal,
+    journal: &mut ControllerJournal,
     host: &H,
     world: &core::World,
     blocked: &mut BTreeSet<core::SandboxId>,
     selected: Option<core::SandboxId>,
     first_fault: &mut Option<FaultRecord>,
-) -> Result<(), ApplicationError> {
+) -> Result<usize, ApplicationError> {
+    let mut recovered = 0;
     // This is a compensating observation, never a replay of PrepareVm. Check
     // the exact current operation and sealed plan before touching the host.
     for action in journal.uncertain_actions().map_err(map_journal)? {
@@ -110,7 +112,32 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
                 host.reclaim_incomplete_terminal_fence(&action)
             }
             core::Command::StopVm { .. } => host.reclaim_incomplete_stop(&action),
-            core::Command::AbortPrepare { .. } => host.reclaim_incomplete_abort_prepare(&action),
+            core::Command::AbortPrepare { .. } => {
+                if let Some(permit) = journal
+                    .unlaunched_abort_permit(&action)
+                    .map_err(map_journal)?
+                {
+                    if let Some(receipt) = host.observe_unlaunched_abort(&action, &permit) {
+                        match journal.reconcile_observed(&action, &receipt) {
+                            Ok(accepted) => recovered += usize::from(accepted),
+                            Err(error) if error.is_local_recovery_failure() => {
+                                remember_journal(
+                                    first_fault,
+                                    FaultStage::RecoverReceipt,
+                                    &error,
+                                    FaultContext::action(&action),
+                                );
+                                blocked.insert(sandbox);
+                            }
+                            Err(error) => return Err(map_journal(error)),
+                        }
+                        continue;
+                    }
+                    Err(ApplicationError::OutcomeUnknown)
+                } else {
+                    host.reclaim_incomplete_abort_prepare(&action)
+                }
+            }
             core::Command::CleanupVm { .. } => host.reclaim_incomplete_cleanup(&action),
             _ => Ok(()),
         };
@@ -128,13 +155,27 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
             blocked.insert(sandbox);
         }
     }
-    Ok(())
+    Ok(recovered)
 }
 
 fn effect_needs_recovery(world: &core::World, effect: &core::EffectId) -> bool {
+    if core::maintenance::released_execution::discharged(world, effect) {
+        return false;
+    }
     match world.effect_status(effect) {
-        Some(core::EffectStatus::Acknowledged(_) | core::EffectStatus::RetiredByStop(_)) => false,
+        Some(
+            core::EffectStatus::Acknowledged(_)
+            | core::EffectStatus::RetiredByStop(_)
+            | core::EffectStatus::RetiredByCaptureEnd(_)
+            | core::EffectStatus::RetiredByCaptureDrain(_),
+        ) => false,
         Some(core::EffectStatus::Committed) => {
+            // A terminal intent forbids the original startup dispatch. This
+            // action was never claimed, so it owns no unknown physical work.
+            // Already Dispatched/OutcomeUnknown actions still block below.
+            if core::effect::startup_dispatch_revoked(world, effect.command()) {
+                return false;
+            }
             // Failed creates can retain unclaimed startup actions. Use the
             // dispatcher's core preview to distinguish obsolete work; never
             // suppress a dispatched action whose physical result is unknown.
@@ -273,7 +314,9 @@ fn blocked_launch_configs<H: LaunchConfiguration>(
             Err(error) => return Err(map_journal(error)),
         };
         let unclaimed = initial.effect_ids().iter().all(|effect| {
-            effect.command().sandbox() != *sandbox
+            initial
+                .logical_effect(&effect.logical)
+                .is_none_or(|logical| logical.origin != core::EffectOrigin::Operation(key))
                 || matches!(
                     initial.effect_status(effect),
                     Some(core::EffectStatus::Committed)
@@ -291,10 +334,11 @@ fn blocked_launch_configs<H: LaunchConfiguration>(
             blocked.insert(*sandbox);
             continue;
         }
+        let launch_target = journal.lifecycle_launch_target(key).map_err(map_journal)?;
         if !ensure_launch_config(
             host,
-            *sandbox,
-            &options,
+            (*sandbox, record.generation),
+            (&options, &launch_target),
             registered.is_some(),
             unclaimed,
             context,
@@ -304,7 +348,7 @@ fn blocked_launch_configs<H: LaunchConfiguration>(
             continue;
         }
         let credential = host
-            .token_for(*sandbox)
+            .token_for(*sandbox, record.generation)
             .and_then(|value| data_credentials::digest(&value));
         let digest = match credential {
             Ok(value) => value,
@@ -372,14 +416,20 @@ fn register_recovered_credential(
 
 fn ensure_launch_config<H: LaunchConfiguration>(
     host: &H,
-    sandbox: core::SandboxId,
-    options: &crate::CreateOptions,
+    execution: (core::SandboxId, core::Generation),
+    configuration: (
+        &crate::CreateOptions,
+        &crate::application::LifecycleLaunchTarget,
+    ),
     registered: bool,
     unclaimed: bool,
     context: FaultContext,
     first_fault: &mut Option<FaultRecord>,
 ) -> Result<bool, ApplicationError> {
-    let fault = match host.has_bound_launch_config(sandbox, options) {
+    let (sandbox, generation) = execution;
+    let (options, launch_target) = configuration;
+    let fault = match host.has_lifecycle_launch_config(sandbox, generation, options, launch_target)
+    {
         Ok(true) => return Ok(true),
         // A registered credential or a claimed action forbids token rotation,
         // even if the original descriptor is no longer readable.
@@ -388,7 +438,13 @@ fn ensure_launch_config<H: LaunchConfiguration>(
             FaultKind::CredentialUnavailable,
             context,
         ),
-        Ok(false) => match host.put_bound_launch_config(sandbox, &token()?, options) {
+        Ok(false) => match host.put_lifecycle_launch_config(
+            sandbox,
+            generation,
+            &token()?,
+            options,
+            launch_target,
+        ) {
             Ok(()) => return Ok(true),
             Err(error) => FaultRecord::application(FaultStage::PutCredential, &error, context),
         },
@@ -411,8 +467,9 @@ pub(super) fn host_routes_drained<H: ControllerHost>(
 /// Whether a committed physical position may acquire its missing host binding.
 ///
 /// Startup inventory and managed recovery must use the same rule: no host work
-/// was claimed, except terminal fences for an already cancelled, unlaunched
-/// instance. The caller still validates the original position and predecessor;
+/// of this incarnation was claimed, except terminal fences for an already
+/// cancelled, unlaunched instance. Settled older-incarnation work is historical.
+/// The caller still validates the original position and predecessor;
 /// this predicate never authorizes creating a new sandbox or credential.
 #[must_use]
 pub fn can_install_host_slot_binding(world: &core::World, sandbox: core::SandboxId) -> bool {
@@ -424,11 +481,50 @@ pub fn can_install_host_slot_binding(world: &core::World, sandbox: core::Sandbox
     world.effect_ids().iter().all(|effect| {
         effect.command().sandbox() != sandbox
             || world.effect_status(effect) == Some(core::EffectStatus::Committed)
+            || settled_prior_incarnation(world, effect, record.generation)
             // A terminal fence alone cannot prepare or launch a VM. Any
             // claimed opening fence, prepare or other action still blocks.
             || (terminal_before_launch
                 && matches!(effect.command(), core::Command::InstallFence { terminal: true, .. }))
     })
+}
+
+// Derive historical work's incarnation from its original plan, including fence
+// commands. Missing provenance and unresolved old work remain vetoes.
+fn settled_prior_incarnation(
+    world: &core::World,
+    effect: &core::EffectId,
+    current_generation: core::Generation,
+) -> bool {
+    if !matches!(
+        world.effect_status(effect),
+        Some(
+            core::EffectStatus::Acknowledged(_)
+                | core::EffectStatus::RetiredByStop(_)
+                | core::EffectStatus::RetiredByCaptureEnd(_)
+                | core::EffectStatus::RetiredByCaptureDrain(_)
+        )
+    ) {
+        return false;
+    }
+    let Some(logical) = world.logical_effect(&effect.logical) else {
+        return false;
+    };
+    let generation = match logical.origin {
+        core::EffectOrigin::Operation(key) => world
+            .operation_plan(key)
+            .filter(|plan| plan.key.sandbox == effect.command().sandbox())
+            .map(|plan| plan.generation),
+        core::EffectOrigin::Maintenance(sandbox) if sandbox == effect.command().sandbox() => {
+            match effect.command() {
+                core::Command::CleanupVm { generation, .. }
+                | core::Command::CleanupSlot { generation, .. } => Some(*generation),
+                _ => None,
+            }
+        }
+        core::EffectOrigin::Maintenance(_) => None,
+    };
+    generation.is_some_and(|generation| generation > 0 && generation < current_generation)
 }
 
 pub(super) fn bind_recovery_slots<H: HostSlots>(
@@ -525,7 +621,9 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
         ) {
             Ok(()) => {
                 inner.data_revocations.remove(&sandbox.0);
+                inner.restored_data_revocations.remove(&sandbox.0);
                 inner.data_drains.remove(&sandbox.0);
+                inner.original_data_drains.remove(&sandbox.0);
             }
             Err(error) if error.is_local_recovery_failure() => {
                 FaultRecord::journal(
@@ -555,7 +653,9 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
         .collect();
     for sandbox in drained {
         inner.data_revocations.remove(&sandbox);
+        inner.restored_data_revocations.remove(&sandbox);
         inner.data_drains.remove(&sandbox);
+        inner.original_data_drains.remove(&sandbox);
     }
     Ok(pending)
 }
@@ -581,6 +681,21 @@ fn epoch_blocked_startups(
         .collect())
 }
 
+fn close_released_executions(
+    journal: &mut ControllerJournal,
+    selected: Option<core::SandboxId>,
+) -> Result<(), ApplicationError> {
+    let originals = journal.world().map_err(map_journal)?;
+    for (sandbox, _) in originals.sandbox_records() {
+        if selected.is_none_or(|id| id == *sandbox) {
+            journal
+                .close_released_lifecycle_execution(*sandbox, &mut NeverCrash)
+                .map_err(map_journal)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn recover_locked<H: ControllerHost>(
     inner: &mut Inner<H>,
     selected: Option<core::SandboxId>,
@@ -594,6 +709,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
             .abort_due_startups(clock.now_ms()?, &mut NeverCrash)
             .map_err(map_admission)?;
     }
+    close_released_executions(journal, selected)?;
     let initial = journal.world().map_err(map_journal)?;
     // Use the state before reconciliation: work whose last cleanup receipt is
     // recovered in this scan must still finish and be counted once. Already
@@ -622,7 +738,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
         &mut first_fault,
     )?;
     blocked.extend(launch_blocked);
-    reclaim_uncertain_actions(
+    let unlaunched_recovered = reclaim_uncertain_actions(
         journal,
         host.as_ref(),
         &initial,
@@ -647,7 +763,7 @@ pub(super) fn recover_locked<H: ControllerHost>(
     }
     let pending = journal.world().map_err(map_journal)?;
     let mut report = RecoveryReport {
-        receipts_recovered,
+        receipts_recovered: receipts_recovered + unlaunched_recovered,
         first_fault,
         ..RecoveryReport::default()
     };
@@ -759,9 +875,20 @@ fn resume_workflow<H: ControllerHost>(
                 core::OperationStatus::Compensating(_) | core::OperationStatus::Failed(_)
             ) =>
         {
-            finish_compensating_create(journal, sandbox, operation.id, &mut |action| {
-                host.execute(action)
-            })
+            finish_compensating_create_bound(
+                journal,
+                sandbox,
+                operation.id,
+                &mut |journal, action| {
+                    if let Some(permit) = journal.unlaunched_abort_permit(action)? {
+                        return host
+                            .observe_unlaunched_abort(action, &permit)
+                            .ok_or(JournalError::UnresolvedAction);
+                    }
+                    host.execute(action)
+                        .map_err(|_| JournalError::UnresolvedAction)
+                },
+            )
             .map(|_| ())
         }
         (core::Phase::Revoking | core::Phase::Destroyed, core::OperationKind::Kill) => {
@@ -791,3 +918,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok(report)
     }
 }
+
+#[cfg(test)]
+mod tests;

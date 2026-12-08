@@ -4,7 +4,9 @@ use crate::NeverCrash;
 use crate::controller::{lifecycle_inbox::tests as fixture, transaction};
 use crate::{InternalAdmission, InternalLocalBinding};
 use sandbox_controller_core as core;
-use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, RetentionWindowId};
+use sandproof_protocol::lifecycle::{
+    AcceptedLifecycleIntent, LifecycleOperation, RetentionWindowId,
+};
 
 struct Stop(CrashPoint);
 impl CrashInjector for Stop {
@@ -607,9 +609,10 @@ fn exhausted_retention_lanes_never_wrap_and_advertise_no_fresh_logical_capacity(
 }
 
 #[test]
-fn running_stopped_unknown_release_and_unconfirmed_native_work_keep_window_pinned() {
+fn unknown_release_pins_native_work_and_native_retirement_preserves_unconfirmed_window() {
     let dir = tempfile::tempdir().unwrap();
-    let mut journal = fixture::initialize(&dir.path().join("db"));
+    let path = dir.path().join("db");
+    let mut journal = fixture::initialize(&path);
     let (create, local) = running_native(
         &mut journal,
         fixture::create("alpha", "session-a"),
@@ -678,24 +681,228 @@ fn running_stopped_unknown_release_and_unconfirmed_native_work_keep_window_pinne
         journal.close_lifecycle_window(&close, &context(), &mut NeverCrash),
         Err(JournalError::UnresolvedAction)
     ));
-    assert!(journal.retirement_candidates().unwrap().is_empty());
+    assert_native_retirement_preserves_unconfirmed_window(
+        journal, &path, &destroy, close, local, position,
+    );
+}
+
+fn assert_native_retirement_preserves_unconfirmed_window(
+    mut journal: ControllerJournal,
+    path: &std::path::Path,
+    destroy: &AcceptedLifecycleIntent,
+    close: LifecycleWindowClose,
+    local: InternalLocalBinding,
+    position: crate::HostSlotContext,
+) {
+    // Native details may retire before the center confirms its SDK window,
+    // but only with the original release and a durable, request-bound receipt.
+    let candidates = journal.retirement_candidates().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].sandbox, local.sandbox);
+    assert_eq!(candidates[0].owner, local.owner);
+    assert_eq!(candidates[0].operation, core::OperationId(2));
+    assert_eq!(candidates[0].release.unwrap().context, position);
+    let original = journal.lifecycle_work_state(destroy, &context()).unwrap();
+    assert_eq!(&original.intent, destroy);
+    assert_eq!(original.local, Some(local));
+    assert_eq!(original.local_operation, Some(core::OperationId(2)));
+    assert!(original.current && original.terminal);
+    let before = inbox(&journal);
+    assert_eq!(before.lanes[0].retired_through, 0);
     journal
-        .confirm_lifecycle_terminal(&close.terminal, &context(), &mut NeverCrash)
-        .unwrap();
-    journal
-        .close_lifecycle_window(&close, &context(), &mut NeverCrash)
+        .retire_reclaimed(
+            local.sandbox,
+            700_000,
+            |candidate| {
+                assert_eq!(candidate, &candidates[0]);
+                Ok(())
+            },
+            &mut NeverCrash,
+        )
         .unwrap();
     assert!(
         journal
             .world()
             .unwrap()
             .sandbox_record(local.sandbox)
-            .is_some()
+            .is_none()
+    );
+    let saved = inbox(&journal);
+    assert_eq!(saved.sessions.len(), 1);
+    assert_eq!(saved.sessions[0].entries, before.sessions[0].entries);
+    assert_eq!(saved.sessions[0].local, Some(local));
+    assert!(saved.sessions[0].native_retirement.is_some());
+    assert!(saved.sessions[0].confirmed_terminal.is_none());
+    assert_eq!(saved.lanes, before.lanes);
+    assert_eq!(saved.owners, before.owners);
+    drop(journal);
+    let mut journal = fixture::open(path);
+    fixture::refresh_epoch(&mut journal);
+    assert_eq!(inbox(&journal), saved);
+    assert_eq!(
+        journal.lifecycle_work_state(destroy, &context()).unwrap(),
+        original
     );
     assert_eq!(
-        journal.retirement_candidates().unwrap()[0].sandbox,
-        local.sandbox
+        journal
+            .record_lifecycle_intent(destroy, &context(), &mut NeverCrash)
+            .unwrap(),
+        original
     );
+    assert!(
+        journal
+            .lifecycle_destroy_cleaned(destroy, &context())
+            .unwrap()
+    );
+    assert!(matches!(
+        journal.close_lifecycle_window(&close, &context(), &mut NeverCrash),
+        Err(JournalError::UnresolvedAction)
+    ));
+    assert!(journal.retirement_candidates().unwrap().is_empty());
+    assert_eq!(inbox(&journal), saved);
+    assert_eq!(
+        journal
+            .confirm_lifecycle_terminal(&close.terminal, &context(), &mut NeverCrash)
+            .unwrap()
+            .result,
+        close.terminal
+    );
+    let closed = journal
+        .close_lifecycle_window(&close, &context(), &mut NeverCrash)
+        .unwrap();
+    assert_eq!(closed.terminal, close.terminal);
+    assert_eq!(closed.retired_through, destroy.retention.window);
+    assert_eq!(
+        journal
+            .close_lifecycle_window(&close, &context(), &mut NeverCrash)
+            .unwrap(),
+        closed
+    );
+    let saved = inbox(&journal);
+    assert!(saved.sessions.is_empty());
+    assert_eq!(saved.lanes[0].retired_through, closed.retired_through.get());
+    assert_eq!(saved.lanes[0].last_retired, Some(close.terminal));
+}
+
+#[test]
+fn retired_create_history_survives_reopen_only_for_the_original_request_until_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut journal = fixture::initialize(&path);
+    let (create, local) = running_native(
+        &mut journal,
+        fixture::create("alpha", "session-a"),
+        fixture::admission(),
+    );
+    let close = clean_native(&mut journal, &create, local);
+    let retained_at = 700_000;
+    journal
+        .retire_reclaimed(local.sandbox, retained_at, |_| Ok(()), &mut NeverCrash)
+        .unwrap();
+    let world = journal.world().unwrap();
+    assert!(world.sandbox_record(local.sandbox).is_none());
+    let key = core::OperationKey {
+        sandbox: local.sandbox,
+        operation: local.operation,
+    };
+    assert!(world.operation_record(key).is_none());
+    let expires_at = world
+        .maintenance_state()
+        .unwrap()
+        .retained_result(key)
+        .unwrap()
+        .expires_at;
+    assert!(expires_at > retained_at);
+    drop(journal);
+    let mut journal = fixture::open(&path);
+    fixture::refresh_epoch(&mut journal);
+    let view = journal
+        .lifecycle_ready_candidate::<crate::controller::tests_support::TestHostEvidence>(
+            &create,
+            &context(),
+            i64::try_from(expires_at - 1).unwrap(),
+        )
+        .unwrap()
+        .view;
+    assert_eq!(
+        view.historical_result,
+        Some(core::OperationResult::Running(1))
+    );
+    assert_eq!(view.readiness, crate::CreateReadiness::NotCurrent);
+    assert_eq!(view.current_request, close.terminal.request);
+    assert!(view.native.is_none());
+    assert_retired_request_authorization(&journal, &create, local, expires_at);
+    assert_eq!(
+        journal
+            .expire_retained(expires_at - 1, &mut NeverCrash)
+            .unwrap(),
+        0
+    );
+    assert!(
+        journal
+            .expire_retained(expires_at, &mut NeverCrash)
+            .unwrap()
+            > 0
+    );
+    drop(journal);
+    let mut journal = fixture::open(&path);
+    fixture::refresh_epoch(&mut journal);
+    let view = journal
+        .lifecycle_ready_candidate::<crate::controller::tests_support::TestHostEvidence>(
+            &create,
+            &context(),
+            i64::try_from(expires_at).unwrap(),
+        )
+        .unwrap()
+        .view;
+    assert_eq!(view.historical_result, None);
+    assert_eq!(view.readiness, crate::CreateReadiness::NotCurrent);
+    assert!(
+        journal
+            .lifecycle_destroy_cleaned(&close.terminal.request, &context())
+            .unwrap()
+    );
+}
+
+fn assert_retired_request_authorization(
+    journal: &ControllerJournal,
+    create: &AcceptedLifecycleIntent,
+    local: InternalLocalBinding,
+    expires_at: u64,
+) {
+    let world = journal.world().unwrap();
+    assert!(matches!(
+        core::handle_query(
+            &world,
+            core::QueryRequest {
+                actor: core::Actor::Tenant(core::TenantId(local.owner.0 + 1)),
+                sandbox: local.sandbox,
+                operation: local.operation,
+            }
+        ),
+        Err(core::Reject::Unauthorized)
+    ));
+    let mut other_owner = create.clone();
+    other_owner.request.binding.key.owner = "beta".try_into().unwrap();
+    let mut other_parameters = create.clone();
+    let LifecycleOperation::Create {
+        create: parameters, ..
+    } = &mut other_parameters.request.operation
+    else {
+        panic!()
+    };
+    parameters.timeout_ms += 1;
+    for changed in [other_owner, other_parameters] {
+        assert!(matches!(
+            journal
+                .lifecycle_ready_candidate::<crate::controller::tests_support::TestHostEvidence>(
+                    &changed,
+                    &context(),
+                    i64::try_from(expires_at - 1).unwrap(),
+                ),
+            Err(JournalError::Conflict)
+        ));
+    }
 }
 
 #[test]
@@ -763,9 +970,58 @@ fn foreign_sql_writer_cannot_acknowledge_or_advance_an_original_confirmed_window
     );
 }
 
+fn fill_history_and_record_destroy(
+    journal: &mut ControllerJournal,
+    create: &AcceptedLifecycleIntent,
+    incarnation: sandproof_protocol::lifecycle::IncarnationId,
+) -> AcceptedLifecycleIntent {
+    use sandproof_protocol::lifecycle::{ExpectedSession, LifecycleOperation};
+    let mut last = create.clone();
+    for version in 2..=7 {
+        let mut renew = create.clone();
+        renew.accepted_version = version;
+        renew.request.binding.expected = ExpectedSession::Version(version - 1);
+        renew.request.binding.key.sequence = (u64::MAX - 8 + version).try_into().unwrap();
+        renew.request.operation = LifecycleOperation::Renew {
+            incarnation,
+            end_at_ms: 60_020 + i64::try_from(version).unwrap() * 100,
+            extend_only: true,
+        };
+        journal
+            .record_lifecycle_intent(&renew, &context(), &mut NeverCrash)
+            .unwrap();
+        journal
+            .apply_lifecycle_renew(&renew, &context(), 20, &mut NeverCrash)
+            .unwrap();
+        last = renew;
+    }
+    assert_eq!(inbox(journal).sessions[0].entries.len(), 7);
+    let mut extra = last.clone();
+    extra.accepted_version = 8;
+    extra.request.binding.expected = ExpectedSession::Version(7);
+    extra.request.binding.key.sequence = u64::MAX.try_into().unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_intent(&extra, &context(), &mut NeverCrash),
+        Err(JournalError::Conflict)
+    ));
+    assert_eq!(
+        journal
+            .record_lifecycle_intent(&last, &context(), &mut NeverCrash)
+            .unwrap()
+            .intent,
+        last
+    );
+    extra.request.operation = LifecycleOperation::Destroy {};
+    journal
+        .record_lifecycle_intent(&extra, &context(), &mut NeverCrash)
+        .unwrap();
+    assert_eq!(inbox(journal).sessions[0].entries.len(), 8);
+    extra
+}
+
 #[test]
 fn full_operation_history_preserves_destroy_confirmation_and_recent_stamp_capacity() {
-    use sandproof_protocol::lifecycle::{ExpectedSession, LifecycleOperation};
+    use sandproof_protocol::lifecycle::LifecycleOperation;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let mut journal = fixture::initialize(&path);
@@ -786,46 +1042,7 @@ fn full_operation_history_preserves_destroy_confirmation_and_recent_stamp_capaci
         .insert("long-value".into(), "x".repeat(600));
     parameters.options = options.encoded().unwrap();
     let (create, local) = running_native(&mut journal, create, fixture::admission());
-    let mut last = create.clone();
-    for version in 2..=7 {
-        let mut renew = create.clone();
-        renew.accepted_version = version;
-        renew.request.binding.expected = ExpectedSession::Version(version - 1);
-        renew.request.binding.key.sequence = (u64::MAX - 8 + version).try_into().unwrap();
-        renew.request.operation = LifecycleOperation::Renew {
-            incarnation,
-            end_at_ms: 60_020 + i64::try_from(version).unwrap() * 100,
-            extend_only: true,
-        };
-        journal
-            .record_lifecycle_intent(&renew, &context(), &mut NeverCrash)
-            .unwrap();
-        journal
-            .apply_lifecycle_renew(&renew, &context(), 20, &mut NeverCrash)
-            .unwrap();
-        last = renew;
-    }
-    assert_eq!(inbox(&journal).sessions[0].entries.len(), 7);
-    let mut extra = last.clone();
-    extra.accepted_version = 8;
-    extra.request.binding.expected = ExpectedSession::Version(7);
-    extra.request.binding.key.sequence = u64::MAX.try_into().unwrap();
-    assert!(matches!(
-        journal.record_lifecycle_intent(&extra, &context(), &mut NeverCrash),
-        Err(JournalError::Conflict)
-    ));
-    assert_eq!(
-        journal
-            .record_lifecycle_intent(&last, &context(), &mut NeverCrash)
-            .unwrap()
-            .intent,
-        last
-    );
-    extra.request.operation = LifecycleOperation::Destroy {};
-    journal
-        .record_lifecycle_intent(&extra, &context(), &mut NeverCrash)
-        .unwrap();
-    assert_eq!(inbox(&journal).sessions[0].entries.len(), 8);
+    let extra = fill_history_and_record_destroy(&mut journal, &create, incarnation);
     crate::finish_accepted_kill(
         &mut journal,
         local.sandbox,
@@ -920,5 +1137,434 @@ fn retained_stamps_cannot_alias_a_live_session_or_full_operation_key() {
             Err(JournalError::Conflict)
         ));
         assert_eq!(inbox(&journal), original);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one full native-retirement trace with two original preparation orders"
+)]
+fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
+    use crate::{
+        CheckpointMaterialBinding, CheckpointMaterialWork, HostCheckpointMaterialLimits,
+        application::{CheckpointPreparation, CheckpointPreparationDomain},
+        capture::SourceProcessIdentity,
+        controller::{PreparationBinding, RestoreFenceStatus, checkpoint_material},
+    };
+    use sandproof_protocol::{
+        checkpoint::{
+            Action, Request, TargetExecution, TargetId, TargetPrecondition,
+            restore::RestoreDispatch,
+        },
+        lifecycle::{ContentDigest, LifecycleAccessIdentity},
+    };
+
+    for phase in ["fenced", "unissued", "dispatched", "prepared", "rollback"] {
+        let issued = matches!(phase, "dispatched" | "prepared" | "rollback");
+        let settle_dispatched = matches!(phase, "dispatched" | "prepared");
+        let prepared = (phase == "prepared").then(|| ContentDigest::from_sha256([42; 32]));
+        let expect_retirement = phase == "fenced" || settle_dispatched;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let material = dir.path().join("materials");
+        std::fs::create_dir(&material).unwrap();
+        let mut journal = fixture::initialize(&path);
+        journal
+            .configure_checkpoint_materials(
+                &material,
+                HostCheckpointMaterialLimits {
+                    max_checkpoints: 4,
+                    max_bytes: 1_048_576,
+                },
+            )
+            .unwrap();
+        let (create, local) = running_native(
+            &mut journal,
+            fixture::create("1", "session-a"),
+            fixture::admission(),
+        );
+        let LifecycleOperation::Create {
+            target_incarnation,
+            create: template,
+        } = &create.request.operation
+        else {
+            unreachable!()
+        };
+        let route = LifecycleAccessIdentity {
+            protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+            center: create.center.clone(),
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            operation: create.request.binding.key.clone(),
+            accepted_version: create.accepted_version,
+            incarnation: *target_incarnation,
+        };
+        let context = context();
+        let carrier = journal
+            .require_checkpoint_reader_destination(&route, &context, 21)
+            .unwrap();
+        let mut b = checkpoint_material::tests::plan("b", 98);
+        b.operation = route.operation.clone();
+        b.operation.sequence = 98.try_into().unwrap();
+        b.source.node = route.node.clone();
+        b.source.session = route.session.clone();
+        b.source.incarnation = route.incarnation;
+        b.template_revision = template.template_revision.clone();
+        journal.reserve_checkpoint_materials(&material, &b).unwrap();
+        checkpoint_material::tests::stage_test_inputs(&mut journal, &material, &b);
+        let adopted = journal.adopt_checkpoint_materials(&material, &b).unwrap();
+        let mut operation = route.operation.clone();
+        operation.sequence = 99.try_into().unwrap();
+        let source = TargetExecution {
+            session: route.session.clone(),
+            incarnation: route.incarnation,
+            target: TargetId::Original {
+                session: route.session.clone(),
+            },
+            generation: 1.try_into().unwrap(),
+        };
+        let dispatch = RestoreDispatch {
+            operation: operation.clone(),
+            carrier: route.clone(),
+            source_route: None,
+            request: Request {
+                protocol_version: sandproof_protocol::checkpoint::PROTOCOL_VERSION,
+                window: operation.window,
+                sequence: operation.sequence,
+                action: Action::Restore {
+                    expected: TargetPrecondition {
+                        execution: source.clone(),
+                        version: 1,
+                    },
+                    checkpoint: "b".try_into().unwrap(),
+                },
+            },
+            candidate: TargetExecution {
+                generation: 2.try_into().unwrap(),
+                ..source
+            },
+            template_revision: b.template_revision.clone(),
+            manifest: adopted.manifest_sha256,
+            adoption: adopted.digest().unwrap(),
+            original_prepare: ContentDigest::from_sha256([5; 32]),
+        };
+        let work = CheckpointMaterialWork {
+            operation,
+            node: route.node.clone(),
+            destination: Some(route.clone()),
+            material: CheckpointMaterialBinding {
+                checkpoint: b.checkpoint.clone(),
+                manifest: dispatch.manifest,
+                adoption: dispatch.adoption,
+            },
+        };
+        let original = CheckpointPreparation {
+            domain: CheckpointPreparationDomain::Restore,
+            restore_branch: None,
+            source_route: None,
+            reader: work.clone(),
+            original_prepare: dispatch.original_prepare,
+            runtime_id: "vm-c".try_into().unwrap(),
+            runtime_generation: carrier.generation().try_into().unwrap(),
+            candidate_plans: vec![ContentDigest::from_sha256([6; 32])],
+        };
+        let process = SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        };
+        let binding = PreparationBinding {
+            original: &original,
+            carrier: &carrier,
+            process: &process,
+            branch: None,
+        };
+        let hold = ContentDigest::from_sha256([7; 32]);
+        assert_eq!(
+            journal
+                .bind_checkpoint_restore_fence(&material, &binding, Some(hold), None)
+                .unwrap(),
+            RestoreFenceStatus::Closed
+        );
+        if phase != "fenced" {
+            journal
+                .claim_checkpoint_preparation(&material, &binding, None)
+                .unwrap();
+        }
+        if issued {
+            assert!(
+                journal
+                    .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
+                    .unwrap()
+            );
+        }
+
+        if let Some(evidence) = prepared {
+            journal
+                .record_checkpoint_preparation(&binding, vec![Some(evidence)])
+                .unwrap();
+        }
+        if phase == "rollback" {
+            journal
+                .record_checkpoint_restore_refusal(&binding, ContentDigest::from_sha256([43; 32]))
+                .unwrap();
+        }
+        let mut independent_reader = work;
+        independent_reader.operation.sequence = 100.try_into().unwrap();
+        independent_reader.destination = None;
+        journal
+            .with_checkpoint_reader(&material, &independent_reader, |_| Ok(()))
+            .unwrap();
+
+        if phase == "dispatched" {
+            // An existing v1 journal can still retire its old dispatch when
+            // optional checkpoint configuration has not run on restart.
+            journal
+                .journal
+                .connection
+                .execute("DROP TABLE host_checkpoint_restore_dispatched_exit", [])
+                .unwrap();
+        }
+        let close = clean_native(&mut journal, &create, local);
+        let reserved_bytes = adopted.reserved_bytes;
+        let project = |input: &crate::FencedRestorePlanInput| {
+            assert_eq!(input.runtime_id, original.runtime_id);
+            assert_eq!(input.generation, original.runtime_generation);
+            assert_eq!(input.scope, b.scope);
+            assert_eq!(input.material_budget.get(), reserved_bytes);
+            Ok(original.clone())
+        };
+        let finish_dispatched =
+            |journal: &mut ControllerJournal, dispatch: &RestoreDispatch, expected| {
+                journal.finish_dispatched_restore_after_terminal(
+                    &material,
+                    dispatch,
+                    (&close.terminal, expected),
+                    &context,
+                    project,
+                    &mut NeverCrash,
+                )
+            };
+        let finish_unprepared = |journal: &mut ControllerJournal, dispatch: &RestoreDispatch| {
+            journal.finish_fenced_restore_after_terminal(
+                &material,
+                dispatch,
+                &close.terminal,
+                &context,
+                project,
+                &mut NeverCrash,
+            )
+        };
+        let finish = |journal: &mut ControllerJournal, dispatch: &RestoreDispatch| {
+            if settle_dispatched {
+                finish_dispatched(journal, dispatch, prepared).map(|result| {
+                    result.map(|receipt| {
+                        assert_eq!(receipt.prepared, prepared);
+                        receipt.settlement
+                    })
+                })
+            } else {
+                finish_unprepared(journal, dispatch)
+            }
+        };
+        for before_retire in [true, false] {
+            assert_eq!(finish_unprepared(&mut journal, &dispatch).unwrap(), None);
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, prepared).unwrap(),
+                None
+            );
+            if before_retire {
+                journal
+                    .confirm_lifecycle_terminal(&close.terminal, &context, &mut NeverCrash)
+                    .unwrap();
+            }
+        }
+        if settle_dispatched {
+            assert!(matches!(
+                journal.retire_reclaimed(
+                    local.sandbox,
+                    700_000,
+                    |_| Err(crate::WorkerTransportError::ReplyLost),
+                    &mut NeverCrash,
+                ),
+                Err(JournalError::UnresolvedAction)
+            ));
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, prepared).unwrap(),
+                None
+            );
+        }
+        if expect_retirement {
+            assert!(matches!(
+                journal.close_lifecycle_window(&close, &context, &mut NeverCrash),
+                Err(JournalError::UnresolvedAction)
+            ));
+        }
+        journal
+            .retire_reclaimed(local.sandbox, 700_000, |_| Ok(()), &mut NeverCrash)
+            .unwrap();
+        journal
+            .close_lifecycle_window(&close, &context, &mut NeverCrash)
+            .unwrap();
+        if phase != "fenced" {
+            assert_eq!(finish_unprepared(&mut journal, &dispatch).unwrap(), None);
+        }
+        let operation_key = serde_json::to_vec(&dispatch.operation).unwrap();
+        let reader_finished = |journal: &ControllerJournal, operation: &[u8]| -> bool {
+            journal
+                .journal
+                .connection
+                .query_row(
+                    "SELECT finished FROM host_checkpoint_material_reader WHERE operation=?1",
+                    [operation],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        if !expect_retirement {
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, None).unwrap(),
+                None
+            );
+            assert!(!reader_finished(&journal, &operation_key));
+            continue;
+        }
+        if settle_dispatched {
+            assert!(matches!(
+                finish_dispatched(
+                    &mut journal,
+                    &dispatch,
+                    Some(ContentDigest::from_sha256([44; 32]))
+                ),
+                Err(JournalError::Conflict)
+            ));
+            assert!(matches!(
+                journal.record_checkpoint_preparation(
+                    &binding,
+                    vec![Some(ContentDigest::from_sha256([45; 32]))]
+                ),
+                Err(JournalError::Conflict)
+            ));
+            assert!(
+                !journal
+                    .permit_checkpoint_prepare(&binding, 0, &original.candidate_plans[0])
+                    .unwrap()
+            );
+        } else {
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, None).unwrap(),
+                None
+            );
+        }
+        assert!(!reader_finished(&journal, &operation_key));
+        let mut changed = dispatch.clone();
+        changed.original_prepare = ContentDigest::from_sha256([8; 32]);
+        assert!(matches!(
+            finish(&mut journal, &changed),
+            Err(JournalError::Conflict)
+        ));
+        changed = dispatch.clone();
+        changed.template_revision = "other-revision".try_into().unwrap();
+        assert!(matches!(
+            finish(&mut journal, &changed),
+            Err(JournalError::Conflict)
+        ));
+        let wrong_private_plan = |input: &crate::FencedRestorePlanInput| {
+            let mut wrong = project(input)?;
+            wrong.candidate_plans[0] = ContentDigest::from_sha256([9; 32]);
+            Ok(wrong)
+        };
+        if settle_dispatched {
+            assert!(matches!(
+                journal.finish_dispatched_restore_after_terminal(
+                    &material,
+                    &dispatch,
+                    (&close.terminal, prepared),
+                    &context,
+                    wrong_private_plan,
+                    &mut NeverCrash,
+                ),
+                Err(JournalError::Conflict)
+            ));
+        } else {
+            assert!(matches!(
+                journal.finish_fenced_restore_after_terminal(
+                    &material,
+                    &dispatch,
+                    &close.terminal,
+                    &context,
+                    wrong_private_plan,
+                    &mut NeverCrash,
+                ),
+                Err(JournalError::Conflict)
+            ));
+        }
+        transaction::fail_next_commit(true);
+        assert!(matches!(
+            finish(&mut journal, &dispatch),
+            Err(JournalError::CommitUncertain(_))
+        ));
+        drop(journal);
+
+        let mut journal = fixture::open(&path);
+        fixture::refresh_epoch(&mut journal);
+        let receipt = finish(&mut journal, &dispatch).unwrap().unwrap();
+        assert_eq!(receipt.terminal, close.terminal);
+        assert_eq!(receipt.reader.operation, dispatch.operation);
+        assert_eq!(receipt.reader.manifest, adopted.manifest_sha256);
+        assert!(reader_finished(&journal, &operation_key));
+        assert!(!reader_finished(
+            &journal,
+            &serde_json::to_vec(&independent_reader.operation).unwrap()
+        ));
+        if settle_dispatched {
+            assert_eq!(
+                finish_dispatched(&mut journal, &dispatch, None).unwrap(),
+                Some(crate::DispatchedRestoreTerminalReceipt {
+                    settlement: receipt.clone(),
+                    prepared,
+                })
+            );
+        }
+        assert_eq!(
+            finish(&mut journal, &dispatch).unwrap().as_ref(),
+            Some(&receipt)
+        );
+        assert!(
+            journal
+                .checkpoint_restore_ingress_closed(carrier.sandbox(), carrier.generation())
+                .unwrap()
+        );
+        assert!(
+            journal
+                .require_checkpoint_reader_destination(&route, &context, 21)
+                .is_err()
+        );
+        assert_eq!(
+            journal.checkpoint_material_status(&material, &b).unwrap(),
+            Some(crate::HostCheckpointMaterialStatus::Adopted(Box::new(
+                adopted
+            )))
+        );
+        assert_eq!(
+            journal
+                .retire_checkpoint_history(
+                    &material,
+                    &checkpoint_material::CheckpointHistoryRetirement {
+                        node: route.node.clone(),
+                        owner: dispatch.operation.owner.clone(),
+                        closed_through: dispatch.operation.window,
+                        operations: vec![dispatch.operation.clone()],
+                    },
+                )
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            finish(&mut journal, &dispatch),
+            Err(JournalError::ObsoleteReceipt)
+        ));
     }
 }

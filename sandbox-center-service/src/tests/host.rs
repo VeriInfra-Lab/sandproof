@@ -1,9 +1,11 @@
-//! Controlled HostPort facts around real center reducers, never KVM evidence.
+//! Controlled `HostPort` facts around real center reducers, never KVM evidence.
 use super::*;
+use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
 #[derive(Clone)]
 pub(super) struct Host {
     pub(super) calls: Arc<AtomicU64>,
     pub(super) observations: Arc<AtomicU64>,
+    pub(super) restore_observations: Arc<Mutex<Vec<RestoreRouteIdentity>>>,
     pub(super) clock: TestClock,
     pub(super) unknown: Arc<AtomicBool>,
     pub(super) transient_unknown: Arc<AtomicU64>,
@@ -29,6 +31,7 @@ impl Default for Host {
         Self {
             calls: Arc::new(AtomicU64::new(0)),
             observations: Arc::new(AtomicU64::new(0)),
+            restore_observations: Arc::new(Mutex::new(Vec::new())),
             clock: TestClock(Arc::new(AtomicU64::new(1000))),
             unknown: Arc::new(AtomicBool::new(false)),
             transient_unknown: Arc::new(AtomicU64::new(0)),
@@ -121,6 +124,18 @@ impl HostPort for Host {
             current: latest == intent,
             terminal: false,
         })
+    }
+    fn observe_checkpoint_create(
+        &self,
+        original: &AcceptedLifecycleIntent,
+        selected: &RestoreRouteIdentity,
+        budget: Duration,
+    ) -> Result<CreateObservation, PortError> {
+        self.restore_observations
+            .lock()
+            .unwrap()
+            .push(selected.clone());
+        self.observe_lifecycle_create(original, budget)
     }
     fn observe_lifecycle_create(
         &self,

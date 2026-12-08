@@ -13,7 +13,7 @@ use sandproof_protocol::{
 };
 
 const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
-fn source() -> SourceObservationRequirement {
+pub(in crate::linux) fn source() -> SourceObservationRequirement {
     SourceObservationRequirement {
         work_binding: ContentDigest::from_sha256([7; 32]),
         node: NodeIdentity {
@@ -41,10 +41,11 @@ fn source() -> SourceObservationRequirement {
             max_executable_bytes: 1024,
             max_kernel_bytes: 2048,
             max_disk_bytes: 8192,
+            max_material_bytes: 1_073_741_824,
         },
     }
 }
-fn pause(source: &SourceObservationRequirement) -> PauseWorkRequest {
+pub(in crate::linux) fn pause(source: &SourceObservationRequirement) -> PauseWorkRequest {
     PauseWorkRequest {
         binding: CaptureBinding {
             operation: OperationBinding {

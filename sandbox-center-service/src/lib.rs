@@ -4,13 +4,22 @@
 //! SDK parsing and pagination are reused rather than copied into this crate.
 
 mod application;
+mod branch_batch;
+mod branching_dispatch;
+pub mod checkpoint;
+mod checkpoint_dispatch;
+pub use branch_batch::BranchBatchLimits;
+pub use checkpoint_dispatch::CheckpointSaveHost;
 pub mod business;
 mod contracts;
 mod create_binding;
 #[cfg(unix)]
 mod gateway;
 mod lifecycle;
+mod lifecycle_continued;
 mod lifecycle_dispatch;
+mod lifecycle_frozen;
+mod lifecycle_resume;
 mod private_gate;
 mod projection;
 mod public_snapshot;
@@ -35,8 +44,10 @@ pub use contracts::{
 pub use create_binding::LifecyclePolicy;
 pub use private_gate::CenterBuildPort;
 pub use projection::DataRoute;
-pub use public_snapshot::PublicSnapshot;
-pub use sdk::CenterPort;
+pub use public_snapshot::{PublicSnapshot, RenewalCheckpointView};
+pub use sdk::{
+    CenterCheckpointPort, CenterPort, CheckpointHistoricalForkPolicy, CheckpointSavePolicy,
+};
 pub use transport::{RegisteredHost, RegisteredHosts};
 
 #[cfg(all(test, unix))]
@@ -44,3 +55,5 @@ pub use transport::{RegisteredHost, RegisteredHosts};
 mod test_tls;
 #[cfg(test)]
 mod tests;
+
+pub mod historical_fork;

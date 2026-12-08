@@ -1,4 +1,5 @@
 //! Protected immutable host copies. No lifecycle journal or remote path API.
+pub(super) mod retirement;
 use sandproof_controller_service::{
     InternalTemplate,
     application::{ApplicationError, ControllerHost},
@@ -151,10 +152,13 @@ impl Drop for CacheLease {
     }
 }
 fn key(request: &CacheRequest) -> String {
+    key_identity(&request.revision, &request.digest)
+}
+fn key_identity(revision: &sandproof_protocol::ResourceId, digest: &[u8; 32]) -> String {
     let mut hash = Sha256::new();
-    hash.update(request.revision.as_str().as_bytes());
+    hash.update(revision.as_str().as_bytes());
     hash.update([0]);
-    hash.update(request.digest);
+    hash.update(digest);
     format!("{:x}", hash.finalize())
 }
 fn bytes(binding: &TemplateBinding) -> Result<u64, ReceiveError> {
@@ -241,6 +245,7 @@ impl State {
         store: &CandidateStore,
     ) -> Result<Self, Box<dyn Error>> {
         let mut state = Self::default();
+        retirement::require_no_pending(&config.root)?;
         let mut partial_bytes = 0u64;
         for area in ["inbox", "artifacts"] {
             for entry in fs::read_dir(config.root.join(area))? {
@@ -265,6 +270,9 @@ impl State {
                         return Err("ambiguous cache staging identity".into());
                     }
                 } else {
+                    if retirement::is_completed(&config.root, &id)? {
+                        return Err("a retired managed cache entry reappeared".into());
+                    }
                     let (verification, _) = store.verify_binding(&manifest.local)?;
                     state.ready_bytes = state
                         .ready_bytes
@@ -381,6 +389,11 @@ impl<H: ControllerHost + Send + 'static> TemplateCache<H> {
         self.lease
             .validate()
             .map_err(|_| ReceiveError::Unavailable)?;
+        if retirement::is_completed(&self.config.root, &key(&request))
+            .map_err(|_| ReceiveError::Unavailable)?
+        {
+            return Err(ReceiveError::Conflict);
+        }
         if let Some(value) = self.known(&request)? {
             return Ok(value);
         }

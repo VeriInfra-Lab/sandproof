@@ -197,3 +197,90 @@ fn renewed_at_original_reply_deadline_cannot_issue_another_session() {
                 && matches!(v.readiness, CurrentCreateReadiness::Observed { .. }))
     );
 }
+
+#[test]
+fn checkpoint_renewal_rechecks_selected_generation_or_new_original_fence() {
+    use crate::lifecycle_dispatch::CurrentObservationError;
+    use sandproof_protocol::{
+        checkpoint::{TargetExecution, TargetId, restore::RestoreRouteIdentity},
+        lifecycle::ContentDigest,
+    };
+
+    for (route_before, change) in [(true, false), (true, true), (false, true)] {
+        let f = fixture();
+        let original = f.app.create("1", command()).unwrap();
+        let create = original_ready(&f);
+        let binding = &create.request.binding;
+        let current = f
+            .app
+            .authority
+            .lock()
+            .unwrap()
+            .renew_current(
+                &binding.key.owner,
+                &SandboxId::try_from(original.sandbox_id.as_str()).unwrap(),
+                20,
+                true,
+                1000,
+            )
+            .unwrap();
+        f.host
+            .record_lifecycle(&current, Duration::from_secs(1))
+            .unwrap();
+        let LifecycleOperation::Renew { incarnation, .. } = current.request.operation else {
+            panic!("the fixture must hold the original Renew");
+        };
+        let route = RestoreRouteIdentity {
+            operation: binding.key.clone(),
+            execution: TargetExecution {
+                target: TargetId::Original {
+                    session: binding.session.clone(),
+                },
+                session: binding.session.clone(),
+                incarnation,
+                generation: 2.try_into().unwrap(),
+            },
+            port: 31001.try_into().unwrap(),
+            listener: ContentDigest::from_sha256([42; 32]),
+        };
+        let before = RenewalCheckpointView {
+            fences: Vec::new(),
+            routes: if route_before {
+                vec![route.clone()]
+            } else {
+                Vec::new()
+            },
+        };
+        let mut after = before.clone();
+        if change && route_before {
+            after.routes[0].execution.generation = 3.try_into().unwrap();
+        } else if change {
+            after
+                .fences
+                .push((binding.key.owner.clone(), route.execution.clone()));
+        }
+        f.app.authority.lock().unwrap().renewal_views = [before, after].into();
+        let count = reads(&f);
+        match (
+            route_before,
+            change,
+            f.app.current_create_observation_attempt(&current),
+        ) {
+            (true, false, Ok(view)) => assert_eq!(view.current_request, current),
+            (true, true, Err(CurrentObservationError::Superseded))
+            | (false, true, Err(CurrentObservationError::Pending)) => {}
+            _ => panic!("unexpected renewal observation for ({route_before}, {change})"),
+        }
+        assert_eq!(reads(&f), count);
+        let selected = f.host.restore_observations.lock().unwrap();
+        assert_eq!(
+            selected.as_slice(),
+            if route_before {
+                std::slice::from_ref(&route)
+            } else {
+                &[]
+            }
+        );
+        assert!(f.app.authority.lock().unwrap().renewal_views.is_empty());
+    }
+}

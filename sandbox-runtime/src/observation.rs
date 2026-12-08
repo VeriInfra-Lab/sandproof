@@ -7,11 +7,12 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Original admitted physical configuration, with no token or MMDS fields.
+/// Original admitted physical configuration, with no token or credential hash.
 /// The caller must bind it to the durable sandbox, generation and host position.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeObservationConfig {
+    pub guest_instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_policy: Option<ConsolePolicy>,
     #[serde(default)]
@@ -32,6 +33,7 @@ pub struct RuntimeObservationConfig {
 impl From<RuntimeConfig> for RuntimeObservationConfig {
     fn from(config: RuntimeConfig) -> Self {
         Self {
+            guest_instance_id: config.guest_instance_id,
             console_policy: config.console_policy,
             host_slot: config.host_slot,
             jailer: config.jailer,
@@ -54,6 +56,9 @@ impl RuntimeObservationConfig {
     // observer. It cannot be obtained by an executor or used to launch a VM.
     fn into_runtime_config(self) -> RuntimeConfig {
         RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
+            workcheckpoint_kernel: None,
+            guest_instance_id: self.guest_instance_id,
             console_policy: self.console_policy,
             host_slot: self.host_slot,
             jailer: self.jailer,
@@ -98,6 +103,19 @@ impl RuntimePhysicalObserver {
         self.runtime.observe(id)
     }
 
+    /// Observe an occupied position whose original launch never created a claim.
+    /// The caller supplies the exact terminal binding check, performed before
+    /// and after physical observation while holding the same exclusive slot gate.
+    /// # Errors
+    /// Refuses any claim, retained physical resource, live holder or uncertainty.
+    pub fn require_never_launched<E: From<RuntimeError>>(
+        &self,
+        id: &str,
+        verify_binding: impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.runtime.require_never_launched(id, verify_binding)
+    }
+
     /// Read-only terminal evidence for an exactly reclaimed unlaunched VM.
     /// # Errors
     /// Rejects mismatched markers or surviving physical resources.
@@ -140,6 +158,7 @@ mod tests {
 
     fn config() -> RuntimeObservationConfig {
         RuntimeObservationConfig {
+            guest_instance_id: "guest-instance".into(),
             console_policy: Some(ConsolePolicy::Discard),
             host_slot: None,
             jailer: "/unused/jailer".into(),

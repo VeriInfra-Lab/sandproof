@@ -9,6 +9,8 @@ mod cache_fairness;
 )]
 #[path = "../../../sandbox-center-store/tests/support/engine.rs"]
 mod engine;
+#[path = "tests/lifecycle_listener.rs"]
+mod lifecycle_listener;
 #[path = "../../../sandbox-internal/tests/support/tls.rs"]
 mod tls;
 use sandproof_center_core::{
@@ -137,6 +139,16 @@ fn authority_with_nodes(
     bindings: &[TemplateBinding],
     nodes: &[NodeIdentity],
 ) -> SharedBusinessAuthority {
+    seeded_authority(fixture, store, bindings, nodes, None)
+}
+
+fn seeded_authority(
+    fixture: &engine::Engine,
+    store: &CandidateStore,
+    bindings: &[TemplateBinding],
+    nodes: &[NodeIdentity],
+    cutoff: Option<&CacheAvailability>,
+) -> SharedBusinessAuthority {
     let metadata = RegistryMetadata::new(
         TemplateCatalog {
             templates: bindings.to_vec(),
@@ -203,6 +215,13 @@ fn authority_with_nodes(
         }],
     )
     .unwrap();
+    let metadata = if let Some(cutoff) = cutoff {
+        let mut wire = serde_json::to_value(metadata).unwrap();
+        wire["cache_cutoffs"] = serde_json::json!([cutoff]);
+        serde_json::from_value(wire).unwrap()
+    } else {
+        metadata
+    };
     let envelope = BusinessEnvelope { center, metadata };
     assert!(envelope.is_valid());
     let (ledger, _) = RedisLedger::initialize(
@@ -312,6 +331,81 @@ async fn actual_artifact_https_binds_registered_node_revision_hash_and_immutable
         Err(TransportError::InvalidResponse)
     );
     let _ = stop.send(true);
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_cutoff_https_requires_original_node_generation_and_digest() {
+    let fixture = engine::Engine::new();
+    let (store, binding) = store(&fixture);
+    let item = CacheAvailability {
+        node: node(),
+        revision: "base-r1".try_into().unwrap(),
+        digest: binding.canonical_digest().unwrap(),
+    };
+    let authority = seeded_authority(
+        &fixture,
+        &store,
+        std::slice::from_ref(&binding),
+        &[node()],
+        Some(&item),
+    );
+    let certificates = tls::certificates_with_dual_roles();
+    let limits = Limits::new(4, Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+    let peer = sandproof_center_service::deployment::ArtifactPeer {
+        node: node(),
+        pins: vec![certificates.host.pin()],
+    };
+    let server = ProtectedServer::new(
+        ServerTls::for_registered_hosts(
+            certificates.center.material(),
+            vec![certificates.ca.der().clone()],
+            vec![certificates.host.pin()],
+        )
+        .unwrap(),
+        limits,
+        http::ArtifactHttp::new(
+            authority,
+            store,
+            vec![peer],
+            fs::metadata(fixture.root.path()).unwrap().uid(),
+            Duration::from_secs(5),
+            4,
+            Handle::current(),
+        ),
+    );
+    let bound = ArtifactService {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        server,
+    }
+    .listen()
+    .await
+    .unwrap();
+    let address = bound.listener.local_addr().unwrap();
+    let (stop, signal) = watch::channel(false);
+    let serving = tokio::spawn(bound.serve(signal));
+    let material = ClientTls::new(
+        certificates.host.material(),
+        vec![certificates.ca.der().clone()],
+        vec![certificates.center.pin()],
+    )
+    .unwrap();
+    let client = artifact_client(material.clone(), address, node(), limits);
+    assert_eq!(client.read_cache_cutoff(&item).await, Ok(()));
+    let mut wrong = item.clone();
+    wrong.digest = [42; 32];
+    assert_eq!(
+        client.read_cache_cutoff(&wrong).await,
+        Err(TransportError::Rejected)
+    );
+    wrong = item;
+    wrong.node.node_generation = 2.try_into().unwrap();
+    let other = artifact_client(material, address, wrong.node.clone(), limits);
+    assert_eq!(
+        other.read_cache_cutoff(&wrong).await,
+        Err(TransportError::Rejected)
+    );
+    stop.send(true).unwrap();
     serving.await.unwrap().unwrap();
 }
 
@@ -457,7 +551,15 @@ impl CacheReceiver for VerifiedCache {
         })
     }
 }
-impl LifecycleReceiver for VerifiedCache {}
+impl LifecycleReceiver for VerifiedCache {
+    async fn observe_resume(
+        &self,
+        _: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        _: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        Err(ReceiveError::Unavailable)
+    }
+}
 impl DataReceiver for VerifiedCache {
     async fn receive_data(
         &self,
@@ -582,6 +684,8 @@ async fn corrupt_static_material_does_not_block_a_later_healthy_revision() {
     store.verify_binding(&first).unwrap();
     store.verify_binding(&healthy).unwrap();
     let authority = authority_with_catalog(&fixture, &store, &[first.clone(), healthy.clone()]);
+    // Keep A as the cached check: corruption must invalidate that actual record.
+    store.verify_binding(&first).unwrap();
     // Corrupt A only AFTER the protected descriptors were durably registered.
     // It retains its readonly shape, so the original actual digest check fails.
     fs::set_permissions(&first.kernel.path, fs::Permissions::from_mode(0o600)).unwrap();

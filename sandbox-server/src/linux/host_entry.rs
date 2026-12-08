@@ -60,6 +60,19 @@ pub(crate) fn provision_bootstrap(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// First deployment only; never called by initialize/serve/restart recovery.
+/// Quota activation/hardcap readback is the independently approved OS setup.
+pub(crate) fn provision_capture_layout(path: &Path) -> Result<(), Box<dyn Error>> {
+    let config = read_configuration(path)?;
+    config.validate_static()?;
+    sandbox_runtime::SnapshotLayout::initialize_material_project(
+        &config.capture.layout_parent,
+        *config.capture.layout_binding.as_bytes(),
+        config.capture.material_project,
+    )?;
+    Ok(())
+}
+
 fn read_configuration(path: &Path) -> Result<HostConfig, Box<dyn Error>> {
     private_root_path(&std::env::current_exe()?)?;
     Ok(serde_json::from_slice(&read_protected(
@@ -83,6 +96,161 @@ pub(crate) async fn observe_center(path: &Path) -> Result<(), Box<dyn Error>> {
     serde_json::to_writer(&mut output, &view)?;
     writeln!(output)?;
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireCacheRequest {
+    cache: sandproof_internal::cache::CacheAvailability,
+    version: sandproof_controller_service::CheckpointMaterialVersionKey,
+}
+
+pub(crate) async fn retire_checkpoint_cache(
+    config: &Path,
+    request: &Path,
+) -> Result<(), Box<dyn Error>> {
+    use sandbox_controller_core::maintenance::slots::HostSlotPhase;
+
+    let config = read_configuration(config)?;
+    let item: RetireCacheRequest = serde_json::from_slice(&read_protected(request, 0, 4096)?)?;
+    let (contract, _) = config.validate_static()?;
+    let preparation = config
+        .checkpoint_preparation
+        .as_ref()
+        .ok_or("checkpoint material root is unavailable")?;
+    private_root_path(&preparation.root)?;
+    let digest = item.version.template.as_bytes();
+    if item.cache.node != config.inbox.node
+        || item.cache.revision != item.version.template_revision
+        || item.version.scope.as_str() != sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+        || &item.cache.digest != digest
+        || config
+            .checkpoint_save
+            .as_ref()
+            .is_some_and(|save| save.revision == item.cache.revision)
+        || preparation
+            .readers
+            .iter()
+            .any(|reader| reader.revision == item.cache.revision)
+        || preparation
+            .material_versions
+            .iter()
+            .any(|version| version.key.template.as_bytes() == digest)
+    {
+        return Err(
+            "original cache is foreign or still used by protected host configuration".into(),
+        );
+    }
+    validate_config(&config.native)?;
+    preflight_journal_configuration(&config.native, &contract)?;
+    let audit = ControllerJournal::audit_lifecycle_complete(
+        &config.native.database,
+        &config.native.namespace,
+        &contract.bounded,
+        &contract.maintenance,
+        &config.inbox,
+    )?;
+    if audit.source_observation != config.source_observation {
+        return Err("stored source observation limits do not match protected configuration".into());
+    }
+    let node_config = node_configuration(&config.native, contract.bounded.clone());
+    let _physical = validate_physical_storage(&config.native, &node_config)?;
+    let protected_descriptors = protected_cache_descriptors(&config, &node_config)?;
+    let node = LinuxWorker::new(node_config)?;
+    let source = ProtectedHostEpochSource::at(config.protected_bootstrap_path.clone())?;
+    if config.inbox.host_epoch.as_ref()
+        != Some(&node.host_epoch_registration(&source, &config.inbox.node)?)
+    {
+        return Err("stored host bootstrap registration does not match protected material".into());
+    }
+    let mut journal = open_journal(
+        config.native.database.clone(),
+        &config.native.namespace,
+        &contract,
+    )?;
+    audit_host_inventory(&node, &journal)?;
+    if node
+        .host_slot_inventory()?
+        .iter()
+        .any(|(_, phase)| *phase != HostSlotPhase::Free)
+        || journal
+            .host_slot_inventory()?
+            .iter()
+            .any(|(_, phase)| *phase != HostSlotPhase::Free)
+        || !journal.uncertain_actions()?.is_empty()
+    {
+        return Err("the original host still owns live or uncertain work".into());
+    }
+    config
+        .artifact_source
+        .client(config.inbox.node.clone())?
+        .read_cache_cutoff(&item.cache)
+        .await?;
+    // The original lease still binds the immutable pin set. An idle host may
+    // retire a copy approved by a historical pin if no active dependency uses it.
+    let receipt = cache::retirement::release(
+        &config.template_cache,
+        &mut journal,
+        &preparation.root,
+        &item.cache,
+        &protected_descriptors,
+        |journal| {
+            journal.retire_checkpoint_material_version(&preparation.root, &item.version)?;
+            Ok(())
+        },
+    )?;
+    serde_json::to_writer(std::io::stdout().lock(), &receipt)?;
+    Ok(())
+}
+
+fn protected_cache_descriptors(
+    config: &HostConfig,
+    node_config: &sandproof_node::NodeConfig,
+) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
+    let mut descriptors = Vec::new();
+    if let Some(save) = &config.checkpoint_save {
+        descriptors.extend([
+            save.template.into_bytes(),
+            save.local_descriptor_digest.into_bytes(),
+        ]);
+    }
+    if let Some(preparation) = &config.checkpoint_preparation {
+        descriptors.extend(
+            preparation
+                .readers
+                .iter()
+                .map(|reader| reader.descriptor.into_bytes()),
+        );
+    }
+    if let Some(catalog) = &config.native.templates {
+        for template in &catalog.templates {
+            if template
+                .kernel
+                .path
+                .starts_with(&config.template_cache.root)
+                || template
+                    .rootfs
+                    .path
+                    .starts_with(&config.template_cache.root)
+            {
+                return Err("a protected native template uses the managed cache".into());
+            }
+            descriptors.push(
+                template
+                    .canonical_digest()
+                    .map_err(|_| "invalid protected native template descriptor")?,
+            );
+        }
+    }
+    if node_config.rootfs.starts_with(&config.template_cache.root)
+        || node_config.kernel.starts_with(&config.template_cache.root)
+        || config
+            .protected_bootstrap_path
+            .starts_with(&config.template_cache.root)
+    {
+        return Err("the protected host bootstrap uses the managed cache".into());
+    }
+    Ok(descriptors)
 }
 
 /// Explicit provisioning; neither normal service startup nor audit may create
@@ -171,11 +339,15 @@ fn application(
     disk_bytes: u64,
 ) -> Result<Arc<ControllerApplication<NodeHost>>, Box<dyn Error>> {
     let managed = application_config(&config.native, disk_bytes)?;
+    let original_epoch = journal.host_epoch_requirement()?;
+    let host = NodeHost::new(node, physical, std::env::current_exe()?)
+        .with_host_epoch_source(ProtectedHostEpochSource::at(
+            config.protected_bootstrap_path.clone(),
+        )?)
+        .with_capture_settings(&config.capture, &original_epoch)?;
     let application = ControllerApplication::with_templates(
         journal,
-        NodeHost::new(node, physical, std::env::current_exe()?).with_host_epoch_source(
-            ProtectedHostEpochSource::at(config.protected_bootstrap_path.clone())?,
-        ),
+        host,
         managed,
         config
             .native
@@ -185,6 +357,33 @@ fn application(
     )
     .map_err(|_| "invalid original templates")?;
     Ok(Arc::new(application))
+}
+
+fn register_checkpoint_preparation(
+    config: &HostConfig,
+    application: &ControllerApplication<NodeHost>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(preparation) = &config.checkpoint_preparation {
+        private_root_path(&preparation.root)?;
+        application
+            .upgrade_checkpoint_preparations(&preparation.root)
+            .map_err(|_| "failed to upgrade the registered checkpoint material root")?;
+        let mut revisions = std::collections::HashSet::new();
+        if (!preparation.material_versions.is_empty() && preparation.readers.is_empty())
+            || preparation.readers.len() > 32
+            || preparation.readers.iter().any(|reader| {
+                *reader.runtime.as_bytes() == [0; 32] || !revisions.insert(&reader.revision)
+            })
+        {
+            return Err("invalid trusted checkpoint carrier reader registration".into());
+        }
+        for version in &preparation.material_versions {
+            application
+                .register_checkpoint_material_version(&preparation.root, version)
+                .map_err(|_| "failed to register a protected checkpoint material version")?;
+        }
+    }
+    Ok(())
 }
 
 fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
@@ -221,6 +420,14 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     if journal.build_retry_config()?.is_some() || journal.has_template_registry()? {
         return Err("host cannot adopt a removed local build or publication authority".into());
     }
+    if journal
+        .registered_host_branching()?
+        .is_some_and(|original| Some(original) != contract.hot_branch_limits)
+    {
+        return Err(
+            "original host branching budget differs from protected startup configuration".into(),
+        );
+    }
     audit_host_inventory(&node, &journal)?;
     let application = application(&config, journal, node, physical, disk_bytes)?;
     // Re-establish against the registration already stored by initialize.
@@ -228,6 +435,23 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     application.check_lifecycle_authority(&config.inbox)?;
     application.check_lifecycle_source_observations(&config.source_observation)?;
     application.establish_lifecycle_host_epoch()?;
+    if let Some(limits) = contract.hot_branch_limits {
+        application
+            .configure_host_branching(limits)
+            .map_err(|_| "failed to establish original host branching budget")?;
+    }
+    if let Some(saved) = &config.checkpoint_save {
+        application
+            .configure_checkpoint_materials(
+                &saved.root,
+                sandproof_controller_service::HostCheckpointMaterialLimits {
+                    max_checkpoints: saved.max_checkpoints.get(),
+                    max_bytes: saved.max_bytes.get(),
+                },
+            )
+            .map_err(|_| "failed to establish original checkpoint material budget")?;
+    }
+    register_checkpoint_preparation(&config, &application)?;
     // Register due termination/revocation in short transactions only. Slow
     // recovery belongs to the bounded per-session driver after assembly; one
     // unknown or large VM must not delay every other session's control path.
@@ -249,6 +473,9 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         compute: driver.compute,
         node: config.inbox.node.clone(),
         retention_slots: config.inbox.max_sessions,
+        native_namespace: config.native.namespace.clone(),
+        checkpoint_save: config.checkpoint_save,
+        checkpoint_preparation: config.checkpoint_preparation,
     };
     Ok(ActivatedHost {
         receiver,
@@ -266,6 +493,9 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
 /// and non-waiting work gate. Service shutdown is not a VM-destroy operation.
 pub(crate) async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     let host = assemble(path)?;
+    if crate::restore_freeze_evidence_enabled() {
+        receiver::start_restore_freeze_evidence();
+    }
     let lifecycle = host.receiver.facade.lifecycle();
     let server = InternalServer::new(host.tls, host.node, host.limits, host.receiver)
         .with_center_peer(host.center_peer)?;

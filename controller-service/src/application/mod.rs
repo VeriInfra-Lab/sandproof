@@ -1,5 +1,6 @@
 //! Application-owned host and data-route contracts: no SDK DTOs or Linux commands.
 //! Lifecycle preserves the original serial decision/effect boundary.
+pub mod branching;
 #[cfg(feature = "durable")]
 mod data;
 #[cfg(feature = "durable")]
@@ -10,13 +11,19 @@ mod host;
 #[cfg(feature = "durable")]
 mod relay_child;
 #[cfg(feature = "durable")]
+pub use crate::controller::{
+    HostBranchBatchKey, HostBranchBatchPhase, HostBranchClose, HostBranchLimits, HostBranchParent,
+    HostBranchRoute, HostGuestBranch,
+};
+#[cfg(feature = "durable")]
 pub use data::{DataAccessPort, DataAuthorization, DataKind, DataTarget};
 #[cfg(feature = "durable")]
 pub use data_drain::DataLease;
 #[cfg(feature = "host-artifacts")]
 pub use host::{
-    ControllerHost, DataRelay, HostCapacity, HostSlots, LaunchConfiguration, TemplateArtifacts,
-    WorkEvidence, WorkExecution, WorkRecovery,
+    AbortUnlaunchedPermit, ControllerHost, DataRelay, HostBranchParentIdentity, HostCapacity,
+    HostSlots, LaunchConfiguration, LifecycleLaunchTarget, TemplateArtifacts, WorkEvidence,
+    WorkExecution, WorkRecovery,
 };
 #[cfg(feature = "durable")]
 pub use relay_child::{RelayReaper, TrackedRelayChild};
@@ -29,6 +36,8 @@ pub enum ApplicationError {
     Conflict,
     QuotaExceeded,
     Busy,
+    /// A host data gate refused before acquiring or launching a relay.
+    DataGateBusy,
     OutcomeUnknown,
     Failed,
 }
@@ -41,12 +50,29 @@ pub mod diagnostics;
 mod listing;
 mod models;
 pub use clock::{Clock, SystemClock};
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::RestoredDataPermit;
 #[cfg(feature = "durable")]
 pub use coordinator::recovery::can_install_host_slot_binding;
 #[cfg(feature = "durable")]
 pub use coordinator::{
-    ApplicationConfig, ControllerApplication, DataPermit, ExpiryReport, MaintenanceReport,
-    RecoveryReport,
+    ApplicationConfig, ControllerApplication, DataPermit, ExpiryReport, HostBranchControl,
+    HostBranchPermit, MaintenanceReport, RecoveryReport,
+};
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::{
+    CheckpointRestoreControlEvidence, CheckpointRestoreIngress, RestoreDrainCheck,
+    RestoreDrainObserver,
 };
 pub use listing::{InstancePage, ListCursor, ListSelection, Order};
 pub use models::*;
+
+#[cfg(all(feature = "durable", unix))]
+pub use crate::controller::{
+    CheckpointHistoryRetirement, CheckpointPreparation, CheckpointPreparationDomain,
+    CheckpointPreparationStatus, RestoreSdkAssignment,
+};
+#[cfg(all(feature = "durable", unix))]
+pub use coordinator::checkpoint_preparation::{
+    CheckpointPreparationAction, CheckpointPreparationIo, CheckpointPreparationRequest,
+};

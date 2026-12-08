@@ -95,67 +95,64 @@ class BenchmarkCITests(unittest.TestCase):
         identity = bench.run_identity('a'*40, 'b'*40, {}, self.manifest, self.lock)
         self.assertNotEqual(identity, bench.run_identity('a'*40, 'c'*40, {}, self.manifest, self.lock))
 
+        direct = dict(source='integration', target='main')
+        old = dict(source='integration', target='test')
+        args = ('a'*40, 'b'*40, {}, self.manifest, self.lock)
+        self.assertNotEqual(bench.run_identity(*args, promotion=direct), identity)
+        self.assertNotEqual(bench.run_identity(*args, promotion=direct), bench.run_identity(*args, promotion=old))
+
     def test_promotion_authority_is_exact_and_only_legal_protected_directions(self):
-        for source, target in (('integration', 'test'), ('test', 'main'), ('main', 'test')):
+        for source, target in (('integration', 'main'), ('promotion/' + 'a'*40, 'main')):
             bench.authorize('a'*40, approved_commits=[], observed_promotion=(source, target, 'a'*40))
         for authority in (('feature', 'test', 'a'*40), ('main', 'integration', 'a'*40),
-                          ('integration', 'main', 'a'*40), ('test', 'main', 'b'*40),
+                          ('integration', 'test', 'a'*40), ('test', 'main', 'b'*40),
                           ['test', 'main', 'a'*40], ('test', 'main')):
             with self.subTest(authority=authority), self.assertRaises(ValueError):
                 bench.authorize('a'*40, approved_commits=[], observed_promotion=authority)
         supervisor = self.supervisor()
         with self.assertRaisesRegex(ValueError, 'not enabled'):
-            supervisor.begin('a'*40, 'b'*40, observed_promotion=('integration', 'test', 'a'*40))
+            supervisor.begin('a'*40, 'b'*40, observed_promotion=('integration', 'main', 'a'*40))
 
-    def test_promotion_selector_advances_both_gates_without_repeating_old_heads(self):
-        floor, integration, test, main = ('a'*40, 'b'*40, 'c'*40, 'd'*40)
-        refs = dict(integration=integration, test=test, main=main)
-        relationships = {(floor, integration), (test, integration), (main, test), (main, integration)}
-        ancestor = lambda parent, child: parent == child or (parent, child) in relationships
-        self.assertEqual(ci.select_promotion(refs, floor, ancestor),
-                         ('integration', 'test', integration, test))
-        promoted = 'e'*40
-        relationships.update({(floor, promoted), (integration, promoted), (main, promoted)})
-        self.assertEqual(ci.select_promotion(dict(refs, test=promoted), floor, ancestor),
-                         ('test', 'main', promoted, main))
-        finished = 'f'*40
-        relationships.update({(floor, finished), (integration, finished), (promoted, finished)})
-        self.assertIsNone(ci.select_promotion(dict(refs, test=promoted, main=finished), floor, ancestor,
-                                              ready=lambda candidate: False))
-
-    def test_promotion_selector_rejects_unrelated_base_and_unknown_policy(self):
-        refs = dict(integration='b'*40, test='c'*40, main='d'*40)
-        self.assertIsNone(ci.select_promotion(refs, 'a'*40, lambda parent, child: parent == 'a'*40))
-        self.assertIsNone(ci.select_promotion(refs, 'a'*40, lambda parent, child: False))
-        for values, floor in ((dict(refs, feature='e'*40), 'a'*40),
-                              ({'test':'c'*40, 'main':'d'*40}, 'a'*40),
-                              (dict(refs, integration='integration'), 'a'*40), (refs, 'main')):
-            with self.subTest(values=values), self.assertRaises(ValueError):
-                ci.select_promotion(values, floor, lambda parent, child: True)
-
-    def test_reverse_sync_and_ready_queue_do_not_deadlock_promotions(self):
-        floor, integration, test, main = ('a'*40, 'b'*40, 'c'*40, 'd'*40)
-        refs = dict(integration=integration, test=test, main=main)
-        pairs = {(floor, integration), (floor, test), (floor, main),
-                 (test, main)}  # integration diverged and needs the legal sync.
-        ancestor = lambda parent, child: parent == child or (parent, child) in pairs
-        self.assertEqual(ci.select_promotion(refs, floor, ancestor, ready=lambda candidate: candidate == main),
-                         ('main', 'test', main, test))
-        self.assertIsNone(ci.select_promotion(refs, floor, ancestor, ready=lambda candidate: False))
-        pairs = {(floor, integration), (test, integration), (floor, test), (main, test)}
-        ancestor = lambda parent, child: parent == child or (parent, child) in pairs
-        self.assertEqual(ci.select_promotion(refs, floor, ancestor, ready=lambda candidate: candidate == test),
-                         ('test', 'main', test, main))
+    def test_promotion_selector_requires_a_live_integrated_candidate(self):
+        floor, main, head, tip = [c * 40 for c in 'abcd']
+        refs = dict(integration=tip, main=main)
+        ancestors = {(floor, head), (main, head), (head, tip)}
+        ancestor = lambda a, b: a == b or (a, b) in ancestors
+        repo = dict(full_name=ci.REPOSITORY)
+        source = 'promotion/' + head
+        pr = dict(number=9, state='open', draft=False, head=dict(ref=source, sha=head, repo=repo),
+                  base=dict(ref='main', sha=main, repo=repo))
+        ready = Mock(return_value=True)
+        select = lambda rows: ci.select_promotion(refs, floor, rows, ancestor, ready)
+        self.assertEqual(select([pr]), (source, 'main', head, main))
+        ready.assert_called_once_with(head, 9, main)
+        with self.assertRaisesRegex(ValueError, 'multiple live'):
+            select([pr, dict(pr, number=10)])
+        for rejected in (dict(pr, draft=True), dict(pr, state='closed'),
+                         dict(pr, head=dict(pr['head'], ref='integration')),
+                         dict(pr, head=dict(pr['head'], repo=dict(full_name='unrelated/fork'))),
+                         dict(pr, base=dict(pr['base'], ref='test')),
+                         dict(pr, base=dict(pr['base'], sha=floor))):
+            self.assertIsNone(select([rejected]))
+        ready.return_value = False
+        self.assertIsNone(select([pr]))
+        ready.return_value = True
+        ancestors.remove((head, tip))
+        self.assertIsNone(select([pr]))
+        refs['integration'] = head
+        pr['head']['ref'] = 'integration'
+        self.assertEqual(select([pr]), ('integration', 'main', head, main))
+        self.assertIsNone(select([]))
 
     def test_promotion_ref_inventory_uses_fixed_repository_and_rejects_duplicates(self):
         lines = '\n'.join(sha*40 + '\trefs/heads/' + name for name, sha in
-                          (('integration', 'a'), ('test', 'b'), ('main', 'c')))
+                          (('integration', 'a'), ('main', 'c')))
         client = Mock()
         with patch.object(ci, 'git', return_value=lines) as query:
             refs = ci.promotion_heads(source_client=client, proxy='http://127.0.0.1:7897')
-        self.assertEqual(refs, dict(integration='a'*40, test='b'*40, main='c'*40))
+        self.assertEqual(refs, dict(integration='a'*40, main='c'*40))
         self.assertEqual(query.call_args.args, ('ls-remote', ci.REPO,
-                         'refs/heads/integration', 'refs/heads/main', 'refs/heads/test'))
+                         'refs/heads/integration', 'refs/heads/main'))
         for output in (lines + '\n' + lines.splitlines()[0], lines.splitlines()[0],
                        lines.replace('refs/heads/integration', 'refs/heads/feature'),
                        lines.replace('a'*40, 'not-a-sha')):
@@ -201,7 +198,7 @@ class BenchmarkCITests(unittest.TestCase):
         checks.ordinary_ready.return_value = False
         supervisor = self.supervisor(checks=checks, phase='waiting', batch_phase='new')
         supervisor.config['ordinary_check_app_id'] = 15368
-        supervisor.state['promotion'] = dict(source='integration', target='test')
+        supervisor.state['promotion'] = dict(source='integration', target='main')
         with patch.object(ci.HostLease, 'pause') as pause, patch.object(ci, 'launch') as launch:
             supervisor.tick()
         checks.ordinary_ready.assert_called_once_with('a'*40, 15368)
@@ -337,7 +334,7 @@ class BenchmarkCITests(unittest.TestCase):
         self.assertEqual(result['fixture_sha256'], 'e'*64)
         self.assertFalse(result['original_oracle_verifier'])
         self.assertFalse(result['original_environment'])
-        for field, value in (('disk_budget_bytes', 201 * 1024**3), ('activation_bytes', 200 * 1024**3 + 1),
+        for field, value in (('disk_budget_bytes', 385 * 1024**3), ('activation_bytes', 200 * 1024**3 + 1),
                              ('activation_bytes', True), ('pool_roles', ['runtime','builder']),
                              ('builder_dispatched', True), ('public_build', True)):
             changed = copy.deepcopy(original)
@@ -345,6 +342,7 @@ class BenchmarkCITests(unittest.TestCase):
             (self.root / 'report.json').write_text(json.dumps(changed))
             with self.subTest(physical_field=field), self.assertRaises(ValueError):
                 self.batch_result(self.root, **args)
+
         changed = copy.deepcopy(original)
         del changed['prepared_ci_physical']
         (self.root / 'report.json').write_text(json.dumps(changed))
@@ -381,6 +379,19 @@ class BenchmarkCITests(unittest.TestCase):
         (self.root / 'report.json').write_text(json.dumps(original))
         with self.assertRaises(ValueError):
             self.batch_result(self.root, **args)
+
+    def test_explicit_prepared_ceiling_accepts_complete_capture_envelope_but_not_old_200_limit(self):
+        original = self.prepared_report()
+        original['prepared_ci_physical'].update(disk_budget_bytes=384*1024**3,
+                                                activation_bytes=358*1024**3)
+        (self.root / 'report.json').write_text(json.dumps(original))
+        self.assertTrue(self.batch_result(self.root, **self.prepared_args())['passed'])
+        for budget, actual in ((200*1024**3,358*1024**3),(384*1024**3,384*1024**3+1)):
+            changed=copy.deepcopy(original)
+            changed['prepared_ci_physical'].update(disk_budget_bytes=budget,activation_bytes=actual)
+            (self.root / 'report.json').write_text(json.dumps(changed))
+            with self.subTest(budget=budget,actual=actual),self.assertRaises(ValueError):
+                self.batch_result(self.root, **self.prepared_args())
 
     def test_prepared_ci_failure_remains_failed_and_does_not_waive_template_identity(self):
         report = self.prepared_report()
@@ -575,13 +586,40 @@ class BenchmarkCITests(unittest.TestCase):
             path.chmod(0o600)
             config['host_assets'][str(path)] = file_digest(path)
         config['prepared_ci_disk_budget_bytes'] = 200 * 1024**3
+        config['physical_inode_budget'] = 131072
         for key in ('kernel','rootfs','firecracker','jailer','policy_template','budget_profile','ci_fixtures','uv','cargo'):
             path = self.root / (key + '.json')
             path.write_text('{}')
             path.chmod(0o600)
             config[key] = str(path)
             config['host_assets'][str(path)] = file_digest(path)
+        project=dict(project_id=63801,hard_bytes=128*1024**3,hard_inodes=4096)
+        for key in ('chattr','lsattr'):
+            path=self.root/(key+'-capture-tool')
+            path.write_bytes(('controlled-'+key).encode())
+            path.chmod(0o600)
+            checksum=file_digest(path)
+            project[key]=dict(path=str(path),sha256=list(bytes.fromhex(checksum)))
+            config['host_assets'][str(path)]=checksum
+        profile=self.root/'capture-profile.json'
+        profile.write_text(json.dumps(dict(schema_version=1,hosts=[dict(state_copy_bytes=1_000_000,
+            memory_copy_bytes=512*1024**2,disk_copy_bytes=4*1024**3,api_timeout_ms=1000,
+            worker_timeout_ms=2000,material_project=project)])))
+        profile.chmod(0o600)
+        config['capture_profile']=str(profile)
+        config['host_assets'][str(profile)]=file_digest(profile)
         return config
+
+    def capture_hosts(self, config, count):
+        from tools.system_acceptance import digest as file_digest
+        path=Path(config['capture_profile'])
+        profile=json.loads(path.read_text())
+        base=profile['hosts'][0]
+        profile['hosts']=[copy.deepcopy(base) for _ in range(count)]
+        for index,host in enumerate(profile['hosts']):
+            host['material_project']['project_id']+=index
+        path.write_text(json.dumps(profile))
+        config['host_assets'][str(path)]=file_digest(path)
 
     def test_prepared_host_manifest_is_private_fingerprinted_and_mode_is_explicit(self):
         config = self.host_config()
@@ -593,7 +631,8 @@ class BenchmarkCITests(unittest.TestCase):
                             {key:value for key,value in config.items() if key != 'dk_checkpoint_tail_inputs'},
                             dict(config, prepared_ci_disk_budget_bytes=None),
                             dict(config, prepared_ci_disk_budget_bytes=True),
-                            dict(config, prepared_ci_disk_budget_bytes=201 * 1024**3),
+                            dict(config, prepared_ci_disk_budget_bytes=385 * 1024**3),
+                            *[dict(config, physical_inode_budget=value) for value in (None,True,0,2**32)],
                             dict(config, dataset='terminal-bench@2.1'),
                             dict(config, check_name='E2E / terminal-bench-2.0-compat'),
                             dict(config, host_assets={k:v for k,v in config['host_assets'].items()
@@ -610,6 +649,7 @@ class BenchmarkCITests(unittest.TestCase):
                 ci.validate_host_inputs(config)
         old = dict(config, source_kind='oci', proxy_binary=config['kernel'])
         old.pop('ci_fixtures')
+        self.capture_hosts(old,2)
         with patch.object(ci, 'trusted_path', side_effect=lambda path:path), patch.object(ci, 'redis_material'):
             ci.validate_host_inputs(old)
 
@@ -677,6 +717,7 @@ class BenchmarkCITests(unittest.TestCase):
         config = self.host_config()
         config.update(source_kind='dockerfile', proxy_binary='/approved/proxy')
         config.pop('ci_fixtures')
+        self.capture_hosts(config,2)
         for name in ('host-runtime.der', 'host-builder.der'):
             leaf = Path(config['tls_material']) / name
             leaf.write_bytes(b'the-same-invalid-node-identity')
@@ -705,9 +746,11 @@ class BenchmarkCITests(unittest.TestCase):
             build_timeout_sec=600, agent_timeout_sec=900, verifier_timeout_sec=900)} for name in names},
             batches=[batch])
         with patch.object(ci, 'validate_host_inputs'), patch.object(ci, 'instantiate_policy', return_value={}), \
-                patch.object(supervisor, 'verified_candidate', return_value=self.services_manifest):
+                patch.object(supervisor, 'verified_candidate', return_value=self.services_manifest), \
+                patch('tools.ci_e2e_prepare.check_candidate_arguments') as preflight:
             supervisor.prepare(batch, 0)
         args = batch['command']
+        preflight.assert_called_once_with(args, config)
         self.assertEqual(args[args.index('--ci-fixtures') + 1], config['ci_fixtures'])
         self.assertEqual(args[args.index('--source-kind') + 1], 'prepared-ci')
         self.assertEqual(args[args.index('--prepared-ci-disk-budget-bytes') + 1], str(200 * 1024**3))
@@ -725,12 +768,15 @@ class BenchmarkCITests(unittest.TestCase):
         # The optional mode must not strip the original proxy/build interface.
         old = dict(config, source_kind='oci', proxy_binary='/fixed-proxy', proxy_sha256='f'*64)
         old.pop('ci_fixtures')
+        self.capture_hosts(old,2)
         supervisor.config = old
         supervisor.state['id'] = 'c'*64
         old_batch = dict(names=names, oracle_mode='original', phase='new')
         with patch.object(ci, 'validate_host_inputs'), patch.object(ci, 'instantiate_policy', return_value={}), \
-                patch.object(supervisor, 'verified_candidate', return_value=self.services_manifest):
+                patch.object(supervisor, 'verified_candidate', return_value=self.services_manifest), \
+                patch('tools.ci_e2e_prepare.check_candidate_arguments') as preflight:
             supervisor.prepare(old_batch, 0)
+        preflight.assert_called_once_with(old_batch['command'], old)
         self.assertNotIn('--ci-fixtures', old_batch['command'])
         self.assertNotIn('--prepared-ci-disk-budget-bytes', old_batch['command'])
         self.assertIn('--proxy-binary', old_batch['command'])
@@ -1283,12 +1329,14 @@ class BenchmarkCITests(unittest.TestCase):
         with patch.object(ci, 'validate_host_inputs'), \
                 patch.object(supervisor, 'verified_candidate', return_value=self.services_manifest), \
                 patch.object(ci, 'trusted_path', side_effect=lambda path: path), \
-                patch.object(ci, 'launch') as launch:
+                patch.object(ci, 'launch') as launch, \
+                patch('tools.ci_e2e_prepare.check_candidate_arguments') as preflight:
             supervisor.prepare_dk()
         launch.assert_not_called()
         saved = json.loads((self.root / 'state.json').read_text())['dk']
         self.assertEqual(saved['phase'], 'launching')
         command = saved['command']
+        preflight.assert_called_once_with(command, supervisor.config)
         self.assertEqual(command[0], str(self.root / 'benchmarks/.venv/bin/python'))
         for flag, value in (('--cgroup-parent', supervisor.config['cgroup_parent']),
                             ('--service-cgroup-parent', supervisor.config['service_cgroup_parent']),

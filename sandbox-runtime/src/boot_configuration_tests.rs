@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 fn config(networked: bool) -> RuntimeConfig {
     RuntimeConfig {
+        workcheckpoint_legacy_mmio: false,
+        workcheckpoint_kernel: None,
+        guest_instance_id: "guest-instance".into(),
         console_policy: None,
         host_slot: None,
         jailer: "/fixed/jailer".into(),
@@ -46,7 +49,109 @@ fn wire(networked: bool) -> Value {
 }
 
 fn check(config: &RuntimeConfig, value: &Value) -> Result<(), RuntimeError> {
-    BootPlan::for_runtime(config).check_full_configuration(&serde_json::to_vec(value).unwrap())
+    BootPlan::for_runtime(config)
+        .check_full_configuration(&serde_json::to_vec(value).unwrap(), false)
+}
+
+#[test]
+fn legacy_mmio_launch_readback_and_digest_require_the_same_boot_profile() {
+    let ordinary = config(true);
+    let mut legacy = ordinary.clone();
+    legacy.workcheckpoint_legacy_mmio = true;
+    let plan = BootPlan::for_hot_fanout(&legacy);
+    assert_eq!(plan, BootPlan::for_runtime(&legacy));
+    assert_ne!(
+        plan.digest().unwrap(),
+        BootPlan::for_hot_fanout(&ordinary).digest().unwrap()
+    );
+    let mut launch_args = None;
+    plan.configure(|path, body| {
+        if path == "/boot-source" {
+            launch_args = Some(body["boot_args"].clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut report = wire(true);
+    report["vsock"] = json!({"guest_cid": 3, "uds_path": "/fanout.vsock"});
+    let old_hot = report.clone();
+    report["boot-source"]["boot_args"] = json!("console=ttyS0 reboot=k panic=1 pci=off acpi=off");
+    assert_eq!(
+        launch_args,
+        Some(report["boot-source"]["boot_args"].clone())
+    );
+    assert!(check(&legacy, &report).is_ok());
+    assert!(check(&legacy, &old_hot).is_err());
+    assert!(check(&ordinary, &report).is_err());
+    let mut memcg = legacy.clone();
+    memcg.workcheckpoint_kernel = Some(crate::WorkcheckpointKernel::MemcgStableV1);
+    let memcg_plan = BootPlan::for_hot_fanout(&memcg);
+    assert_eq!(memcg_plan, BootPlan::for_runtime(&memcg));
+    assert_ne!(memcg_plan.digest().unwrap(), plan.digest().unwrap());
+    assert!(check(&memcg, &report).is_ok());
+    assert!(check(&memcg, &old_hot).is_err());
+    let mut memcg_launch_args = None;
+    memcg_plan
+        .configure(|path, body| {
+            if path == "/boot-source" {
+                memcg_launch_args = Some(body["boot_args"].clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(memcg_launch_args, launch_args);
+    assert_eq!(
+        serde_json::from_value::<RuntimeConfig>(serde_json::to_value(&memcg).unwrap()).unwrap(),
+        memcg
+    );
+    memcg.workcheckpoint_legacy_mmio = false;
+    assert!(crate::Runtime::validate_physical_values(&memcg).is_err());
+    assert!(
+        BootPlan::for_hot_fanout(&ordinary)
+            .check_full_configuration(&serde_json::to_vec(&old_hot).unwrap(), false)
+            .is_ok()
+    );
+    let saved_ordinary = serde_json::to_value(&ordinary).unwrap();
+    assert!(saved_ordinary.get("workcheckpoint_legacy_mmio").is_none());
+    assert!(saved_ordinary.get("workcheckpoint_kernel").is_none());
+    let saved_legacy = serde_json::to_value(&legacy).unwrap();
+    assert!(saved_legacy.get("workcheckpoint_kernel").is_none());
+    assert_eq!(
+        serde_json::from_value::<RuntimeConfig>(saved_ordinary).unwrap(),
+        ordinary
+    );
+}
+
+#[test]
+fn legacy_snapshot_requires_the_protected_plan_and_exact_restored_readback() {
+    use crate::linux::snapshot_restore::require_snapshot_boot_plan;
+    let ordinary = config(true);
+    let mut protected = ordinary.clone();
+    protected.workcheckpoint_legacy_mmio = true;
+    let plan = BootPlan::for_runtime(&protected);
+    let digest = plan.digest().unwrap();
+    assert!(require_snapshot_boot_plan(&protected, Some(digest)).is_ok());
+    assert!(require_snapshot_boot_plan(&protected, None).is_err());
+    let old = BootPlan::for_hot_fanout(&ordinary).digest().unwrap();
+    assert!(require_snapshot_boot_plan(&protected, Some(old)).is_err());
+    assert!(require_snapshot_boot_plan(&ordinary, Some(digest)).is_err());
+    assert!(require_snapshot_boot_plan(&ordinary, None).is_ok());
+    let mut changed = protected.clone();
+    changed.memory_mib += 1;
+    assert!(require_snapshot_boot_plan(&changed, Some(digest)).is_err());
+
+    let mut restored = wire(true);
+    restored["boot-source"]["boot_args"] = json!("console=ttyS0 reboot=k panic=1 pci=off acpi=off");
+    restored["vsock"] = json!({"guest_cid": 3, "uds_path": "/fanout.vsock"});
+    restored["machine-config"]["track_dirty_pages"] = json!(true);
+    let observe =
+        |wire: &Value| plan.check_full_configuration(&serde_json::to_vec(wire).unwrap(), true);
+    assert!(observe(&restored).is_ok());
+    let mut wrong_port = restored.clone();
+    wrong_port["vsock"]["guest_cid"] = json!(4);
+    assert!(observe(&wrong_port).is_err());
+    restored["boot-source"]["boot_args"] = wire(true)["boot-source"]["boot_args"].clone();
+    assert!(observe(&restored).is_err());
 }
 
 #[test]
@@ -109,6 +214,24 @@ fn changed_machine_boot_drive_network_and_mmds_fields_are_refused() {
 }
 
 #[test]
+fn restored_profile_only_accepts_tracking_when_its_intent_requested_it() {
+    let config = config(true);
+    let plan = BootPlan::for_runtime(&config);
+    let mut restored = wire(true);
+    restored["machine-config"]["track_dirty_pages"] = json!(true);
+    let restored_bytes = serde_json::to_vec(&restored).unwrap();
+    assert!(plan.check_full_configuration(&restored_bytes, true).is_ok());
+    assert!(
+        plan.check_full_configuration(&restored_bytes, false)
+            .is_err()
+    );
+    assert!(
+        plan.check_full_configuration(&serde_json::to_vec(&wire(true)).unwrap(), true)
+            .is_err()
+    );
+}
+
+#[test]
 fn unsupported_extra_devices_unknown_fields_and_duplicate_keys_are_refused() {
     let config = config(true);
     for field in [
@@ -167,7 +290,7 @@ fn unsupported_extra_devices_unknown_fields_and_duplicate_keys_are_refused() {
         assert_ne!(changed, original);
         assert!(
             BootPlan::for_runtime(&config)
-                .check_full_configuration(changed.as_bytes())
+                .check_full_configuration(changed.as_bytes(), false)
                 .is_err()
         );
     }
@@ -177,10 +300,10 @@ fn unsupported_extra_devices_unknown_fields_and_duplicate_keys_are_refused() {
 fn malformed_truncated_and_missing_required_reply_fields_are_refused() {
     let plan = BootPlan::for_runtime(&config(true));
     for bytes in [b"".as_slice(), b"{", b"null", b"[]"] {
-        assert!(plan.check_full_configuration(bytes).is_err());
+        assert!(plan.check_full_configuration(bytes, false).is_err());
     }
     assert!(
-        plan.check_full_configuration(&vec![b' '; 1_048_577])
+        plan.check_full_configuration(&vec![b' '; 1_048_577], false)
             .is_err()
     );
     for field in [
@@ -198,4 +321,41 @@ fn malformed_truncated_and_missing_required_reply_fields_are_refused() {
             "accepted missing {field}"
         );
     }
+}
+
+#[test]
+fn hot_fanout_visible_get_requires_the_exact_reserved_cid_and_socket_path() {
+    let config = config(true);
+    let hot = BootPlan::for_hot_fanout(&config);
+    let check_hot =
+        |report: &Value| hot.check_full_configuration(&serde_json::to_vec(report).unwrap(), false);
+    let mut report = wire(true);
+    assert!(check_hot(&report).is_err());
+    report["vsock"] = json!({"guest_cid": 3, "uds_path": "/fanout.vsock"});
+    assert!(check_hot(&report).is_ok());
+    assert!(check(&config, &report).is_err());
+    report["machine-config"]["track_dirty_pages"] = json!(true);
+    assert!(check_hot(&report).is_err());
+    assert!(
+        hot.check_full_configuration(&serde_json::to_vec(&report).unwrap(), true)
+            .is_ok()
+    );
+    let mut without_device = report.clone();
+    without_device["vsock"] = Value::Null;
+    assert!(
+        hot.check_full_configuration(&serde_json::to_vec(&without_device).unwrap(), true)
+            .is_err()
+    );
+    report["machine-config"]["track_dirty_pages"] = json!(false);
+    for candidate in [
+        json!({"guest_cid": 4, "uds_path": "/fanout.vsock"}),
+        json!({"guest_cid": 3, "uds_path": "/not-fanout.vsock"}),
+        json!({"guest_cid": 3, "uds_path": "/fanout.vsock", "vsock_id": null}),
+    ] {
+        report["vsock"] = candidate;
+        assert!(check_hot(&report).is_err());
+    }
+    report.as_object_mut().unwrap().remove("vsock");
+    assert!(check_hot(&report).is_err());
+    assert!(check(&config, &report).is_err());
 }

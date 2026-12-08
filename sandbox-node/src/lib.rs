@@ -25,6 +25,8 @@ pub use physical_profile::PhysicalProfileLease;
 #[cfg(target_os = "linux")]
 mod disk_space;
 #[cfg(target_os = "linux")]
+mod json_file;
+#[cfg(target_os = "linux")]
 pub use disk_space::{DiskSpace, disk_space};
 
 #[cfg(any(target_os = "linux", test))]
@@ -36,10 +38,13 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
     CAPTURE_WORKER_INPUT_BYTES, CAPTURE_WORKER_OUTPUT_BYTES, CredentialFault, ExecutionReport,
-    HostInventory, HostMetadataEnvelope, HostObservation, LaunchCredentialStatus, LinuxObservation,
-    LinuxWorker, NodeConfig, ObservedSlot, PreparedCaptureWorker, ProtectedCaptureSettings,
-    RouteCapacityExceeded, run_capture_worker,
+    HostInventory, HostMetadataEnvelope, HostObservation, HotFanoutTemplate,
+    LaunchCredentialStatus, LinuxObservation, LinuxWorker, NativeBranchControl, NodeConfig,
+    ObservedSlot, PreparedCaptureWorker, ProtectedCaptureSettings, RouteCapacityExceeded,
+    run_capture_worker,
 };
 
 #[cfg(target_os = "linux")]
 pub mod full_snapshot;
+
+pub mod branch_recovery;

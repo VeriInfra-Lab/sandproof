@@ -69,20 +69,36 @@ impl CreateOptions {
         {
             return Err(AdmissionError::InvalidCreateOptions);
         }
-        if self.env_vars.iter().any(|(key, value)| {
-            key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0')
-        }) || self
-            .metadata
-            .iter()
-            .any(|(key, value)| key.is_empty() || key.contains('\0') || value.contains('\0'))
+        if !valid_create_fields(&self.env_vars, true) || !valid_create_fields(&self.metadata, false)
         {
             return Err(AdmissionError::InvalidCreateOptions);
         }
-        let encoded = serde_json::to_vec(self).map_err(|_| AdmissionError::InvalidCreateOptions)?;
+        let encoded =
+            serialize_create_options(self).map_err(|_| AdmissionError::InvalidCreateOptions)?;
         if encoded.len() > Self::MAX_ENCODED_BYTES {
             return Err(AdmissionError::InvalidCreateOptions);
         }
         Ok(encoded)
+    }
+}
+
+fn serialize_create_options(options: &CreateOptions) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(options)
+}
+
+fn valid_create_fields(fields: &BTreeMap<String, String>, environment: bool) -> bool {
+    let mut entries = fields.iter();
+    loop {
+        let Some((key, value)) = entries.next() else {
+            break true;
+        };
+        if key.is_empty()
+            || (environment && key.as_bytes().contains(&b'='))
+            || key.as_bytes().contains(&0)
+            || value.as_bytes().contains(&0)
+        {
+            break false;
+        }
     }
 }
 
@@ -246,10 +262,57 @@ pub struct HostSlotContext {
     pub binding: HostBinding,
 }
 
+/// Protected native identity registered before Save and echoed only by the
+/// original physical backing retirement. The slot includes its predecessor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSaveBacking {
+    pub slot: HostSlotContext,
+    pub source: crate::capture::SourceProcessIdentity,
+    pub backing: sandproof_protocol::lifecycle::ContentDigest,
+}
+
+#[cfg(feature = "durable")]
+impl HostSaveBacking {
+    pub(crate) fn valid(&self) -> bool {
+        self.source.pid != 0
+            && self.source.start_time_ticks != 0
+            && (1..=128).contains(&self.source.boot_id.len())
+            && self
+                .source
+                .boot_id
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+            && *self.backing.as_bytes() != [0; 32]
+    }
+}
+
 /// The adapter must establish the command-specific physical result, including
 /// exact identity and readiness. The pure reducer cannot inspect host I/O.
 pub trait HostEvidence: ResourceEvidence {
     fn validates(&self, command: &core::Command) -> bool;
+
+    /// Exact protected guest enrollment on the target of an original Resume.
+    fn installed_branches(
+        &self,
+        _command: &core::Command,
+    ) -> Option<&crate::capture::BranchInstallEvidence> {
+        None
+    }
+
+    /// Exact immutable material digest checked for this original Seal/Commit.
+    /// Ordinary observations and helper exit alone cannot supply this fact.
+    fn capture_manifest_digest(
+        &self,
+        _command: &core::Command,
+    ) -> Option<sandproof_protocol::lifecycle::ContentDigest> {
+        None
+    }
+
+    /// Checked sum of the actual immutable manifest file lengths, never the reservation limit.
+    fn capture_material_bytes(&self, _command: &core::Command) -> Option<u64> {
+        None
+    }
 
     /// Return the process identity from the matching successful original
     /// Prepare/Activate observation, never from a future capture manifest.

@@ -4,15 +4,20 @@ use crate::application::authority_error;
 use crate::application::diagnostics::{
     self, Failure as DiagnosticFailure, Stage as DiagnosticStage,
 };
-use crate::{AuthorityPort, CenterApplication, HostPort, NodeObservationPolicy, TemplateProvider};
+use crate::public_snapshot::{checkpoint_fenced, restored_fenced};
+use crate::{
+    AuthorityPort, CenterApplication, HostPort, NodeObservationPolicy, RenewalCheckpointView,
+    TemplateProvider,
+};
 use sandproof_api::PortError;
-use sandproof_center_core::{DecisionError, Sandbox, SessionPhase};
+use sandproof_center_core::{CenterState, DecisionError, Sandbox, SessionPhase};
 use sandproof_center_store::authority::AuthorityError;
 use sandproof_protocol::{
     TenantId,
+    checkpoint::{TargetId, restore::RestoreRouteIdentity},
     lifecycle::{
-        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness, LifecycleOperation,
-        SessionId,
+        AcceptedLifecycleIntent, CreateObservation, CurrentCreateReadiness,
+        LifecycleAccessIdentity, LifecycleOperation, SessionId,
     },
 };
 use std::sync::{
@@ -25,16 +30,60 @@ pub(crate) enum CurrentObservationError {
     Shared(PortError),
     Host(PortError),
     Superseded,
+    Pending,
     Deadline,
 }
+impl From<PortError> for CurrentObservationError {
+    fn from(error: PortError) -> Self {
+        Self::Shared(error)
+    }
+}
 impl CurrentObservationError {
-    fn into_port(self) -> PortError {
+    pub(crate) fn into_port(self) -> PortError {
         match self {
             Self::Shared(error) | Self::Host(error) => error,
-            Self::Superseded => PortError::Busy,
+            Self::Superseded => {
+                diagnostics::emit(
+                    DiagnosticStage::CreateObservationSuperseded,
+                    DiagnosticFailure::Port(PortError::Busy),
+                );
+                PortError::Busy
+            }
+            Self::Pending => PortError::Busy,
             Self::Deadline => PortError::OutcomeUnknown,
         }
     }
+}
+
+fn renewal_checkpoint_route(
+    view: &RenewalCheckpointView,
+    current: &AcceptedLifecycleIntent,
+) -> Result<Option<RestoreRouteIdentity>, CurrentObservationError> {
+    let LifecycleOperation::Renew { incarnation, .. } = current.request.operation else {
+        return Ok(None);
+    };
+    let binding = &current.request.binding;
+    let identity = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: current.center.clone(),
+        node: binding.node.clone(),
+        session: binding.session.clone(),
+        operation: binding.key.clone(),
+        accepted_version: current.accepted_version,
+        incarnation,
+    };
+    let mut candidates = view.routes.iter().filter(|route| {
+        matches!(route.execution.target, TargetId::Original { .. })
+            && route.matches_parent(&identity)
+            && !restored_fenced(&view.fences, route)
+    });
+    let route = candidates.next().cloned();
+    if candidates.next().is_some()
+        || (route.is_none() && checkpoint_fenced(&view.fences, &identity, None))
+    {
+        return Err(CurrentObservationError::Pending);
+    }
+    Ok(route)
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
@@ -51,14 +100,6 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         Ok(self)
     }
 
-    pub(crate) fn current_create_observation(
-        &self,
-        intent: &AcceptedLifecycleIntent,
-    ) -> Result<CreateObservation, PortError> {
-        self.current_create_observation_attempt(intent)
-            .map_err(CurrentObservationError::into_port)
-    }
-
     pub(crate) fn current_create_observation_attempt(
         &self,
         intent: &AcceptedLifecycleIntent,
@@ -69,7 +110,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         self.current_create_observation_before(intent, deadline)
     }
 
-    fn current_create_observation_before(
+    pub(crate) fn current_create_observation_before(
         &self,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
@@ -80,33 +121,27 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         // A Renew changes the current key/version, not the execution's Create
         // source. Query that original source and retain the real current value
         // in the response; never relabel Renew as another Create.
-        let state = self.snapshot().map_err(CurrentObservationError::Shared)?;
-        let session = state
-            .lifecycle_session(
-                &intent.request.binding.key.owner,
-                &intent.request.binding.session,
-            )
-            .ok_or(CurrentObservationError::Superseded)?;
-        if session
-            .operations()
-            .last()
-            .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?
-            .intent()
-            != intent
-        {
-            return Err(CurrentObservationError::Superseded);
-        }
-        let original = session
-            .operations()
-            .first()
-            .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?
-            .intent();
+        let (state, checkpoint) =
+            if matches!(intent.request.operation, LifecycleOperation::Renew { .. }) {
+                self.renewal_observation_snapshot()?
+            } else {
+                (self.snapshot()?, None)
+            };
+        let original = original_create(&state, intent)?;
+        let checkpoint_route = checkpoint
+            .as_ref()
+            .map(|view| renewal_checkpoint_route(view, intent))
+            .transpose()?
+            .flatten();
         let before = self.now().map_err(CurrentObservationError::Shared)?;
         let budget = time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
-        let view = self
-            .hosts
-            .observe_lifecycle_create(original, budget)
-            .map_err(CurrentObservationError::Host)?;
+        let view = match &checkpoint_route {
+            Some(selected) => self
+                .hosts
+                .observe_checkpoint_create(original, selected, budget),
+            None => self.hosts.observe_lifecycle_create(original, budget),
+        }
+        .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
         if after < before {
             return Err(CurrentObservationError::Shared(PortError::OutcomeUnknown));
@@ -119,16 +154,55 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Ok(view);
         }
         let CurrentCreateReadiness::Observed { facts } = &view.readiness else {
-            return Err(CurrentObservationError::Host(PortError::Busy));
+            let rejection = match &view.readiness {
+                CurrentCreateReadiness::NotCurrent => DiagnosticStage::CreateObservationNotCurrent,
+                CurrentCreateReadiness::NotRunning => DiagnosticStage::CreateObservationNotRunning,
+                CurrentCreateReadiness::Expired => DiagnosticStage::CreateObservationExpired,
+                _ => DiagnosticStage::CreateObservationPending,
+            };
+            diagnostics::emit(rejection, DiagnosticFailure::Port(PortError::Busy));
+            return Err(
+                if matches!(view.readiness, CurrentCreateReadiness::Pending) {
+                    CurrentObservationError::Pending
+                } else {
+                    CurrentObservationError::Host(PortError::Busy)
+                },
+            );
         };
+        // A checkpoint-enabled original can gain a fence or a selected
+        // route during the detached probe. Check its actual current identity even
+        // when the probe started on the ordinary listener.
+        if checkpoint.is_some() {
+            let (state, current) = self.renewal_observation_snapshot()?;
+            original_create(&state, intent)?;
+            let current = current.ok_or(CurrentObservationError::Superseded)?;
+            if renewal_checkpoint_route(&current, intent)? != checkpoint_route {
+                return Err(CurrentObservationError::Superseded);
+            }
+            time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
+        }
         if policy
             .healthy_until(before, after, facts.observed_at_ms)
             .is_none()
             || after >= facts.end_at_ms
         {
+            diagnostics::emit(
+                DiagnosticStage::CreateObservationTimeRejected,
+                DiagnosticFailure::Port(PortError::Busy),
+            );
             return Err(CurrentObservationError::Host(PortError::Busy));
         }
         Ok(view)
+    }
+
+    fn renewal_observation_snapshot(
+        &self,
+    ) -> Result<(CenterState, Option<RenewalCheckpointView>), CurrentObservationError> {
+        self.authority
+            .lock()
+            .map_err(|_| CurrentObservationError::Shared(PortError::Busy))?
+            .renewal_observation_snapshot()
+            .map_err(|error| CurrentObservationError::Shared(authority_error(error)))
     }
 
     /// One original reply budget, current intent and current observation.
@@ -392,6 +466,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         if current != *intent {
             return Ok(false);
         }
+        if let Some(completed) = self.reconcile_frozen_lifecycle(intent, deadline)? {
+            return Ok(completed);
+        }
         let budget = time_left(deadline)?;
         let Ok(received) = self.hosts.record_lifecycle(intent, budget) else {
             return Ok(false);
@@ -399,8 +476,14 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         if !received.matches(intent) || !received.current {
             return Ok(false);
         }
+        if matches!(intent.request.operation, LifecycleOperation::Unload { .. }) {
+            return self.reconcile_unload(intent, deadline);
+        }
         if matches!(intent.request.operation, LifecycleOperation::Destroy {}) {
             return self.reconcile_terminal(intent, deadline);
+        }
+        if self.is_resumed_execution(intent)? {
+            return self.reconcile_resume(intent, deadline);
         }
         // All current intents use the same durable receiver. Recording Unload
         // or Destroy cannot publish physical completion or retire the outbox;
@@ -416,6 +499,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             Err(CurrentObservationError::Shared(error)) => return Err(error),
             Err(
                 CurrentObservationError::Host(_)
+                | CurrentObservationError::Pending
                 | CurrentObservationError::Superseded
                 | CurrentObservationError::Deadline,
             ) => return Ok(false),
@@ -454,6 +538,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 Ok(_)
                 | Err(
                     CurrentObservationError::Host(_)
+                    | CurrentObservationError::Pending
                     | CurrentObservationError::Superseded
                     | CurrentObservationError::Deadline,
                 ) => Ok(true),
@@ -498,7 +583,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         Ok(())
     }
 
-    fn confirm_pending_sdk_renewal_before(
+    pub(crate) fn confirm_pending_sdk_renewal_before(
         &self,
         owner: &TenantId,
         session: &SessionId,
@@ -545,6 +630,43 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         }
         time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
         Ok(true)
+    }
+
+    fn reconcile_unload(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        deadline: Instant,
+    ) -> Result<bool, PortError> {
+        let Ok(observation) = self
+            .hosts
+            .observe_lifecycle_unload(intent, time_left(deadline)?)
+        else {
+            return Ok(false);
+        };
+        if !observation.matches_request(intent)
+            || (observation.outcome.unloaded().is_none()
+                && observation.outcome.continued().is_none())
+        {
+            return Ok(false);
+        }
+        time_left(deadline)?;
+        let saved = self
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .accept_lifecycle_unload_observation(&observation, self.now()?);
+        match saved {
+            Ok(()) => {
+                if observation.outcome.continued().is_some() {
+                    self.reconcile_continued_loss(intent, deadline)?;
+                }
+                Ok(true)
+            }
+            Err(AuthorityError::Decision(
+                DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
+            )) => Ok(false),
+            Err(error) => Err(authority_error(error)),
+        }
     }
 
     fn reconcile_terminal(
@@ -601,6 +723,28 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     }
 }
 
+fn original_create<'a>(
+    state: &'a CenterState,
+    intent: &AcceptedLifecycleIntent,
+) -> Result<&'a AcceptedLifecycleIntent, CurrentObservationError> {
+    let binding = &intent.request.binding;
+    let session = state
+        .lifecycle_session(&binding.key.owner, &binding.session)
+        .ok_or(CurrentObservationError::Superseded)?;
+    let current = session
+        .operations()
+        .last()
+        .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))?;
+    if current.intent() != intent {
+        return Err(CurrentObservationError::Superseded);
+    }
+    session
+        .operations()
+        .first()
+        .map(sandproof_center_core::LifecycleOperationRecord::intent)
+        .ok_or(CurrentObservationError::Shared(PortError::OutcomeUnknown))
+}
+
 /// Read the cause only from its same immutable original operation. A later
 /// Destroy is cleanup responsibility, never a replacement creation or refund.
 fn refused_create_destroy(
@@ -629,7 +773,7 @@ fn refused_create_destroy(
     Ok(Some(current.clone()))
 }
 
-fn time_left(deadline: Instant) -> Result<std::time::Duration, PortError> {
+pub(crate) fn time_left(deadline: Instant) -> Result<std::time::Duration, PortError> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())

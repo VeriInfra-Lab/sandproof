@@ -6,7 +6,9 @@
 
 pub mod admission;
 mod authentication;
+pub mod branching;
 mod build_vm_api;
+pub mod checkpoint;
 pub mod lifecycle;
 mod list;
 pub use authentication::{
@@ -71,7 +73,7 @@ fn port_error_status(error: PortError) -> StatusCode {
         PortError::NotFound => StatusCode::NOT_FOUND,
         PortError::Conflict => StatusCode::CONFLICT,
         PortError::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
-        PortError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        PortError::Busy | PortError::DataGateBusy => StatusCode::SERVICE_UNAVAILABLE,
         PortError::OutcomeUnknown | PortError::Failed => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

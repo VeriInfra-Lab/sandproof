@@ -227,6 +227,7 @@ struct MemoryAuthority {
     unknown_create: Arc<AtomicBool>,
     projection_steps: std::collections::VecDeque<ProjectionStep>,
     projection_reads: u64,
+    renewal_views: std::collections::VecDeque<RenewalCheckpointView>,
     fence_after_stale: bool,
     retirement_step: Option<retired_destroy::RetirementStep>,
 }
@@ -324,6 +325,11 @@ impl AuthorityPort for MemoryAuthority {
         }
         Ok(self.state.clone())
     }
+    fn renewal_observation_snapshot(
+        &mut self,
+    ) -> Result<(CenterState, Option<crate::RenewalCheckpointView>), AuthorityError> {
+        Ok((self.snapshot()?, self.renewal_views.pop_front()))
+    }
     fn public_snapshot(&mut self) -> Result<PublicSnapshot, AuthorityError> {
         self.projection_reads += 1;
         match self.projection_steps.pop_front() {
@@ -338,6 +344,9 @@ impl AuthorityPort for MemoryAuthority {
             None => {}
         }
         Ok(PublicSnapshot {
+            branch_routes: Vec::new(),
+            checkpoint_fences: Vec::new(),
+            restored_routes: Vec::new(),
             state: self.snapshot()?,
             hidden_sandboxes: self.hidden_sandboxes.clone(),
             templates: self.query_templates.clone(),
@@ -426,7 +435,12 @@ impl AuthorityPort for MemoryAuthority {
             .state
             .lifecycle_session(owner, session)
             .ok_or(sandproof_center_core::DecisionError::NotFound)?;
-        if record.operations().first().map(|op| op.intent()) != Some(original) {
+        if record
+            .operations()
+            .first()
+            .map(sandproof_center_core::LifecycleOperationRecord::intent)
+            != Some(original)
+        {
             return Err(sandproof_center_core::DecisionError::Stale.into());
         }
         let current = record.operations().last().unwrap().intent();
@@ -914,6 +928,7 @@ fn fixture() -> Fixture {
                 unknown_create: Arc::clone(&unknown_create),
                 projection_steps: std::collections::VecDeque::new(),
                 projection_reads: 0,
+                renewal_views: std::collections::VecDeque::new(),
                 fence_after_stale: false,
                 retirement_step: None,
             },

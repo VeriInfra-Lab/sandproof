@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,16 +47,17 @@ class Preparation(unittest.TestCase):
             binary.write_bytes(b'approved same-candidate example: ' + binary.name.encode())
             binary.chmod(0o700)
 
-    def prepare(self, *, git=None, build=None, versions=None):
+    def prepare(self, *, git=None, build=None, versions=None, restore_freeze_evidence=False):
         with patch.object(preparation, 'git', side_effect=git or ['a' * 40, '', 'a' * 40, '']), \
                 patch.object(preparation.subprocess, 'run', side_effect=build or self.build), \
                 patch.object(preparation, 'contract_versions', return_value=versions or VERSIONS), \
                 patch.object(artifacts, 'trusted_path', side_effect=lambda path: path):
-            return preparation.prepare(self.config)
+            return preparation.prepare(self.config, restore_freeze_evidence=restore_freeze_evidence)
 
     def test_exact_two_services_and_helpers_build_offline_without_inherited_credentials(self):
         with patch.dict(os.environ, {'APP_PRIVATE_KEY': 'must-not-enter-candidate',
-                                     'HTTPS_PROXY': 'http://unreviewed-proxy.invalid'}):
+                                     'HTTPS_PROXY': 'http://unreviewed-proxy.invalid',
+                                     'SANDPROOF_RESTORE_FREEZE_EVIDENCE': '1'}):
             manifest = self.prepare()
         self.assertEqual(set(manifest['artifacts']), {'center', 'host'})
         self.assertEqual(manifest['candidate'], 'a' * 40)
@@ -76,7 +78,29 @@ class Preparation(unittest.TestCase):
             self.assertEqual(kwargs['env']['CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS'], 'true')
             self.assertNotIn('APP_PRIVATE_KEY', kwargs['env'])
             self.assertNotIn('HTTPS_PROXY', kwargs['env'])
+            self.assertNotIn('SANDPROOF_RESTORE_FREEZE_EVIDENCE', kwargs['env'])
         self.assertEqual(Path(self.config['candidate_manifest']).stat().st_mode & 0o777, 0o600)
+
+    def test_diagnostic_host_requires_strict_build_and_actual_binary_readback(self):
+        with patch.object(preparation, 'bounded_json_command',
+                          return_value={'enabled': False}):
+            with self.assertRaisesRegex(ValueError, 'did not attest'):
+                self.prepare(restore_freeze_evidence=True)
+        self.assertFalse(Path(self.config['candidate_manifest']).exists())
+        self.calls.clear()
+        with patch.object(preparation, 'bounded_json_command',
+                          return_value={'enabled': True}) as read:
+            manifest = self.prepare(restore_freeze_evidence=True)
+        selected = [args for args, kwargs in self.calls
+                    if kwargs['env'].get('SANDPROOF_RESTORE_FREEZE_EVIDENCE') == '1']
+        self.assertEqual([args[1] for args in selected], ['clippy', 'build'])
+        for args in selected:
+            self.assertEqual(args[args.index('--bin') + 1], 'sandproof-host')
+        self.assertEqual(selected[0][-3:], ['--', '-D', 'warnings'])
+        cmd, env = read.call_args.args
+        self.assertEqual(cmd, [self.config['host'], 'restore-freeze-evidence'])
+        self.assertNotIn('SANDPROOF_RESTORE_FREEZE_EVIDENCE', env)
+        self.assertEqual(manifest['artifacts']['host']['path'], self.config['host'])
 
     def test_missing_or_exposed_cache_fails_before_any_install_or_build(self):
         for name in ('cargo_home', 'uv_cache', 'rustup_home'):
@@ -170,6 +194,43 @@ class Preparation(unittest.TestCase):
         with patch.object(preparation.time, 'monotonic', side_effect=[0, 6]), \
                 self.assertRaisesRegex(TimeoutError, 'metadata deadline'):
             run('exec /bin/sleep 30\n')
+
+    def test_argument_preflight_uses_exact_candidate_parser_without_host_credentials(self):
+        for entry in ('center_host_faults.py', 'harbor_generic_chain.py'):
+            command = [str(self.root / 'checkout/benchmarks/.venv/bin/python'),
+                       str(self.root / 'checkout/tests/system' / entry), '--run-identity', 'b' * 64]
+            with patch.object(preparation, 'bounded_json_command',
+                              return_value=dict(entry=entry, arguments_valid=True)) as read, \
+                    patch.dict(os.environ, APP_PRIVATE_KEY='must-not-enter-candidate'):
+                preparation.check_candidate_arguments(command, self.config)
+            args, kwargs = read.call_args
+            self.assertEqual(args[0], command + ['--check-arguments'])
+            self.assertEqual(args[1]['PYTHONPATH'], str(self.root / 'checkout'))
+            self.assertNotIn('APP_PRIVATE_KEY', args[1])
+            self.assertEqual((kwargs['timeout'], kwargs['max_bytes']), (15, 1024))
+
+    def test_argument_preflight_rejects_foreign_entry_unknown_response_or_parser_failure(self):
+        command = [str(self.root / 'checkout/benchmarks/.venv/bin/python'),
+                   str(self.root / 'checkout/tests/system/center_host_faults.py')]
+        for changed in ([sys.executable, *command[1:]],
+                        [command[0], '/foreign/center_host_faults.py'],
+                        [*command, '--check-arguments']):
+            with self.subTest(command=changed), \
+                    patch.object(preparation, 'bounded_json_command') as read, \
+                    self.assertRaisesRegex(ValueError, 'original candidate'):
+                preparation.check_candidate_arguments(changed, self.config)
+            read.assert_not_called()
+        for result in ({}, dict(entry='harbor_generic_chain.py', arguments_valid=True),
+                       dict(entry='center_host_faults.py', arguments_valid=False),
+                       dict(entry='center_host_faults.py', arguments_valid=1),
+                       dict(entry='center_host_faults.py', arguments_valid=True, passed=True)):
+            with self.subTest(result=result), patch.object(preparation, 'bounded_json_command',
+                                                          return_value=result), \
+                    self.assertRaisesRegex(ValueError, 'response differs'):
+                preparation.check_candidate_arguments(command, self.config)
+        with patch.object(preparation, 'bounded_json_command', side_effect=ValueError('parser failed')), \
+                self.assertRaisesRegex(ValueError, 'parser failed'):
+            preparation.check_candidate_arguments(command, self.config)
 
 
 if __name__ == '__main__':

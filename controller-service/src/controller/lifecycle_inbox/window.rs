@@ -96,6 +96,9 @@ impl ControllerJournal {
         let state = self.lifecycle_work_state(&request.terminal.request, context);
         if let Ok(state) = state.as_ref()
             && let Some(local) = state.local
+            // Retired details have no create_options to probe. The original
+            // bound native-retirement receipt is checked again below.
+            && self.world()?.sandbox_record(local.sandbox).is_some()
             && self.host_slot_release_pinned(local.sandbox)?
         {
             return Err(JournalError::UnresolvedAction);
@@ -139,11 +142,36 @@ impl ControllerJournal {
             return Err(JournalError::UnresolvedAction);
         }
         if let Some(local) = inbox.sessions[s].local {
-            sandbox_controller_core::maintenance::retirement::validate_terminal_cleanup(
-                &world,
-                local.sandbox,
-            )
-            .map_err(|_| JournalError::UnresolvedAction)?;
+            let native_retired = super::native_retirement::cleaned(&inbox.sessions[s], &world)?;
+            if !native_retired {
+                sandbox_controller_core::maintenance::retirement::validate_terminal_cleanup(
+                    &world,
+                    local.sandbox,
+                )
+                .map_err(|_| JournalError::UnresolvedAction)?;
+                #[cfg(unix)]
+                if let Some(incarnation) = inbox.sessions[s].incarnation
+                    && let Some(release) = super::super::checkpoint::release_witnesses(&tx, &world)?
+                        .into_iter()
+                        .find(|witness| witness.context.binding.sandbox == local.sandbox)
+                    && super::super::checkpoint_material::fenced_exit::needs_native_retirement(
+                        &tx,
+                        &terminal.request,
+                        local,
+                        incarnation,
+                        release,
+                    )?
+                {
+                    return Err(JournalError::UnresolvedAction);
+                }
+            }
+            #[cfg(unix)]
+            if native_retired {
+                super::super::checkpoint_material::fenced_exit::preserve_terminal(
+                    &tx, local, terminal,
+                )?;
+            }
+            super::super::branching::retire_closed_parent(&tx, local, &terminal.request)?;
         }
         let lane = inbox
             .lanes
@@ -193,3 +221,179 @@ impl ControllerJournal {
 #[cfg(test)]
 #[path = "window_tests.rs"]
 mod tests;
+
+impl ControllerJournal {
+    /// Project the original authenticated terminal observation and absence of
+    /// Restore preparation in one `SQLite` snapshot under the management lock.
+    pub(crate) fn restore_ended_before_prepare(
+        &self,
+        root: &std::path::Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<Option<TerminalLifecycleObservation>, JournalError> {
+        if !dispatch.valid()
+            || dispatch.carrier.validate(context).is_err()
+            || !self.checkpoint_material_node_is_current(&dispatch.carrier.node)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let world = self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        codec::validate(&tx, &world)?;
+        let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+        inbox.verify_context(context)?;
+        let carrier = &dispatch.carrier;
+        let terminal = if let Some(session) = inbox.sessions.iter().find(|session| {
+            session.id == carrier.session && session.owner == carrier.operation.owner
+        }) {
+            if session.incarnation != Some(carrier.incarnation) {
+                return Err(JournalError::Conflict);
+            }
+            session.confirmed_terminal.as_ref()
+        } else {
+            inbox
+                .lanes
+                .iter()
+                .filter_map(|lane| lane.last_retired.as_ref())
+                .find(|terminal| dispatch.matches_terminal(terminal))
+        };
+        let result = match terminal {
+            Some(terminal)
+                if dispatch.matches_terminal(terminal)
+                    && access::destroy_cleaned(
+                        &tx,
+                        &world,
+                        &inbox,
+                        &terminal.request,
+                        context,
+                    )?
+                    && super::super::checkpoint_material::no_checkpoint_restore_work(
+                        &tx,
+                        root,
+                        &dispatch.operation,
+                    )? =>
+            {
+                Some(terminal.clone())
+            }
+            _ => None,
+        };
+        self.committed_world.check_identity(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+#[cfg(unix)]
+use super::super::checkpoint_material::fenced_exit::{self, PrepareAtExit};
+#[cfg(unix)]
+use sandproof_protocol::lifecycle::ContentDigest;
+
+#[cfg(unix)]
+impl ControllerJournal {
+    /// Close only an already fenced original Restore reader after confirmed
+    /// native carrier retirement. The trusted adapter reconstructs the
+    /// original private plan from the immutable, retired binding.
+    ///
+    /// # Errors
+    /// Changed identity, preparation rights or an uncertain commit cannot
+    /// establish a different release.
+    pub fn finish_fenced_restore_after_terminal(
+        &mut self,
+        root: &std::path::Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        terminal: &TerminalLifecycleObservation,
+        context: &AuthenticatedCenterContext,
+        project: impl FnOnce(
+            &crate::FencedRestorePlanInput,
+        ) -> Result<crate::application::CheckpointPreparation, JournalError>,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<Option<crate::FencedRestoreTerminalReceipt>, JournalError> {
+        self.finish_original_restore_terminal(
+            root,
+            dispatch,
+            (terminal, PrepareAtExit::Unprepared),
+            context,
+            project,
+            crashes,
+        )
+        .map(|result| result.map(|receipt| receipt.settlement))
+    }
+
+    /// Settle an issued original Restore after physical retirement. A caller
+    /// that received Prepared binds its exact digest. Without a known digest,
+    /// the result distinguishes a durable Prepared from a lost guest reply.
+    ///
+    /// # Errors
+    /// An identity mismatch, changed evidence or an uncertain commit prevents
+    /// settlement and leaves the original operation responsible.
+    pub fn finish_dispatched_restore_after_terminal(
+        &mut self,
+        root: &std::path::Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        observation: (&TerminalLifecycleObservation, Option<ContentDigest>),
+        context: &AuthenticatedCenterContext,
+        project: impl FnOnce(
+            &crate::FencedRestorePlanInput,
+        ) -> Result<crate::application::CheckpointPreparation, JournalError>,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<Option<crate::DispatchedRestoreTerminalReceipt>, JournalError> {
+        let (terminal, expected) = observation;
+        self.finish_original_restore_terminal(
+            root,
+            dispatch,
+            (terminal, PrepareAtExit::Dispatched { expected }),
+            context,
+            project,
+            crashes,
+        )
+    }
+
+    fn finish_original_restore_terminal(
+        &mut self,
+        root: &std::path::Path,
+        dispatch: &sandproof_protocol::checkpoint::restore::RestoreDispatch,
+        observation: (&TerminalLifecycleObservation, PrepareAtExit),
+        context: &AuthenticatedCenterContext,
+        project: impl FnOnce(
+            &crate::FencedRestorePlanInput,
+        ) -> Result<crate::application::CheckpointPreparation, JournalError>,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<Option<crate::DispatchedRestoreTerminalReceipt>, JournalError> {
+        let (terminal, prepared) = observation;
+        checked_result(terminal)?;
+        if !dispatch.valid()
+            || !dispatch.matches_terminal(terminal)
+            || dispatch.carrier.validate(context).is_err()
+            || !self.checkpoint_material_node_is_current(&dispatch.carrier.node)
+        {
+            return Err(JournalError::Conflict);
+        }
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        let result = fenced_exit::finish(&tx, root, dispatch, terminal, prepared, project, || {
+            let world = tx.world();
+            codec::validate(&tx, &world)?;
+            let inbox = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
+            authenticated(&inbox, &terminal.request, context)?;
+            if inbox
+                .lanes
+                .iter()
+                .any(|lane| lane.last_retired.as_ref() == Some(terminal))
+            {
+                return Ok(true);
+            }
+            let Some((index, _)) = inbox.find(&terminal.request)? else {
+                return Ok(false);
+            };
+            let session = &inbox.sessions[index];
+            Ok(session.confirmed_terminal.as_ref() == Some(terminal)
+                && super::native_retirement::cleaned(session, &world)?)
+        })?;
+        if result.is_some() {
+            crashes.hit(CrashPoint::BeforeCommit)?;
+            tx.commit()?;
+            crashes.hit(CrashPoint::AfterCommit)?;
+        }
+        Ok(result)
+    }
+}

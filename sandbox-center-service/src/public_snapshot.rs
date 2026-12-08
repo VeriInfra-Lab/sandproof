@@ -5,17 +5,43 @@ use crate::PublicTemplate;
 use crate::application::find;
 use sandproof_api::PortError;
 use sandproof_center_core::{CenterState, Sandbox};
-use sandproof_protocol::{ResourceId, SandboxId, TenantId};
+use sandproof_protocol::{
+    ResourceId, SandboxId, TenantId,
+    checkpoint::{TargetExecution, TargetId, restore::RestoreRouteIdentity},
+    lifecycle::LifecycleAccessIdentity,
+};
+
+/// The Restore facts used to select and recheck a lifecycle Renew probe.
+#[derive(Clone, Debug)]
+pub struct RenewalCheckpointView {
+    pub(crate) fences: Vec<(TenantId, TargetExecution)>,
+    pub(crate) routes: Vec<RestoreRouteIdentity>,
+}
 
 #[derive(Clone, Debug)]
 pub struct PublicSnapshot {
     pub state: CenterState,
+    pub checkpoint_fences: Vec<(TenantId, TargetExecution)>,
+    pub restored_routes: Vec<RestoreRouteIdentity>,
     pub hidden_sandboxes: Vec<SandboxId>,
+    pub branch_routes:
+        Vec<sandproof_controller_service::application::branching::BranchAccessSelector>,
     /// Immutable bindings projected from the SAME confirmed envelope, not
     /// resolved again through a provider or a mutable alias during a query.
     pub templates: Vec<PublicTemplate>,
 }
 impl PublicSnapshot {
+    pub(crate) fn restored_fenced(&self, route: &RestoreRouteIdentity) -> bool {
+        restored_fenced(&self.checkpoint_fences, route)
+    }
+
+    pub(crate) fn checkpoint_fenced(
+        &self,
+        identity: &LifecycleAccessIdentity,
+        branch: Option<&SandboxId>,
+    ) -> bool {
+        checkpoint_fenced(&self.checkpoint_fences, identity, branch)
+    }
     /// # Errors
     /// Missing or changed original bindings never fall back to current aliases.
     pub fn bound_template(
@@ -47,4 +73,33 @@ impl PublicSnapshot {
             Err(PortError::NotFound)
         }
     }
+}
+
+pub(crate) fn restored_fenced(
+    fences: &[(TenantId, TargetExecution)],
+    route: &RestoreRouteIdentity,
+) -> bool {
+    fences.iter().any(|(owner, source)| {
+        *owner == route.operation.owner
+            && source.session == route.execution.session
+            && source.incarnation == route.execution.incarnation
+            && source.target == route.execution.target
+            && source.generation >= route.execution.generation
+    })
+}
+pub(crate) fn checkpoint_fenced(
+    fences: &[(TenantId, TargetExecution)],
+    identity: &LifecycleAccessIdentity,
+    branch: Option<&SandboxId>,
+) -> bool {
+    fences.iter().any(|(owner, execution)| {
+        *owner == identity.operation.owner
+            && execution.incarnation == identity.incarnation
+            && execution.session == identity.session
+            && match (&execution.target, branch) {
+                (TargetId::Original { session }, None) => *session == identity.session,
+                (TargetId::Branch { branch: target }, Some(branch)) => target == branch,
+                _ => false,
+            }
+    })
 }

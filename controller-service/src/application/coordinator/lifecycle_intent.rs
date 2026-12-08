@@ -8,8 +8,158 @@ use crate::{
     templates::ComputeLimits,
 };
 use sandproof_protocol::lifecycle::{
-    AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation,
+    AcceptedLifecycleIntent, AuthenticatedCenterContext, CurrentResumeReadiness,
+    LifecycleAccessIdentity, LifecycleOperation,
 };
+use std::{
+    io::Write,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const RESUME_PENDING_LIMIT: usize = 64;
+static RESUME_PENDING_EMITTED: AtomicUsize = AtomicUsize::new(0);
+
+fn record_resume_pending(
+    view: &crate::LifecycleCreateObservation,
+    count: &AtomicUsize,
+    output: &mut impl Write,
+) {
+    let crate::CreateReadiness::Pending(reason) = &view.readiness else {
+        return;
+    };
+    let (Some(local), Some(native)) = (view.local, view.native.as_ref()) else {
+        return;
+    };
+    if !matches!(
+        view.request.request.operation,
+        LifecycleOperation::Resume { .. }
+    ) || !native.has_completed_original_execution(local)
+    {
+        return;
+    }
+    let Ok(previous) = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        (value < RESUME_PENDING_LIMIT).then(|| value + 1)
+    }) else {
+        return;
+    };
+    // The closed reason has no request body, path, credential or foreign text.
+    let _ = writeln!(
+        output,
+        "controller_resume_pending reason={reason:?} sandbox={} operation={} generation={} remaining={}",
+        local.sandbox.0,
+        local.operation.0,
+        native.generation,
+        RESUME_PENDING_LIMIT - previous - 1,
+    );
+}
+
+fn resume_readiness(
+    readiness: crate::CreateReadiness,
+) -> Result<CurrentResumeReadiness, JournalError> {
+    Ok(match readiness {
+        crate::CreateReadiness::NotCurrent => CurrentResumeReadiness::NotCurrent,
+        crate::CreateReadiness::NotRunning => CurrentResumeReadiness::NotRunning,
+        crate::CreateReadiness::Expired => CurrentResumeReadiness::Expired,
+        crate::CreateReadiness::Pending(_) => CurrentResumeReadiness::Pending,
+        crate::CreateReadiness::Refused { .. } => return Err(JournalError::CorruptStore),
+        crate::CreateReadiness::Observed(facts) => CurrentResumeReadiness::Observed {
+            facts: sandproof_protocol::lifecycle::CurrentReadyFacts {
+                started_at_ms: facts.started_at_ms,
+                end_at_ms: facts.end_at_ms,
+                max_end_at_ms: facts.max_end_at_ms,
+                startup_deadline_ms: facts.startup_deadline_ms,
+                observed_at_ms: facts.observed_at_ms,
+            },
+        },
+    })
+}
+
+use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
+
+enum ObservationCredential {
+    Original,
+    Selected(crate::controller::RestoreSdkAssignment),
+}
+
+impl ObservationCredential {
+    fn agrees(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Original, Self::Original) => true,
+            (Self::Selected(before), Self::Selected(after)) => {
+                before.port() == after.port()
+                    && super::same_secret(
+                        before.credential().as_bytes(),
+                        after.credential().as_bytes(),
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
+fn observe_checkpoint_listener<H: ControllerHost>(
+    inner: &Inner<H>,
+    context: &AuthenticatedCenterContext,
+    view: &crate::LifecycleCreateObservation,
+    selected: Option<&RestoreRouteIdentity>,
+    now: i64,
+) -> Result<ObservationCredential, JournalError> {
+    let local = view.local.ok_or(JournalError::CorruptStore)?;
+    let native = view.native.as_ref().ok_or(JournalError::CorruptStore)?;
+    let original_create = matches!(
+        view.request.request.operation,
+        LifecycleOperation::Create { .. }
+    );
+    let fenced = original_create
+        && inner
+            .journal
+            .checkpoint_restore_ingress_closed(local.sandbox, native.generation)?;
+    let Some(selected) = selected else {
+        if fenced {
+            return Err(JournalError::Conflict);
+        }
+        super::data_credentials::verify_target(inner, local.sandbox, native.generation)
+            .map_err(|_| JournalError::UnresolvedAction)?;
+        return Ok(ObservationCredential::Original);
+    };
+    if !fenced {
+        return Err(JournalError::Conflict);
+    }
+    let current = &view.current_request;
+    let incarnation = match current.request.operation {
+        LifecycleOperation::Create {
+            target_incarnation, ..
+        } => target_incarnation,
+        LifecycleOperation::Renew { incarnation, .. } => incarnation,
+        _ => return Err(JournalError::Conflict),
+    };
+    let request = &current.request.binding;
+    let identity = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: current.center.clone(),
+        node: request.node.clone(),
+        operation: request.key.clone(),
+        session: request.session.clone(),
+        accepted_version: current.accepted_version,
+        incarnation,
+    };
+    let carrier = inner
+        .journal
+        .current_branch_parent(&identity, context, now)?;
+    if carrier.sandbox() != local.sandbox
+        || carrier.generation() != native.generation
+        || Some(carrier.vm()) != native.current_vm
+    {
+        return Err(JournalError::Conflict);
+    }
+    let process = inner
+        .journal
+        .source_for_capture::<H::Evidence>(local.sandbox)?;
+    inner
+        .journal
+        .checkpoint_original_lifecycle_listener(&identity, selected, &carrier, &process)
+        .map(ObservationCredential::Selected)
+}
 
 enum PreparedCurrentAdmission {
     Ready(Box<crate::InternalAdmission>),
@@ -18,6 +168,32 @@ enum PreparedCurrentAdmission {
         available_disk_bytes: u64,
         required_disk_bytes: u64,
     },
+}
+
+enum DataRevocation {
+    None,
+    Sandbox(sandbox_controller_core::SandboxId),
+    All,
+}
+
+fn data_revocation(
+    operation: &LifecycleOperation,
+    result: &Result<LifecycleWorkState, JournalError>,
+) -> DataRevocation {
+    if !matches!(
+        operation,
+        LifecycleOperation::Destroy {} | LifecycleOperation::Unload { .. }
+    ) {
+        return DataRevocation::None;
+    }
+    match result {
+        Ok(state) if state.current => match state.local {
+            Some(local) => DataRevocation::Sandbox(local.sandbox),
+            None => DataRevocation::None,
+        },
+        Err(JournalError::CommitUncertain(_)) => DataRevocation::All,
+        _ => DataRevocation::None,
+    }
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
@@ -94,20 +270,28 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
             Err(error) => return Err(error),
         };
-        if let Some(state) = state
-            && let Some(local) = state.local
+        let local = state.and_then(|state| state.local);
+        if let Some(local) = local
             && (inner.active_sandboxes.contains(&local.sandbox)
                 || !super::execution::local_routes_dropped(&inner, local.sandbox)
                 || !inner
                     .data_drains
                     .get(&local.sandbox.0)
-                    .is_none_or(super::DataLease::drained))
+                    .is_none_or(super::DataLease::drained)
+                || !inner
+                    .branch_data_pins
+                    .get(&local.sandbox.0)
+                    .is_none_or(|pins| pins.values().all(super::branching::BranchPins::drained)))
         {
             return Err(JournalError::UnresolvedAction);
         }
-        inner
+        let closed = inner
             .journal
-            .close_lifecycle_window(request, context, &mut NeverCrash)
+            .close_lifecycle_window(request, context, &mut NeverCrash)?;
+        if let Some(local) = local {
+            inner.branch_data_pins.remove(&local.sandbox.0);
+        }
+        Ok(closed)
     }
 
     /// Apply or replay the exact recorded lifetime update under original SQL
@@ -176,7 +360,87 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<crate::LifecycleCreateObservation, JournalError> {
-        let (candidate, host, before) = {
+        if !matches!(intent.request.operation, LifecycleOperation::Create { .. }) {
+            return Err(JournalError::UnsupportedInput);
+        }
+        self.observe_lifecycle_execution(intent, context)
+    }
+
+    /// Observe Create through the exact published Restore identity supplied by the
+    /// authenticated center. The original listener remains fenced.
+    /// # Errors
+    /// A wrong origin or selected listener does not prove physical readiness.
+    pub fn observe_checkpoint_lifecycle_create(
+        &self,
+        origin: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        selected: &RestoreRouteIdentity,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        if !matches!(origin.request.operation, LifecycleOperation::Create { .. }) {
+            return Err(JournalError::UnsupportedInput);
+        }
+        self.observe_lifecycle_execution_using(origin, context, Some(selected), false)
+    }
+
+    /// Observe the original resume candidate with current credentials and the
+    /// same persisted material binding before and after lock-free Host I/O.
+    /// # Errors
+    /// Foreign context, changed current work or corrupt receipts fail closed.
+    pub fn observe_lifecycle_resume(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
+        self.observe_lifecycle_resume_scoped(intent, context, false)
+    }
+
+    pub(super) fn observe_lifecycle_resume_scoped(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        require_branch_readback: bool,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, JournalError> {
+        use sandproof_protocol::lifecycle::ResumeObservation;
+        if !matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
+            return Err(JournalError::UnsupportedInput);
+        }
+        if let Some(observation) = self.observe_continued_state_lost(intent, context)? {
+            return Ok(observation);
+        }
+        if let Some(observation) = self.observe_restore_state_lost(intent, context)? {
+            return Ok(observation);
+        }
+        let view =
+            self.observe_lifecycle_execution_using(intent, context, None, require_branch_readback)?;
+        record_resume_pending(
+            &view,
+            &RESUME_PENDING_EMITTED,
+            &mut std::io::stderr().lock(),
+        );
+        let readiness = resume_readiness(view.readiness)?;
+        Ok(ResumeObservation {
+            request: view.request,
+            current_request: view.current_request,
+            readiness,
+        })
+    }
+
+    pub(super) fn observe_lifecycle_execution(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        self.observe_lifecycle_execution_using(intent, context, None, false)
+    }
+
+    fn observe_lifecycle_execution_using(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        selected: Option<&RestoreRouteIdentity>,
+        require_branch_readback: bool,
+    ) -> Result<crate::LifecycleCreateObservation, JournalError> {
+        let (candidate, host, credential, restore) = {
             let inner = self
                 .inner
                 .lock()
@@ -191,22 +455,47 @@ impl<H: ControllerHost> ControllerApplication<H> {
             if !candidate.can_probe() {
                 return Ok(candidate.view);
             }
-            let local = candidate.view.local.ok_or(JournalError::CorruptStore)?;
-            let generation = candidate
-                .view
-                .native
-                .as_ref()
-                .ok_or(JournalError::CorruptStore)?
-                .generation;
-            let before =
-                super::data_credentials::verify_target(&inner, local.sandbox, generation).is_ok();
-            (candidate, std::sync::Arc::clone(&inner.host), before)
+            let credential =
+                observe_checkpoint_listener(&inner, context, &candidate.view, selected, now).ok();
+            let restore = if matches!(intent.request.operation, LifecycleOperation::Resume { .. }) {
+                Some(inner.journal.lifecycle_restore_observation_work(
+                    intent,
+                    context,
+                    require_branch_readback,
+                )?)
+            } else {
+                None
+            };
+            (
+                candidate,
+                std::sync::Arc::clone(&inner.host),
+                credential,
+                restore,
+            )
         };
-        let probes = if before {
+        let probes = if let Some(credential) = &credential {
             candidate
                 .actions
                 .iter()
-                .map(|action| host.observe(action))
+                .map(|action| {
+                    let command = action.command.command();
+                    if let Some(work) = candidate.continuation.as_ref() {
+                        host.observe_lifecycle_original_continue(action, work)
+                    } else if let Some(work) = &restore
+                        && !matches!(
+                            command,
+                            sandbox_controller_core::Command::InstallFence { .. }
+                        )
+                    {
+                        host.observe_lifecycle_restore_action(action, work)
+                    } else if let ObservationCredential::Selected(assignment) = credential
+                        && matches!(command, sandbox_controller_core::Command::ActivateVm { .. })
+                    {
+                        host.observe_checkpoint_lifecycle_activation(action, assignment)
+                    } else {
+                        host.observe(action)
+                    }
+                })
                 .collect()
         } else {
             vec![]
@@ -215,26 +504,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .inner
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let local = candidate.view.local.ok_or(JournalError::CorruptStore)?;
-        let generation = candidate
-            .view
-            .native
-            .as_ref()
-            .ok_or(JournalError::CorruptStore)?
-            .generation;
-        let credentials = before
-            && super::data_credentials::verify_target(&inner, local.sandbox, generation).is_ok();
         let now = self
             .clock
             .now_ms()
             .map_err(|_| JournalError::UnresolvedAction)?;
+        let credentials = credential.is_some_and(|original| {
+            observe_checkpoint_listener(&inner, context, &candidate.view, selected, now)
+                .is_ok_and(|current| original.agrees(&current))
+        });
         inner
             .journal
             .finish_lifecycle_ready(&candidate, context, &probes, credentials, now)
     }
 
     /// Record through the original lock and writer. Reception grants no host
-    /// permission; mapped Destroy also withdraws the original live data routes.
+    /// permission. A current Unload or Destroy withdraws its live data routes.
     /// # Errors
     /// Conflicts, corrupt authority and uncertain commits remain explicit.
     pub fn record_lifecycle_intent(
@@ -242,32 +526,38 @@ impl<H: ControllerHost> ControllerApplication<H> {
         intent: &AcceptedLifecycleIntent,
         context: &AuthenticatedCenterContext,
     ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_frozen_roster(intent, context, None)
+    }
+
+    /// Record the center's authenticated roster on the same original Unload.
+    /// # Errors
+    /// A changed or unobservable roster retains the original conflict semantics.
+    pub fn record_frozen_branch_unload(
+        &self,
+        roster: &crate::application::branching::BranchSnapshot,
+        context: &AuthenticatedCenterContext,
+    ) -> Result<LifecycleWorkState, JournalError> {
+        self.record_lifecycle_with_frozen_roster(roster.unload(), context, Some(roster))
+    }
+
+    fn record_lifecycle_with_frozen_roster(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        context: &AuthenticatedCenterContext,
+        roster: Option<&crate::application::branching::BranchSnapshot>,
+    ) -> Result<LifecycleWorkState, JournalError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| JournalError::ControllerBusy)?;
-        let result = inner
-            .journal
-            .record_lifecycle_intent(intent, context, &mut NeverCrash);
-        if matches!(
-            intent.request.operation,
-            LifecycleOperation::Destroy {} | LifecycleOperation::Unload { .. }
-        ) {
-            match &result {
-                Ok(state) => {
-                    if let Some(local) = state.local {
-                        inner.revoke_data(local.sandbox);
-                    }
-                }
-                Err(JournalError::CommitUncertain(_)) => {
-                    for signals in inner.data_revocations.values() {
-                        for signal in signals {
-                            signal.send_replace(true);
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
+        let result =
+            inner
+                .journal
+                .record_lifecycle_with_roster(intent, context, roster, &mut NeverCrash);
+        match data_revocation(&intent.request.operation, &result) {
+            DataRevocation::None => {}
+            DataRevocation::Sandbox(sandbox) => inner.revoke_data(sandbox),
+            DataRevocation::All => inner.revoke_all_data(),
         }
         result
     }
@@ -465,10 +755,128 @@ mod tests {
     use super::*;
     use crate::controller::tests_support::lifecycle_application as fixture;
     use fixture::fixture::{State, TestEpoch, TestHost};
+    use sandbox_controller_core as core;
     use sandproof_protocol::lifecycle::{
         ExpectedSession, LifecycleWindowClose, TerminalLifecycleObservation, TerminalStatus,
     };
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn uncertain_commit_selects_broadcast_only_for_access_ending_operations() {
+        let uncertain = Err(JournalError::CommitUncertain(rusqlite::Error::InvalidQuery));
+        let unload = LifecycleOperation::Unload {
+            source_incarnation: 1.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+        };
+        for op in [unload, LifecycleOperation::Destroy {}] {
+            assert!(matches!(
+                data_revocation(&op, &uncertain),
+                DataRevocation::All
+            ));
+            assert!(matches!(
+                data_revocation(&op, &Err(JournalError::Conflict)),
+                DataRevocation::None
+            ));
+        }
+        assert!(matches!(
+            data_revocation(&fixture::request().request.operation, &uncertain),
+            DataRevocation::None
+        ));
+    }
+
+    fn pending_resume_view() -> crate::LifecycleCreateObservation {
+        let mut request = fixture::request();
+        request.request.operation = LifecycleOperation::Resume {
+            source_incarnation: 101.try_into().unwrap(),
+            capture: 1.try_into().unwrap(),
+            target_incarnation: 102.try_into().unwrap(),
+            manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256([7; 32]),
+        };
+        crate::LifecycleCreateObservation {
+            request: request.clone(),
+            current_request: request,
+            local: Some(crate::InternalLocalBinding {
+                sandbox: core::SandboxId(7),
+                owner: core::TenantId(1),
+                operation: core::OperationId(3),
+            }),
+            historical_result: Some(core::OperationResult::Running(2)),
+            native_input_high_water: 99,
+            native: Some(crate::NativeCreateSnapshot {
+                owner: core::TenantId(1),
+                phase: core::Phase::Running,
+                terminal: false,
+                epoch: 3,
+                generation: 2,
+                current_vm: Some(core::VmId(8)),
+                current_operation: Some(core::Operation {
+                    id: core::OperationId(3),
+                    epoch: 3,
+                    kind: core::OperationKind::Resume,
+                    status: core::OperationStatus::Succeeded,
+                }),
+                lifetime: None,
+                uncertain_actions: vec![],
+            }),
+            readiness: crate::CreateReadiness::Pending(
+                crate::CreateReadinessPending::HostUnobserved,
+            ),
+        }
+    }
+
+    #[test]
+    fn resume_pending_diagnostic_is_bounded_and_keeps_the_wire_projection() {
+        use crate::{CreateReadiness, CreateReadinessPending};
+        let reasons = [
+            CreateReadinessPending::NoLocalMapping,
+            CreateReadinessPending::StartupIncomplete,
+            CreateReadinessPending::WorkUnknown,
+            CreateReadinessPending::OriginalEvidenceMissing,
+            CreateReadinessPending::HostUnobserved,
+            CreateReadinessPending::CredentialUnobserved,
+            CreateReadinessPending::SnapshotChanged,
+        ];
+        let count = AtomicUsize::new(0);
+        let mut bytes = vec![];
+        for index in 0..RESUME_PENDING_LIMIT + reasons.len() {
+            let mut view = pending_resume_view();
+            view.readiness = CreateReadiness::Pending(reasons[index % reasons.len()]);
+            record_resume_pending(&view, &count, &mut bytes);
+            assert_eq!(
+                resume_readiness(view.readiness).unwrap(),
+                CurrentResumeReadiness::Pending
+            );
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.lines().count(), RESUME_PENDING_LIMIT);
+        assert_eq!(count.load(Ordering::Relaxed), RESUME_PENDING_LIMIT);
+        assert!(text.lines().all(|line| {
+            line.contains("sandbox=7 operation=3 generation=2") && line.len() < 256
+        }));
+        for reason in reasons {
+            assert!(text.contains(&format!("reason={reason:?}")));
+        }
+        for hidden in [
+            "account-alpha",
+            "session-a",
+            "0123456789abcdef",
+            "manifest",
+            "token",
+        ] {
+            assert!(!text.contains(hidden));
+        }
+        let count = AtomicUsize::new(0);
+        let mut bytes = vec![];
+        let mut startup = pending_resume_view();
+        startup.native.as_mut().unwrap().phase = core::Phase::Starting;
+        record_resume_pending(&startup, &count, &mut bytes);
+        assert_eq!(
+            resume_readiness(startup.readiness).unwrap(),
+            CurrentResumeReadiness::Pending
+        );
+        assert!(bytes.is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
 
     struct RunningData {
         app: ControllerApplication<TestHost>,

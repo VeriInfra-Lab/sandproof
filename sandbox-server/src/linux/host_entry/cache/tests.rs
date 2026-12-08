@@ -1,15 +1,8 @@
 //! Same artifact transport and original `SQLite` application, not KVM evidence.
+use super::super::tests::{current, tls};
 use super::*;
-#[allow(
-    dead_code,
-    reason = "original fixture includes lifecycle/recovery test capabilities"
-)]
-#[path = "../../../../../controller-service/tests/support/lifecycle_application.rs"]
-mod current;
-use current::fixture as local;
-#[path = "../../../../../sandbox-internal/tests/support/tls.rs"]
-mod tls;
 use axum::body::Body;
+use current::fixture as local;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, body::Incoming};
 use sandproof_host_service::DriverConfig;
@@ -722,17 +715,11 @@ fn cache_application(
     cache: PhysicalTemplateCache,
 ) -> Arc<sandproof_controller_service::application::ControllerApplication<local::TestHost>> {
     use sandproof_controller_service::{
-        AdmissionLimits, ControllerJournal, NeverCrash,
+        AdmissionLimits, NeverCrash,
         application::{ApplicationConfig, ControllerApplication},
     };
-    let namespace = "0123456789abcdef";
-    let reserve = local::complete_fixture::CLEANUP_BYTES + 1000;
-    let mut host = local::complete_fixture::host(path, namespace, 64, 2 * 1024 * 1024, reserve);
-    let physical = host.physical_storage.as_mut().unwrap();
-    physical.filesystem_overhead_inodes += cache.inode_budget;
-    physical.host_template_caches = vec![cache];
-    let mut journal =
-        ControllerJournal::open_complete(path, namespace, host, current::maintenance(), 0).unwrap();
+    let reserve = current::CLEANUP_BYTES + 1000;
+    let mut journal = cache_journal(path, cache);
     journal
         .initialize_lifecycle_inbox(current::config(), current::source_limits(), &mut NeverCrash)
         .unwrap();
@@ -763,6 +750,190 @@ fn cache_application(
         )
         .with_clock(clock),
     )
+}
+
+fn cache_journal(
+    path: &Path,
+    cache: PhysicalTemplateCache,
+) -> sandproof_controller_service::ControllerJournal {
+    let namespace = "0123456789abcdef";
+    let reserve = current::CLEANUP_BYTES + 1000;
+    let mut host = local::complete_fixture::host(path, namespace, 64, 2 * 1024 * 1024, reserve);
+    let physical = host.physical_storage.as_mut().unwrap();
+    physical.filesystem_overhead_inodes += cache.inode_budget;
+    physical.host_template_caches = vec![cache];
+    sandproof_controller_service::ControllerJournal::open_complete(
+        path,
+        namespace,
+        host,
+        current::maintenance(),
+        0,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires a newly provisioned isolated root-owned XFS project"]
+fn managed_cache_retirement_reopens_after_first_physical_unlink() {
+    use sandproof_controller_service::{
+        CheckpointMaterialFormat, CheckpointMaterialVersion, CheckpointMaterialVersionKey,
+        HostCheckpointMaterialLimits,
+    };
+    use sandproof_protocol::lifecycle::ContentDigest;
+
+    let (kernel, base, request) = assets();
+    let item = CacheAvailability {
+        node: request.node.clone(),
+        revision: request.revision.clone(),
+        digest: request.digest,
+    };
+    if let Some(case) = std::env::var_os("SANDPROOF_ISOLATED_CACHE_RETIREMENT_CHILD") {
+        interrupt_retirement_after_unlink(Path::new(&case), &item);
+    }
+    let root = std::env::var_os("SANDPROOF_ISOLATED_CACHE_RETIREMENT_XFS")
+        .expect("set the dedicated isolated XFS project root");
+    assert_eq!(
+        rustix::fs::statfs(Path::new(&root)).unwrap().f_type,
+        0x5846_5342
+    );
+    let case = tempfile::tempdir_in(root).unwrap();
+    let root = case.path().join("cache");
+    let material = case.path().join("material");
+    let ready = install_retirement_cache(&root, &material, &request, &kernel, &base);
+    let id = key(&request);
+    let config = cache_config(root.clone());
+    let database = case.path().join("controller.db");
+    let mut journal = cache_journal(&database, config.clone());
+    journal
+        .configure_checkpoint_materials(
+            &material,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 1,
+                max_bytes: 4096,
+            },
+        )
+        .unwrap();
+    let version = CheckpointMaterialVersion {
+        key: CheckpointMaterialVersionKey {
+            template_revision: item.revision.clone(),
+            template: ContentDigest::from_sha256(item.digest),
+            scope: "workspace".try_into().unwrap(),
+            tool: ContentDigest::from_sha256([1; 32]),
+        },
+        format: CheckpointMaterialFormat::WorkspaceV1,
+        writer_runtime: ContentDigest::from_sha256([2; 32]),
+        base: ContentDigest::from_sha256([3; 32]),
+        mount_rules: ContentDigest::from_sha256([4; 32]),
+        capture_policy: ContentDigest::from_sha256([5; 32]),
+        verified_readers: vec![],
+    };
+    journal
+        .register_checkpoint_material_version(&material, &version)
+        .unwrap();
+    assert!(retirement::release(&config, &mut journal, &material, &item, &[], |_| Ok(())).is_err());
+    assert!(ready.join("kernel").is_file() && ready.join("rootfs.ext4").is_file());
+    journal
+        .retire_checkpoint_material_version(&material, &version.key)
+        .unwrap();
+    assert!(
+        retirement::release(
+            &config,
+            &mut journal,
+            &material,
+            &item,
+            &[item.digest],
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    drop(journal);
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "linux::host_entry::cache::tests::managed_cache_retirement_reopens_after_first_physical_unlink", "--ignored"])
+        .env("SANDPROOF_ISOLATED_CACHE_RETIREMENT_CHILD", case.path()).status().unwrap();
+    assert_eq!(child.code(), Some(41));
+    assert!(!ready.exists());
+    assert!(retirement::require_no_pending(&root).is_err());
+    let mut journal = cache_journal(&database, config.clone());
+    let receipt =
+        retirement::release(&config, &mut journal, &material, &item, &[], |_| Ok(())).unwrap();
+    drop(journal);
+    let mut journal = cache_journal(&database, config.clone());
+    assert_eq!(
+        retirement::release(&config, &mut journal, &material, &item, &[], |_| Ok(())).unwrap(),
+        receipt
+    );
+    assert!(retirement::is_completed(&root, &id).unwrap());
+    retirement::require_no_pending(&root).unwrap();
+    let complete = root.join("retirement-complete").join(id);
+    assert!(complete.join("manifest.json").is_file());
+    assert!(!complete.join("kernel").exists() && !complete.join("rootfs.ext4").exists());
+}
+
+fn interrupt_retirement_after_unlink(case: &Path, item: &CacheAvailability) -> ! {
+    let config = cache_config(case.join("cache"));
+    let mut journal = cache_journal(&case.join("controller.db"), config.clone());
+    retirement::release_with(
+        &config,
+        &mut journal,
+        &case.join("material"),
+        item,
+        &[],
+        |_| Ok(()),
+        || {
+            std::process::exit(41);
+        },
+    )
+    .unwrap();
+    panic!("the original physical unlink did not reach the fault boundary");
+}
+
+fn install_retirement_cache(
+    root: &Path,
+    material: &Path,
+    request: &CacheRequest,
+    kernel: &[u8],
+    base: &[u8],
+) -> std::path::PathBuf {
+    for path in [root, &root.join("inbox"), &root.join("artifacts"), material] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join(".cache.lock"))
+        .unwrap();
+    let id = key(request);
+    let ready = root.join("artifacts").join(id);
+    fs::DirBuilder::new().mode(0o700).create(&ready).unwrap();
+    let metadata = fs::metadata(&ready).unwrap();
+    let manifest = Manifest {
+        version: 1,
+        request: request.clone(),
+        local: project(request, &ready),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    for (name, bytes) in [("kernel", kernel), ("rootfs.ext4", base)] {
+        let path = ready.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        File::open(path).unwrap().sync_all().unwrap();
+    }
+    let mut stored = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(ready.join("manifest.json"))
+        .unwrap();
+    serde_json::to_writer(&mut stored, &manifest).unwrap();
+    stored.sync_all().unwrap();
+    File::open(&ready).unwrap().sync_all().unwrap();
+    File::open(root.join("artifacts"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    ready
 }
 
 fn cache_create(f: &Fixture) -> AcceptedLifecycleIntent {

@@ -1,4 +1,8 @@
 //! Real mTLS and the current original Journal; controlled host effects, not KVM.
+#[path = "durable_https/branch_control.rs"]
+mod branch_control;
+#[path = "durable_https/branch_data.rs"]
+mod branch_data;
 #[path = "durable_https/execution.rs"]
 mod execution;
 #[path = "durable_https/internal_data.rs"]
@@ -34,6 +38,15 @@ fn facade(
         sandproof_controller_service::application::ControllerApplication<local::TestHost>,
     >,
 ) -> HostFacade<local::TestHost> {
+    facade_with_request_idle(application, 5)
+}
+
+fn facade_with_request_idle(
+    application: Arc<
+        sandproof_controller_service::application::ControllerApplication<local::TestHost>,
+    >,
+    request_idle_seconds: u64,
+) -> HostFacade<local::TestHost> {
     HostFacade::new(
         application,
         TransferLimits {
@@ -45,7 +58,7 @@ fn facade(
             max_transfers: 3,
             max_transfers_per_vm: 2,
             control_reserve: 1,
-            request_idle_seconds: 5,
+            request_idle_seconds,
             file_idle_seconds: 5,
             write_idle_seconds: 5,
         },
@@ -78,6 +91,161 @@ async fn changed_requests_are_refused(
             "changed request variant {variant}"
         );
     }
+}
+
+#[tokio::test]
+async fn actual_https_resume_forwards_original_pending_through_facade_and_wrapper() {
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, CurrentResumeReadiness, LifecycleOperation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let state = Arc::new(Mutex::new(local::State {
+        lose_activation: true,
+        ..local::state()
+    }));
+    let app = local::application(
+        &path,
+        state.clone(),
+        Arc::new(local::TestClock(AtomicI64::new(10))),
+        true,
+    );
+    let facade = facade(app);
+    let inbox = facade.lifecycle();
+    let (server, listener, client, foreign) = validation::validation_transport(facade).await;
+    let (stop, shutdown) = oneshot::channel();
+    let run = server.clone();
+    let task = tokio::spawn(async move { run.serve(listener, shutdown).await });
+    let create = local::request();
+    client.record_lifecycle(&create).await.unwrap();
+    // Reuse the original lost-activation fixture: the native mapping exists,
+    // but the original journal retains the unknown action responsibility.
+    inbox
+        .advance(create.clone(), Some(local::template()), local::compute())
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .observe_lifecycle_create(&create)
+            .await
+            .unwrap()
+            .readiness,
+        CurrentCreateReadiness::Pending
+    );
+    let mut unload = local::destroy(&create);
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    client.record_lifecycle(&unload).await.unwrap();
+    let mut resume = local::destroy(&unload);
+    resume.request.operation = LifecycleOperation::Resume {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+        target_incarnation: 102.try_into().unwrap(),
+        manifest_digest: ContentDigest::from_sha256([7; 32]),
+    };
+    client.record_lifecycle(&resume).await.unwrap();
+    // Only reception is complete; no Unload/Resume worker ran. The original
+    // unresolved native action prevents Ready without inventing a restore pin.
+    let expected = inbox
+        .observe_resume(resume.clone(), local::context())
+        .await
+        .unwrap();
+    assert_eq!(expected.readiness, CurrentResumeReadiness::Pending);
+    assert!(expected.matches_request(&resume));
+    let before = local::audit(&path);
+    let actions = state.lock().unwrap().actions.clone();
+    let actual = client.observe_lifecycle_resume(&resume).await.unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.request, resume);
+    assert_eq!(actual.current_request, resume);
+    assert_eq!(local::audit(&path), before);
+    assert_eq!(state.lock().unwrap().actions, actions);
+    assert!(foreign.observe_lifecycle_resume(&resume).await.is_err());
+    let mut altered = resume.clone();
+    altered.retention.window = 2.try_into().unwrap();
+    assert!(client.observe_lifecycle_resume(&altered).await.is_err());
+    assert_eq!(
+        client.observe_lifecycle_resume(&resume).await.unwrap(),
+        expected
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(server.active_connections(), 0);
+    assert_eq!(client.active_calls(), 0);
+    assert_eq!(inbox.active_work(), 0);
+}
+
+#[tokio::test]
+async fn actual_https_selected_create_observation_never_falls_back_to_original_listener() {
+    use sandproof_protocol::checkpoint::{
+        TargetExecution, TargetId, restore::RestoreRouteIdentity,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let state = Arc::new(Mutex::new(local::state()));
+    let app = local::application(
+        &path,
+        state,
+        Arc::new(local::TestClock(AtomicI64::new(10))),
+        true,
+    );
+    let facade = facade(app);
+    let inbox = facade.lifecycle();
+    let (server, listener, client, foreign) = validation::validation_transport(facade).await;
+    let (stop, shutdown) = oneshot::channel();
+    let run = server.clone();
+    let task = tokio::spawn(async move { run.serve(listener, shutdown).await });
+
+    let create = local::request();
+    client.record_lifecycle(&create).await.unwrap();
+    inbox
+        .advance(create.clone(), Some(local::template()), local::compute())
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .observe_lifecycle_create(&create)
+            .await
+            .unwrap()
+            .readiness,
+        CurrentCreateReadiness::Observed { .. }
+    ));
+    let original = create.request.binding.clone();
+    let mut operation = original.key;
+    operation.sequence = (operation.sequence.get() + 1).try_into().unwrap();
+    let selected = RestoreRouteIdentity {
+        operation,
+        execution: TargetExecution {
+            incarnation: 101.try_into().unwrap(),
+            generation: 2.try_into().unwrap(),
+            target: TargetId::Original {
+                session: original.session.clone(),
+            },
+            session: original.session,
+        },
+        port: 31000.try_into().unwrap(),
+        listener: sandproof_protocol::lifecycle::ContentDigest::from_sha256([12; 32]),
+    };
+    assert_eq!(
+        client
+            .observe_checkpoint_create(&create, &selected)
+            .await
+            .unwrap()
+            .readiness,
+        CurrentCreateReadiness::Pending
+    );
+    assert!(
+        foreign
+            .observe_checkpoint_create(&create, &selected)
+            .await
+            .is_err()
+    );
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

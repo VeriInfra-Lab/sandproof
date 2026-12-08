@@ -9,6 +9,7 @@ use axum::{
     http::{Request, Response},
 };
 use sandproof_api::admission::RequestAdmission;
+use sandproof_controller_service::application::branching::BranchAccessIdentity;
 use sandproof_controller_service::application::{ControllerApplication, ControllerHost};
 use sandproof_internal::template::{ValidationEvidence, ValidationReceiver, ValidationRequest};
 use sandproof_internal::{DataReceiver, LifecycleReceiver, ReceiveError};
@@ -55,6 +56,22 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
     }
 }
 impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostFacade<H> {
+    async fn observe_resume(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::ResumeObservation, ReceiveError> {
+        self.lifecycle.observe_resume(intent, context).await
+    }
+
+    async fn observe_unload(
+        &self,
+        intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::UnloadObservation, ReceiveError> {
+        self.lifecycle.observe_unload(intent, context).await
+    }
+
     async fn confirm_renewal(
         &self,
         result: sandproof_protocol::lifecycle::RenewalConfirmation,
@@ -90,6 +107,15 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostFacade<H> {
     ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
         self.lifecycle.observe_create(intent, context).await
     }
+    async fn observe_checkpoint_create(
+        &self,
+        request: sandproof_internal::lifecycle::CheckpointCreateObservationRequest,
+        context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    ) -> Result<sandproof_protocol::lifecycle::CreateObservation, ReceiveError> {
+        self.lifecycle
+            .observe_checkpoint_create(request, context)
+            .await
+    }
     async fn record_lifecycle(
         &self,
         intent: sandproof_protocol::lifecycle::AcceptedLifecycleIntent,
@@ -114,6 +140,22 @@ impl<H: ControllerHost + Send + 'static> DataReceiver for HostFacade<H> {
         )
         .await
     }
+
+    async fn receive_branch_data(
+        &self,
+        identity: BranchAccessIdentity,
+        context: AuthenticatedCenterContext,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        data_gateway::handle_internal_branch(
+            Arc::clone(&self.application),
+            Arc::clone(&self.gateway),
+            identity,
+            context,
+            request,
+        )
+        .await
+    }
 }
 impl<H: ControllerHost + Send + 'static> ValidationReceiver for HostFacade<H> {
     async fn validation_evidence(
@@ -122,5 +164,41 @@ impl<H: ControllerHost + Send + 'static> ValidationReceiver for HostFacade<H> {
         context: AuthenticatedCenterContext,
     ) -> Result<ValidationEvidence, ReceiveError> {
         self.lifecycle.validation_evidence(request, context).await
+    }
+}
+
+#[cfg(unix)]
+pub type RestoreCarrierCheck<H> =
+    fn(
+        &H,
+        &sandproof_controller_service::application::HostBranchParent,
+        &sandproof_controller_service::capture::SourceProcessIdentity,
+    ) -> Result<(), sandproof_controller_service::application::ApplicationError>;
+
+#[cfg(unix)]
+impl<H: ControllerHost + Send + 'static> HostFacade<H> {
+    /// Relay one already authenticated replacement route using the original host budgets.
+    pub async fn receive_restored_data(
+        &self,
+        root: std::path::PathBuf,
+        identity: LifecycleAccessIdentity,
+        route: sandproof_protocol::checkpoint::restore::RestoreRouteIdentity,
+        context: AuthenticatedCenterContext,
+        request: Request<Body>,
+        verify: RestoreCarrierCheck<H>,
+    ) -> Response<Body> {
+        data_gateway::handle_internal_restored(
+            Arc::clone(&self.application),
+            Arc::clone(&self.gateway),
+            data_gateway::RestoredRequest {
+                root,
+                identity,
+                route,
+                context,
+            },
+            request,
+            verify,
+        )
+        .await
     }
 }

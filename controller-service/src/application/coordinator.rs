@@ -1,5 +1,13 @@
 //! Serialized durable decisions and revocations; slow physical work runs outside the lock.
+mod lifecycle_branch_cleanup;
+mod lifecycle_capture_end;
+mod lifecycle_continue;
+mod lifecycle_continued_exit;
+mod lifecycle_material_retirement;
+mod lifecycle_restore;
+mod lifecycle_restore_exit;
 mod lifecycle_source;
+mod lifecycle_unload;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,7 +32,7 @@ use crate::templates::{TemplateBinding, TemplateCatalog, TemplateError};
 use crate::{
     AdmissionError, AdmissionLimits, ControllerJournal, CreateAdmission, CreateOptions,
     JournalError, NeverCrash, WorkerTransportError, finish_accepted_kill,
-    finish_admitted_create_timed, finish_compensating_create,
+    finish_admitted_create_timed,
 };
 use sandbox_controller_core as core;
 use sandproof_protocol::{WorkAction, WorkReceipt};
@@ -37,8 +45,25 @@ use super::models::{
     ConnectCommand, CreateCommand, InstanceDetail, InstanceInfo, Session,
 };
 use super::{ApplicationError, Clock, SystemClock};
-use recovery::{reclaimed_sandboxes, recover_locked, release_reclaimed_slots};
+use recovery::{recover_locked, release_reclaimed_slots};
 
+mod branching;
+#[cfg(unix)]
+mod checkpoint_material;
+#[cfg(unix)]
+pub(super) mod checkpoint_preparation;
+#[cfg(unix)]
+mod checkpoint_restore_control;
+#[cfg(unix)]
+mod checkpoint_sdk_data;
+pub use branching::{HostBranchControl, HostBranchPermit};
+#[cfg(unix)]
+pub use checkpoint_restore_control::{
+    CheckpointRestoreControlEvidence, CheckpointRestoreIngress, RestoreDrainCheck,
+    RestoreDrainObserver,
+};
+#[cfg(unix)]
+pub use checkpoint_sdk_data::RestoredDataPermit;
 mod data_access;
 mod data_credentials;
 mod execution;
@@ -123,14 +148,49 @@ struct Inner<H: ControllerHost> {
     active_sandboxes: BTreeSet<core::SandboxId>,
     active_sessions: BTreeSet<String>,
     data_revocations: BTreeMap<u64, Vec<watch::Sender<bool>>>,
+    restored_data_revocations: BTreeMap<u64, BTreeMap<u16, checkpoint_sdk_data::RestoredDataPins>>,
     data_drains: BTreeMap<u64, DataLease>,
+    original_data_drains: BTreeMap<u64, DataLease>,
+    branch_data_pins: BTreeMap<u64, BTreeMap<String, branching::BranchPins>>,
 }
 
 impl<H: ControllerHost> Inner<H> {
+    fn revoke_branch_data(&self, sandbox: core::SandboxId) {
+        if let Some(handles) = self.branch_data_pins.get(&sandbox.0) {
+            for branch in handles.values() {
+                branch.revoke();
+            }
+        }
+    }
+
+    fn revoke_all_data(&self) {
+        for signal in self.data_revocations.values().flatten() {
+            signal.send_replace(true);
+        }
+        for pin in self
+            .restored_data_revocations
+            .values()
+            .flat_map(BTreeMap::values)
+        {
+            pin.revoke();
+        }
+        for handles in self.branch_data_pins.values() {
+            for branch in handles.values() {
+                branch.revoke();
+            }
+        }
+    }
+
     fn revoke_data(&mut self, sandbox: core::SandboxId) {
+        self.revoke_branch_data(sandbox);
         if let Some(signals) = self.data_revocations.get(&sandbox.0) {
             for signal in signals {
                 signal.send_replace(true);
+            }
+        }
+        if let Some(routes) = self.restored_data_revocations.get(&sandbox.0) {
+            for pin in routes.values() {
+                pin.revoke();
             }
         }
     }
@@ -230,6 +290,7 @@ fn map_journal_at(
             | JournalError::Conflict
             | JournalError::RevisionConflict
             | JournalError::IdentifierExhausted
+            | JournalError::CaptureMaterialQuotaExceeded
     ) {
         FaultRecord::journal(stage, &error, context).emit();
     }
@@ -244,7 +305,9 @@ fn map_journal_at(
             ApplicationError::OutcomeUnknown
         }
         JournalError::OperationFailed => ApplicationError::Failed,
-        JournalError::IdentifierExhausted => ApplicationError::QuotaExceeded,
+        JournalError::IdentifierExhausted | JournalError::CaptureMaterialQuotaExceeded => {
+            ApplicationError::QuotaExceeded
+        }
         _ => ApplicationError::Busy,
     };
     drop(error);
@@ -297,7 +360,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 active_sandboxes: BTreeSet::new(),
                 active_sessions: BTreeSet::new(),
                 data_revocations: BTreeMap::new(),
+                restored_data_revocations: BTreeMap::new(),
                 data_drains: BTreeMap::new(),
+                original_data_drains: BTreeMap::new(),
+                branch_data_pins: BTreeMap::new(),
             }),
             config,
             templates: None,

@@ -1,0 +1,430 @@
+"""Freeze and reconcile the original historical branch roster on protected port 770."""
+
+import hashlib
+import http.client
+import json
+import stat
+
+from .checkpoint import Plan, SHA256, VERSION, _binding, _runtime
+from .checkpoint_fork import HistoricalForkGuest, _port_rows
+from .checkpoint_restore import _process
+from .control import identifier
+
+_FREEZE = "checkpoint_freeze_whole_vm_branches"
+_OBSERVE = "checkpoint_observe_whole_vm_branches"
+_INSTALL = "checkpoint_restore_whole_vm_branch"
+_READ_INSTALL = "checkpoint_observe_restored_whole_vm_branch"
+_CLEAN = "checkpoint_reconfirm_restored_whole_vm_branch"
+_READ_CLEAN = "checkpoint_observe_reconfirmed_whole_vm_branch"
+
+
+def _sha(value):
+    return type(value) is str and SHA256.fullmatch(value) is not None
+
+
+def _member(value):
+    if type(value) is not dict or value.keys() != {"selector", "target"}:
+        raise ValueError("invalid frozen branch member")
+    selector, target = value["selector"], value["target"]
+    if (type(selector) is not dict or selector.keys() != {"batch", "operation", "branch"}
+            or type(target) is not dict or target.keys() != {"sandbox", "port"}
+            or selector["branch"] != target["sandbox"]
+            or type(target["port"]) is not int or not 31000 <= target["port"] < 31100):
+        raise ValueError("invalid frozen branch selector")
+    batch, operation = selector["batch"], selector["operation"]
+    if (type(batch) is not dict or batch.keys() != {"parent", "incarnation", "checkpoint", "batch"}
+            or type(operation) is not dict or operation.keys() != {"deployment", "owner", "window", "sequence"}):
+        raise ValueError("invalid frozen branch ownership")
+    branch = identifier(target["sandbox"])
+    identifier(batch["batch"])
+    return branch, target["port"]
+
+
+def _installed_digest(restore, proof):
+    # Match the field order of the Rust MemberReply serialization. Incoming
+    # 770 JSON object order is independent of that typed host serialization.
+    def fields(value, order):
+        return {key: value[key] for key in order.split()}
+
+    work = fields(restore, "binding roster_sha256 decision_sha256 member credential_sha256")
+    binding = fields(work["binding"], "operation_id work_sha256 manifest_sha256 previous runtime")
+    for name in ("previous", "runtime"):
+        binding[name] = fields(binding[name], "runtime_id generation")
+    work["binding"] = binding
+    member = fields(work["member"], "selector target")
+    selector = fields(member["selector"], "batch operation branch")
+    selector["batch"] = fields(selector["batch"], "parent incarnation checkpoint batch")
+    selector["operation"] = fields(selector["operation"], "deployment owner window sequence")
+    member["selector"] = selector
+    member["target"] = fields(member["target"], "sandbox port")
+    work["member"] = member
+    retained = fields(proof, "kind keeper_pid keeper_start_ticks worker_pid worker_start_ticks "
+                      "pid_namespace cgroup_device cgroup_inode mount_id listener_port listener_pid "
+                      "listener_start_ticks listener_pid_namespace listener_cgroup_inode")
+    value = {"version": VERSION, "status": "installed", "restore": work, "proof": retained}
+    return hashlib.sha256(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+class WholeVmGuest:
+    def __init__(self, checkpoint, fanout):
+        self.checkpoint = checkpoint
+        self.historical = checkpoint if isinstance(checkpoint, HistoricalForkGuest) else None
+        self.owner = getattr(checkpoint.owner, "owner", checkpoint.owner) if self.historical is not None else checkpoint.owner
+        self.fanout = fanout
+        self.path = self.owner.state / "whole-vm-freeze"
+
+    def _saved(self):
+        if not self.path.exists():
+            return None
+        row = json.loads(self.path.read_bytes())
+        if "freeze" not in row and row.get("members") == []:
+            return {"freeze": row, "members": {}, "installed": {}, "decision": None}
+        return row
+
+    def blocks_fanout(self):
+        row = self._saved()
+        if row is None:
+            return False
+        if not row["members"]:
+            return self.owner.runtime == self._runtime(row["freeze"])
+        return (len(row["installed"]) != len(row["members"])
+                or any(item["proof"] is None for item in row["installed"].values())
+                or any(item["proof"] is None for item in row.get("cleanup", {}).values()))
+
+    def branch_control(self, message):
+        if self.historical is None:
+            return None
+        return self.historical.branch_control(message)
+
+    def import_materials(self, *args):
+        if self.blocks_fanout():
+            raise ValueError("workspace is held for a whole-VM freeze")
+        return self.checkpoint.import_materials(*args)
+
+    def export_materials(self, *args):
+        if self.blocks_fanout():
+            raise ValueError("workspace is held for a whole-VM freeze")
+        return self.checkpoint.export_materials(*args)
+
+    def dispatch(self, request):
+        action = request.get("operation")
+        if action in (_FREEZE, _OBSERVE, _INSTALL, _READ_INSTALL, _CLEAN, _READ_CLEAN, "checkpoint_bind_runtime"):
+            with self.owner.requests:
+                if action in (_FREEZE, _OBSERVE):
+                    return self._freeze(action, request)
+                if action in (_INSTALL, _READ_INSTALL):
+                    return self._install(action, request)
+                if action in (_CLEAN, _READ_CLEAN):
+                    return self._cleanup(action, request)
+                row = self._saved()
+                if row is not None and self.owner.runtime == self._runtime(row["freeze"]):
+                    if _binding(request.get("binding"))[0] != self._runtime(row["freeze"]):
+                        raise ValueError("whole-VM restore uses a different frozen runtime")
+                    fault = self._verify_frozen(row, apply=False)
+                    if fault is not None:
+                        return self._fault("binding", fault)
+                    return self.owner.dispatch(request, frozen_roster=self._settled(row))
+                if row is not None and request.get("binding") not in self.owner.bindings:
+                    return self._fault("binding", "no-fresh-frozen-roster")
+                return self.checkpoint.dispatch(request)
+        if action in {"checkpoint_restore_whole_vm_branches", "checkpoint_observe_restored_whole_vm_branches"}:
+            return self._fault("protocol", "requires-per-member-request")
+        if self.blocks_fanout() and action not in {
+            "checkpoint_probe", "checkpoint_observe_runtime_binding", "checkpoint_capture_diagnostic",
+        }:
+            return self._fault("frozen-roster", "managed-ingress-fenced")
+        return self.checkpoint.dispatch(request)
+
+    @staticmethod
+    def _runtime(freeze):
+        return _runtime({"runtime_id": freeze["source_runtime_id"], "generation": freeze["source_generation"]})
+
+    @staticmethod
+    def _fault(stage, reason, *, branch=None, error=None):
+        fault = {"stage": stage, "code": reason}
+        if branch is not None:
+            fault["branch"] = branch
+        if error is not None:
+            fault.update(error=type(error).__name__, errno=getattr(error, "errno", None))
+        return {"version": VERSION, "status": "unknown", "fault": fault}
+
+    def _historical_rows(self):
+        if self.historical is None:
+            return {}
+        live = {}
+        for path in self.historical.directory.glob("*.json"):
+            row = json.loads(path.read_bytes())
+            if row["phase"] != "released":
+                plan = Plan.parse(row["plan"])
+                if plan.candidate_id in live:
+                    raise ValueError("duplicate original historical branch")
+                live[plan.candidate_id] = row
+        return live
+
+    def _historical_row(self, original):
+        plan = Plan.parse(original["plan"])
+        row = self.historical.owner._row(self.historical._path(plan), plan)
+        if row is None:
+            raise OSError("frozen historical branch row disappeared")
+        return plan, row
+
+    def _legacy_empty(self):
+        for path in self.fanout.state.glob("*.json"):
+            if json.loads(path.read_bytes()).get("phase") not in {"released", "failed_clean"}:
+                return False
+        # In a kernel cgroup v2 directory, regular entries are controller
+        # files. Child cgroups are directories. Any unexpected entry or
+        # legacy work directory still makes the roster unknown.
+        cgroups = self.fanout.backend.cgroups
+        if any(not stat.S_ISREG(path.lstat().st_mode) for path in cgroups.iterdir()):
+            return False
+        if any(self.fanout.backend.data.iterdir()):
+            return False
+        with (cgroups / "cgroup.procs").open("rb") as members:
+            return not members.read(1)
+
+    def _settled(self, row):
+        settled = {value["plan"]["operation_id"] for value in row["members"].values()}
+        for path in self.owner.state.glob("*.json"):
+            operation = json.loads(path.read_bytes())
+            plan = Plan.parse(operation["plan"])
+            if operation["phase"] in {"discarded", "retired_capture", "failed_capture"} or plan.operation_id in settled:
+                settled.add(plan.operation_id)
+            elif plan.kind == "capture" and operation["phase"] == "started" and self.owner.backend.observe(plan):
+                settled.add(plan.operation_id)
+            else:
+                raise ValueError("workspace has pending capture or candidate work")
+        return settled
+
+    def _verify_frozen(self, row, apply):
+        if not self._legacy_empty():
+            return "legacy-roster-not-attributed"
+        if self.checkpoint.has_pending_effects():
+            return "workspace-has-pending-effects"
+        try:
+            self._settled(row)
+        except (OSError, ValueError):
+            return "workspace-has-pending-effects"
+        if set(self._historical_rows()) != row["members"].keys():
+            return "physical-roster-changed"
+        for branch, saved in row["members"].items():
+            plan, current = self._historical_row(saved)
+            if current["phase"] != "ready":
+                return f"branch-{branch}-not-ready"
+            try:
+                self.historical.listeners.freeze(plan, current, saved["proof"], apply=apply)
+            except (OSError, ValueError):
+                return f"branch-{branch}-ingress-unconfirmed"
+        return None
+
+    def _freeze(self, action, request):
+        if (self.owner.lock is None or request.keys() != {"operation", "version", "freeze"}
+                or type(request["version"]) is not int or request["version"] != VERSION):
+            raise ValueError("invalid whole-VM branch freeze request")
+        freeze = request["freeze"]
+        if (type(freeze) is not dict or freeze.keys() != {
+                "source_runtime_id", "source_generation", "capture", "source_work_sha256",
+                "full_work_sha256", "roster_sha256", "members"}
+                or type(freeze["capture"]) is not dict or not freeze["capture"]
+                or type(freeze["members"]) is not list or len(freeze["members"]) > 64
+                or not all(_sha(freeze[key]) for key in ("source_work_sha256", "full_work_sha256", "roster_sha256"))):
+            raise ValueError("invalid whole-VM branch roster")
+        self.owner._check_runtime(self._runtime(freeze))
+        identities = [_member(value) for value in freeze["members"]]
+        branches = [branch for branch, _ in identities]
+        if branches != sorted(set(branches)) or len({port for _, port in identities}) != len(branches):
+            raise ValueError("noncanonical frozen branch roster")
+        row = self._saved()
+        if (row is not None and row["freeze"] != freeze and action == _FREEZE
+                and self.owner.runtime != self._runtime(row["freeze"]) and not self.blocks_fanout()):
+            row = None
+        if row is None:
+            if action == _OBSERVE:
+                return self._fault("freeze-observe", "original-roster-not-recorded")
+            if not self._legacy_empty():
+                return self._fault("freeze-intake", "legacy-roster-not-attributed")
+            live = self._historical_rows()
+            if set(branches) != live.keys():
+                return self._fault("freeze-intake", "physical-roster-differs")
+            saved = {}
+            for value, (branch, port) in zip(freeze["members"], identities, strict=True):
+                record = live[branch]
+                plan = Plan.parse(record["plan"])
+                batch = value["selector"]["batch"]
+                if (record["phase"] != "ready" or batch["batch"] != record["original"]["batch_id"]
+                        or batch["parent"] != plan.target.session_id
+                        or batch["checkpoint"] != plan.checkpoint_id or record["original"]["port"] != port):
+                    return self._fault("freeze-member", "original-branch-differs", branch=branch)
+                try:
+                    proof = self.historical.listeners.evidence(plan, record, drained=True)
+                except (OSError, ValueError) as error:
+                    return self._fault("freeze-member", "original-ingress-unconfirmed", branch=branch, error=error)
+                saved[branch] = {"member": value, "plan": plan.wire(), "proof": proof}
+            row = {"freeze": freeze, "members": saved, "installed": {}, "decision": None}
+            try:
+                self._settled(row)
+            except (OSError, ValueError) as error:
+                return self._fault("freeze-intake", "workspace-has-pending-effects", error=error)
+            if self.checkpoint.has_pending_effects():
+                return self._fault("freeze-intake", "workspace-has-pending-effects")
+            self.owner._write(self.path, row)
+        elif row["freeze"] != freeze:
+            raise ValueError("another whole-VM branch roster is already held")
+        fault = self._verify_frozen(row, apply=action == _FREEZE)
+        if fault is not None:
+            return self._fault("freeze-observe", fault)
+        return {"version": VERSION, "status": "frozen", "freeze": freeze}
+
+    def _check_install(self, action, request):
+        if (self.owner.lock is None or type(request.get("version")) is not int or request["version"] != VERSION
+                or request.keys() not in ({"operation", "version", "restore"},
+                                          {"operation", "version", "restore", "token"})):
+            raise ValueError("invalid frozen branch installation")
+        work = request["restore"]
+        if (type(work) is not dict
+                or work.keys() != {"binding", "roster_sha256", "decision_sha256", "member", "credential_sha256"}
+                or not all(_sha(work[key]) for key in ("roster_sha256", "decision_sha256"))):
+            raise ValueError("invalid original branch restoration")
+        branch, port = _member(work["member"])
+        token = request.get("token")
+        digest = work["credential_sha256"]
+        provided = "token" in request
+        if (provided != (action == _INSTALL and digest is not None)
+                or digest is not None and not _sha(digest)
+                or provided and (not _sha(token) or hashlib.sha256(token.encode()).hexdigest() != digest)):
+            raise ValueError("original branch credential does not match")
+        return work, branch, port, token
+
+    def _install(self, action, request):
+        work, branch, port, token = self._check_install(action, request)
+        row = self._saved()
+        old, current = _binding(work["binding"])
+        self.owner._check_runtime(current)
+        if (row is None or old != self._runtime(row["freeze"]) or not self.owner.bindings
+                or self.owner.bindings[-1] != work["binding"]
+                or row["freeze"]["roster_sha256"] != work["roster_sha256"] or branch not in row["members"]
+                or row["members"][branch]["member"] != work["member"]):
+            return self._fault("install-intake", "original-binding-not-confirmed", branch=branch)
+        if row["decision"] not in (None, work["decision_sha256"]):
+            return self._fault("install-intake", "original-decision-differs", branch=branch)
+        if branch in row.get("cleanup", {}):
+            return self._fault("install-intake", "original-member-revoked", branch=branch)
+        original = row["installed"].get(branch)
+        plan, record = self._historical_row(row["members"][branch])
+        if original is not None and original["restore"] != work:
+            return self._fault("install-intake", "original-member-changed", branch=branch)
+        if original is None and action == _READ_INSTALL:
+            return self._fault("install-observe", "original-effect-not-recorded", branch=branch)
+        if original is None:
+            row["decision"] = work["decision_sha256"]
+            original = {"restore": work, "proof": None}
+            row["installed"][branch] = original
+            self.owner._write(self.path, row)
+            try:
+                if token is None:
+                    self.historical.listeners.freeze(plan, record, row["members"][branch]["proof"], apply=False)
+                else:
+                    record["binding"] = self.historical.listeners.replace(
+                        plan, record, token, row["members"][branch]["proof"])
+                    record["token"] = token
+                    record["installed_runtime"] = list(current)
+                    self.historical._store(self.historical._path(plan), record)
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+                reply = self._fault("install-effect", "original-member-unconfirmed", branch=branch, error=error)
+                original["fault"] = reply["fault"]
+                self.owner._write(self.path, row)
+                return reply
+        try:
+            if work["credential_sha256"] is None:
+                if action == _INSTALL and original["proof"] is None:
+                    if record["phase"] == "ready":
+                        self.historical.listeners.freeze(plan, record, row["members"][branch]["proof"], apply=False)
+                    self.historical.retire_frozen(plan)
+                    plan, record = self._historical_row(row["members"][branch])
+                proof = self._discard_proof(plan, record, port)
+            else:
+                if (record.get("installed_runtime") != list(current)
+                        or record["phase"] != "ready"
+                        or hashlib.sha256(record["token"].encode()).hexdigest() != work["credential_sha256"]
+                        or not self.historical.listeners.ready(plan, record["prepared"], port,
+                                                               record["token"], record["binding"])):
+                    if "fault" in original:
+                        return {"version": VERSION, "status": "unknown", "fault": original["fault"]}
+                    return self._fault("install-observe", "original-listener-unconfirmed", branch=branch)
+                proof = self.historical.listeners.evidence(plan, record)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+            return self._fault("install-observe", "original-effect-unconfirmed", branch=branch, error=error)
+        if proof is None or (original["proof"] is not None and original["proof"] != proof):
+            return self._fault("install-observe", "original-proof-changed", branch=branch)
+        if original["proof"] is None:
+            if action == _READ_INSTALL:
+                return self._fault("install-observe", "original-proof-not-recorded", branch=branch)
+            original["proof"] = proof
+            original.pop("fault", None)
+            self.owner._write(self.path, row)
+        return {"version": VERSION, "status": "installed", "restore": work, "proof": proof}
+
+    def _cleanup(self, action, request):
+        fields = {"binding", "roster_sha256", "original_decision_sha256", "member", "installed_outcome_sha256"}
+        work = request.get("cleanup")
+        if (self.owner.lock is None or request.keys() != {"operation", "version", "cleanup"}
+                or type(request["version"]) is not int or request["version"] != VERSION
+                or type(work) is not dict or work.keys() != fields
+                or not all(_sha(work[key]) for key in fields - {"binding", "member"})):
+            raise ValueError("invalid original branch cleanup")
+        branch, port = _member(work["member"])
+        old, current = _binding(work["binding"])
+        self.owner._check_runtime(current)
+        row = self._saved()
+        if (row is None or old != self._runtime(row["freeze"]) or not self.owner.bindings
+                or self.owner.bindings[-1] != work["binding"]
+                or row["freeze"]["roster_sha256"] != work["roster_sha256"]
+                or row["decision"] != work["original_decision_sha256"]
+                or branch not in row["members"] or row["members"][branch]["member"] != work["member"]):
+            return self._fault("cleanup-intake", "original-binding-not-confirmed", branch=branch)
+        original = row["installed"].get(branch)
+        if (original is None or original["proof"] is None or original["proof"]["kind"] != "retained"
+                or original["restore"]["binding"] != work["binding"]
+                or _installed_digest(original["restore"], original["proof"]) != work["installed_outcome_sha256"]):
+            return self._fault("cleanup-intake", "original-install-not-confirmed", branch=branch)
+        cleanup = row.setdefault("cleanup", {})
+        pending = cleanup.get(branch)
+        if pending is not None and pending["request"] != work:
+            return self._fault("cleanup-intake", "original-cleanup-differs", branch=branch)
+        if action == _READ_CLEAN and (pending is None or pending["proof"] is None):
+            return self._fault("cleanup-observe", "original-cleanup-not-recorded", branch=branch)
+        try:
+            plan, record = self._historical_row(row["members"][branch])
+            if record.get("installed_runtime") != list(current):
+                return self._fault("cleanup-intake", "original-target-changed", branch=branch)
+            if pending is None:
+                if (record["phase"] == "ready"
+                        and self.historical.listeners.evidence(plan, record) != original["proof"]):
+                    return self._fault("cleanup-intake", "original-member-changed", branch=branch)
+                pending = {"request": work, "proof": None}
+                cleanup[branch] = pending
+                self.owner._write(self.path, row)
+            if action == _CLEAN and pending["proof"] is None:
+                if self.historical.retire_frozen(plan).get("status") != "discarded":
+                    return self._fault("cleanup-effect", "original-member-unconfirmed", branch=branch)
+                plan, record = self._historical_row(row["members"][branch])
+            proof = self._discard_proof(plan, record, port)
+            if proof is None or pending["proof"] not in (None, proof):
+                return self._fault("cleanup-observe", "original-proof-unconfirmed", branch=branch)
+            if pending["proof"] is None:
+                pending["proof"] = proof
+                self.owner._write(self.path, row)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+            return self._fault("cleanup-effect", "original-effect-unconfirmed", branch=branch, error=error)
+        return {"version": VERSION, "status": "cleaned", "cleanup": work, "proof": proof}
+
+    def _discard_proof(self, plan, record, port):
+        if (record["phase"] != "released" or "token" in record
+                or not self.historical.listeners.discarded(plan)):
+            return None
+        if any(_process(value).current() for value in record["binding"]["members"]):
+            return None
+        if any(fields[3] == "0A" for fields in _port_rows("self", port)):
+            return None
+        return {"kind": "discard", "processes_gone": True, "mounts_released": True,
+                "listener_closed": True, "authorization_revoked": True}

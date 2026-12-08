@@ -12,6 +12,11 @@ extern crate self as sandproof_controller_service;
 
 pub mod application;
 pub mod capture;
+mod checkpoint_retirement;
+pub use checkpoint_retirement::{
+    CheckpointMaterialCutoff, CheckpointMaterialReaderReleased, CheckpointMaterialRetired,
+    CheckpointMaterialRetirement, DispatchedRestoreTerminalReceipt, FencedRestoreTerminalReceipt,
+};
 pub mod lifecycle_renewal;
 pub use application::BuildWindow;
 #[cfg(feature = "durable")]
@@ -30,7 +35,7 @@ mod workflow;
 pub use host_contract::{
     AdmissionError, AdmissionLimits, BoundedHostConfig, ConsolePolicy, CreateNetwork,
     CreateNetworking, CreateOptions, DEFAULT_STARTUP_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS,
-    HostEvidence, HostSlotContext, WorkerTransportError,
+    HostEvidence, HostSaveBacking, HostSlotContext, WorkerTransportError,
 };
 
 // Original inbox remains only while its assertions move to the current path.
@@ -51,9 +56,18 @@ pub use controller::{
     InternalRetentionLane, InternalTemplate, InternalWorkState, LifecycleAudit,
     LifecycleAuditOperation, LifecycleCreateObservation, LifecycleInboxConfig, LifecycleReadyBasis,
     LifecycleReadyObservation, LifecycleRetentionLane, LifecycleWorkState, Lifetime,
-    MaintenanceConfig, NativeCreateSnapshot, RetirementCandidate, SourceWork, SourceWorkRecord,
+    MaintenanceConfig, MaterialRetirementQuestion, NativeCreateSnapshot, RetirementCandidate,
+    SourceWork, SourceWorkRecord,
 };
 
+#[cfg(all(feature = "durable", unix))]
+pub use controller::{
+    CheckpointMaterialBinding, CheckpointMaterialFile, CheckpointMaterialKind,
+    CheckpointMaterialParent, CheckpointMaterialSource, CheckpointMaterialTarget,
+    CheckpointMaterialWork, CheckpointReadMaterial, FencedRestorePlanInput, HostCheckpointAdoption,
+    HostCheckpointMaterialLimits, HostCheckpointMaterialPlan, HostCheckpointMaterialReservation,
+    HostCheckpointMaterialStatus,
+};
 #[cfg(feature = "durable")]
 pub use dispatch::DispatchResult;
 #[cfg(feature = "durable")]
@@ -110,6 +124,9 @@ pub enum JournalError {
     Conflict,
     IdentifierExhausted,
     MaintenanceCapacity,
+    /// The exact Full material charge exceeded its configured limit before
+    /// this admission applied Pause or wrote Full responsibility.
+    CaptureMaterialQuotaExceeded,
     RevisionConflict,
     ReceiptBeforeDispatch,
     ConflictingReceipt,
@@ -153,6 +170,8 @@ impl Display for JournalError {
             Self::MaintenanceCapacity => {
                 formatter.write_str("configured maintenance capacity exhausted")
             }
+            Self::CaptureMaterialQuotaExceeded => formatter
+                .write_str("configured Full capture material quota exceeded before admission"),
             Self::IdentifierExhausted => {
                 formatter.write_str("controller identifier space exhausted")
             }
@@ -238,3 +257,10 @@ impl From<ContractError> for JournalError {
         Self::Contract(error)
     }
 }
+
+#[cfg(all(feature = "durable", unix))]
+pub use controller::{
+    CheckpointCarrierReader, CheckpointDependencyRelease, CheckpointDependencyReleaseState,
+    CheckpointMaterialFormat, CheckpointMaterialReadVersion, CheckpointMaterialVersion,
+    CheckpointMaterialVersionKey,
+};
