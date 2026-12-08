@@ -20,11 +20,11 @@ The [project plan (#1)](https://github.com/VeriInfra-Lab/sandproof/issues/1) and
 
 The production path includes create, full unload, management-process restart, same-host resume, and destroy with recovery-material reclamation. Recorded revisions have passed the normal two-session/two-cycle real-machine scenario and selected failure scenarios. **These engineering results do not establish complete formal verification or acceptance of every failure interleaving.** Exact revisions, remaining obligations, and proof applicability are maintained only in [proof coverage](docs/proof-coverage.md#current-status).
 
-This is the integration development baseline, not a deployment release. Historical core proofs and component tests apply only to their recorded inputs and assumptions.
+Daily development integrates on `integration`, and promoted baselines live on `main` (latest promoted baseline: `v0.2-deltabox-functional`). Neither branch constitutes a deployment release. Historical core proofs and component tests apply only to their recorded inputs and assumptions.
 
 The first stage requires full snapshots on the same host and loading a restored VM in a paused state. Suspension and restoration must not reset the session's total lifetime. New lifecycle operations require an operation key known to the client before its first send. Existing SDK create calls without a key do not automatically acquire safe retry semantics, and existing TCP/vsock connections are not guaranteed to survive restoration.
 
-Cross-host migration, fork, incremental snapshots, object storage, center high availability, proofs of the complete guest protocol, and RAM recovery after arbitrary VMM death are outside this stage. Template builds and image conversion continue to rely on engineering tests. **Runtime snapshot management, restoration authority, and cleanup decisions are project-owned logic that must be verified in this stage.**
+Cross-host migration, incremental snapshots, object storage, center high availability, proofs of the complete guest protocol, and RAM recovery after arbitrary VMM death are outside the verified stage. Whole-root checkpoint / fork / hot-branch extensions (DeltaBox) are shipped on `main` as **engineering-tested, unverified extensions** outside the minimal v0.3 verification kernel; template builds and image conversion likewise rely on engineering tests. **Runtime snapshot management, restoration authority, and cleanup decisions in the Stage1 core remain project-owned logic targeted by formal verification.**
 
 ## Development entry points
 
@@ -43,10 +43,13 @@ Detailed documentation is currently primarily in Chinese. This English README is
 |---|---|
 | `sandbox-center-core/`, `sandbox-center-store/` | Pure center decisions and persistent coordination through Redis |
 | `controller-core/`, `controller-service/` | Local host control, SQLite, and recovery orchestration |
+| `sandbox-protocol/`, `sandbox-internal/`, `sandbox-data-transport/`, `sandbox-stream-codec/` | Wire protocols, mTLS internal RPCs, and data-plane transport/framing |
+| `sandbox-api/`, `sandbox-center-service/`, `sandbox-host-service/` | Public API shell, center/host service layers, and DeltaBox extensions |
 | `sandbox-node/`, `sandbox-runtime/` | Node protocol integration, physical resource execution, and precise cleanup |
 | `sandbox-center/`, `sandbox-server/` | Assembly entry points for the center and protected host services |
+| `sandbox-guest-core/`, `sandbox-guest-runtime/`, `sandbox-guest-service/` | Experimental Rust guest daemon (`envd`) island (outside the control-plane proof kernel) |
 | `SandboxModel/` | Lean models, properties, and correspondence proofs for designated Rust code |
-| `verification/` | Pinned Charon/Aeneas extraction, toolchain documentation, and proof dependency audits |
+| `verification/` | Pinned Charon/Aeneas extraction, toolchain documentation, and historical proof dependency audits |
 | `scripts/`, `tools/` | Functional checks, proof acceptance, deployment, and development tools |
 | `docs/`, `benchmarks/` | Integrated design and coverage records, plus pinned compatibility and benchmark entry points |
 
@@ -59,11 +62,11 @@ bash scripts/check-function.sh             # Complete Linux baseline checks
 bash scripts/check-function.sh --portable  # macOS development checks; not Linux acceptance
 ```
 
-Before proof development, read the entire [proof workflow](docs/proof-workflow.md) and use its designated service and pinned toolchain. The complete proof acceptance entry point is:
+Before proof development, read the entire [proof workflow](docs/proof-workflow.md) and check current manifest applicability in [proof coverage](docs/proof-coverage.md#current-status). Legacy full-workspace acceptance uses:
 
 ```sh
 scripts/bootstrap-aeneas.sh  # Prepare the pinned toolchain on first use
-scripts/verify-controller.sh
+scripts/verify-controller.sh # Enforces legacy full-workspace .sha256 manifests; see proof-coverage.md for current drift
 ```
 
 Lean is the source of the protocol specification. Charon/Aeneas extracts designated real Rust into Lean functions, whose correspondence with the specification is then proved. Extraction is limited by the pinned toolchain's supported subset and external contracts. Model theorems, implementation correspondence, native tests, and Linux/KVM experiments are reported separately. Existing results apply only to their recorded code, inputs, failure models, and assumptions; they do not establish complete verification of the system, virtualization isolation, or the underlying OS.
