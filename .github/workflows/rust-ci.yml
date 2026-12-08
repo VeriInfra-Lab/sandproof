@@ -35,6 +35,7 @@ jobs:
         if: steps.promotion.outputs.checked != 'true'
         env:
           SANDPROOF_CHECK_EVENTS: ${{ runner.temp }}/rust-check-events.jsonl
+          SANDPROOF_STAGE1_LIGHT_JOBS: "4"
         # The full workspace includes real Redis-backed component contracts.
         # Missing sealed material must fail before the original check entry.
         run: |
