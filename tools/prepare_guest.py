@@ -101,9 +101,10 @@ def source_inputs(source):
 
 def build_environment(paths, target):
     toolchain = paths['toolchain_bin']
+    build_jobs = str(max(2, min(32, (os.cpu_count() or 2) // 2)))
     return dict(PATH=str(toolchain) + ':/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL='C',
                 CARGO_HOME=str(paths['cargo_home']), CARGO_TARGET_DIR=str(target),
-                CARGO_NET_OFFLINE='true', CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0',
+                CARGO_NET_OFFLINE='true', CARGO_BUILD_JOBS=build_jobs, CARGO_INCREMENTAL='0',
                 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='false',
                 RUSTC=str(toolchain / 'rustc'), GIT_TERMINAL_PROMPT='0',
                 GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null')

@@ -235,5 +235,7 @@ if __name__=='__main__':
         # Do not print credentials, arbitrary errors, private paths or logs.
         print(json.dumps(failure_summary(error)),flush=True)
         raise SystemExit(1) from None
+    if isinstance(report, int):
+        raise SystemExit(report)
     print(json.dumps(dict(status='passed',candidate=report['services']['candidate'],
                          mandatory_cases=[case['id'] for case in report['dk']['cases']])),flush=True)

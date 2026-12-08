@@ -205,6 +205,7 @@ class Preparation(unittest.TestCase):
                 preparation.check_candidate_arguments(command, self.config)
             args, kwargs = read.call_args
             self.assertEqual(args[0], command + ['--check-arguments'])
+            self.assertEqual(args[1]['PYTHONPATH'], str(self.root / 'checkout'))
             self.assertNotIn('APP_PRIVATE_KEY', args[1])
             self.assertEqual((kwargs['timeout'], kwargs['max_bytes']), (15, 1024))
 

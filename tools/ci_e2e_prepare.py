@@ -22,8 +22,9 @@ def build_environment(config):
     caches = {name: str(private_path(config[name], directory=True))
               for name in ('cargo_home', 'uv_cache', 'rustup_home', 'cargo_target')}
     tools = str(private_path(config['toolchain_bin'], directory=True))
+    build_jobs = str(max(2, min(32, (os.cpu_count() or 2) // 2)))
     return dict(PATH=tools + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-                CARGO_BUILD_JOBS='2', CARGO_NET_OFFLINE='true', UV_OFFLINE='true',
+                CARGO_BUILD_JOBS=build_jobs, CARGO_NET_OFFLINE='true', UV_OFFLINE='true',
                 # One controlled test build for DK and Harbor alike. Ordinary
                 # deployment releases do not include these debug-only faults.
                 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='true',
@@ -98,7 +99,8 @@ def check_candidate_arguments(command, config):
                                  ('center_host_faults.py', 'harbor_generic_chain.py')}
             or '--check-arguments' in command):
         raise ValueError('original candidate DK or task command required')
-    result = bounded_json_command([*command, '--check-arguments'], build_environment(config),
+    env = dict(build_environment(config), PYTHONPATH=str(checkout))
+    result = bounded_json_command([*command, '--check-arguments'], env,
                                   timeout=15, max_bytes=1024)
     if (type(result) is not dict or result.get('arguments_valid') is not True
             or result != dict(entry=Path(command[1]).name, arguments_valid=True)):
