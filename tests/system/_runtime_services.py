@@ -182,7 +182,8 @@ class RuntimeServices:
                 retained_sessions,private_builds=None,registry_config=None,extra_credentials=None,
                 activation_ceiling_bytes=None,hot_fanout=None,checkpoint_save=None,checkpoint_cold=None,
                 checkpoint_restore=False,checkpoint_tools=None,checkpoint_matrix=None,
-                checkpoint_matrix_revisions=None,checkpoint_product_source=None):
+                checkpoint_matrix_revisions=None,checkpoint_product_source=None,
+                result_retention_ms=None):
         redis_operation_timeout_ms=validate_redis_operation_timeout_ms(args.redis_operation_timeout_ms)
         if os.geteuid()!=0 or not 1<=len(native_pools)<=2 or len(native_pools)!=len(registered_catalogs):
             raise ValueError('explicit isolated root host cohort required')
@@ -339,7 +340,8 @@ class RuntimeServices:
             artifact_address='127.0.0.1:'+str(artifact_port),redis_address='127.0.0.1:'+str(redis_port),
             password=password,key=key,retained_sessions=retained_sessions,registry=registry,versions=versions,
             capture_settings=captures,private_builds=private_builds,private_build_boundary=private_boundary,extra_credentials=extra_credentials,
-            redis_operation_timeout_ms=redis_operation_timeout_ms, matrix_revisions=checkpoint_matrix_revisions)
+            redis_operation_timeout_ms=redis_operation_timeout_ms, matrix_revisions=checkpoint_matrix_revisions,
+            **({} if result_retention_ms is None else dict(result_retention_ms=result_retention_ms)))
         if hot_fanout is not None:
             from _hot_fanout_config import protected_configs
             protected_configs(center,host_configs,hot_fanout)

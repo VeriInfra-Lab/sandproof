@@ -99,7 +99,7 @@ def validate_redis_operation_timeout_ms(value):
 def render(native_pools, *, registered_catalogs, deployment, center_root, host_tls_roots, host_addresses,
            public_address, artifact_address, redis_address, password, key, retained_sessions,
            registry, versions, capture_settings, private_builds=None, private_build_boundary=None,extra_credentials=None,
-           redis_operation_timeout_ms=1000, matrix_revisions=None):
+           redis_operation_timeout_ms=1000, matrix_revisions=None, result_retention_ms=RESULT_RETENTION_MS):
     """Render one explicit protected product configuration per role.
 
     This function neither computes Rust canonical descriptor digests nor models
@@ -107,6 +107,8 @@ def render(native_pools, *, registered_catalogs, deployment, center_root, host_t
     approved capacities; this fixture never increases them to force success.
     """
     redis_operation_timeout_ms=validate_redis_operation_timeout_ms(redis_operation_timeout_ms)
+    if type(result_retention_ms) is not int or result_retention_ms <= 0:
+        raise ValueError('positive integer center result retention required')
     if (not native_pools or len(native_pools) != len(host_addresses)
             or len(native_pools) != len(host_tls_roots) or len(native_pools) != len(registered_catalogs)
             or len(native_pools) > 2
@@ -253,7 +255,7 @@ def render(native_pools, *, registered_catalogs, deployment, center_root, host_t
             stream_timeout_ms=900000),
         bounds=dict(max_nodes=len(nodes), max_templates_per_node=max(host['template_cache']['max_entries'] for host in hosts),
             max_sandboxes=max_records, operations_per_sandbox=OPERATIONS,
-            max_options_bytes=OPTIONS_BYTES, result_retention_ms=RESULT_RETENTION_MS, platform=platform),
+            max_options_bytes=OPTIONS_BYTES, result_retention_ms=result_retention_ms, platform=platform),
         tenants=[dict(tenant=str(value['tenant']),limit=copy.deepcopy(tenant)) for value in credentials], nodes=nodes,
         template_registry=copy.deepcopy(registry), metadata_budget=dict(max_certificate_bytes=CERTIFICATE_BYTES),
         private_builds=copy.deepcopy(private_builds),
