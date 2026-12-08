@@ -1,0 +1,328 @@
+import SandproofActualRecord.UnloadRetainedRoutes
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+
+namespace SandboxModel.Stage1Protocol.ValidatedUnload
+open SandproofStage1RequestRust sandproof_controller_service
+open controller.lifecycle_inbox.model controller.lifecycle_inbox.native_retirement
+open controller.lifecycle_inbox.renewal_confirmation controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority
+open InboxValidation
+noncomputable section
+set_option autoImplicit false
+
+/-- A semantic constraint on every stored Unload in this particular session. -/
+def Mapped (row : Session) (entry : Entry) : Prop :=
+  ∀ source capture, entry.intent.request.operation = .Unload source capture → row.local.isSome = true
+
+private theorem entry_mapped (encode : UnloadResolution.Encoding) (inbox : Inbox) (row : Session)
+    (entry : Entry) (context : AuthenticatedCenterContext) (kind : Usize)
+    (checked : InboxEntry.entryView encode inbox row entry context = .ok (.Ok kind)) : Mapped row entry := by
+  unfold InboxEntry.entryView at checked
+  obtain ⟨unloaded, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+  cases unloaded with
+  | Err err => simp at rest
+  | Ok accepted =>
+    dsimp only at rest
+    split at rest
+    · simp [InboxEntry.corrupt] at rest
+    obtain ⟨count, _, last⟩ := InboxLoad.bind_success_value _ _ _ rest
+    split at last
+    · simp [InboxEntry.corrupt] at last
+    intro source capture op
+    cases localRow : row.local with
+    | some b => rfl
+    | none => simp [InboxEntry.operationResult, op, localRow, InboxEntry.corrupt] at last
+
+/-- The successful counter update keeps this entry's own accepted version. -/
+private theorem counted_version (start final : EntrySummary) (version : U64) (kind : Usize)
+    (counted : incrementKind start version kind = .ok (.Ok final)) : final.maximum = version := by
+  unfold incrementKind at counted
+  split at counted <;> try simp at counted
+  split at counted <;> try simp at counted
+  split at counted <;> simp at counted
+  exact congrArg EntrySummary.maximum counted.symm
+
+def Stored (row : Session) (entry : Entry) : Prop :=
+  entry.intent.accepted_version.val ≤ row.current_version.val ∧ Mapped row entry
+
+private theorem entries_mapped (encode : UnloadResolution.Encoding) (inbox : Inbox)
+    (row : Session) (context : AuthenticatedCenterContext) (entries : List Entry) (start final : EntrySummary)
+    (checked : entryScan encode inbox row context entries start = .ok (.Ok final)) :
+    start.maximum.val ≤ final.maximum.val ∧
+      ∀ entry ∈ entries, entry.intent.accepted_version.val ≤ final.maximum.val ∧ Mapped row entry := by
+  induction entries generalizing start with
+  | nil =>
+    simp [entryScan] at checked
+    simp [checked]
+  | cons entry tail ih =>
+    rw [entryScan] at checked
+    split at checked
+    · simp at checked
+    rename_i increasing
+    split at checked
+    · simp at checked
+    obtain ⟨result, read, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+    cases result with
+    | Err err => simp at rest
+    | Ok kind =>
+      obtain ⟨counted, update, next⟩ := InboxLoad.bind_success_value _ _ _ rest
+      cases counted with
+      | Err err => simp at next
+      | Ok state =>
+        have version := counted_version start state entry.intent.accepted_version kind update
+        obtain ⟨lastBound, others⟩ := ih state next
+        rw [version] at lastBound
+        have inc : ¬entry.intent.accepted_version.val ≤ start.maximum.val := increasing
+        exact ⟨by omega, List.forall_mem_cons.mpr
+          ⟨⟨lastBound, entry_mapped encode inbox row entry context kind read⟩, others⟩⟩
+
+private theorem session_summary {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (idx : Usize) (row : Session) (context : AuthenticatedCenterContext)
+    (checked : sessionView saved terminal renewal unload inbox idx row context = .ok (.Ok ())) :
+    ∃ summary, entryScan unload inbox row context row.entries.val initialSummary = .ok (.Ok summary) ∧
+      SummaryFields inbox row summary := by
+  unfold sessionView at checked
+  obtain ⟨shape, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+  cases shape with
+  | Err err => simp at rest
+  | Ok accepted =>
+    obtain ⟨renewed, _, more⟩ := InboxLoad.bind_success_value _ _ _ rest
+    cases renewed with
+    | Err err => simp at more
+    | Ok accepted =>
+      obtain ⟨ordered, read, done_⟩ := InboxLoad.bind_success_value _ _ _ more
+      cases ordered with
+      | Err err => simp at done_
+      | Ok final =>
+        dsimp only at done_
+        cases lineage : InboxLineage.expectedResult row with
+        | Err err => simp [lineage] at done_
+        | Ok success =>
+          simp only [lineage] at done_
+          split at done_
+          · rename_i summary
+            exact ⟨final, read, summary⟩
+          · simp [rejected] at done_
+
+private theorem sessions_summaries {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (context : AuthenticatedCenterContext) (rows : List Session) (idx : Usize)
+    (checked : sessionsView saved terminal renewal unload inbox context rows idx = .ok (.Ok ())) :
+    ∀ row ∈ rows, ∃ summary,
+      entryScan unload inbox row context row.entries.val initialSummary = .ok (.Ok summary) ∧
+      SummaryFields inbox row summary := by
+  induction rows generalizing idx with
+  | nil => simp
+  | cons row tail ih =>
+    rw [sessionsView] at checked
+    obtain ⟨next, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+    obtain ⟨result, read, more⟩ := InboxLoad.bind_success_value _ _ _ rest
+    cases result with
+    | Err err => simp at more
+    | Ok accepted =>
+      exact List.forall_mem_cons.mpr ⟨session_summary saved terminal renewal unload inbox idx row context read, ih next more⟩
+
+/-- Invert the generated validator. Earlier guards may cut the traversal short,
+but a successful return has checked every entry of every session. -/
+theorem validated_session_summaries {R T N U B : Type} (saved : RetirementEncoding R)
+    (terminal : TerminalEncoding T) (renewal : RenewalEncoding N) (unload : UnloadEncoding U)
+    (graphic : capture.GraphicBytes B) (inbox : Inbox)
+    (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ())) :
+    ∃ context, ∀ row ∈ inbox.sessions.val, ∃ summary,
+      entryScan unload.encode inbox row context row.entries.val initialSummary = .ok (.Ok summary) ∧
+      SummaryFields inbox row summary := by
+  unfold Inbox.validate_using at passed
+  obtain ⟨config, _, checked⟩ := InboxLoad.bind_success_value _ _ _ passed
+  cases config
+  · simp at checked
+  simp only [↓reduceIte, lift, bind_tc_ok] at checked
+  split at checked
+  · simp at checked
+  split at checked
+  · simp at checked
+  obtain ⟨context, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+  split at rest
+  · simp at rest
+  obtain ⟨badLane, _, afterLanes⟩ := InboxLoad.bind_success_value _ _ _ rest
+  cases badLane
+  case true => simp at afterLanes
+  rw [RetiredIdentity.candidate_retired_contract] at afterLanes
+  cases retired : RetiredIdentity.remainingConflict inbox 0 <;>
+    simp only [retired, RetiredIdentity.validationResult, Bool.false_eq_true, ↓reduceIte,
+      core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+      core.option.Option.as_ref, SandproofFoundationsRust.core.option.Option.as_ref] at afterLanes
+  case true => simp at afterLanes
+  obtain ⟨badHost, _, afterHost⟩ := InboxLoad.bind_success_value _ _ _ afterLanes
+  cases badHost
+  case true => simp at afterHost
+  rw [owners_result_spec] at afterHost
+  by_cases owners : OwnersValid inbox
+  · simp only [owners, ↓reduceIte, bind_tc_ok, core.slice.Slice.iter,
+      core.iter.traits.iterator.Iterator.enumerate.trait_default,
+      core.iter.traits.iterator.Iterator.enumerate.default] at afterHost
+    change sessionsLoop saved terminal renewal unload inbox context
+      (RetiredIdentity.enumCursor (alloc.vec.Vec.deref inbox.sessions) 0#usize) = _ at afterHost
+    rw [sessions_loop_refines] at afterHost
+    refine ⟨context, ?_⟩
+    simpa [alloc.vec.Vec.deref] using
+      sessions_summaries saved terminal renewal.encode unload.encode inbox context _ _ afterHost
+  · simp [owners] at afterHost
+
+theorem validated_unloads_mapped {R T N U B : Type} (saved : RetirementEncoding R)
+    (terminal : TerminalEncoding T) (renewal : RenewalEncoding N) (unload : UnloadEncoding U)
+    (graphic : capture.GraphicBytes B) (inbox : Inbox)
+    (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ())) :
+    ∀ row ∈ inbox.sessions.val, ∀ entry ∈ row.entries.val, Stored row entry := by
+  obtain ⟨context, rows⟩ := validated_session_summaries saved terminal renewal unload graphic inbox passed
+  intro row member entry retained
+  obtain ⟨summary, read, fields⟩ := rows row member
+  obtain ⟨bound, mapped⟩ := (entries_mapped unload.encode inbox row context _ _ summary read).2 entry retained
+  exact ⟨fields.1.symm ▸ bound, mapped⟩
+
+end
+end SandboxModel.Stage1Protocol.ValidatedUnload
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ValidatedUnload.validated_session_summaries
+#audit_controller_proof SandboxModel.Stage1Protocol.ValidatedUnload.validated_unloads_mapped
+
+namespace SandproofActualRecordRust.ValidatedUnloadMapping
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink UnloadCommitOrigin
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+open SandproofStage1RequestRust.sandproof_controller_service.application.coordinator.lifecycle_intent (DataRevocation)
+open SandproofParentCommitRust.ErrorTransport
+noncomputable section
+set_option autoImplicit false
+
+variable [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+
+/-- A present row from the actual loader passed the original validator.
+Neither representability of other possible decodes nor an encoder law is needed. -/
+theorem loaded_unloads (begun : Begun) (ns : Str) (inbox : model.Inbox) (owner : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner)) :
+    ∀ row ∈ inbox.sessions.val, ∀ entry ∈ row.entries.val, ValidatedUnload.Stored row entry := by
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad at loaded
+  rw [InboxLoad.load_control_flow_refines] at loaded
+  obtain ⟨_, _, body⟩ := InboxLoad.load_success_body _ _ _ _ _ _ loaded
+  rcases body with ⟨_, _, _, _, _, _, _, _, _, _, _, _, passed⟩
+  exact ValidatedUnload.validated_unloads_mapped _ _ _ _ _ inbox passed
+
+variable [FileHandle] (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+    (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
+    (value : model.LifecycleWorkState) (returned : controller.ControllerJournal)
+    (called : proof_public_journal hook journal intent context () = .ok (.Ok value, returned, ()))
+
+include unloading called in
+/-- Both the retained and the fresh branch return the input intent, its currency
+relative to this row, and a present local mapping. -/
+theorem successful_state :
+    value.intent = intent ∧ intent.accepted_version.val ≤ value.current_session_version.val ∧
+    value.current = decide (intent.accepted_version = value.current_session_version) ∧
+    ∃ binding, value.local = some binding := by
+  obtain ⟨begun, after, ns, start, borrow, ⟨owner, replay | ⟨recorded, committed⟩⟩, _⟩ :=
+    (journal_success_iff journal intent context value returned).mp called
+  · cases (recording_iff intent context begun ns _ owner unloading).mp replay with
+    | replay inbox _ s e _ loaded admitted found read full =>
+      obtain ⟨row, entry, hs, he, complete, rfl⟩ := full
+      obtain ⟨bound, mapped⟩ := loaded_unloads begun ns inbox owner loaded row
+        (List.mem_of_getElem? hs) entry (List.mem_of_getElem? he)
+      obtain ⟨src, cap, op⟩ := unloading
+      have present := mapped src cap (complete ▸ op)
+      cases localRow : row.local with
+      | none => simp [localRow] at present
+      | some b =>
+        exact ⟨complete, complete ▸ bound, by simp [InboxState.workState, complete], b, localRow⟩
+  · cases (recording_iff intent context begun ns _ owner unloading).mp recorded with
+    | recorded inbox next afterLoad _ s e _ loaded _ absent _ _ _ =>
+      obtain ⟨row, origin⟩ := (UnloadTargetSession.recorded_row_iff intent context begun ns inbox
+        afterLoad unloading loaded absent value owner).mp recorded
+      obtain ⟨complete, version, current, _⟩ := UnloadTargetSession.fresh_state intent context inbox
+        afterLoad value owner row origin
+      obtain ⟨src, cap, op⟩ := unloading
+      obtain ⟨_, _, b, _, mapped⟩ := UnloadTargetSession.fresh_binding intent context inbox
+        afterLoad value owner row src cap op origin
+      exact ⟨complete, by simp [version], by simp [version, current], b, mapped⟩
+
+include unloading called in
+/-- Strictly older and current are the only cases. The sandbox comes from this
+very reply in both, including when no revocation is selected. -/
+theorem successful_dispatch :
+    ∃ binding, value.local = some binding ∧
+      journalDecision journal intent context = .ok ((.Ok value, returned, ()),
+        if intent.accepted_version.val < value.current_session_version.val then .None
+        else .Sandbox binding.sandbox) := by
+  obtain ⟨_, bound, currency, binding, mapped⟩ := successful_state journal intent context unloading value returned called
+  obtain ⟨src, cap, op⟩ := unloading
+  refine ⟨binding, mapped, ?_⟩
+  by_cases same : intent.accepted_version = value.current_session_version
+  · simp [journalDecision, called, toRequestRustResult, CoordinatorRevocation.success,
+      CoordinatorRevocation.selected, CoordinatorRevocation.endsAccess, op, currency, mapped, same]
+  · have ne : intent.accepted_version.val ≠ value.current_session_version.val := by
+      simpa only [UScalar.eq_equiv] using same
+    have older : intent.accepted_version.val < value.current_session_version.val := by omega
+    simp [journalDecision, called, toRequestRustResult, CoordinatorRevocation.success,
+      CoordinatorRevocation.selected, CoordinatorRevocation.endsAccess, op, currency, mapped, same, older]
+
+private theorem public_of_decision (reply : JournalReply) (action : DataRevocation)
+    (observed : journalDecision journal intent context = .ok (reply, action)) :
+    proof_public_journal hook journal intent context () = .ok reply := by
+  unfold journalDecision at observed
+  obtain ⟨calledReply, actual, rest⟩ := InboxLoad.bind_success_value _ _ _ observed
+  obtain ⟨selected, _, both⟩ := InboxLoad.bind_success_value _ _ _ rest
+  have eq : calledReply = reply ∧ selected = action := by simpa using both
+  exact eq.1 ▸ actual
+
+include unloading in
+/-- Unconditional on a successful journal premise: observing success with no
+revocation is equivalent to the same successful call returning a strictly older intent. -/
+theorem no_action_iff_older :
+    journalDecision journal intent context = .ok ((.Ok value, returned, ()), .None) ↔
+      proof_public_journal hook journal intent context () = .ok (.Ok value, returned, ()) ∧
+      intent.accepted_version.val < value.current_session_version.val := by
+  constructor
+  · intro observed
+    have publicRun := public_of_decision journal intent context _ _ observed
+    refine ⟨publicRun, ?_⟩
+    obtain ⟨b, _, dispatch⟩ := successful_dispatch journal intent context unloading value returned publicRun
+    rw [observed] at dispatch
+    by_contra newer
+    simp [newer] at dispatch
+  · rintro ⟨publicRun, older⟩
+    obtain ⟨b, _, dispatch⟩ := successful_dispatch journal intent context unloading value returned publicRun
+    simpa [older] using dispatch
+
+include unloading in
+theorem target_iff_current (sandbox : U64) :
+    journalDecision journal intent context = .ok ((.Ok value, returned, ()), .Sandbox sandbox) ↔
+      proof_public_journal hook journal intent context () = .ok (.Ok value, returned, ()) ∧
+      intent.accepted_version = value.current_session_version ∧
+      ∃ binding, value.local = some binding ∧ binding.sandbox = sandbox := by
+  constructor
+  · intro observed
+    have ran := public_of_decision journal intent context _ _ observed
+    obtain ⟨_, bound, _, _⟩ := successful_state journal intent context unloading value returned ran
+    obtain ⟨binding, mapped, dispatch⟩ := successful_dispatch journal intent context unloading value returned ran
+    rw [observed] at dispatch
+    split at dispatch
+    · simp at dispatch
+    · rename_i recent
+      refine ⟨ran, ?_, binding, mapped, ?_⟩
+      · rw [UScalar.eq_equiv]
+        omega
+      · simpa using dispatch.symm
+  · rintro ⟨ran, same, binding, mapped, rfl⟩
+    obtain ⟨other, found, dispatch⟩ := successful_dispatch journal intent context unloading value returned ran
+    rw [mapped] at found
+    cases found
+    simpa [same] using dispatch
+
+end
+end SandproofActualRecordRust.ValidatedUnloadMapping
+
+#audit_controller_proof SandproofActualRecordRust.ValidatedUnloadMapping.loaded_unloads
+#audit_controller_proof SandproofActualRecordRust.ValidatedUnloadMapping.successful_state
+#audit_controller_proof SandproofActualRecordRust.ValidatedUnloadMapping.successful_dispatch
+#audit_controller_proof SandproofActualRecordRust.ValidatedUnloadMapping.no_action_iff_older
+#audit_controller_proof SandproofActualRecordRust.ValidatedUnloadMapping.target_iff_current

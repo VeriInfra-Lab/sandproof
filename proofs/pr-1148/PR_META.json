@@ -1,0 +1,24 @@
+{
+  "number": 1148,
+  "headRefName": "codex/proof/635-unload-terminal-guard",
+  "headRefOid": "3fefb360568dd8d4239473790326ef04331d4a8d",
+  "baseRefName": "codex/proof/635-ready-snapshot-return",
+  "isDraft": true,
+  "title": "feat(proof): 证明当前终态请求必为 Destroy 并连接 Unload 守卫",
+  "merge_base": "e373bed48a1610903cb7787b1c6f92ff0b99104c",
+  "lean_files": [
+    "verification/experiments/stage1-protocol/before-admission-origin/BeforeAdmissionMetadata.lean.in",
+    "verification/experiments/stage1-protocol/before-admission-origin/CurrentUnloadOrigin.lean.in",
+    "verification/experiments/stage1-protocol/before-admission-origin/LoadedOrigin.lean.in",
+    "verification/experiments/stage1-protocol/before-admission-origin/ObservationOrigin.lean.in",
+    "verification/experiments/stage1-protocol/before-admission-origin/StoredOriginLookup.lean.in",
+    "verification/experiments/stage1-protocol/before-admission-origin/ValidatedInboxOrigin.lean.in",
+    "verification/experiments/stage1-protocol/before-admission-origin/ValidatedOrigin.lean.in",
+    "verification/experiments/stage1-protocol/unload-parent-link/ready-origin/ReadyCurrentEntry.lean.in",
+    "verification/experiments/stage1-protocol/unload-parent-link/ready-origin/ReadyOriginBinding.lean.in",
+    "verification/experiments/stage1-protocol/unload-parent-link/ready-origin/ReadyReadGates.lean.in",
+    "verification/experiments/stage1-protocol/unload-parent-link/ready-origin/ReadyReturnedSnapshot.lean.in"
+  ],
+  "rs_count": 0,
+  "total_files": 21
+}

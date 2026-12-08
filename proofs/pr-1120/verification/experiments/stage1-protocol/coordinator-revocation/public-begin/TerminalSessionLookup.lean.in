@@ -1,0 +1,355 @@
+import SandproofActualRecord.ValidatedUnloadMapping
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+
+namespace SandboxModel.Stage1Protocol.LateCreate
+open SandproofStage1RequestRust sandproof_controller_service
+open controller.lifecycle_inbox.model controller.lifecycle_inbox.native_retirement
+open controller.lifecycle_inbox.renewal_confirmation controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority InboxValidation InboxRecord
+noncomputable section
+set_option autoImplicit false
+
+private theorem checked_scan {R T N U B : Type} (saved : RetirementEncoding R)
+    (terminal : TerminalEncoding T) (renewal : RenewalEncoding N) (unload : UnloadEncoding U)
+    (graphic : capture.GraphicBytes B) (inbox : Inbox)
+    (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ())) :
+    ∃ ctx, sessionsView saved terminal renewal.encode unload.encode inbox ctx inbox.sessions.val 0#usize = .ok (.Ok ()) := by
+  unfold Inbox.validate_using at passed
+  obtain ⟨config, _, checked⟩ := InboxLoad.bind_success_value _ _ _ passed
+  cases config
+  · simp at checked
+  simp only [↓reduceIte, lift, bind_tc_ok] at checked
+  split at checked
+  · simp at checked
+  split at checked
+  · simp at checked
+  obtain ⟨context, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+  split at rest
+  · simp at rest
+  obtain ⟨badLane, _, afterLanes⟩ := InboxLoad.bind_success_value _ _ _ rest
+  cases badLane
+  case true => simp at afterLanes
+  rw [RetiredIdentity.candidate_retired_contract] at afterLanes
+  cases retired : RetiredIdentity.remainingConflict inbox 0 <;>
+    simp only [retired, RetiredIdentity.validationResult, Bool.false_eq_true, ↓reduceIte,
+      core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+      core.option.Option.as_ref, SandproofFoundationsRust.core.option.Option.as_ref] at afterLanes
+  case true => simp at afterLanes
+  obtain ⟨badHost, _, afterHost⟩ := InboxLoad.bind_success_value _ _ _ afterLanes
+  cases badHost
+  case true => simp at afterHost
+  rw [owners_result_spec] at afterHost
+  by_cases owners : OwnersValid inbox
+  · simp only [owners, ↓reduceIte, bind_tc_ok, core.slice.Slice.iter,
+      core.iter.traits.iterator.Iterator.enumerate.trait_default,
+      core.iter.traits.iterator.Iterator.enumerate.default] at afterHost
+    change sessionsLoop saved terminal renewal unload inbox context
+      (RetiredIdentity.enumCursor (alloc.vec.Vec.deref inbox.sessions) 0#usize) = _ at afterHost
+    rw [sessions_loop_refines] at afterHost
+    exact ⟨context, by simpa [alloc.vec.Vec.deref] using afterHost⟩
+  · simp [owners] at afterHost
+
+private theorem shape_separates {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (inbox : Inbox) (idx : Usize) (row : Session)
+    (ok : SessionShape.validateView saved terminal inbox idx row = .ok (.Ok ())) :
+    ∀ old ∈ inbox.sessions.val.take idx.val, old.id ≠ row.id := by
+  intro old retained same
+  have conflict : ∃ other ∈ inbox.sessions.val.take idx.val, SessionShape.PriorConflict other row :=
+    ⟨old, retained, Or.inl same⟩
+  unfold SessionShape.validateView at ok
+  obtain ⟨result, _, rest⟩ := InboxLoad.bind_success_value _ _ _ ok
+  cases result with
+  | Err e => simp at rest
+  | Ok u =>
+    cases u
+    dsimp only at rest
+    by_cases before : SessionShape.BeforePrior inbox row
+    · rw [if_pos before] at rest
+      by_cases bound : idx.val ≤ inbox.sessions.val.length
+      · rw [if_pos bound, if_pos conflict] at rest
+        simp [SessionShape.corrupt, SavedRetirement.corrupt] at rest
+      · simp [bound] at rest
+    · simp [before, SessionShape.corrupt, SavedRetirement.corrupt] at rest
+
+/-- The entry belongs to this session and is the sole occurrence of its full key. -/
+def BoundEntry (inbox : Inbox) (row : Session) (entry : Entry) : Prop :=
+  entry.intent.request.binding.session = row.id ∧
+  InboxEntry.countSessions entry.intent.request.binding.key inbox.sessions.val = 1
+
+private theorem entry_checked (encode : UnloadResolution.Encoding) (inbox : Inbox) (row : Session)
+    (entry : Entry) (ctx : AuthenticatedCenterContext) (kind : Usize)
+    (checked : InboxEntry.entryView encode inbox row entry ctx = .ok (.Ok kind)) :
+    BoundEntry inbox row entry := by
+  unfold InboxEntry.entryView at checked
+  obtain ⟨r, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+  cases r with
+  | Err e => simp at rest
+  | Ok u =>
+    cases u
+    dsimp only at rest
+    split at rest
+    · simp [InboxEntry.corrupt] at rest
+    rename_i prefixOK
+    obtain ⟨n, counted, last⟩ := InboxLoad.bind_success_value _ _ _ rest
+    split at last
+    · simp [InboxEntry.corrupt] at last
+    rename_i one
+    refine ⟨?_, ?_⟩
+    · by_contra different
+      simp [InboxEntry.prefixInvalid, different] at prefixOK
+    · have oneVal : n.val = 1 := by simpa using one
+      let count := InboxEntry.countSessions entry.intent.request.binding.key inbox.sessions.val
+      by_cases fits : count < 2^UScalarTy.Usize.numBits
+      · rw [InboxEntry.count_result_ok _ fits] at counted
+        exact (congrArg UScalar.val (Result.ok_injective counted)).trans oneVal
+      · rw [InboxEntry.count_result_overflow _ (Nat.le_of_not_gt fits)] at counted
+        simp at counted
+
+private abbrev version (entry : Entry) := entry.intent.accepted_version
+
+private theorem entry_scan (encode : UnloadResolution.Encoding) (inbox : Inbox) (row : Session)
+    (ctx : AuthenticatedCenterContext) (entries : List Entry) (start final : EntrySummary)
+    (checked : entryScan encode inbox row ctx entries start = .ok (.Ok final)) :
+    (entries.map version).Nodup ∧
+    ∀ entry ∈ entries, start.maximum.val < (version entry).val ∧ BoundEntry inbox row entry := by
+  induction entries generalizing start with
+  | nil => simp
+  | cons head tail ih =>
+    rw [entryScan] at checked
+    split at checked
+    · simp at checked
+    rename_i above
+    have greater : start.maximum.val < (version head).val := by apply Nat.lt_of_not_ge; exact above
+    split at checked
+    · simp at checked
+    obtain ⟨r, read, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+    cases r with
+    | Err e => simp at rest
+    | Ok kind =>
+      obtain ⟨count, updated, cont⟩ := InboxLoad.bind_success_value _ _ _ rest
+      cases count with
+      | Err e => simp at cont
+      | Ok next =>
+        have vmax : next.maximum = version head := by
+          unfold incrementKind at updated
+          split at updated <;> try simp at updated
+          split at updated <;> try simp at updated
+          split at updated <;> simp at updated
+          exact congrArg EntrySummary.maximum updated.symm
+        obtain ⟨distinct, others⟩ := ih next cont
+        rw [vmax] at others
+        refine ⟨List.nodup_cons.mpr ⟨?_,distinct⟩, List.forall_mem_cons.mpr ⟨⟨greater,entry_checked _ _ _ _ _ _ read⟩, ?_⟩⟩
+        · rintro h
+          obtain ⟨other, mem, eq⟩ := List.mem_map.mp h
+          have gt := (others other mem).1
+          simp [eq] at gt
+        · intro e mem
+          exact ⟨Nat.lt_trans greater (others e mem).1, (others e mem).2⟩
+
+/-- A successful scan checks every new row against exactly the before already traversed. -/
+private theorem scan_ids {R T : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : InboxRenewal.Encoding) (unload : UnloadResolution.Encoding) (inbox : Inbox)
+    (ctx : AuthenticatedCenterContext) (before rows : List Session) (idx : Usize)
+    (frame : inbox.sessions.val = before ++ rows) (offset : idx.val = before.length)
+    (distinct : (before.map Session.id).Nodup)
+    (checked : sessionsView saved terminal renewal unload inbox ctx rows idx = .ok (.Ok ())) :
+    (inbox.sessions.val.map Session.id).Nodup := by
+  induction rows generalizing before idx with
+  | nil => simpa [frame] using distinct
+  | cons row tail ih =>
+    have inside : idx.val < inbox.sessions.val.length := by simp [frame,offset]
+    let next := Usize.ofNatCore (idx.val + 1) (by scalar_tac)
+    have exactNext : next.val = idx.val + 1 := rfl
+    rw [sessionsView, SessionShape.index_add_one idx next exactNext] at checked
+    simp only [bind_tc_ok] at checked
+    obtain ⟨r, session, cont⟩ := InboxLoad.bind_success_value _ _ _ checked
+    cases r with
+    | Err e => simp at cont
+    | Ok _ =>
+      unfold sessionView at session
+      obtain ⟨r, shape, rest⟩ := InboxLoad.bind_success_value _ _ _ session
+      cases r with
+      | Err e => simp at rest
+      | Ok _ =>
+        have absent : row.id ∉ before.map Session.id := by
+          rintro h
+          obtain ⟨old, member, same⟩ := List.mem_map.mp h
+          apply shape_separates saved terminal inbox idx row shape old _ same
+          simpa [frame,offset] using member
+        apply ih (before ++ [row]) next (by simpa using frame) (by simp [exactNext,offset]) _ cont
+        simpa [List.nodup_append, distinct] using absent
+
+/-- The actual validator binds every retained intent to its enclosing session ID and
+rejects duplicate IDs even when the matching keys occur in different session rows. -/
+theorem validated_rows {R T N U B : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : capture.GraphicBytes B) (inbox : Inbox)
+    (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ())) :
+    (inbox.sessions.val.map Session.id).Nodup ∧
+    ∀ row ∈ inbox.sessions.val, (row.entries.val.map version).Nodup ∧
+      (∀ entry ∈ row.entries.val, BoundEntry inbox row entry) ∧
+      (row.terminal = true → ∃ last ∈ row.entries.val, last.intent.request.operation = .Destroy ∧
+        last.intent.accepted_version = row.current_version) := by
+  obtain ⟨ctx, scan⟩ := checked_scan saved terminal renewal unload graphic inbox passed
+  refine ⟨scan_ids saved terminal renewal.encode unload.encode inbox ctx [] inbox.sessions.val 0#usize rfl rfl (by simp) scan, ?_⟩
+  obtain ⟨context, rows⟩ := ValidatedUnload.validated_session_summaries saved terminal renewal unload graphic inbox passed
+  intro row retained
+  obtain ⟨summary, counted, fields⟩ := rows row retained
+  obtain ⟨versions, entries⟩ := entry_scan unload.encode inbox row context _ _ summary counted
+  refine ⟨versions, (fun e mem => (entries e mem).2), ?_⟩
+  intro ended
+  obtain live | ⟨last, member, op, current⟩ := fields.2.2.2.2.1
+  · simp [ended] at live
+  · exact ⟨last,member,op,current.trans fields.1.symm⟩
+
+open scoped Classical in
+/-- Membership in a retained row with no copy of this Create also excludes a full
+replay in any other row. A key collision in another session can still give Conflict. -/
+theorem lookup_without_replay (inbox : Inbox) (row : Session) (intent : AcceptedLifecycleIntent)
+    (ids : (inbox.sessions.val.map Session.id).Nodup)
+    (bindings : ∀ other ∈ inbox.sessions.val, ∀ e ∈ other.entries.val, e.intent.request.binding.session = other.id)
+    (member : row ∈ inbox.sessions.val) (target : row.id = intent.request.binding.session)
+    (unseen : ∀ e ∈ row.entries.val, e.intent ≠ intent) :
+    inbox.find intent = .ok (if ∀ other ∈ inbox.sessions.val, InboxLookup.NoKey intent other.entries.val
+      then .Ok none else .Err .Conflict) := by
+  by_cases clear : ∀ other ∈ inbox.sessions.val, InboxLookup.NoKey intent other.entries.val
+  · simpa only [if_pos clear] using (InboxLookup.find_none_iff inbox intent).mpr clear
+  rw [if_neg clear]
+  have answer := InboxLookup.find_outcome inbox intent
+  cases decision : InboxLookup.inboxSpec intent inbox.sessions.val 0 with
+  | absent => exact False.elim (clear ((InboxLookup.inbox_absent_iff _ _ _).mp decision))
+  | conflict => simpa only [decision] using answer
+  | found si ei =>
+    obtain ⟨other,entry,hs,he,full⟩ := InboxPosition.inbox_found_reads intent _ si ei decision
+    have stored := List.mem_of_getElem? hs
+    have retained := List.mem_of_getElem? he
+    have same := bindings other stored entry retained
+    rw [full] at same
+    have eq := List.inj_on_of_nodup_map ids stored member (same.symm.trans target.symm)
+    exact False.elim (unseen entry (eq ▸ retained) full)
+
+private theorem clear_entries (intent : AcceptedLifecycleIntent) (entries : List Entry)
+    (empty : InboxEntry.countEntries intent.request.binding.key entries = 0) : InboxLookup.NoKey intent entries := by
+  classical
+  intro entry mem same
+  have none : (entries.filter (fun e => decide (e.intent.request.binding.key = intent.request.binding.key))) = [] :=
+    List.length_eq_zero_iff.mp empty
+  have found : entry ∈ entries.filter (fun e => decide (e.intent.request.binding.key = intent.request.binding.key)) :=
+    List.mem_filter.mpr ⟨mem, decide_eq_true same⟩
+  rw [none] at found
+  exact List.not_mem_nil found
+
+private theorem clear_sessions (intent : AcceptedLifecycleIntent) (rows : List Session)
+    (empty : InboxEntry.countSessions intent.request.binding.key rows = 0) :
+    ∀ row ∈ rows, InboxLookup.NoKey intent row.entries.val := by
+  induction rows with
+  | nil => simp
+  | cons row tail ih =>
+    change InboxEntry.countEntries intent.request.binding.key row.entries.val +
+      InboxEntry.countSessions intent.request.binding.key tail = 0 at empty
+    exact List.forall_mem_cons.mpr ⟨clear_entries intent _ (by omega), ih (by omega)⟩
+
+/-- A fully retained intent with exactly one occurrence of its complete key is the
+actual lookup hit, at this row and entry, with every work-state field preserved. -/
+theorem stored_replay (inbox : Inbox) (intent : AcceptedLifecycleIntent) (row : Session) (entry : Entry)
+    (member : row ∈ inbox.sessions.val) (retained : entry ∈ row.entries.val) (full : entry.intent = intent)
+    (unique : InboxEntry.countSessions intent.request.binding.key inbox.sessions.val = 1) :
+    ∃ s e, inbox.find intent = .ok (.Ok (some (s,e))) ∧ inbox.state s e = .ok (InboxState.workState row entry) := by
+  obtain ⟨before,after,frame,_⟩ := List.eq_append_cons_of_mem member
+  obtain ⟨earlier,later,entries,_⟩ := List.eq_append_cons_of_mem retained
+  let key := intent.request.binding.key
+  have sessions : InboxEntry.countSessions key inbox.sessions.val = InboxEntry.countSessions key before +
+      (InboxEntry.countEntries key row.entries.val + InboxEntry.countSessions key after) := by
+    simp [InboxEntry.countSessions, frame]
+  have parts : InboxEntry.countEntries key row.entries.val = InboxEntry.countEntries key earlier +
+      (1 + InboxEntry.countEntries key later) := by simp [entries,InboxEntry.countEntries,key,full,Nat.add_comm]
+  change InboxEntry.countSessions key inbox.sessions.val = 1 at unique
+  rw [sessions,parts] at unique
+  obtain ⟨s,e,hs,he,hit⟩ := (InboxLookup.find_first_key inbox intent before after row earlier later entry frame
+    (clear_sessions intent before (by change InboxEntry.countSessions key before = 0; omega))
+    (clear_entries intent earlier (by change InboxEntry.countEntries key earlier = 0; omega)) entries (full ▸ rfl)).1 full
+  have atRow : inbox.sessions.val[s.val]? = some row := by simp [frame,hs]
+  have atEntry : row.entries.val[e.val]? = some entry := by simp [entries,he]
+  obtain ⟨sb,eqRow⟩ := List.getElem?_eq_some_iff.mp atRow
+  obtain ⟨eb,eqEntry⟩ := List.getElem?_eq_some_iff.mp atEntry
+  refine ⟨s,e,hit,?_⟩
+  simpa only [eqRow,eqEntry] using InboxState.state_contract inbox s e sb (by simpa only [eqRow] using eb)
+
+/-- A validated ID index selects the retained row, even when it is not first. -/
+theorem first_row (rows : List Session) (row : Session) (id : sandproof_protocol.lifecycle.identity.SessionId)
+    (member : row ∈ rows) (ids : (rows.map Session.id).Nodup) (target : row.id = id) :
+    ∃ n, rows[n]? = some row ∧ firstIndex (fun s => decide (s.id = id)) rows 0 = some n := by
+  obtain ⟨before, after, rfl, prior⟩ := List.eq_append_cons_of_mem member
+  have clear : ∀ old ∈ before, old.id ≠ id := by
+    intro old stored same
+    have nodup : ((before.map Session.id) ++ row.id :: after.map Session.id).Nodup := by simpa using ids
+    exact (List.nodup_append.mp nodup).2.2 old.id (List.mem_map.mpr ⟨old,stored,rfl⟩) row.id (by simp) (same.trans target.symm)
+  refine ⟨before.length, by simp, ?_⟩
+  suffices ∀ start, firstIndex (fun s => decide (s.id = id)) (before ++ row :: after) start =
+      some (start + before.length) by simpa using this 0
+  clear ids member prior
+  induction before with
+  | nil => simp [firstIndex,target]
+  | cons head tail ih =>
+    have different := clear head (by simp)
+    have rest : ∀ old ∈ tail, old.id ≠ id := fun old mem => clear old (by simp [mem])
+    intro start
+    simpa [firstIndex,different,Nat.add_assoc,Nat.add_left_comm,Nat.add_comm] using ih rest (start+1)
+
+/-- The real pure recorder preserves the entire inbox on both refusal paths.
+The miss selects the terminal row, while collision stops inside full lookup. -/
+theorem record_conflict (inbox : Inbox) (row : Session) (intent : AcceptedLifecycleIntent)
+    (ids : (inbox.sessions.val.map Session.id).Nodup)
+    (bindings : ∀ other ∈ inbox.sessions.val, ∀ e ∈ other.entries.val, e.intent.request.binding.session = other.id)
+    (member : row ∈ inbox.sessions.val) (target : row.id = intent.request.binding.session)
+    (ended : row.terminal = true) (unseen : ∀ e ∈ row.entries.val, e.intent ≠ intent) :
+    inbox.record intent = .ok (.Err .Conflict, inbox) := by
+  classical
+  have lookup := lookup_without_replay inbox row intent ids bindings member target unseen
+  by_cases clear : ∀ other ∈ inbox.sessions.val, InboxLookup.NoKey intent other.entries.val
+  · obtain ⟨n, stored, first⟩ := first_row _ row _ member ids target
+    obtain ⟨bound, same⟩ := List.getElem?_eq_some_iff.mp stored
+    let s := Usize.ofNatCore n (by scalar_tac)
+    have selection : InboxAppend.ExistingSelection inbox intent s := ⟨clear, first⟩
+    obtain ⟨out, ran, post⟩ := WP.spec_imp_exists (InboxAppend.record_existing_contract inbox intent s selection)
+    have choice : InboxAppend.existingDecision inbox row intent = .reject .Conflict := by
+      rw [InboxAppend.existingDecision, ended]
+      split <;> rfl
+    rw [show inbox.sessions.val[s.val]'(InboxAppend.selected_bound inbox intent s selection) = row from same, choice] at post
+    exact ran.trans (congrArg Result.ok post)
+  · rw [if_neg clear] at lookup
+    simp [Inbox.record, lookup, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+private def unusedCreate : AcceptedLifecycleIntent :=
+  {Values.createIntent with request := {Values.createIntent.request with binding := {Values.createIntent.request.binding with
+    key := {Values.createIntent.request.binding.key with sequence := 9#u64}}}}
+
+private def stoppedBox : Inbox :=
+  {Values.emptyInbox with sessions := InboxLookup.Witness.singleton (freshSession Values.destroyIntent true none)}
+
+/-- The original accepted Create and Destroy fixtures share a key. Keeping the
+terminal row fixed and changing only the arriving sequence turns a collision into a miss. -/
+theorem same_key_and_unused_key :
+    Validation.ValidEnvelope Values.createIntent EnvelopeValues.context ∧ Validation.ValidEnvelope unusedCreate EnvelopeValues.context ∧
+    stoppedBox.find Values.createIntent = .ok (.Err .Conflict) ∧ stoppedBox.find unusedCreate = .ok (.Ok none) := by
+  refine ⟨Values.both_inputs_valid.1, Values.both_inputs_valid.1, ?_, ?_⟩
+  · have collision : InboxLookup.inboxSpec Values.createIntent stoppedBox.sessions.val 0 = .conflict := by
+      simp [InboxLookup.inboxSpec,InboxLookup.entrySpec,stoppedBox,InboxLookup.Witness.singleton,freshSession,freshEntries,
+        pendingEntry,Values.destroyIntent,Values.createIntent,EnvelopeValues.intent]
+    simpa only [collision] using InboxLookup.find_outcome stoppedBox Values.createIntent
+  · have absent : InboxLookup.inboxSpec unusedCreate stoppedBox.sessions.val 0 = .absent := by
+      simp [InboxLookup.inboxSpec,InboxLookup.entrySpec,stoppedBox,unusedCreate,InboxLookup.Witness.singleton,freshSession,
+        freshEntries,pendingEntry,Values.destroyIntent,Values.createIntent,EnvelopeValues.intent]
+    simpa only [absent] using InboxLookup.find_outcome stoppedBox unusedCreate
+
+end
+end SandboxModel.Stage1Protocol.LateCreate
+
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.validated_rows
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.lookup_without_replay
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.first_row
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.record_conflict
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.stored_replay
+#audit_controller_proof SandboxModel.Stage1Protocol.LateCreate.same_key_and_unused_key

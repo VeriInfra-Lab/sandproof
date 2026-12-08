@@ -1,0 +1,128 @@
+import BaseWorldParent
+import RecordWitness
+import ParentErrors
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+/-- Only the original external inputs to the #772 base and ledger reads. Owner equality
+and the successful native snapshot projection are fixed by the generated methods. -/
+structure StorePorts [Representations] [SandproofUnloadStartupJoint.Representations]
+    (base : SandproofUnloadNativeSnapshot.Representations)
+    (ledgerBase : SandproofUnloadOriginalLedger.Representations) (ready : Type) where
+  native : NativeOps base
+  errorView : @SandproofUnloadNativeSnapshot.JournalError (nativeReps base) → BaseSnapshotLink.BError Record ready
+  ledgerView : LedgerLeafViews ledgerBase ready
+  ledger : LedgerOps ledgerBase
+  baseOps : BaseOps ready
+  readyView : ReadyView ready
+
+abbrev Ports (v : Views) := @StorePorts (shared (views v)) (startupView (views v))
+
+@[reducible] def baseCalls (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    BaseOps ready :=
+  letI : Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  installBaseReads (carriers v) (leafViews v base ready stores.errorView) (ownerOps v base stores.native)
+    stores.ledgerView stores.ledger stores.baseOps
+
+@[reducible] def parent (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) : @ParentCalls (shared (views v)) :=
+  letI : Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  bindActualBase (combined (views v) p) (baseCalls v p stores) stores.readyView
+
+theorem base_and_readers_share_parent (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    parent v p stores = combined (views v)
+      { p with parent := bindActualBase p.parent (baseCalls v p stores) stores.readyView } := rfl
+
+/-- Once this record was selected, evaluate the installed completion gate on exactly
+the returned native value. A missing historical result on its true branch wins before
+any complete-anchor encoder, including an encoder that diverges. -/
+def OnCompleted (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    rusqlite.transaction.Transaction → Str → sandbox_controller_core.model.World → Local → Intent →
+      sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext → Native → Ready → Prop :=
+  letI : Representations := shared (views v)
+  letI : ParentCalls := parent v p stores
+  fun tx ns world b origin ctx value candidate =>
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {intent : Intent} {now : I64} {input : SourceSnapshot} (selected : Errors.Selected host serde tx ns intent now input),
+      input.world = world → selected.localValue = b → selected.originEntry.intent = origin → selected.context = ctx →
+      ParentCalls.hasCompletedOriginalExecution value b = .ok true → candidate.view.historical_result = none →
+      Errors.NoQuestion host serde tx ns intent now input .UnresolvedAction
+
+/-- The base reader reconstructs the selected row from the actual World and transaction.
+Its native and local fields are exactly the arguments to the installed completion check. -/
+theorem returned_record (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadStartupJoint.Operations := p.startup
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    letI : SandproofUnloadNativeSnapshot.Calls := ownerOps v base stores.native
+    letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+    letI : ParentCalls := parent v p stores
+    ∀ (tx : rusqlite.transaction.Transaction) (ns : Str) (world : sandbox_controller_core.model.World)
+      (b : Local) (origin : Intent) (context : sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext)
+      (record : Record) (ledger : StartupLedger) (conn : rusqlite.Connection)
+      (lifetime : Option SandproofUnloadNativeSnapshot.controller.admission.Lifetime)
+      (effects : alloc.vec.Vec SandproofUnloadNativeSnapshot.sandbox_controller_core.model.EffectId),
+    let lb := readBinding v base b
+    let row := projectedBase v base ready stores.errorView record lifetime effects
+    ∀ (reads : BaseInput.Reads (baseCalls v p stores) tx (BaseSnapshotLink.toBaseIntent Record ready origin) context
+      (baseLocalFromParent ready b) row),
+    ∀ revision : BaseInput.Revision (baseCalls v p stores) ns reads.connection (baseLocalFromParent ready b),
+    SandproofUnloadStartupJoint.sandbox_controller_core.model.World.sandbox_record world b.sandbox = .ok (some record) →
+    SandproofUnloadStartupJoint.sandbox_controller_core.model.World.operation_record world
+      (SandproofUnloadStartupJoint.startupKey ((carriers v).localView b)) = .ok (some ledger) →
+    record.owner = b.owner →
+    SandproofUnloadNativeSnapshot.rusqlite.transaction.Transaction.Insts.CoreOpsDerefDerefConnection.deref tx = .ok conn →
+    SandproofUnloadNativeSnapshot.controller.admission.read_lifetime conn ns lb.sandbox lb.owner = .ok (.Ok lifetime) →
+    SandproofUnloadNativeSnapshot.controller.lifecycle_inbox.readiness.snapshot.native_uncertain_actions world lb = .ok effects →
+    ∃ candidate : Ready,
+      ParentCalls.readBaseSnapshot tx ns world origin context = .ok (.Ok candidate) ∧
+      candidate.view.«local» = some b ∧
+      candidate.view.native = some (BaseSnapshotLink.fromBaseNative Record ready row) ∧
+      candidate.view.historical_result = (ledger.result.map stores.ledgerView.resultFromStartup).map stores.ledgerView.resultToParent ∧
+      candidate.native_revision = some (IScalar.hcast .U64 revision.value) ∧
+      OnCompleted v p stores tx ns world b origin context (BaseSnapshotLink.fromBaseNative Record ready row) candidate := by
+  letI : Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  letI : SandproofUnloadNativeSnapshot.Calls := ownerOps v base stores.native
+  letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+  letI : ParentCalls := parent v p stores
+  intro tx ns world b origin context record ledger conn lifetime effects lb row reads revision
+    found history owner connection readLifetime readEffects
+  have native := record_read v base ready stores.native stores.errorView tx ns world b record
+    conn lifetime effects owner connection readLifetime readEffects
+  obtain ⟨candidate, produced, localEq, nativeEq, ledgerEq, revisionEq⟩ :=
+    base_reads_original_world_and_ledger (carriers v) (leafViews v base ready stores.errorView)
+      (ownerOps v base stores.native) stores.ledgerView stores.ledger stores.baseOps stores.readyView
+      tx ns world b origin context record ledger row reads found history native revision
+  have atPort : ParentCalls.readBaseSnapshot tx ns world origin context = .ok (.Ok candidate) := produced
+  refine ⟨candidate, atPort, localEq, nativeEq, ledgerEq, revisionEq, ?_⟩
+  intro E host serde intent now input selected worldEq bindingEq originEq contextEq completed missing
+  let nativeReads : Errors.NativeRead host serde tx ns intent now input :=
+    { toSelected := selected, base := candidate, native := BaseSnapshotLink.fromBaseNative Record ready row
+      baseRead := by simpa only [worldEq, originEq, contextEq] using atPort
+      nativePresent := nativeEq }
+  apply Errors.missing_history_skips_question nativeReads _ missing
+  change ParentCalls.hasCompletedOriginalExecution (BaseSnapshotLink.fromBaseNative Record ready row) selected.localValue = .ok true
+  rwa [bindingEq]
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.base_and_readers_share_parent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.returned_record

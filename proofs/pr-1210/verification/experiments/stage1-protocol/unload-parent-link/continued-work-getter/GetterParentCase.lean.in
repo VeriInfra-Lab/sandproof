@@ -1,0 +1,81 @@
+import GetterParent
+import RecoveredReceiptCase
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case
+
+open SourceEndReceiptValues
+abbrev seen := ReceiptGuard.Case.expected
+abbrev key : Key := ⟨noRequestSaved.work.anchor.local.sandbox, noRequestCapture.operation⟩
+abbrev saved : Saved := ⟨5#u64, ReceiptGuard.Case.saved⟩
+abbrev hand := { SourceOrigin.Historical.Case.hand with original_continuation := some saved }
+abbrev plan := { SourceOrigin.Historical.Case.plan with key, capture := some hand }
+def world (box : RecoveredQuestion.OriginSandbox) : SourceOrigin.World :=
+  { SourceOrigin.Historical.Case.world with
+    operation_plans := ⟨SourceOrigin.Values.singleton (key, plan)⟩
+    sandboxes := ⟨SourceOrigin.Values.singleton (key.sandbox, box)⟩ }
+
+theorem plan_read (box : RecoveredQuestion.OriginSandbox) : planAt (world box) key = .ok (some plan) := by
+  unfold planAt
+  rw [SourceOrigin.WitnessSupport.plan_contents]
+  rfl
+
+theorem box_read (box : RecoveredQuestion.OriginSandbox) : sandboxAt (world box) key.sandbox = .ok (some box) := by
+  unfold sandboxAt
+  rw [RecoveredSandbox.source_sandbox_contents]
+  rfl
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+abbrev source := (GetterRow.row base).symm noRequestSaved
+
+def ports (get : ReceiptGuard.Getter) := calls base get (LocalCase.calls B) io
+
+theorem key_read : keyOf B (source base) = .ok (some key) :=
+  (RecordKey.projection (RecoveredQuestion.questionReps B) (source base)).trans (by rfl)
+
+theorem full_read : fullOf B (source base) = .ok (some noRequestCapture.full) :=
+  (RetainedFull.reads_selected_full (RecoveredQuestion.questionReps B) (source base)).trans (by rfl)
+
+theorem on_source (get : ReceiptGuard.Getter) : (ports base get).receipt (source base) =
+    GetterTransport.mapRead (get io noRequestSaved) := by
+  change GetterTransport.mapRead (get io (GetterRow.row base ((GetterRow.row base).symm noRequestSaved))) = _
+  rw [Equiv.apply_symm_apply]
+
+def answer (box : RecoveredQuestion.OriginSandbox) : Question :=
+  ⟨RecoveredQuestion.identity key plan.epoch plan.generation saved.vm, noRequestCapture.full,
+    noRequestSaved.work.requirement, seen, RecoveredQuestion.policy box.policy, ⟨box.file_policy.digest⟩⟩
+
+/-- A full NoRequest receipt, matching retained plan and VM, and a present sandbox reach construction. -/
+def Contract (get : ReceiptGuard.Getter) (box : RecoveredQuestion.OriginSandbox) : Prop :=
+  actual B (ports base get) (source base) (world box) = .ok (.Ok (some (answer box)))
+
+theorem normal (box : RecoveredQuestion.OriginSandbox) : Contract base ReceiptGuard.Original box := by
+  letI : Base := rowReps B
+  have found : (ports base ReceiptGuard.Original).receipt (source base) = .ok (.Ok (some saved.end_receipt)) := by
+    have got : ReceiptGuard.Original io noRequestSaved = .ok (.Ok (some seen)) :=
+      (SourceEndAccessorProof.getter_actual_contract io noRequestSaved represented_no_request).trans
+        ReceiptGuard.Case.expected_on_row
+    rw [on_source, got]
+    simp [GetterTransport.mapRead, seen, ReceiptGuard.Case.expected,
+      ReceiptGuard.Case.saved, GetterTransport.restore, GetterTransport.toOriginSeal]
+  have equal : LocalCase.compare.eq saved.end_receipt saved.end_receipt = .ok true := by
+    simp [LocalCase.compare, EndComparison.receipt_eq]
+  have made := constructs_with_recovered_key B (ports base ReceiptGuard.Original) (source base) (world box)
+    key plan hand saved saved.end_receipt box noRequestCapture.full (source base).work.requirement
+    (source base).work.requirement box.policy (key_read base) (plan_read box) rfl rfl rfl found equal rfl
+    (box_read box) (full_read base) rfl rfl rfl
+  have req : LocalCase.transport B (source base).work.requirement = noRequestSaved.work.requirement :=
+    (GetterRow.requirement base).apply_symm_apply _
+  simpa only [show RecoveredQuestion.receipt ReceiptGuard.Case.saved = seen from rfl, req, Contract, ports, calls, LocalCase.calls,
+    SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source,
+    bind_tc_ok, answer] using made
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.plan_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.box_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.key_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.full_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.on_source
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.normal

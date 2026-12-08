@@ -1,0 +1,56 @@
+import CaptureCaller.Funs
+import SandboxModel.Lifecycle.Protocol.SourceWorkMatch.RequestEquality
+import SandboxModel.Lifecycle.Protocol.SourceWorkMatch.ContainerInstances
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std CaptureCallerRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.EndComparison
+open capture.continuation
+
+theorem seal_eq (a b : CaptureSealEnd) :
+    CaptureSealEnd.Insts.CoreCmpPartialEqCaptureSealEnd.eq a b =
+      .ok (by classical exact decide (a = b)) := by
+  classical
+  rcases a with ⟨a, w, s, ⟨m⟩⟩
+  rcases b with ⟨a', w', s', ⟨m'⟩⟩
+  by_cases ha : a = a' <;> by_cases hw : w = w' <;> by_cases hs : s = s' <;>
+    simp [CaptureSealEnd.Insts.CoreCmpPartialEqCaptureSealEnd.eq, ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
+      ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq, model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+      ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq, ha, hw, hs, CaptureSealEnd.mk.injEq,
+      model.SnapshotManifestRef.mk.injEq]
+
+theorem end_eq (a b : CaptureWorkEnd) :
+    CaptureWorkEnd.Insts.CoreCmpPartialEqCaptureWorkEnd.eq a b =
+      .ok (by classical exact decide (a = b)) := by
+  classical
+  have opt (s t : Option CaptureSealEnd) :
+      CaptureCallerRust.sandbox_controller_core.core.option.Option.Insts.CoreCmpPartialEqOption.eq
+        CaptureSealEnd.Insts.CoreCmpPartialEqCaptureSealEnd s t = .ok (decide (s = t)) := by
+    cases s <;> cases t <;> simp [CaptureCallerRust.sandbox_controller_core.core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      seal_eq]
+  cases a <;> cases b <;>
+    simp [CaptureWorkEnd.Insts.CoreCmpPartialEqCaptureWorkEnd.eq, CaptureWorkEnd.read_discriminant, opt, seal_eq]
+
+theorem receipt_eq (a b : CaptureWorkEndReceipt) :
+    CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq a b =
+      .ok (by classical exact decide (a = b)) := by
+  classical
+  rcases a with ⟨w, e, t⟩
+  rcases b with ⟨w', e', t'⟩
+  by_cases hw : w = w' <;> by_cases he : e = e' <;>
+    simp [CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq,
+      SourceWorkMatch.RequestEquality.array_eq, end_eq, hw, he, CaptureWorkEndReceipt.mk.injEq]
+
+theorem receipt_ne (a b : CaptureWorkEndReceipt) :
+    CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.ne a b =
+      .ok (by classical exact decide (a ≠ b)) := by
+  classical
+  change core.cmp.PartialEq.ne.default CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq a b = _
+  simp [core.cmp.PartialEq.ne.default, receipt_eq]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.EndComparison
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.EndComparison.seal_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.EndComparison.end_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.EndComparison.receipt_eq
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.EndComparison.receipt_ne

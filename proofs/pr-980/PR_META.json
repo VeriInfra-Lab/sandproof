@@ -1,0 +1,21 @@
+{
+  "number": 980,
+  "headRefName": "codex/proof/638-restore-activation-target",
+  "headRefOid": "e480ed90d7b16f86d48b93303a486e322ec8a6df",
+  "baseRefName": "integration",
+  "isDraft": true,
+  "title": "docs(proof): 记录恢复激活发送目标的证明断点",
+  "merge_base": "1b15872a07568f9f34aad514a64673ac328c7ee8",
+  "lean_files": [
+    "verification/experiments/restore-activation-target/PermitCarrier.lean.in",
+    "verification/experiments/restore-activation-target/read/IdentityFunsExternal.lean.in",
+    "verification/experiments/restore-activation-target/read/IdentityTypesExternal.lean.in",
+    "verification/experiments/restore-activation-target/read/PermitReadIdentity.lean.in",
+    "verification/experiments/restore-activation-target/read/PermitReadReturn.lean.in",
+    "verification/experiments/restore-activation-target/read/PermitReadSelection.lean.in",
+    "verification/experiments/restore-activation-target/read/PermitReadWork.lean.in",
+    "verification/experiments/restore-activation-target/read/claim-source/ClaimSourceIdentity.lean.in"
+  ],
+  "rs_count": 0,
+  "total_files": 22
+}

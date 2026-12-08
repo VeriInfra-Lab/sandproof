@@ -1,0 +1,220 @@
+import SandproofActualRecord.RetainedDestroy
+import SandboxModel.Lifecycle.Protocol.InboxProtocolGuard
+
+open Aeneas Aeneas.Std
+open SandboxModel.Stage1Protocol
+namespace SandproofActualRecordRust.DestroyReleaseGuard
+
+open controller.lifecycle_inbox recording
+noncomputable section
+set_option autoImplicit false
+
+abbrev SlotId := sandbox_controller_core.maintenance.slots.HostSlotId
+abbrev SandboxId := sandbox_controller_core.ids.SandboxId
+abbrev LocalBinding := controller.internal_inbox.model.InternalLocalBinding
+local notation "testSlot" => RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnMutTupleSharedPairHostSlotIdHostSlotRecordBool
+local notation "releaseScan" => StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordEffects.releasing
+
+private def matchesSlot (target : SandboxId) (slot : HostSlot) : Bool :=
+  decide (slot.binding.sandbox = target) && match slot.phase with
+    | .Releasing => true
+    | _ => false
+
+private theorem callback {D : Type} (codec : RecordCodec D) (target : SandboxId) (row : SlotId × HostSlot) :
+    RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnMutTupleSharedPairHostSlotIdHostSlotRecordBool.call_mut codec target row = .ok (matchesSlot target row.2, target) := by
+  obtain ⟨id, binding, phase⟩ := row
+  by_cases same : binding.sandbox = target <;> cases phase <;>
+    simp [RecordEffectsStandardRecord.releasing.closure.closure.Insts.CoreOpsFunctionFnMutTupleSharedPairHostSlotIdHostSlotRecordBool.call_mut,
+      sandbox_controller_core.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      SandproofStage1RequestRust.sandbox_controller_core.ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      sandbox_controller_core.maintenance.slots.HostSlotPhase.Insts.CoreCmpPartialEqHostSlotPhase.eq,
+      SandproofStandardRecordRust.sandbox_controller_core.maintenance.slots.HostSlotPhase.Insts.CoreCmpPartialEqHostSlotPhase.eq,
+      hostSlotPhaseToSource, matchesSlot, same,
+      SandproofStandardRecordRust.sandbox_controller_core.maintenance.slots.HostSlotPhase.read_discriminant]
+
+private theorem scanList {D : Type} (codec : RecordCodec D) (target : SandboxId) (rows : List (SlotId × HostSlot)) :
+    ∃ used, SandproofStandardRecordRust.anyList (testSlot codec) rows target =
+      .ok (rows.any (fun row => matchesSlot target row.2), used) := by
+  induction rows with
+  | nil => exact ⟨0, rfl⟩
+  | cons row rest ih =>
+    obtain ⟨used, tail⟩ := ih
+    cases answer : matchesSlot target row.2
+    · exact ⟨used + 1, by simp [SandproofStandardRecordRust.anyList, callback, answer, tail]⟩
+    · exact ⟨1, by simp [SandproofStandardRecordRust.anyList, callback, answer]⟩
+
+def targetsRelease (target : SandboxId) (slot : SourceHostSlot) : Bool :=
+  decide (slot.binding.sandbox = target) && match slot.phase with
+    | .Releasing => true
+    | _ => false
+
+private theorem targets_equiv (target : SandboxId) (slot : SourceHostSlot) :
+    matchesSlot target (hostSlotFromSource slot) = targetsRelease target slot := by
+  obtain ⟨binding, phase⟩ := slot
+  cases phase <;> rfl
+
+/-- A releasing slot for this sandbox in the World observed by the current transaction. -/
+def hasRelease (world : sandbox_controller_core.model.World) (target : SandboxId) : Bool :=
+  match world.maintenance with
+  | none => false
+  | some state => state.slots.entries.val.any fun row => targetsRelease target row.2
+
+theorem hasRelease_iff (world : sandbox_controller_core.model.World) (target : SandboxId) :
+    hasRelease world target = true ↔ ∃ state, world.maintenance = some state ∧
+      ∃ row ∈ state.slots.entries.val, row.2.binding.sandbox = target ∧ row.2.phase = .Releasing := by
+  have slot (item : SourceHostSlot) : targetsRelease target item = true ↔
+      item.binding.sandbox = target ∧ item.phase = .Releasing := by
+    obtain ⟨binding, phase⟩ := item
+    cases phase <;> simp [targetsRelease]
+  cases h : world.maintenance <;> simp [hasRelease, h, List.any_eq_true, slot]
+
+/-- The first slot belongs to another sandbox and is already releasing. Only the
+phase of the second, matching sandbox changes between the two observations. -/
+theorem slot_witnesses (world : sandbox_controller_core.model.World)
+    (state : sandbox_controller_core.maintenance.MaintenanceState)
+    (sample : SourceHostSlot) :
+    let other := {sample with binding := {sample.binding with sandbox := 11#u64}, phase := .Releasing}
+    let mine := fun phase => {sample with binding := {sample.binding with sandbox := 10#u64}, phase := phase}
+    let presented := fun phase => {world with maintenance := some {state with slots :=
+      ⟨alloc.vec.Vec.from [(0#u64,other), (1#u64,mine phase)] (by scalar_tac)⟩}}
+    hasRelease (presented .Occupied) 10#u64 = false ∧
+    hasRelease (presented .Releasing) 10#u64 = true ∧
+    hasRelease (presented .Free) 10#u64 = false := by
+  simp [hasRelease, targetsRelease]
+
+/-- The generated StandardRecord query scans the actual host slots. It returns the original
+holder. A failed or diverging World read propagates before examining a slot. -/
+theorem standard_scan {D : Type} (codec : RecordCodec D) (before : StandardRecord D) (binding : LocalBinding) :
+    releaseScan codec before binding = (do
+      let world ← controller.transaction.WorldTransaction.world before.tx
+      Result.ok (hasRelease world binding.sandbox, before)) := by
+  unfold StandardRecord.Insts.Sandproof_controller_serviceControllerLifecycle_inboxRecordingRecordEffects.releasing
+  congr 1
+  funext world
+  simp only [bind_tc_ok, sandbox_controller_core.maintenance.World.maintenance_state, hasRelease]
+  cases maintenance : world.maintenance with
+  | none => simp [core.option.Option.is_some_and, SandproofStandardRecordRust.core.option.Option.is_some_and]
+  | some state =>
+    let source := state.slots.entries.deref
+    let rows := source.val.map fun row => (row.1, hostSlotFromSource row.2)
+    let visible := Slice.from rows (by simpa only [rows, List.length_map] using source.property)
+    have host : sandbox_controller_core.maintenance.MaintenanceState.host_slots state = .ok visible := by
+      simp only [sandbox_controller_core.maintenance.MaintenanceState.host_slots,
+        SandproofStandardRecordRust.sandbox_controller_core.maintenance.MaintenanceState.host_slots,
+        SandproofStandardRecordRust.sandbox_controller_core.store.Store.impl.entries, bind_tc_ok]
+      rfl
+    obtain ⟨used, scanned⟩ := scanList codec binding.sandbox rows
+    simp only [core.option.Option.is_some_and, SandproofStandardRecordRust.core.option.Option.is_some_and,
+      RecordEffectsStandardRecord.releasing.closure.Insts.CoreOpsFunctionFnOnceTupleSharedMaintenanceStateBool.call_once,
+      host, core.slice.Slice.iter,
+      core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any,
+      SandproofStandardRecordRust.core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.any,
+      bind_tc_ok, List.drop_zero, bind_assoc_eq, visible, Slice.from_val, scanned]
+    simp only [rows, source, alloc.vec.Vec.deref, Slice.from_val, List.any_map, Function.comp_def,
+      targets_equiv, uncurry_apply_pair, bind_tc_ok]
+
+open PublicBegin PublicReplay SourceFlowLink InboxAppend
+open SandproofParentCommitRust.ErrorTransport
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session)
+
+/-- A first session match with no local binding passes without reading the World.
+With a mapping, the guard returns exactly the result of the actual host-slot scan. -/
+theorem selected_guard [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls] (inbox : model.Inbox) (intent : Intent)
+    (s : Usize) (chosen : ExistingSelection inbox intent s) (row : Session)
+    (atRow : inbox.sessions.val[s.val]? = some row)
+    (destroy : intent.request.operation = .Destroy) (afterLoad : StandardRecord Unit) :
+    SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy
+      (ScopeTransport.recordEffects reads) afterLoad inbox intent =
+      (match row.local with
+      | none => .ok (.Ok (), afterLoad)
+      | some binding => do
+        let world ← controller.transaction.WorldTransaction.world afterLoad.tx
+        .ok (if hasRelease world binding.sandbox then .Err .UnresolvedAction else .Ok (), afterLoad)) := by
+  obtain ⟨idx, readIdx, index⟩ := WP.spec_imp_exists (InboxRecord.session_index_spec inbox intent.request.binding.session)
+  rw [chosen.2] at index
+  have idxEq : idx = some s := by
+    cases idx with
+    | none => simp at index
+    | some x => exact congrArg some (UScalar.eq_of_val_eq (Option.some.inj index))
+  rw [idxEq] at readIdx
+  have bound := selected_bound inbox intent s chosen
+  obtain ⟨got, readRow, entry⟩ := WP.spec_imp_exists (alloc.vec.Vec.index_usize_spec inbox.sessions s bound)
+  have eqRow : got = row := by simpa [entry, List.getElem?_eq_getElem bound] using atRow
+  rw [eqRow] at readRow
+  rw [ProtocolRecord.guard_refines]
+  unfold ProtocolRecord.guardView
+  simp only [ProtocolRecord.destroy, destroy, ↓reduceIte, readIdx, bind_tc_ok]
+  change (alloc.vec.Vec.index_usize inbox.sessions s >>= _) = _
+  rw [readRow]
+  simp only [bind_tc_ok]
+  cases mapped : row.local with
+  | none => rfl
+  | some binding =>
+    change (releaseScan codec afterLoad (ScopeTransport.fromSourceLocal binding) >>= _) = _
+    rw [standard_scan, bind_assoc_eq]
+    congr 1
+    funext world
+    simp only [bind_tc_ok, uncurry_apply_pair]
+    cases h : hasRelease world binding.sandbox <;> simp [ScopeTransport.fromSourceLocal, h]
+
+/-- On a full key miss the release guard runs before Inbox.record, terminate, save and commit.
+The caller receives the original post-load holder and the exact error, including for any
+injector state. The public application chooses no revocation. -/
+theorem public_refusal [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+    (begun : SandproofUnloadWorldBegin.controller.transaction.WorldTransaction)
+    (after : UnloadWorldBegin.Conn) (ns : Str)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (destroy : intent.request.operation = .Destroy) (s : Usize) (chosen : ExistingSelection inbox intent s)
+    (row : Session) (atRow : inbox.sessions.val[s.val]? = some row)
+    (binding : SourceLocal) (mapped : row.local = some binding)
+    (world : sandbox_controller_core.model.World)
+    (readWorld : controller.transaction.WorldTransaction.world afterLoad.tx = .ok world)
+    (release : hasRelease world binding.sandbox = true) :
+    record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+        .ok (.Err .UnresolvedAction, afterLoad) ∧
+    (∀ {C : Type} (crash : CrashInjector C) (state : C),
+      proof_public_journal crash journal intent context state =
+        .ok (.Err .UnresolvedAction, {journal with journal := ⟨after.base⟩}, state)) ∧
+    journalDecision journal intent context =
+        .ok ((.Err .UnresolvedAction, {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  have admitted := (InboxAdmission.accepts_iff inbox intent context).mpr ⟨config, valid⟩
+  have missing := (InboxLookup.find_none_iff inbox intent).mpr chosen.1
+  have stopped := selected_guard inbox intent s chosen row atRow destroy afterLoad
+  rw [mapped, readWorld] at stopped
+  simp only [bind_tc_ok, release, ↓reduceIte] at stopped
+  have recorded : record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Err .UnresolvedAction, afterLoad) := by
+    change liftResult transferOutcome
+      (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+        (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+        (ScopeTransport.recordEffects reads) (holder begun ns) intent context) = _
+    unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+    simp only [reads] at stopped ⊢
+    rw [loaded]
+    simp [admitted, missing, stopped, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+      liftResult, transferOutcome, convertOutcome, fromRequest]
+  have returned {C : Type} (crash : CrashInjector C) (state : C) :
+      proof_public_journal crash journal intent context state =
+        .ok (.Err .UnresolvedAction, {journal with journal := ⟨after.base⟩}, state) := by
+    apply started_reply crash journal intent context state begun after ns started borrowed
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    simp [record_transaction_using, recorded, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  exact ⟨recorded, returned, journal_error journal intent context .UnresolvedAction _ (returned hook ())⟩
+
+
+end
+end SandproofActualRecordRust.DestroyReleaseGuard
+
+#audit_controller_proof SandproofActualRecordRust.DestroyReleaseGuard.hasRelease_iff
+#audit_controller_proof SandproofActualRecordRust.DestroyReleaseGuard.slot_witnesses
+#audit_controller_proof SandproofActualRecordRust.DestroyReleaseGuard.standard_scan
+#audit_controller_proof SandproofActualRecordRust.DestroyReleaseGuard.selected_guard
+#audit_controller_proof SandproofActualRecordRust.DestroyReleaseGuard.public_refusal

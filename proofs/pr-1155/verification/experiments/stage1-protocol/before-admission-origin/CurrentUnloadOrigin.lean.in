@@ -1,0 +1,176 @@
+import SandboxModel.Lifecycle.Protocol.BeforeAdmissionMetadata
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service sandproof_controller_service.capture
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority sandproof_protocol.lifecycle.identity
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+open InboxValidation InboxLoad OriginSelection
+
+private theorem counted_maximum (initial next : EntrySummary) (version : U64) (kind : Usize)
+    (ok : incrementKind initial version kind = .ok (.Ok next)) : next.maximum = version := by
+  unfold incrementKind at ok
+  split at ok <;> try (solve | simp at ok)
+  dsimp only at ok
+  split at ok <;> try (solve | simp at ok)
+  split at ok <;> simp_all
+  subst next
+  rfl
+
+/-- A successful nonempty scan ends at its last entry's accepted version. Every earlier
+entry, as well as the input maximum, is strictly below it. -/
+private theorem scan_last (encode : UnloadResolution.Encoding) (inbox : Inbox)
+    (session : Session) (ctx : AuthenticatedCenterContext) (entries : List Entry)
+    (initial final : EntrySummary) (nonempty : entries ≠ [])
+    (ok : entryScan encode inbox session ctx entries initial = .ok (.Ok final)) :
+    ∃ prior last, entries = prior ++ [last] ∧ final.maximum = last.intent.accepted_version ∧
+      initial.maximum < final.maximum ∧ ∀ x ∈ prior, x.intent.accepted_version < final.maximum := by
+  induction entries generalizing initial with
+  | nil => contradiction
+  | cons head tail ih =>
+    unfold entryScan at ok
+    split at ok <;> try (solve | simp at ok)
+    rename_i larger
+    split at ok <;> try (solve | simp at ok)
+    obtain ⟨checked, _, afterCheck⟩ := bind_success_value _ _ _ ok
+    cases checked with
+    | Err error => simp at afterCheck
+    | Ok kind =>
+      obtain ⟨count, accepted, rest⟩ := bind_success_value _ _ _ afterCheck
+      cases count with
+      | Err error => simp at rest
+      | Ok next =>
+        have counted := counted_maximum _ _ _ _ accepted
+        have increased : initial.maximum < head.intent.accepted_version := lt_of_not_ge larger
+        by_cases empty : tail = []
+        · subst tail
+          simp [entryScan] at rest
+          subst final
+          exact ⟨[], head, rfl, counted, counted.symm ▸ increased, by simp⟩
+        · obtain ⟨front, last, eqTail, maximum, higher, earlier⟩ := ih next empty rest
+          rw [counted] at higher
+          exact ⟨head :: front, last, by simp [eqTail], maximum, lt_trans increased higher,
+            fun x member => (List.mem_cons.mp member).elim (fun eq => eq ▸ higher) (earlier x)⟩
+
+/-- On the actual validated inbox, a current entry is the last one. Every entry before
+it has a strictly smaller accepted version. Version numbers may have gaps. -/
+theorem current_entry_is_last {R T N U B : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (inbox : Inbox) (bounded : ConfigValidation.Representable inbox.config)
+    (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (session : Session) (member : session ∈ inbox.sessions.val)
+    (entry : Entry) (atEntry : entry ∈ session.entries.val)
+    (current : entry.intent.accepted_version = session.current_version) :
+    ∃ prior, session.entries.val = prior ++ [entry] ∧
+      ∀ x ∈ prior, x.intent.accepted_version < entry.intent.accepted_version := by
+  rw [inbox_refines saved terminal renewal unload graphic graphicLaw inbox bounded] at valid
+  obtain ⟨_, checked⟩ := checked_session _ _ _ _ _ valid session member
+  unfold sessionView at checked
+  obtain ⟨shape, _, rest⟩ := bind_success_value _ _ _ checked
+  cases shape with
+  | Err error => simp at rest
+  | Ok value =>
+    cases value
+    obtain ⟨renewed, _, rest⟩ := bind_success_value _ _ _ rest
+    cases renewed with
+    | Err error => simp at rest
+    | Ok value =>
+      cases value
+      obtain ⟨result, scanned, doneScan⟩ := bind_success_value _ _ _ rest
+      cases result with
+      | Err error => simp at doneScan
+      | Ok summary =>
+        cases h : InboxLineage.expectedResult session with
+        | Err error => simp [h] at doneScan
+        | Ok value =>
+          cases value
+          have fields : SummaryFields inbox session summary := by
+            by_contra missing
+            simp [h, missing, rejected] at doneScan
+          have nonempty : session.entries.val ≠ [] := by
+            intro empty
+            simp [empty] at atEntry
+          obtain ⟨prior, last, all, maximum, _, earlier⟩ := scan_last _ _ _ _ _ _ _ nonempty scanned
+          have equal := current.trans fields.1
+          rw [all] at atEntry
+          rcases List.mem_append.mp atEntry with inside | singleton
+          · exact False.elim ((ne_of_lt (earlier entry inside)) equal)
+          · have same : entry = last := by simpa using singleton
+            subst last
+            exact ⟨prior, all, maximum ▸ earlier⟩
+
+/-- When the actual returned state is current, the selected full intent is the last
+execution in the history strictly before this Unload. -/
+theorem loaded_current_origin_precedes {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state) (current : state.current = true) :
+    ∃ prior selected, session.entries.val = prior ++ [entry] ∧
+      session.current_execution_origin = .ok (some selected) ∧ LastOrigin prior selected ∧
+      selected.intent.accepted_version < intent.accepted_version ∧
+      AcceptedLifecycleIntent.Insts.CoreCloneClone.clone selected.intent = .ok selected.intent := by
+  obtain ⟨src, cap, selected, op, full, _, work, chosen, last, cloned⟩ :=
+    loaded_before_admission_origin saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent s e hit session entry hs he snapshot facts present
+  rw [work] at atState
+  have same : InboxState.workState session entry = state := by simpa using atState
+  subst state
+  have latest : entry.intent.accepted_version = session.current_version := by
+    simpa [InboxState.workState] using current
+  rw [load_control_flow_refines] at loaded
+  obtain ⟨_, _, bytes, _, afterBytes, afterDecode, _, _, _, decoded, _, _, _, _, valid⟩ :=
+    load_success_body io _ _ inbox before after loaded
+  obtain ⟨prior, history, earlier⟩ := current_entry_is_last saved terminal renewal unload graphic graphicLaw
+    inbox (represented afterBytes (alloc.vec.Vec.deref bytes) inbox afterDecode decoded) valid
+    session (List.mem_of_getElem? hs) entry (List.mem_of_getElem? he) latest
+  have skipped : origin entry = false := by simp [origin, full, op]
+  have prev : LastOrigin prior selected := by
+    apply (selection_some_iff _ _).1
+    have picked := (selection_some_iff _ _).2 last
+    simpa [history, selection, List.reverse_append, List.find?_cons, skipped] using picked
+  have member : selected ∈ prior := by
+    obtain ⟨_, front, tail, splitAt, _⟩ := prev
+    simp [splitAt]
+  exact ⟨prior, selected, history, chosen, prev, full ▸ earlier selected member, cloned⟩
+
+/-- The concrete Create precedes the current Unload. The same Unload after Resume
+still matches in full, but its selected execution version now follows it. -/
+theorem current_and_historical_versions :
+    (InboxAppend.Values.afterUnload.current_execution_origin = .ok (some InboxAppend.Values.createEntry) ∧
+      InboxAppend.Values.unload.accepted_version = InboxAppend.Values.afterUnload.current_version ∧
+      InboxAppend.Values.createEntry.intent.accepted_version < InboxAppend.Values.unload.accepted_version) ∧
+    ∃ (inbox : Inbox) (session : Session) (state : LifecycleWorkState) (selected : Entry),
+      inbox.sessions.val[0]? = some session ∧
+      inbox.find InboxAppend.Values.unload = .ok (.Ok (some (0#usize, 1#usize))) ∧
+      inbox.state 0#usize 1#usize = .ok state ∧ state.current = false ∧
+      session.current_execution_origin = .ok (some selected) ∧
+      InboxAppend.Values.unload.accepted_version < selected.intent.accepted_version := by
+  obtain ⟨session, inbox, state, selected, atSession, _, hit, atState, _, stale, _, chosen, full, _⟩ :=
+    stale_unload_can_select_later_resume
+  refine ⟨⟨concrete_create_witness.1, rfl, by decide⟩,
+    inbox, session, state, selected, atSession, hit, atState, stale, chosen, ?_⟩
+  rw [full]
+  decide
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.current_entry_is_last
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_current_origin_precedes
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.current_and_historical_versions

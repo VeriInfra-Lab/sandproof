@@ -1,0 +1,25 @@
+import HistoryRecordKey
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordContract
+open RecordSelect
+open controller.lifecycle_inbox.source_work full.continuation
+
+/-- After recovering a history and loading its records, the first matching row with
+the requested local binding supplies the work read. Its first error is preserved. -/
+def FirstWorkError (base : Representations) (ops : @Operations (reps (recordReps base))) : Prop :=
+  letI : Representations := reps (recordReps base)
+  letI : Operations := RecordKey.install base ops
+  ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+    (b : controller.internal_inbox.model.InternalLocalBinding) (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot)
+    (id : Identity) (s : Sources) (row : Row) (error : JournalError),
+    historical_identity world b v = .ok (some id) →
+    codec.load conn = .ok (.Ok (some s)) →
+    s.records.val[s.records.val.findIdx (RecordKey.matchesKey base id)]? = some row →
+    controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq
+      row.work.anchor.local b = .ok true →
+    work row world = .ok (.Err error) →
+    ready_records host serde conn world ns b v = .ok (.Err error)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordContract

@@ -1,0 +1,157 @@
+import StartupProviders
+import ParentErrors
+import SandboxModel.Lifecycle.Protocol.NativeCompletionProofs
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+open UnloadFirstObservation.Parent Errors
+
+theorem completion_contract (v : Views) (p : Providers v) : PortContract v p :=
+  fun _ _ => NativeReadiness.full_contract _ _
+
+/-- The two accepted executions and the rejected Pending operation use the same full snapshot conversion. -/
+theorem completion_examples (v : Views) (p : Providers v) :
+    letI : Representations := shared v
+    let check := fun s => (combined v p).hasCompletedOriginalExecution (parentSnapshot v s)
+      (parentBinding v NativeReadiness.sampleBinding)
+    check NativeReadiness.sampleCreate = .ok true ∧ check NativeReadiness.sampleResume = .ok true ∧
+      check NativeReadiness.pendingSnapshot = .ok false := by
+  letI : Representations := shared v
+  have observed (s : NativeReadiness.Snapshot) :
+      (combined v p).hasCompletedOriginalExecution (parentSnapshot v s) (parentBinding v NativeReadiness.sampleBinding) =
+        NativeReadiness.run s NativeReadiness.sampleBinding := by
+    change NativeReadiness.run (snapshot v (parentSnapshot v s)) (binding v (parentBinding v _)) = _
+    rw [(snapshot_roundtrips v).1, (binding_roundtrips v).1]
+  exact ⟨(observed _).trans NativeReadiness.normal_create_and_resume.1,
+    (observed _).trans NativeReadiness.normal_create_and_resume.2,
+    (observed _).trans (NativeReadiness.field_omission_rejections NativeReadiness.pendingSnapshot
+      (by simp [NativeReadiness.rejectedSnapshots]))⟩
+
+/-- Failing #768's live check wins over both readers on the completed path. -/
+theorem live_fails_before_readers (v : Views) (p : Providers v) :
+    letI : Representations := shared v
+    letI : ParentCalls := combined v p
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (r : NativeRead host serde tx ns intent now input),
+      NativeReadiness.CompletedOriginal (snapshot v r.native) (binding v r.localValue) →
+      r.base.view.historical_result = some (.Running r.native.generation) →
+      ParentCalls.equalOperationResult (.Running r.native.generation) (.Running r.native.generation) = .ok true →
+      ¬ LiveAt v r.native r.localValue intent.accepted_version r.session.current_version now →
+      NoQuestion host serde tx ns intent now input .UnresolvedAction := by
+  letI : Representations := shared v
+  letI : ParentCalls := combined v p
+  intro E host serde tx ns intent now input r completed historical matched rejected
+  let reads : BeforeLive host serde tx ns intent now input :=
+    ⟨r, by simpa [completed] using completion_contract v p r.native r.localValue, historical, matched⟩
+  exact live_rejection_skips_question reads ((live_checks v p _ _ _ _ _).2.mpr rejected)
+
+/-- Original-source reader failure on this very transaction and World, after the
+completed, historical and live gates. The final anchor encoder is arbitrary. -/
+theorem original_source_error (v : Views) (p : Providers v) :
+    letI : SandproofCreateOptionsEncoded.Representations := encodingRepresentations v.encoding
+    letI : Representations := shared v
+    letI : ParentCalls := combined v p
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (r : NativeRead host serde tx ns intent now input),
+      NativeReadiness.CompletedOriginal (snapshot v r.native) (binding v r.localValue) →
+      r.base.view.historical_result = some (.Running r.native.generation) →
+      ParentCalls.equalOperationResult (.Running r.native.generation) (.Running r.native.generation) = .ok true →
+      LiveAt v r.native r.localValue intent.accepted_version r.session.current_version now →
+      ∀ err, SandproofOriginalSourceRowsRust.controller.capture.original_source_using
+        (p.sourceHost host) (p.sourceCodec serde) tx ns input.world r.localValue.sandbox () = .ok (.Err err) →
+      NoQuestion host serde tx ns intent now input (sourceErrorToParent (baseView v) v.options err) := by
+  letI : SandproofCreateOptionsEncoded.Representations := encodingRepresentations v.encoding
+  letI : Representations := shared v
+  letI : ParentCalls := combined v p
+  intro E host serde tx ns intent now input r completed historical matched live err failed
+  have atPort := completion_contract v p r.native r.localValue
+  let base : FirstBase host serde tx ns intent now input :=
+    ⟨r.toSelected, r.base, r.native, r.baseRead, r.nativePresent, by simpa [completed] using atPort,
+      historical, matched, (live_checks v p _ _ _ _ _).1.mpr live⟩
+  apply source_error_skips_question base
+  change (do
+    let result ← SandproofOriginalSourceRowsRust.controller.capture.original_source_using
+      (p.sourceHost host) (p.sourceCodec serde) tx ns input.world r.localValue.sandbox ()
+    match result with
+    | .Ok s => Result.ok (core.result.Result.Ok (sourceToParent s))
+    | .Err e => Result.ok (core.result.Result.Err (sourceErrorToParent (baseView v) v.options e))) = _
+  simp [failed]
+
+/-- A valid returned process reaches the original startup reader. Its first error
+is returned with the startup error transport, before any anchor encoder. -/
+theorem original_startup_error (v : Views) (p : Providers v) :
+    letI : SandproofUnloadStartupJoint.Representations := startupView v
+    letI : SandproofUnloadStartupJoint.Operations := p.startup
+    letI : Representations := shared v
+    letI : ParentCalls := combined v p
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (r : NativeRead host serde tx ns intent now input),
+      NativeReadiness.CompletedOriginal (snapshot v r.native) (binding v r.localValue) →
+      r.base.view.historical_result = some (.Running r.native.generation) →
+      ParentCalls.equalOperationResult (.Running r.native.generation) (.Running r.native.generation) = .ok true →
+      LiveAt v r.native r.localValue intent.accepted_version r.session.current_version now →
+      ∀ (source : Process),
+      ParentCalls.readOriginalSource host serde tx ns input.world r.localValue.sandbox = .ok (.Ok source) →
+      ParentCalls.equalBootText source.boot_id r.boot.registration.boot_id = .ok true →
+      source.pid ≠ 0#u32 → source.start_time_ticks ≠ 0#u64 →
+      ∀ err, SandproofUnloadStartupJoint.controller.lifecycle_inbox.readiness.snapshot.startup_records
+        (p.startupHost host) (p.startupSerde serde) tx ns input.world
+        ((sharedStartupCarriers v.encoding v.parent v.options (startupTypes v.startup)).localView r.localValue) =
+        .ok (.Err err) →
+      NoQuestion host serde tx ns intent now input
+        ((sharedStartupErrors v.encoding v.parent v.options (startupTypes v.startup)).toParent err) := by
+  letI : SandproofUnloadStartupJoint.Representations := startupView v
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  letI : Representations := shared v
+  letI : ParentCalls := combined v p
+  intro E host serde tx ns intent now input r completed historical matched live source loaded boot pid ticks err failed
+  have atPort := completion_contract v p r.native r.localValue
+  let base : FirstBase host serde tx ns intent now input :=
+    ⟨r.toSelected, r.base, r.native, r.baseRead, r.nativePresent, by simpa [completed] using atPort,
+      historical, matched, (live_checks v p _ _ _ _ _).1.mpr live⟩
+  let prefixReads : FirstSource host serde tx ns intent now input := ⟨base, source, loaded, boot, pid, ticks⟩
+  apply startup_error_skips_question prefixReads
+  let c := sharedStartupCarriers v.encoding v.parent v.options (startupTypes v.startup)
+  let e := sharedStartupErrors v.encoding v.parent v.options (startupTypes v.startup)
+  change (do
+    let result ← SandproofUnloadStartupJoint.controller.lifecycle_inbox.readiness.snapshot.startup_records
+      (p.startupHost host) (p.startupSerde serde) tx ns input.world (c.localView r.localValue)
+    match result with
+    | .Ok (actions, receipts) => Result.ok (core.result.Result.Ok (transportStartupActions c actions, receipts))
+    | .Err err => Result.ok (core.result.Result.Err (e.toParent err))) = _
+  simp [failed]
+
+/-- The unchanged full success postcondition shares the very same installed calls. -/
+theorem completed_work (v : Views) (p : Providers v) :
+    letI : Representations := shared v
+    letI : ParentCalls := combined v p
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (r : FirstRead host serde tx ns intent now input),
+      NativeReadiness.CompletedOriginal (snapshot v r.native) (binding v r.localValue) ∧
+      LiveAt v r.native r.localValue intent.accepted_version r.session.current_version now ∧
+      SandproofOriginalSourceRowsRust.SourceObservedRows.CompleteSourceContract (p.sourceHost host)
+        (p.sourceCodec serde) tx ns input.world r.localValue.sandbox () (sourceFromParent r.source) ∧
+      FirstWorkPost r := by
+  letI : Representations := shared v
+  letI : ParentCalls := combined v p
+  intro E host serde tx ns intent now input r
+  refine ⟨?_, (live_checks v p _ _ _ _ _).1.mp r.live, ?_, first_work_post r⟩
+  · have accepted := r.completedOriginal
+    rw [completion_contract v p r.native r.localValue] at accepted
+    simpa using accepted
+  exact @source_uses_same_transaction_and_world (encodingRepresentations v.encoding) (baseView v) v.options
+    p.parent p.sourceHost p.sourceCodec E host serde tx ns input.world r.localValue.sandbox r.source r.sourceRead
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.completion_contract
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.original_source_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.original_startup_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.completed_work
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.completion_examples
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.live_fails_before_readers

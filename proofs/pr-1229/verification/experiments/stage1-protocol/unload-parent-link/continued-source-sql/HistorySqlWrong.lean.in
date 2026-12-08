@@ -1,0 +1,89 @@
+import HistorySqlCase
+import HistorySqlParentPort
+import SourceLoadErrorsNegative
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.SqlWrong
+open SandproofUnloadContinuedReady
+open SourceMetadataView SourceLoadErrorsSpec
+open SourceKeyEncode (Fields)
+
+theorem count_rejects {Node : Type} {f : Fields} (ports : Ports Node f) (db : Db)
+    (stage : FormatPrefix ports db) (zero : queryCount db = .ok (.Ok 0#i64)) :
+    SourceLoadErrorsView.load ports db = .ok (.Err .CorruptStore) := by
+  reduce_format_prefix stage
+  change (do let result ← queryCount db; _) = _
+  rw [zero]
+  simp
+
+theorem wrong_reader (base : Representations) (ops : @Operations (reps base))
+    (f : Fields) (a : SqlPrefix.Adapters base Unit f)
+    {E : Type} (host : @host_contract.HostEvidence (reps base) E) (serde : serde_core.de.DeserializeOwned E)
+    (ns : Str) : ¬ SqlPrefix.NumbersContract base ops a (SourceMetadataSpec.samplePorts f) host serde := by
+  letI : Representations := reps base
+  let ports := SourceMetadataSpec.samplePorts f
+  letI : Operations := install base (SqlPrefix.calls base ops a ports)
+  let b : controller.internal_inbox.model.InternalLocalBinding :=
+    ⟨SourceOrigin.Historical.Case.binding.sandbox, SourceOrigin.Historical.Case.binding.owner,
+     SourceOrigin.Historical.Case.binding.operation⟩
+  let world := SourceOrigin.Historical.Case.world
+  let snap := SourceOrigin.Historical.Case.snapshot
+  let op := SourceOrigin.Historical.Case.operation
+  let e : SqlError := ⟨noRows.original, a.noRows noRows.original⟩
+  have rejected : SqlPrefix.load base a ports SqlCase.connection = .ok (.Err .CorruptStore) := by
+    unfold SqlPrefix.load
+    rw [count_rejects ports (SqlCase.db a.noRows) (SqlCase.formatPrefix f a.noRows) (SqlCase.count_zero a.noRows)]
+    simp only [bind_tc_ok]
+  have wrong := SqlPrefix.reader_load_error base ops a ports host serde SqlCase.connection world ns b snap
+    op 5#u64 .CorruptStore SourceOrigin.Historical.Case.eligible SourceOrigin.Historical.Case.recorded rejected
+  intro contract
+  have expected := contract SqlCase.connection world ns b snap op 5#u64 SourceOrigin.Historical.Case.eligible
+    SourceOrigin.Historical.Case.recorded (SqlCase.formatPrefix f a.noRows) 0#i64 e
+    (SqlCase.count_zero a.noRows) (SqlCase.missing_row a.noRows)
+  rw [wrong] at expected
+  simp only [Result.ok.injEq, core.result.Result.Err.injEq] at expected
+  cases expected
+
+end SandboxModel.Stage1Protocol.UnloadHistory.SqlWrong
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlWrong.count_rejects
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlWrong.wrong_reader
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+open SourceKeyEncode (Fields)
+
+theorem early_count_error (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c))
+    {Node : Type} {f : Fields} (reader : SqlPrefix.Adapters c Node f) (ports : SourceMetadataView.Ports Node f)
+    (a : Adapters (sharedError r) c) (other : @ParentCalls (types (sharedError r))) :
+    letI : Representations := types (sharedError r)
+    letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection)
+      (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation)
+      (vm : SandproofSourceOriginRust.sandbox_controller_core.ids.VmId) ,
+      let b : SourceOrigin.Historical.Binding := ⟨rd.localValue.sandbox, rd.localValue.owner, rd.localValue.operation⟩
+      let v := Snapshot.native (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+      ¬ NativeReadiness.CompletedOriginal (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+        (NativeCompletion.binding (r := base (sharedError r)) rd.localValue) →
+      SourceOrigin.Historical.Eligible b v op vm →
+      SourceOrigin.Historical.Recorded input.world b op (SourceOrigin.Historical.candidate b v op vm) →
+      ParentCalls.transactionConnection tx = .ok conn →
+      let db := SqlConnection.connection conn reader.noRows
+      SourceLoadErrorsSpec.FormatPrefix ports db →
+      SourceMetadataView.queryCount db = .ok (.Ok 0#i64) →
+      Errors.NoQuestion h s tx ns intent now input .CorruptStore := by
+  letI : Representations := types (sharedError r)
+  letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  intro E h s tx ns intent now input rd conn op vm b v incomplete eligible recorded deref db stage zero
+  apply load_error r c ops reader ports a other rd conn op vm .CorruptStore incomplete eligible recorded deref
+  unfold SqlPrefix.load
+  rw [SqlWrong.count_rejects ports db stage zero]
+  simp only [bind_tc_ok]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql.early_count_error

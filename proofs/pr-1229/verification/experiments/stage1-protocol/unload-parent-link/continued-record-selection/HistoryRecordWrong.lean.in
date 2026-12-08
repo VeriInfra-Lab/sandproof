@@ -1,0 +1,48 @@
+import HistoryRecordFixture
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordWrong
+open RecordSelect RecordFixture
+open controller.lifecycle_inbox.source_work full.continuation
+
+/-- The compiled skip-first caller reaches the end of a singleton and rejects it
+before invoking its selected-work provider. The same contract requires the work error. -/
+theorem rejects_first_work_error (base : Representations)
+    (rest : @Operations (reps (recordReps base))) :
+    letI : Representations := reps (recordReps base)
+    ∀ (row : Row) (c : Capture) (id : Identity) (s : Sources) {E : Type}
+      (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+      ¬ RecordContract.FirstWorkError base (ops base rest row c id s) := by
+  letI : Representations := reps (recordReps base)
+  intro row c id s E host serde conn world ns v spec
+  letI : Operations := RecordKey.install base (ops base rest row c id s)
+  let actualId := identity base row c id
+  let src := sources base row c s
+  have size : src.records.val.length = 1 := rfl
+  have stopped : ready_records_loop actualId src 1#usize = .ok (selected actualId src 1#usize) := by
+    apply first_index
+    · decide
+    · simp [size]
+    · intro i h k
+      omega
+    · intro h
+      simp [size] at h
+  have emptyRead : core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row)
+      (alloc.vec.Vec.deref src.records) 1#usize = .ok none := by
+    simp [src, sources, core.slice.Slice.get, core.slice.index.Usize.get, alloc.vec.Vec.deref]
+  have hist : historical_identity world row.work.anchor.local v = .ok (some actualId) := rfl
+  have loaded : codec.load conn = .ok (.Ok (some src)) := rfl
+  have wrong : ready_records host serde conn world ns row.work.anchor.local v = .ok (.Err .CorruptStore) := by
+    simp [ready_records, hist, loaded, stopped, selected, emptyRead, core.option.Option.ok_or,
+      core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  have expected := contract_on_head base rest row c id s spec host serde conn world ns v
+  rw [wrong] at expected
+  simp only [Result.ok.injEq, core.result.Result.Err.injEq] at expected
+  cases expected
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordWrong
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordWrong.rejects_first_work_error

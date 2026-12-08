@@ -1,0 +1,290 @@
+import SandproofActualRecord.FirstDestroyReplay
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session)
+namespace SandproofActualRecordRust.OtherSessionFrame
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink
+open InboxLookup InboxRecord InboxAppend
+open scoped Classical
+noncomputable section
+set_option autoImplicit false
+
+/-- Every return preserves a foreign session in place. On a miss, successful
+recording also supplies a different index to the subsequent Destroy attachment. -/
+theorem record_frame (inbox : model.Inbox) (intent : Intent) (out : RecordReturn)
+    (run : inbox.record intent = .ok out) (k : Nat) (row : Session)
+    (stored : inbox.sessions.val[k]? = some row) (different : row.id ≠ intent.request.binding.session) :
+    out.2.sessions.val[k]? = some row ∧
+    (inbox.find intent = .ok (.Ok none) → ∀ s e, out.1 = .Ok (s,e) → s.val ≠ k) := by
+  obtain ⟨answer, ran, post⟩ := WP.spec_imp_exists (InboxRecordTotal.record_contract inbox intent)
+  rw [run] at ran
+  obtain rfl := Result.ok_injective ran
+  have miss := fun (h : inbox.find intent = .ok (.Ok none)) =>
+    (inbox_absent_iff intent inbox.sessions.val 0).mpr ((find_none_iff inbox intent).mp h)
+  cases lookup : inboxSpec intent inbox.sessions.val 0 with
+  | conflict =>
+    simp only [InboxRecordTotal.RecordPost, lookup] at post
+    subst out
+    exact ⟨stored, fun _ _ _ h => by cases h⟩
+  | found s e =>
+    simp only [InboxRecordTotal.RecordPost, lookup] at post
+    obtain ⟨i,j,_,_,rfl⟩ := post
+    exact ⟨stored, fun h => by simp [lookup] at miss; exact (miss h).elim⟩
+  | absent =>
+    simp only [InboxRecordTotal.RecordPost, lookup] at post
+    cases selected : firstIndex (fun r => decide (r.id = intent.request.binding.session)) inbox.sessions.val 0 with
+    | none =>
+      rw [selected] at post
+      cases choice : freshDecision inbox intent with
+      | reject err =>
+        simp only [FreshPost, choice] at post
+        subst out
+        exact ⟨stored, fun _ _ _ h => by cases h⟩
+      | insert terminal incarnation =>
+        simp only [FreshPost, choice] at post
+        obtain ⟨i, idx, result, _, rows⟩ := post
+        obtain ⟨bound,_⟩ := List.getElem?_eq_some_iff.mp stored
+        refine ⟨by rwa [rows,List.getElem?_append_left bound], ?_⟩
+        intro _ s e h
+        rw [result] at h
+        cases h
+        omega
+    | some n =>
+      rw [selected] at post
+      obtain ⟨i,bound,idx,shape⟩ := post
+      obtain ⟨chosen,position,belongs⟩ := UnloadTargetSession.first_matches
+        (fun r : Session => decide (r.id = intent.request.binding.session)) inbox.sessions.val 0 i.val
+        (by simpa [idx] using selected)
+      have other : i.val ≠ k := by
+        intro atIndex
+        rw [atIndex, stored] at position
+        exact different (Option.some.inj position ▸ of_decide_eq_true belongs)
+      cases choice : existingDecision inbox inbox.sessions.val[i.val] intent with
+      | reject err =>
+        simp only [ExistingPost, choice] at shape
+        subst out
+        exact ⟨stored, fun _ _ _ h => by cases h⟩
+      | append terminal =>
+        simp only [ExistingPost, choice] at shape
+        obtain ⟨entries,j,_,_,rfl⟩ := shape
+        refine ⟨?_, fun _ s e h => by cases h; exact other⟩
+        rw [(replace_preserves_other_fields _ _ _).1, List.getElem?_set_ne other]
+        exact stored
+
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording
+  (RecordEffects attach_destroy)
+
+/-- The original Destroy attachment may update the selected entry after two
+native callbacks. Every other session survives all of its ordinary returns. -/
+theorem attach_frame {E : Type} (io : SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.RecordEffects E) (state : E) (inbox : model.Inbox)
+    (intent : Intent) (s e : Usize) (after : E) (output : model.Inbox)
+    (result : SandproofParentCommitRust.ErrorTransport.RequestRustResult Unit)
+    (ran : attach_destroy io state inbox intent s e = .ok (result,after,output))
+    (k : Nat) (other : s.val ≠ k) : output.sessions.val[k]? = inbox.sessions.val[k]? := by
+  rw [ProtocolRecord.attach_refines_total] at ran
+  unfold ProtocolRecord.attachView at ran
+  split at ran
+  · obtain ⟨session,_,next⟩ := InboxLoad.bind_success_value _ _ _ ran
+    cases binding : session.local with
+    | none =>
+      simp only [binding] at next
+      exact (congrArg (fun value => value.2.2.sessions.val[k]?) (Result.ok_injective next)).symm
+    | some binding_ =>
+      simp only [binding] at next
+      obtain ⟨⟨terminated,afterTerminate⟩,_,next⟩ := InboxLoad.bind_success_value _ _ _ next
+      simp only [uncurry_apply_pair] at next
+      cases terminated with
+      | Err err =>
+        exact (congrArg (fun value => value.2.2.sessions.val[k]?) (Result.ok_injective next)).symm
+      | Ok accepted =>
+        cases accepted
+        obtain ⟨⟨operation,afterCurrent⟩,_,next⟩ := InboxLoad.bind_success_value _ _ _ next
+        simp only [uncurry_apply_pair] at next
+        cases operation with
+        | none =>
+          exact (congrArg (fun value => value.2.2.sessions.val[k]?) (Result.ok_injective next)).symm
+        | some op =>
+          obtain ⟨entry,_,next⟩ := InboxLoad.bind_success_value _ _ _ next
+          have frame := (congrArg (fun value => value.2.2.sessions.val[k]?) (Result.ok_injective next)).symm
+          simpa only [(replace_preserves_other_fields _ _ _).1, List.getElem?_set_ne other] using frame
+  · exact (congrArg (fun value => value.2.2.sessions.val[k]?) (Result.ok_injective ran)).symm
+
+open SandproofParentCommitRust.ErrorTransport UnloadCommitOrigin
+local notation "admits" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.authenticated
+local notation "guard" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy
+local notation "sourceRecord" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+
+section
+variable [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+
+/-- Successive operands and holders from the generated record_using write branch. -/
+structure Saved (intent : Intent) (context : Context) (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (k : Nat) (row : Session) (value : model.LifecycleWorkState) (owner : StandardRecord Unit) where
+  s : Usize
+  e : Usize
+  next : model.Inbox
+  final : model.Inbox
+  afterGuard : StandardRecord Unit
+  beforeSave : StandardRecord Unit
+  admitted : admits inbox intent context = .ok (.Ok ())
+  miss : inbox.find intent = .ok (.Ok none)
+  passed : guard (ScopeTransport.recordEffects reads) afterLoad inbox intent = .ok (.Ok (),afterGuard)
+  added : inbox.record intent = .ok (.Ok (s,e),next)
+  attached : attach_destroy (ScopeTransport.recordEffects reads) afterGuard next intent s e =
+        .ok (.Ok (),beforeSave,final)
+  saved : PublicUnload.originalSave final beforeSave = .ok (.Ok (),owner)
+  read : final.state s e = .ok value
+  frame : final.sessions.val[k]? = some row
+
+/-- The successful branches of the actual recorder on a known load. In the
+write branch the same indices, inboxes and holders connect every successive call. -/
+inductive Path (intent : Intent) (context : Context) (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (k : Nat) (row : Session) : RecordOutcome → StandardRecord Unit → Prop where
+  | replay (s e : Usize) (value : model.LifecycleWorkState)
+      (admitted : admits inbox intent context = .ok (.Ok ()))
+      (found : inbox.find intent = .ok (.Ok (some (s,e))))
+      (read : inbox.state s e = .ok value) : Path intent context inbox afterLoad k row (.Replay value) afterLoad
+  | recorded {value owner} (write : Saved intent context inbox afterLoad k row value owner) :
+      Path intent context inbox afterLoad k row (.Recorded value) owner
+
+theorem recording_path (intent : Intent) (context : Context) (begun : Begun) (ns : Str) (inbox : model.Inbox)
+    (afterLoad : StandardRecord Unit) (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox),afterLoad))
+    (k : Nat) (row : Session) (stored : inbox.sessions.val[k]? = some row)
+    (different : row.id ≠ intent.request.binding.session) (outcome : RecordOutcome) (owner : StandardRecord Unit)
+    (ran : originalRecording intent context begun ns = .ok (.Ok outcome,owner)) :
+    Path intent context inbox afterLoad k row outcome owner := by
+  change liftResult transferOutcome (sourceRecord (oldRetirement retirement) (oldTerminal terminal)
+    (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic) (ScopeTransport.recordEffects reads)
+    (holder begun ns) intent context) = _ at ran
+  unfold liftResult at ran
+  obtain ⟨⟨src,holderOut⟩,original,mapped⟩ := InboxLoad.bind_success_value _ _ _ ran
+  rcases src with src | err
+  case Err => simp [transferOutcome,convertOutcome] at mapped
+  simp only [transferOutcome,convertOutcome,Result.ok.injEq,Prod.mk.injEq,core.result.Result.Ok.injEq] at mapped
+  obtain ⟨rfl,rfl⟩ := mapped
+  unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using at original
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+  simp only [reads] at original
+  rw [loaded] at original
+  simp only [uncurry_apply_pair,core.result.Result.Insts.CoreOpsTry.branch,core.option.Option.ok_or,bind_tc_ok] at original
+  obtain ⟨auth,admitted,rest⟩ := InboxLoad.bind_success_value _ _ _ original
+  cases auth with
+  | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+  | Ok a =>
+    cases a
+    simp only [bind_tc_ok] at rest
+    obtain ⟨lookup,found,rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+    cases lookup with
+    | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+    | Ok index =>
+      cases index with
+      | some pair =>
+        rcases pair with ⟨s,e⟩
+        simp only [bind_tc_ok] at rest
+        obtain ⟨v,read,done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+        simp only [Result.ok.injEq,Prod.mk.injEq,core.result.Result.Ok.injEq] at done_
+        obtain ⟨rfl,rfl⟩ := done_
+        exact .replay s e v admitted found read
+      | none =>
+        simp only [bind_tc_ok] at rest
+        obtain ⟨⟨g,afterGuard⟩,passed,rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+        simp only [uncurry_apply_pair] at rest
+        cases g with
+        | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+        | Ok a =>
+          cases a
+          simp only [bind_tc_ok] at rest
+          obtain ⟨⟨r,next⟩,added,rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+          simp only [uncurry_apply_pair] at rest
+          cases r with
+          | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+          | Ok pair =>
+            rcases pair with ⟨s,e⟩
+            simp only [bind_tc_ok] at rest
+            obtain ⟨⟨a,beforeSave,final⟩,attached,rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+            simp only [uncurry_apply_pair] at rest
+            cases a with
+            | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+            | Ok a =>
+              cases a
+              simp only [bind_tc_ok] at rest
+              obtain ⟨⟨w,owner⟩,saved,rest⟩ := InboxLoad.bind_success_value _ _ _ rest
+              simp only [uncurry_apply_pair] at rest
+              cases w with
+              | Err err => simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual] at rest
+              | Ok a =>
+                cases a
+                simp only [bind_tc_ok] at rest
+                obtain ⟨value,read,done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+                simp only [Result.ok.injEq,Prod.mk.injEq,core.result.Result.Ok.injEq] at done_
+                obtain ⟨rfl,rfl⟩ := done_
+                obtain ⟨frame,atOther⟩ := record_frame inbox intent _ added k row stored different
+                have same := attach_frame _ _ next intent s e _ final _ attached k (atOther found s e rfl)
+                exact .recorded ⟨s,e,next,final,afterGuard,beforeSave,admitted,found,passed,added,attached,
+                  saved,read,same.trans frame⟩
+
+/-- In a successful public call a missing key cannot select replay. The returned
+owner for the actual save is precisely the owner on which commit succeeded. -/
+theorem public_saved_frame [FileHandle] (journal returned : controller.ControllerJournal)
+    (intent : Intent) (context : Context) (value : model.LifecycleWorkState)
+    (succeeded : proof_public_journal hook journal intent context () = .ok (.Ok value,returned,()))
+    (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str) (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun,after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox),afterLoad))
+    (miss : inbox.find intent = .ok (.Ok none)) (k : Nat) (row : Session)
+    (stored : inbox.sessions.val[k]? = some row) (different : row.id ≠ intent.request.binding.session) :
+    returned = {journal with journal := ⟨after.base⟩} ∧
+    ∃ owner : StandardRecord Unit, Nonempty (Saved intent context inbox afterLoad k row value owner) ∧
+      SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) := by
+  obtain ⟨b,conn,scope,beginCall,nsCall,⟨owner,route⟩,returnedEq⟩ :=
+    (journal_success_iff journal intent context value returned).mp succeeded
+  rw [started] at beginCall
+  obtain ⟨rfl,rfl⟩ : begun = b ∧ after = conn := by simpa using beginCall
+  rw [borrowed] at nsCall
+  obtain rfl := Result.ok_injective nsCall
+  refine ⟨returnedEq, ?_⟩
+  rcases route with replay | ⟨recorded,committed⟩
+  · cases recording_path intent context begun ns inbox afterLoad loaded k row stored different _ owner replay with
+    | replay s e value admitted found read => simp [miss] at found
+  · cases recording_path intent context begun ns inbox afterLoad loaded k row stored different _ owner recorded with
+    | recorded path => exact ⟨owner,⟨path⟩,committed⟩
+
+/-- A fresh recording on a different session intervenes before the next public
+tombstone request. V5 supplies a read of the saved value on the returned journal. -/
+theorem after_foreign_commit [FileHandle] (journal returned : controller.ControllerJournal)
+    (stop other : Intent) (context : Context) (value : model.LifecycleWorkState)
+    (succeeded : proof_public_journal hook journal other context () = .ok (.Ok value,returned,()))
+    (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str) (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun,after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox),afterLoad))
+    (miss : inbox.find other = .ok (.Ok none)) (k : Nat)
+    (stored : inbox.sessions.val[k]? = some (freshSession stop true none))
+    (different : stop.request.binding.session ≠ other.request.binding.session) :
+    ∃ (owner : StandardRecord Unit) (write : Saved other context inbox afterLoad k (freshSession stop true none) value owner),
+      SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) ∧
+      ∀ (incoming : Intent) (ctx : Context) (second : Begun) (conn : UnloadWorldBegin.Conn) (nextOwner : StandardRecord Unit),
+        incoming.request.binding.session = stop.request.binding.session →
+        UnloadWorldBegin.begin (initial returned) returned.committed_world = .ok (.Ok second,conn) →
+        PublicLoaded.originalLoad second ns = .ok (.Ok (some write.final),nextOwner) →
+        journalDecision returned incoming ctx = .ok
+          (((if InboxAdmission.ContextMatches write.final ctx ∧ Validation.ValidEnvelope incoming ctx ∧ incoming = stop
+             then .Ok (DestroyFirstSession.tombstone stop) else .Err .Conflict), {returned with journal := ⟨conn.base⟩},()), .None) := by
+  obtain ⟨rfl,owner,⟨path⟩,committed⟩ := public_saved_frame journal returned other context value succeeded begun after
+    ns inbox afterLoad started borrowed loaded miss k _ stored different
+  refine ⟨owner,path,committed,?_⟩
+  intro incoming ctx second conn nextOwner same start read
+  exact (FirstDestroyReplay.public_result stop incoming ctx second ns path.final nextOwner read same
+    (List.mem_of_getElem? path.frame) _ conn start borrowed).2
+
+end
+
+end
+end SandproofActualRecordRust.OtherSessionFrame
+
+#audit_controller_proof SandproofActualRecordRust.OtherSessionFrame.record_frame
+#audit_controller_proof SandproofActualRecordRust.OtherSessionFrame.attach_frame
+#audit_controller_proof SandproofActualRecordRust.OtherSessionFrame.recording_path
+#audit_controller_proof SandproofActualRecordRust.OtherSessionFrame.public_saved_frame
+#audit_controller_proof SandproofActualRecordRust.OtherSessionFrame.after_foreign_commit

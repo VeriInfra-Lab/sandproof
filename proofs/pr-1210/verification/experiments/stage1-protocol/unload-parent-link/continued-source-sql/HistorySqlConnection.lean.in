@@ -1,0 +1,88 @@
+import SandproofSqliteSession.ReadOps
+import SandproofSourceRowSqlSelect.TypesExternal
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection
+
+abbrev SourceValue := SandproofSourceSlotRead.rusqlite.types.value_ref.ValueRef
+abbrev SourceRow := SandproofSourceRowSqlSelect.rusqlite.row.Row
+abbrev SourceStatement := SandproofSourceRowSqlSelect.rusqlite.statement.Statement
+abbrev SourceDb := SandproofSourceRowSqlSelect.rusqlite.Connection
+abbrev SourceError := SandproofSourceRowSqlSelect.rusqlite.error.Error
+
+def value : SandproofSqliteSession.RawValue → SourceValue
+  | .Null => .Null
+  | .Integer number => .Integer number
+  | .Real number => .Real number
+  | .Text bytes => .Text bytes
+  | .Blob bytes => .Blob bytes
+
+def originalValue : SourceValue → SandproofSqliteSession.RawValue
+  | .Null => .Null
+  | .Integer number => .Integer number
+  | .Real number => .Real number
+  | .Text bytes => .Text bytes
+  | .Blob bytes => .Blob bytes
+
+theorem values_both_ways :
+    (∀ v, originalValue (value v) = v) ∧ (∀ v, value (originalValue v) = v) :=
+  ⟨fun v => by cases v <;> rfl, fun v => by cases v <;> rfl⟩
+
+def statement (s : SandproofSqliteSession.RowStatement) : SourceStatement :=
+  ⟨s.canonical, s.object, s.columns, s.invalidIndex⟩
+
+def originalStatement (s : SourceStatement) : SandproofSqliteSession.RowStatement :=
+  ⟨s.canonical, s.object, s.columns, s.invalidIndex⟩
+
+theorem statements_both_ways :
+    (∀ s, originalStatement (statement s) = s) ∧ (∀ s, statement (originalStatement s) = s) :=
+  ⟨fun _ => rfl, fun _ => rfl⟩
+
+def row (r : SandproofSqliteSession.Row) : SourceRow :=
+  ⟨r.object, statement r.statement, fun n => value (r.column n),
+    fun n v _ => r.conversionError n (originalValue v) SandproofLoadBlobRust.invalidType⟩
+
+/-- The source view separately observes the rusqlite QueryReturnedNoRows constructor.
+All prepare, statement metadata and expected-row calls refer to the actual parent's
+single-read projection. The constructor observation is unnecessary on a successful row. -/
+def connection (c : SandproofSqliteSession.Connection) (noRows : SandproofSqliteSession.SqlError → Bool) :
+    SourceDb :=
+  let single := c.current.single
+  ⟨single.canonical, single.statementObject, single.columns, single.invalidIndex, fun sql s => do
+    let next ← single.expectedRow sql (originalStatement s)
+    match next with
+    | .Err e => .ok (.Err ⟨e, noRows e⟩)
+    | .Ok r => .ok (.Ok (row r))⟩
+
+theorem issued_agrees (c : SandproofSqliteSession.Connection) (noRows : SandproofSqliteSession.SqlError → Bool)
+    (sql : Str) (count : Nat) :
+    SandproofSourceRowSqlSelect.issued (connection c noRows) sql count =
+      statement (SandproofLoadBlobRust.issuedReadStatement c.current.single sql count) := rfl
+
+theorem first_error (c : SandproofSqliteSession.Connection) (noRows : SandproofSqliteSession.SqlError → Bool)
+    (sql : Str) (s : SandproofSqliteSession.RowStatement) (error : SandproofSqliteSession.SqlError)
+    (observed : c.current.single.expectedRow sql s = .ok (.Err error)) :
+    (connection c noRows).firstRow sql (statement s) = .ok (.Err ⟨error, noRows error⟩) := by
+  simp [connection, originalStatement, statement, observed]
+
+theorem first_row (c : SandproofSqliteSession.Connection) (noRows : SandproofSqliteSession.SqlError → Bool)
+    (sql : Str) (s : SandproofSqliteSession.RowStatement) (r : SandproofSqliteSession.Row)
+    (observed : c.current.single.expectedRow sql s = .ok (.Ok r)) :
+    (connection c noRows).firstRow sql (statement s) = .ok (.Ok (row r)) := by
+  simp [connection, originalStatement, statement, observed]
+
+theorem converted_column (r : SandproofSqliteSession.Row) (n : Usize) :
+    (row r).column n = value (r.column n) ∧
+      (row r).conversionError n ((row r).column n) .invalidType =
+        r.conversionError n (r.column n) SandproofLoadBlobRust.invalidType := by
+  simp [row, values_both_ways.1]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection.values_both_ways
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection.statements_both_ways
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection.issued_agrees
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection.first_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection.first_row
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlConnection.converted_column

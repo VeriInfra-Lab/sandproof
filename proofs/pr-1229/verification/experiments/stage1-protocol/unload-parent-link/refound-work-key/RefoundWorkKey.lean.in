@@ -1,0 +1,108 @@
+import NativeSandboxOrigin
+import RowValidationSpec
+import RefoundLocalComparison
+
+open Aeneas Aeneas.Std Result
+
+namespace SandboxModel.Stage1Protocol.RefoundWorkKey
+open SandproofSourceWorkMatchRust
+open SandproofJointRow (Representations Calls)
+open RecoveredRowValidation
+
+/-- Use the ID types of the derived three-field comparator in both generated views. -/
+@[reducible] def rowReps (rest : Representations) : Representations :=
+  {rest with
+    sandbox_controller_core_ids_SandboxId := sandbox_controller_core.ids.SandboxId
+    sandbox_controller_core_ids_TenantId := sandbox_controller_core.ids.TenantId
+    sandbox_controller_core_ids_OperationId := sandbox_controller_core.ids.OperationId}
+
+variable (rest : Representations)
+local notation "J" => rowReps rest
+
+@[reducible] def baseReps (other : SandproofUnloadBaseSnapshot.Representations) :=
+  letI : Representations := J
+  {other with
+    sandbox_controller_core_ids_SandboxId := sandbox_controller_core.ids.SandboxId
+    sandbox_controller_core_ids_TenantId := sandbox_controller_core.ids.TenantId
+    sandbox_controller_core_ids_OperationId := sandbox_controller_core.ids.OperationId
+    sandbox_controller_core_model_World := SandproofJointRow.sandbox_controller_core.model.World
+    sandbox_controller_core_model_SandboxRecord := SandproofJointRow.sandbox_controller_core.model.SandboxRecord}
+
+variable (other : SandproofUnloadBaseSnapshot.Representations)
+local notation "B" => baseReps rest other
+
+abbrev ProviderLocal := controller.internal_inbox.model.InternalLocalBinding
+abbrev BaseLocal := @SandproofUnloadBaseSnapshot.controller.internal_inbox.model.InternalLocalBinding B
+
+def baseLocal (b : ProviderLocal) : BaseLocal rest other :=
+  letI : SandproofUnloadBaseSnapshot.Representations := B
+  ⟨b.sandbox, b.owner, b.operation⟩
+
+def rowLocal (r : @Row J) : ProviderLocal :=
+  letI : Representations := J
+  ⟨r.work.anchor.local.sandbox, r.work.anchor.local.owner, r.work.anchor.local.operation⟩
+
+abbrev compareLocal := controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq
+
+/-- Both generated callers use the same function for World::sandbox_record. -/
+@[reducible] def install (ops : @SandproofUnloadBaseSnapshot.Operations B) (calls : @Calls J) :
+    @SandproofUnloadBaseSnapshot.Operations B :=
+  letI : Representations := J
+  letI : SandproofUnloadBaseSnapshot.Representations := B
+  {ops with sandboxRecord := calls.sandbox_controller_core_model_World_sandbox_record}
+
+theorem selected_work_key (ops : @SandproofUnloadBaseSnapshot.Operations B) (calls : @Calls J) :
+  letI : Representations := J
+  letI : SandproofUnloadBaseSnapshot.Representations := B
+  letI : SandproofUnloadBaseSnapshot.Operations := install rest other ops calls
+  letI : Calls := calls
+  ∀ {tx ns world intent context candidate native conn inbox slot} (binding : ProviderLocal)
+    (row : @Row J) (capture : @Capture J)
+    (_deref : ops.deref tx = .ok conn)
+    (_refound : ∃ (position : Usize) (session : SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.model.Session),
+      ops.loadInbox conn = .ok (.Ok (some inbox)) ∧
+      ops.findIntent inbox intent = .ok (.Ok (some (slot, position))) ∧
+      inbox.sessions.val[slot.val]? = some session ∧ session.«local» = some (baseLocal rest other binding))
+    (_returned : SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+      tx ns world intent context = .ok (.Ok candidate))
+    (_present : candidate.view.native = some native)
+    (_matched : compareLocal (rowLocal rest row) binding = .ok true)
+    (_captured : row.capture = some capture),
+    let key := rowKey row capture
+    SandproofJointRow.controller.lifecycle_inbox.source_work.full.key row = .ok (some key) ∧
+    key.sandbox = binding.sandbox ∧ key.operation = capture.operation ∧
+    candidate.view.«local» = some (baseLocal rest other binding) ∧
+    ∃ record, @SandproofJointRow.sandbox_controller_core.model.World.sandbox_record J calls world key.sandbox =
+      .ok (some record) ∧ ops.nativeSnapshot tx ns world (baseLocal rest other binding) record =
+      .ok (.Ok native) := by
+  letI : Representations := J
+  letI : SandproofUnloadBaseSnapshot.Representations := B
+  letI : SandproofUnloadBaseSnapshot.Operations := install rest other ops calls
+  letI : Calls := calls
+  intro tx ns world intent context candidate native conn inbox slot binding row capture deref refound returned present matched captured
+  obtain ⟨reads⟩ := NativeSandboxOrigin.session_read_of_refind (ops := install rest other ops calls) deref refound
+  classical
+  have cmp := SourceWorkMatch.SourceData.local_eq (rowLocal rest row) binding
+  have same : rowLocal rest row = binding := by
+    change controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq _ _ = _ at matched
+    simpa only [cmp, Result.ok.injEq, decide_eq_true_eq] using matched
+  obtain ⟨bound, record, looked, called⟩ := NativeSandboxOrigin.refound_native_record reads returned present
+  have sandbox : (rowKey row capture).sandbox = binding.sandbox := congrArg controller.internal_inbox.model.InternalLocalBinding.sandbox same
+  refine ⟨key_present row capture captured, sandbox, rfl, bound, record, ?_, called⟩
+  rw [sandbox]
+  exact looked
+
+/-- A matching sandbox alone cannot discharge the real three-field guard. -/
+theorem different_operation_rejects_binding (row : @Row J) (binding : ProviderLocal)
+    (changed : (rowLocal rest row).operation ≠ binding.operation) :
+    compareLocal (rowLocal rest row) binding = .ok false := by
+  classical
+  have unequal : rowLocal rest row ≠ binding :=
+    fun same => changed (congrArg controller.internal_inbox.model.InternalLocalBinding.operation same)
+  simpa only [compareLocal, unequal, decide_false] using
+    SourceWorkMatch.SourceData.local_eq (rowLocal rest row) binding
+
+end SandboxModel.Stage1Protocol.RefoundWorkKey
+
+#audit_controller_proof SandboxModel.Stage1Protocol.RefoundWorkKey.selected_work_key
+#audit_controller_proof SandboxModel.Stage1Protocol.RefoundWorkKey.different_operation_rejects_binding

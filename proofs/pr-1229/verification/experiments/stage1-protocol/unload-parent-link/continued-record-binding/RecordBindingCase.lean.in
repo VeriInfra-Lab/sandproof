@@ -1,0 +1,48 @@
+import RecordBindingPort
+import HistoryRecordFixture
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Case
+open RecordSelect RecordFixture
+open controller.lifecycle_inbox.source_work full.continuation
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+local notation "Local" => @controller.internal_inbox.model.InternalLocalBinding R
+
+/-- Preserve sandbox and owner while supplying a distinct local operation. -/
+def alternate (b : Local) : Local :=
+  letI : Representations := R
+  {b with operation := if (b.operation : U64).val = 0 then 1#u64 else 0#u64}
+
+theorem different (b : Local) : b ≠ alternate base b := by
+  letI : Representations := R
+  intro equal
+  have op := congrArg (fun x : Local => (x.operation : U64).val) equal
+  change (b.operation : U64).val = (if (b.operation : U64).val = 0 then 1#u64 else 0#u64).val at op
+  by_cases h : (b.operation : U64).val = 0
+  · rw [if_pos h] at op
+    change (b.operation : U64).val = 1 at op
+    omega
+  · rw [if_neg h] at op
+    exact h op
+
+theorem same_contract_on_first (rest : @Operations R) (row : @Row R) (c : Capture)
+    (id : @Identity R) (s : @Sources R)
+    (spec : FirstBindingReject base (ops base rest row c id s)) :
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (localOps base (ops base rest row c id s))
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+      ready_records host serde conn world ns (alternate base row.work.anchor.local) v = .ok (.Err .CorruptStore) := by
+  letI : Representations := R
+  letI : Operations := RecordKey.install base (localOps base (ops base rest row c id s))
+  intro E host serde conn world ns v
+  exact spec host serde conn world ns (alternate base row.work.anchor.local) v (identity base row c id)
+    (sources base row c s) (retained base row c) rfl rfl (head_matches base row c id s) (different base _)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Case
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Case.different
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Case.same_contract_on_first

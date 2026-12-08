@@ -1,0 +1,121 @@
+import SandproofSourceRetentionProviders.Types
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.Phase .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.Phase.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.Phase Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.Phase.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.Protocol .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.Protocol.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.Protocol Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.Protocol.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.NetworkPolicy .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.NetworkPolicy.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.NetworkPolicy Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.NetworkPolicy.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.FailureKind .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.FailureKind.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.FailureKind Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.FailureKind.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationKind .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationKind.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationKind Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationKind.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationStatus .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationStatus.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationStatus Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.OperationStatus.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandbox_controller_core.model.Command .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandbox_controller_core.model.Command.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandbox_controller_core.model.Command Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandbox_controller_core.model.Command.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandproof_protocol.ResourceKind .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandproof_protocol.ResourceKind.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandproof_protocol.ResourceKind Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandproof_protocol.ResourceKind.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.request.LifecycleOperation .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.request.LifecycleOperation.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.request.LifecycleOperation Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.request.LifecycleOperation.read_discriminant
+
+run_cmd do
+  let commands ← Lean.Elab.Command.liftTermElabM
+    (Aeneas.Discriminant.generateReadDiscriminantCmds
+      ``SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.identity.ExpectedSession .Isize none)
+  match commands with
+  | [definition, _] => Lean.Elab.Command.elabCommand definition
+  | _ => throwError "expected the fixed discriminator definition and instance"
+
+instance SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.identity.ExpectedSession.recordSelectionDiscriminant :
+    Aeneas.Std.Discriminant SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.identity.ExpectedSession Aeneas.Std.Isize where
+  read_discriminant := SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.identity.ExpectedSession.read_discriminant

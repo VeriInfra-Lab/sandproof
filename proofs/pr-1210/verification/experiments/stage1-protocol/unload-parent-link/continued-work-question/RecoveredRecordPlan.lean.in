@@ -1,0 +1,69 @@
+import RecordBindingCorrect
+import HistoricalPlans
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredRecord
+open RecordSelect controller.lifecycle_inbox.source_work full.continuation
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+
+def readerIdentity (id : SourceOrigin.Identity) : @RecordSelect.Identity R :=
+  letI : Representations := R
+  ⟨id.key, id.epoch, id.generation, id.vm⟩
+
+def First (id : SourceOrigin.Identity) (s : @Sources R) (row : @Row R) : Prop :=
+  letI : Representations := R
+  s.records.val[s.records.val.findIdx (RecordKey.matchesKey base (readerIdentity base id))]? = some row
+
+theorem first_key (id : SourceOrigin.Identity) (s : @Sources R) (row : @Row R)
+    (first : First base id s row) :
+    RecordKeyActual.key base row = .ok (some id.key) := by
+  letI : Representations := R
+  let test := RecordKey.matchesKey base (readerIdentity base id)
+  obtain ⟨bound, value⟩ := List.getElem?_eq_some_iff.mp first
+  have hit := List.findIdx_getElem (p := test) (w := bound)
+  rw [value] at hit
+  exact (RecordKey.projection base row).trans (congrArg Result.ok (of_decide_eq_true hit))
+
+theorem retained_plan (world : SourceOrigin.World) (binding : SourceOrigin.Historical.Binding)
+    (v : SourceOrigin.Native) (id : SourceOrigin.Identity) (s : @Sources R) (row : @Row R)
+    (recovered : SourceOrigin.history world binding v = .ok (some id))
+    (first : First base id s row) :
+    ∃ key plan hand saved, RecordKeyActual.key base row = .ok (some key) ∧
+      SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan world key = .ok (some plan) ∧
+      plan.capture = some hand ∧ hand.original_continuation = some saved ∧
+      key = id.key ∧ plan.epoch = id.epoch ∧ plan.generation = id.generation ∧ saved.vm = id.vm := by
+  obtain ⟨op, vm, _, same, recorded⟩ := (SourceOrigin.Historical.success_iff world binding v id).mp recovered
+  rw [same] at recorded
+  obtain ⟨plan, lookup, _, _, hand, capture, saved, resume, epoch, generation, machine, _⟩ := recorded
+  exact ⟨id.key, plan, hand, saved, first_key base id s row first, lookup, capture, resume,
+    rfl, epoch, generation, machine⟩
+
+theorem mismatch_after_recovery (ops : @Operations R) :
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (RecordBinding.localOps base
+      (UnloadHistory.install (recordReps base) ops))
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : SourceOrigin.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : SourceOrigin.Native)
+      (id : SourceOrigin.Identity) (s : Sources) (row : Row),
+      SourceOrigin.history world ⟨b.sandbox, b.owner, b.operation⟩ v = .ok (some id) →
+      codec.load conn = .ok (.Ok (some s)) → First base id s row → row.work.anchor.local ≠ b →
+      ready_records host serde conn world ns b v = .ok (.Err .CorruptStore) := by
+  letI : Representations := R
+  let wired := UnloadHistory.install (recordReps base) ops
+  letI : Operations := RecordKey.install base (RecordBinding.localOps base wired)
+  intro E host serde conn world ns b v id s row recovered loaded first different
+  apply RecordBinding.mismatch_precedes_work base wired host serde conn world ns b v (readerIdentity base id) s row _ loaded first different
+  change (SourceOrigin.history world ⟨b.sandbox, b.owner, b.operation⟩ v >>= fun found =>
+    Result.ok (found.map (readerIdentity base))) = .ok (some (readerIdentity base id))
+  rw [recovered]
+  simp only [bind_tc_ok, Option.map_some]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredRecord
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredRecord.first_key
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredRecord.retained_plan
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredRecord.mismatch_after_recovery

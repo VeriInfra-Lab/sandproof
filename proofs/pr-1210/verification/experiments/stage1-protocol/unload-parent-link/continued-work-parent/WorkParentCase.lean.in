@@ -1,0 +1,54 @@
+import WorkParentReceiptRoutes
+import WorkParentObservation
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Case
+
+abbrev id := SourceOrigin.Historical.Case.identity
+abbrev hand := { RecoveredQuestion.Case.hand with original_continuation := none }
+abbrev plan := { RecoveredQuestion.Case.plan with capture := some hand }
+
+def world : SourceOrigin.World :=
+  { RecoveredQuestion.Case.world with operation_plans := ⟨SourceOrigin.Values.singleton (id.key, plan)⟩ }
+
+theorem plan_read : planAt world id.key = .ok (some plan) := by
+  unfold planAt
+  rw [SourceOrigin.WitnessSupport.plan_contents]
+  rfl
+
+def rejecting (base : Base) (late : Later base) (e : Error) : Later base :=
+  {late with validate := fun _ _ => .ok (.Err e)}
+
+variable (base : Base) (seed : Row base) (rows : @RecordSelect.Sources (rowReps base))
+include rows
+
+theorem first_key : keyOf base (RecoveredQuestion.Case.row base seed) = .ok (some id.key) :=
+  RecoveredRecord.first_key (RecoveredQuestion.questionReps base) id
+    (RecoveredQuestion.Case.sources base seed rows) (RecoveredQuestion.Case.row base seed)
+    (RecoveredQuestion.Case.first base seed rows)
+
+/-- A real plan with a capture and no saved continuation wins even when validation would reject. -/
+theorem no_saved (late : Later base) (e : Error) :
+    let calls := rejecting base late e
+    let row := RecoveredQuestion.Case.row base seed
+    calls.validate row world = .ok (.Err e) ∧ actual base calls row world = .ok (.Ok none) := by
+  exact ⟨rfl, (((before_validation base (rejecting base late e) _ world).2 id.key
+    (first_key base seed rows)).2 plan plan_read).2 hand rfl rfl⟩
+
+/-- On the unmodified recovered World, the same row reaches validation and propagates its error. -/
+theorem saved (late : Later base) (e : Error) :
+    actual base (rejecting base late e) (RecoveredQuestion.Case.row base seed) RecoveredQuestion.Case.world =
+      .ok (.Err e) :=
+  first_record_validation_error base _ _ _ _ id (RecoveredQuestion.Case.sources base seed rows) _
+    e RecoveredQuestion.Case.recovered (RecoveredQuestion.Case.first base seed rows) rfl
+
+omit rows in
+theorem constructor_witness (box : RecoveredQuestion.OriginSandbox) :
+    actual base (LocalCase.calls base) (LocalCase.row base seed) (RecoveredSandbox.oneSandbox box) =
+      .ok (.Ok (some (LocalCase.answer base seed box SourceOrigin.Historical.Case.identity.key))) :=
+  LocalCase.expected base seed box _ (constructs_with_recovered_key base)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Case
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Case.no_saved
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Case.saved
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Case.constructor_witness

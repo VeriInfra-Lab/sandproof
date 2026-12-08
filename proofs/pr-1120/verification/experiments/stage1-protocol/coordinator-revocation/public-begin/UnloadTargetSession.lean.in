@@ -1,0 +1,286 @@
+import SandproofActualRecord.PublicSandboxTarget
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+open SandproofStage1RequestRust.sandproof_controller_service.application.coordinator.lifecycle_intent
+namespace SandproofActualRecordRust.UnloadTargetSession
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink UnloadCommitOrigin
+open InboxRecord InboxAppend
+noncomputable section
+set_option autoImplicit false
+
+theorem first_matches {α : Type} (predicate : α → Bool) (xs : List α) (start offset : Nat)
+    (found : firstIndex predicate xs start = some (start + offset)) :
+    ∃ row, xs[offset]? = some row ∧ predicate row = true := by
+  induction xs generalizing start offset with
+  | nil => simp [firstIndex] at found
+  | cons row tail ih =>
+    by_cases hit : predicate row = true
+    · simp [firstIndex, hit] at found
+      subst offset
+      exact ⟨row, rfl, hit⟩
+    · have later : firstIndex predicate tail (start + 1) = some (start + offset) := by
+        simpa [firstIndex, hit] using found
+      have lower := (firstIndex_bounds _ _ _ _ later).1
+      cases offset with
+      | zero => omega
+      | succ n => exact ih (start+1) n (by convert later using 2; omega)
+
+/-- The first matching row in the loaded inbox owns the mapping. The saved
+inbox is exactly the replacement of this row, with one new pending entry. -/
+def AppendFrame (inbox next : model.Inbox) (intent : Intent) (s e : Usize)
+    (value : model.LifecycleWorkState) (row : Session) : Prop :=
+  ExistingSelection inbox intent s ∧ inbox.sessions.val[s.val]? = some row ∧
+  row.id = intent.request.binding.session ∧ existingDecision inbox row intent = .append false ∧
+  e.val = row.entries.val.length ∧ value = PublicUnload.appendedState row intent ∧
+  ∃ entries : alloc.vec.Vec Entry, entries.val = row.entries.val ++ [pendingEntry intent] ∧
+    next = replaceSession inbox s (appendedSession row intent false entries)
+
+/-- No prior selection, capacity, mapping or current-state premise is needed. -/
+theorem appended_frame (inbox next : model.Inbox) (intent : Intent) (s e : Usize)
+    (value : model.LifecycleWorkState)
+    (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
+    (absent : inbox.find intent = .ok (.Ok none))
+    (appended : inbox.record intent = .ok (.Ok (s,e), next)) (read : next.state s e = .ok value) :
+    ∃ row, AppendFrame inbox next intent s e value row := by
+  obtain ⟨source, capture, op⟩ := unloading
+  obtain ⟨out, raw, post⟩ := WP.spec_imp_exists (InboxRecordTotal.record_contract inbox intent)
+  rw [appended] at raw
+  obtain rfl := Result.ok_injective raw
+  have noKey := (InboxLookup.find_none_iff inbox intent).mp absent
+  have miss := (InboxLookup.inbox_absent_iff intent inbox.sessions.val 0).mpr noKey
+  simp only [InboxRecordTotal.RecordPost, miss] at post
+  cases index : firstIndex (fun row => decide (row.id = intent.request.binding.session)) inbox.sessions.val 0 with
+  | none =>
+    rw [index] at post
+    have rejected : ∃ err, freshDecision inbox intent = .reject err := by
+      simp only [freshDecision, op]
+      repeat' first | exact ⟨_, rfl⟩ | split
+    obtain ⟨error, refused⟩ := rejected
+    rw [refused] at post
+    change (_,_)=(_,_) at post
+    simp at post
+  | some n =>
+    rw [index] at post
+    obtain ⟨i, bound, number, shape⟩ := post
+    let row := inbox.sessions.val[i.val]'bound
+    have sel : ExistingSelection inbox intent i := ⟨noKey, by simpa [number] using index⟩
+    obtain ⟨actual, atRow, belongs⟩ := first_matches (fun r : Session => decide (r.id = intent.request.binding.session))
+      inbox.sessions.val 0 i.val (by simpa [number] using index)
+    have member : actual = row := by simpa [row, bound] using atRow.symm
+    subst actual
+    have id : row.id = intent.request.binding.session := of_decide_eq_true belongs
+    cases action : existingDecision inbox row intent with
+    | reject error =>
+      change ExistingPost inbox i row intent _ _ at shape
+      rw [action] at shape
+      change (_,_)=(_,_) at shape
+      simp at shape
+    | append terminal =>
+      have endFlag : terminal = false := by
+        simp only [existingDecision, op, isDestroy] at action
+        repeat' first | split at action | contradiction | exact (by simpa using action.symm)
+      subst terminal
+      change ExistingPost inbox i row intent _ _ at shape
+      rw [action] at shape
+      obtain ⟨entries, j, contents, endPos, same⟩ := shape
+      have eqs : (s = i ∧ e = j) ∧ next = replaceSession inbox i (appendedSession row intent false entries) := by
+        simpa only [Prod.mk.injEq, core.result.Result.Ok.injEq] using same
+      obtain ⟨⟨rfl, rfl⟩, frame⟩ := eqs
+      obtain ⟨given, k, wrote, projected⟩ := PublicUnload.append_current inbox intent s sel action
+      rw [appended] at wrote
+      have eqs : e = k ∧ next = given := by simpa using wrote
+      obtain ⟨rfl, rfl⟩ := eqs
+      rw [read] at projected
+      exact ⟨row, sel, by simp [row, bound], id, action, endPos, Result.ok_injective projected, entries, contents, frame⟩
+
+private theorem frame_read (inbox next : model.Inbox) (intent : Intent) (s e : Usize)
+    (value : model.LifecycleWorkState) (row : Session) (frame : AppendFrame inbox next intent s e value row)
+    (appended : inbox.record intent = .ok (.Ok (s,e), next)) : next.state s e = .ok value := by
+  obtain ⟨sel, atRow, _, accepts, _, rfl, _⟩ := frame
+  have bound := selected_bound inbox intent s sel
+  have original : inbox.sessions.val[s.val]'bound = row := by simpa only [List.getElem?_eq_getElem bound, Option.some.injEq] using atRow
+  obtain ⟨given, k, wrote, projected⟩ := PublicUnload.append_current inbox intent s sel (by rwa [original])
+  rw [appended] at wrote
+  have eqs : e = k ∧ next = given := by simpa using wrote
+  obtain ⟨rfl, rfl⟩ := eqs
+  rwa [original] at projected
+
+variable [env : PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (intent : Intent) (context : Context) (begun : Begun) (ns : Str)
+    (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+local notation "admitted" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.authenticated
+
+/-- Provenance at the loaded row includes the original acceptance and save calls.
+Neither the work state's current bit nor its post-save mapping is a premise. -/
+def FreshRow (value : model.LifecycleWorkState) (owner : StandardRecord Unit) (row : Session) : Prop :=
+  admitted inbox intent context = .ok (.Ok ()) ∧
+  ∃ (s e : Usize) (next : model.Inbox), inbox.record intent = .ok (.Ok (s,e), next) ∧
+    PublicUnload.originalSave next afterLoad = .ok (.Ok (), owner) ∧ AppendFrame inbox next intent s e value row
+
+variable (unloading : ∃ source capture, intent.request.operation = .Unload source capture)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (absent : inbox.find intent = .ok (.Ok none))
+
+include unloading loaded absent in
+theorem recorded_row_iff (value : model.LifecycleWorkState) (owner : StandardRecord Unit) :
+    originalRecording intent context begun ns = .ok (.Ok (.Recorded value), owner) ↔
+    ∃ row, FreshRow intent context inbox afterLoad value owner row := by
+  rw [recording_iff intent context begun ns _ owner unloading]
+  constructor
+  · intro path
+    cases path with
+    | recorded box next postLoad _ s e _ load auth _ appended saved read =>
+      rw [loaded] at load
+      have eqs : inbox = box ∧ afterLoad = postLoad := by simpa using load
+      obtain ⟨rfl, rfl⟩ := eqs
+      obtain ⟨row, frame⟩ := appended_frame inbox next intent s e value unloading absent appended read
+      exact ⟨row, auth, s, e, next, appended, saved, frame⟩
+  · rintro ⟨row, auth, s, e, next, appended, saved, frame⟩
+    exact .recorded inbox next afterLoad owner s e value loaded auth absent appended saved
+      (frame_read inbox next intent s e value row frame appended)
+
+include unloading loaded absent in
+private theorem cannot_replay (value : model.LifecycleWorkState) (owner : StandardRecord Unit) :
+    originalRecording intent context begun ns ≠ .ok (.Ok (.Replay value), owner) := by
+  intro replayed
+  have path := (recording_iff intent context begun ns _ owner unloading).mp replayed
+  cases path with
+  | replay box _ s e _ observed _ hit _ _ =>
+    rw [loaded] at observed
+    have eqs : inbox = box ∧ afterLoad = owner := by simpa using observed
+    obtain ⟨rfl, rfl⟩ := eqs
+    rw [absent] at hit
+    simp at hit
+
+/-- The whole newly returned work state is fixed by the pre-write row and request. -/
+theorem fresh_state (value : model.LifecycleWorkState) (owner : StandardRecord Unit) (row : Session)
+    (source : FreshRow intent context inbox afterLoad value owner row) :
+    value.intent = intent ∧ value.current_session_version = intent.accepted_version ∧ value.current = true ∧
+    value.terminal = false ∧ value.refusal = row.refusal ∧ value.local = row.local ∧
+    value.local_operation = none ∧ row.id = intent.request.binding.session := by
+  obtain ⟨_, _, _, _, _, _, _, _, id, _, _, rfl, _⟩ := source
+  simp [PublicUnload.appendedState, InboxState.workState, pendingEntry, id]
+
+open SandproofStage1RequestRust.sandproof_protocol.lifecycle.identity (IncarnationId CaptureId)
+
+/-- Unload's existing-row operation guard requires an actual mapping, the
+requested source incarnation, and a last operation that permits running. -/
+theorem fresh_binding (value : model.LifecycleWorkState) (owner : StandardRecord Unit) (row : Session)
+    (inc : IncarnationId) (cap : CaptureId) (op : intent.request.operation = .Unload inc cap)
+    (origin : FreshRow intent context inbox afterLoad value owner row) :
+    row.incarnation = some inc ∧ row.entries.val.getLast?.any entryAllowsRunning = true ∧
+    ∃ binding, row.local = some binding ∧ value.local = some binding := by
+  obtain ⟨_, _, _, _, _, mapping, _⟩ := fresh_state intent context inbox afterLoad value owner row origin
+  obtain ⟨_, s, e, next, _, _, _, _, _, allowed, _⟩ := origin
+  have admittedOp : operationAllowed row (.Unload inc cap) = true := by
+    cases possible : operationAllowed row (.Unload inc cap) with
+    | true => rfl
+    | false =>
+      simp [existingDecision, op, possible] at allowed
+      repeat' first | contradiction | split at allowed
+  simp only [operationAllowed, Bool.and_eq_true, decide_eq_true_eq] at admittedOp
+  rcases admittedOp with ⟨⟨present, source⟩, last⟩
+  refine ⟨source, last, ?_⟩
+  cases atRow : row.local with
+  | none => simp [atRow] at present
+  | some binding => exact ⟨binding, rfl, mapping.trans atRow⟩
+
+variable [FileHandle] (journal : controller.ControllerJournal) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+
+include started borrowed unloading loaded absent in
+/-- With a miss on this public call's original load, every successful public
+reply has exactly the dispatch derived from the pre-write row and a successful
+commit on the save's returned owner. The converse constructs the same reply. -/
+theorem public_fresh_iff (value : model.LifecycleWorkState) (returned : controller.ControllerJournal)
+    (action : DataRevocation) :
+    journalDecision journal intent context = .ok ((.Ok value, returned, ()), action) ↔
+    returned = {journal with journal := ⟨after.base⟩} ∧ ∃ (row : Session) (owner : StandardRecord Unit),
+      FreshRow intent context inbox afterLoad value owner row ∧
+      SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) ∧
+      ∃ binding, row.local = some binding ∧ action = .Sandbox binding.sandbox := by
+  have choose (row : Session) (owner : StandardRecord Unit) (source : FreshRow intent context inbox afterLoad value owner row)
+      (binding) (mapped : row.local = some binding) :
+      CoordinatorRevocation.selected intent.request.operation value.current value.local = .Sandbox binding.sandbox := by
+    obtain ⟨_, _, active, _, _, mapping, _⟩ := fresh_state intent context inbox afterLoad value owner row source
+    obtain ⟨s, c, op⟩ := unloading
+    simp [CoordinatorRevocation.selected, CoordinatorRevocation.endsAccess, op, active, mapping, mapped]
+  constructor
+  · intro observed
+    unfold journalDecision at observed
+    obtain ⟨⟨result, ret, u⟩, called, rest⟩ := InboxLoad.bind_success_value _ _ _ observed
+    cases u
+    cases result with
+    | Err err =>
+      obtain ⟨_, _, same⟩ := InboxLoad.bind_success_value _ _ _ rest
+      simp at same
+    | Ok state =>
+      simp only [SandproofParentCommitRust.ErrorTransport.toRequestRustResult, CoordinatorRevocation.success,
+        bind_tc_ok, Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq, and_true] at rest
+      obtain ⟨⟨rfl, rfl⟩, rfl⟩ := rest
+      obtain ⟨b, conn, borrowedName, opened, deref, ⟨owner, route⟩, returnedAt⟩ :=
+        (journal_success_iff journal intent context state ret).mp called
+      rw [started] at opened
+      rw [borrowed] at deref
+      have eqs : begun = b ∧ after = conn := by simpa using opened
+      obtain ⟨rfl, rfl⟩ := eqs
+      obtain rfl := Result.ok_injective deref
+      rcases route with hit | ⟨recorded, committed⟩
+      · exact (cannot_replay intent context begun ns inbox afterLoad unloading loaded absent state owner hit).elim
+      · obtain ⟨row, source⟩ := (recorded_row_iff intent context begun ns inbox afterLoad unloading loaded absent state owner).mp recorded
+        obtain ⟨inc, cap, op⟩ := unloading
+        obtain ⟨_, _, binding, mapped, _⟩ := fresh_binding intent context inbox afterLoad state owner row inc cap op source
+        exact ⟨returnedAt, row, owner, source, committed, binding, mapped, choose row owner source binding mapped⟩
+  · rintro ⟨rfl, row, owner, source, committed, binding, mapped, rfl⟩
+    have recorded := (recorded_row_iff intent context begun ns inbox afterLoad unloading loaded absent value owner).mpr ⟨row, source⟩
+    have called := (journal_success_iff journal intent context value _).mpr
+      ⟨begun, after, ns, started, borrowed, ⟨owner, Or.inr ⟨recorded, committed⟩⟩, rfl⟩
+    simp [journalDecision, called, SandproofParentCommitRust.ErrorTransport.toRequestRustResult,
+      CoordinatorRevocation.success, choose row owner source binding mapped]
+
+open InboxAppend.Values InboxLookup.Witness in
+omit env [SandproofStandardRecordCodec.DecodeCalls] [FileHandle] in
+/-- Same legal Unload, identity, incarnation, predecessor and capacity. Removing
+only the pre-write row's mapping makes the original recorder reject unchanged. -/
+theorem mapping_witness :
+    let original := withSession runningSession
+    let without := withSession {runningSession with «local» := none}
+    Validation.ValidEnvelope Values.unload EnvelopeValues.context ∧
+    (∃ (next : model.Inbox) (e : Usize) (value : model.LifecycleWorkState),
+      original.record Values.unload = .ok (.Ok (0#usize, e), next) ∧ next.state 0#usize e = .ok value ∧
+      AppendFrame original next Values.unload 0#usize e value runningSession ∧ value.local = some ⟨10#u64,20#u64,30#u64⟩) ∧
+    without.record Values.unload = .ok (.Err .UnsupportedInput, without) := by
+  dsimp only
+  refine ⟨normal_unload_valid, ?_, ?_⟩
+  · obtain ⟨next, e, value, appended, read, _, _, _, mapped⟩ := PublicUnload.mapped_append_witness.2
+    obtain ⟨row, frame⟩ := appended_frame _ _ _ _ _ value ⟨_, _, rfl⟩
+      ((InboxLookup.find_none_iff _ _).mpr unload_selection.1) appended read
+    have same : runningSession = row := by simpa [withSession, InboxLookup.Witness.singleton] using frame.2.1
+    subst row
+    exact ⟨next, e, value, appended, read, frame, mapped⟩
+  · let row := {runningSession with «local» := none}
+    let without := withSession row
+    have chosen : ExistingSelection without Values.unload 0#usize := by
+      simpa [ExistingSelection, row, without, withSession, InboxLookup.NoKey, firstIndex, InboxLookup.Witness.singleton] using unload_selection
+    have refused : existingDecision without row Values.unload = .reject .UnsupportedInput := by
+      simp [existingDecision, without, withSession, row, runningSession, session, createEntry, pendingEntry,
+        InboxLookup.Witness.singleton, inbox, Values.unload, operationIntent, EnvelopeValues.intent, isDestroy, operationAllowed,
+        entryAllowsRunning, InboxRecord.Values.createIntent]
+    obtain ⟨out, recorded, post⟩ := WP.spec_imp_exists (record_existing_contract without Values.unload 0#usize chosen)
+    change ExistingPost without 0#usize row Values.unload (existingDecision without row Values.unload) out at post
+    rw [refused] at post
+    rw [recorded]
+    exact congrArg Result.ok post
+
+end
+end SandproofActualRecordRust.UnloadTargetSession
+
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.first_matches
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.appended_frame
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.recorded_row_iff
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.fresh_state
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.public_fresh_iff
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.fresh_binding
+#audit_controller_proof SandproofActualRecordRust.UnloadTargetSession.mapping_witness

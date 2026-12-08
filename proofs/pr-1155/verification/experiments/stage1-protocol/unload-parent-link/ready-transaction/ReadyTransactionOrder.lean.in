@@ -1,0 +1,220 @@
+import ReadyTransaction
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+open SandproofReadyTransaction
+open SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot (ReadyCandidate base_snapshot)
+open SandproofUnloadBaseSnapshot.sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+open SandproofReadyTransaction.controller.lifecycle_inbox.readiness.snapshot.ControllerJournal (lifecycle_ready_candidate)
+
+namespace SandboxModel.Stage1Protocol.ReadyTransactionOrder
+
+variable [Representations]
+
+private abbrev JResult (α : Type) := core.result.Result α JournalError
+
+/-- Continue only on the successful Rust result, preserving its precise error. -/
+private def proceed {α β ε : Type} (wrap : ε → JournalError) (answer : core.result.Result α ε)
+    (next : α → Result (JResult β)) : Result (JResult β) :=
+  match answer with
+  | .Ok value => next value
+  | .Err error => .ok (.Err (wrap error))
+
+omit [Representations] in
+private theorem same_bind {α β : Type} {action : Result α} {f g : α → Result β}
+    (same : ∀ v, f v = g v) : (action >>= f) = (action >>= g) := by
+  rw [funext same]
+
+omit [Representations] in
+private theorem same_rust_bind {α ε β : Type} {action : Result (core.result.Result α ε)}
+    {f g : core.result.Result α ε → Result β}
+    (okCase : ∀ v, f (.Ok v) = g (.Ok v)) (errCase : ∀ e, f (.Err e) = g (.Err e)) :
+    (action >>= f) = (action >>= g) := by
+  apply same_bind
+  intro answer
+  cases answer <;> first | apply okCase | apply errCase
+
+private theorem same_fill_bind {α β : Type} {action : Result (JResult Unit × α)}
+    {f g : JResult Unit × α → Result β}
+    (okCase : ∀ v, f (.Ok (), v) = g (.Ok (), v))
+    (errCase : ∀ e v, f (.Err e, v) = g (.Err e, v)) :
+    (action >>= f) = (action >>= g) := by
+  apply same_bind
+  rintro ⟨(⟨⟩ | e), value⟩ <;> first | apply okCase | apply errCase
+
+variable [Lease] [SandproofUnloadFirstObservation.Representations]
+variable [ops : Operations] [calls : JournalCalls]
+
+variable {E : Type} (host : SandproofReadyTransaction.host_contract.HostEvidence E)
+  (serde : SandproofReadyTransaction.serde_core.de.DeserializeOwned E)
+  (self : SandproofReadyTransaction.controller.ControllerJournal) (intent : AcceptedLifecycleIntent)
+  (ctx : AuthenticatedCenterContext) (now : I64)
+
+/-- The continuation after a successful fill. Commit uses the original transaction. -/
+def finish (committed : SandproofReadyTransaction.controller.transaction.CommittedWorld)
+    (connection : rusqlite.Connection) (tx : rusqlite.transaction.Transaction) (filled : ReadyCandidate) :
+    Result (JResult ReadyCandidate) := do
+  let checked ← calls.checkIdentity committed connection
+  proceed id checked fun _ => do
+    let saved ← calls.commitRead tx
+    proceed JournalError.Sqlite saved fun _ => .ok (.Ok filled)
+
+/-- Exact call order of the generated outer reader, including both identity checks. -/
+theorem transaction_order :
+    lifecycle_ready_candidate host serde self intent ctx now =
+      (if now < 0#i64 then .ok (.Err .UnsupportedInput) else do
+        let worldRead ← calls.readWorld self
+        proceed id worldRead fun world => do
+          let started ← calls.beginRead self.journal.connection
+          proceed JournalError.Sqlite started fun tx => do
+            let connection ← ops.deref tx
+            let checked ← calls.checkIdentity self.committed_world connection
+            proceed id checked fun _ => do
+              let valid ← calls.validateInbox connection world
+              proceed id valid fun _ => do
+                let ns ← SandproofFoundationsRust.alloc.string.String.Insts.CoreOpsDerefDerefStr.deref self.namespace
+                let read ← base_snapshot tx ns world intent ctx
+                proceed id read fun base => do
+                  let (answer, filled) ← calls.fill host serde base tx ns world now
+                  proceed id answer fun _ => finish self.committed_world connection tx filled) := by
+  unfold lifecycle_ready_candidate finish
+  split
+  · rfl
+  · repeat' first
+      | rfl
+      | (simp only [core.result.Result.Insts.CoreOpsTry.branch,
+          core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+          JournalError.Insts.CoreConvertFromError.from, proceed, bind_tc_ok, id_eq])
+      | (simp only [Aeneas.Std.uncurry, bind_tc_ok])
+      | (apply same_fill_bind <;> intros)
+      | (apply same_rust_bind <;> intro reply)
+      | (apply same_bind; intro value)
+
+omit [Representations] [Lease] [SandproofUnloadFirstObservation.Representations] ops calls in
+private theorem bind_ok {α β : Type} (action : Result α) (next : α → Result β) (value : β) :
+    (action >>= next) = .ok value ↔ ∃ arg, action = .ok arg ∧ next arg = .ok value := by
+  cases action <;> simp
+
+omit [Lease] [SandproofUnloadFirstObservation.Representations] ops calls in
+private theorem proceed_ok {α β ε : Type} (wrap : ε → JournalError) (answer : core.result.Result α ε)
+    (next : α → Result (JResult β)) (value : β) :
+    proceed wrap answer next = .ok (.Ok value) ↔
+      ∃ arg, answer = .Ok arg ∧ next arg = .ok (.Ok value) := by
+  cases answer <;> simp [proceed]
+
+/-- A successful reader returns exactly the mutated candidate from the fill. Every
+operation below uses the original world, transaction and connection. -/
+theorem success_iff (value : ReadyCandidate) :
+    lifecycle_ready_candidate host serde self intent ctx now = .ok (.Ok value) ↔
+      ¬ now < 0#i64 ∧ ∃ world tx conn ns base,
+        calls.readWorld self = .ok (.Ok world) ∧
+        calls.beginRead self.journal.connection = .ok (.Ok tx) ∧
+        ops.deref tx = .ok conn ∧
+        calls.checkIdentity self.committed_world conn = .ok (.Ok ()) ∧
+        calls.validateInbox conn world = .ok (.Ok ()) ∧
+        SandproofFoundationsRust.alloc.string.String.Insts.CoreOpsDerefDerefStr.deref self.namespace = .ok ns ∧
+        base_snapshot tx ns world intent ctx = .ok (.Ok base) ∧
+        calls.fill host serde base tx ns world now = .ok (.Ok (), value) ∧
+        calls.commitRead tx = .ok (.Ok ()) := by
+  rw [transaction_order]
+  split
+  · rename_i negative
+    simp [negative]
+  · rename_i nonnegative
+    simp only [nonnegative, not_false_eq_true, true_and, finish, bind_ok, proceed_ok, Prod.exists]
+    constructor
+    · rintro ⟨_, worldRead, world, rfl, _, start, tx, rfl, conn, deref, _, checked, ⟨⟩, rfl,
+        _, valid, ⟨⟩, rfl, ns, namespaceRead, _, read, base, rfl, answer, filled, fill, tail⟩
+      change proceed id answer _ = _ at tail
+      rw [proceed_ok] at tail
+      obtain ⟨⟨⟩, rfl, afterFill⟩ := tail
+      simp only [bind_ok, proceed_ok] at afterFill
+      obtain ⟨_, _, ⟨⟩, rfl, _, commit, ⟨⟩, rfl, final⟩ := afterFill
+      simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at final
+      subst filled
+      exact ⟨world, tx, conn, ns, base, worldRead, start, deref, checked, valid, namespaceRead, read, fill, commit⟩
+    · rintro ⟨world, tx, conn, ns, base, worldRead, start, deref, checked, valid, namespaceRead, read, fill, commit⟩
+      refine ⟨_, worldRead, _, rfl, _, start, _, rfl, _, deref, _, checked, (), rfl, _, valid, (), rfl,
+        _, namespaceRead, _, read, _, rfl, _, _, fill, ?_⟩
+      simp [proceed, checked, commit]
+
+open SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready (SupportsBaseRead Unfilled successful_base_probe_inputs)
+
+/-- The successful parent hands the particular unfilled result from the original
+base read to the selected fill and returns its output. -/
+theorem successful_fill_input (value : ReadyCandidate)
+    (returned : lifecycle_ready_candidate host serde self intent ctx now = .ok (.Ok value)) :
+    SupportsBaseRead intent.request.operation ∧ ∃ world tx ns base,
+      calls.readWorld self = .ok (.Ok world) ∧ calls.beginRead self.journal.connection = .ok (.Ok tx) ∧
+      base_snapshot tx ns world intent ctx = .ok (.Ok base) ∧ Unfilled base ∧
+      calls.fill host serde base tx ns world now = .ok (.Ok (), value) := by
+  obtain ⟨_, world, tx, _, ns, base, worldRead, start, _, _, _, _, read, filled, _⟩ :=
+    (success_iff host serde self intent ctx now value).mp returned
+  obtain ⟨supported, unfilled⟩ := successful_base_probe_inputs base read
+  exact ⟨supported, world, tx, ns, base, worldRead, start, read, unfilled, filled⟩
+
+theorem negative_clock (negative : now < 0#i64) :
+    lifecycle_ready_candidate host serde self intent ctx now = .ok (.Err .UnsupportedInput) := by
+  rw [transaction_order, if_pos negative]
+
+theorem world_first_error (validClock : ¬ now < 0#i64) (error : JournalError)
+    (failed : calls.readWorld self = .ok (.Err error)) :
+    lifecycle_ready_candidate host serde self intent ctx now = .ok (.Err error) := by
+  simp [transaction_order, validClock, failed, proceed]
+
+/-- Exact replies needed to reach the original base read in this transaction. -/
+structure OpenRead (self : SandproofReadyTransaction.controller.ControllerJournal) (now : I64)
+    (world : sandbox_controller_core.model.World) (tx : rusqlite.transaction.Transaction)
+    (conn : rusqlite.Connection) (ns : Str) : Prop where
+  clock : ¬ now < 0#i64
+  read : calls.readWorld self = .ok (.Ok world)
+  start : calls.beginRead self.journal.connection = .ok (.Ok tx)
+  deref : ops.deref tx = .ok conn
+  identity : calls.checkIdentity self.committed_world conn = .ok (.Ok ())
+  valid : calls.validateInbox conn world = .ok (.Ok ())
+  namespaceRead : SandproofFoundationsRust.alloc.string.String.Insts.CoreOpsDerefDerefStr.deref self.namespace = .ok ns
+
+variable {world : sandbox_controller_core.model.World} {tx : rusqlite.transaction.Transaction}
+  {conn : rusqlite.Connection} {ns : Str} (opened : OpenRead self now world tx conn ns)
+
+include opened in
+theorem base_first_error (error : JournalError) (failed : base_snapshot tx ns world intent ctx = .ok (.Err error)) :
+    lifecycle_ready_candidate host serde self intent ctx now = .ok (.Err error) := by
+  obtain ⟨clock, readWorld, start, deref, checked, valid, namespaceRead⟩ := opened
+  simp [transaction_order, clock, readWorld, start, deref, checked, valid, namespaceRead, proceed, failed]
+
+include opened in
+theorem fill_first_error (base discarded : ReadyCandidate) (error : JournalError)
+    (read : base_snapshot tx ns world intent ctx = .ok (.Ok base))
+    (failed : calls.fill host serde base tx ns world now = .ok (.Err error, discarded)) :
+    lifecycle_ready_candidate host serde self intent ctx now = .ok (.Err error) := by
+  obtain ⟨clock, readWorld, start, deref, checked, valid, namespaceRead⟩ := opened
+  simp [transaction_order, clock, readWorld, start, deref, checked, valid, namespaceRead, proceed, read, failed, Aeneas.Std.uncurry]
+
+omit ops in
+/-- A SQL commit error after fill is returned with the actual JournalError conversion. -/
+theorem commit_error (committed : SandproofReadyTransaction.controller.transaction.CommittedWorld)
+    (conn : rusqlite.Connection) (tx : rusqlite.transaction.Transaction) (filled : ReadyCandidate)
+    (error : rusqlite.error.Error) (checked : calls.checkIdentity committed conn = .ok (.Ok ()))
+    (failed : calls.commitRead tx = .ok (.Err error)) :
+    finish committed conn tx filled = .ok (.Err (.Sqlite error)) := by
+  simp [finish, checked, proceed, failed]
+
+omit ops in
+/-- The post-fill identity gate returns its own error without any premise about commit. -/
+theorem final_identity_error (committed : SandproofReadyTransaction.controller.transaction.CommittedWorld)
+    (conn : rusqlite.Connection) (tx : rusqlite.transaction.Transaction) (filled : ReadyCandidate)
+    (error : JournalError) (failed : calls.checkIdentity committed conn = .ok (.Err error)) :
+    finish committed conn tx filled = .ok (.Err error) := by
+  simp [finish, failed, proceed]
+
+end SandboxModel.Stage1Protocol.ReadyTransactionOrder
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.transaction_order
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.success_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.successful_fill_input
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.negative_clock
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.world_first_error
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.final_identity_error
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.commit_error
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.base_first_error
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyTransactionOrder.fill_first_error

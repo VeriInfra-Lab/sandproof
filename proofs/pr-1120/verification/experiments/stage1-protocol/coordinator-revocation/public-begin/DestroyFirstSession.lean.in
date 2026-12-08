@@ -1,0 +1,261 @@
+import SandproofActualRecord.DestroyPostguard
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+open SandproofParentCommitRust.ErrorTransport
+namespace SandproofActualRecordRust.DestroyFirstSession
+open controller.lifecycle_inbox recording PublicBegin PublicReplay SourceFlowLink InboxRecord
+noncomputable section
+set_option autoImplicit false
+
+local notation "src" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.RecordEffects
+local notation "guard" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.guard_destroy
+local notation "attach" => SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.attach_destroy
+
+/-- A new session has no local binding to inspect in the Destroy release guard. -/
+theorem no_release_read {E : Type} (io : src E) (state : E) (inbox : model.Inbox) (intent : Intent)
+    (missing : NewSession inbox intent) (destroy : intent.request.operation = .Destroy) :
+    guard io state inbox intent = .ok (.Ok (), state) := by
+  have absent : firstIndex (fun row => decide (row.id = intent.request.binding.session)) inbox.sessions.val 0 = none :=
+    (firstIndex_none_iff _ _ _).mpr (by intro row member; simp [missing.2 row member])
+  obtain ⟨index, ran, pos⟩ := WP.spec_imp_exists (session_index_spec inbox intent.request.binding.session)
+  rw [absent] at pos
+  have noneFound : index = none := by cases index <;> simp_all
+  simp [ProtocolRecord.guard_refines, ProtocolRecord.guardView, ProtocolRecord.destroy, destroy, ran, noneFound]
+
+/-- Specializing the existing ordered fresh decision to Destroy retains both refusal kinds. -/
+theorem choices (inbox : model.Inbox) (intent : Intent) (destroy : intent.request.operation = .Destroy) :
+    freshDecision inbox intent = .reject .Conflict ∨ freshDecision inbox intent = .reject .MaintenanceCapacity ∨
+      freshDecision inbox intent = .insert true none := by
+  simp only [freshDecision, destroy]
+  repeat' first | exact Or.inl rfl | exact Or.inr (Or.inl rfl) | exact Or.inr (Or.inr rfl) | split
+
+def tombstone (intent : Intent) : model.LifecycleWorkState :=
+  ⟨intent, intent.accepted_version, true, true, none, none, none⟩
+
+/-- The complete new row and its entry zero have no local object. Hence the actual attach
+performs no termination or current-operation lookup, for every effects implementation. -/
+theorem append_tombstone (inbox : model.Inbox) (intent : Intent) (missing : NewSession inbox intent)
+    (destroy : intent.request.operation = .Destroy) (accepted : freshDecision inbox intent = .insert true none) :
+    ∃ (s : Usize) (next : model.Inbox), s.val = inbox.sessions.val.length ∧
+      next = {inbox with sessions := next.sessions} ∧ next.sessions.val = inbox.sessions.val ++ [freshSession intent true none] ∧
+      inbox.record intent = .ok (.Ok (s, 0#usize), next) ∧ next.state s 0#usize = .ok (tombstone intent) ∧
+      ∀ {E : Type} (io : src E) (state : E), attach io state next intent s 0#usize = .ok (.Ok (), state, next) := by
+  obtain ⟨⟨answer,next⟩, ran, post⟩ := WP.spec_imp_exists (record_new_session_contract inbox intent missing)
+  rw [accepted] at post
+  obtain ⟨s, pos, rfl, frame, rows⟩ := post
+  have atRow : next.sessions.val[s.val]? = some (freshSession intent true none) := by simp [rows, pos]
+  obtain ⟨sb, row⟩ := List.getElem?_eq_some_iff.mp atRow
+  refine ⟨s, next, pos, frame, rows, ran, ?_, ?_⟩
+  · rw [InboxState.state_contract next s 0#usize sb (by simp [row, freshSession, freshEntries])]
+    simp [row, freshSession, freshEntries, InboxState.workState, pendingEntry, tombstone]
+  · intro E io state
+    obtain ⟨_, indexed, eq⟩ := WP.spec_imp_exists (alloc.vec.Vec.index_usize_spec next.sessions s sb)
+    simp [ProtocolRecord.attach_refines_total, ProtocolRecord.attachView, ProtocolRecord.destroy, destroy,
+      indexed, eq, row, freshSession]
+
+/-- A Destroy with ExpectedSession.Version can be the first request, using the existing
+valid envelope and open lane fixture. It returns the complete pending terminal value. -/
+theorem version_witness :
+    Validation.ValidEnvelope Values.destroyIntent EnvelopeValues.context ∧
+    Values.destroyIntent.request.binding.expected = .Version 0#u64 ∧
+    ∃ s next, Values.emptyInbox.record Values.destroyIntent = .ok (.Ok (s,0#usize),next) ∧
+      next.state s 0#usize = .ok (tombstone Values.destroyIntent) := by
+  obtain ⟨s,next,_,_,_,ran,read,_⟩ := append_tombstone _ _ Values.destroy_new_session rfl Values.destroy_decision
+  exact ⟨Values.destroy_input_valid,rfl,s,next,ran,read⟩
+
+private def unseen : Intent := {InboxAppend.Values.destroy with request := {InboxAppend.Values.destroy.request with
+  binding := {InboxAppend.Values.destroy.request.binding with session := "unseen"}}}
+
+/-- Vary the lane without changing the incoming valid Destroy. A wrong window wins
+even when the slot is occupied. The available matching slot admits the same request. -/
+theorem lane_witness (openWindow occupied : Bool) :
+    let inbox := PublicUnloadRefusal.laneInbox openWindow occupied
+    Validation.ValidEnvelope unseen EnvelopeValues.context ∧ NewSession inbox unseen ∧
+      freshDecision inbox unseen = (if !openWindow then .reject .Conflict else
+        if occupied then .reject .MaintenanceCapacity else .insert true none) := by
+  dsimp only
+  refine ⟨InboxAppend.Values.renewal_and_destroy_valid.2.2, ?_, ?_⟩
+  · cases occupied <;> simp [NewSession, InboxLookup.NoKey, PublicUnloadRefusal.laneInbox, unseen,
+      InboxLookup.Witness.singleton, InboxLookup.Witness.empty, InboxAppend.Values.runningSession,
+      InboxLookup.Witness.session, InboxAppend.Values.createEntry, pendingEntry, Values.createIntent,
+      InboxAppend.Values.destroy, InboxAppend.Values.operationIntent, EnvelopeValues.intent]
+  · cases openWindow <;> cases occupied <;> simp [freshDecision, PublicUnloadRefusal.laneInbox, unseen,
+      Values.emptyInbox, InboxLookup.Witness.inbox, InboxLookup.Witness.empty, InboxLookup.Witness.singleton,
+      retiredMatch, firstIndex, InboxAppend.Values.runningSession, InboxLookup.Witness.session,
+      InboxAppend.Values.destroy, InboxAppend.Values.operationIntent, EnvelopeValues.intent]
+
+variable [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+    (intent : Intent) (context : Context) (begun : SandproofUnloadWorldBegin.controller.transaction.WorldTransaction)
+    (ns : Str) (inbox : model.Inbox) (afterLoad : StandardRecord Unit)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), afterLoad))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (missing : NewSession inbox intent) (destroy : intent.request.operation = .Destroy)
+
+include loaded config valid missing destroy
+
+/-- Up to the original save, both arguments come from this call. Keeping save in the
+monad covers an ordinary refusal, success, and a computation that never returns. -/
+theorem record_save (accepted : freshDecision inbox intent = .insert true none) :
+    ∃ (next : model.Inbox), next = {inbox with sessions := next.sessions} ∧
+      next.sessions.val = inbox.sessions.val ++ [freshSession intent true none] ∧
+      record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+        (do let (reply, owner) ← PublicUnload.originalSave next afterLoad
+            match reply with
+            | .Err error => .ok (.Err (fromRequest error), owner)
+            | .Ok () => .ok (.Ok (.Recorded (tombstone intent)), owner)) := by
+  obtain ⟨s,next,_,frame,rows,recorded,read,attached⟩ := append_tombstone inbox intent missing destroy accepted
+  refine ⟨next, frame, rows, ?_⟩
+  have auth := (InboxAdmission.accepts_iff inbox intent context).mpr ⟨config,valid⟩
+  have absent := (InboxLookup.find_none_iff inbox intent).mpr missing.1
+  have passed := no_release_read (ScopeTransport.recordEffects reads) afterLoad inbox intent missing destroy
+  have done_ := attached (ScopeTransport.recordEffects reads) afterLoad
+  change liftResult transferOutcome (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+    (ScopeTransport.recordEffects reads) (holder begun ns) intent context) = _
+  unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+  unfold PublicUnload.originalSave
+  simp only [reads] at passed done_ ⊢
+  rw [loaded]
+  simp only [auth, absent, recorded, passed, done_, uncurry_apply_pair, bind_tc_ok, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, liftResult]
+  change Bind.bind (Bind.bind (PublicUnload.originalSave next afterLoad) _) _ = _
+  rw [bind_assoc_eq]
+  apply congrArg (Bind.bind (PublicUnload.originalSave next afterLoad))
+  funext out
+  rcases out with ⟨reply,owner⟩
+  cases reply <;> simp [read, transferOutcome, convertOutcome, ScopeTransport.outcomeFromSource,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+variable [FileHandle] (journal : controller.ControllerJournal) (after : UnloadWorldBegin.Conn)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+include started borrowed
+
+/-- A fresh guard refusal keeps the input inbox and returns before the commit hooks. -/
+theorem public_refusal (err : RequestError) (refused : freshDecision inbox intent = .reject err) :
+    inbox.record intent = .ok (.Err err, inbox) ∧
+    (∀ {C : Type} (crash : CrashInjector C) (state : C),
+      proof_public_journal crash journal intent context state =
+        .ok (.Err (fromRequest err), {journal with journal := ⟨after.base⟩}, state)) ∧
+    journalDecision journal intent context = .ok ((.Err (fromRequest err), {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  obtain ⟨out, ran, post⟩ := WP.spec_imp_exists (record_new_session_contract inbox intent missing)
+  rw [refused] at post
+  change out = (.Err err, inbox) at post
+  subst out
+  have passed := no_release_read (ScopeTransport.recordEffects reads) afterLoad inbox intent missing destroy
+  have auth := (InboxAdmission.accepts_iff inbox intent context).mpr ⟨config,valid⟩
+  have absent := (InboxLookup.find_none_iff inbox intent).mpr missing.1
+  have body : record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+      .ok (.Err (fromRequest err), afterLoad) := by
+    change liftResult transferOutcome (SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+      (oldRetirement retirement) (oldTerminal terminal) (oldRenewal renewal) (oldUnload unload) (oldGraphic graphic)
+      (ScopeTransport.recordEffects reads) (holder begun ns) intent context) = _
+    unfold SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.recording.record_using
+    unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad JournalLoadExit.sourceIO at loaded
+    simp only [reads] at passed ⊢
+    rw [loaded]
+    simp [auth, absent, passed, ran, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, liftResult, transferOutcome, convertOutcome]
+  have reply {C : Type} (crash : CrashInjector C) (state : C) :
+      proof_public_journal crash journal intent context state =
+        .ok (.Err (fromRequest err), {journal with journal := ⟨after.base⟩}, state) := by
+    apply started_reply crash journal intent context state begun after ns started borrowed
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    simp [record_transaction_using, body, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  refine ⟨ran,reply,?_⟩
+  have h := journal_error journal intent context _ _ (reply hook ())
+  rcases choices inbox intent destroy with h' | h' | h' <;> rw [refused] at h' <;> cases h' <;> exact h
+
+/-- An original save refusal uses no commit hook and cannot broadcast. The restriction
+on possible errors comes from the original save's own contract. -/
+theorem public_save_error (accepted : freshDecision inbox intent = .insert true none) :
+    ∃ next : model.Inbox, next = {inbox with sessions := next.sessions} ∧
+      next.sessions.val = inbox.sessions.val ++ [freshSession intent true none] ∧
+      ∀ owner err, PublicUnload.originalSave next afterLoad = .ok (.Err err, owner) →
+        (∀ {C : Type} (crash : CrashInjector C) (state : C),
+          proof_public_journal crash journal intent context state =
+            .ok (.Err (fromRequest err), {journal with journal := ⟨after.base⟩}, state)) ∧
+        journalDecision journal intent context =
+          .ok ((.Err (fromRequest err), {journal with journal := ⟨after.base⟩}, ()), .None) := by
+  obtain ⟨next,frame,rows,body⟩ := record_save intent context begun ns inbox afterLoad loaded config valid missing destroy accepted
+  refine ⟨next,frame,rows,?_⟩
+  intro owner err saved
+  rw [saved] at body
+  simp only [bind_tc_ok] at body
+  have reply {C : Type} (crash : CrashInjector C) (state : C) :
+      proof_public_journal crash journal intent context state =
+        .ok (.Err (fromRequest err), {journal with journal := ⟨after.base⟩}, state) := by
+    apply started_reply crash journal intent context state begun after ns started borrowed
+    rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+    simp [record_transaction_using, body, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  refine ⟨reply,?_⟩
+  have kind := UnloadCommitOrigin.save_errors next afterLoad
+  unfold UnloadCommitOrigin.Replies InboxLoadErrors.Returns at kind
+  rw [saved] at kind
+  change UnloadCommitOrigin.SaveError err at kind
+  have dispatch := journal_error journal intent context _ _ (reply hook ())
+  cases err <;> first | exact dispatch | contradiction
+
+/-- At this public BEGIN, a successful save of the complete tombstone entails journal
+success exactly when its own parent commits. The successful coordinator action is None.
+A commit error returns its actual payload and only uncertainty broadcasts. -/
+theorem public_commit (accepted : freshDecision inbox intent = .insert true none) :
+    let returned := {journal with journal := ⟨after.base⟩}
+    ∃ next : model.Inbox, next = {inbox with sessions := next.sessions} ∧
+      next.sessions.val = inbox.sessions.val ++ [freshSession intent true none] ∧
+      ∀ owner, PublicUnload.originalSave next afterLoad = .ok (.Ok (), owner) →
+        (proof_public_journal hook journal intent context () = .ok (.Ok (tombstone intent), returned, ()) ↔
+          SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ())) ∧
+        (SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Ok ()) →
+          journalDecision journal intent context = .ok ((.Ok (tombstone intent), returned, ()), .None)) ∧
+        ∀ err, SandproofParentCommitRust.controller.transaction.WorldTransaction.commit owner.tx.parent = .ok (.Err err) →
+          journalDecision journal intent context = .ok ((.Err err, returned, ()), match toRequest err with
+            | .CommitUncertain _ => .All | _ => .None) := by
+  dsimp only
+  obtain ⟨next, frame, rows, body⟩ := record_save intent context begun ns inbox afterLoad loaded config valid missing destroy accepted
+  refine ⟨next,frame,rows,?_⟩
+  intro owner saved
+  rw [saved] at body
+  simp only [bind_tc_ok] at body
+  have reply := PublicUnload.commit_reply journal intent context begun after ns started borrowed owner (tombstone intent) body
+  refine ⟨⟨?_, fun committed => reply (.Ok ()) committed⟩, ?_, ?_⟩
+  · intro complete
+    obtain ⟨begun', after', ns', begin', borrow', ⟨owner', result⟩, _⟩ :=
+      (PublicSandboxTarget.journal_success_iff journal intent context _ _).mp complete
+    rw [started] at begin'
+    obtain ⟨rfl,rfl⟩ := (by simpa only [Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq] using begin' : begun = begun' ∧ after = after')
+    rw [borrowed] at borrow'
+    obtain rfl := Result.ok_injective borrow'
+    change UnloadCommitOrigin.originalRecording intent context begun ns = _ at body
+    rcases result with replay | ⟨recorded, committed⟩
+    · rw [body] at replay
+      simp at replay
+    · rw [body] at recorded
+      have same : owner = owner' := congrArg Prod.snd (Result.ok_injective recorded)
+      subst owner'
+      exact committed
+  · intro committed
+    simp [journalDecision, reply (.Ok ()) committed, toRequestRustResult, CoordinatorRevocation.success,
+      CoordinatorRevocation.selected, tombstone]
+  · intro err refused
+    have h := journal_error journal intent context err _ (reply (.Err err) refused)
+    have ends : CoordinatorRevocation.endsAccess intent.request.operation = true := by
+      simp [destroy, CoordinatorRevocation.endsAccess]
+    cases k : toRequest err <;> simpa only [k, ends, if_true] using h
+
+
+end
+end SandproofActualRecordRust.DestroyFirstSession
+
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.no_release_read
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.choices
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.append_tombstone
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.record_save
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.public_refusal
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.public_commit
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.version_witness
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.lane_witness
+#audit_controller_proof SandproofActualRecordRust.DestroyFirstSession.public_save_error

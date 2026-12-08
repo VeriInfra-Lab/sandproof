@@ -1,0 +1,99 @@
+import LedgerQueryErrors
+import LedgerResultPorts
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+namespace Q
+open SandproofUnloadOriginalLedger sandbox_controller_core.model sandbox_controller_core.request
+variable [SandproofUnloadOriginalLedger.Representations]
+
+abbrev Reply := core.result.Result Decision Reject
+
+/-- The original query returned the optional result carried by QueryOperation,
+or one of the three domain rejections represented by an absent result. -/
+def Returns (reply : Reply) (val : Option sandbox_controller_core.model.OperationResult) : Prop :=
+  match reply with
+  | .Ok d => ∃ actor sandbox operation status, d.event = .QueryOperation actor sandbox operation status val
+  | .Err r => val = none ∧ absentReject r
+
+theorem query_branches [SandproofUnloadOriginalLedger.Calls] (world : World)
+    (b : controller.internal_inbox.model.InternalLocalBinding) (q : Reply)
+    (missing : World.operation_record world (OriginalLedgerResult.localKey b) = .ok none)
+    (query : handle_query world (OriginalLedgerResult.localQuery b) = .ok q) :
+    let run := controller.lifecycle_inbox.readiness.snapshot.original_result world b
+    (∀ val, Returns q val → run = .ok (.Ok val)) ∧
+      ((¬ ∃ val, Returns q val) → run = .ok (.Err .CorruptStore)) := by
+  cases q with
+  | Err r =>
+    have h := missing_row_query_rejection world b r missing query
+    refine ⟨?_, ?_⟩
+    · rintro val ⟨rfl, absent⟩
+      exact h.1.mpr absent
+    · intro bad
+      exact h.2.mpr (fun absent => bad ⟨none, rfl, absent⟩)
+  | Ok d =>
+    have h := missing_row_query_event world b d missing query
+    refine ⟨fun val returned => (h.1 val).mpr returned, ?_⟩
+    intro bad
+    apply h.2.mpr
+    rintro ⟨actor, sandbox, operation, status, val, event⟩
+    exact bad ⟨val, actor, sandbox, operation, status, event⟩
+end Q
+
+/-- Evaluate the original fallback on the same World, tenant, sandbox and
+operation passed by the installed reader. The actual core query is the remaining input. -/
+theorem fallback_at_port (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    let u := rowViews v
+    let stores := exactStores v ports
+    letI : Representations := shared (RecordCompletion.views u)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views u)
+    letI : SandproofUnloadStartupJoint.Operations := p.startup
+    letI : SandproofUnloadOriginalLedger.Representations := ledgerReps (ledgerTypes base)
+    letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+    ∀ (world : sandbox_controller_core.model.World) (b : Local) (reply : Q.Reply),
+    let localLedger : SandproofUnloadOriginalLedger.controller.internal_inbox.model.InternalLocalBinding :=
+      ⟨b.sandbox, b.owner, b.operation⟩
+    let port := (RecordCompletion.baseCalls u p stores).originalResult world (baseLocalFromParent ready b)
+    SandproofUnloadStartupJoint.sandbox_controller_core.model.World.operation_record world
+      (SandproofUnloadStartupJoint.startupKey ((RecordCompletion.carriers u).localView b)) = .ok none →
+    ports.ledger.query world (OriginalLedgerResult.localQuery localLedger) = .ok reply →
+    (∀ val, Q.Returns reply val → port = .ok (.Ok (val.map (parentResult v base)))) ∧
+      ((¬ ∃ val, Q.Returns reply val) → port = .ok (.Err .CorruptStore)) := by
+  intro u stores
+  letI : Representations := shared (RecordCompletion.views u)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views u)
+  letI : SandproofUnloadStartupJoint.Operations := p.startup
+  letI : SandproofUnloadOriginalLedger.Representations := ledgerReps (ledgerTypes base)
+  letI : SandproofUnloadOriginalLedger.Calls := installLedgerGetter stores.ledgerView stores.ledger
+  letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+  intro world b reply localLedger port missing query
+  have empty : SandproofUnloadOriginalLedger.sandbox_controller_core.model.World.operation_record world
+      (OriginalLedgerResult.localKey localLedger) = .ok none := by
+    change (do
+      let found ← SandproofUnloadStartupJoint.sandbox_controller_core.model.World.operation_record world
+        (SandproofUnloadStartupJoint.startupKey ((RecordCompletion.carriers u).localView b))
+      .ok (found.map (rowToLedger stores.ledgerView))) = _
+    simp only [missing, bind_tc_ok, Option.map_none]
+  have both := Q.query_branches world localLedger reply empty query
+  have transport : port = (do
+      let raw ← SandproofUnloadOriginalLedger.controller.lifecycle_inbox.readiness.snapshot.original_result world localLedger
+      match raw with
+      | .Ok val => Result.ok (core.result.Result.Ok (val.map (parentResult v base)))
+      | .Err err => Result.ok (core.result.Result.Err (stores.ledgerView.errorToBase err))) := by
+    change actualLedgerRead (RecordCompletion.carriers u) stores.ledgerView stores.ledger world (baseLocalFromParent ready b) = _
+    unfold actualLedgerRead
+    simp only [base_local_roundtrip]
+    rfl
+  constructor
+  · intro val found
+    simp only [transport, both.1 val found, bind_tc_ok]
+  · intro bad
+    simp only [transport, both.2 bad, bind_tc_ok]
+    rfl
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.Q.query_branches
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.fallback_at_port

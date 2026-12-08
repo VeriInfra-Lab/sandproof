@@ -1,0 +1,91 @@
+import HistorySqlConnection
+import HistoricalPlans
+import SourceLoadErrorsSpec
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix
+open SourceOrigin
+open SourceKeyEncode (Fields)
+open SandproofUnloadContinuedReady
+
+/-- Only the successful decoded Sources payload and unrelated JournalError arms
+need adapters on the version-error path. The SQL error payload is preserved. -/
+structure Adapters (base : Representations) (Node : Type) (f : Fields) where
+  sources : SourceMetadataView.Sources Node f → @controller.lifecycle_inbox.source_work.codec.Sources (reps base)
+  other : SourceMetadataView.Error → @JournalError (reps base)
+  noRows : SandproofSqliteSession.SqlError → Bool
+
+def load (base : Representations) {Node : Type} {f : Fields} (a : Adapters base Node f)
+    (ports : SourceMetadataView.Ports Node f) (conn : SandproofSqliteSession.Connection) :
+    Result (core.result.Result (Option (@controller.lifecycle_inbox.source_work.codec.Sources (reps base)))
+      (@JournalError (reps base))) := do
+  let reply ← SourceLoadErrorsView.load ports (SqlConnection.connection conn a.noRows)
+  match reply with
+  | .Ok sources => .ok (.Ok (sources.map a.sources))
+  | .Err (.Sqlite e) => .ok (.Err (@JournalError.Sqlite (reps base) e.original))
+  | .Err .CorruptStore => .ok (.Err (@JournalError.CorruptStore (reps base)))
+  | .Err e => .ok (.Err (a.other e))
+
+@[reducible] def calls (base : Representations) (ops : @Operations (reps base)) {Node : Type} {f : Fields}
+    (a : Adapters base Node f) (ports : SourceMetadataView.Ports Node f) : @Operations (reps base) := by
+  letI : Representations := reps base
+  exact {ops with loadRetainedSources := load base a ports}
+
+/-- An actual recovered identity reaches the first SELECT in codec::load on
+the same SQLite connection before the receipt cursor or observation work. -/
+theorem reader_load_error (base : Representations) (ops : @Operations (reps base)) {Node : Type} {f : Fields}
+    (a : Adapters base Node f) (ports : SourceMetadataView.Ports Node f) :
+    letI : Representations := reps base
+    letI : Operations := install base (calls base ops a ports)
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : SourceOrigin.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : SourceOrigin.Native)
+      (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation)
+      (vm : SandproofSourceOriginRust.sandbox_controller_core.ids.VmId) (err : JournalError),
+      let localValue : SourceOrigin.Historical.Binding := ⟨b.sandbox, b.owner, b.operation⟩
+      SourceOrigin.Historical.Eligible localValue v op vm →
+      SourceOrigin.Historical.Recorded world localValue op (SourceOrigin.Historical.candidate localValue v op vm) →
+      load base a ports conn = .ok (.Err err) →
+      controller.lifecycle_inbox.source_work.full.continuation.ready_records host serde conn world ns b v =
+        .ok (.Err err) := by
+  letI : Representations := reps base
+  letI : Operations := install base (calls base ops a ports)
+  intro E host serde conn world ns b v op vm err localValue eligible recorded failure
+  let i := SourceOrigin.Historical.candidate localValue v op vm
+  have hist : SourceOrigin.history world localValue v = .ok (some i) :=
+    (SourceOrigin.Historical.eligible_success_iff world localValue v op vm i eligible).mpr ⟨rfl, recorded⟩
+  have found : controller.lifecycle_inbox.source_work.full.continuation.historical_identity world b v =
+      .ok (some ⟨i.key, i.epoch, i.generation, i.vm⟩) := by
+    change (SourceOrigin.history world localValue v >>= _) = _
+    rw [hist]
+    simp only [bind_tc_ok, Option.map_some]
+  have failed : controller.lifecycle_inbox.source_work.codec.load conn = .ok (.Err err) := failure
+  simp [controller.lifecycle_inbox.source_work.full.continuation.ready_records, found, failed,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+
+/-- Every eligible recovered history uses the source count and subsequent
+metadata-number response from the same transaction connection. -/
+def NumbersContract (base : Representations) (ops : @Operations (reps base))
+    {Node : Type} {f : Fields} (a : Adapters base Node f) (ports : SourceMetadataView.Ports Node f)
+    {E : Type} (host : @host_contract.HostEvidence (reps base) E) (serde : serde_core.de.DeserializeOwned E) : Prop :=
+  letI : Representations := reps base
+  letI : Operations := install base (calls base ops a ports)
+  ∀ (conn : rusqlite.Connection) (world : SourceOrigin.World) (ns : Str)
+    (b : controller.internal_inbox.model.InternalLocalBinding) (v : SourceOrigin.Native)
+    (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation)
+    (vm : SandproofSourceOriginRust.sandbox_controller_core.ids.VmId),
+    let binding : SourceOrigin.Historical.Binding := ⟨b.sandbox, b.owner, b.operation⟩
+    let db := SqlConnection.connection conn a.noRows
+    SourceOrigin.Historical.Eligible binding v op vm →
+    SourceOrigin.Historical.Recorded world binding op (SourceOrigin.Historical.candidate binding v op vm) →
+    SourceLoadErrorsSpec.FormatPrefix ports db → ∀ (count : I64) (e : SourceMetadataView.SqlError),
+    SourceMetadataView.queryCount db = .ok (.Ok count) →
+    SourceMetadataView.queryNumbers db = .ok (.Err e) →
+    controller.lifecycle_inbox.source_work.full.continuation.ready_records host serde conn world ns b v =
+      .ok (.Err (.Sqlite e.original))
+
+end SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SqlPrefix.reader_load_error

@@ -1,0 +1,24 @@
+import HistoryRecordCaller
+import HistoryRecordFixture
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordCorrect
+open RecordSelect RecordFixture
+open controller.lifecycle_inbox.source_work.full.continuation
+
+theorem singleton_work_error (base : Representations)
+    (rest : @Operations (reps (recordReps base))) :
+    letI : Representations := reps (recordReps base)
+    ∀ (row : Row) (c : Capture) (id : Identity) (s : Sources),
+      letI : Operations := RecordKey.install base (ops base rest row c id s)
+      ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+        (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+        (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+        ready_records host serde conn world ns row.work.anchor.local v = .ok (.Err .UnresolvedAction) := by
+  letI : Representations := reps (recordReps base)
+  intro row c id s
+  exact contract_on_head base rest row c id s (RecordContract.first_work_error base (ops base rest row c id s))
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordCorrect
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordCorrect.singleton_work_error

@@ -1,0 +1,67 @@
+import HistorySqlReader
+import HistoryParentCorrect
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+open SourceKeyEncode (Fields)
+
+@[reducible] def sharedError (r : Representations) : Representations :=
+  {r with rusqlite_error_Error := SandproofSqliteSession.SqlError}
+
+def preserve (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (a : Adapters (sharedError r) c) : Adapters (sharedError r) c := by
+  letI : Representations := types (sharedError r)
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  exact {a with error := fun e => match e with
+    | .Sqlite raw => .Sqlite raw
+    | .CorruptStore => .CorruptStore
+    | other => a.error other}
+
+/-- On the real parent, a failed continued-source load after successful history recovery
+returns its error before receipt scanning and source-question encoding. -/
+theorem load_error (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c))
+    {Node : Type} {f : Fields} (reader : SqlPrefix.Adapters c Node f) (ports : SourceMetadataView.Ports Node f)
+    (a : Adapters (sharedError r) c) (other : @ParentCalls (types (sharedError r))) :
+    letI : Representations := types (sharedError r)
+    letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection)
+      (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation)
+      (vm : SandproofSourceOriginRust.sandbox_controller_core.ids.VmId) (e : @SandproofUnloadContinuedReady.JournalError (reps c)),
+      let b : SourceOrigin.Historical.Binding := ⟨rd.localValue.sandbox, rd.localValue.owner, rd.localValue.operation⟩
+      let v := Snapshot.native (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+      ¬ NativeReadiness.CompletedOriginal (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+        (NativeCompletion.binding (r := base (sharedError r)) rd.localValue) →
+      SourceOrigin.Historical.Eligible b v op vm →
+      SourceOrigin.Historical.Recorded input.world b op (SourceOrigin.Historical.candidate b v op vm) →
+      ParentCalls.transactionConnection tx = .ok conn →
+      SqlPrefix.load c reader ports conn = .ok (.Err e) →
+      Errors.NoQuestion h s tx ns intent now input ((preserve r c a).error e) := by
+  letI : Representations := types (sharedError r)
+  let sqlOps := SqlPrefix.calls c ops reader ports
+  let adapter := preserve r c a
+  letI : ParentCalls := calls (sharedError r) c sqlOps adapter other
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  letI : SandproofUnloadContinuedReady.Operations := install c sqlOps
+  intro E h s tx ns intent now input rd conn op vm e b v incomplete eligible recorded deref failure
+  have gate : ParentCalls.hasCompletedOriginalExecution rd.native rd.localValue = .ok false := by
+    simpa [incomplete] using NativeCompletion.installed_contract (base (sharedError r))
+      (withReader (sharedError r) c sqlOps adapter other) rd.native rd.localValue
+  let localValue : SandproofUnloadContinuedReady.controller.internal_inbox.model.InternalLocalBinding :=
+    ⟨rd.localValue.sandbox, rd.localValue.owner, rd.localValue.operation⟩
+  have actual := SqlPrefix.reader_load_error c ops reader ports (adapter.host h) (adapter.serde s)
+    conn input.world ns localValue v op vm e eligible recorded failure
+  apply Errors.continued_error_skips_question ⟨rd, conn, gate, deref⟩ _
+  change (SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.full.continuation.ready_records
+    (adapter.host h) (adapter.serde s) conn input.world ns localValue v >>= _) = _
+  rw [actual]
+  simp only [bind_tc_ok]
+  rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql.load_error

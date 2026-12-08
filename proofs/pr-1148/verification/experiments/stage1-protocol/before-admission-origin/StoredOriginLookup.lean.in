@@ -1,0 +1,92 @@
+import SandboxModel.Lifecycle.Protocol.BeforeAdmissionMetadata
+import SandboxModel.Lifecycle.Protocol.InboxAdmission
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service sandproof_controller_service.capture
+open sandproof_controller_service.controller.lifecycle_inbox
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+open InboxValidation InboxEntry InboxLookup
+
+/-- Each member of an accepted inbox passed the envelope check for its decoded node and
+center. Its full operation key occurs exactly once across all sessions. -/
+theorem stored_envelope_and_key {R T N U B : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (inbox : Inbox) (bounded : ConfigValidation.Representable inbox.config)
+    (valid : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (session : Session) (member : session ∈ inbox.sessions.val)
+    (entry : Entry) (atEntry : entry ∈ session.entries.val) :
+    Validation.ValidEnvelope entry.intent (decodedContext inbox.config) ∧
+      countSessions entry.intent.request.binding.key inbox.sessions.val = 1 := by
+  obtain ⟨kind, checked⟩ := checked_entry_kind saved terminal renewal unload graphic graphicLaw
+    inbox bounded valid session member entry atEntry
+  have resolution := checked_entry_resolution saved terminal renewal unload graphic graphicLaw
+    inbox bounded valid session member entry atEntry
+  rw [UnloadResolution.validate_entry_spec] at resolution
+  rw [entry_kind_refines] at checked
+  have viewed := (full_contract unload.encode inbox session entry (decodedContext inbox.config)).trans checked
+  obtain ⟨good, one, _⟩ := (accepted_after_unload_iff _ _ _ _ _ kind resolution).mp viewed
+  refine ⟨(Validation.expectedAccepted_success_iff _ _).mp ?_, one⟩
+  cases result : Validation.expectedAccepted entry.intent (decodedContext inbox.config) with
+  | Ok value => cases value; rfl
+  | Err error => simp [prefixInvalid, result, RenewalResultTag.IsError] at good
+
+private theorem no_key_of_zero (intent : AcceptedLifecycleIntent) (entries : List Entry)
+    (zero : countEntries intent.request.binding.key entries = 0) : NoKey intent entries := by
+  classical
+  simpa [countEntries, List.filter_eq_nil_iff, NoKey] using zero
+
+private theorem no_session_key_of_zero (intent : AcceptedLifecycleIntent) (sessions : List Session)
+    (zero : countSessions intent.request.binding.key sessions = 0) :
+    ∀ session ∈ sessions, NoKey intent session.entries.val := by
+  induction sessions with
+  | nil => simp
+  | cons head tail ih =>
+    have parts : countEntries intent.request.binding.key head.entries.val = 0 ∧
+        countSessions intent.request.binding.key tail = 0 := by
+      simpa [countSessions] using zero
+    intro session member
+    rcases List.mem_cons.mp member with rfl | later
+    · exact no_key_of_zero _ _ parts.1
+    · exact ih parts.2 session later
+
+/-- The original full lookup of a uniquely stored entry returns its actual session index
+and its actual entry offset. In particular no earlier same-key refusal masks it. -/
+theorem find_unique_entry (inbox : Inbox) (s : Usize) (session : Session)
+    (atSession : inbox.sessions.val[s.val]? = some session)
+    (front tail : List Entry) (entry : Entry) (entries : session.entries.val = front ++ entry :: tail)
+    (unique : countSessions entry.intent.request.binding.key inbox.sessions.val = 1) :
+    ∃ e : Usize, e.val = front.length ∧ inbox.find entry.intent = .ok (.Ok (some (s, e))) := by
+  classical
+  obtain ⟨bound, same⟩ := List.getElem?_eq_some_iff.mp atSession
+  let before := inbox.sessions.val.take s.val
+  let after := inbox.sessions.val.drop (s.val + 1)
+  have sessions : inbox.sessions.val = before ++ session :: after := by
+    dsimp [before, after]
+    rw [← same, ← List.drop_eq_getElem_cons bound, List.take_append_drop]
+  let key := entry.intent.request.binding.key
+  have counts : countSessions key before + (countEntries key front + 1 + countEntries key tail +
+      countSessions key after) = 1 := by
+    simpa [sessions, entries, countSessions, countEntries, key, List.filter_append, Nat.add_assoc,
+      Nat.add_comm, Nat.add_left_comm] using unique
+  have early : countSessions key before = 0 := by omega
+  have inner : countEntries key front = 0 := by omega
+  obtain ⟨si, e, siLen, pos, hit⟩ := (find_first_key inbox entry.intent before after session
+    front tail entry sessions (no_session_key_of_zero _ _ early) (no_key_of_zero _ _ inner)
+    entries rfl).1 rfl
+  have sameIndex : si = s := by
+    apply UScalar.eq_of_val_eq
+    simpa [before, Nat.min_eq_left (Nat.le_of_lt bound), Nat.min_eq_right (Nat.le_of_lt bound)] using siLen
+  exact ⟨e, pos, sameIndex ▸ hit⟩
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.stored_envelope_and_key
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.find_unique_entry

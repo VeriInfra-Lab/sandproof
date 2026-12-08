@@ -1,0 +1,54 @@
+import GetterConstructionCase
+import GetterConstructionLocalView
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example
+
+open GetterParent.Case SourceEndReceiptValues
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+local notation "bad" => @LocalKeyActual.controller.lifecycle_inbox.source_work.full.continuation.work ⟨B⟩
+
+/-- The witness has recovered capture operation 2 and local operation 3 on the very same row. -/
+theorem changed_identity (box : RecoveredQuestion.OriginSandbox) :
+    bad (ports base) (source base) (world box) =
+      .ok (.Ok (some (expected base {key with operation := 3#u64} box))) := by
+  letI : Base := rowReps B
+  have kr := key_read base
+  have pr := plan_read box
+  have br := box_read box
+  have fr := full_read base
+  unfold keyOf at kr
+  unfold planAt at pr
+  unfold sandboxAt at br
+  unfold fullOf at fr
+  have valid : (ports base).validate (source base) (world box) = .ok (.Ok ()) := rfl
+  have equalRead : (ports base).compareReceipt.eq saved.end_receipt saved.end_receipt = .ok true := equal
+  have machine : (source base).work.anchor.native.current_vm = some saved.vm := rfl
+  have vm := SourceSavedQuestionProof.option_vm_eq (some saved.vm) (some saved.vm)
+  have req : (ports base).requirement (source base).work = .ok (source base).work.requirement :=
+    reads_requirement base _
+  have copy : (ports base).cloneRequirement (source base).work.requirement = .ok (source base).work.requirement :=
+    copies_requirement base _
+  have net : (ports base).cloneNetwork box.policy = .ok box.policy := copies_policy _
+  simp only [LocalKeyActual.controller.lifecycle_inbox.source_work.full.continuation.work,
+    kr, pr, core.option.Option.ok_or, bind_tc_ok, core.result.Result.Insts.CoreOpsTry.branch,
+    CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, (ports base).onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    valid, found, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, equalRead,
+    machine, vm, decide_true, br, fr, SourceSavedQuestionProof.clone_full, req, copy, net]
+  simp only [ports, GetterParent.calls, calls, expected, GetterConstruction.answer,
+    SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source, bind_tc_ok]
+  rfl
+
+theorem changed_refutes (box : RecoveredQuestion.OriginSandbox) : ¬ Contract base bad box := by
+  intro claimed
+  have same := claimed.symm.trans (changed_identity base box)
+  simp only [Result.ok.injEq, core.result.Result.Ok.injEq, Option.some.injEq] at same
+  have op := congrArg (fun (q : Question) => q.identity.key.operation) same
+  exact (by decide : (2#u64 : U64) ≠ 3#u64) op
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example.changed_identity
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example.changed_refutes

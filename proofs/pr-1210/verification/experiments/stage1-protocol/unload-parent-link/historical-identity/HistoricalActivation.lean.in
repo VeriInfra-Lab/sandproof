@@ -1,0 +1,53 @@
+import HistoricalSpec
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+open sandbox_controller_core
+
+def activation (i : Identity) : model.Command :=
+  .ActivateVm i.key.sandbox i.epoch i.generation i.vm
+
+def attempt (current : Option model.LogicalEffectRecord) : U64 :=
+  match current with
+  | none => 0#u64
+  | some row => row.current_attempt
+
+abbrev logicalAt (w : World) (i : Identity) :=
+  store.Store.get_copy model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId
+    model.LogicalEffectRecord.Insts.CoreMarkerCopy w.logical_effects ⟨activation i⟩
+
+abbrev effectAt (w : World) (i : Identity) (n : U64) :=
+  store.Store.get model.EffectId.Insts.CoreCmpPartialEqEffectId w.effects ⟨⟨activation i⟩, n⟩
+
+/-- The activation receipt must belong to the selected attempt, including attempt zero
+when the logical-effects table has no row. -/
+theorem activation_iff (w : World) (i : Identity) :
+    effect.effect_succeeded_check w (activation i) = .ok true ↔
+      ∃ current, logicalAt w i = .ok current ∧
+      ∃ digest, effectAt w i (attempt current) = .ok (some (.Acknowledged (.Succeeded digest))) := by
+  have clone : model.Command.Insts.CoreCloneClone.clone (activation i) = .ok (activation i) := by
+    simp [activation, model.Command.Insts.CoreCloneClone.clone, ids.SandboxId.Insts.CoreCloneClone.clone,
+      ids.VmId.Insts.CoreCloneClone.clone, core.clone.impls.CloneU64.clone, lift]
+  unfold effect.effect_succeeded_check
+  rw [clone]
+  simp only [bind_tc_ok]
+  change ((logicalAt w i >>= _) = .ok true) ↔ _
+  cases h : logicalAt w i <;> try solve | simp
+  rename_i current
+  cases current <;> simp only [bind_tc_ok, Result.ok.injEq, exists_eq_left', attempt]
+  all_goals
+    change ((effectAt w i _ >>= _) = .ok true) ↔ _
+    cases he : effectAt w i _ <;> try solve | simp
+  all_goals
+    rename_i value
+    cases value <;> simp only [bind_tc_ok, Result.ok.injEq, Option.some.injEq, reduceCtorEq]
+    case none => simp
+    case some val =>
+      cases val <;> simp
+      rename_i outcome
+      cases outcome <;> simp
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.activation_iff

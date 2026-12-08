@@ -1,0 +1,32 @@
+{
+  "number": 991,
+  "headRefName": "codex/proof/636-restore-claim",
+  "headRefOid": "fa20d62deb11d00e946b066505d9c19a13ef2075",
+  "baseRefName": "integration",
+  "isDraft": true,
+  "title": "feat(proof): 证明恢复认领的原动作比较与重新准入判断",
+  "merge_base": "1b15872a07568f9f34aad514a64673ac328c7ee8",
+  "lean_files": [
+    "verification/experiments/restore-claim/Contract.lean.in",
+    "verification/experiments/restore-claim/Correct.lean.in",
+    "verification/experiments/restore-claim/External.lean.in",
+    "verification/experiments/restore-claim/Prefix.lean.in",
+    "verification/experiments/restore-claim/Readback.lean.in",
+    "verification/experiments/restore-claim/RestoreLineageUniqueness.lean.in",
+    "verification/experiments/restore-claim/RestoreTransaction.lean.in",
+    "verification/experiments/restore-claim/ResumeScan.lean.in",
+    "verification/experiments/restore-claim/ResumeScanTypesExternal.lean.in",
+    "verification/experiments/restore-claim/RowWrite.lean.in",
+    "verification/experiments/restore-claim/SourceCollect.lean.in",
+    "verification/experiments/restore-claim/SourceQuery.lean.in",
+    "verification/experiments/restore-claim/SourceQuerySqlite.lean.in",
+    "verification/experiments/restore-claim/SourceQueryTypesExternal.lean.in",
+    "verification/experiments/restore-claim/SourceRead.lean.in",
+    "verification/experiments/restore-claim/SourceReadFunsExternal.lean.in",
+    "verification/experiments/restore-claim/SourceReadTypesExternal.lean.in",
+    "verification/experiments/restore-claim/Witness.lean.in",
+    "verification/experiments/restore-claim/Wrong.lean.in"
+  ],
+  "rs_count": 0,
+  "total_files": 30
+}

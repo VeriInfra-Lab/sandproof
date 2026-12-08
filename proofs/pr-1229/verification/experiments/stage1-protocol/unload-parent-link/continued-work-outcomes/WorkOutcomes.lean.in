@@ -1,0 +1,185 @@
+import RowValidationSpec
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.WorkOutcomes
+open SandproofJointRow
+open controller.lifecycle_inbox.source_work
+open RecoveredRowValidation
+variable [Representations] [Calls]
+
+abbrev Receipt := sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt
+abbrev sandboxAt := sandbox_controller_core.model.World.sandbox_record
+abbrev planAt := sandbox_controller_core.model.World.operation_plan
+abbrev savedAt := sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation
+abbrev endRead := full.end.SourceWorkRecord.capture_work_end_receipt
+abbrev fullRead := full.SourceWorkRecord.full_capture
+abbrev receiptNe := core.cmp.PartialEq.ne.trait_default
+  sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt
+abbrev vmNe := core.cmp.PartialEq.ne.trait_default
+  (core.option.Option.Insts.CoreCmpPartialEqOption sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId)
+
+/-- Only an absent capture, or a found plan without a saved continuation, is a normal empty result. -/
+def NoWork (r : Row) (w : World) : Prop :=
+  r.capture = none ∨ ∃ c p, r.capture = some c ∧ planAt w (rowKey r c) = .ok (some p) ∧
+    (p.capture = none ∨ ∃ h, p.capture = some h ∧ savedAt h = .ok none)
+
+/-- The first rejection after a successful receipt read. Later lookups are unrestricted. -/
+inductive GuardRefusal (r : Row) (w : World) (k : Key) (s : Saved) (receipt : Receipt) : Prop where
+  | receiptMismatch (mismatch : receiptNe s.end_receipt receipt = .ok true)
+  | vmMismatch (equal : receiptNe s.end_receipt receipt = .ok false)
+      (mismatch : vmNe (some s.vm) r.work.anchor.native.current_vm = .ok true)
+  | noSandbox (equal : receiptNe s.end_receipt receipt = .ok false)
+      (vm : vmNe (some s.vm) r.work.anchor.native.current_vm = .ok false) (empty : sandboxAt w k.sandbox = .ok none)
+  | noFull (equal : receiptNe s.end_receipt receipt = .ok false)
+      (vm : vmNe (some s.vm) r.work.anchor.native.current_vm = .ok false)
+      (box : sandbox_controller_core.model.SandboxRecord) (found : sandboxAt w k.sandbox = .ok (some box))
+      (empty : fullRead r = .ok none)
+
+inductive SavedRefusal (r : Row) (w : World) (k : Key) (s : Saved) : JournalError → Prop where
+  | invalid {e} (bad : validate r w = .ok (.Err e)) : SavedRefusal r w k s e
+  | getter {e} (valid : validate r w = .ok (.Ok ())) (bad : endRead r = .ok (.Err e)) : SavedRefusal r w k s e
+  | noReceipt (valid : validate r w = .ok (.Ok ())) (empty : endRead r = .ok (.Ok none)) :
+      SavedRefusal r w k s .CorruptStore
+  | guard {receipt} (valid : validate r w = .ok (.Ok ())) (got : endRead r = .ok (.Ok (some receipt)))
+      (refused : GuardRefusal r w k s receipt) : SavedRefusal r w k s .CorruptStore
+
+/-- A business error requires a captured key. A present plan must supply its saved continuation. -/
+def FirstError (r : Row) (w : World) (e : JournalError) : Prop :=
+  ∃ c, r.capture = some c ∧
+    ((planAt w (rowKey r c) = .ok none ∧ e = .CorruptStore) ∨
+     ∃ p h s, Prefix w (rowKey r c) p h s ∧ SavedRefusal r w (rowKey r c) s e)
+
+private def cause (r : Row) (w : World) : core.result.Result (Option Question) JournalError → Prop
+  | .Ok none => NoWork r w
+  | .Ok (some _) => True
+  | .Err e => FirstError r w e
+
+omit [Representations] [Calls] in
+private theorem bind_success {m : Result α} {k : α → Result β} {v : β}
+    (done : m >>= k = .ok v) : ∃ x, m = .ok x ∧ k x = .ok v := by
+  cases m <;> simp_all
+
+local macro "reduceRead" loc:Lean.Parser.Tactic.location : tactic => `(tactic|
+  simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+    core.convert.FromSame.from, bind_tc_ok, Result.ok.injEq] $loc)
+
+private theorem return_cause (r : Row) (w : World) (v : core.result.Result (Option Question) JournalError)
+    (done : work r w = .ok v) : cause r w v := by
+  cases cap : r.capture with
+  | none =>
+    rw [(absent_capture r w cap).2] at done
+    simp only [Result.ok.injEq] at done
+    subst v
+    exact Or.inl cap
+  | some c =>
+    unfold work full.continuation.work at done
+    rw [key_present r c cap] at done
+    simp only [bind_tc_ok] at done
+    obtain ⟨_ | p, plan, done⟩ := bind_success done
+    · reduceRead at done
+      subst v
+      exact ⟨c, cap, Or.inl ⟨plan, rfl⟩⟩
+    reduceRead at done
+    cases hand : p.capture with
+    | none =>
+      simp [hand, SandproofJointRow.core.option.Option.and_then] at done
+      subst v
+      exact Or.inr ⟨c, p, cap, plan, Or.inl hand⟩
+    | some h =>
+      simp only [hand, SandproofJointRow.core.option.Option.and_then,
+        P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once] at done
+      obtain ⟨_ | s, saved, done⟩ := bind_success done
+      · simp only [Result.ok.injEq] at done
+        subst v
+        exact Or.inr ⟨c, p, cap, plan, Or.inr ⟨h, hand, saved⟩⟩
+      have refuse {e} (reason : SavedRefusal r w (rowKey r c) s e) : FirstError r w e :=
+        ⟨c, cap, Or.inr ⟨p, h, s, ⟨plan, hand, saved⟩, reason⟩⟩
+      obtain ⟨checked, valid, done⟩ := bind_success done
+      cases checked with
+      | Err e =>
+        reduceRead at done
+        subst v
+        exact refuse (.invalid valid)
+      | Ok _ =>
+        reduceRead at done
+        obtain ⟨out, read, done⟩ := bind_success done
+        cases out with
+        | Err e =>
+          reduceRead at done
+          subst v
+          exact refuse (.getter valid read)
+        | Ok receiptOpt =>
+          cases receiptOpt with
+          | none =>
+            reduceRead at done
+            subst v
+            exact refuse (.noReceipt valid read)
+          | some receipt =>
+            reduceRead at done
+            have corrupt (why : GuardRefusal r w (rowKey r c) s receipt) := refuse (.guard valid read why)
+            obtain ⟨receiptMismatch, comp, done⟩ := bind_success done
+            cases receiptMismatch <;> simp only [Bool.false_eq_true, ↓reduceIte, Result.ok.injEq] at done
+            case true => subst v; exact corrupt (.receiptMismatch comp)
+            obtain ⟨vmMismatch, vm, done⟩ := bind_success done
+            cases vmMismatch <;> simp only [Bool.false_eq_true, ↓reduceIte, Result.ok.injEq] at done
+            case true => subst v; exact corrupt (.vmMismatch comp vm)
+            obtain ⟨_ | box, lookup, done⟩ := bind_success done
+            · reduceRead at done
+              subst v
+              exact corrupt (.noSandbox comp vm lookup)
+            reduceRead at done
+            obtain ⟨_ | f, material, done⟩ := bind_success done
+            · reduceRead at done
+              subst v
+              exact corrupt (.noFull comp vm box lookup material)
+            reduceRead at done
+            obtain ⟨_, _, done⟩ := bind_success done
+            obtain ⟨_, _, done⟩ := bind_success done
+            obtain ⟨_, _, done⟩ := bind_success done
+            obtain ⟨_, _, done⟩ := bind_success done
+            simp [capture.continuation.OriginalContinueWorkRequest.from_ended_source] at done
+            subst v
+            trivial
+
+theorem no_work_iff (r : Row) (w : World) : work r w = .ok (.Ok none) ↔ NoWork r w := by
+  refine ⟨return_cause r w _, ?_⟩
+  rintro (empty | ⟨c, p, cap, plan, empty | ⟨h, hand, empty⟩⟩)
+  · exact (absent_capture r w empty).2
+  · exact missing_plan_capture r c w p cap plan empty
+  · exact missing_saved r c w p h cap plan hand empty
+
+local macro "runRefusal" : tactic => `(tactic|
+  simp_all only [work, full.continuation.work, planAt, savedAt, endRead, receiptNe, vmNe, sandboxAt, fullRead,
+    validate, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    SandproofJointRow.core.option.Option.and_then,
+    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from,
+    bind_tc_ok, Bool.false_eq_true, ↓reduceIte])
+
+theorem first_error_iff (r : Row) (w : World) (e : JournalError) :
+    work r w = .ok (.Err e) ↔ FirstError r w e := by
+  refine ⟨return_cause r w _, ?_⟩
+  rintro ⟨c, cap, ⟨noPlan, rfl⟩ | ⟨p, h, s, found, bad⟩⟩
+  · exact missing_plan r c w cap noPlan
+  have key := key_present r c cap
+  cases bad with
+  | invalid bad => exact parent_first_error r c w p h s e cap found bad
+  | getter valid read => obtain ⟨plan, hand, saved⟩ := found; runRefusal
+  | noReceipt valid read => obtain ⟨plan, hand, saved⟩ := found; runRefusal
+  | guard valid read rejected =>
+    obtain ⟨plan, hand, saved⟩ := found
+    cases rejected <;> runRefusal
+
+/-- A common contract for the two non-constructing business outcomes. -/
+def StopContract (call : Row → World → Result (core.result.Result (Option Question) JournalError)) : Prop :=
+  (∀ r w, call r w = .ok (.Ok none) ↔ NoWork r w) ∧
+    ∀ r w e, call r w = .ok (.Err e) ↔ FirstError r w e
+
+theorem actual_stops : StopContract work := ⟨no_work_iff, first_error_iff⟩
+
+end SandboxModel.Stage1Protocol.WorkOutcomes
+
+#audit_controller_proof SandboxModel.Stage1Protocol.WorkOutcomes.no_work_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.WorkOutcomes.first_error_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.WorkOutcomes.actual_stops

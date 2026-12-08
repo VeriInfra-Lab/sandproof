@@ -1,0 +1,46 @@
+import WorkParentConstruction
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+
+/-- The receipt comparison precedes the VM comparison and the sandbox lookup.
+    None of the three refusals depends on the constructor or the subsequent payload calls. -/
+theorem refusal_after_read (base : Base) (late : Later base) (row : Row base)
+    (world : SourceOrigin.World) (key : Key) (plan : Plan) (hand : Hand) (saved : Saved)
+    (observed : ReceiptGuard.Saved) (keyRead : keyOf base row = .ok (some key))
+    (planRead : planAt world key = .ok (some plan)) (captured : plan.capture = some hand)
+    (retained : hand.original_continuation = some saved)
+    (valid : late.validate row world = .ok (.Ok ())) (read : late.receipt row = .ok (.Ok (some observed))) :
+    letI : SandproofUnloadContinuedReady.Representations := rowReps base
+    let result := actual base late row world
+    (late.compareReceipt.eq saved.end_receipt observed = .ok false → result = .ok (.Err .CorruptStore)) ∧
+    (late.compareReceipt.eq saved.end_receipt observed = .ok true →
+      (row.work.anchor.native.current_vm ≠ some saved.vm → result = .ok (.Err .CorruptStore)) ∧
+      (row.work.anchor.native.current_vm = some saved.vm →
+        sandboxAt world key.sandbox = .ok none → result = .ok (.Err .CorruptStore))) := by
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  dsimp only
+  unfold keyOf at keyRead
+  unfold planAt at planRead
+  simp only [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work, keyRead,
+    planRead, core.option.Option.ok_or, bind_tc_ok, core.result.Result.Insts.CoreOpsTry.branch,
+    captured, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, late.onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    retained, valid, read, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default]
+  constructor
+  · intro refused
+    simp [refused]
+  · intro same
+    rw [same]
+    have checkVm := SourceSavedQuestionProof.option_vm_eq (some saved.vm) row.work.anchor.native.current_vm
+    constructor
+    · intro different
+      simp [checkVm, Ne.symm different]
+    · intro machine missing
+      rw [machine] at checkVm
+      unfold sandboxAt at missing
+      simp [checkVm, machine, missing,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.refusal_after_read

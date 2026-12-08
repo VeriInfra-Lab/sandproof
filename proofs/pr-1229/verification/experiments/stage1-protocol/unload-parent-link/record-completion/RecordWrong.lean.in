@@ -1,0 +1,40 @@
+import RecordFailure
+import SharedWrongStatus
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+theorem wrong_record_returns_true (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) :
+    letI : Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    (parent v p stores).hasCompletedOriginalExecution
+      (witnessNative v base ready stores.errorView (witnessRecord v .Create .Pending 1#u64))
+      (parentBinding (views v) NativeReadiness.sampleBinding) = .ok true :=
+  wrong_pending (views v) p
+
+theorem wrong_record_refutes_contract (v : Views) (p : Providers (views v)) {base ledgerBase ready}
+    (stores : Ports v base ledgerBase ready) : ¬ RecordContract v base ready (parent v p stores) := by
+  letI : Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  intro contract
+  let value := witnessNative v base ready stores.errorView (witnessRecord v .Create .Pending 1#u64)
+  let b := parentBinding (views v) NativeReadiness.sampleBinding
+  have observed := contract stores.errorView (witnessRecord v .Create .Pending 1#u64) none
+    (.from [] (by simp)) b
+  change (parent v p stores).hasCompletedOriginalExecution value b =
+    .ok (by classical exact decide (NativeReadiness.CompletedOriginal (snapshot (views v) value) (binding (views v) b))) at observed
+  rw [wrong_record_returns_true] at observed
+  have projected : value = parentSnapshot (views v) NativeReadiness.pendingSnapshot :=
+    (witness_projections v base ready stores.errorView).2.2
+  dsimp only [b] at observed
+  rw [projected, (snapshot_roundtrips _).1, (binding_roundtrips _).1] at observed
+  simp [NativeReadiness.pending_rejected_by_unchanged_spec] at observed
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.wrong_record_returns_true
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.wrong_record_refutes_contract

@@ -1,0 +1,68 @@
+import HistoricalSpec
+import PendingContinued
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+open sandbox_controller_core
+theorem owner_ne (a b : ids.TenantId) :
+    core.cmp.PartialEq.ne.trait_default ids.TenantId.Insts.CoreCmpPartialEqTenantId a b =
+      .ok (decide (a ≠ b)) := by
+  simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]
+  scalar_tac
+
+theorem phase_ne (a : model.Phase) :
+    core.cmp.PartialEq.ne.trait_default model.Phase.Insts.CoreCmpPartialEqPhase a .Running =
+      .ok (by classical exact decide (a ≠ .Running)) := by
+  cases a <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    model.Phase.Insts.CoreCmpPartialEqPhase.eq, model.Phase.read_discriminant]
+
+theorem pause_ne (a : model.OperationKind) :
+    core.cmp.PartialEq.ne.trait_default model.OperationKind.Insts.CoreCmpPartialEqOperationKind a .Pause =
+      .ok (decide (a ≠ .Pause)) := by
+  simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, kind_eq]
+
+theorem some_branch (x : α) : core.option.Option.Insts.CoreOpsTry_traitTry.branch (some x) =
+    .ok (.Continue x) := rfl
+
+theorem ineligible_returns_none (world : World) (b : Binding) (v : Native)
+    (h : ¬ ∃ op vm, Eligible b v op vm) : history world b v = .ok none := by
+  cases current : v.current_operation with
+  | none => exact history_without_current world b v current
+  | some op =>
+    unfold history controller.lifecycle_inbox.source_work.full.continuation.historical_identity
+    classical
+    simp only [current, some_branch, bind_tc_ok, owner_ne]
+    by_cases owner : v.owner = b.owner
+    case neg => simp [owner]
+    simp only [owner, ne_self_iff_false, decide_false, Bool.false_eq_true, if_false, phase_ne, bind_tc_ok]
+    by_cases running : v.phase = .Running
+    case neg => simp [running]
+    simp only [running, ne_self_iff_false, decide_false, Bool.false_eq_true, if_false]
+    cases terminal : v.terminal
+    case true => simp
+    simp only [Bool.false_eq_true, if_false, SandproofSourceOriginRust.alloc.vec.Vec.is_empty,
+      SandproofFoundationsRust.alloc.vec.Vec.is_empty, bind_tc_ok]
+    by_cases clean : v.uncertain_actions.val = []
+    case neg => simp [clean]
+    simp only [clean, List.length_nil, decide_true, if_true, pause_ne, bind_tc_ok]
+    by_cases pause : op.kind = .Pause
+    case neg => simp [pause]
+    simp only [pause, ne_self_iff_false, decide_false, Bool.false_eq_true, if_false]
+    cases st : op.status <;> simp only [bind_tc_ok] <;> try rfl
+    have status : failed op.status = true := by simp [st, failed]
+    by_cases epoch : op.epoch = v.epoch
+    case neg => simp [epoch]
+    simp only [epoch, bne_self_eq_false, Bool.false_eq_true, if_false]
+    cases vm : v.current_vm with
+    | none =>
+      simp [core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+        core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual,
+        SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch]
+    | some id =>
+      exact (h ⟨op, id, current, owner, running, terminal, clean, pause, status, epoch, vm⟩).elim
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.ineligible_returns_none

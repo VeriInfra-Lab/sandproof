@@ -1,0 +1,68 @@
+import SandproofUnloadBaseSnapshot.Funs
+import SandboxModel.ProofAuditCommand
+
+open Aeneas Aeneas.Std Result
+namespace ReadyReadGates
+open SandproofUnloadBaseSnapshot
+open controller.lifecycle_inbox.model (Inbox)
+open controller.lifecycle_inbox.readiness.snapshot (base_snapshot)
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+open sandbox_controller_core.model (World)
+
+variable [Representations] [ops : Operations]
+variable {tx : rusqlite.transaction.Transaction} {conn : rusqlite.Connection}
+variable {ns : Str} {world : World} {intent : AcceptedLifecycleIntent}
+variable {ctx : AuthenticatedCenterContext} {db : Inbox}
+
+/-- An empty second load ends the base read for every subsequent authentication and lookup. -/
+theorem empty_store (deref : ops.deref tx = .ok conn)
+    (loaded : ops.loadInbox conn = .ok (.Ok none)) :
+    ∀ authenticate findIntent,
+      letI : Operations := { ops with authenticate, findIntent }
+      base_snapshot tx ns world intent ctx = .ok (.Err .UnsupportedStore) := by
+  intro authenticate findIntent
+  simp [base_snapshot, rusqlite.transaction.Transaction.Insts.CoreOpsDerefDerefConnection.deref,
+    controller.lifecycle_inbox.codec.load, deref, loaded, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+/-- Return the original authentication error, independently of the entire full-intent lookup. -/
+theorem authentication_error (deref : ops.deref tx = .ok conn)
+    (loaded : ops.loadInbox conn = .ok (.Ok (some db))) (error : JournalError)
+    (rejected : ops.authenticate db intent ctx = .ok (.Err error)) :
+    ∀ findIntent,
+      letI : Operations := { ops with findIntent }
+      base_snapshot tx ns world intent ctx = .ok (.Err error) := by
+  intro findIntent
+  simp [base_snapshot, rusqlite.transaction.Transaction.Insts.CoreOpsDerefDerefConnection.deref,
+    controller.lifecycle_inbox.codec.load, controller.lifecycle_inbox.authenticated,
+    deref, loaded, rejected, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+/-- A failed full lookup preserves its error payload. All operation shapes take this exit. -/
+theorem lookup_error (deref : ops.deref tx = .ok conn)
+    (loaded : ops.loadInbox conn = .ok (.Ok (some db)))
+    (accepted : ops.authenticate db intent ctx = .ok (.Ok ())) (error : JournalError)
+    (failed : ops.findIntent db intent = .ok (.Err error)) :
+    base_snapshot tx ns world intent ctx = .ok (.Err error) := by
+  simp [base_snapshot, deref, loaded, accepted, failed, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+/-- The lookup's successful empty result becomes Conflict, before dispatch on the operation. -/
+theorem missing_intent (deref : ops.deref tx = .ok conn)
+    (loaded : ops.loadInbox conn = .ok (.Ok (some db)))
+    (accepted : ops.authenticate db intent ctx = .ok (.Ok ()))
+    (missing : ops.findIntent db intent = .ok (.Ok none)) :
+    base_snapshot tx ns world intent ctx = .ok (.Err .Conflict) := by
+  simp [base_snapshot, deref, loaded, accepted, missing, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+end ReadyReadGates
+
+#audit_controller_proof ReadyReadGates.empty_store
+#audit_controller_proof ReadyReadGates.authentication_error
+#audit_controller_proof ReadyReadGates.lookup_error
+#audit_controller_proof ReadyReadGates.missing_intent

@@ -1,0 +1,293 @@
+import ReadyOriginBinding
+
+open Aeneas Aeneas.Std Result
+open SandproofStage1RequestRust
+open sandproof_controller_service.controller.lifecycle_inbox
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_controller_service.capture
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
+open SandboxModel.Stage1Protocol.InboxOriginBinding.ParentBridge
+open SandboxModel.Stage1Protocol.UnloadFirstObservation.Parent.BaseInboxView
+open InboxValidation InboxLoad InboxAdmission OriginSelection
+
+variable [parent : SandproofUnloadFirstObservation.Representations]
+variable (record ready : Type) (c : Carriers)
+
+abbrev baseSession (session : Session) := toBaseSession record ready (fromSession c session)
+abbrev baseEntry (entry : Entry) := toBaseEntry record ready (fromEntry c entry)
+
+/-- Bind the derived Rust Clone on the decoded intent at both clone calls in the reader. -/
+@[reducible] def readerOperations (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) : BaseOperations record ready :=
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  { install record ready c eqCtx ops with
+    cloneIntent := fun value => do
+      let intent := toIntent c (BaseSnapshotLink.fromBaseIntent record ready value)
+      let cloned ← AcceptedLifecycleIntent.Insts.CoreCloneClone.clone intent
+      ok (baseIntent record ready c cloned) }
+
+theorem reader_clone (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) (intent : AcceptedLifecycleIntent) :
+    (readerOperations record ready c eqCtx ops).cloneIntent (baseIntent record ready c intent) =
+      .ok (baseIntent record ready c intent) := by
+  change (do
+    let cloned ← AcceptedLifecycleIntent.Insts.CoreCloneClone.clone
+      (toIntent c (BaseSnapshotLink.fromBaseIntent record ready (baseIntent record ready c intent)))
+    ok (baseIntent record ready c cloned)) = _
+  simp [baseIntent, BaseSnapshotLink.intentRoundtrip]
+
+omit parent in
+private theorem ordered_tail [SandproofUnloadBaseSnapshot.Representations]
+    (version : U64) (prior : List SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.model.Entry)
+    (last : SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.model.Entry)
+    (ends : last.intent.accepted_version = version)
+    (lower : ∀ x ∈ prior, x.intent.accepted_version < version) :
+    SandproofUnloadBaseSnapshot.firstMatching version (prior ++ [last]) = some last := by
+  induction prior with
+  | nil => simp [SandproofUnloadBaseSnapshot.firstMatching, ends]
+  | cons head rest ih =>
+    have different := ne_of_lt (lower head (by simp))
+    simp only [List.cons_append, SandproofUnloadBaseSnapshot.firstMatching, if_neg different]
+    exact ih (fun x mem => lower x (by simp [mem]))
+
+/-- The actual snapshot's forward version scan returns the exact current entry from
+the validated history, including all fields carried by both generated views. -/
+theorem first_at_current (session : Session) (entry : Entry) (prior : List Entry)
+    (history : session.entries.val = prior ++ [entry])
+    (current : entry.intent.accepted_version = session.current_version)
+    (lower : ∀ x ∈ prior, x.intent.accepted_version < entry.intent.accepted_version) :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    let s := baseSession record ready c session
+    SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.first_entry_at_version
+      (alloc.vec.Vec.deref s.entries) s.current_version = .ok (some (baseEntry record ready c entry)) := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  dsimp only
+  rw [SandproofUnloadBaseSnapshot.firstEntryOrdered]
+  apply congrArg Result.ok
+  have versions : (baseSession record ready c session).current_version = session.current_version := rfl
+  have entries : (alloc.vec.Vec.deref (baseSession record ready c session).entries).val =
+      (session.entries.val.map (fromEntry c)).map (toBaseEntry record ready) := by
+    let mid := (fromSession c session).entries
+    have outer : (baseSession record ready c session).entries =
+        alloc.vec.Vec.from (mid.val.map (toBaseEntry record ready)) (by simp) := rfl
+    rw [outer]
+    simp [mid, fromSession, mapVec, alloc.vec.Vec.deref]
+  rw [versions, entries]
+  rw [List.map_map, history, List.map_append]
+  apply ordered_tail
+  · exact current
+  · intro x member
+    obtain ⟨y, included, rfl⟩ := List.mem_map.mp member
+    exact lt_of_lt_of_eq (lower y included) current
+
+/-- Inputs consumed by the original reader before it examines the local mapping.
+The entry index from full lookup belongs to the requested source. The version scan
+on that same session returns the independently identified current entry. -/
+def ReadsCurrent (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (db : Inbox) (ctx : AuthenticatedCenterContext) (source : Entry) (s j : Usize)
+    (session : Session) (current : Entry) : Prop :=
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  letI : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+  ∀ tx conn (ns : Str) (world : SandproofUnloadBaseSnapshot.sandbox_controller_core.model.World),
+    ops.deref tx = .ok conn →
+    ops.loadInbox conn = .ok (.Ok (some (baseInbox record ready c db))) →
+    ∃ reads : RevisionReadErrors.BeforeLocalRead tx ns world
+        (baseIntent record ready c source.intent) (cast eqCtx.symm ctx),
+      reads.connection = conn ∧ reads.inbox = baseInbox record ready c db ∧
+      reads.s = s ∧ reads.e = j ∧ reads.session = baseSession record ready c session ∧
+      reads.entry = baseEntry record ready c current
+
+theorem reads_current (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) (db : Inbox) (ctx : AuthenticatedCenterContext)
+    (source : Entry) (s j : Usize) (session : Session) (current : Entry) (prior : List Entry)
+    (eligible : origin source = true) (auth : authenticated db source.intent ctx = .ok (.Ok ()))
+    (found : db.find source.intent = .ok (.Ok (some (s, j))))
+    (atSession : db.sessions.val[s.val]? = some session)
+    (history : session.entries.val = prior ++ [current])
+    (latest : current.intent.accepted_version = session.current_version)
+    (lower : ∀ x ∈ prior, x.intent.accepted_version < current.intent.accepted_version) :
+    ReadsCurrent record ready c eqCtx ops db ctx source s j session current := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  letI actual : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+  intro tx conn ns world deref loaded
+  obtain ⟨authenticatedCall, lookupCall⟩ := same_calls record ready c eqCtx ops db source.intent ctx
+  have firstSession : (fromInbox c db).sessions.val[s.val]? = some (fromSession c session) := by
+    simp [fromInbox, mapVec, atSession]
+  have converted := inbox_index record ready _ _ _ firstSession
+  let query := baseIntent record ready c source.intent
+  have eligibleQuery :
+      (∃ binding generation, query.request.operation = .Create binding generation) ∨
+      (∃ previous capture target digest, query.request.operation = .Resume previous capture target digest) := by
+    cases op : source.intent.request.operation <;>
+      simp_all [origin, query, baseIntent, BaseSnapshotLink.toBaseIntent,
+        BaseSnapshotLink.toBaseOperation, fromIntent, fromRequest, fromOperation]
+  refine ⟨{ connection := conn, inbox := baseInbox record ready c db,
+            session := baseSession record ready c session, entry := baseEntry record ready c current,
+            s, e := j, createOrResume := eligibleQuery, derefOk := deref, loaded,
+            authOk := ?_, found := ?_, indexed := ?_, entryFound := ?_, cloneOk := ?_ },
+           rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · change (install record ready c eqCtx ops).authenticate _ _ _ = _
+    exact authenticatedCall.trans (by simp [mapReply, auth])
+  · change (install record ready c eqCtx ops).findIntent _ _ = _
+    exact lookupCall.trans (by simp [mapReply, found])
+  · obtain ⟨bound, value⟩ := List.getElem?_eq_some_iff.mp converted
+    obtain ⟨result, indexed, same⟩ := WP.spec_imp_exists
+      (alloc.vec.Vec.index_usize_spec (baseInbox record ready c db).sessions s bound)
+    exact indexed.trans (congrArg Result.ok (same.trans value))
+  · exact first_at_current record ready c session current prior history latest lower
+  · exact reader_clone record ready c eqCtx ops current.intent
+
+/-- When the second read loads the same decoded inbox, its request is the exact
+earlier execution origin, while the snapshot version read returns the Unload
+entry. Both reads use the complete stored values. -/
+theorem loaded_source_and_current (ops : @BaseOperations (contextRepresentations parent) record ready)
+    {R T N U B E : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext)
+    (queryContext : authenticated inbox intent ctx = .ok (.Ok ()))
+    (s e : Usize) (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state) (current : state.current = true) :
+    letI : SandproofUnloadFirstObservation.Representations := contextRepresentations parent
+    let shared := contextCarriers parent c
+    ∃ selected j, session.current_execution_origin = .ok (some selected) ∧
+      j.val < e.val ∧ selected.intent.accepted_version < intent.accepted_version ∧
+      entry.intent = intent ∧
+      ReadsCurrent record ready shared (context_leaf parent) ops inbox ctx selected s j session entry := by
+  letI : SandproofUnloadFirstObservation.Representations := contextRepresentations parent
+  let shared := contextCarriers parent c
+  obtain ⟨selected, j, chosen, _, eligible, earlier, older, found, _, auth, _⟩ :=
+    loaded_observation_origin saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent ctx queryContext s e hit session entry hs he snapshot facts present state atState current
+  obtain ⟨_, _, _, _, full, _, work, _⟩ :=
+    loaded_before_admission_origin saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent s e hit session entry hs he snapshot facts present
+  rw [work] at atState
+  have same : InboxState.workState session entry = state := by simpa using atState
+  have latest : entry.intent.accepted_version = session.current_version := by
+    simpa [← same, InboxState.workState] using current
+  rw [load_control_flow_refines] at loaded
+  obtain ⟨_, _, bytes, _, afterBytes, afterDecode, _, _, _, decoded, _, _, _, _, valid⟩ :=
+    load_success_body io _ _ inbox before after loaded
+  obtain ⟨prior, history, lower⟩ := current_entry_is_last saved terminal renewal unload graphic graphicLaw
+    inbox (represented afterBytes (alloc.vec.Vec.deref bytes) inbox afterDecode decoded) valid
+    session (List.mem_of_getElem? hs) entry (List.mem_of_getElem? he) latest
+  exact ⟨selected, j, chosen, earlier, older, full, reads_current record ready shared (context_leaf parent)
+    ops inbox ctx selected s j session entry prior eligible auth found hs history latest lower⟩
+
+/-- With no local mapping, a successful read of readiness and the allocator
+produces a view carrying the two complete intents and no native revision. -/
+theorem absent_local_returns_pair (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) (db : Inbox) (ctx : AuthenticatedCenterContext)
+    (source : Entry) (s j : Usize) (session : Session) (current : Entry)
+    (reads : ReadsCurrent record ready c eqCtx ops db ctx source s j session current)
+    (absent : session.«local» = none) :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    letI : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+    let request := baseIntent record ready c source.intent
+    let selected := baseEntry record ready c current
+    ∀ tx conn ns world readiness counter, ops.deref tx = .ok conn →
+      ops.loadInbox conn = .ok (.Ok (some (baseInbox record ready c db))) →
+      ops.readiness request selected.intent selected (baseSession record ready c session) none = .ok readiness →
+      ops.inputHighWater conn = .ok (.Ok counter) →
+      ∃ candidate, SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+          tx ns world request (cast eqCtx.symm ctx) = .ok (.Ok candidate) ∧
+        candidate.view.request = request ∧ candidate.view.current_request = baseIntent record ready c current.intent ∧
+        candidate.view.native_input_high_water = counter ∧ candidate.view.readiness = readiness ∧
+        candidate.view.native = none ∧ candidate.native_revision = none := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  letI actual : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+  dsimp only
+  intro tx conn ns world readiness counter deref loaded readyOk high
+  obtain ⟨r, sameConn, _, _, _, sameSession, sameEntry⟩ := reads tx conn ns world deref loaded
+  have loc : r.session.«local» = none := by
+    rw [sameSession]
+    simp [baseSession, toBaseSession, fromSession, absent]
+  have stage := RevisionReadSuccess.absent_local_skips_revision r readiness loc
+    (by rw [sameEntry, sameSession]; exact readyOk)
+  rw [stage, RevisionReadSuccess.finishCandidate, sameConn, sameEntry]
+  have cloned := reader_clone record ready c eqCtx ops source.intent
+  change actual.cloneIntent _ = _ at cloned
+  change actual.inputHighWater _ = _ at high
+  rw [cloned]
+  simp [high]
+  rfl
+
+/-- The same Create remains a full hit at (0, 0) in both second reads. The
+sessions even have equal current versions, but the actual version scan returns
+an Unload for one and a Renew for the other. -/
+theorem equal_version_witnesses (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) :
+    let first := InboxAppend.Values.afterUnload
+    let second := InboxAppend.Values.waitingSdk
+    let create := InboxAppend.Values.createEntry
+    let unload := InboxRecord.pendingEntry InboxAppend.Values.unload
+    let renew := InboxRecord.pendingEntry InboxAppend.Values.firstRenew
+    first.current_version = second.current_version ∧
+      baseIntent record ready c unload.intent ≠ baseIntent record ready c renew.intent ∧
+      ReadsCurrent record ready c eqCtx ops (InboxAppend.Values.withSession first) EnvelopeValues.context
+        create 0#usize 0#usize first unload ∧
+      ReadsCurrent record ready c eqCtx ops (InboxAppend.Values.withSession second) EnvelopeValues.context
+        create 0#usize 0#usize second renew := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  dsimp only
+  have eligible : origin InboxAppend.Values.createEntry = true := rfl
+  obtain ⟨_, auth, found, _⟩ := observation_origin_witnesses
+  have otherAuth : authenticated (InboxAppend.Values.withSession InboxAppend.Values.waitingSdk)
+      InboxAppend.Values.createEntry.intent EnvelopeValues.context = .ok (.Ok ()) := by
+    exact (InboxAdmission.accepts_iff _ _ _).mpr ⟨⟨rfl, rfl⟩, ((InboxAdmission.accepts_iff _ _ _).mp auth).2⟩
+  let other := InboxAppend.Values.withSession InboxAppend.Values.waitingSdk
+  have spec : InboxLookup.inboxSpec InboxAppend.Values.createEntry.intent other.sessions.val 0 = .found 0 0 := by
+    simp [other, InboxAppend.Values.withSession, InboxAppend.Values.waitingSdk,
+      InboxLookup.Witness.singleton, InboxLookup.inboxSpec, InboxLookup.entrySpec]
+  have actual := InboxLookup.find_outcome other InboxAppend.Values.createEntry.intent
+  rw [spec] at actual
+  obtain ⟨s, j, hs, hj, actual⟩ := actual
+  have s0 : s = 0#usize := by scalar_tac
+  have j0 : j = 0#usize := by scalar_tac
+  subst s
+  subst j
+  refine ⟨rfl, ?_, ?_, ?_⟩
+  · intro same
+    have op := congrArg (fun i => i.request.operation) same
+    contradiction
+  · apply reads_current record ready c eqCtx ops (InboxAppend.Values.withSession InboxAppend.Values.afterUnload)
+      _ _ _ _ _ _ [InboxAppend.Values.createEntry] eligible auth found
+    · simp [InboxAppend.Values.withSession, InboxLookup.Witness.singleton]
+    · simp [InboxAppend.Values.afterUnload]
+    · rfl
+    · intro x mem
+      simp at mem
+      subst x
+      decide
+  · apply reads_current record ready c eqCtx ops _ _ _ _ _ _ _ [InboxAppend.Values.createEntry]
+      eligible otherAuth actual
+    · simp [InboxAppend.Values.withSession, InboxLookup.Witness.singleton]
+    · simp [InboxAppend.Values.waitingSdk]
+    · rfl
+    · intro x mem
+      simp at mem
+      subst x
+      decide
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.reader_clone
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.first_at_current
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.reads_current
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.loaded_source_and_current
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.absent_local_returns_pair
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.equal_version_witnesses

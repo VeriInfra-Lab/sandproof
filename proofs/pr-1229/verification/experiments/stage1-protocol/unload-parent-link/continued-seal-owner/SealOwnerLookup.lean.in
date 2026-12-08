@@ -1,0 +1,62 @@
+import SealOwnerView
+import SandboxModel.ProofAuditCommand
+import SandboxModel.Foundations.LoopCallbacks.Refinement
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.SourceSealLookup
+open Foundations
+
+variable (sandbox : ids.SandboxId) (epoch generation : U64) (vm : ids.VmId)
+  (fs : ids.FsId) (snapshot : ids.SnapshotId) (manifest : model.SnapshotManifestRef)
+
+abbrev key : model.LogicalEffectId :=
+  ⟨.SealSnapshot sandbox epoch generation vm fs snapshot manifest⟩
+
+local notation "target" => key sandbox epoch generation vm fs snapshot manifest
+
+private theorem manifest_ext (a b : model.SnapshotManifestRef) : a.digest = b.digest ↔ a = b := by
+  cases a
+  cases b
+  simp
+
+theorem compares (stored : model.LogicalEffectId) :
+    model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq stored target =
+      .ok (by classical exact decide (stored = target)) := by
+  classical
+  rcases stored with ⟨cmd⟩
+  cases cmd <;> simp [key, model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId.eq,
+    model.Command.Insts.CoreCmpPartialEqCommand.eq, model.Command.read_discriminant,
+    ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, core.cmp.impls.PartialEqU64.eq, lift,
+    ids.VmId.Insts.CoreCmpPartialEqVmId.eq, ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
+    ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
+    model.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+    ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq]
+  split_ifs <;> simp_all
+  exact manifest_ext _ _
+
+theorem contents (world : model.World) :
+    model.World.logical_effect world target =
+      .ok (by classical exact tableLookup target world.logical_effects.entries.val) := by
+  classical
+  let lawful : core.cmp.PartialEq model.LogicalEffectId model.LogicalEffectId :=
+    { eq := fun a b => .ok (decide (a = b)) }
+  let view : SandproofLoopCallbacksRust.sandbox_controller_core.store.Store
+      model.LogicalEffectId model.LogicalEffectRecord := ⟨world.logical_effects.entries⟩
+  have bodies (index : Usize) :
+      store.Store.get_copy_loop.body model.LogicalEffectId.Insts.CoreCmpPartialEqLogicalEffectId
+        world.logical_effects target index =
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get_loop.body lawful view target index := by
+    unfold store.Store.get_copy_loop.body SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get_loop.body
+    simp only [view, core.cmp.impls.PartialEqShared.eq, compares, lawful]
+  have same : model.World.logical_effect world target =
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get lawful view target := by
+    unfold model.World.logical_effect store.Store.get_copy store.Store.get_copy_loop
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get
+      SandproofLoopCallbacksRust.sandbox_controller_core.store.Store.get_loop
+    simp only [bodies]
+  exact same.trans (LoopCallbacks.original_get_refines lawful (by intro _ _; rfl) view target)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.SourceSealLookup
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SourceSealLookup.compares
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.SourceSealLookup.contents

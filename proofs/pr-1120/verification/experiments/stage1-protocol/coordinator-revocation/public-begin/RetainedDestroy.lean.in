@@ -1,0 +1,190 @@
+import SandproofActualRecord.ValidatedUnloadMapping
+
+open Aeneas Aeneas.Std SandboxModel.Stage1Protocol
+
+namespace SandboxModel.Stage1Protocol.RetainedDestroy
+open SandproofStage1RequestRust sandproof_controller_service
+open controller.lifecycle_inbox.model controller.lifecycle_inbox.native_retirement
+open controller.lifecycle_inbox.renewal_confirmation controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority InboxValidation
+noncomputable section
+open scoped Classical
+set_option autoImplicit false
+
+private abbrev destroyCount (s : EntrySummary) := s.counts 2
+def destroyEntries (rows : List Entry) :=
+  rows.filter (fun entry => decide (entry.intent.request.operation = .Destroy))
+
+private theorem destroy_kind (encode : UnloadResolution.Encoding) (inbox : Inbox) (row : Session)
+    (entry : Entry) (context : AuthenticatedCenterContext) (kind : Usize)
+    (checked : InboxEntry.entryView encode inbox row entry context = .ok (.Ok kind))
+    (destroy : entry.intent.request.operation = .Destroy) : kind.val = 2 := by
+  unfold InboxEntry.entryView at checked
+  obtain ⟨validation, _, rest⟩ := InboxLoad.bind_success_value _ _ _ checked
+  cases validation with
+  | Err err => simp at rest
+  | Ok accepted =>
+    dsimp only at rest
+    split at rest
+    · simp [InboxEntry.corrupt] at rest
+    obtain ⟨count, _, done_⟩ := InboxLoad.bind_success_value _ _ _ rest
+    split at done_
+    · simp [InboxEntry.corrupt] at done_
+    · simp [InboxEntry.operationResult, destroy] at done_
+      subst kind
+      rfl
+
+private theorem counted (start next : EntrySummary) (version : U64) (kind : Usize)
+    (bound : destroyCount start ≤ 1)
+    (step : incrementKind start version kind = .ok (.Ok next)) :
+    destroyCount next = destroyCount start + (if kind.val = 2 then 1 else 0) ∧ destroyCount next ≤ 1 := by
+  unfold incrementKind at step
+  split at step <;> try simp at step
+  split at step <;> try simp at step
+  split at step
+  · simp at step
+  · rename_i allowed
+    simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at step
+    subst next
+    by_cases two : kind.val = 2
+    · simp [destroyCount, two] at allowed ⊢
+      exact allowed
+    · simp [destroyCount, two, Ne.symm two, bound]
+
+/-- The bound applies to every suffix of the successful real entry scan. -/
+private theorem scan (encode : UnloadResolution.Encoding) (inbox : Inbox) (row : Session)
+    (context : AuthenticatedCenterContext) (entries : List Entry) (start final : EntrySummary)
+    (bound : destroyCount start ≤ 1)
+    (read : entryScan encode inbox row context entries start = .ok (.Ok final)) :
+    destroyCount start + (destroyEntries entries).length ≤ destroyCount final ∧ destroyCount final ≤ 1 := by
+  induction entries generalizing start with
+  | nil =>
+    simp [entryScan] at read
+    simp [destroyEntries, ← read, bound]
+  | cons entry tail ih =>
+    rw [entryScan] at read
+    split at read
+    · simp at read
+    split at read
+    · simp at read
+    obtain ⟨result, accepted, rest⟩ := InboxLoad.bind_success_value _ _ _ read
+    cases result with
+    | Err err => simp at rest
+    | Ok kind =>
+      obtain ⟨result, update, next⟩ := InboxLoad.bind_success_value _ _ _ rest
+      cases result with
+      | Err err => simp at next
+      | Ok state =>
+        obtain ⟨changed, bounded⟩ := counted start state _ kind bound update
+        obtain ⟨tailBound, finalBound⟩ := ih state bounded next
+        refine ⟨?_, finalBound⟩
+        rw [changed] at tailBound
+        by_cases destroy : entry.intent.request.operation = .Destroy
+        · have two := destroy_kind encode inbox row entry context kind accepted destroy
+          simp [destroyEntries, destroy, two] at *
+          omega
+        · simpa [destroyEntries, destroy] using
+            (show destroyCount start + (destroyEntries tail).length ≤ destroyCount final by omega)
+
+theorem unique_terminal_destroy {R T N U B : Type} (saved : RetirementEncoding R)
+    (terminal : TerminalEncoding T) (renewal : RenewalEncoding N) (unload : UnloadEncoding U)
+    (graphic : capture.GraphicBytes B) (inbox : Inbox)
+    (passed : inbox.validate_using saved terminal renewal unload graphic = .ok (.Ok ()))
+    (row : Session) (member : row ∈ inbox.sessions.val) (entry : Entry)
+    (retained : entry ∈ row.entries.val) (op : entry.intent.request.operation = .Destroy) :
+    destroyEntries row.entries.val = [entry] ∧ row.terminal = true ∧
+      entry.intent.accepted_version = row.current_version := by
+  obtain ⟨context, rows⟩ := ValidatedUnload.validated_session_summaries saved terminal renewal unload graphic inbox passed
+  obtain ⟨summary, read, fields⟩ := rows row member
+  obtain ⟨size, cap⟩ := scan unload.encode inbox row context _ _ _ (by decide) read
+  change 0 + (destroyEntries row.entries.val).length ≤ destroyCount summary at size
+  have hit : entry ∈ destroyEntries row.entries.val := List.mem_filter.mpr ⟨retained, by simpa only [decide_eq_true_eq] using op⟩
+  have positive := List.length_pos_of_mem hit
+  have one : (destroyEntries row.entries.val).length = 1 := by omega
+  obtain ⟨sole, singleton⟩ := List.length_eq_one_iff.mp one
+  rw [singleton, List.mem_singleton] at hit
+  subst sole
+  have countedOne : destroyCount summary = 1 := by omega
+  have isTerminal : row.terminal = true := by simpa [countedOne] using fields.2.1
+  obtain inactive | ⟨last, mem, kind, version⟩ := fields.2.2.2.2.1
+  · simp [isTerminal] at inactive
+  · have lastHit : last ∈ destroyEntries row.entries.val := List.mem_filter.mpr ⟨mem, by simpa only [decide_eq_true_eq] using kind⟩
+    rw [singleton, List.mem_singleton] at lastHit
+    exact ⟨singleton, isTerminal, lastHit ▸ version.trans fields.1.symm⟩
+
+end
+end SandboxModel.Stage1Protocol.RetainedDestroy
+
+#audit_controller_proof SandboxModel.Stage1Protocol.RetainedDestroy.unique_terminal_destroy
+
+namespace SandproofActualRecordRust.RetainedDestroy
+open controller.lifecycle_inbox recording PublicBegin PublicReplay PublicSandboxTarget SourceFlowLink UnloadCommitOrigin
+open SandproofStage1RequestRust.sandproof_controller_service.controller.lifecycle_inbox.model (Session Entry)
+noncomputable section
+set_option autoImplicit false
+
+variable [FileHandle] [PublicCalls] [SandproofStandardRecordCodec.DecodeCalls]
+
+/-- A retained hit returns the post-load holder and the original hook state for
+any crash injector. Neither commit boundary is reached by this replay. -/
+theorem replay_without_commit {C : Type} (crash : CrashInjector C) (crashes : C)
+    (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+    (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (owner : StandardRecord Unit) (inbox : model.Inbox)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (s e : Nat) (found : InboxLookup.inboxSpec intent inbox.sessions.val 0 = .found s e) :
+    ∃ (row : Session) (entry : Entry), inbox.sessions.val[s]? = some row ∧ row.entries.val[e]? = some entry ∧
+      entry.intent = intent ∧
+      record_using retirement terminal renewal unload graphic reads (holder begun ns) intent context =
+        .ok (.Ok (.Replay (InboxState.workState row entry)), owner) ∧
+      proof_public_journal crash journal intent context crashes =
+        .ok (.Ok (InboxState.workState row entry), {journal with journal := ⟨after.base⟩}, crashes) := by
+  have indices := InboxLookup.find_outcome inbox intent
+  rw [found] at indices
+  obtain ⟨si, ei, hs, he, hit⟩ := indices
+  obtain ⟨row, entry, siRow, eiEntry, full, read, _⟩ := CoordinatorRevocation.replay_decision inbox intent si ei hit
+  have record := (PublicLoaded.replay_return intent context begun ns owner inbox loaded si ei _
+    ((InboxAdmission.accepts_iff inbox intent context).mpr ⟨config, valid⟩) hit read).1
+  refine ⟨row, entry, by simpa [hs] using siRow, by simpa [he] using eiEntry, full, record, ?_⟩
+  apply started_reply crash journal intent context crashes begun after ns started borrowed
+  rw [CallerBranches.extraction_root_uses_real_constructor_and_dictionary]
+  exact CallerBranches.actual_replay_return retirement terminal renewal unload graphic
+    (CallerBranches.actualEffects codec) crash (holder begun ns) owner intent context crashes _ record
+
+/-- Exact authenticated replay on a present load returns the terminal current entry.
+The selected action uses precisely this session's optional mapping. -/
+theorem dispatch (journal : controller.ControllerJournal) (intent : Intent) (context : Context)
+    (destroy : intent.request.operation = .Destroy) (begun : Begun) (after : UnloadWorldBegin.Conn) (ns : Str)
+    (started : UnloadWorldBegin.begin (initial journal) journal.committed_world = .ok (.Ok begun, after))
+    (borrowed : alloc.string.String.Insts.CoreOpsDerefDerefStr.deref journal.«namespace» = .ok ns)
+    (owner : StandardRecord Unit) (inbox : model.Inbox)
+    (loaded : PublicLoaded.originalLoad begun ns = .ok (.Ok (some inbox), owner))
+    (config : InboxAdmission.ContextMatches inbox context) (valid : Validation.ValidEnvelope intent context)
+    (s e : Nat) (found : InboxLookup.inboxSpec intent inbox.sessions.val 0 = .found s e) :
+    ∃ (row : Session) (entry : Entry), inbox.sessions.val[s]? = some row ∧
+      row.entries.val[e]? = some entry ∧ entry.intent = intent ∧ row.terminal = true ∧
+      intent.accepted_version = row.current_version ∧
+      journalDecision journal intent context = .ok
+        ((.Ok (InboxState.workState row entry), {journal with journal := ⟨after.base⟩}, ()),
+          match row.local with | some binding => .Sandbox binding.sandbox | none => .None) := by
+  obtain ⟨row, entry, hs, he, full, action⟩ := PublicLoaded.retained journal intent context begun after ns
+    started borrowed owner inbox loaded config valid s e found
+  unfold PublicLoaded.originalLoad JournalLoadExit.originalLoad at loaded
+  rw [InboxLoad.load_control_flow_refines] at loaded
+  obtain ⟨_, _, body⟩ := InboxLoad.load_success_body _ _ _ _ _ _ loaded
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, passed⟩ := body
+  obtain ⟨_, terminal, version⟩ := SandboxModel.Stage1Protocol.RetainedDestroy.unique_terminal_destroy
+    _ _ _ _ _ inbox passed row (List.mem_of_getElem? hs) entry (List.mem_of_getElem? he) (full ▸ destroy)
+  rw [full] at version
+  refine ⟨row, entry, hs, he, full, terminal, version, ?_⟩
+  cases mapping : row.local <;> simpa [mapping, CoordinatorRevocation.selected,
+    CoordinatorRevocation.endsAccess, destroy, version] using action
+
+end
+end SandproofActualRecordRust.RetainedDestroy
+
+#audit_controller_proof SandproofActualRecordRust.RetainedDestroy.replay_without_commit
+#audit_controller_proof SandproofActualRecordRust.RetainedDestroy.dispatch

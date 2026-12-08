@@ -1,0 +1,130 @@
+import SandboxModel.Lifecycle.Protocol.CurrentUnloadOrigin
+import SandboxModel.Lifecycle.Protocol.StoredOriginLookup
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service sandproof_controller_service.capture
+open sandproof_controller_service.controller.lifecycle_inbox
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+open InboxValidation InboxLoad InboxAdmission OriginSelection
+
+private theorem context_eq_decoded (inbox : Inbox) (ctx : AuthenticatedCenterContext)
+    (matching : ContextMatches inbox ctx) : ctx = decodedContext inbox.config := by
+  obtain ⟨center, node⟩ := matching
+  cases ctx
+  simp_all [decodedContext]
+
+private theorem validated_gate (inbox : Inbox) (intent : AcceptedLifecycleIntent)
+    (ctx : AuthenticatedCenterContext) (valid : Validation.ValidEnvelope intent ctx) :
+    authenticated inbox intent ctx = .ok (expectedContext inbox ctx) := by
+  classical
+  rw [authenticated_refines]
+  simp [expectedAuthentication, expectedContext, collapse,
+    (Validation.expectedAccepted_success_iff _ _).mpr valid]
+
+/-- A current, closed-before-admission Unload supplies an earlier full execution intent that
+can itself be found in the very same loaded session. On any later decoded inbox, the
+authentication check for that intent depends exactly on its configured center and node. -/
+theorem loaded_observation_origin {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext)
+    (queryContext : authenticated inbox intent ctx = .ok (.Ok ()))
+    (s e : Usize) (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state) (current : state.current = true) :
+    ∃ (selected : Entry) (j : Usize), session.current_execution_origin = .ok (some selected) ∧
+      AcceptedLifecycleIntent.Insts.CoreCloneClone.clone selected.intent = .ok selected.intent ∧
+      origin selected = true ∧ j.val < e.val ∧ selected.intent.accepted_version < intent.accepted_version ∧
+      inbox.find selected.intent = .ok (.Ok (some (s, j))) ∧
+      Validation.ValidEnvelope selected.intent ctx ∧
+      authenticated inbox selected.intent ctx = .ok (.Ok ()) ∧
+      ∀ observed, authenticated observed selected.intent ctx = .ok (expectedContext observed ctx) := by
+  obtain ⟨prior, selected, history, chosen, last, older, cloned⟩ :=
+    loaded_current_origin_precedes saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent s e hit session entry hs he snapshot facts present state atState current
+  rw [load_control_flow_refines] at loaded
+  obtain ⟨_, _, bytes, _, afterBytes, afterDecode, _, _, _, decoded, _, _, _, _, valid⟩ :=
+    load_success_body io _ _ inbox before after loaded
+  have stored := stored_envelope_and_key saved terminal renewal unload graphic graphicLaw inbox
+    (represented afterBytes (alloc.vec.Vec.deref bytes) inbox afterDecode decoded) valid
+    session (List.mem_of_getElem? hs)
+  obtain ⟨eligible, front, tail, splitAt, _⟩ := last
+  have entries : session.entries.val = front ++ selected :: (tail ++ [entry]) := by
+    simp [history, splitAt, List.append_assoc]
+  have member : selected ∈ session.entries.val := by simp [entries]
+  obtain ⟨envelope, once⟩ := stored selected member
+  obtain ⟨j, position, selectedHit⟩ := find_unique_entry inbox s session hs front _ selected entries once
+  obtain ⟨found, row, fs, fr, full⟩ := full_lookup_reads inbox intent s e hit
+  have sameSession := Option.some.inj (fs.symm.trans hs)
+  subst found
+  have sameRow := Option.some.inj (fr.symm.trans he)
+  subst row
+  obtain ⟨q, endPos, unloadHit⟩ := find_unique_entry inbox s session hs prior [] entry history
+    (stored entry (List.mem_of_getElem? he)).2
+  rw [full, hit] at unloadHit
+  have sameQ : e = q := by simpa using unloadHit
+  have previous : j.val < e.val := by simp [sameQ, endPos, position, splitAt]
+  have matching := ((InboxAdmission.accepts_iff _ _ _).mp queryContext).1
+  rw [← context_eq_decoded inbox ctx matching] at envelope
+  exact ⟨selected, j, chosen, cloned, eligible, previous, older, selectedHit, envelope,
+    (InboxAdmission.accepts_iff _ _ _).mpr ⟨matching, envelope⟩,
+    fun observed => validated_gate observed selected.intent ctx envelope⟩
+
+private def original := InboxAppend.Values.withSession InboxAppend.Values.afterUnload
+private def absent := { original with sessions := InboxLookup.Witness.empty Session }
+private def foreignNode := { original with
+  config := { original.config with node := InboxAdmission.foreignContext.expected_node } }
+
+/-- The same selected Create passes the original gate and lookup. Clearing the sessions
+preserves the gate but removes the row. Changing just the configured node generation
+preserves lookup but makes the gate return Conflict. -/
+theorem observation_origin_witnesses :
+    let src := InboxAppend.Values.createEntry.intent
+    let ctx := EnvelopeValues.context
+    InboxAppend.Values.afterUnload.current_execution_origin = .ok (some InboxAppend.Values.createEntry) ∧
+    authenticated original src ctx = .ok (.Ok ()) ∧
+    original.find src = .ok (.Ok (some (0#usize, 0#usize))) ∧
+    authenticated absent src ctx = .ok (.Ok ()) ∧ absent.find src = .ok (.Ok none) ∧
+    authenticated foreignNode src ctx = .ok (.Err .Conflict) ∧
+    foreignNode.find src = .ok (.Ok (some (0#usize, 0#usize))) := by
+  dsimp only
+  have envelope : Validation.ValidEnvelope InboxAppend.Values.createEntry.intent EnvelopeValues.context :=
+    InboxRecord.Values.both_inputs_valid.1
+  have actual (inbox : Inbox) (same : inbox.sessions = original.sessions) :
+      inbox.find InboxAppend.Values.createEntry.intent = .ok (.Ok (some (0#usize, 0#usize))) := by
+    have spec : InboxLookup.inboxSpec InboxAppend.Values.createEntry.intent inbox.sessions.val 0 = .found 0 0 := by
+      rw [same]
+      simp [original, InboxAppend.Values.withSession, InboxAppend.Values.afterUnload,
+        InboxLookup.Witness.singleton, InboxLookup.inboxSpec, InboxLookup.entrySpec]
+    have hit := InboxLookup.find_outcome inbox InboxAppend.Values.createEntry.intent
+    rw [spec] at hit
+    obtain ⟨s, e, hs, he, hit⟩ := hit
+    have s0 : s = 0#usize := by scalar_tac
+    have e0 : e = 0#usize := by scalar_tac
+    simpa [s0, e0] using hit
+  exact ⟨concrete_create_witness.1, (InboxAdmission.accepts_iff _ _ _).mpr ⟨⟨rfl, rfl⟩, envelope⟩,
+    actual original rfl, (InboxAdmission.accepts_iff _ _ _).mpr ⟨⟨rfl, rfl⟩, envelope⟩,
+    (InboxLookup.find_none_iff _ _).mpr (by simp [absent, InboxLookup.Witness.empty]),
+    foreign_config_node_rejected _ _ _ (by
+      intro same
+      exact (by decide : (2#u64 : U64) ≠ 1#u64) (congrArg (·.node_generation) same)),
+    actual foreignNode rfl⟩
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_observation_origin
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.observation_origin_witnesses

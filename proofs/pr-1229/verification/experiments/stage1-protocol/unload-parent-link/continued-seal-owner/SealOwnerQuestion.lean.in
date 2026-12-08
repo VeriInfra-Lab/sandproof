@@ -1,0 +1,40 @@
+import SealOwnerRead
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+
+def ports := GetterParent.calls base ReceiptGuard.Original
+  (GetterConstruction.calls base (LocalCase.calls B)) SourceEndReceiptValues.io
+
+def question (key : Key) (box : RecoveredQuestion.OriginSandbox) : Question := by
+  letI : Base := rowReps B
+  exact GetterConstruction.answer base { id with key } capture.full (selected base).work.requirement ReceiptGuard.Case.expected box
+
+theorem selected_action :
+    ((GetterRow.row base (selected base)).capture.bind (·.action)) = some SourceSavedQuestionValues.sealAction := by
+  rw [selected, Equiv.apply_symm_apply]
+  rfl
+
+/-- Values observed at the two genuine call sites. The selected validator port returns success in this witness. -/
+def Contract (run : Run B) (box : RecoveredQuestion.OriginSandbox) : Prop :=
+  ∃ q record action,
+    ((GetterRow.row base (selected base)).capture.bind (·.action)) = some action ∧
+    run (ports base) (selected base) (world box) = .ok (.Ok (some q)) ∧
+    model.World.logical_effect (world box) (GetterRow.effect.symm action.command).logical = .ok (some record) ∧
+    record.origin = .Operation ⟨q.identity.key.sandbox, q.identity.key.operation⟩ ∧
+    record.current_attempt = action.command.attempt
+
+theorem returned (box : RecoveredQuestion.OriginSandbox) :
+    actual B (ports base) (selected base) (world box) = .ok (.Ok (some (question base pauseKey box))) :=
+  constructs base box (LocalCase.calls B) rfl
+
+theorem owner_matches (box : RecoveredQuestion.OriginSandbox) : Contract base (actual B) box :=
+  ⟨question base pauseKey box, sealRecord, SourceSavedQuestionValues.sealAction, selected_action base, returned base box, seal_read box, rfl, rfl⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.selected_action
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.returned
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.owner_matches

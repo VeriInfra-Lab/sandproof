@@ -1,0 +1,27 @@
+import RecoveredReceiptCase
+import SourceEndAccessorReceiptNegative
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard
+open SourceEndReceiptValues
+abbrev Wrong := SourceEndAccessorReceiptWrongActual.controller.lifecycle_inbox.source_work.full.end.SourceWorkRecord.capture_work_end_receipt
+
+theorem mistagged_comparison : ∃ observed, Wrong io noRequestSaved = .ok (.Ok (some observed)) ∧
+    different Case.saved observed = .ok true := by
+  refine ⟨_, SourceEndAccessorReceiptNegative.actual_no_request_mistagged, ?_⟩
+  rw [compare]
+  simp [RecoveredQuestion.receipt, Case.saved]
+
+theorem wrong_refutes : ¬ Contract Wrong := by
+  intro provides
+  obtain ⟨observed, get, pass⟩ := Case.same_case Wrong provides
+  obtain ⟨other, get', reject⟩ := mistagged_comparison
+  rw [get] at get'
+  cases Option.some.inj (core.result.Result.Ok.inj (Result.ok_injective get'))
+  rw [pass] at reject
+  exact Bool.noConfusion (Result.ok_injective reject)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.mistagged_comparison
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.wrong_refutes

@@ -1,0 +1,39 @@
+import RowValidationSpec
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.RecoveredRowValidation
+
+open SandproofJointRow controller.lifecycle_inbox.source_work
+variable [Representations] [Calls]
+
+theorem wrong_validator (r : Row) (c : Capture) (w : World) :
+    validate (destroyRow r c) w = .ok (.Err .Conflict) := by
+  have present : (destroyRow r c).capture = some c := rfl
+  simp only [validate, full.validate.validate_record, present, binding_refusal, bind_tc_ok,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+theorem rejects_validator_contract (r : Row) (c : Capture) (w : World) : ¬ ValidatorContract validate := by
+  intro accepted
+  have refused := accepted r c w
+  rw [wrong_validator] at refused
+  cases core.result.Result.Err.inj (Result.ok_injective refused)
+
+theorem wrong_parent (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (found : Prefix w (rowKey r c) p h s) :
+    work (destroyRow r c) w = .ok (.Err .Conflict) :=
+  parent_first_error _ c w p h s _ rfl found (wrong_validator r c w)
+
+theorem rejects_parent_contract (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (found : Prefix w (rowKey r c) p h s) : ¬ ParentContract work := by
+  intro accepted
+  have refused := accepted r c w p h s found
+  rw [wrong_parent r c w p h s found] at refused
+  cases core.result.Result.Err.inj (Result.ok_injective refused)
+
+end SandboxModel.Stage1Protocol.RecoveredRowValidation
+
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.wrong_validator
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.rejects_validator_contract
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.wrong_parent
+#audit_controller_proof SandboxModel.Stage1Protocol.RecoveredRowValidation.rejects_parent_contract

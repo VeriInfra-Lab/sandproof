@@ -1,0 +1,23 @@
+import ActionOwnerFields
+
+open Aeneas Aeneas.Std Result SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+
+abbrev RowValue := SourceEndReceiptModel.Record
+abbrev ActionValue := SandproofSourceRetentionProviders.sandproof_protocol.WorkAction sandbox_controller_core.model.EffectId
+
+local notation "sandproof_protocol.WorkAction" => SandproofSourceRetentionProviders.sandproof_protocol.WorkAction
+local notation "controller.lifecycle_inbox.source_work.SourceWorkRecord" => RowValue
+local notation "core.option.Option.as_ref" => SandproofSourceOriginRust.core.option.Option.as_ref
+local notation "core.option.Option.is_some_and" => SandproofSourceOriginRust.core.option.Option.is_some_and
+local notation "core.option.Option.Insts.CoreOpsTry_traitTry.branch" =>
+  SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch
+local notation "core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual" =>
+  SandproofSourceOriginRust.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual
+
+-- ACTUAL MATCHER
+
+abbrev evaluate := controller.lifecycle_inbox.source_work.full.matches_action
+abbrev readKey := controller.lifecycle_inbox.source_work.full.key
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction

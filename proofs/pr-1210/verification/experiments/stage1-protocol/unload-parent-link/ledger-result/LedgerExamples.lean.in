@@ -1,0 +1,100 @@
+import LedgerParentFallback
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+section
+open SandproofUnloadOriginalLedger sandbox_controller_core.model sandbox_controller_core.request
+open controller.internal_inbox.model (InternalLocalBinding)
+open controller.lifecycle_inbox.readiness.snapshot (original_result)
+variable [Representations]
+
+/-- Exercise the generated reader at the lookup boundary. Both providers check
+the exact key or tenant query before returning their configured observation. -/
+@[reducible] private noncomputable def queryCalls (b : InternalLocalBinding) (reply : Q.Reply) : Calls := by
+  classical
+  exact { record := fun _ key =>
+            if key = OriginalLedgerResult.localKey b then .ok none else .div
+          query := fun _ query =>
+            if query = OriginalLedgerResult.localQuery b then .ok reply else .div }
+
+theorem query_witnesses (world : World) (b : InternalLocalBinding) :
+    let run := fun reply =>
+      letI : Calls := queryCalls b reply
+      original_result world b
+    let good : Decision := ⟨.QueryOperation (.Tenant b.owner) b.sandbox b.operation .Succeeded (some (.Running 7#u64)), world⟩
+    run (.Ok good) = .ok (.Ok (some (.Running 7#u64))) ∧
+      run (.Ok good) ≠ .ok (.Ok (some (.Running 8#u64))) ∧
+      run (.Err .ResultExpired) = .ok (.Ok none) ∧
+      run (.Err .SandboxNotFound) = .ok (.Ok none) ∧
+      run (.Err .OperationUnavailable) = .ok (.Ok none) ∧
+      run (.Err .Unauthorized) = .ok (.Err .CorruptStore) ∧
+      run (.Ok ⟨.AcceptKill (.Tenant b.owner) b.sandbox b.operation, world⟩) = .ok (.Err .CorruptStore) := by
+  classical
+  intro run good
+  have h (reply : Q.Reply) : (∀ val, Q.Returns reply val → run reply = .ok (.Ok val)) ∧
+      ((¬ ∃ val, Q.Returns reply val) → run reply = .ok (.Err .CorruptStore)) := by
+    letI : Calls := queryCalls b reply
+    apply Q.query_branches
+    · change (if OriginalLedgerResult.localKey b = _ then _ else _) = _
+      simp
+    · change (if OriginalLedgerResult.localQuery b = _ then _ else _) = _
+      simp
+  have running := (h (.Ok good)).1 (some (.Running 7#u64)) ⟨_, _, _, _, rfl⟩
+  refine ⟨running, ?_, (h _).1 none ⟨rfl, Or.inl rfl⟩,
+    (h _).1 none ⟨rfl, Or.inr (Or.inl rfl)⟩, (h _).1 none ⟨rfl, Or.inr (Or.inr rfl)⟩, ?_, ?_⟩
+  · rw [running]
+    intro equality
+    have different : 7#u64 ≠ 8#u64 := by decide
+    exact different (OperationResult.Running.inj (Option.some.inj (core.result.Result.Ok.inj (Result.ok_injective equality))))
+  · apply (h _).2
+    simp [Q.Returns, absentReject]
+  · apply (h _).2
+    simp [Q.Returns]
+
+end
+
+open SandproofUnloadFirstObservation
+
+/-- Same reached parent inputs in both builds. Its continuation lookup returns
+a distinguishable error when the completed-original gate selects that path. -/
+def PendingInputs (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) :
+    let u := rowViews v
+    let stores := exactStores v ports
+    letI : Representations := shared (RecordCompletion.views u)
+    letI : ParentCalls := RecordCompletion.parent u p stores
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx ns intent now input}, Errors.NativeRead host serde tx ns intent now input → rusqlite.Connection → Prop := by
+  intro u stores
+  letI : Representations := shared (RecordCompletion.views u)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views u)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps native
+  letI : ParentCalls := RecordCompletion.parent u p stores
+  intro E host serde tx ns intent now input r conn
+  exact
+    r.native = RecordCompletion.witnessNative u native ready stores.errorView (RecordCompletion.witnessRecord u .Create .Pending 1#u64) ∧
+    r.localValue = parentBinding (RecordCompletion.views u) NativeReadiness.sampleBinding ∧
+    r.base.view.historical_result = none ∧ ParentCalls.transactionConnection tx = .ok conn ∧
+    ParentCalls.readContinuedRecords host serde conn input.world ns r.localValue r.native = .ok (.Err .Conflict)
+
+/-- The Pending record selects the continuation and its first error under
+the reached parent inputs above. The gate conjunct is directly executable. -/
+def PendingContract (v : Views) (p : Providers (RecordCompletion.views (rowViews v))) {native base ready}
+    (ports : RecordCompletion.Ports (rowViews v) native (ledgerTypes base) ready) : Prop :=
+  let u := rowViews v
+  let stores := exactStores v ports
+  letI : Representations := shared (RecordCompletion.views u)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (RecordCompletion.views u)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps native
+  letI : ParentCalls := RecordCompletion.parent u p stores
+  let value := RecordCompletion.witnessNative u native ready stores.errorView (RecordCompletion.witnessRecord u .Create .Pending 1#u64)
+  ParentCalls.hasCompletedOriginalExecution value (parentBinding (RecordCompletion.views u) NativeReadiness.sampleBinding) = .ok false ∧
+    ∀ {E : Type} {host : host_contract.HostEvidence E} {serde : serde_core.de.DeserializeOwned E}
+      {tx ns intent now input} (r : Errors.NativeRead host serde tx ns intent now input) (conn : rusqlite.Connection),
+      PendingInputs v p ports r conn → Errors.NoQuestion host serde tx ns intent now input .Conflict
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.LedgerCompletion.query_witnesses

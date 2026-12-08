@@ -1,0 +1,14 @@
+{
+  "number": 1231,
+  "headRefName": "codex/test/1230-contract-equivalent",
+  "headRefOid": "5b0a505a188a00bf53e8f62c76188d37da06e487",
+  "baseRefName": "codex/ci/1230-contract-gate",
+  "isDraft": false,
+  "title": "test(proof): 验证导入模块的等价改动能够通过",
+  "merge_base": "8470b4ab66967a950a818a17aa542618a373b752",
+  "lean_files": [
+    "SandboxModel/Boundaries/BoundedWriter/Model.lean"
+  ],
+  "rs_count": 0,
+  "total_files": 5
+}

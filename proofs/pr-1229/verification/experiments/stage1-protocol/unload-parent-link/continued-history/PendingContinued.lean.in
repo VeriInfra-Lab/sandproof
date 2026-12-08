@@ -1,0 +1,60 @@
+import PendingIdentity
+import SandproofUnloadContinuedReady.Funs
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory
+open SourceOrigin
+open SandproofUnloadContinuedReady
+
+@[reducible] def reps (base : Representations) : Representations :=
+  {base with
+    controller_lifecycle_inbox_readiness_NativeCreateSnapshot := Native
+    sandbox_controller_core_model_World := World
+    sandbox_controller_core_model_OperationKey := SandproofSourceOriginRust.sandbox_controller_core.model.OperationKey
+    sandbox_controller_core_ids_OperationId := SandproofSourceOriginRust.sandbox_controller_core.ids.OperationId
+    sandbox_controller_core_ids_SandboxId := SandproofSourceOriginRust.sandbox_controller_core.ids.SandboxId
+    sandbox_controller_core_ids_TenantId := SandproofSourceOriginRust.sandbox_controller_core.ids.TenantId
+    sandbox_controller_core_ids_VmId := SandproofSourceOriginRust.sandbox_controller_core.ids.VmId}
+
+@[reducible] def install (base : Representations) (ops : @Operations (reps base)) : @Operations (reps base) := by
+  letI : Representations := reps base
+  exact {ops with historicalIdentity := fun world b v => do
+     let found ← history world ⟨b.sandbox, b.owner, b.operation⟩ v
+     Result.ok (found.map (fun i => ⟨i.key, i.epoch, i.generation, i.vm⟩))}
+
+theorem no_history_skips_sql (base : Representations) (ops : @Operations (reps base)) :
+    letI : Representations := reps base
+    letI : Operations := install base ops
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : Native),
+      history world ⟨b.sandbox, b.owner, b.operation⟩ v = .ok none →
+      controller.lifecycle_inbox.source_work.full.continuation.ready_records host serde conn world ns b v = .ok (.Ok none) := by
+  letI : Representations := reps base
+  letI : Operations := install base ops
+  intro E host serde conn world ns b v absent
+  have port : controller.lifecycle_inbox.source_work.full.continuation.historical_identity world b v = .ok none := by
+    change (history world ⟨b.sandbox, b.owner, b.operation⟩ v >>= fun found =>
+      Result.ok (found.map fun i => (⟨i.key, i.epoch, i.generation, i.vm⟩ :
+        @sandbox_controller_core.capture.continuation.OriginalContinueIdentity (reps base)))) = .ok none
+    rw [absent]
+    simp only [bind_tc_ok, Option.map_none]
+  simp only [controller.lifecycle_inbox.source_work.full.continuation.ready_records, port, bind_tc_ok]
+
+theorem non_pause_skips_sql (base : Representations) (ops : @Operations (reps base)) :
+    letI : Representations := reps base
+    letI : Operations := install base ops
+    ∀ {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : Native)
+      (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation),
+      v.current_operation = some op → op.kind ≠ .Pause →
+      controller.lifecycle_inbox.source_work.full.continuation.ready_records host serde conn world ns b v = .ok (.Ok none) := by
+  letI : Representations := reps base
+  letI : Operations := install base ops
+  intro E host serde conn world ns b v op found kind
+  exact no_history_skips_sql base ops host serde conn world ns b v (history_non_pause world _ v op found kind)
+
+end SandboxModel.Stage1Protocol.UnloadHistory
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.no_history_skips_sql
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.non_pause_skips_sql

@@ -1,0 +1,23 @@
+import ValidationSites
+import SealOwnerRead
+
+open Aeneas Aeneas.Std Result SandproofSourceRetentionProviders
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+open SourceRetireTypes
+noncomputable section
+
+abbrev Record := SourceEndReceiptModel.Record
+abbrev Captured := SourceEndReservationModel.Capture
+abbrev Action := SourceSealEndModel.Action
+abbrev Command := SandproofSourceRetentionProviders.sandbox_controller_core.model.Command
+abbrev Eligibility := CaptureCallerRust.sandbox_controller_core.capture.RestoreEligibility
+
+class Ports where
+  encoded : SourceEndReservationModel.Ports
+  endCalls : SourceEndValidationModel.Ports
+  eligibility : Hand → Result Eligibility
+  matchesAction : Record → Action → SourceOrigin.World → Result Bool
+  succeeded : SourceOrigin.World → Command → Result Bool
+
+end
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow

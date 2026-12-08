@@ -1,0 +1,97 @@
+import NativeBaseBinding
+import StartupProviders
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+open UnloadFirstObservation.Parent StartupCompletion
+
+/-- The startup record's phase, failure, workspace access and authority use the original generated types. -/
+@[reducible] def views (v : Views) : Views :=
+  { v with startup := { v.startup with
+      ty23 := SandproofUnloadNativeSnapshot.sandbox_controller_core.model.Phase
+      ty24 := SandproofOriginalSourceRowsRust.sandbox_controller_core.model.WorkspaceApiAccess
+      ty26 := SandproofOriginalSourceRowsRust.sandbox_controller_core.model.FailureKind
+      ty28 := SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Authority } }
+
+def phaseToRow : SandproofUnloadNativeSnapshot.sandbox_controller_core.model.Phase →
+    SandproofOriginalSourceRowsRust.sandbox_controller_core.model.Phase
+  | .Starting => .Starting
+  | .Running => .Running
+  | .Pausing => .Pausing
+  | .Paused => .Paused
+  | .Revoking => .Revoking
+  | .Destroyed => .Destroyed
+
+def lifetimeToRow (l : SandproofUnloadNativeSnapshot.controller.admission.Lifetime) : RowLifetime :=
+  ⟨l.started_at_ms, l.deadline_ms, l.max_deadline_ms, l.startup_deadline_ms, l.disk_bytes⟩
+
+def kindToRow : SandproofUnloadNativeSnapshot.sandbox_controller_core.model.OperationKind →
+    SandproofOriginalSourceRowsRust.sandbox_controller_core.model.OperationKind
+  | .Create => .Create
+  | .Pause => .Pause
+  | .Resume => .Resume
+  | .Kill => .Kill
+
+def leafViews (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) (ready : Type) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    (SandproofUnloadNativeSnapshot.JournalError → BaseSnapshotLink.BError Record ready) →
+      NativeLeafViews base ready :=
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  letI : SandproofUnloadBaseSnapshot.Representations := BaseReps ready
+  fun err => { phaseToNative := id, phaseToBase := phaseToRow, vmToBase := rfl
+               operationToBase := fun op => {
+                 id := op.id, epoch := op.epoch, kind := kindToRow op.kind
+                 status := match op.status with
+                   | .Pending => .Pending
+                   | .OutcomeUnknown => .OutcomeUnknown
+                   | .Compensating reason => .Compensating reason
+                   | .Succeeded => .Succeeded
+                   | .Failed reason => .Failed reason }
+               lifetimeToBase := lifetimeToRow
+               errorToBase := fun
+                 | .CorruptStore => .CorruptStore
+                 | other => err other }
+
+@[reducible] def carriers (v : Views) :=
+  sharedStartupCarriers (views v).encoding (views v).parent (views v).options (startupTypes (views v).startup)
+
+abbrev readBinding (v : Views) (base : SandproofUnloadNativeSnapshot.Representations)
+    (localValue : ParentLocal (views v)) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    @SandproofUnloadNativeSnapshot.controller.internal_inbox.model.InternalLocalBinding (nativeReps base) :=
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  ⟨localValue.sandbox, localValue.owner, localValue.operation⟩
+
+/-- Install the actual generated equality for the shared tenant ID on the native reader. -/
+@[reducible] def ownerOps (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    NativeOps base → NativeOps base :=
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  fun ops => {ops with ownerEq :=
+    SandproofNativeReadinessRust.sandbox_controller_core.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq}
+
+theorem owner_contract (v : Views) (base : SandproofUnloadNativeSnapshot.Representations) :
+    letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+    letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+    letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+    ∀ (ops : NativeOps base) a b, (ownerOps v base ops).ownerEq a b = .ok (by classical exact decide (a = b)) := by
+  letI : SandproofUnloadFirstObservation.Representations := shared (views v)
+  letI : SandproofUnloadStartupJoint.Representations := startupView (views v)
+  letI : SandproofUnloadNativeSnapshot.Representations := nativeReps base
+  intro ops a b
+  change SandproofNativeReadinessRust.sandbox_controller_core.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq a b = _
+  by_cases eq : a = b <;> simp [eq, SandproofNativeReadinessRust.sandbox_controller_core.ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.RecordCompletion.owner_contract

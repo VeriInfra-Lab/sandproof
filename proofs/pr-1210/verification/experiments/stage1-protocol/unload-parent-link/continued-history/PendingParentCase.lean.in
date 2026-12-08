@@ -1,0 +1,44 @@
+import HistoryParentPort
+import SandboxModel.Lifecycle.Protocol.NativeCompletionValues
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+
+def PendingContract (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) : Prop :=
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  let v := NativeCompletion.parentSnapshot (base r) NativeReadiness.pendingSnapshot
+  let b := NativeCompletion.parentBinding (base r) NativeReadiness.sampleBinding
+  ParentCalls.hasCompletedOriginalExecution v b = .ok false ∧
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection),
+      rd.native = v → rd.localValue = b → ParentCalls.transactionConnection tx = .ok conn →
+      ParentCalls.readContinuedRecords h s conn input.world ns rd.localValue rd.native = .ok (.Ok none) ∧
+        Errors.NoQuestion h s tx ns intent now input .UnresolvedAction
+
+theorem pending_reader (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) :
+    letI : Representations := types r
+    letI : ParentCalls := calls r c ops a other
+    ∀ {E : Type} (h : host_contract.HostEvidence E) (s : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : SourceOrigin.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding),
+      ParentCalls.readContinuedRecords h s conn world ns b
+        (NativeCompletion.parentSnapshot (base r) NativeReadiness.pendingSnapshot) = .ok (.Ok none) := by
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  intro E h s conn world ns b
+  apply non_pause_returns_none r c ops a other h s conn world ns b _
+    { NativeReadiness.sampleOperation with status := .Pending }
+  · rfl
+  · intro impossible
+    cases impossible
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.pending_reader

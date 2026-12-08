@@ -1,0 +1,69 @@
+import ValidationCandidate
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate
+open sandbox_controller_core SourceOrigin.Historical
+
+abbrev pauseKey := GetterParent.Case.key
+abbrev sealId := GetterRow.effect.symm SourceSavedQuestionValues.sealAction.command
+
+def binding : SourceOrigin.Historical.Binding :=
+  ⟨source.work.anchor.local.sandbox, source.work.anchor.local.owner, source.work.anchor.local.operation⟩
+def pausePlan := { plan with epoch := source.work.anchor.native.epoch }
+def pause : model.Operation := ⟨pauseKey.operation, pausePlan.epoch, .Pause, .Failed .Cancelled⟩
+def snapshot : SourceOrigin.Native :=
+  { GetterRow.native.symm source.work.anchor.native with current_operation := some pause }
+def id : SourceOrigin.Identity := ⟨pauseKey, pausePlan.epoch, pausePlan.generation, GetterParent.Case.saved.vm⟩
+def ledger := { SourceOrigin.Values.row with operation := pause, input := .Pause pausePlan.epoch }
+def activationId : model.EffectId := ⟨⟨activation id⟩, 0#u64⟩
+def released : model.LogicalEffectRecord := ⟨.Operation pauseKey, sealId.attempt, 0#u64, none⟩
+
+def world (box : RecoveredQuestion.OriginSandbox) : SourceOrigin.World :=
+  { SourceOrigin.Values.world with
+    sandboxes := ⟨SourceOrigin.Values.singleton (pauseKey.sandbox, box)⟩
+    operation_plans := ⟨.from [(pauseKey, pausePlan), (SourceOrigin.Values.key, SourceOrigin.Values.plan)]
+      (by simp; scalar_tac)⟩
+    operations := ⟨SourceOrigin.Values.singleton (pauseKey, ledger)⟩
+    logical_effects := ⟨SourceOrigin.Values.singleton (sealId.logical, released)⟩
+    effects := ⟨SourceOrigin.Values.singleton (activationId, .Acknowledged (.Succeeded 7#u64))⟩ }
+
+theorem activation_missing (box : RecoveredQuestion.OriginSandbox) : logicalAt (world box) id = .ok none := by
+  classical
+  have ne : (⟨activation id⟩ : model.LogicalEffectId) ≠ sealId.logical := by
+    intro h
+    have cmd := congrArg model.LogicalEffectId.command h
+    cases cmd
+  rw [logical_contents]
+  simp [world, SourceOrigin.Values.singleton, Foundations.tableLookup, ne]
+
+theorem recovered (box : RecoveredQuestion.OriginSandbox) :
+    SourceOrigin.history (world box) binding snapshot = .ok (some id) := by
+  apply (success_iff _ _ _ _).mpr
+  refine ⟨pause, GetterParent.Case.saved.vm, ?_, rfl, ?_⟩
+  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine ⟨pausePlan, ?_, SourceOrigin.Values.plan, ?_, GetterParent.Case.hand, rfl, GetterParent.Case.saved,
+    rfl, rfl, rfl, rfl, rfl, rfl, ledger, ?_, rfl, ?_⟩
+  · rw [SourceOrigin.WitnessSupport.plan_contents]
+    rfl
+  · rw [SourceOrigin.WitnessSupport.plan_contents]
+    rfl
+  · rw [SourceOrigin.WitnessSupport.row_contents]
+    rfl
+  · apply (activation_iff _ _).mpr
+    refine ⟨none, activation_missing _, 7#u64, ?_⟩
+    classical
+    rw [effect_contents]
+    simp [world, SourceOrigin.Values.singleton, Foundations.tableLookup, activationId, attempt]
+    rfl
+
+theorem box_read (box : RecoveredQuestion.OriginSandbox) :
+    sandboxAt (world box) pauseKey.sandbox = .ok (some box) := by
+  unfold sandboxAt
+  rw [RecoveredSandbox.source_sandbox_contents]
+  rfl
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.activation_missing
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.recovered
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.box_read

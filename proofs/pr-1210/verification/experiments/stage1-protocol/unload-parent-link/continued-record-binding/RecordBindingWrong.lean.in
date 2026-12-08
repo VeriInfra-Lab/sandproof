@@ -1,0 +1,58 @@
+import RecordBindingCase
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Wrong
+open RecordSelect RecordFixture
+open controller.lifecycle_inbox.source_work full.continuation
+
+theorem ignores_local_operation (base : Representations)
+    (rest : @Operations (reps (recordReps base))) :
+    letI : Representations := reps (recordReps base)
+    ∀ (row : Row) (c : Capture) (id : Identity) (s : Sources) {E : Type},
+      host_contract.HostEvidence E → serde_core.de.DeserializeOwned E →
+      rusqlite.Connection → sandbox_controller_core.model.World → Str →
+      controller.lifecycle_inbox.readiness.NativeCreateSnapshot →
+      ¬ FirstBindingReject base (ops base rest row c id s) := by
+  letI : Representations := reps (recordReps base)
+  intro row c id s E host serde conn world ns v spec
+  let unbound := ops base rest row c id s
+  letI : Operations := RecordKey.install base (localOps base unbound)
+  let b := Case.alternate base row.work.anchor.local
+  let current := retained base row c
+  let found := identity base row c id
+  let src := sources base row c s
+  have hist : historical_identity world b v = .ok (some found) := rfl
+  have loaded : codec.load conn = .ok (.Ok (some src)) := rfl
+  have head : src.records.val[0]? = some current := rfl
+  have hit : keyMatches found current = .ok true := by
+    rw [RecordKey.compares_fields base (localOps base unbound)]
+    simp [RecordKey.matchesKey, RecordKey.fields, found, current, identity, retained]
+  have loop : ready_records_loop found src 0#usize = .ok (selected found src 0#usize) := by
+    apply first_index
+    · decide
+    · simp
+    · intro i lower upper
+      omega
+    · intro _
+      exact ⟨current, head, hit⟩
+  have read : core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row)
+      (alloc.vec.Vec.deref src.records) 0#usize = .ok (some current) := by
+    simp [core.slice.Slice.get, core.slice.index.Usize.get, alloc.vec.Vec.deref, head]
+  have equal : controller.internal_inbox.model.InternalLocalBinding.Insts.CoreCmpPartialEqInternalLocalBinding.eq
+      {current.work.anchor.local with operation := b.operation} b = .ok true := by
+    rw [compares_binding base unbound]
+    simp [current, retained, b, Case.alternate]
+  have failed : work current world = .ok (.Err .UnresolvedAction) := rfl
+  have wrong : ready_records host serde conn world ns b v = .ok (.Err .UnresolvedAction) := by
+    simp [ready_records, hist, loaded, loop, selected, read, core.option.Option.ok_or,
+      core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, equal, failed,
+      core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  have expected := Case.same_contract_on_first base rest row c id s spec host serde conn world ns v
+  rw [wrong] at expected
+  simp only [Result.ok.injEq, core.result.Result.Err.injEq] at expected
+  cases expected
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Wrong
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.Wrong.ignores_local_operation

@@ -1,0 +1,36 @@
+import GetterParentCase
+import SourceEndAccessorReceiptNegative
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case
+
+open SourceEndReceiptValues
+local notation "wrongGetter" =>
+  SourceEndAccessorReceiptWrongActual.controller.lifecycle_inbox.source_work.full.end.SourceWorkRecord.capture_work_end_receipt
+private abbrev returned : ReceiptGuard.Observed := ⟨digest, digest, .Returned sealResult⟩
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+
+theorem mistagged_refusal (box : RecoveredQuestion.OriginSandbox) :
+    actual B (ports base wrongGetter) (source base) (world box) = .ok (.Err .CorruptStore) := by
+  letI : Base := rowReps B
+  have got : (ports base wrongGetter).receipt (source base) = .ok (.Ok (some (GetterTransport.restore returned))) := by
+    rw [on_source, SourceEndAccessorReceiptNegative.actual_no_request_mistagged]
+    simp [GetterTransport.mapRead]
+  apply (refusal_after_read B (ports base wrongGetter) (source base) (world box) key plan hand
+    saved _ (key_read base) (plan_read box) rfl rfl rfl got).1
+  change LocalCase.compare.eq saved.end_receipt (GetterTransport.restore returned) = _
+  rw [GetterTransport.eq_on_getter]
+  simp [ReceiptGuard.Case.saved, RecoveredQuestion.receipt, returned]
+
+theorem mistagged_refutes (box : RecoveredQuestion.OriginSandbox) : ¬ Contract base wrongGetter box := by
+  intro claimed
+  unfold Contract at claimed
+  rw [mistagged_refusal] at claimed
+  cases Result.ok_injective claimed
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.mistagged_refusal
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterParent.Case.mistagged_refutes

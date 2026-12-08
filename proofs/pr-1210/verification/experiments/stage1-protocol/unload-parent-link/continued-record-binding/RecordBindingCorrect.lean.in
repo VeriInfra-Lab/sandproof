@@ -1,0 +1,59 @@
+import HistoryRecordCaller
+import RecordBindingCase
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding
+open RecordSelect
+open controller.lifecycle_inbox.source_work full.continuation
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+
+theorem mismatch_precedes_work (ops : @Operations R) : FirstBindingReject base ops := by
+  letI : Representations := R
+  letI : Operations := RecordKey.install base (localOps base ops)
+  classical
+  intro E h serde conn world ns b v id s row hist loaded found mismatch
+  obtain ⟨stop, idx, loop⟩ := RecordKey.first_matching_fields base (localOps base ops) id s
+  have read : core.slice.Slice.get (core.slice.index.SliceIndexUsizeSlice Row)
+      (alloc.vec.Vec.deref s.records) stop = .ok (some row) := by
+    simp [core.slice.Slice.get, core.slice.index.Usize.get, alloc.vec.Vec.deref, idx, found]
+  have cmp := compares_binding base ops row.work.anchor.local b
+  simp only [decide_eq_false mismatch] at cmp
+  simp [ready_records, hist, loaded, loop, selected, read, core.option.Option.ok_or,
+    core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, cmp,
+    core.result.Result.Insts.CoreOpsTry.branch,
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+theorem matching_preserves_error (ops : @Operations R) :
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (localOps base ops)
+    ∀ {E : Type} (h : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding) (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot)
+      (id : Identity) (s : Sources) (row : Row) (e : JournalError),
+      historical_identity world b v = .ok (some id) → codec.load conn = .ok (.Ok (some s)) →
+      s.records.val[s.records.val.findIdx (RecordKey.matchesKey base id)]? = some row →
+      row.work.anchor.local = b → work row world = .ok (.Err e) →
+      ready_records h serde conn world ns b v = .ok (.Err e) := by
+  letI : Representations := R
+  letI : Operations := RecordKey.install base (localOps base ops)
+  intro E h serde conn world ns b v id s row e hist loaded found same workError
+  apply RecordContract.first_work_error base (localOps base ops) h serde conn world ns b v id s row e hist loaded found _ workError
+  simpa [same] using compares_binding base ops row.work.anchor.local b
+
+theorem rejects_changed_operation (rest : @Operations R) (row : @Row R) (c : RecordFixture.Capture)
+    (id : @Identity R) (s : @Sources R) :
+    letI : Representations := R
+    letI : Operations := RecordKey.install base (localOps base (RecordFixture.ops base rest row c id s))
+    ∀ {E : Type} (h : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : sandbox_controller_core.model.World) (ns : Str)
+      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+      ready_records h serde conn world ns (Case.alternate base row.work.anchor.local) v = .ok (.Err .CorruptStore) :=
+  Case.same_contract_on_first base rest row c id s (mismatch_precedes_work base (RecordFixture.ops base rest row c id s))
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.mismatch_precedes_work
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.matching_preserves_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecordBinding.rejects_changed_operation

@@ -1,0 +1,17 @@
+import RecordKeyActual
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RetainedFullActual
+variable [ctx : RecordKeyActual.Context]
+local instance : SandproofUnloadContinuedReady.Representations := reps (recordReps ctx.base)
+local notation "controller.lifecycle_inbox.source_work.SourceWorkRecord" =>
+  @SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.SourceWorkRecord (reps (recordReps ctx.base))
+local notation "capture.work.FullCaptureWorkRequest" => SandproofSourceRetentionProviders.capture.work.FullCaptureWorkRequest
+open SourceSavedQuestionActual
+
+-- INSERT FULL GETTER
+
+def read (base : SandproofUnloadContinuedReady.Representations) :=
+  @controller.lifecycle_inbox.source_work.full.SourceWorkRecord.full_capture ⟨base⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RetainedFullActual

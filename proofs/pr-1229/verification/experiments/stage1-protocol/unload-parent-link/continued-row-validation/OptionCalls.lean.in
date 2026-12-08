@@ -1,0 +1,11 @@
+/-- The Option callback runs only for a present value. -/
+def core.option.Option.and_then {T U F : Type} (dict : core.ops.function.FnOnce F T (Option U))
+    (value : Option T) (f : F) : Result (Option U) := do
+  match value with
+  | none => .ok none
+  | some item => dict.call_once f item
+
+/-- Rust's function-item shim calls the supplied continuation on this handoff. -/
+def P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once [Representations]
+    (f : sandbox_controller_core.capture.CaptureHandoff → Result (Option sandbox_controller_core.capture.continuation.OriginalContinuation))
+    (h : sandbox_controller_core.capture.CaptureHandoff) := f h

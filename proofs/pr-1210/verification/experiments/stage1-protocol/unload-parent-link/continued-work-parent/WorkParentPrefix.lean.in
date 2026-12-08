@@ -1,0 +1,88 @@
+import WorkParentActual
+import WorkParentSpec
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+
+abbrev actual (base : Base) :=
+  @Actual.controller.lifecycle_inbox.source_work.full.continuation.work ⟨base⟩
+variable (base : Base)
+
+theorem before_validation : Prefix base (actual base) := by
+  intro late row world
+  constructor
+  · intro missing
+    unfold keyOf at missing
+    simp only [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+      missing, bind_tc_ok]
+  · intro key present
+    unfold keyOf at present
+    constructor
+    · intro absent
+      unfold planAt at absent
+      simp only [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+        present, absent, core.option.Option.ok_or, bind_tc_ok]
+      simp [core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+    · intro plan found
+      unfold planAt at found
+      constructor
+      · intro missing
+        simp only [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+          present, found, core.option.Option.ok_or, bind_tc_ok,
+          core.result.Result.Insts.CoreOpsTry.branch, missing,
+          CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then]
+      · intro hand handoff missing
+        simp only [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+          present, found, core.option.Option.ok_or, bind_tc_ok,
+          core.result.Result.Insts.CoreOpsTry.branch, handoff,
+          CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, late.onOriginal,
+          SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+          missing]
+
+/-- After recovery the real reader and the work prefix use the same key and the same World. -/
+theorem first_record_validation_error (late : Later base) (world : SourceOrigin.World)
+    (binding : SourceOrigin.Historical.Binding) (snapshot : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (rows : @RecordSelect.Sources (rowReps base)) (row : Row base) (e : Error)
+    (recovered : SourceOrigin.history world binding snapshot = .ok (some id))
+    (firstRow : RecoveredRecord.First (RecoveredQuestion.questionReps base) id rows row)
+    (refused : late.validate row world = .ok (.Err e)) :
+    actual base late row world = .ok (.Err e) := by
+  obtain ⟨key, plan, hand, saved, keyRead, planRead, captured, retained, _, _, _, _⟩ :=
+    RecoveredRecord.retained_plan (RecoveredQuestion.questionReps base) world binding snapshot id rows row recovered firstRow
+  simp [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+    keyRead, planRead, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    captured, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, late.onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    retained, refused, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+/-- A rejected receipt propagates its own error. A successful read with no receipt gives CorruptStore. -/
+theorem first_record_receipt_error (late : Later base) (world : SourceOrigin.World)
+    (binding : SourceOrigin.Historical.Binding) (snapshot : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (rows : @RecordSelect.Sources (rowReps base)) (row : Row base)
+    (recovered : SourceOrigin.history world binding snapshot = .ok (some id))
+    (firstRow : RecoveredRecord.First (RecoveredQuestion.questionReps base) id rows row)
+    (validated : late.validate row world = .ok (.Ok ())) :
+    (∀ e, late.receipt row = .ok (.Err e) → actual base late row world = .ok (.Err e)) ∧
+    (late.receipt row = .ok (.Ok none) → actual base late row world = .ok (.Err .CorruptStore)) := by
+  obtain ⟨key, plan, hand, saved, keyRead, planRead, captured, retained, _, _, _, _⟩ :=
+    RecoveredRecord.retained_plan (RecoveredQuestion.questionReps base) world binding snapshot id rows row recovered firstRow
+  constructor
+  · intro e refused
+    simp [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+      keyRead, planRead, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      captured, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, late.onOriginal,
+      SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+      retained, validated, refused, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+  · intro absent
+    simp [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work,
+      keyRead, planRead, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+      captured, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, late.onOriginal,
+      SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+      retained, validated, absent, core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.before_validation
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.first_record_validation_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.first_record_receipt_error

@@ -1,0 +1,54 @@
+import HistoryRecordKey
+import SourceEndAccessorModel
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull
+open RecordSelect
+
+variable (base : Representations)
+local notation "R" => reps (recordReps base)
+local notation "Full" => SourceEndAccessorModel.Full
+local notation "Clone" => SourceSavedQuestionActual.capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone
+
+/-- Both projections inspect the very same capture option in the selected row. -/
+theorem key_and_full (row : @Row R) (k : RecordKey.OriginKey) (full : Full) :
+    letI : Representations := R
+    (RecordKeyActual.key base row = .ok (some k) ∧ row.capture.map (·.full) = some full) ↔
+      ∃ capture, row.capture = some capture ∧
+        k = ⟨row.work.anchor.local.sandbox, capture.operation⟩ ∧ full = capture.full := by
+  letI : Representations := R
+  rw [RecordKey.projection]
+  cases h : row.capture <;> simp [RecordKey.fields, h, eq_comm]
+
+theorem missing_full_iff_key_absent (row : @Row R) :
+    letI : Representations := R
+    row.capture.map (·.full) = (none : Option Full) ↔ RecordKeyActual.key base row = .ok none := by
+  letI : Representations := R
+  rw [RecordKey.projection]
+  cases h : row.capture <;> simp [RecordKey.fields, h]
+
+/-- The getter supplies its projection on this row. Clone the complete payload using the Rust clone. -/
+theorem clone_after_key (row : @Row R) (k : RecordKey.OriginKey)
+    (found : RecordKeyActual.key base row = .ok (some k))
+    (read : @Row R → Result (Option Full)) :
+    letI : Representations := R
+    read row = .ok (row.capture.map (·.full)) →
+    ∃ capture, row.capture = some capture ∧ k = ⟨row.work.anchor.local.sandbox, capture.operation⟩ ∧
+      read row = .ok (some capture.full) ∧ Clone capture.full = .ok capture.full := by
+  letI : Representations := R
+  intro reads_capture
+  cases h : row.capture with
+  | none =>
+    rw [RecordKey.projection] at found
+    simp [RecordKey.fields, h] at found
+  | some capture =>
+    have both := (key_and_full base row k capture.full).mp ⟨found, by simp [h]⟩
+    obtain ⟨c, hc, hk, _⟩ := both
+    have identical := Option.some.inj (h.symm.trans hc)
+    subst c
+    exact ⟨capture, rfl, hk, by simpa [h] using reads_capture, SourceSavedQuestionProof.clone_full _⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.key_and_full
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.missing_full_iff_key_absent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RetainedFull.clone_after_key

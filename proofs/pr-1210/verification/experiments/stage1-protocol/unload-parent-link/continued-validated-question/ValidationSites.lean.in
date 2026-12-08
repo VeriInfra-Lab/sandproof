@@ -1,0 +1,50 @@
+import ValidationFirst
+import SourceWorkerGuardValues
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate
+
+theorem present_fields : capture.worker = some SourceRequestEndMatchValues.worker ∧
+    capture.action = some SourceSavedQuestionValues.sealAction ∧ capture.completed = none ∧
+    capture.«end» = some SourceEndReceiptValues.noRequestEnd :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem valid_worker :
+    SourceWorkerGuardActual.capture.launch.CaptureWorkerBinding.valid SourceRequestEndMatchValues.worker = .ok true := by
+  have allowed : SourceWorkerGuardModel.ProcessAllowed SourceRequestEndMatchValues.worker.process := by
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide
+  rw [SourceWorkerGuardProof.valid_refines _ SourceWorkerGuardValues.represented]
+  simp [allowed]
+
+theorem valid_end :
+    SourceEndValidationActual.controller.lifecycle_inbox.source_work.full.end.validate_record
+      SourceEndReceiptValues.io.validation source = .ok (.Ok ()) :=
+  (SourceEndValidationProof.actual_contract _ _ represented).trans SourceEndReceiptValues.validation_no_request
+
+/-- Record size depends on the Rust encoder's actual reply. The saved End contributes zero future bytes. -/
+theorem encoded_size (io : SourceEndReservationModel.Ports) (bytes : alloc.vec.Vec U8)
+    (encoded : io.encode_capture capture = .ok (.Ok bytes)) :
+    SourceEndReservationActual.controller.lifecycle_inbox.source_work.full.end.reserved_record_bytes io capture =
+      .ok (.Ok (alloc.vec.Vec.len bytes)) := by
+  obtain ⟨reply, got, exactCost⟩ := SourceEndReservationProof.actual_complete_mathematical_cost io capture bytes encoded
+  have emptyDebt := SourceEndReservationOrder.future_present capture SourceEndReceiptValues.noRequestEnd (by rfl)
+  cases reply with
+  | Ok value =>
+    change value.val = (alloc.vec.Vec.len bytes).val + (SourceEndReservationModel.future capture).val ∧ _ at exactCost
+    have value_eq : value = alloc.vec.Vec.len bytes := by
+      apply UScalar.eq_of_val_eq
+      simpa [emptyDebt] using exactCost.1
+    simpa [value_eq] using got
+  | Err error =>
+    change _ ∧ Usize.max < (alloc.vec.Vec.len bytes).val + (SourceEndReservationModel.future capture).val at exactCost
+    have over : Usize.max < (alloc.vec.Vec.len bytes).val := by simpa [emptyDebt] using exactCost.2
+    have bound := UScalar.hmax (alloc.vec.Vec.len bytes)
+    simp only [Usize.max, Usize.numBits] at over
+    omega
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.present_fields
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.valid_worker
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.valid_end
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.ValidationCandidate.encoded_size

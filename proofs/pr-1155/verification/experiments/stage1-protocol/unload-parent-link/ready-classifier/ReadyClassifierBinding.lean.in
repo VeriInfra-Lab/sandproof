@@ -1,0 +1,85 @@
+import ReadyClassifierSource
+
+open Aeneas Aeneas.Std Result
+open SandproofReadyClassifier
+namespace SandboxModel.Stage1Protocol.ReadyClassifier
+variable [Parent] [Inputs]
+
+/-- Install the very classifier called by the transparent source, retaining all other reads. -/
+@[reducible] def installed [ops : SandproofUnloadBaseSnapshot.Operations] : SandproofUnloadBaseSnapshot.Operations :=
+  { ops with readiness := SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot_readiness }
+
+
+universe u
+set_option linter.auxLemma false
+private theorem matched0 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_1.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_1.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched1 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_3.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_3.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched2 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_5.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_5.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched3 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_7.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_7.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched4 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_9.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_9.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched5 : @SandproofReadyClassifier.controller.lifecycle_inbox.model.Session.current_execution_origin_loop.body.match_1.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_11.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched6 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_11.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_13.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched7 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_13.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_15.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched8 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_15.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_17.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched9 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_17.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_19.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched10 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_19.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_21.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched11 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_21.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_23.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched12 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_23.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_25.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+private theorem matched13 : @SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_25.{u} _ _ = @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot.match_27.{u} baseRep := by
+  funext motive discr
+  cases discr <;> funext <;> rfl
+
+/-- Original reader with transparent classifier equals the previously checked reader on those same calls. -/
+theorem same_reader [ops : SandproofUnloadBaseSnapshot.Operations] (tx : SandproofUnloadBaseSnapshot.rusqlite.transaction.Transaction)
+    (ns : Str) (world : SandproofUnloadBaseSnapshot.sandbox_controller_core.model.World)
+    (intent : SandproofUnloadBaseSnapshot.sandproof_protocol.lifecycle.authority.AcceptedLifecycleIntent)
+    (ctx : SandproofUnloadBaseSnapshot.sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext) :
+    SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot tx ns world intent ctx =
+    @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot _ installed tx ns world intent ctx := by
+  unfold SandproofReadyClassifier.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+    SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+  simp only [matched0, matched1, matched2, matched3, matched4, matched5, matched6, matched7, matched8, matched9, matched10, matched11, matched12, matched13]
+  rfl
+
+end SandboxModel.Stage1Protocol.ReadyClassifier
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.same_reader

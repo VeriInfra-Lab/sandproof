@@ -1,0 +1,55 @@
+import SealOwnerWorld
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+abbrev selected := (GetterRow.row base).symm source
+
+def sources : @RecordSelect.Sources (rowReps B) := by
+  letI : Base := rowReps B
+  exact ⟨source.work.requirement.limits, source.work.anchor.node, 1#u16, .from [selected base] (by simp; scalar_tac)⟩
+
+theorem first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id (sources base) (selected base) := by
+  letI : Base := rowReps B
+  have matchKey : RecordKey.matchesKey (RecoveredQuestion.questionReps B)
+      (RecoveredRecord.readerIdentity (RecoveredQuestion.questionReps B) id) (selected base) = true := by
+    unfold RecordKey.matchesKey
+    apply decide_eq_true
+    rfl
+  simp [RecoveredRecord.First, sources, List.findIdx_cons, matchKey]
+
+theorem plan_read (box : RecoveredQuestion.OriginSandbox) : planAt (world box) id.key = .ok (some pausePlan) := by
+  unfold planAt
+  rw [SourceOrigin.WitnessSupport.plan_contents]
+  rfl
+
+theorem constructs (box : RecoveredQuestion.OriginSandbox) (late : Later B)
+    (validated : late.validate (selected base) (world box) = .ok (.Ok ())) :
+    letI : Base := rowReps B
+    let run := GetterParent.calls base ReceiptGuard.Original (GetterConstruction.calls base late) SourceEndReceiptValues.io
+    actual B run (selected base) (world box) = .ok (.Ok (some
+      (GetterConstruction.answer base id capture.full (selected base).work.requirement ReceiptGuard.Case.expected box))) := by
+  letI : Base := rowReps B
+  have same := (GetterRow.row base).apply_symm_apply source
+  have rep : SourceEndReceiptModel.Representable (GetterRow.row base (selected base)) := same.symm ▸ represented
+  obtain ⟨p, h, s, c, pr, cap, cont, picked, make⟩ :=
+    GetterConstruction.first_answer base late SourceEndReceiptValues.io (world box) binding snapshot id
+      (sources base) (selected base) (recovered box) (first base) rep
+  rw [plan_read box] at pr
+  cases Option.some.inj (Result.ok_injective pr)
+  cases Option.some.inj cap
+  cases Option.some.inj cont
+  cases Option.some.inj picked
+  apply make ReceiptGuard.Case.expected box validated
+  · rw [same]
+    exact same_observed
+  · rfl
+  · rfl
+  · exact box_read box
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.first
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.plan_read
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.SealOwner.constructs

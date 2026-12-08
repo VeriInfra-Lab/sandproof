@@ -1,0 +1,86 @@
+import GetterParentCase
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+local notation "Q" => GetterRow.requirement base
+local notation "N" => GetterRow.policy
+local notation "C" => SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+
+/-- Read and copy in the concrete accessor's representation. Convert the result back to the caller. -/
+def requirement (w : WorkValue B) : Result (Req B) := do
+  let q ← SourceSavedQuestionActual.controller.lifecycle_inbox.source_work.SourceWork.impl.requirement (GetterRow.work base w)
+  .ok ((Q).symm q)
+
+def copyRequirement (q : Req B) : Result (Req B) := do
+  let copy ← SourceSavedQuestionActual.capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone (Q q)
+  .ok ((Q).symm copy)
+
+def copyPolicy (p : Net) : Result Net := do
+  let copy ← SourceSavedQuestionActual.sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone (N p)
+  .ok ((N).symm copy)
+
+theorem reads_requirement (w : WorkValue B) :
+    letI : Base := rowReps B
+    requirement base w = .ok w.requirement := by
+  letI : Base := rowReps B
+  simp only [requirement, SourceSavedQuestionProof.requirement_accessor, bind_tc_ok]
+  exact congrArg Result.ok ((Q).symm_apply_apply w.requirement)
+
+theorem copies_requirement (q : Req B) : copyRequirement base q = .ok q := by
+  simp [copyRequirement, SourceSavedQuestionProof.clone_requirement]
+
+theorem copies_policy (p : Net) : copyPolicy p = .ok p := by
+  have cloned : SourceSavedQuestionActual.sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone (N p) =
+      .ok (N p) := SourceMaterialChargeProof.clone_core_network_policy (N p)
+  simp [copyPolicy, cloned]
+
+def calls (late : Later B) : Later B :=
+  {late with
+    requirement := requirement base
+    cloneRequirement := copyRequirement base
+    cloneNetwork := copyPolicy
+    construct := fun id full req seen net file =>
+      C (RecoveredQuestion.identity id.key id.epoch id.generation id.vm) full (Q req)
+        (RecoveredQuestion.receipt seen) (N net) ⟨file.digest⟩ }
+
+/-- The identity, Full, requirement, receipt and both policies read at the actual construction sites. -/
+def answer (id : SourceOrigin.Identity) (full : Full) (req : Req B) (seen : ReceiptGuard.Observed)
+    (box : RecoveredQuestion.OriginSandbox) : Question :=
+  ⟨RecoveredQuestion.identity id.key id.epoch id.generation id.vm, full, Q req, seen,
+    N box.policy, ⟨box.file_policy.digest⟩⟩
+
+theorem first_answer (late : Later B) (io : SourceEndReceiptModel.Ports) (world : SourceOrigin.World)
+    (binding : SourceOrigin.Historical.Binding) (snap : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (rows : @RecordSelect.Sources (rowReps B)) (r : Row B)
+    (recovered : SourceOrigin.history world binding snap = .ok (some id))
+    (first : RecoveredRecord.First (RecoveredQuestion.questionReps B) id rows r)
+    (represented : SourceEndReceiptModel.Representable (GetterRow.row base r)) :
+    letI : Base := rowReps B
+    ∃ plan hand saved capture, planAt world id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ r.capture = some capture ∧
+      ∀ seen box, late.validate r world = .ok (.Ok ()) →
+        SourceEndReceiptModel.outcome io (GetterRow.row base r) = .ok (.Ok (some seen)) →
+        RecoveredQuestion.receipt saved.end_receipt = seen → r.work.anchor.native.current_vm = some saved.vm →
+        sandboxAt world id.key.sandbox = .ok (some box) →
+        actual B (GetterParent.calls base ReceiptGuard.Original (calls base late) io) r world =
+          .ok (.Ok (some (answer base id capture.full r.work.requirement seen box))) := by
+  letI : Base := rowReps B
+  obtain ⟨plan, hand, saved, capture, pr, cap, cont, picked, make⟩ :=
+    GetterParent.first_construction base (calls base late) io world binding snap id rows r recovered first represented
+  refine ⟨plan, hand, saved, capture, pr, cap, cont, picked, ?_⟩
+  intro seen box valid got eq vm found
+  have made := make seen box r.work.requirement r.work.requirement box.policy valid got eq vm found
+    (reads_requirement base r.work) (copies_requirement base _) (copies_policy box.policy)
+  simpa only [calls, SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source,
+    bind_tc_ok, GetterTransport.restore_getter,
+    answer] using made
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.reads_requirement
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.copies_requirement
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.copies_policy
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.first_answer

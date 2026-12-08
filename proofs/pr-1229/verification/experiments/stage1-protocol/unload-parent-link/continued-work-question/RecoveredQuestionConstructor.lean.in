@@ -1,0 +1,23 @@
+import RecoveredQuestionCase
+import SourceEndAccessorProof
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion
+
+theorem constructor (base : Representations) :
+    Contract base SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source :=
+  of_constructor base _ SourceEndAccessorProof.constructor_complete_contract
+
+open RecordSelect
+variable (base : Representations)
+local notation "R" => reps (recordReps (questionReps base))
+
+theorem correct_on_same_first (seed : @Row R) (s : @Sources R) (sandbox : OriginSandbox) :
+    Case.OnFirst base SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+      seed sandbox :=
+  Case.on_first base _ (constructor base) seed s sandbox
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.constructor
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.correct_on_same_first

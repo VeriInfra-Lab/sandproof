@@ -1,0 +1,100 @@
+import RecoveredRecordPlan
+import SourceEndAccessorModel
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion
+open RecordSelect
+
+@[reducible] def questionReps (base : Representations) : Representations :=
+  { base with
+    capture_HostEpochRegistration := SandproofSourceRetentionProviders.capture.HostEpochRegistration
+    capture_source_SourceObservationConfig := SandproofSourceRetentionProviders.capture.source.SourceObservationConfig
+    sandproof_protocol_ResourceId := SandproofSourceRetentionProviders.sandproof_protocol.ResourceId
+    sandproof_protocol_internal_NodeIdentity := SandproofSourceRetentionProviders.sandproof_protocol.internal.NodeIdentity
+    sandproof_protocol_lifecycle_digest_ContentDigest :=
+      SandproofSourceRetentionProviders.sandproof_protocol.lifecycle.digest.ContentDigest }
+
+def resourceKind : SandproofUnloadContinuedReady.sandproof_protocol.ResourceKind →
+    SandproofSourceRetentionProviders.sandproof_protocol.ResourceKind
+  | .Sandbox => .Sandbox
+  | .Vm => .Vm
+  | .Workspace => .Workspace
+  | .Snapshot => .Snapshot
+  | .NetworkSlot => .NetworkSlot
+
+variable (base : Representations)
+local notation "Q" => questionReps base
+local notation "R" => reps (recordReps Q)
+
+/-- Transport the complete source requirement of the selected row. -/
+def requirement (row : @Row R) : SourceEndAccessorModel.Requirement :=
+  letI : Representations := R
+  let q := row.work.requirement
+  ⟨q.work_binding, q.node, q.host_bootstrap, ⟨resourceKind q.resource.kind, q.resource.id⟩,
+    ⟨q.source.pid, q.source.start_time_ticks, q.source.boot_id⟩, q.limits⟩
+
+def sealEnd (s : SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.CaptureSealEnd) :
+    SourceRetireTypes.sandbox_controller_core.capture.continuation.CaptureSealEnd :=
+  ⟨s.attempt, s.workspace, s.snapshot, ⟨s.manifest.digest⟩⟩
+
+def receipt (r : SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt) :
+    SourceEndAccessorModel.Receipt :=
+  ⟨r.work_binding, r.end_binding, match r.end with
+    | .NeverReleased s => .NeverReleased (s.map sealEnd)
+    | .NoRequest s => .NoRequest (sealEnd s)
+    | .Returned s => .Returned (sealEnd s)⟩
+
+def identity (key : RecordKey.OriginKey) (epoch generation vm : U64) : SourceEndAccessorModel.Identity :=
+  ⟨⟨key.sandbox, key.operation⟩, epoch, generation, vm⟩
+
+def endpoint (e : SandproofSourceOriginRust.sandbox_controller_core.model.Endpoint) :
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Endpoint :=
+  ⟨e.address, e.prefix_length, (match e.protocol with | .Tcp => .Tcp | .Udp => .Udp), e.port⟩
+
+def cidr (c : SandproofSourceOriginRust.sandbox_controller_core.model.Ipv4Cidr) :
+    SandproofSourceRetentionProviders.sandbox_controller_core.model.Ipv4Cidr := ⟨c.network, c.prefix_length⟩
+
+private def mapVec (f : α → β) (v : alloc.vec.Vec α) : alloc.vec.Vec β :=
+  alloc.vec.Vec.from (v.val.map f) (by simp [v.property])
+
+def policy : SandproofSourceOriginRust.sandbox_controller_core.model.NetworkPolicy → SourceEndAccessorModel.NetworkPolicy
+  | .DenyAll => .DenyAll
+  | .StaticAllowlist es => .StaticAllowlist (mapVec endpoint es)
+  | .Ipv4 on ingress egress => .Ipv4 on (mapVec cidr ingress) (mapVec cidr egress)
+
+abbrev OriginSandbox := SandproofSourceOriginRust.sandbox_controller_core.model.SandboxRecord
+
+/-- Inputs at the constructor boundary. Its policies come from the supplied sandbox row. -/
+def Contract (ctor : SourceEndAccessorModel.Constructor) : Prop :=
+  letI : Representations := R
+  ∀ world binding v (id : SourceOrigin.Identity) (s : Sources) (row : Row) key plan hand saved captured
+    (sandbox : OriginSandbox),
+    SourceOrigin.history world binding v = .ok (some id) →
+    RecoveredRecord.First Q id s row →
+    RecordKeyActual.key Q row = .ok (some key) →
+    SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan world key = .ok (some plan) →
+    plan.capture = some hand → hand.original_continuation = some saved → row.capture = some captured →
+    ctor (identity key plan.epoch plan.generation saved.vm) captured.full (requirement base row)
+        (receipt saved.end_receipt) (policy sandbox.policy) ⟨sandbox.file_policy.digest⟩ =
+      .ok (⟨identity id.key id.epoch id.generation id.vm, captured.full, requirement base row,
+        receipt saved.end_receipt, policy sandbox.policy, ⟨sandbox.file_policy.digest⟩⟩ : SourceEndAccessorModel.Question)
+
+theorem of_constructor (ctor : SourceEndAccessorModel.Constructor) (provides : SourceEndAccessorModel.ConstructorContract ctor) :
+    Contract base ctor := by
+  letI : Representations := R
+  intro world binding v id s row key plan hand saved captured sandbox recovered first selected lookup cap cont _
+  obtain ⟨key', plan', hand', saved', selected', lookup', cap', cont', k, ep, gen, vm⟩ :=
+    RecoveredRecord.retained_plan Q world binding v id s row recovered first
+  rw [selected] at selected'
+  cases Option.some.inj (Result.ok_injective selected')
+  rw [lookup] at lookup'
+  cases Option.some.inj (Result.ok_injective lookup')
+  rw [cap] at cap'
+  cases Option.some.inj cap'
+  rw [cont] at cont'
+  cases Option.some.inj cont'
+  rw [provides, k, ep, gen, vm]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredQuestion.of_constructor

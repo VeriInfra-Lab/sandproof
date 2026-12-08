@@ -1,0 +1,164 @@
+import RowValidationSpec
+import ReceiptOnlyActual
+
+open Aeneas Aeneas.Std SandproofJointRow
+namespace SandboxModel.Stage1Protocol.ReceiptVm
+open RecoveredRowValidation
+open controller.lifecycle_inbox.source_work
+variable [Representations] [Calls]
+
+abbrev wrong := ReceiptOnly.controller.lifecycle_inbox.source_work.full.continuation.work
+abbrev Vm := sandbox_controller_core.ids.VmId
+abbrev Receipt := sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt
+abbrev Sandbox := sandbox_controller_core.model.SandboxRecord
+abbrev Caller := Row → World → Result (core.result.Result (Option Question) JournalError)
+
+abbrev vmEq := core.option.Option.Insts.CoreCmpPartialEqOption.eq
+  sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId
+abbrev receiptEq := sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt.eq
+
+/-- The getter returns the entire saved receipt after the shared validator succeeds. -/
+structure EqualReceipt (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved) : Prop where
+  present : r.capture = some c
+  lookups : Prefix w (rowKey r c) p h s
+  valid : validate r w = .ok (.Ok ())
+  read : full.end.SourceWorkRecord.capture_work_end_receipt r = .ok (.Ok (some s.end_receipt))
+  equal : receiptEq s.end_receipt s.end_receipt = .ok true
+
+/-- Inputs used only on the constructor branch. Each one names an extracted call. -/
+structure Tail (r : Row) (c : Capture) (w : World) (sb : Sandbox) : Prop where
+  sandbox : sandbox_controller_core.model.World.sandbox_record w (rowKey r c).sandbox = .ok (some sb)
+  fullRequest : full.SourceWorkRecord.full_capture r = .ok (some c.full)
+  copyFull : capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone c.full = .ok c.full
+  source : SourceWork.impl.requirement r.work = .ok r.work.requirement
+  copySource : capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone r.work.requirement =
+    .ok r.work.requirement
+  copyPolicy : sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone sb.policy = .ok sb.policy
+
+def question (r : Row) (c : Capture) (p : Plan) (s : Saved) (sb : Sandbox) : Question :=
+  ⟨⟨rowKey r c, p.epoch, p.generation, s.vm⟩, c.full, r.work.requirement, s.end_receipt, sb.policy, sb.file_policy⟩
+
+def Contract (call : Caller) : Prop :=
+  ∀ r c w p h s, EqualReceipt r c w p h s →
+    vmEq (some s.vm) r.work.anchor.native.current_vm = .ok false → call r w = .ok (.Err .CorruptStore)
+
+local macro "reduceParent" : tactic => `(tactic|
+  simp_all [work, wrong, full.continuation.work, ReceiptOnly.controller.lifecycle_inbox.source_work.full.continuation.work,
+    core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+    SandproofJointRow.core.option.Option.and_then,
+    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation.call_once,
+    core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt,
+    core.option.Option.Insts.CoreCmpPartialEqOption,
+    capture.continuation.OriginalContinueWorkRequest.from_ended_source, question])
+
+theorem original : Contract work := by
+  intro r c w p h s prior mismatched
+  obtain ⟨present, ⟨plan, hand, saved⟩, valid, read, equal⟩ := prior
+  change full.validate.validate_record r w = _ at valid
+  dsimp only [vmEq] at mismatched
+  dsimp only [receiptEq] at equal
+  have key := key_present r c present
+  reduceParent
+
+/-- An absent VM is rejected without consulting the VM identifier comparator. -/
+theorem missing (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (prior : EqualReceipt r c w p h s) (absent : r.work.anchor.native.current_vm = none) :
+    work r w = .ok (.Err .CorruptStore) := by
+  apply original r c w p h s prior
+  rw [absent]
+  rfl
+
+/-- On two present VM identifiers only the per-identifier comparison is required. -/
+theorem different (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved) (other : Vm)
+    (prior : EqualReceipt r c w p h s) (current : r.work.anchor.native.current_vm = some other)
+    (unequal : sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq s.vm other = .ok false) :
+    work r w = .ok (.Err .CorruptStore) := by
+  apply original r c w p h s prior
+  rw [current]
+  exact unequal
+
+/-- The mutant reaches the real constructor independently of the current VM. -/
+theorem constructs (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved) (sb : Sandbox)
+    (prior : EqualReceipt r c w p h s) (tail : Tail r c w sb) :
+    wrong r w = .ok (.Ok (some (question r c p s sb))) := by
+  obtain ⟨present, ⟨plan, hand, saved⟩, valid, read, equal⟩ := prior
+  obtain ⟨sandbox, fullRequest, copyFull, source, copySource, copyPolicy⟩ := tail
+  change full.validate.validate_record r w = _ at valid
+  dsimp only [receiptEq] at equal
+  have key := key_present r c present
+  reduceParent
+
+/-- Matching the VM yields the exact same result, for any downstream calls. -/
+theorem same_result (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (prior : EqualReceipt r c w p h s)
+    (same : vmEq (some s.vm) r.work.anchor.native.current_vm = .ok true) :
+    work r w = wrong r w := by
+  obtain ⟨present, ⟨plan, hand, saved⟩, valid, read, equal⟩ := prior
+  change full.validate.validate_record r w = _ at valid
+  dsimp only [vmEq] at same
+  dsimp only [receiptEq] at equal
+  have key := key_present r c present
+  reduceParent
+  rfl
+
+theorem matching (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved) (sb : Sandbox)
+    (prior : EqualReceipt r c w p h s) (tail : Tail r c w sb)
+    (same : vmEq (some s.vm) r.work.anchor.native.current_vm = .ok true) :
+    work r w = .ok (.Ok (some (question r c p s sb))) :=
+  (same_result r c w p h s prior same).trans (constructs r c w p h s sb prior tail)
+
+/-- Precise difference in returned values, even when the suffix fails or diverges. -/
+theorem different_results_iff (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff)
+    (s : Saved) (matchesVm : Bool) (prior : EqualReceipt r c w p h s)
+    (compared : vmEq (some s.vm) r.work.anchor.native.current_vm = .ok matchesVm) :
+    work r w ≠ wrong r w ↔ matchesVm = false ∧ wrong r w ≠ .ok (.Err .CorruptStore) := by
+  cases matchesVm with
+  | true => simp [same_result r c w p h s prior compared]
+  | false =>
+    rw [original r c w p h s prior compared]
+    simp [ne_comm]
+
+/-- The only identifier contract needed to express the difference in terms of VM values. -/
+theorem value_difference_iff [DecidableEq Vm] (r : Row) (c : Capture) (w : World)
+    (p : Plan) (h : Handoff) (s : Saved) (prior : EqualReceipt r c w p h s)
+    (compareId : ∀ v, sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq s.vm v =
+      .ok (decide (s.vm = v))) :
+    work r w ≠ wrong r w ↔ some s.vm ≠ r.work.anchor.native.current_vm ∧
+      wrong r w ≠ .ok (.Err .CorruptStore) := by
+  have compared : vmEq (some s.vm) r.work.anchor.native.current_vm =
+      .ok (decide (some s.vm = r.work.anchor.native.current_vm)) := by
+    cases cur : r.work.anchor.native.current_vm with
+    | none => rfl
+    | some v =>
+      change sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId.eq s.vm v = _
+      rw [compareId v]
+      by_cases eq : s.vm = v <;> simp [eq]
+  simpa using different_results_iff r c w p h s _ prior compared
+
+/-- A missing sandbox makes the shortened parent return the same corruption error as the VM check. -/
+theorem missing_sandbox (r : Row) (c : Capture) (w : World) (p : Plan) (h : Handoff) (s : Saved)
+    (prior : EqualReceipt r c w p h s)
+    (absent : sandbox_controller_core.model.World.sandbox_record w (rowKey r c).sandbox = .ok none) :
+    wrong r w = .ok (.Err .CorruptStore) := by
+  obtain ⟨present, ⟨plan, hand, saved⟩, valid, read, equal⟩ := prior
+  change full.validate.validate_record r w = _ at valid
+  dsimp only [receiptEq] at equal
+  have key := key_present r c present
+  reduceParent
+  simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual, core.convert.FromSame.from]
+
+end SandboxModel.Stage1Protocol.ReceiptVm
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.original
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.constructs
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.matching
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.missing
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.different
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.same_result
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.different_results_iff
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.missing_sandbox
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.value_difference_iff

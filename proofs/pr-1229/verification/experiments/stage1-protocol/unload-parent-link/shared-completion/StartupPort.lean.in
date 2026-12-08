@@ -1,0 +1,80 @@
+import StartupRows
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+open SandproofUnloadFirstObservation
+
+/-- The four original dictionaries taken by sharedStartupCarriers. -/
+structure Views where
+  encoding : SandproofCreateOptionsEncoded.Representations
+  parent : SandproofUnloadFirstObservation.Representations
+  options : SandproofUnloadOptionsRead.Representations
+  startup : SandproofUnloadStartupJoint.Representations
+
+@[reducible] def shared (v : Views) : SandproofUnloadFirstObservation.Representations :=
+  letI : SandproofCreateOptionsEncoded.Representations := encodingRepresentations v.encoding
+  parentRepresentations (startupParentBase v.parent (startupTypes v.startup)) v.options
+
+abbrev ParentNative (v : Views) := @controller.lifecycle_inbox.readiness.NativeCreateSnapshot (shared v)
+abbrev ParentLocal (v : Views) := @controller.internal_inbox.model.InternalLocalBinding (shared v)
+
+def vecMap (f : α → β) (v : alloc.vec.Vec α) : alloc.vec.Vec β :=
+  alloc.vec.Vec.from (v.val.map f) (by simp [v.property])
+
+theorem vecMap_cancel (f : α → β) (g : β → α) (h : ∀ a, g (f a) = a)
+    (v : alloc.vec.Vec α) : vecMap g (vecMap f v) = v := by
+  apply (alloc.vec.Vec.eq_iff _ _).mpr
+  simp [vecMap, List.map_map, Function.comp_def, h]
+
+def snapshot (v : Views) (s : ParentNative v) : NativeReadiness.Snapshot :=
+  letI : SandproofUnloadFirstObservation.Representations := shared v
+  { owner := s.owner, phase := nativePhase s.phase, terminal := s.terminal, epoch := s.epoch,
+    generation := s.generation, current_vm := s.current_vm, current_operation := s.current_operation.map nativeOperation,
+    lifetime := s.lifetime.map nativeLifetime,
+    uncertain_actions := vecMap (nativeEffect (startupRepresentations v.startup)) s.uncertain_actions }
+
+def parentSnapshot (v : Views) (s : NativeReadiness.Snapshot) : ParentNative v :=
+  letI : SandproofUnloadFirstObservation.Representations := shared v
+  { owner := s.owner, phase := rowPhase s.phase, terminal := s.terminal, epoch := s.epoch,
+    generation := s.generation, current_vm := s.current_vm, current_operation := s.current_operation.map rowOperation,
+    lifetime := s.lifetime.map rowLifetime,
+    uncertain_actions := vecMap (startupEffect (startupRepresentations v.startup)) s.uncertain_actions }
+
+def binding (v : Views) (b : ParentLocal v) : NativeReadiness.LocalBinding :=
+  letI : SandproofUnloadFirstObservation.Representations := shared v
+  ⟨b.sandbox, b.owner, b.operation⟩
+
+def parentBinding (v : Views) (b : NativeReadiness.LocalBinding) : ParentLocal v :=
+  letI : SandproofUnloadFirstObservation.Representations := shared v
+  ⟨b.sandbox, b.owner, b.operation⟩
+
+theorem optionMap_cancel (f : α → β) (g : β → α) (h : ∀ a, g (f a) = a)
+    (v : Option α) : (v.map f).map g = v := by
+  cases v <;> simp [h]
+
+theorem snapshot_roundtrips (v : Views) :
+    (∀ s, snapshot v (parentSnapshot v s) = s) ∧ (∀ s, parentSnapshot v (snapshot v s) = s) := by
+  letI : SandproofUnloadFirstObservation.Representations := shared v
+  constructor
+  · intro s
+    cases s
+    simp only [snapshot, parentSnapshot, phase_roundtrips.1, optionMap_cancel _ _ operation_roundtrips.1,
+      optionMap_cancel _ _ lifetime_roundtrips.1, vecMap_cancel _ _ (effect_roundtrips _).1]
+  · intro s
+    cases s
+    simp only [snapshot, parentSnapshot, phase_roundtrips.2, optionMap_cancel _ _ operation_roundtrips.2,
+      optionMap_cancel _ _ lifetime_roundtrips.2, vecMap_cancel _ _ (effect_roundtrips _).2]
+
+theorem binding_roundtrips (v : Views) :
+    (∀ b, binding v (parentBinding v b) = b) ∧ (∀ b, parentBinding v (binding v b) = b) :=
+  ⟨fun _ => rfl, fun _ => rfl⟩
+
+@[reducible] def install (v : Views) (other : @ParentCalls (shared v)) : @ParentCalls (shared v) :=
+  letI : SandproofUnloadFirstObservation.Representations := shared v
+  { other with hasCompletedOriginalExecution := fun s b => NativeReadiness.run (snapshot v s) (binding v b) }
+
+end SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.vecMap_cancel
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.optionMap_cancel
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.snapshot_roundtrips
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadParentLink.StartupCompletion.binding_roundtrips

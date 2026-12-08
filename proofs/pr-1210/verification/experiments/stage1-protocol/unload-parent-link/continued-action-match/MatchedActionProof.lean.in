@@ -1,0 +1,50 @@
+import MatchedActionSpec
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+open controller.lifecycle_inbox.source_work.full
+
+theorem checked : Contract evaluate := by
+  classical
+  intro r a w
+  unfold OwnedCurrent evaluate matches_action
+  rw [row_key]
+  cases h : r.capture with
+  | none => simp
+  | some c =>
+    simp only [Option.map_some, bind_tc_ok, model.EffectId.command, Option.some.injEq, exists_eq_left']
+    cases hs : model.Command.sandbox a.command.logical.command with
+    | vis _ _ => simp
+    | div => simp
+    | ret s =>
+      simp only [bind_tc_ok, ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, Result.ok.injEq]
+      by_cases equal : s = r.work.anchor.local.sandbox
+      · subst s
+        simp only [decide_true, if_true, true_and]
+        cases q : model.World.logical_effect w a.command.logical with
+        | vis _ _ => simp
+        | div => simp
+        | ret found =>
+          cases found with
+          | none => simp [SandproofSourceOriginRust.core.option.Option.is_some_and,
+                          SandproofFoundationsRust.core.option.Option.is_some_and]
+          | some found =>
+            simp [SandproofSourceOriginRust.core.option.Option.is_some_and,
+              SandproofFoundationsRust.core.option.Option.is_some_and,
+              matches_action.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once,
+              SealOwner.compares_operation]
+            split <;> simp_all
+      · simp [equal]
+
+theorem selected_answer (box : RecoveredQuestion.OriginSandbox) (attempt : U64) :
+    evaluate SealOwner.source (selected attempt) (SealOwner.world box) = .ok (decide (SealOwner.sealId.attempt = attempt)) := by
+  have k : key SealOwner.source = .ok (some SealOwner.pauseKey) := by rw [row_key]; rfl
+  have sandbox : model.Command.sandbox SealOwner.sealId.logical.command = .ok SealOwner.pauseKey.sandbox := rfl
+  simp [evaluate, matches_action, k, selected, model.EffectId.command, sandbox, ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+    SealOwner.seal_read, SandproofSourceOriginRust.core.option.Option.is_some_and, SandproofFoundationsRust.core.option.Option.is_some_and,
+    matches_action.closure.Insts.CoreOpsFunctionFnOnceTupleLogicalEffectRecordBool.call_once,
+    SealOwner.compares_operation, SealOwner.sealRecord]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction.checked
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.MatchedAction.selected_answer

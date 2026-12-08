@@ -1,0 +1,39 @@
+import RecoveredWorkPorts
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Actual
+noncomputable section
+variable [ctx : RecordKeyActual.Context]
+local notation "base" => ctx.base
+variable (calls : Later ctx.base)
+local instance : SandproofUnloadContinuedReady.Representations := rowReps base
+local notation "controller.lifecycle_inbox.source_work.SourceWorkRecord" => Row base
+local notation "sandbox_controller_core.model.World" => SourceOrigin.World
+local notation "JournalError" => Error
+local notation "JournalError.CorruptStore" => SourceRetireTypes.JournalError.CorruptStore
+local notation "capture.continuation.OriginalContinueWorkRequest" => Question
+local notation "controller.lifecycle_inbox.source_work.full.key" => RecordKeyActual.key (RecoveredQuestion.questionReps base)
+local notation "sandbox_controller_core.model.World.operation_plan" =>
+  SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan
+local notation "sandbox_controller_core.model.World.sandbox_record" =>
+  SandproofSourceOriginRust.sandbox_controller_core.model.World.sandbox_record
+local notation "sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation" =>
+  SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation
+local notation "core.option.Option.and_then" => CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then
+local notation "P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffOptionOriginalContinuation" => calls.dispatchSaved
+local notation "controller.lifecycle_inbox.source_work.full.validate.validate_record" => calls.validate
+local notation "controller.lifecycle_inbox.source_work.full.end.SourceWorkRecord.capture_work_end_receipt" => calls.receipt
+local notation "sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt.Insts.CoreCmpPartialEqCaptureWorkEndReceipt" => calls.compareReceipt
+local notation "core.option.Option.Insts.CoreCmpPartialEqOption" => SourceSavedQuestionActual.core.option.Option.Insts.CoreCmpPartialEqOption
+local notation "sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId" => SourceSavedQuestionActual.sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId
+local notation "controller.lifecycle_inbox.source_work.full.SourceWorkRecord.full_capture" => RetainedFullActual.read (RecoveredQuestion.questionReps base)
+local notation "capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone" => SourceSavedQuestionActual.capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone
+local notation "controller.lifecycle_inbox.source_work.SourceWork.impl.requirement" => calls.requirement
+local notation "capture.source.SourceObservationRequirement.Insts.CoreCloneClone.clone" => calls.cloneRequirement
+local notation "sandbox_controller_core.model.NetworkPolicy.Insts.CoreCloneClone.clone" => calls.cloneNetwork
+local notation "capture.continuation.OriginalContinueWorkRequest.from_ended_source" => calls.construct
+
+-- GENERATED_WORK
+
+end
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.Actual

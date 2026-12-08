@@ -1,0 +1,221 @@
+import BaseInboxView
+import InboxParentCarriers
+import ReadyReadGates
+import SandboxModel.Lifecycle.Protocol.ObservationOrigin
+
+open Aeneas Aeneas.Std Result
+open SandproofStage1RequestRust
+open sandproof_controller_service.controller.lifecycle_inbox
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_controller_service.capture
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
+open SandboxModel.Stage1Protocol.InboxOriginBinding.ParentBridge
+open SandboxModel.Stage1Protocol.UnloadFirstObservation.Parent.BaseInboxView
+
+abbrev PContext [SandproofUnloadFirstObservation.Representations] := SandproofUnloadFirstObservation.sandproof_protocol.lifecycle.authority.AuthenticatedCenterContext
+abbrev Error := sandproof_controller_service.JournalError
+
+/-- Use the protocol's decoded context as the shared leaf of the two snapshot views. -/
+@[reducible] def contextRepresentations (p : SandproofUnloadFirstObservation.Representations) :
+    SandproofUnloadFirstObservation.Representations :=
+  { p with sandproof_protocol_lifecycle_authority_AuthenticatedCenterContext := AuthenticatedCenterContext }
+
+def contextCarriers (p : SandproofUnloadFirstObservation.Representations) (carriers : @Carriers p) :
+    @Carriers (contextRepresentations p) :=
+  @Carriers.mk (contextRepresentations p)
+    carriers.sandbox carriers.owner carriers.operation carriers.operationBinding
+    carriers.center carriers.retention carriers.unloadResolution carriers.sessionId
+    carriers.tenant carriers.refusal carriers.incarnation carriers.capture
+    carriers.terminal carriers.renewal carriers.retirement carriers.digest
+    carriers.node carriers.create carriers.inboxOwner carriers.lane
+    carriers.io carriers.sqlite carriers.json carriers.contract
+    carriers.crash carriers.reject
+
+theorem context_leaf (p : SandproofUnloadFirstObservation.Representations) :
+    @PContext (contextRepresentations p) = AuthenticatedCenterContext := rfl
+
+variable [parent : SandproofUnloadFirstObservation.Representations]
+variable (record ready : Type) (c : Carriers)
+
+def mapReply {α : Type} (r : Result (core.result.Result α Error)) :
+    Result (core.result.Result α (BaseSnapshotLink.BError record ready)) := do
+  let answer ← r
+  match answer with
+  | .Ok x => .ok (.Ok x)
+  | .Err e => .ok (.Err (toBaseError record ready (fromError c e)))
+
+private theorem map_ok {α : Type} {r : Result (core.result.Result α Error)} {x : α}
+    (returned : r = .ok (.Ok x)) : mapReply record ready c r = .ok (.Ok x) := by
+  simp [mapReply, returned]
+
+/-- Supply the original context check and full lookup at the two calls made by the snapshot.
+The transaction, load, World and following operations stay in their provider dictionary. -/
+@[reducible] def install (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready) :
+    BaseOperations record ready :=
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  { ops with
+    authenticate := fun db i ctx =>
+      mapReply record ready c (authenticated (toInbox c (fromBaseInbox record ready db))
+        (toIntent c (BaseSnapshotLink.fromBaseIntent record ready i)) (cast eqCtx ctx))
+    findIntent := fun db i =>
+      mapReply record ready c ((toInbox c (fromBaseInbox record ready db)).find
+        (toIntent c (BaseSnapshotLink.fromBaseIntent record ready i))) }
+
+abbrev baseInbox (db : Inbox) := toBaseInbox record ready (fromInbox c db)
+abbrev baseIntent (i : AcceptedLifecycleIntent) :=
+  BaseSnapshotLink.toBaseIntent record ready (fromIntent c i)
+
+theorem same_calls (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) (db : Inbox) (i : AcceptedLifecycleIntent)
+    (ctx : AuthenticatedCenterContext) :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    let actual := install record ready c eqCtx ops
+    actual.authenticate (baseInbox record ready c db) (baseIntent record ready c i) (cast eqCtx.symm ctx) =
+        mapReply record ready c (authenticated db i ctx) ∧
+      actual.findIntent (baseInbox record ready c db) (baseIntent record ready c i) =
+        mapReply record ready c (db.find i) := by
+  let db' := toInbox c (fromBaseInbox record ready (baseInbox record ready c db))
+  let i' := toIntent c (BaseSnapshotLink.fromBaseIntent record ready (baseIntent record ready c i))
+  change mapReply record ready c (authenticated db' i' (cast eqCtx (cast eqCtx.symm ctx))) = _ ∧
+    mapReply record ready c (db'.find i') = _
+  simp [db', i', baseInbox, baseIntent, BaseSnapshotLink.intentRoundtrip]
+
+inductive Rejection (db : Inbox) (i : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext) : Error → Prop
+  | auth (error : Error) (rejected : authenticated db i ctx = .ok (.Err error)) :
+      Rejection db i ctx error
+  | lookup (valid : authenticated db i ctx = .ok (.Ok ())) (error : Error)
+      (failed : db.find i = .ok (.Err error)) : Rejection db i ctx error
+  | missing (valid : authenticated db i ctx = .ok (.Ok ()))
+      (absent : db.find i = .ok (.Ok none)) : Rejection db i ctx .Conflict
+
+/-- On the actual second load, preserve the first rejecting gate and its full error.
+The inbox may differ from the one in which Unload selected its source. -/
+def Stops (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (db : Inbox) (i : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext) (error : Error) : Prop :=
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    letI : SandproofUnloadBaseSnapshot.Operations := install record ready c eqCtx ops
+    ∀ tx conn ns world, ops.deref tx = .ok conn →
+      ops.loadInbox conn = .ok (.Ok (some (baseInbox record ready c db))) →
+      SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+        tx ns world (baseIntent record ready c i) (cast eqCtx.symm ctx) =
+        .ok (.Err (toBaseError record ready (fromError c error)))
+
+theorem base_rejects (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (db : Inbox) (i : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext)
+    (error : Error) (rejection : Rejection db i ctx error) :
+    Stops record ready c eqCtx ops db i ctx error := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  letI actual : SandproofUnloadBaseSnapshot.Operations := install record ready c eqCtx ops
+  intro tx conn ns world deref loaded
+  obtain ⟨auth, find⟩ := same_calls record ready c eqCtx ops db i ctx
+  change actual.authenticate _ _ _ = _ at auth
+  change actual.findIntent _ _ = _ at find
+  cases rejection with
+  | auth error rejected =>
+    apply ReadyReadGates.authentication_error (ops := actual) deref loaded _ _ actual.findIntent
+    simpa [mapReply, rejected] using auth
+  | lookup valid error failed =>
+    apply ReadyReadGates.lookup_error (ops := actual) deref loaded _ _ _
+    · simpa [mapReply, valid] using auth
+    · simpa [mapReply, failed] using find
+  | missing valid absent =>
+    apply ReadyReadGates.missing_intent (ops := actual) deref loaded
+    · simpa [mapReply, valid] using auth
+    · simpa [mapReply, absent] using find
+
+open InboxValidation InboxLoad InboxAdmission OriginSelection
+
+/-- Select the actual complete source in the query inbox. Any second read which rejects
+its context, fails its full lookup, or cannot find the source returns its first error
+from the original Rust base snapshot. -/
+theorem loaded_source_first_error (ops : @BaseOperations (contextRepresentations parent) record ready) {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext)
+    (queryContext : authenticated inbox intent ctx = .ok (.Ok ()))
+    (s e : Usize) (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state) (current : state.current = true) :
+    letI : SandproofUnloadFirstObservation.Representations := contextRepresentations parent
+    let shared := contextCarriers parent c
+    ∃ (selected : Entry) (j : Usize), session.current_execution_origin = .ok (some selected) ∧
+      origin selected = true ∧ j.val < e.val ∧ selected.intent.accepted_version < intent.accepted_version ∧
+      inbox.find selected.intent = .ok (.Ok (some (s, j))) ∧
+      ∀ observed,
+        (¬ ContextMatches observed ctx → Stops record ready shared (context_leaf parent) ops observed selected.intent ctx .Conflict) ∧
+        (ContextMatches observed ctx →
+          (∀ error, observed.find selected.intent = .ok (.Err error) →
+            Stops record ready shared (context_leaf parent) ops observed selected.intent ctx error) ∧
+          (observed.find selected.intent = .ok (.Ok none) →
+            Stops record ready shared (context_leaf parent) ops observed selected.intent ctx .Conflict)) := by
+  letI : SandproofUnloadFirstObservation.Representations := contextRepresentations parent
+  let shared := contextCarriers parent c
+  obtain ⟨src, j, chosen, _, eligible, earlier, older, found, _, _, gate⟩ :=
+    loaded_observation_origin saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent ctx queryContext s e hit session entry hs he snapshot facts present state atState current
+  refine ⟨src, j, chosen, eligible, earlier, older, found, ?_⟩
+  intro observed
+  constructor
+  · intro foreign
+    apply base_rejects record ready shared (context_leaf parent) ops _ _ _ _ (Rejection.auth _ ?_)
+    simpa [expectedContext, foreign] using gate observed
+  · intro same
+    have valid : authenticated observed src.intent ctx = .ok (.Ok ()) := by
+      simpa [expectedContext, same] using gate observed
+    exact ⟨fun error failed => base_rejects record ready shared (context_leaf parent) ops _ _ _ _ (.lookup valid error failed),
+      fun absent => base_rejects record ready shared (context_leaf parent) ops _ _ _ _ (.missing valid absent)⟩
+
+/-- The same selected Create exercises both real gates. Changing only the node generation
+rejects at authentication even though full lookup still hits. Removing all sessions
+preserves authentication and instead reaches the missing-intent exit. -/
+theorem source_gate_witnesses (eqCtx : PContext = AuthenticatedCenterContext)
+    (ops : BaseOperations record ready) :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    let actual := install record ready c eqCtx ops
+    let db := InboxAppend.Values.withSession InboxAppend.Values.afterUnload
+    let src := InboxAppend.Values.createEntry.intent
+    let i := baseIntent record ready c src
+    let ctx := EnvelopeValues.context
+    let pctx := cast eqCtx.symm ctx
+    let empty := { db with sessions := InboxLookup.Witness.empty Session }
+    let foreign := { db with config := { db.config with node := InboxAdmission.foreignContext.expected_node } }
+    actual.authenticate (baseInbox record ready c db) i pctx = .ok (.Ok ()) ∧
+    actual.findIntent (baseInbox record ready c db) i = .ok (.Ok (some (0#usize, 0#usize))) ∧
+    actual.findIntent (baseInbox record ready c foreign) i = .ok (.Ok (some (0#usize, 0#usize))) ∧
+    Stops record ready c eqCtx ops foreign src ctx .Conflict ∧
+    actual.authenticate (baseInbox record ready c empty) i pctx = .ok (.Ok ()) ∧
+    Stops record ready c eqCtx ops empty src ctx .Conflict := by
+  dsimp only
+  obtain ⟨_, valid, hit, emptyValid, absent, foreignReject, foreignHit⟩ := observation_origin_witnesses
+  refine ⟨?_, ?_, ?_, base_rejects record ready c eqCtx ops _ _ _ _ (.auth _ foreignReject),
+    ?_, base_rejects record ready c eqCtx ops _ _ _ _ (.missing emptyValid absent)⟩
+  · exact ((same_calls record ready c eqCtx ops _ _ _).1).trans
+      (map_ok record ready c valid)
+  · exact ((same_calls record ready c eqCtx ops _ _ EnvelopeValues.context).2).trans
+      (map_ok record ready c hit)
+  · exact ((same_calls record ready c eqCtx ops _ _ EnvelopeValues.context).2).trans
+      (map_ok record ready c foreignHit)
+  · exact ((same_calls record ready c eqCtx ops _ _ _).1).trans
+      (map_ok record ready c emptyValid)
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.same_calls
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.base_rejects
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.context_leaf
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.loaded_source_first_error
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.source_gate_witnesses

@@ -1,0 +1,65 @@
+import RecoveredReceiptVm
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm
+open SourceEndReceiptModel
+
+abbrev vmEqual (saved : Vm) (row : Record) : Result Bool :=
+  SourceSavedQuestionActual.core.option.Option.Insts.CoreCmpPartialEqOption.eq
+    SourceSavedQuestionActual.sandbox_controller_core.ids.VmId.Insts.CoreCmpPartialEqVmId
+    (some saved) row.work.anchor.native.current_vm
+
+/-- Change one decoded VM while retaining the complete output of the original getter.
+    The two booleans come from the extracted receipt and VM comparators. -/
+theorem unsealed_comparisons (io : Ports) (r : Record) (c : Capture)
+    (digest : SourceRequestEndMatchModel.Digest) (represented : Representable r)
+    (present : r.capture = some c) (ended : c.«end» = some (.NeverReleased digest none))
+    (saved : ReceiptGuard.Saved) (got : ReceiptGuard.Observed)
+    (read : ReceiptGuard.Original io r = .ok (.Ok (some got)))
+    (savedVm : Vm) (moved : Option Vm) :
+    ReceiptGuard.Original io (withVm r moved) = .ok (.Ok (some got)) ∧
+    ReceiptGuard.different saved got = .ok (by classical exact decide (RecoveredQuestion.receipt saved ≠ got)) ∧
+    vmEqual savedVm (withVm r moved) = .ok (decide (some savedVm = moved)) :=
+  ⟨(no_seal_same_getter io r moved c digest represented present ended).trans read,
+   ReceiptGuard.compare saved got, SourceSavedQuestionProof.option_vm_eq _ _⟩
+
+/-- Even a decision with both complete receipt values cannot decide whether the
+    retained VM matches. The original getter returns exactly the same value on both rows. -/
+theorem no_receipt_decides_vm (io : Ports) (r : Record) (c : Capture)
+    (digest : SourceRequestEndMatchModel.Digest) (represented : Representable r)
+    (present : r.capture = some c) (ended : c.«end» = some (.NeverReleased digest none))
+    (saved : ReceiptGuard.Saved) (got : ReceiptGuard.Observed)
+    (read : ReceiptGuard.Original io r = .ok (.Ok (some got))) (savedVm : Vm) :
+    ¬ ∃ classify : ReceiptGuard.Saved → ReceiptGuard.Observed → Bool,
+      ∀ (moved : Option Vm) (observed : ReceiptGuard.Observed),
+        ReceiptGuard.Original io (withVm r moved) = .ok (.Ok (some observed)) →
+        vmEqual savedVm (withVm r moved) = .ok (classify saved observed) := by
+  rintro ⟨classify, predicts⟩
+  have both := unsealed_comparisons io r c digest represented present ended saved got read savedVm
+  have yes := (both (some savedVm)).2.2.symm.trans (predicts _ _ (both (some savedVm)).1)
+  have no := (both none).2.2.symm.trans (predicts _ _ (both none).1)
+  simpa using yes.trans no.symm
+
+def savedNoSeal : ReceiptGuard.Saved :=
+  ⟨SourceEndReceiptValues.digest, SourceEndReceiptValues.digest, .NeverReleased none⟩
+
+/-- An accepted, representable original getter input with equal full receipts
+    and arbitrary retained VM, including a present, different VM. -/
+theorem unsealed_witness (savedVm : Vm) (moved : Option Vm) :
+    let r := withVm (SourceEndReceiptValues.neverSaved none) moved
+    let got := RecoveredQuestion.receipt savedNoSeal
+    ReceiptGuard.Original SourceEndReceiptValues.io r = .ok (.Ok (some got)) ∧
+      ReceiptGuard.different savedNoSeal got = .ok false ∧
+      vmEqual savedVm r = .ok (decide (some savedVm = moved)) := by
+  have read := (SourceEndAccessorProof.original_receipt_same _ _).trans
+    SourceEndReceiptValues.normal_never_without_seal
+  obtain ⟨seen, cmp, vm⟩ := unsealed_comparisons _ _ (SourceEndReceiptValues.neverCapture none)
+    SourceEndReceiptValues.digest (SourceEndReceiptValues.represented_never none) rfl rfl
+    savedNoSeal (RecoveredQuestion.receipt savedNoSeal) read savedVm moved
+  exact ⟨seen, by simpa using cmp, vm⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.unsealed_comparisons
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.no_receipt_decides_vm
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptVm.unsealed_witness

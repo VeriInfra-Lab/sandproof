@@ -1,0 +1,43 @@
+import JointRowSeal
+import MatchedActionProof
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+
+def transportAction (action : Action) : MatchedAction.ActionValue :=
+  ⟨action.identity, GetterRow.effect.symm action.command⟩
+
+@[reducible] def withMatcher (other : Ports) : Ports :=
+  { other with matchesAction := fun r action w => MatchedAction.evaluate r (transportAction action) w }
+
+theorem checked_seal (other : Ports) (box : RecoveredQuestion.OriginSandbox) (bytes : alloc.vec.Vec U8)
+    (encoded : other.encoded.encode_capture ValidationCandidate.capture = .ok (.Ok bytes))
+    (fits : alloc.vec.Vec.len bytes ≤ 131072#usize) (endCalls : other.endCalls = SourceEndReceiptValues.io.validation) :
+    @check (withMatcher other) ValidationCandidate.source (ValidationCandidate.world box) = .ok (.Ok ()) := by
+  letI : Ports := withMatcher other
+  have same : transportAction SourceSavedQuestionValues.sealAction = MatchedAction.selected SealOwner.sealId.attempt := rfl
+  have actionOk : (withMatcher other).matchesAction ValidationCandidate.source SourceSavedQuestionValues.sealAction
+      (ValidationCandidate.world box) = .ok true := by
+    change MatchedAction.evaluate _ (transportAction _) _ = _
+    rw [same]
+    exact (MatchedAction.selected_answer box _).trans (by simp)
+  exact seal_decision box bytes true encoded fits endCalls actionOk
+
+theorem constructed (other : Ports) (base : Base) (box : RecoveredQuestion.OriginSandbox)
+    (late : Later (GetterRow.getterBase base)) (bytes : alloc.vec.Vec U8)
+    (encoded : other.encoded.encode_capture ValidationCandidate.capture = .ok (.Ok bytes))
+    (fits : alloc.vec.Vec.len bytes ≤ 131072#usize) (endCalls : other.endCalls = SourceEndReceiptValues.io.validation) :
+    letI : Ports := withMatcher other
+    letI : Base := rowReps (GetterRow.getterBase base)
+    let run := GetterParent.calls base ReceiptGuard.Original (GetterConstruction.calls base (plugged base late)) SourceEndReceiptValues.io
+    actual (GetterRow.getterBase base) run (ValidationCandidate.selected base) (ValidationCandidate.world box) =
+      .ok (.Ok (some (GetterConstruction.answer base ValidationCandidate.id ValidationCandidate.capture.full
+        (ValidationCandidate.selected base).work.requirement ReceiptGuard.Case.expected box))) := by
+  letI : Ports := withMatcher other
+  apply ValidationCandidate.constructs
+  simp only [plugged, ValidationCandidate.selected, Equiv.apply_symm_apply]
+  exact checked_seal other box bytes encoded fits endCalls
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.checked_seal
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.JointRow.constructed

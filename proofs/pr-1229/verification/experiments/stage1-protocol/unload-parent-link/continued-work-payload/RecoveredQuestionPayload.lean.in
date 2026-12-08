@@ -1,0 +1,116 @@
+import RecoveredSandboxWitness
+import RetainedFullConnection
+import RecoveredReceiptGuard
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady SandproofSourceOriginRust.sandbox_controller_core
+namespace SandboxModel.Stage1Protocol.UnloadHistory.RecoveredPayload
+open RecordSelect
+
+variable (base : Representations)
+local notation "Q" => RecoveredQuestion.questionReps base
+local notation "R" => reps (recordReps Q)
+local notation "Read" => RetainedFullActual.read Q
+local notation "Clone" => SourceSavedQuestionActual.capture.work.FullCaptureWorkRequest.Insts.CoreCloneClone.clone
+local notation "Ctor" => SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source
+
+/-- Use the selected source row for the Full read and clone, and the recovered World for both lookups. -/
+def Contract (read : @Row R → Result (Option SourceEndAccessorModel.Full))
+    (ctor : SourceEndAccessorModel.Constructor) : Prop :=
+  ∀ (world : SourceOrigin.World) (binding : SourceOrigin.Historical.Binding)
+    (snapshot : SourceOrigin.Native) (id : SourceOrigin.Identity) (sources : @Sources R) (row : @Row R),
+    SourceOrigin.history world binding snapshot = .ok (some id) →
+    RecoveredRecord.First Q id sources row →
+    letI : Representations := R
+    ∃ plan hand saved capture,
+      model.World.operation_plan world id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ row.capture = some capture ∧
+      read row = .ok (some capture.full) ∧ Clone capture.full = .ok capture.full ∧
+      ∀ observed, ReceiptGuard.different saved.end_receipt observed = .ok false →
+        (do let sandbox ← model.World.sandbox_record world id.key.sandbox
+            let selected ← core.option.Option.ok_or sandbox (.CorruptStore : SourceEndReceiptModel.Journal)
+            match selected with
+            | .Err e => .ok (core.result.Result.Err e)
+            | .Ok sandbox => do
+              let value ← read row
+              let present ← core.option.Option.ok_or value (.CorruptStore : SourceEndReceiptModel.Journal)
+              match present with
+              | .Err e => .ok (core.result.Result.Err e)
+              | .Ok stored =>
+                let copy ← Clone stored
+                let question ← ctor (RecoveredQuestion.identity id.key plan.epoch plan.generation saved.vm) copy
+                  (RecoveredQuestion.requirement base row) observed (RecoveredQuestion.policy sandbox.policy)
+                  ⟨sandbox.file_policy.digest⟩
+                .ok (core.result.Result.Ok (some question))) =
+          core.option.Option.ok_or ((Foundations.tableLookup id.key.sandbox world.sandboxes.entries.val).map fun sandbox =>
+            some (⟨RecoveredQuestion.identity id.key id.epoch id.generation id.vm, capture.full,
+            RecoveredQuestion.requirement base row, RecoveredQuestion.receipt saved.end_receipt,
+            RecoveredQuestion.policy sandbox.policy, ⟨sandbox.file_policy.digest⟩⟩ : SourceEndAccessorModel.Question))
+            (.CorruptStore : SourceEndReceiptModel.Journal)
+
+theorem first_payload : Contract base Read Ctor := by
+  intro world binding snapshot id sources row recovered first
+  letI : Representations := R
+  obtain ⟨key, plan, hand, saved, keyRead, planRead, handRead, savedRead, keyEq, _, _, _⟩ :=
+    RecoveredRecord.retained_plan Q world binding snapshot id sources row recovered first
+  subst key
+  obtain ⟨capture, retained, _, fullRead, cloned⟩ := RetainedFull.first_record_full Q id sources row first
+  refine ⟨plan, hand, saved, capture, planRead, handRead, savedRead, retained, fullRead, cloned, ?_⟩
+  intro observed agreement
+  classical
+  have equal : RecoveredQuestion.receipt saved.end_receipt = observed := by
+    rw [ReceiptGuard.compare] at agreement
+    by_contra different
+    simp [different] at agreement
+  subst observed
+  rw [RecoveredSandbox.source_sandbox_contents]
+  simp only [bind_tc_ok]
+  cases Foundations.tableLookup id.key.sandbox world.sandboxes.entries.val with
+  | none => simp only [core.option.Option.ok_or, bind_tc_ok, Option.map_none]
+  | some sandbox =>
+    have made := RecoveredQuestion.of_constructor base Ctor SourceEndAccessorProof.constructor_complete_contract
+      world binding snapshot id sources row id.key plan hand saved capture sandbox recovered first
+      keyRead planRead handRead savedRead retained
+    simp only [fullRead, core.option.Option.ok_or, bind_tc_ok, cloned, made, Option.map_some]
+
+/-- Exercise this same payload contract on the historical Pause with a retained sandbox. -/
+theorem on_retained_sandbox (read : @Row R → Result (Option SourceEndAccessorModel.Full))
+    (ctor : SourceEndAccessorModel.Constructor) (contract : Contract base read ctor)
+    (seed : @Row R) (s : @Sources R) (box : RecoveredQuestion.OriginSandbox) :
+    RecoveredQuestion.Case.OnFirst base ctor seed box := by
+  letI : Representations := R
+  let world := RecoveredSandbox.oneSandbox box
+  let id := SourceOrigin.Historical.Case.identity
+  let row := RecoveredQuestion.Case.row base seed
+  obtain ⟨history, sandbox⟩ := RecoveredSandbox.history_with_one_sandbox box
+  obtain ⟨plan, hand, saved, capture, found, handEq, savedEq, capEq, got, cloned, endOK⟩ :=
+    contract world SourceOrigin.Historical.Case.binding SourceOrigin.Historical.Case.snapshot id
+      (RecoveredQuestion.Case.sources base seed s) row history (RecoveredQuestion.Case.first base seed s)
+  have expected : model.World.operation_plan world id.key = .ok (some RecoveredQuestion.Case.plan) :=
+    RecoveredQuestion.Case.lookup
+  rw [expected] at found
+  have planEq := Option.some.inj (Result.ok_injective found)
+  subst plan
+  have hhand : some RecoveredQuestion.Case.hand = some hand := handEq
+  cases hhand
+  have hsaved : some RecoveredQuestion.Case.saved = some saved := savedEq
+  cases hsaved
+  have hcap : some RecoveredQuestion.Case.captured = some capture := capEq
+  cases hcap
+  let receipt := RecoveredQuestion.receipt RecoveredQuestion.Case.saved.end_receipt
+  have agrees : ReceiptGuard.different RecoveredQuestion.Case.saved.end_receipt receipt = .ok false := by
+    rw [ReceiptGuard.compare]; simp [receipt]
+  have delivered := endOK receipt agrees
+  have lookup := RecoveredSandbox.source_sandbox_contents world id.key.sandbox
+  have table := Result.ok_injective (lookup.symm.trans sandbox)
+  rw [show model.World.sandbox_record world id.key.sandbox = .ok (some box) from sandbox, table] at delivered
+  simp only [core.option.Option.ok_or, bind_tc_ok, got, cloned, Option.map_some] at delivered
+  unfold RecoveredQuestion.Case.OnFirst
+  cases construction : ctor (RecoveredQuestion.identity id.key RecoveredQuestion.Case.plan.epoch
+      RecoveredQuestion.Case.plan.generation RecoveredQuestion.Case.saved.vm)
+      RecoveredQuestion.Case.captured.full (RecoveredQuestion.requirement base row) receipt
+      (RecoveredQuestion.policy box.policy) ⟨box.file_policy.digest⟩ <;>
+    simp_all [bind_tc_ok, row, receipt, id]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.RecoveredPayload
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredPayload.first_payload
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.RecoveredPayload.on_retained_sandbox

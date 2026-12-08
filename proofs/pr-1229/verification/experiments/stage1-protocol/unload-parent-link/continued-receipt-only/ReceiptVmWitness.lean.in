@@ -1,0 +1,209 @@
+import ReceiptVmProof
+import ReceiptVmInput
+import ReceiptVmCarriers
+
+import WorkOutcomes
+
+open Aeneas Aeneas.Std SandproofJointRow
+namespace SandboxModel.Stage1Protocol.ReceiptVm.Witness
+open RecoveredRowValidation ReceiptVmInput
+
+private abbrev origins : Representations := by constructor <;> exact Unit
+local instance types : Representations := { origins with
+  sandbox_controller_core_model_World := Bool
+  sandbox_controller_core_ids_OperationId := U64
+  sandbox_controller_core_ids_SandboxId := U64
+  sandproof_protocol_lifecycle_digest_ContentDigest := Array U8 32#usize
+  sandbox_controller_core_ids_VmId := SandproofSourceOriginRust.sandbox_controller_core.ids.VmId
+  sandbox_controller_core_capture_continuation_CaptureWorkEndReceipt :=
+    SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt }
+
+section
+open SandproofSourceOriginRust.sandbox_controller_core
+deriving instance DecidableEq for model.SnapshotManifestRef, capture.continuation.CaptureSealEnd,
+  capture.continuation.CaptureWorkEnd, capture.continuation.CaptureWorkEndReceipt
+end
+
+private def completeEq (a b : SandproofSourceOriginRust.sandbox_controller_core.capture.continuation.CaptureWorkEndReceipt) :
+    Bool := decide (a = b)
+
+private def receipt : Receipt := ⟨workBinding, endBinding, .NeverReleased none⟩
+private def saved : Saved := ⟨savedVm, receipt⟩
+local macro "fillFields" : tactic =>
+  `(tactic| repeat' first | exact (.Unload () ()) | exact () | exact workBinding | exact none | exact default | constructor)
+private def seed : Row := by fillFields
+private def baseCapture : Capture := by fillFields
+private def fullRequest := { baseCapture.full with
+  state_bytes := stateBytes, memory_bytes := memoryBytes,
+  disk_bytes := diskBytes, api_timeout_ms := apiTimeout, worker_timeout_ms := workerTimeout }
+private def cap : Capture := { baseCapture with
+  full := fullRequest, operation := operation, reserved_material_bytes := reserved,
+  «end» := some (.NeverReleased workBinding none) }
+
+/-- The only field that varies between the three rows. -/
+private def row (vm : Option Vm) : Row :=
+  { seed with capture := some cap, work := {seed.work with anchor := {seed.work.anchor with
+    «local» := {seed.work.anchor.local with sandbox := sandbox},
+    native := {seed.work.anchor.native with generation := generation, current_vm := vm} } } }
+private def baseHand : Handoff := by fillFields
+private def hand : Handoff := { baseHand with eligibility := .Revoked, original_continuation := some saved }
+private def basePlan : Plan := by fillFields
+private def retained : Plan := { basePlan with key := ⟨sandbox, operation⟩, generation := generation, epoch := epoch, capture := some hand }
+private def sb : Sandbox := by fillFields
+
+private def numberEq (a b : U64) : Bool := decide (a = b)
+private def digestEq (a b : Array U8 32#usize) : Bool := decide (a = b)
+
+private abbrev unused : Calls := by constructor <;> intros <;> exact .fail .panic
+-- Concrete per-symbol inputs to the extracted validator, getter, equality and clones.
+-- The SQLite control supplies those results with production implementations.
+local instance calls : Calls := { unused with
+  sandbox_controller_core_capture_continuation_CaptureWorkEndReceipt_Insts_CoreCmpPartialEqCaptureWorkEndReceipt_eq :=
+    fun a b => .ok (completeEq a b)
+  sandbox_controller_core_ids_VmId_Insts_CoreCmpPartialEqVmId_eq := fun a b => .ok (numberEq a b)
+  sandbox_controller_core_model_World_operation_plan := fun _ k =>
+    .ok (if numberEq k.sandbox sandbox && numberEq k.operation operation then some retained else none)
+  sandbox_controller_core_model_World_sandbox_record := fun hasSandbox id =>
+    .ok (if hasSandbox && numberEq id sandbox then some sb else none)
+  sandbox_controller_core_capture_CaptureHandoff_impl_original_continuation := fun h => .ok h.original_continuation
+  sandbox_controller_core_capture_CaptureHandoff_impl_eligibility := fun h => .ok h.eligibility
+  sandbox_controller_core_capture_RestoreEligibility_Insts_CoreCmpPartialEqRestoreEligibility_eq :=
+    fun a b => .ok (match a, b with
+      | .Revoked, .Revoked | .Capturing, .Capturing | .Recoverable, .Recoverable => true
+      | _, _ => false)
+  sandbox_controller_core_model_OperationKey_Insts_CoreCmpPartialEqOperationKey_eq :=
+    fun a b => .ok (numberEq a.sandbox b.sandbox && numberEq a.operation b.operation)
+  sandproof_protocol_internal_NodeIdentity_Insts_CoreCmpPartialEqNodeIdentity_eq := fun _ _ => .ok true
+  sandproof_protocol_ResourceRef_Insts_CoreCmpPartialEqResourceRef_eq := fun _ _ => .ok true
+  sandproof_protocol_lifecycle_digest_ContentDigest_Insts_CoreCmpPartialEqContentDigest_eq := fun a b => .ok (digestEq a b)
+  sandproof_protocol_lifecycle_identity_IncarnationId_Insts_CoreCmpPartialEqIncarnationId_eq := fun _ _ => .ok true
+  sandproof_protocol_lifecycle_identity_CaptureId_Insts_CoreCmpPartialEqCaptureId_eq := fun _ _ => .ok true
+  sandproof_protocol_lifecycle_identity_OperationBinding_Insts_CoreCmpPartialEqOperationBinding_eq := fun _ _ => .ok true
+  capture_SourceProcessIdentity_Insts_CoreCmpPartialEqSourceProcessIdentity_eq := fun _ _ => .ok true
+  capture_work_FullCaptureWorkRequest_valid := fun _ => .ok true
+  controller_lifecycle_inbox_source_work_full_reservation := fun _ => .ok (.Ok reserved)
+  controller_lifecycle_inbox_source_work_full_RECORD_BYTES := .ok 131072#usize
+  controller_lifecycle_inbox_source_work_full_end_reserved_record_bytes := fun _ => .ok (.Ok encodedBytes)
+  controller_lifecycle_inbox_source_work_full_end_validate_record := fun _ => .ok (.Ok ())
+  controller_lifecycle_inbox_source_work_full_end_SourceWorkRecord_capture_work_end_receipt :=
+    fun r => match r.capture.bind (·.«end») with
+    | some (.NeverReleased binding none) => .ok (.Ok (some ⟨binding, endBinding, .NeverReleased none⟩))
+    | _ => .fail .panic
+  controller_lifecycle_inbox_source_work_full_SourceWorkRecord_full_capture := fun r => .ok (r.capture.map (·.full))
+  controller_lifecycle_inbox_source_work_SourceWork_impl_requirement := fun w => .ok w.requirement
+  capture_work_FullCaptureWorkRequest_Insts_CoreCloneClone_clone := fun f => .ok f
+  capture_source_SourceObservationRequirement_Insts_CoreCloneClone_clone := fun r => .ok r
+  sandbox_controller_core_model_NetworkPolicy_Insts_CoreCloneClone_clone := fun p => .ok p }
+
+open controller.lifecycle_inbox.source_work
+
+private theorem bound (vm : Option Vm) :
+    full.validate.full_binding (row vm) cap.full = .ok (.Ok ()) := by
+  have op : (row vm).work.anchor.request.request.operation = .Unload () () := rfl
+  have fv : capture.work.FullCaptureWorkRequest.valid cap.full = .ok true := rfl
+  have eqOperationBinding (a b : sandproof_protocol.lifecycle.identity.OperationBinding) :
+      sandproof_protocol.lifecycle.identity.OperationBinding.Insts.CoreCmpPartialEqOperationBinding.eq a b = .ok true := rfl
+  have eqIncarnationId (a b : sandproof_protocol.lifecycle.identity.IncarnationId) :
+      sandproof_protocol.lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq a b = .ok true := rfl
+  have eqCaptureId (a b : sandproof_protocol.lifecycle.identity.CaptureId) :
+      sandproof_protocol.lifecycle.identity.CaptureId.Insts.CoreCmpPartialEqCaptureId.eq a b = .ok true := rfl
+  have sameDigest : sandproof_protocol.lifecycle.digest.ContentDigest.Insts.CoreCmpPartialEqContentDigest.eq cap.full.pause.source_work_binding (row vm).work.requirement.work_binding = .ok true := by rfl
+  have eqNodeIdentity (a b : sandproof_protocol.internal.NodeIdentity) :
+      sandproof_protocol.internal.NodeIdentity.Insts.CoreCmpPartialEqNodeIdentity.eq a b = .ok true := rfl
+  have eqResourceRef (a b : sandproof_protocol.ResourceRef) :
+      sandproof_protocol.ResourceRef.Insts.CoreCmpPartialEqResourceRef.eq a b = .ok true := rfl
+  have eqSourceProcessIdentity (a b : capture.SourceProcessIdentity) :
+      capture.SourceProcessIdentity.Insts.CoreCmpPartialEqSourceProcessIdentity.eq a b = .ok true := rfl
+  simp [full.validate.full_binding, SourceWork.request, op, fv, core.cmp.PartialEq.ne.trait_default,
+    core.cmp.PartialEq.ne.default,
+    eqOperationBinding, eqIncarnationId, eqCaptureId, sameDigest, eqNodeIdentity, eqResourceRef, eqSourceProcessIdentity]
+
+private theorem validated (vm : Option Vm) (w : World) : validate (row vm) w = .ok (.Ok ()) := by
+  have present : (row vm).capture = some cap := rfl
+  have key := key_present (row vm) cap present
+  have found : sandbox_controller_core.model.World.operation_plan w (rowKey (row vm) cap) = .ok (some retained) := rfl
+  have sameKey : sandbox_controller_core.model.OperationKey.Insts.CoreCmpPartialEqOperationKey.eq retained.key
+      (rowKey (row vm) cap) = .ok true := rfl
+  have reservedFull : full.reservation cap.full = .ok (.Ok reserved) := rfl
+  have size : full.end.reserved_record_bytes cap = .ok (.Ok encodedBytes) := rfl
+  have limit : full.RECORD_BYTES = .ok 131072#usize := rfl
+  have checked : full.end.validate_record (row vm) = .ok (.Ok ()) := rfl
+  have handoff : sandbox_controller_core.capture.CaptureHandoff.impl.eligibility hand = .ok .Revoked := rfl
+  have revoked : sandbox_controller_core.capture.RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq
+      .Revoked .Revoked = .ok true := rfl
+  have small : ¬ (131072 : Nat) < encodedBytes.val := by decide
+  have gen : (row vm).work.anchor.native.generation = retained.generation := rfl
+  have someHand : retained.capture = some hand := rfl
+  have amount : cap.reserved_material_bytes = reserved := rfl
+  have noBytes : cap.material_bytes = none := rfl
+  have noWorker : cap.worker = none := rfl
+  have noAction : cap.action = none := rfl
+  have noComplete : cap.completed = none := rfl
+  have ended : cap.end = some (.NeverReleased workBinding none) := rfl
+  simp [validate, full.validate.validate_record, present, bound vm, core.result.Result.map_err,
+    core.result.Result.Insts.CoreOpsTry.branch, core.option.Option.ok_or, key, found,
+    core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+    sameKey,
+    core.option.Option.is_none, core.option.Option.is_some, SandproofFoundationsRust.core.option.Option.is_some_and,
+    full.validate.validate_record.closure_3.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
+    SandproofJointRow.core.option.Option.is_some_and, SandproofJointRow.core.option.Option.as_ref,
+    SandproofFoundationsRust.core.option.Option.as_ref,
+    gen, someHand, amount, noBytes, noWorker, noAction, noComplete, ended,
+    reservedFull, size, limit, checked, handoff, revoked, small]
+
+private theorem prior (vm : Option Vm) (w : World) : EqualReceipt (row vm) cap w retained hand saved := by
+  refine ⟨rfl, ⟨rfl, rfl, rfl⟩, ?_, rfl, ?_⟩
+  · exact validated vm w
+  · change Result.ok (completeEq receipt receipt) = _
+    simp [completeEq]
+
+private theorem tail (vm : Option Vm) : Tail (row vm) cap true sb := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+private def expected := question (row none) cap retained saved sb
+
+/-- One plan and complete output, even for an absent VM or a present distinct VM. -/
+theorem counterexamples :
+    work (row none) true = .ok (.Err .CorruptStore) ∧ wrong (row none) true = .ok (.Ok (some expected)) ∧
+    work (row (some otherVm)) true = .ok (.Err .CorruptStore) ∧
+    wrong (row (some otherVm)) true = .ok (.Ok (some expected)) ∧ expected.identity.vm = savedVm := by
+  exact ⟨missing _ _ _ _ _ _ (prior _ true) rfl, constructs _ _ _ _ _ _ _ (prior _ true) (tail _),
+    different _ _ _ _ _ _ otherVm (prior _ true) rfl (by rfl), constructs _ _ _ _ _ _ _ (prior _ true) (tail _), rfl⟩
+
+theorem positive : work (row (some saved.vm)) true = .ok (.Ok (some expected)) ∧
+    wrong (row (some saved.vm)) true = .ok (.Ok (some expected)) :=
+  ⟨matching _ _ _ _ _ _ _ (prior _ true) (tail _) (by rfl), constructs _ _ _ _ _ _ _ (prior _ true) (tail _)⟩
+
+theorem rejects : ¬ Contract wrong := by
+  intro valid
+  have refused := valid _ _ _ _ _ _ (prior none true) (by rfl)
+  rw [counterexamples.2.1] at refused
+  cases Result.ok_injective refused
+
+/-- With the retained plan still present, removing only the sandbox lookup result
+    masks the return-value difference for every current VM. -/
+theorem absent_sandbox (current : Option Vm) :
+    work (row current) false = .ok (.Err .CorruptStore) ∧
+    wrong (row current) false = .ok (.Err .CorruptStore) := by
+  have prior := prior current false
+  have refused := missing_sandbox _ _ _ _ _ _ prior (by rfl)
+  letI : DecidableEq Vm := inferInstanceAs (DecidableEq U64)
+  have same : work (row current) false = wrong (row current) false := by
+    by_contra diff
+    exact ((value_difference_iff _ _ _ _ _ _ prior (fun _ => rfl)).mp diff).2 refused
+  exact ⟨same.trans refused, refused⟩
+
+/-- The receipt-only parent violates the original error biconditional on the absent-VM witness. -/
+theorem fails_stop_contract : ¬ WorkOutcomes.StopContract wrong := by
+  intro contract
+  have mismatch := (WorkOutcomes.first_error_iff (row none) true .CorruptStore).1 counterexamples.1
+  have rejected := (contract.2 (row none) true .CorruptStore).2 mismatch
+  rw [counterexamples.2.1] at rejected
+  simp at rejected
+
+end SandboxModel.Stage1Protocol.ReceiptVm.Witness
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.counterexamples
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.positive
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.rejects
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.absent_sandbox
+#audit_controller_proof SandboxModel.Stage1Protocol.ReceiptVm.Witness.fails_stop_contract

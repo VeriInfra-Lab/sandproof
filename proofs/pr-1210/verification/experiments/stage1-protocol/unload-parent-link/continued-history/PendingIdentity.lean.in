@@ -1,0 +1,44 @@
+import SandboxModel.Lifecycle.Protocol.SourceOrigin.Core
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin
+open sandbox_controller_core
+
+theorem history_without_current (world : World) (b : controller.internal_inbox.model.InternalLocalBinding)
+    (v : Native) (empty : v.current_operation = none) : history world b v = .ok none := by
+  simp [history, controller.lifecycle_inbox.source_work.full.continuation.historical_identity,
+    empty, core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+
+theorem history_non_pause (world : World) (b : controller.internal_inbox.model.InternalLocalBinding)
+    (v : Native) (op : model.Operation) (found : v.current_operation = some op)
+    (kind : op.kind ≠ .Pause) : history world b v = .ok none := by
+  have step : core.option.Option.Insts.CoreOpsTry_traitTry.branch (some op) =
+      .ok (.Continue op) := rfl
+  have notPause : core.cmp.PartialEq.ne.trait_default
+      model.OperationKind.Insts.CoreCmpPartialEqOperationKind op.kind .Pause = .ok true := by
+    simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, kind_eq, kind]
+  unfold history controller.lifecycle_inbox.source_work.full.continuation.historical_identity
+  rw [found, step]
+  simp only [bind_tc_ok, notPause, if_true]
+  have byOwner : ∃ x, core.cmp.PartialEq.ne.trait_default
+      ids.TenantId.Insts.CoreCmpPartialEqTenantId v.owner b.owner = .ok x := by
+    simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+      ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]
+    scalar_tac
+  have byPhase : ∃ x, core.cmp.PartialEq.ne.trait_default
+      model.Phase.Insts.CoreCmpPartialEqPhase v.phase .Running = .ok x := by
+    cases hp : v.phase <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+      model.Phase.Insts.CoreCmpPartialEqPhase.eq, model.Phase.read_discriminant]
+  have byEffects : ∃ x, SandproofSourceOriginRust.alloc.vec.Vec.is_empty Global v.uncertain_actions = .ok x :=
+    ⟨_, rfl⟩
+  obtain ⟨x, hx⟩ := byOwner
+  obtain ⟨y, hy⟩ := byPhase
+  obtain ⟨z, hz⟩ := byEffects
+  cases x <;> cases y <;> cases z <;> cases v.terminal <;>
+    simp only [hx, hy, hz, bind_tc_ok, Bool.false_eq_true, if_false, if_true]
+
+end SandboxModel.Stage1Protocol.SourceOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.history_without_current
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.history_non_pause

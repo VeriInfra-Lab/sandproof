@@ -1,0 +1,74 @@
+import HistorySqlParentPort
+import HistorySqlPrefix
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+open SourceKeyEncode (Fields)
+
+/-- On the real parent, the first SQLite failure in the continued-source load
+precedes receipt scanning and source-question encoding. -/
+theorem version_error (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c))
+    {Node : Type} {f : Fields} (reader : SqlPrefix.Adapters c Node f) (ports : SourceMetadataView.Ports Node f)
+    (a : Adapters (sharedError r) c) (other : @ParentCalls (types (sharedError r))) :
+    letI : Representations := types (sharedError r)
+    letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection)
+      (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation)
+      (vm : SandproofSourceOriginRust.sandbox_controller_core.ids.VmId) (e : SandproofSqliteSession.SqlError),
+      let b : SourceOrigin.Historical.Binding := ⟨rd.localValue.sandbox, rd.localValue.owner, rd.localValue.operation⟩
+      let v := Snapshot.native (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+      ¬ NativeReadiness.CompletedOriginal (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+        (NativeCompletion.binding (r := base (sharedError r)) rd.localValue) →
+      SourceOrigin.Historical.Eligible b v op vm →
+      SourceOrigin.Historical.Recorded input.world b op (SourceOrigin.Historical.candidate b v op vm) →
+      ParentCalls.transactionConnection tx = .ok conn →
+      conn.current.single.canonical.prepare SourceMetadataView.queryVersionSql = .ok (.Err e) →
+      Errors.NoQuestion h s tx ns intent now input (.Sqlite e) := by
+  letI : Representations := types (sharedError r)
+  letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  intro E h s tx ns intent now input rd conn op vm e b v incomplete eligible recorded deref failure
+  exact load_error r c ops reader ports a other rd conn op vm (.Sqlite e) incomplete eligible recorded deref
+    (SqlPrefix.version_prepare_error c reader ports conn e failure)
+
+theorem numbers_error (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c))
+    {Node : Type} {f : Fields} (reader : SqlPrefix.Adapters c Node f) (ports : SourceMetadataView.Ports Node f)
+    (a : Adapters (sharedError r) c) (other : @ParentCalls (types (sharedError r))) :
+    letI : Representations := types (sharedError r)
+    letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection)
+      (op : SandproofSourceOriginRust.sandbox_controller_core.model.Operation)
+      (vm : SandproofSourceOriginRust.sandbox_controller_core.ids.VmId) (count : I64) (e : SourceMetadataView.SqlError),
+      let b : SourceOrigin.Historical.Binding := ⟨rd.localValue.sandbox, rd.localValue.owner, rd.localValue.operation⟩
+      let v := Snapshot.native (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+      ¬ NativeReadiness.CompletedOriginal (NativeCompletion.snapshot (r := base (sharedError r)) rd.native)
+        (NativeCompletion.binding (r := base (sharedError r)) rd.localValue) →
+      SourceOrigin.Historical.Eligible b v op vm →
+      SourceOrigin.Historical.Recorded input.world b op (SourceOrigin.Historical.candidate b v op vm) →
+      ParentCalls.transactionConnection tx = .ok conn →
+      let db := SqlConnection.connection conn reader.noRows
+      SourceLoadErrorsSpec.FormatPrefix ports db →
+      SourceMetadataView.queryCount db = .ok (.Ok count) →
+      SourceMetadataView.queryNumbers db = .ok (.Err e) →
+      Errors.NoQuestion h s tx ns intent now input (.Sqlite e.original) := by
+  letI : Representations := types (sharedError r)
+  letI : ParentCalls := calls (sharedError r) c (SqlPrefix.calls c ops reader ports) (preserve r c a) other
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  intro E h s tx ns intent now input rd conn op vm count e b v incomplete eligible recorded deref db stage hc hn
+  apply load_error r c ops reader ports a other rd conn op vm (.Sqlite e.original) incomplete eligible recorded deref
+  unfold SqlPrefix.load
+  rw [SourceLoadErrors.numbers_error_precedes_count_guard ports db stage count e hc hn]
+  simp only [bind_tc_ok]
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql.version_error
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.Sql.numbers_error

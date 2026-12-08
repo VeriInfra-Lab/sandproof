@@ -1,0 +1,57 @@
+import WorkParentPrefix
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+theorem constructs_with_recovered_key (base : Base) : ConstructorCall base (actual base) := by
+  intro late row world key plan hand saved observed box full req copy net
+    keyRead planRead handRead savedRead valid got same machine boxRead fullRead requirement cloned policy
+  unfold keyOf at keyRead
+  unfold planAt at planRead
+  unfold sandboxAt at boxRead
+  unfold fullOf at fullRead
+  have vm := SourceSavedQuestionProof.option_vm_eq (some saved.vm) (some saved.vm)
+  simp only [actual, Actual.controller.lifecycle_inbox.source_work.full.continuation.work, keyRead, planRead,
+    core.option.Option.ok_or, bind_tc_ok, core.result.Result.Insts.CoreOpsTry.branch,
+    handRead, CaptureCallerRust.sandbox_controller_core.core.option.Option.and_then, late.onOriginal,
+    SandproofSourceOriginRust.sandbox_controller_core.capture.CaptureHandoff.impl.original_continuation,
+    savedRead, valid, got, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, same,
+    machine, vm,
+    decide_true, boxRead, fullRead,
+    SourceSavedQuestionProof.clone_full, requirement, cloned, policy]
+  rfl
+
+/-- Historical identity, the actual first row, and both lookups share one World.
+    The remaining receipt and copying conditions name exactly the later call sites. -/
+theorem first_constructs (base : Base) (late : Later base) (world : SourceOrigin.World)
+    (b : SourceOrigin.Historical.Binding) (snapshot : SourceOrigin.Native) (id : SourceOrigin.Identity)
+    (sources : @RecordSelect.Sources (rowReps base)) (row : Row base)
+    (historical : SourceOrigin.history world b snapshot = .ok (some id))
+    (firstRow : RecoveredRecord.First (RecoveredQuestion.questionReps base) id sources row) :
+    letI : SandproofUnloadContinuedReady.Representations := rowReps base
+    ∃ plan hand saved capture,
+      planAt world id.key = .ok (some plan) ∧ plan.capture = some hand ∧
+      hand.original_continuation = some saved ∧ row.capture = some capture ∧
+      ∀ observed box req copy net,
+        late.validate row world = .ok (.Ok ()) → late.receipt row = .ok (.Ok (some observed)) →
+        late.compareReceipt.eq saved.end_receipt observed = .ok true →
+        row.work.anchor.native.current_vm = some saved.vm → sandboxAt world id.key.sandbox = .ok (some box) →
+        late.requirement row.work = .ok req → late.cloneRequirement req = .ok copy →
+        late.cloneNetwork box.policy = .ok net →
+        actual base late row world = (do
+          let answer ← late.construct id capture.full copy observed net box.file_policy
+          .ok (.Ok (some answer))) := by
+  letI : SandproofUnloadContinuedReady.Representations := rowReps base
+  obtain ⟨key, plan, hand, saved, keyRead, found, capturePlan, savedRead, keyEq, epoch, gen, vm⟩ :=
+    RecoveredRecord.retained_plan (RecoveredQuestion.questionReps base) world b snapshot id sources row historical firstRow
+  subst key
+  obtain ⟨capture, retained, _, full, _⟩ := RetainedFull.first_record_full
+    (RecoveredQuestion.questionReps base) id sources row firstRow
+  refine ⟨plan, hand, saved, capture, found, capturePlan, savedRead, retained, ?_⟩
+  intro observed box req copy net valid got equal machine sandbox requirement cloned policy
+  have call := constructs_with_recovered_key base late row world id.key plan hand saved observed box
+    capture.full req copy net keyRead found capturePlan savedRead valid got equal machine sandbox full requirement cloned policy
+  simpa only [epoch, gen, vm] using call
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.constructs_with_recovered_key
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.first_constructs

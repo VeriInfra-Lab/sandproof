@@ -1,0 +1,50 @@
+import GetterConstruction
+
+open Aeneas Aeneas.Std
+namespace SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example
+
+open GetterParent.Case
+open SourceEndReceiptValues
+
+variable (base : Base)
+local notation "B" => GetterRow.getterBase base
+
+def ports := GetterParent.calls base ReceiptGuard.Original (calls base (LocalCase.calls B)) io
+
+def expected (k : Key) (box : RecoveredQuestion.OriginSandbox) :=
+  GetterConstruction.answer base ⟨k, plan.epoch, plan.generation, saved.vm⟩ noRequestCapture.full
+    ((GetterRow.requirement base).symm noRequestSaved.work.requirement) seen box
+
+def Contract (run : Run B) (box : RecoveredQuestion.OriginSandbox) : Prop :=
+  run (ports base) (source base) (world box) = .ok (.Ok (some (expected base key box)))
+
+theorem found :
+    (ports base).receipt (source base) = .ok (.Ok (some saved.end_receipt)) := by
+  have atSource : (ports base).receipt (source base) = GetterTransport.mapRead (ReceiptGuard.Original io noRequestSaved) :=
+    GetterParent.Case.on_source base ReceiptGuard.Original
+  have got : ReceiptGuard.Original io noRequestSaved = .ok (.Ok (some seen)) :=
+    (SourceEndAccessorProof.getter_actual_contract io noRequestSaved represented_no_request).trans
+      ReceiptGuard.Case.expected_on_row
+  rw [atSource, got]
+  simp [GetterTransport.mapRead, seen, ReceiptGuard.Case.expected, ReceiptGuard.Case.saved,
+    GetterTransport.restore, GetterTransport.toOriginSeal]
+
+theorem equal : LocalCase.compare.eq saved.end_receipt saved.end_receipt = .ok true := by
+  simp [LocalCase.compare, EndComparison.receipt_eq]
+
+theorem normal (box : RecoveredQuestion.OriginSandbox) : Contract base (actual B) box := by
+  letI : Base := rowReps B
+  have made := constructs_with_recovered_key B (ports base) (source base) (world box)
+    key plan hand saved saved.end_receipt box noRequestCapture.full (source base).work.requirement
+    (source base).work.requirement box.policy (key_read base) (plan_read box) rfl rfl rfl (found base) equal rfl
+    (box_read box) (full_read base) (reads_requirement base _) (copies_requirement base _) (copies_policy _)
+  have q : (source base).work.requirement = (GetterRow.requirement base).symm noRequestSaved.work.requirement := rfl
+  simpa only [q, Contract, ports, GetterParent.calls, calls, expected, GetterConstruction.answer,
+    SourceEndAccessorActual.capture.continuation.OriginalContinueWorkRequest.from_ended_source, bind_tc_ok,
+    show RecoveredQuestion.receipt ReceiptGuard.Case.saved = seen from rfl] using made
+
+end SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example.found
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example.equal
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.WorkParent.GetterConstruction.Example.normal

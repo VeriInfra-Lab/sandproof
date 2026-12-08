@@ -1,0 +1,110 @@
+import SandboxModel.Lifecycle.Protocol.ValidatedInboxOrigin
+import SandboxModel.Lifecycle.Protocol.InboxLoadSuccess
+import SandboxModel.Lifecycle.Protocol.InboxOriginProofs
+
+open Aeneas Aeneas.Std SandproofStage1RequestRust
+open sandproof_controller_service sandproof_controller_service.capture
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_protocol.lifecycle.authority sandproof_protocol.lifecycle.identity
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+open InboxLoad OriginSelection
+
+/-- A successful load and a full Unload lookup select and clone a complete
+execution intent in the same session, using the extracted selector. -/
+theorem loaded_lookup_selects_execution {R T N U B E : Type}
+    (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (src : IncarnationId) (cap : CaptureId)
+    (operation : intent.request.operation = .Unload src cap) (s e : Usize)
+    (hit : inbox.find intent = .ok (.Ok (some (s, e)))) :
+    ∃ (session : Session) (entry selected : Entry),
+      inbox.sessions.val[s.val]? = some session ∧ session.entries.val[e.val]? = some entry ∧
+      entry.intent = intent ∧ inbox.state s e = .ok (InboxState.workState session entry) ∧
+      session.current_execution_origin = .ok (some selected) ∧ LastOrigin session.entries.val selected ∧
+      AcceptedLifecycleIntent.Insts.CoreCloneClone.clone selected.intent = .ok selected.intent := by
+  rw [load_control_flow_refines] at loaded
+  obtain ⟨_, _, bytes, _, afterBytes, afterDecode, _, _, _, decoded, _, _, _, _, validated⟩ :=
+    load_success_body io _ _ inbox before after loaded
+  obtain ⟨session, entry, selected, hs, he, full, state, chosen, last⟩ :=
+    validated_lookup_has_origin saved terminal renewal unload graphic graphicLaw inbox
+      (represented afterBytes (alloc.vec.Vec.deref bytes) inbox afterDecode decoded)
+      validated intent src cap operation s e hit
+  exact ⟨session, entry, selected, hs, he, full, state, (candidate_full_contract session).trans
+    (congrArg Result.ok chosen), last, InboxRecord.AcceptedLifecycleIntent_clone selected.intent⟩
+
+/-- The stored Create behind the Unload is returned with its full accepted intent. -/
+theorem concrete_create_witness :
+    InboxAppend.Values.afterUnload.current_execution_origin = .ok (some InboxAppend.Values.createEntry) ∧
+    AcceptedLifecycleIntent.Insts.CoreCloneClone.clone InboxAppend.Values.createEntry.intent =
+      .ok InboxAppend.Values.createEntry.intent := by
+  exact ⟨(candidate_full_contract _).trans (congrArg Result.ok create_unload_selects_create.2),
+    InboxRecord.AcceptedLifecycleIntent_clone _⟩
+
+/-- A valid envelope without an execution history fails lineage and the actual selector returns None. -/
+theorem concrete_unload_alone :
+    Validation.ValidEnvelope (InboxLookup.Witness.entry 1#u64).intent EnvelopeValues.context ∧
+    (InboxLookup.Witness.session 1#u64).validate_execution_lineage = .ok (.Err .CorruptStore) ∧
+    (InboxLookup.Witness.session 1#u64).current_execution_origin = .ok none := by
+  obtain ⟨valid, corrupt, absent⟩ := unload_alone_needs_lineage
+  exact ⟨valid, corrupt, (candidate_full_contract _).trans (congrArg Result.ok absent)⟩
+
+private def laterResume := InboxRecord.pendingEntry (InboxAppend.Values.resume 1#u64 2#u64)
+private def priorUnload := InboxRecord.pendingEntry InboxAppend.Values.unload
+private def resumedSession : Session := { InboxAppend.Values.afterUnload with
+  current_version := 3#u64,
+  entries := alloc.vec.Vec.from [InboxAppend.Values.createEntry, priorUnload, laterResume] (by scalar_tac) }
+private def resumedInbox := InboxAppend.Values.withSession resumedSession
+
+private theorem prior_at_one :
+    resumedInbox.find InboxAppend.Values.unload = .ok (.Ok (some (0#usize, 1#usize))) := by
+  have different : InboxAppend.Values.createEntry.intent.request.binding.key ≠
+      InboxAppend.Values.unload.request.binding.key := by
+    intro same
+    have seq := congrArg (·.sequence) same
+    exact (by decide : (1#u64 : U64) ≠ 2#u64) seq
+  have atEntry : InboxLookup.entrySpec InboxAppend.Values.unload resumedSession.entries.val 0 = .found 1 := by
+    change InboxLookup.entrySpec _ [InboxAppend.Values.createEntry, priorUnload, laterResume] 0 = .found 1
+    rw [InboxLookup.entrySpec, if_neg different, InboxLookup.entrySpec]
+    simp [show priorUnload.intent = InboxAppend.Values.unload from rfl]
+  have atInbox : InboxLookup.inboxSpec InboxAppend.Values.unload resumedInbox.sessions.val 0 = .found 0 1 := by
+    change InboxLookup.inboxSpec _ [resumedSession] 0 = .found 0 1
+    simp only [InboxLookup.inboxSpec, atEntry]
+  have hit := InboxLookup.find_outcome resumedInbox InboxAppend.Values.unload
+  rw [atInbox] at hit
+  obtain ⟨s, e, hs, he, hit⟩ := hit
+  have si : s = 0#usize := by scalar_tac
+  have ei : e = 1#usize := by scalar_tac
+  simpa only [si, ei] using hit
+
+/-- A historical Unload can still be found in a nonterminal session whose
+latest execution is an unattached Resume. The lookup's state records that it is stale. -/
+theorem stale_unload_can_select_later_resume :
+    ∃ (session : Session) (inbox : Inbox) (state : LifecycleWorkState) (selected : Entry),
+      inbox.sessions.val[0]? = some session ∧
+      session.validate_execution_lineage = .ok (.Ok ()) ∧
+      inbox.find InboxAppend.Values.unload = .ok (.Ok (some (0#usize, 1#usize))) ∧
+      inbox.state 0#usize 1#usize = .ok state ∧ state.intent = InboxAppend.Values.unload ∧
+      state.current = false ∧ state.terminal = false ∧
+      session.current_execution_origin = .ok (some selected) ∧
+      selected.intent = InboxAppend.Values.resume 1#u64 2#u64 ∧ selected.local_operation = none := by
+  refine ⟨resumedSession, resumedInbox, InboxState.workState resumedSession priorUnload, laterResume,
+    rfl, (InboxLineage.accepts_iff _).2 (by decide), prior_at_one, ?_, rfl, rfl, rfl, ?_, rfl, rfl⟩
+  · exact InboxState.state_contract resumedInbox 0#usize 1#usize (by decide) (by decide)
+  · rw [candidate_full_contract]
+    rfl
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.loaded_lookup_selects_execution
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.concrete_create_witness
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.concrete_unload_alone
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.stale_unload_can_select_later_resume

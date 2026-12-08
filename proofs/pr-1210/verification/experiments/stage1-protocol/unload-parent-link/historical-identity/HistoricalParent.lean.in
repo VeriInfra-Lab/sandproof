@@ -1,0 +1,61 @@
+import HistoricalTotal
+import HistoryParentCorrect
+
+open Aeneas Aeneas.Std SandproofUnloadFirstObservation
+namespace SandboxModel.Stage1Protocol.UnloadHistory.Parent
+open UnloadParentLink
+open UnloadFirstObservation.Parent (Intent SourceSnapshot)
+
+theorem unrecoverable_reader (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) :
+    letI : Representations := types r
+    letI : ParentCalls := calls r c ops a other
+    ∀ {E : Type} (h : host_contract.HostEvidence E) (s : serde_core.de.DeserializeOwned E)
+      (conn : rusqlite.Connection) (world : SourceOrigin.World) (ns : Str)
+      (b : controller.internal_inbox.model.InternalLocalBinding)
+      (v : controller.lifecycle_inbox.readiness.NativeCreateSnapshot),
+      (¬ SourceOrigin.Historical.Recoverable world ⟨b.sandbox, b.owner, b.operation⟩
+        (Snapshot.native (NativeCompletion.snapshot (r := base r) v))) →
+      ParentCalls.readContinuedRecords h s conn world ns b v = .ok (.Ok none) := by
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  letI : SandproofUnloadContinuedReady.Representations := reps c
+  letI : SandproofUnloadContinuedReady.Operations := install c ops
+  intro E h s conn world ns b v missing
+  let localValue : SandproofUnloadContinuedReady.controller.internal_inbox.model.InternalLocalBinding :=
+    ⟨b.sandbox, b.owner, b.operation⟩
+  let view := Snapshot.native (NativeCompletion.snapshot (r := base r) v)
+  have actual := no_history_skips_sql c ops (a.host h) (a.serde s) conn world ns localValue view
+    ((SourceOrigin.Historical.none_iff world _ view).mpr missing)
+  change (SandproofUnloadContinuedReady.controller.lifecycle_inbox.source_work.full.continuation.ready_records
+    (a.host h) (a.serde s) conn world ns localValue view >>= _) = _
+  rw [actual]
+  simp only [bind_tc_ok, Option.map_none]
+
+theorem incomplete_unrecoverable (r : Representations) (c : SandproofUnloadContinuedReady.Representations)
+    (ops : @SandproofUnloadContinuedReady.Operations (reps c)) (a : Adapters r c)
+    (other : @ParentCalls (types r)) :
+    letI : Representations := types r
+    letI : ParentCalls := calls r c ops a other
+    ∀ {E : Type} {h : host_contract.HostEvidence E} {s : serde_core.de.DeserializeOwned E}
+      {tx : rusqlite.transaction.Transaction} {ns : Str} {intent : Intent} {now : I64} {input : SourceSnapshot}
+      (rd : Errors.NativeRead h s tx ns intent now input) (conn : rusqlite.Connection),
+      ¬ NativeReadiness.CompletedOriginal (NativeCompletion.snapshot (r := base r) rd.native)
+        (NativeCompletion.binding (r := base r) rd.localValue) →
+      (¬ SourceOrigin.Historical.Recoverable input.world
+        ⟨rd.localValue.sandbox, rd.localValue.owner, rd.localValue.operation⟩
+        (Snapshot.native (NativeCompletion.snapshot (r := base r) rd.native))) →
+      ParentCalls.transactionConnection tx = .ok conn → Errors.NoQuestion h s tx ns intent now input .UnresolvedAction := by
+  letI : Representations := types r
+  letI : ParentCalls := calls r c ops a other
+  intro E h s tx ns intent now input rd conn incomplete missing deref
+  have gate : ParentCalls.hasCompletedOriginalExecution rd.native rd.localValue = .ok false := by
+    simpa [incomplete] using NativeCompletion.installed_contract (base r) (withReader r c ops a other) rd.native rd.localValue
+  exact Errors.continued_absent_skips_question ⟨rd, conn, gate, deref⟩
+    (unrecoverable_reader r c ops a other h s conn input.world ns rd.localValue rd.native missing)
+
+end SandboxModel.Stage1Protocol.UnloadHistory.Parent
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.unrecoverable_reader
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.Parent.incomplete_unrecoverable

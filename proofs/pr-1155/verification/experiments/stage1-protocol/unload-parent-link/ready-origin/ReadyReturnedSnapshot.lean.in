@@ -1,0 +1,361 @@
+import ReadyCurrentEntry
+
+open Aeneas Aeneas.Std Result
+
+namespace SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
+section Snapshot
+open SandproofUnloadBaseSnapshot RevisionReadErrors
+open controller.lifecycle_inbox.readiness.snapshot (ReadyCandidate base_snapshot)
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent AuthenticatedCenterContext)
+open sandbox_controller_core.model (World)
+
+private theorem successful_bind {α β : Type} (action : Result α) (next : α → Result β) (value : β)
+    (success : (action >>= next) = .ok value) :
+    ∃ result, action = .ok result ∧ next result = .ok value := by
+  cases action <;> simp_all
+
+/-- A Rust error residual cannot produce a successful candidate, even when converting the
+SQL error requires a separate fallible operation. -/
+private theorem residual_ne {α β γ : Type} (convert : core.convert.From β γ)
+    (residual : core.result.Result core.convert.Infallible γ) (value : α) :
+    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
+      α convert residual ≠ .ok (.Ok value) := by
+  cases residual with
+  | Ok impossible => cases impossible
+  | Err error =>
+    simp only [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual]
+    cases convert.from error <;> simp
+
+variable [Representations] [ops : Operations]
+variable {tx : rusqlite.transaction.Transaction} {ns : Str} {world : World}
+variable {intent : AcceptedLifecycleIntent} {ctx : AuthenticatedCenterContext}
+
+omit ops in
+private theorem checked_revision (row : I64)
+    (converted : core.result.Result U64 core.num.error.TryFromIntError) (version : U64)
+    (conversion : U64.Insts.CoreConvertTryFromI64TryFromIntError.try_from row = .ok converted)
+    (mapped : core.result.Result.map_err
+        base_snapshot.closure_3.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorJournalError
+        converted () = .ok (.Ok version)) :
+    0 ≤ row.val ∧ version = IScalar.hcast .U64 row := by
+  by_cases valid : 0 ≤ row.val <;>
+    simp [U64.Insts.CoreConvertTryFromI64TryFromIntError.try_from, valid] at conversion <;>
+    subst converted <;>
+    simp [core.result.Result.map_err,
+      base_snapshot.closure_3.Insts.CoreOpsFunctionFnOnceTupleTryFromIntErrorJournalError.call_once] at mapped
+  exact ⟨valid, mapped.symm⟩
+
+/-- The two operations for which the base reader may produce a Ready candidate. -/
+def SupportsBaseRead (op : sandproof_protocol.lifecycle.request.LifecycleOperation) : Prop :=
+  match op with
+  | .Create .. | .Resume .. => True
+  | _ => False
+
+/-- Probe material immediately before the separate Rust fill step. -/
+def Unfilled (candidate : ReadyCandidate) : Prop :=
+  candidate.actions.val = [] ∧ candidate.receipts.val = [] ∧
+    candidate.continuation = none ∧ candidate.source = none ∧ candidate.credential = none ∧
+    candidate.options = none ∧ candidate.ready_fact = none
+
+private def EveryReturn (post : ReadyCandidate → Prop)
+    (action : Result (core.result.Result ReadyCandidate JournalError)) : Prop :=
+  ∀ candidate, action = .ok (.Ok candidate) → post candidate
+
+omit ops in
+private theorem bind_returns {α : Type} {post : ReadyCandidate → Prop} (action : Result α)
+    (next : α → Result (core.result.Result ReadyCandidate JournalError))
+    (rest : ∀ value, EveryReturn post (next value)) : EveryReturn post (action >>= next) := by
+  intro candidate returned
+  obtain ⟨value, _, success⟩ := successful_bind _ _ _ returned
+  exact rest value candidate success
+
+omit ops in
+private theorem residual_returns {γ : Type} (post : ReadyCandidate → Prop)
+    (convert : core.convert.From JournalError γ) (residual : core.result.Result core.convert.Infallible γ) :
+    EveryReturn post (core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual
+      ReadyCandidate convert residual) := by
+  intro candidate returned
+  exact False.elim (residual_ne _ _ _ returned)
+
+omit ops in
+private theorem error_returns (post : ReadyCandidate → Prop) (error : JournalError) :
+    EveryReturn post (.ok (.Err error)) := by
+  intro candidate impossible
+  simp at impossible
+
+omit ops in
+private theorem value_returns (post : ReadyCandidate → Prop) (candidate : ReadyCandidate)
+    (holds : post candidate) : EveryReturn post (.ok (.Ok candidate)) := by
+  intro other returned
+  simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at returned
+  exact returned ▸ holds
+
+/-- The original reader can only return a base candidate for an input Create or Resume.
+Its seven probe-material fields start empty on every successful path. -/
+theorem successful_base_probe_inputs (candidate : ReadyCandidate)
+    (returned : base_snapshot tx ns world intent ctx = .ok (.Ok candidate)) :
+    SupportsBaseRead intent.request.operation ∧ Unfilled candidate := by
+  suffices allReturns : EveryReturn (fun c => SupportsBaseRead intent.request.operation ∧ Unfilled c)
+      (base_snapshot tx ns world intent ctx) from allReturns candidate returned
+  cases op : intent.request.operation <;> simp only [base_snapshot, op, SupportsBaseRead]
+  all_goals
+    repeat' first
+      | exact residual_returns _ _ _
+      | exact error_returns _ _
+      | exact value_returns _ _ ⟨True.intro, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      | (apply bind_returns; intro value)
+      | split
+
+/-- A full lookup hit precedes the operation check. The hit indices need not be valid
+for this rejection; the session row and later readers have not been used. -/
+theorem unsupported_after_hit (db : controller.lifecycle_inbox.model.Inbox)
+    (conn : rusqlite.Connection) (s e : Usize)
+    (deref : ops.deref tx = .ok conn) (loaded : ops.loadInbox conn = .ok (.Ok (some db)))
+    (accepted : ops.authenticate db intent ctx = .ok (.Ok ()))
+    (found : ops.findIntent db intent = .ok (.Ok (some (s, e))))
+    (unsupported : ¬ SupportsBaseRead intent.request.operation) :
+    base_snapshot tx ns world intent ctx = .ok (.Err .UnsupportedInput) := by
+  cases op : intent.request.operation <;> simp [SupportsBaseRead, op] at unsupported
+  all_goals simp [base_snapshot, deref, loaded, accepted, found, core.option.Option.ok_or,
+    core.result.Result.Insts.CoreOpsTry.branch, op]
+
+
+/-- The observations required by a returned candidate, using the connection and
+local sandbox selected by this call. The SQL statement and column callback are
+the ones in the original revision query. -/
+def SnapshotRows (tx : rusqlite.transaction.Transaction) (ns : Str) (world : World)
+    (connection : rusqlite.Connection) (candidate : ReadyCandidate) : Prop :=
+  match candidate.view.«local» with
+  | none => candidate.view.native = none ∧ candidate.view.historical_result = none ∧ candidate.native_revision = none
+  | some binding =>
+    ops.originalResult world binding = .ok (.Ok candidate.view.historical_result) ∧
+    match candidate.view.native with
+    | none => ops.sandboxRecord world binding.sandbox = .ok none ∧ candidate.native_revision = none
+    | some native =>
+      ∃ record id key row, ops.sandboxRecord world binding.sandbox = .ok (some record) ∧
+        ops.nativeSnapshot tx ns world binding record = .ok (.Ok native) ∧
+        ops.sandboxId ns binding.sandbox = .ok (.Ok id) ∧ ops.sandboxIdText id = .ok key ∧
+        revisionQuery connection key = .ok (.Ok row) ∧ 0 ≤ row.val ∧
+        candidate.native_revision = some (IScalar.hcast .U64 row)
+
+/-- Invert every successful return of the actual reader after the session and its
+current entry have been identified. No world lookup, SQL result, readiness value
+or allocator success is assumed. -/
+theorem successful_snapshot (reads : BeforeLocalRead tx ns world intent ctx)
+    (clone : ops.cloneIntent intent = .ok intent) (candidate : ReadyCandidate)
+    (returned : base_snapshot tx ns world intent ctx = .ok (.Ok candidate)) :
+    candidate.view.request = intent ∧ candidate.view.current_request = reads.entry.intent ∧
+      candidate.view.«local» = reads.session.«local» ∧
+      candidate.native_revision.isSome = candidate.view.native.isSome ∧
+      ops.readiness intent reads.entry.intent reads.entry reads.session candidate.view.native =
+        .ok candidate.view.readiness ∧
+      ops.inputHighWater reads.connection = .ok (.Ok candidate.view.native_input_high_water) ∧
+      SnapshotRows tx ns world reads.connection candidate := by
+  rcases reads.createOrResume with ⟨_, _, operation⟩ | ⟨_, _, _, _, operation⟩
+  all_goals
+    cases loc : reads.session.«local» <;>
+      simp [base_snapshot, reads.derefOk, reads.loaded, reads.authOk, reads.found, reads.indexed,
+        reads.entryFound, reads.cloneOk, clone, operation, loc, core.option.Option.ok_or,
+        core.option.Option.map, core.option.OptionResult.transpose, core.option.OptionOption.flatten,
+        core.option.Option.filter, core.result.Result.Insts.CoreOpsTry.branch,
+        controller.lifecycle_inbox.readiness.snapshot.base_snapshot.closure.Insts.CoreOpsFunctionFnOnceTupleInternalLocalBindingResultOptionOperationResultJournalError.call_once,
+        controller.lifecycle_inbox.readiness.snapshot.base_snapshot.closure_1.Insts.CoreOpsFunctionFnOnceTupleSharedInternalLocalBindingBool.call_once] at returned
+  all_goals
+    -- Keep the value of each successful bind. A Rust residual cannot return a candidate.
+    repeat' first
+      | exact False.elim (residual_ne _ _ _ returned)
+      | (replace returned := successful_bind _ _ _ returned
+         obtain ⟨value, delivered, returned⟩ := returned
+         first
+           | (change core.result.Result _ _ at value; cases value)
+           | (change Option _ at value; cases value)
+           | skip
+         all_goals try simp only [bind_tc_ok] at returned)
+
+  all_goals
+    simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at returned
+    subst candidate
+    refine ⟨rfl, rfl, rfl, rfl, by assumption, by assumption, ?_⟩
+    dsimp only [SnapshotRows]
+    first
+      | exact ⟨rfl, rfl, rfl⟩
+      | exact ⟨by assumption, by assumption, rfl⟩
+      | (refine ⟨by assumption, _, _, _, _, by assumption, by assumption,
+            by assumption, by assumption, by assumption, ?_⟩
+         have rev := checked_revision _ _ _ (by assumption) (by assumption)
+         exact ⟨rev.1, congrArg some rev.2⟩)
+
+end Snapshot
+
+open SandproofStage1RequestRust
+open sandproof_controller_service.controller.lifecycle_inbox.model
+open sandproof_protocol.lifecycle.authority (AuthenticatedCenterContext)
+open SandboxModel.Stage1Protocol.InboxOriginBinding.ParentBridge
+open SandboxModel.Stage1Protocol.UnloadFirstObservation.Parent.BaseInboxView
+
+variable [parent : SandproofUnloadFirstObservation.Representations]
+variable (record ready : Type) (c : Carriers)
+
+/-- A successful candidate for the selected source and the full current entry. -/
+def ReturnedSnapshot (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (db : Inbox) (ctx : AuthenticatedCenterContext) (source entry : Entry) (session : Session) : Prop :=
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    letI : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+    let request := baseIntent record ready c source.intent
+    ∀ tx conn ns world candidate, ops.deref tx = .ok conn →
+      ops.loadInbox conn = .ok (.Ok (some (baseInbox record ready c db))) →
+      SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+        tx ns world request (cast eqCtx.symm ctx) = .ok (.Ok candidate) →
+      candidate.view.request = request ∧ candidate.view.current_request = baseIntent record ready c entry.intent ∧
+        candidate.view.«local» = (baseSession record ready c session).«local» ∧
+        candidate.native_revision.isSome = candidate.view.native.isSome ∧
+        ops.readiness request (baseIntent record ready c entry.intent) (baseEntry record ready c entry)
+          (baseSession record ready c session) candidate.view.native = .ok candidate.view.readiness ∧
+        ops.inputHighWater conn = .ok (.Ok candidate.view.native_input_high_water) ∧
+        SnapshotRows tx ns world conn candidate
+
+/-- From the two exact indices identified by the decoded-origin proof, every successful
+base read carries both full intents and the observations of this transaction. -/
+theorem selected_snapshot (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (db : Inbox) (ctx : AuthenticatedCenterContext) (source entry : Entry) (s j : Usize) (session : Session)
+    (reads : ReadsCurrent record ready c eqCtx ops db ctx source s j session entry) :
+    ReturnedSnapshot record ready c eqCtx ops db ctx source entry session := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  letI : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx ops
+  unfold ReturnedSnapshot
+  dsimp only
+  intro tx conn ns world candidate deref load returned
+  obtain ⟨r, hconn, _, _, _, hs, he⟩ := reads tx conn ns world deref load
+  have exactFields := successful_snapshot r (reader_clone record ready c eqCtx ops source.intent) candidate returned
+  rw [hconn, hs, he] at exactFields
+  exact exactFields
+
+
+open sandproof_controller_service.controller.lifecycle_inbox
+open sandproof_controller_service.controller.lifecycle_inbox.codec
+open sandproof_controller_service.controller.lifecycle_inbox.native_retirement
+open sandproof_controller_service.controller.lifecycle_inbox.renewal_confirmation
+open sandproof_controller_service.controller.lifecycle_inbox.unload_resolution
+open sandproof_controller_service.capture
+open sandproof_protocol.lifecycle.authority (AcceptedLifecycleIntent)
+open InboxValidation InboxLoad InboxAdmission OriginSelection
+
+/-- The originating query and the later snapshot on the same decoded inbox.
+Return values can be arbitrary. If the second call succeeds its source, current entry
+and backing reads are those of this call, including when a native World row is present. -/
+theorem loaded_snapshot_returns (ops : @BaseOperations (contextRepresentations parent) record ready)
+    {R T N U B E : Type} (saved : RetirementEncoding R) (terminal : TerminalEncoding T)
+    (renewal : RenewalEncoding N) (unload : UnloadEncoding U) (graphic : GraphicBytes B)
+    (graphicLaw : ComposedConfig.FullGraphicContract graphic)
+    (io : InboxLoadEffects E) (represented : DecodedStringsRepresentable io)
+    (before after : E) (inbox : Inbox)
+    (loaded : load_using saved terminal renewal unload graphic io before = .ok (.Ok (some inbox), after))
+    (intent : AcceptedLifecycleIntent) (ctx : AuthenticatedCenterContext)
+    (queryContext : authenticated inbox intent ctx = .ok (.Ok ()))
+    (s e : Usize) (hit : inbox.find intent = .ok (.Ok (some (s, e))))
+    (session : Session) (entry : Entry) (hs : inbox.sessions.val[s.val]? = some session)
+    (he : session.entries.val[e.val]? = some entry)
+    (snapshot : UnloadResolution.Snapshot) (facts : Option UnloadResolution.Facts)
+    (present : entry.unload_resolution = some (.BeforeAdmission snapshot facts))
+    (state : LifecycleWorkState) (atState : inbox.state s e = .ok state) (current : state.current = true) :
+    letI : SandproofUnloadFirstObservation.Representations := contextRepresentations parent
+    let shared := contextCarriers parent c
+    ∃ selected j, session.current_execution_origin = .ok (some selected) ∧
+      j.val < e.val ∧ selected.intent.accepted_version < intent.accepted_version ∧
+      entry.intent = intent ∧
+      ReadsCurrent record ready shared (context_leaf parent) ops inbox ctx selected s j session entry ∧
+      ReturnedSnapshot record ready shared (context_leaf parent) ops inbox ctx selected entry session := by
+  letI : SandproofUnloadFirstObservation.Representations := contextRepresentations parent
+  let shared := contextCarriers parent c
+  obtain ⟨selected, j, chosen, earlier, older, full, reads⟩ :=
+    loaded_source_and_current (parent := parent) record ready c ops saved terminal renewal unload graphic graphicLaw io represented
+      before after inbox loaded intent ctx queryContext s e hit session entry hs he snapshot facts present state atState current
+  exact ⟨selected, j, chosen, earlier, older, full, reads,
+    selected_snapshot record ready shared (context_leaf parent) ops inbox ctx selected entry s j session reads⟩
+
+/-- Concrete responses for a retained local mapping whose World row is absent.
+Only external reads are supplied. The generated snapshot executes its own control flow. -/
+@[reducible] def missingRecordOps (ops : BaseOperations record ready) (db : Inbox)
+    (conn : parent.rusqlite_Connection) : BaseOperations record ready :=
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  { ops with
+    deref := fun _ => .ok conn
+    loadInbox := fun _ => .ok (.Ok (some (baseInbox record ready c db)))
+    sandboxRecord := fun _ _ => .ok none
+    originalResult := fun _ _ => .ok (.Ok none)
+    readiness := fun _ _ _ _ _ => .ok .NotCurrent
+    inputHighWater := fun _ => .ok (.Ok 19#u64) }
+
+def MissingWorldReturn (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (conn : parent.rusqlite_Connection) (tx : parent.rusqlite_transaction_Transaction)
+    (ns : Str) (world : parent.sandbox_controller_core_model_World)
+    (session : Session) (entry : Entry)
+    (candidate : @SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.ReadyCandidate
+      (Reps record ready)) : Prop :=
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  let db := InboxAppend.Values.withSession session
+  letI : SandproofUnloadBaseSnapshot.Operations :=
+    readerOperations record ready c eqCtx (missingRecordOps record ready c ops db conn)
+  let request := baseIntent record ready c InboxAppend.Values.createEntry.intent
+  SandproofUnloadBaseSnapshot.controller.lifecycle_inbox.readiness.snapshot.base_snapshot
+      tx ns world request (cast eqCtx.symm EnvelopeValues.context) = .ok (.Ok candidate) ∧
+    candidate.view.request = request ∧ candidate.view.current_request = baseIntent record ready c entry.intent ∧
+    candidate.view.«local».isSome = true ∧ candidate.view.native = none ∧ candidate.native_revision = none ∧
+    candidate.view.readiness = .NotCurrent ∧ candidate.view.native_input_high_water = 19#u64
+
+private theorem fixture_returns (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (conn : parent.rusqlite_Connection) (tx : parent.rusqlite_transaction_Transaction)
+    (ns : Str) (world : parent.sandbox_controller_core_model_World)
+    (session : Session) (entry : Entry)
+    (reads : ReadsCurrent record ready c eqCtx
+      (missingRecordOps record ready c ops (InboxAppend.Values.withSession session) conn)
+      (InboxAppend.Values.withSession session) EnvelopeValues.context InboxAppend.Values.createEntry
+      0#usize 0#usize session entry)
+    (mapped : letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+      (baseSession record ready c session).«local».isSome = true) :
+    ∃ candidate, MissingWorldReturn record ready c eqCtx ops conn tx ns world session entry candidate := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  let fixture := missingRecordOps record ready c ops (InboxAppend.Values.withSession session) conn
+  letI actual : SandproofUnloadBaseSnapshot.Operations := readerOperations record ready c eqCtx fixture
+  obtain ⟨r, hconn, _, _, _, hs, he⟩ := reads tx conn ns world rfl rfl
+  obtain ⟨localBinding, localEq⟩ := Option.isSome_iff_exists.mp mapped
+  have row := RevisionReadSuccess.absent_world_record_skips_revision r localBinding none .NotCurrent
+    (hs ▸ localEq) rfl rfl rfl
+  have cloned := reader_clone record ready c eqCtx fixture InboxAppend.Values.createEntry.intent
+  change actual.cloneIntent _ = _ at cloned
+  unfold MissingWorldReturn
+  dsimp only
+  rw [row, RevisionReadSuccess.finishCandidate, cloned, he, hconn]
+  have high : actual.inputHighWater conn = .ok (.Ok 19#u64) := rfl
+  simp only [bind_tc_ok, high]
+  exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Two real session values have the same stored source, the same current version and a local
+mapping. With the same absent World row, allocator and readiness responses, both actual
+base reads succeed, returning distinct complete current intents. -/
+theorem distinct_return_witnesses (eqCtx : PContext = AuthenticatedCenterContext) (ops : BaseOperations record ready)
+    (conn : parent.rusqlite_Connection) (tx : parent.rusqlite_transaction_Transaction)
+    (ns : Str) (world : parent.sandbox_controller_core_model_World) :
+    letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+    ∃ left right, MissingWorldReturn record ready c eqCtx ops conn tx ns world InboxAppend.Values.afterUnload
+        (InboxRecord.pendingEntry InboxAppend.Values.unload) left ∧
+      MissingWorldReturn record ready c eqCtx ops conn tx ns world InboxAppend.Values.waitingSdk
+        (InboxRecord.pendingEntry InboxAppend.Values.firstRenew) right ∧
+      left.view.request = right.view.request ∧ left.view.current_request ≠ right.view.current_request := by
+  letI : SandproofUnloadBaseSnapshot.Representations := Reps record ready
+  let fixture := fun session => missingRecordOps record ready c ops (InboxAppend.Values.withSession session) conn
+  obtain ⟨_, different, first, _⟩ := equal_version_witnesses record ready c eqCtx (fixture InboxAppend.Values.afterUnload)
+  obtain ⟨_, _, _, second⟩ := equal_version_witnesses record ready c eqCtx (fixture InboxAppend.Values.waitingSdk)
+  obtain ⟨left, leftRead⟩ := fixture_returns record ready c eqCtx ops conn tx ns world _ _ first rfl
+  obtain ⟨right, rightRead⟩ := fixture_returns record ready c eqCtx ops conn tx ns world _ _ second rfl
+  exact ⟨left, right, leftRead, rightRead, leftRead.2.1.trans rightRead.2.1.symm,
+    fun same => different (leftRead.2.2.1.symm.trans (same.trans rightRead.2.2.1))⟩
+
+end SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready
+
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.successful_base_probe_inputs
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.unsupported_after_hit
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.successful_snapshot
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.selected_snapshot
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.loaded_snapshot_returns
+#audit_controller_proof SandboxModel.Stage1Protocol.BeforeAdmissionOrigin.Ready.distinct_return_witnesses

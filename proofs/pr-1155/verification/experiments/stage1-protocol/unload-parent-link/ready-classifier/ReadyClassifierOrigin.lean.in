@@ -1,0 +1,73 @@
+import ReadyClassifierDecisions
+
+open Aeneas Aeneas.Std Result
+open SandproofUnloadBaseSnapshot
+open SandproofReadyClassifier (Parent Inputs protocolIntent)
+open SandproofReadyClassifier.controller.lifecycle_inbox.model.Session (current_execution_origin_loop current_execution_origin)
+open controller.lifecycle_inbox.model (Entry Session)
+
+namespace SandboxModel.Stage1Protocol.ReadyClassifier
+
+open InboxOriginBinding.ParentBridge (toEntry)
+open UnloadFirstObservation.Parent.BaseInboxView (fromBaseEntry)
+variable [Parent] [input : Inputs]
+
+def protocolEntry (entry : Entry) :=
+  toEntry input.carriers (fromBaseEntry input.record input.ready entry)
+
+private theorem step (entries : alloc.vec.Vec Entry) (index prev : Usize)
+    (positive : 0 < index.val) (bound : index.val ≤ entries.val.length) (decreased : prev.val + 1 = index.val) :
+    current_execution_origin_loop entries index =
+      if OriginSelection.origin (protocolEntry entries.val[prev.val]) then .ok (some entries.val[prev.val])
+      else current_execution_origin_loop entries prev := by
+  have inside : prev.val < entries.val.length := by omega
+  have indexed : alloc.vec.Vec.index_usize entries prev = .ok entries.val[prev.val] := by
+    obtain ⟨_, eq, value⟩ := (WP.spec_equiv_exists _ _).mp (alloc.vec.Vec.index_usize_spec entries prev inside)
+    simpa [value] using eq
+  have guard : index > 0#usize := by scalar_tac
+  unfold current_execution_origin_loop
+  conv_lhs => rw [loop]
+  simp only [current_execution_origin_loop.body, guard, ↓reduceIte, OriginSelection.subtract_one index prev positive decreased,
+    bind_tc_ok, alloc.vec.Vec.index_slice_index, indexed]
+  generalize entries.val[prev.val] = entry
+  rcases entry with ⟨⟨⟨binding, op⟩, ver, center, retention⟩, localOp, deadline, prior, resolution⟩
+  cases op <;> simp [OriginSelection.origin, protocolEntry, toEntry, fromBaseEntry,
+    InboxOriginBinding.ParentBridge.toIntent, InboxOriginBinding.ParentBridge.toRequest,
+    InboxOriginBinding.ParentBridge.toOperation, BaseSnapshotLink.fromBaseIntent, BaseSnapshotLink.fromBaseOperation]
+
+private theorem from_index (entries : alloc.vec.Vec Entry) (index : Usize) (bound : index.val ≤ entries.val.length) :
+    ∃ answer, current_execution_origin_loop entries index = .ok answer ∧
+      answer.map protocolEntry = OriginSelection.selection ((entries.val.map protocolEntry).take index.val) := by
+  induction n : index.val using Nat.strong_induction_on generalizing index with
+  | h n ih =>
+    rw [← n]
+    by_cases positive : 0 < index.val
+    · let previous := Usize.ofNatCore (index.val - 1) (by scalar_tac)
+      have value : previous.val = index.val - 1 := rfl
+      have decreased : previous.val + 1 = index.val := by omega
+      have inside : previous.val < entries.val.length := by omega
+      rw [step entries index previous positive bound decreased]
+      rw [← decreased, OriginSelection.selection_step _ previous.val (by simpa using inside)]
+      simp only [List.getElem_map]
+      split
+      · exact ⟨_, rfl, rfl⟩
+      · exact ih previous.val (by omega) previous (by omega) rfl
+    · have eq : index = 0#usize := by scalar_tac
+      subst index
+      refine ⟨none, ?_, by simp [OriginSelection.selection]⟩
+      unfold current_execution_origin_loop
+      rw [loop]
+      simp [current_execution_origin_loop.body]
+
+/-- The selector called by this particular classifier returns the original full entry.
+Conversion gives the already verified canonical last-Create-or-Resume selection. -/
+theorem source_origin (session : Session) :
+    ∃ answer, current_execution_origin session = .ok answer ∧
+      answer.map protocolEntry = OriginSelection.selection (session.entries.val.map protocolEntry) := by
+  unfold current_execution_origin
+  have taken : (session.entries.val.map protocolEntry).take (alloc.vec.Vec.len session.entries).val =
+      session.entries.val.map protocolEntry := List.take_of_length_le (by simp)
+  simpa only [taken] using from_index session.entries (alloc.vec.Vec.len session.entries) (by simp)
+
+end SandboxModel.Stage1Protocol.ReadyClassifier
+#audit_controller_proof SandboxModel.Stage1Protocol.ReadyClassifier.source_origin

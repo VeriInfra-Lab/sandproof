@@ -1,0 +1,55 @@
+import RecoveredReceiptGuard
+
+open Aeneas Aeneas.Std SandproofUnloadContinuedReady
+namespace SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard
+open RecordSelect
+
+variable (base : Representations)
+local notation "Q" => RecoveredQuestion.questionReps base
+local notation "R" => reps (recordReps Q)
+abbrev Decoded := SourceEndReceiptModel.Record
+
+/-- The decoder's view preserves array positions and the two fields read by Rust full::key. -/
+theorem on_first (world : SourceOrigin.World) (binding : SourceOrigin.Historical.Binding)
+    (v : SourceOrigin.Native) (id : SourceOrigin.Identity) (s : @Sources R) (row : @Row R)
+    (rows : List Decoded) (view : Decoded → @Row R) (io : SourceEndReceiptModel.Ports)
+    (recovered : SourceOrigin.history world binding v = .ok (some id)) (first : RecoveredRecord.First Q id s row)
+    : letI : Representations := R
+      ∀ (ordered : s.records.val = rows.map view)
+    (keys : ∀ x ∈ rows, (view x).work.anchor.local.sandbox = x.work.anchor.local.sandbox ∧
+      (view x).capture.map (·.operation) = x.capture.map (·.operation)),
+    let i := s.records.val.findIdx (RecordKey.matchesKey Q (RecoveredRecord.readerIdentity Q id))
+    ∃ decoded plan hand saved, rows[i]? = some decoded ∧ view decoded = row ∧
+      (do let k ← SourceSavedQuestionActual.controller.lifecycle_inbox.source_work.full.key decoded
+          .ok (k.map RecordKey.fromProvider)) = .ok (some id.key) ∧
+      SandproofSourceOriginRust.sandbox_controller_core.model.World.operation_plan world id.key = .ok (some plan) ∧
+      plan.capture = some hand ∧ hand.original_continuation = some saved ∧ saved.vm = id.vm ∧
+      ∀ expected, SourceEndReceiptModel.Representable decoded →
+        SourceEndReceiptModel.outcome io decoded = .ok (.Ok (some expected)) →
+        Original io decoded = .ok (.Ok (some expected)) ∧
+          different saved.end_receipt expected = .ok (by classical exact decide (RecoveredQuestion.receipt saved.end_receipt ≠ expected)) := by
+  letI : Representations := R
+  intro ordered keys
+  dsimp only
+  let i := s.records.val.findIdx (RecordKey.matchesKey Q (RecoveredRecord.readerIdentity Q id))
+  have here : s.records.val[i]? = some row := first
+  rw [ordered, List.getElem?_map] at here
+  cases selected : rows[i]? with
+  | none => rw [selected] at here; contradiction
+  | some decoded =>
+    rw [selected] at here
+    have equals : view decoded = row := Option.some.inj here
+    obtain ⟨a, b⟩ := keys decoded (List.mem_of_getElem? selected)
+    rw [equals] at a b
+    obtain ⟨key, plan, hand, saved, projected, lookup, cap, cont, k, _, _, vm⟩ :=
+      RecoveredRecord.retained_plan Q world binding v id s row recovered first
+    subst key
+    refine ⟨decoded, plan, hand, saved, rfl, equals, ?_, lookup, cap, cont, vm, ?_⟩
+    · exact (RecordKey.agrees_with_saved_question Q row decoded a b).symm.trans projected
+    · intro expected represented spec
+      exact ⟨(SourceEndAccessorProof.getter_actual_contract io decoded represented).trans spec,
+        compare saved.end_receipt expected⟩
+
+end SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard
+
+#audit_controller_proof SandboxModel.Stage1Protocol.UnloadHistory.ReceiptGuard.on_first

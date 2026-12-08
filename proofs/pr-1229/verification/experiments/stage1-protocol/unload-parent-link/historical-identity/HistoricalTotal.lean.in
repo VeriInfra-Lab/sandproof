@@ -1,0 +1,56 @@
+import HistoricalPlans
+import HistoricalTables
+
+open Aeneas Aeneas.Std SandproofSourceOriginRust
+namespace SandboxModel.Stage1Protocol.SourceOrigin.Historical
+open sandbox_controller_core
+
+private theorem eligible_total (world : World) (b : Binding) (v : Native) (op : model.Operation)
+    (vm : ids.VmId) (eligible : Eligible b v op vm) : ∃ out, history world b v = .ok out := by
+  classical
+  obtain ⟨current, owner, running, terminal, clean, pause, status, epoch, live⟩ := eligible
+  cases st : op.status <;> simp [st, failed] at status
+  rename_i reason
+  unfold history controller.lifecycle_inbox.source_work.full.continuation.historical_identity
+  simp only [current, some_branch, bind_tc_ok, owner_ne, owner, ne_self_iff_false,
+    decide_false, Bool.false_eq_true, if_false, phase_ne, running, terminal,
+    SandproofSourceOriginRust.alloc.vec.Vec.is_empty, SandproofFoundationsRust.alloc.vec.Vec.is_empty,
+    clean, List.length_nil, decide_true, if_true, pause_ne, pause, st, epoch,
+    bne_self_eq_false, live]
+  change ∃ out, (model.World.operation_plan world ⟨b.sandbox, op.id⟩ >>= _) = .ok out
+  obtain ⟨observed, activationRead⟩ := activation_total world (candidate b v op vm)
+  change effect.effect_succeeded_check world (.ActivateVm b.sandbox v.epoch v.generation vm) = .ok observed at activationRead
+  simp only [WitnessSupport.plan_contents, WitnessSupport.row_contents, bind_tc_ok,
+    capture.CaptureHandoff.impl.original_continuation, ids.VmId.Insts.CoreCmpPartialEqVmId.eq,
+    vm_eq, recorded_operation, capture.continuation.OriginalContinueIdentity.activation_command,
+    activationRead, core.bool.Bool.then_some, SandproofFoundationsRust.core.bool.Bool.then_some,
+    core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitTry.branch,
+    core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+  repeat' first
+    | exact ⟨_, rfl⟩
+    | split <;> simp only [bind_tc_ok,
+        SandproofFoundationsRust.core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionInfallible.from_residual]
+
+  split_ifs <;> simp only [bind_tc_ok] <;> exact ⟨_, rfl⟩
+
+theorem none_iff (w : World) (b : Binding) (v : Native) :
+    history w b v = .ok none ↔ ¬ Recoverable w b v := by
+  constructor
+  · rintro absent ⟨op, vm, eligible, recorded⟩
+    have found := (eligible_success_iff w b v op vm _ eligible).mpr ⟨rfl, recorded⟩
+    rw [absent] at found
+    cases Result.ok_injective found
+  · intro missing
+    by_cases has : ∃ op vm, Eligible b v op vm
+    · obtain ⟨op, vm, eligible⟩ := has
+      obtain ⟨out, result⟩ := eligible_total w b v op vm eligible
+      cases out with
+      | none => exact result
+      | some i =>
+        exact (missing ⟨op, vm, eligible, ((eligible_success_iff w b v op vm i eligible).mp result).2⟩).elim
+    · exact ineligible_returns_none w b v has
+
+end SandboxModel.Stage1Protocol.SourceOrigin.Historical
+
+#audit_controller_proof SandboxModel.Stage1Protocol.SourceOrigin.Historical.none_iff

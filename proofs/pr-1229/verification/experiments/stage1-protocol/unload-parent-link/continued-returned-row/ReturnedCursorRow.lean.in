@@ -1,0 +1,89 @@
+import ReturnedRow
+import ContinuedDriverAgreement
+
+open Aeneas Aeneas.Std Result
+namespace SandboxModel.Stage1Protocol.ReturnedRow
+open SandproofJointRow controller.lifecycle_inbox.source_work full.continuation
+open RecoveredRowValidation IssuedOutboxReads
+variable [Representations] [Calls]
+
+abbrev Cursor := rusqlite.row.MappedRows Unit
+abbrev iter {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E) :=
+  rusqlite.row.MappedRows.Insts.CoreIterTraitsIteratorIteratorResultTError (mapper host serde)
+abbrev Env := ReadyWorkGate.Id × codec.Sources × World × Str × Question
+
+/-- Finite prefixes of the issued cursor in which each preceding callback returned Ok. -/
+inductive Prefix {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (first : Cursor) (env : Env) : Cursor → Option Evidence → Prop where
+  | start : Prefix host serde first env first none
+  | step {before after found found' row} :
+      Prefix host serde first env before found →
+      (iter host serde).next before = .ok (some row, after) →
+      (handler host serde).call_mut env (row, found) = .ok ((.Ok (), found'), env) →
+      Prefix host serde first env after found'
+
+/-- The exact row was reached from this cursor, on the same callback environment.
+    Its input receipt bytes are the bytes returned by the reader. -/
+structure Origin {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (first : Cursor) (id : ReadyWorkGate.Id) (s : codec.Sources) (w : World) (ns : Str)
+    (q : Question) (e : Evidence) where
+  before : Cursor
+  after : Cursor
+  input : Input
+  prefixReads : Prefix host serde first (id, s, w, ns, q) before none
+  supplied : (iter host serde).next before = .ok (some input, after)
+  matched : Matched host serde input id s w ns q e.2.1 e.2.2
+  cloned : cloneQuestion q = .ok e.1
+
+theorem scan_origin {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (first : Cursor) (id : ReadyWorkGate.Id) (s : codec.Sources) (w : World) (ns : Str) (q : Question)
+    (evidence : Evidence)
+    (scan : scan_continued_rows (iter host serde) (handler host serde) first (none : Option Evidence)
+      (id, s, w, ns, q) = .ok (.Ok (), some evidence)) :
+    Nonempty (Origin host serde first id s w ns q evidence) := by
+  let env : Env := (id, s, w, ns, q)
+  let Inv := fun (i : Cursor) (state : Option Evidence) (f : Env) =>
+    f = env ∧ Prefix host serde first env i state ∧
+      ∀ e, state = some e → Nonempty (Origin host serde first id s w ns q e)
+  let Post := fun (res : core.result.Result Unit JournalError × Option Evidence) =>
+    res = (.Ok (), some evidence) → Nonempty (Origin host serde first id s w ns q evidence)
+  rw [ContinuedDriverAgreement.actual_run_is_original] at scan
+  apply OriginalRowsDriver.run_normal_return_of_calls (iter host serde) (handler host serde) Inv Post
+    ?_ ?_ ?_ first none env ⟨rfl, .start, by simp⟩ (.Ok (), some evidence) scan rfl
+  · rintro _ state _ _ ⟨_, _, origin⟩ _ same
+    exact origin evidence (congrArg Prod.snd same)
+  · rintro i state _ next row state' f' ⟨rfl, path, old⟩ supplied call
+    let step := call
+    simp only [ready_records.closure_1.Insts.CoreOpsFunctionFnMutPairResultPairVecU8VecU8ErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8PairResultTupleJournalErrorOptionTupleOriginalContinueWorkRequestWorkActionEffectIdVecU8.call_mut, env] at step
+    obtain ⟨(none | hit) | err, recognized, step⟩ := read_ok step
+    · simp only [Result.ok.injEq, Prod.mk.injEq, true_and] at step
+      obtain ⟨rfl, rfl⟩ := step
+      exact ⟨rfl, path.step supplied call, old⟩
+    · simp only [Result.ok.injEq, Prod.mk.injEq, true_and] at step
+      obtain ⟨rfl, rfl⟩ := step
+      refine ⟨rfl, path.step supplied call, ?_⟩
+      rintro e he
+      cases he
+      obtain ⟨⟨m⟩, unseen, cloned⟩ :=
+        (returned_iff host serde row id s w ns q _ hit.1 hit.2.1 hit.2.2).mp recognized
+      cases state with
+      | some _ => contradiction
+      | none => exact ⟨⟨i, next, row, path, supplied, m, cloned⟩⟩
+    · simp at step
+  · intro _ _ _ _ _ _ _ _ _ _ _ same
+    cases same
+
+/-- A returned reader value identifies a real issued query and an accepting input
+    on that very cursor, with all earlier callback steps succeeding. -/
+theorem returned_origin {E : Type} (host : host_contract.HostEvidence E) (serde : serde_core.de.DeserializeOwned E)
+    (conn : rusqlite.Connection) (w : World) (ns : Str) (b : ReadyWorkGate.Binding) (v : ReadyWorkGate.Native)
+    (e : Evidence) (returned : ready_records host serde conn w ns b v = .ok (.Ok (some e))) :
+    ∃ issued : Issued host serde conn w ns b v e,
+      Nonempty (Origin host serde issued.cursor issued.id issued.sources w ns issued.question e) := by
+  obtain ⟨issued⟩ := returned_issued host serde conn w ns b v e returned
+  exact ⟨issued, scan_origin host serde issued.cursor issued.id issued.sources w ns issued.question e issued.scanned⟩
+
+end SandboxModel.Stage1Protocol.ReturnedRow
+
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedRow.scan_origin
+#audit_controller_proof SandboxModel.Stage1Protocol.ReturnedRow.returned_origin
