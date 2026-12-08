@@ -3,7 +3,7 @@
 [证明工作流](../../../docs/proof-workflow.md) · [V0](../../../docs/formal/00-foundations.md)
 
 本条件组件已随 #631 纳入公共原生与形式入口；准确适用版本和组合结果见
-[覆盖记录](../../../docs/proof-coverage.md#三项公共组件的组合范围626628630)。只覆盖固定 Tokio 1.49.0
+[覆盖记录](../../../docs/proof-coverage-history.md#三项公共组件的组合范围626628630)。只覆盖固定 Tokio 1.49.0
 的原 borrowed Mutex 的构造、取得、try_lock、等待取消及正常守卫释放，复用 RwLock 的
 独占规则，不开发 async Rust 翻译器。
 
