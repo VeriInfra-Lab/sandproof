@@ -201,7 +201,7 @@ class Harness:
             extra_credentials=[dict(tenant=2,secret=self.foreign_key)],
             checkpoint_tail_inputs=args.checkpoint_tail_inputs,
             activation_ceiling_bytes=getattr(args,'activation_ceiling_bytes',MAX_ACTIVATION_BYTES),
-            result_retention_ms=60_000)
+            result_retention_ms=10_000)
         self.native = self.services.native_pools[0]
         profile = self.native['bounded_host']['physical_storage']
         control=self.services.layout['host_controls'][0]
@@ -403,7 +403,7 @@ class Harness:
             if center['sandboxes']!=[]:
                 # Let center/host run uninterrupted for a full scan cycle before
                 # polling again; do not stop host-0 while center still retains rows.
-                time.sleep(2.0)
+                time.sleep(5.0)
                 return None
             host=self.host()
             return (center,host) if (host['operations']==[] and host['native']==[]) else None
