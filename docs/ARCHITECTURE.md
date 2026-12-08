@@ -73,7 +73,7 @@ Redis、SQLite、文件提交和 VMM 动作不是一个事务。先登记计划/
 
 Create/Renew/Unload/Resume/Destroy 共用当前协议和原持久账本。恢复由原 SQL/SourceWork 认领，Node 的 `linux/restore.rs` 消费私有恢复及激活许可，Runtime 先 LoadPaused 再激活；冷启动 `PrepareVm` 对 snapshot source 的拒绝不表示正式恢复被禁用。失败卸载继续沿原 Pause/Full 工作处理，不新建替代会话。详细状态、授权与材料引用规则只在[生命周期合同](module-contracts.md#第一阶段生命周期合同)维护。
 
-会话身份、运行代、capture、operation、物理位置分别编码；manifest 的内容摘要独立于旧逻辑计数器。协议版本和完整源/目标绑定为将来多宿主、增量链或 fork 留接口，但这些扩展不进入本次实现和证明。
+会话身份、运行代、capture、operation、物理位置分别编码；manifest 的内容摘要独立于旧逻辑计数器。协议版本和完整源/目标绑定支持扩展接口：下文中的整根检查点追加/缓存清退（DeltaBox）及历史 Fork 已作为**已实测、未形式化验证的扩展层**合入 `main`（`v0.2-deltabox-functional`），不进入本阶段最小验证内核的 Lean 证明范围。
 
 snapshot 布局、捕获预算与当前存储格式已有实现；部署者仍须用原 provision 入口提供受保护布局、项目配额和实测预算。旧 E2E 配置不能自动满足这些条件。由 V9 核对固定 CPU/内核/设备/文件系统及整套验收，不能仅补一个配置文件就视为部署成功。
 
