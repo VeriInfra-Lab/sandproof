@@ -41,6 +41,14 @@ class BenchmarkRow:
     crash_recovery_loss_bytes: int | None = None
     passed: bool | None = None
     notes: str = ""
+    source: str = "measured_same_machine"
+
+
+def _normalize_source(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("published_reference", "published", "reference", "pub_ref"):
+        return "published_reference"
+    return "measured_same_machine"
 
 
 def percentile_nearest_rank(values: Sequence[float], pct: float) -> float | None:
@@ -112,19 +120,30 @@ def _parse_sosp_eval_v1(data: dict[str, Any]) -> BenchmarkRow:
         crash_recovery_loss_bytes=int(loss) if isinstance(loss, int) and not isinstance(loss, bool) else None,
         passed=data.get("passed") if isinstance(data.get("passed"), bool) else None,
         notes=str(data.get("notes") or ""),
+        source=_normalize_source(data.get("source")),
     )
+
+
+def _extract_branch_ms(branches: Any) -> list[float]:
+    branch_ms: list[float] = []
+    for b in branches or []:
+        if not isinstance(b, dict):
+            continue
+        sec = b.get("seconds")
+        if _num(sec) is not None:
+            branch_ms.append(float(sec) * 1000.0)
+        elif isinstance(sec, dict):
+            val = _num(sec.get("first_command")) or _num(sec.get("connect")) or _num(sec.get("first_file"))
+            if val is not None:
+                branch_ms.append(val * 1000.0)
+    return branch_ms
 
 
 def _parse_hot_fanout_comparison(data: dict[str, Any]) -> BenchmarkRow:
     mode = str(data.get("mode") or "hot")
     n_inst = int(data.get("requested_branches") or 1)
     system = "Sandproof (Mode 2 Hot-Branch)" if mode == "hot" else "Sandproof (Independent VMs)"
-    branches = data.get("branches") or []
-    branch_ms = [
-        float(b["seconds"]) * 1000.0
-        for b in branches
-        if isinstance(b, dict) and _num(b.get("seconds")) is not None
-    ]
+    branch_ms = _extract_branch_ms(data.get("branches"))
     c50 = percentile_nearest_rank(branch_ms, 50.0)
     c95 = percentile_nearest_rank(branch_ms, 95.0)
     if c50 is None:
@@ -163,12 +182,7 @@ def _parse_hot_fanout_comparison(data: dict[str, Any]) -> BenchmarkRow:
 
 def _parse_hot_fanout_product(data: dict[str, Any]) -> BenchmarkRow:
     n_inst = int(data.get("requested_branches") or len(data.get("branches") or []) or 1)
-    branches = data.get("branches") or []
-    branch_ms = [
-        float(b["seconds"]) * 1000.0
-        for b in branches
-        if isinstance(b, dict) and _num(b.get("seconds")) is not None
-    ]
+    branch_ms = _extract_branch_ms(data.get("branches"))
     c50 = percentile_nearest_rank(branch_ms, 50.0)
     c95 = percentile_nearest_rank(branch_ms, 95.0)
     if c50 is None:
@@ -368,6 +382,74 @@ def _parse_mode1_or_generic(data: dict[str, Any], source_name: str = "") -> Benc
         crash_recovery_loss_bytes=int(loss) if isinstance(loss, int) and not isinstance(loss, bool) else None,
         passed=passed if isinstance(passed, bool) else None,
         notes=str(data.get("notes") or ""),
+        source=_normalize_source(data.get("source")),
+    )
+
+
+def _parse_diff_workload_cycles(data: dict[str, Any]) -> BenchmarkRow:
+    cycles = [c for c in (data.get("cycles") or []) if isinstance(c, dict)]
+    mode = str(data.get("mode") or "diff")
+    diff_cycles = [c for c in cycles if str(c.get("capture_kind") or "").lower() == "diff"]
+    eval_cycles = diff_cycles if (mode.lower() == "diff" and diff_cycles) else cycles
+
+    create_ms = [
+        float(c["first_sdk_command_seconds"]) * 1000.0
+        for c in cycles
+        if _num(c.get("first_sdk_command_seconds")) is not None
+    ]
+    pause_ms = [
+        float(c["pause_public"]) * 1000.0
+        for c in eval_cycles
+        if _num(c.get("pause_public")) is not None
+    ]
+    resume_ms = [
+        float(c["resume_to_first_sdk_command_seconds"]) * 1000.0
+        for c in eval_cycles
+        if _num(c.get("resume_to_first_sdk_command_seconds")) is not None
+    ]
+    mem_bytes = [
+        float(c["standalone_memory_bytes"])
+        for c in cycles
+        if _num(c.get("standalone_memory_bytes")) is not None
+    ]
+    disk_bytes = [
+        float((c.get("capture_io") or {}).get("sampled_peak_volume_growth_bytes"))
+        for c in eval_cycles
+        if _num((c.get("capture_io") or {}).get("sampled_peak_volume_growth_bytes")) is not None
+    ]
+    loss: int | None = None
+    if cycles and all(
+        isinstance(c.get("continuity"), dict)
+        and c["continuity"].get("ram_nonce_preserved") is True
+        and c["continuity"].get("original_guest_process") is True
+        for c in cycles
+    ):
+        loss = 0
+    candidate = str(data.get("candidate") or "")[:7]
+    notes_parts = [f"cycles={len(cycles)}"]
+    if candidate:
+        notes_parts.append(f"cand={candidate}")
+    if mode.lower() == "diff" and diff_cycles and cycles:
+        c0_pause = _num(cycles[0].get("pause_public"))
+        if c0_pause is not None:
+            notes_parts.append(f"c0_full_pause={c0_pause * 1000.0:.1f}ms")
+    return BenchmarkRow(
+        system=f"Sandproof (Mode 1 {mode})",
+        workload=f"diff-workload-{mode}",
+        n_instances=1,
+        create_p50_ms=percentile_nearest_rank(create_ms, 50.0),
+        create_p95_ms=percentile_nearest_rank(create_ms, 95.0),
+        pause_save_p50_ms=percentile_nearest_rank(pause_ms, 50.0),
+        pause_save_p95_ms=percentile_nearest_rank(pause_ms, 95.0),
+        resume_rollback_p50_ms=percentile_nearest_rank(resume_ms, 50.0),
+        resume_rollback_p95_ms=percentile_nearest_rank(resume_ms, 95.0),
+        per_instance_rss_mib=_bytes_to_mib(max(mem_bytes)) if mem_bytes else None,
+        total_rss_mib=_bytes_to_mib(max(mem_bytes)) if mem_bytes else None,
+        disk_delta_mib=_bytes_to_mib(percentile_nearest_rank(disk_bytes, 50.0)),
+        crash_recovery_loss_bytes=loss,
+        passed=data.get("passed") if isinstance(data.get("passed"), bool) else None,
+        notes=", ".join(notes_parts),
+        source=_normalize_source(data.get("source")),
     )
 
 
@@ -386,6 +468,8 @@ def parse_result_payload(payload: Any, *, source_name: str = "") -> list[Benchma
 
     if payload.get("schema") == "sandproof-sosp-eval-v1":
         return [_parse_sosp_eval_v1(payload)]
+    if isinstance(payload.get("cycles"), list) and payload["cycles"] and "mode" in payload:
+        return [_parse_diff_workload_cycles(payload)]
     if "mode" in payload and payload.get("mode") in ("hot", "independent") and "requested_branches" in payload:
         return [_parse_hot_fanout_comparison(payload)]
     if "requested_branches" in payload and (
@@ -440,6 +524,12 @@ def _fmt_passed(val: bool | None) -> str:
     return "PASS" if val else "FAIL"
 
 
+def _fmt_source(source: str, *, latex: bool = False) -> str:
+    if source == "published_reference":
+        return "Pub. Ref." if latex else "Published Ref."
+    return "Same-Machine"
+
+
 def render_markdown(rows: Sequence[BenchmarkRow]) -> str:
     headers = [
         "System",
@@ -452,10 +542,11 @@ def render_markdown(rows: Sequence[BenchmarkRow]) -> str:
         "Disk Delta (MiB)",
         "Crash Loss",
         "Status",
+        "Source",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
-        "| " + " | ".join(["---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---"]) + " |",
+        "| " + " | ".join(["---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---", "---"]) + " |",
     ]
     for row in rows:
         c_str = f"{_fmt_ms(row.create_p50_ms)} / {_fmt_ms(row.create_p95_ms)}"
@@ -472,6 +563,7 @@ def render_markdown(rows: Sequence[BenchmarkRow]) -> str:
             _fmt_mib(row.disk_delta_mib),
             _fmt_loss(row.crash_recovery_loss_bytes),
             _fmt_passed(row.passed),
+            _fmt_source(row.source),
         ]
         lines.append("| " + " | ".join(cols) + " |")
     return "\n".join(lines) + "\n"
@@ -504,33 +596,48 @@ def _latex_escape(text: str) -> str:
     return out
 
 
+def _latex_row(row: BenchmarkRow) -> str:
+    c_str = f"{_fmt_ms(row.create_p50_ms)} / {_fmt_ms(row.create_p95_ms)}"
+    p_str = f"{_fmt_ms(row.pause_save_p50_ms)} / {_fmt_ms(row.pause_save_p95_ms)}"
+    r_str = f"{_fmt_ms(row.resume_rollback_p50_ms)} / {_fmt_ms(row.resume_rollback_p95_ms)}"
+    loss_str = str(row.crash_recovery_loss_bytes) if row.crash_recovery_loss_bytes is not None else "N/A"
+    return (
+        f"{_latex_escape(row.system)} & {_latex_escape(row.workload)} & {row.n_instances} & "
+        f"{c_str} & {p_str} & {r_str} & "
+        f"{_fmt_mib(row.per_instance_rss_mib)} & {_fmt_mib(row.disk_delta_mib)} & "
+        f"{loss_str} & {_latex_escape(_fmt_source(row.source, latex=True))} \\\\"
+    )
+
+
 def render_latex(
     rows: Sequence[BenchmarkRow],
     *,
     caption: str = "Sandproof vs. Baselines: Latency, Memory Density, Disk Delta, and Crash Safety.",
     label: str = "tab:sosp_eval",
 ) -> str:
+    measured_rows = [r for r in rows if r.source != "published_reference"]
+    published_rows = [r for r in rows if r.source == "published_reference"]
+
     lines = [
         r"\begin{table*}[t]",
         r"\centering",
         r"\small",
         rf"\caption{{{_latex_escape(caption)}}}",
         rf"\label{{{label}}}",
-        r"\begin{tabular}{llrrrrrrr}",
+        r"\begin{tabular}{llrrrrrrrl}",
         r"\toprule",
-        r"System & Workload & $N$ & Create P50/P95 (ms) & Save P50/P95 (ms) & Resume P50/P95 (ms) & RSS/Inst (MiB) & Delta (MiB) & Loss (B) \\",
+        r"System & Workload & $N$ & Create P50/P95 (ms) & Save P50/P95 (ms) & Resume P50/P95 (ms) & RSS/Inst (MiB) & Delta (MiB) & Loss (B) & Source \\",
         r"\midrule",
     ]
-    for row in rows:
-        c_str = f"{_fmt_ms(row.create_p50_ms)} / {_fmt_ms(row.create_p95_ms)}"
-        p_str = f"{_fmt_ms(row.pause_save_p50_ms)} / {_fmt_ms(row.pause_save_p95_ms)}"
-        r_str = f"{_fmt_ms(row.resume_rollback_p50_ms)} / {_fmt_ms(row.resume_rollback_p95_ms)}"
-        loss_str = str(row.crash_recovery_loss_bytes) if row.crash_recovery_loss_bytes is not None else "N/A"
-        lines.append(
-            f"{_latex_escape(row.system)} & {_latex_escape(row.workload)} & {row.n_instances} & "
-            f"{c_str} & {p_str} & {r_str} & "
-            f"{_fmt_mib(row.per_instance_rss_mib)} & {_fmt_mib(row.disk_delta_mib)} & {loss_str} \\\\"
-        )
+    for row in measured_rows:
+        lines.append(_latex_row(row))
+    if published_rows:
+        if measured_rows:
+            lines.append(r"\midrule")
+        lines.append(r"\multicolumn{10}{l}{\textit{Published Reference Baselines (not locally installed/run on msra)}} \\")
+        lines.append(r"\midrule")
+        for row in published_rows:
+            lines.append(_latex_row(row))
     lines.extend(
         [
             r"\bottomrule",
@@ -539,7 +646,6 @@ def render_latex(
         ]
     )
     return "\n".join(lines) + "\n"
-
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
