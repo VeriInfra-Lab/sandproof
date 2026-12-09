@@ -585,6 +585,25 @@ class WorkspaceStartupTests(unittest.TestCase):
                     if child.poll() is None:
                         child.terminate()
 
+    def test_gate_a_health_reads_start_ticks_in_worker_time_namespace(self):
+        proc = Path("/proc/99999")
+        fake_stat = "99999 (python3) S " + " ".join(["0"] * 18 + ["1224", "0"]) + "\n"
+        with (patch.object(Path, "exists", return_value=True),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=1, st_ino=1)),
+              patch.object(os.path, "samestat", return_value=False),
+              patch.object(gate_a_health.subprocess, "check_output", return_value=fake_stat) as check_output):
+            self.assertEqual(gate_a_health._worker_start_ticks(proc, 2129), 1224)
+            check_output.assert_called_once()
+            argv = check_output.call_args.args[0]
+            self.assertEqual(argv[:4], ["/usr/bin/nsenter", "--time=/proc/99999/ns/time", "--", "/bin/cat"])
+            self.assertEqual(argv[4], "/proc/99999/stat")
+        with (patch.object(Path, "exists", return_value=True),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=1, st_ino=1)),
+              patch.object(os.path, "samestat", return_value=True),
+              patch.object(gate_a_health.subprocess, "check_output") as check_output):
+            self.assertEqual(gate_a_health._worker_start_ticks(proc, 2129), 2129)
+            check_output.assert_not_called()
+
     @unittest.skipUnless(Path("/proc/self/net/tcp").is_file(), "requires Linux TCP observations")
     def test_sdk_drain_rejects_a_real_live_connection_with_the_original_listener(self):
         program = ("import sys,socket; s=socket.socket(); s.bind(('127.0.0.1',0)); "
