@@ -40,6 +40,20 @@ fn finish_permitted_activation(
 
 // Both activation and its observation-only recovery require fresh guest
 // readiness on the same loaded candidate and the same generation credential.
+fn verify_restore_guest_readiness_once(
+    already_verified: &std::cell::Cell<bool>,
+    probe: impl FnOnce() -> NodeResult<String>,
+) -> NodeResult<()> {
+    if already_verified.get() {
+        return Ok(());
+    }
+    if probe()? != "200" {
+        return Err("restore activation/current guest credential not observed".into());
+    }
+    already_verified.set(true);
+    Ok(())
+}
+
 fn confirm_restore_authorization(
     original: &LoadedSnapshotObservation,
     mut observe: impl FnMut() -> NodeResult<LoadedSnapshotObservation>,
@@ -724,16 +738,15 @@ impl LinuxWorker {
         if branch_install.is_some() && listener.is_none() {
             return Err("branch restore requires the protected target listener".into());
         }
+        let file_access_verified = std::cell::Cell::new(false);
         let confirm = || {
             confirm_restore_authorization(
                 &before,
                 || context.observe(),
                 |process| {
-                    if self.guest_file_status(&context.name, &secret.token)? != "200" {
-                        return Err(
-                            "restore activation/current guest credential not observed".into()
-                        );
-                    }
+                    verify_restore_guest_readiness_once(&file_access_verified, || {
+                        self.guest_file_status(&context.name, &secret.token)
+                    })?;
                     if let Some(listener) = &listener {
                         listener.observe(|request| {
                             context
@@ -777,6 +790,7 @@ impl LinuxWorker {
                     // authorization; never dispatch startup a second time.
                     || {
                         self.initialize_guest_authorization(&context.name, &secret)?;
+                        file_access_verified.set(true);
                         if let Some(listener) = &listener {
                             bind_restored_listener(context, &before.process, listener)?;
                         }
@@ -787,6 +801,7 @@ impl LinuxWorker {
             };
             #[cfg(debug_assertions)]
             if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
+                file_access_verified.set(false);
                 confirm()?;
             }
             Ok(after)

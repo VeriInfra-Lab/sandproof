@@ -82,29 +82,30 @@ class WholeVmGuest:
         return row
 
     def blocks_fanout(self):
-        row = self._saved()
-        if row is None:
-            return False
-        if not row["members"]:
-            return self.owner.runtime == self._runtime(row["freeze"])
-        return (len(row["installed"]) != len(row["members"])
-                or any(item["proof"] is None for item in row["installed"].values())
-                or any(item["proof"] is None for item in row.get("cleanup", {}).values()))
+        with self.owner.requests:
+            row = self._saved()
+            if row is None:
+                return False
+            if not row["members"]:
+                return self.owner.runtime == self._runtime(row["freeze"])
+            return (len(row["installed"]) != len(row["members"])
+                    or any(item["proof"] is None for item in row["installed"].values())
+                    or any(item["proof"] is None for item in row.get("cleanup", {}).values()))
 
     def branch_control(self, message):
         if self.historical is None:
             return None
         return self.historical.branch_control(message)
 
-    def import_materials(self, *args):
+    def import_materials(self, *args, **kwargs):
         if self.blocks_fanout():
             raise ValueError("workspace is held for a whole-VM freeze")
-        return self.checkpoint.import_materials(*args)
+        return self.checkpoint.import_materials(*args, **kwargs)
 
-    def export_materials(self, *args):
+    def export_materials(self, *args, **kwargs):
         if self.blocks_fanout():
             raise ValueError("workspace is held for a whole-VM freeze")
-        return self.checkpoint.export_materials(*args)
+        return self.checkpoint.export_materials(*args, **kwargs)
 
     def dispatch(self, request):
         action = request.get("operation")

@@ -693,3 +693,149 @@ fn general_retirement_covers_a_published_bundle_without_reading_payloads_again()
             .is_err()
     );
 }
+
+fn publish_bundle_in_store(
+    temp_dir: &std::path::Path,
+    store: &SnapshotStore,
+    key: [u8; 32],
+    fill: u8,
+) {
+    let mut stage = store.begin(key).unwrap();
+    for (index, role) in [
+        SnapshotArtifact::State,
+        SnapshotArtifact::Memory,
+        SnapshotArtifact::Disk(0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = temp_dir.join(format!("lru-src-{fill}-{index}"));
+        let mut source = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        source
+            .write_all(&[fill.wrapping_add(u8::try_from(index).unwrap()); 17])
+            .unwrap();
+        stage
+            .copy_artifact(&mut source, store.owner, role, 17)
+            .unwrap();
+    }
+    let measured = stage.measurements();
+    stage.publish(b"actual manifest bytes", &measured).unwrap();
+}
+
+struct StoreCleanupGuard(std::path::PathBuf);
+impl Drop for StoreCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(entries) = fs::read_dir(&self.0) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_bundle_cache_avoids_thrashing_across_interleaved_bundles() {
+    let temporary = tempfile::tempdir().unwrap();
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = temporary.path().join("store");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _cleanup = StoreCleanupGuard(root.clone());
+    let owner = rustix::process::geteuid().as_raw();
+    let store = SnapshotStore::open_for_owner(&root, owner).unwrap();
+
+    let keys = [[10_u8; 32], [20_u8; 32], [30_u8; 32], [40_u8; 32]];
+    for (i, &key) in keys.iter().enumerate() {
+        publish_bundle_in_store(temporary.path(), &store, key, u8::try_from(i).unwrap());
+    }
+
+    // Cold reopen populates each key once, then interleaved opens across >=2 bundles hit cache.
+    let reopened = SnapshotStore::open_for_owner(&root, owner).unwrap();
+    for &key in &keys {
+        let mut reads = 0;
+        reopened
+            .open_bundle_measuring(key, TEST_LIMITS, Measurements::Cache, |file, role| {
+                reads += 1;
+                measure(file, role)
+            })
+            .unwrap();
+        assert_eq!(reads, 3);
+    }
+
+    for _ in 0..3 {
+        for &key in &keys {
+            reopened
+                .open_bundle_measuring(key, TEST_LIMITS, Measurements::Cache, |_, _| {
+                    panic!("multi-bundle cache thrashed on cached bundle")
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn lru64_promotes_mru_and_evicts_least_recently_used_at_capacity_64() {
+    let slot = std::sync::Mutex::new(None);
+    let keys: Vec<[u8; 32]> = (0..65_u8).map(|i| [i.wrapping_add(1); 32]).collect();
+    let sample_files = |key_byte: u8| {
+        vec![(
+            FileStamp {
+                device: 1,
+                inode: u64::from(key_byte),
+                owner: 0,
+                group: 0,
+                mode: 0o100_400,
+                links: 1,
+                length: 17,
+                modified: (0, 0),
+                changed: (0, 0),
+            },
+            SnapshotFileMeasurement {
+                artifact: SnapshotArtifact::State,
+                length: 17,
+                sha256: [key_byte; 32],
+            },
+        )]
+    };
+
+    for (i, &key) in keys[..BUNDLE_CACHE_CAPACITY].iter().enumerate() {
+        BundleMeasurements::record_success(
+            &slot,
+            key,
+            sample_files(u8::try_from(i + 1).unwrap()),
+            None,
+        )
+        .unwrap();
+    }
+
+    // Access keys[0] via Cache open and re-record success -> promotes keys[0] to MRU.
+    let (taken, epoch) =
+        BundleMeasurements::take_for_open(&slot, keys[0], Measurements::Cache).unwrap();
+    let taken = taken.expect("keys[0] must be cached in capacity-64 LRU");
+    BundleMeasurements::record_success(&slot, keys[0], taken.files, Some(epoch)).unwrap();
+
+    // Insert 65th bundle -> must evict keys[1] (now LRU), preserving keys[0] and keys[2..65].
+    BundleMeasurements::record_success(&slot, keys[64], sample_files(65), None).unwrap();
+
+    let (evicted, _) =
+        BundleMeasurements::take_for_open(&slot, keys[1], Measurements::Cache).unwrap();
+    assert!(evicted.is_none(), "LRU entry keys[1] should have been evicted");
+
+    let (promoted, _) =
+        BundleMeasurements::take_for_open(&slot, keys[0], Measurements::Cache).unwrap();
+    assert!(promoted.is_some(), "MRU-promoted keys[0] must stay cached");
+
+    for &key in &keys[2..65] {
+        let (hit, _) =
+            BundleMeasurements::take_for_open(&slot, key, Measurements::Cache).unwrap();
+        assert!(hit.is_some(), "non-LRU entry must remain cached");
+    }
+}

@@ -1189,3 +1189,162 @@ fn store_must_not_overlap_runtime_even_with_parent_components() {
             .is_err()
     );
 }
+
+#[test]
+fn parallel_multi_artifact_measurement_matches_sequential_sha256_and_fadvise_windows() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let key = [41; 32];
+    let state_bytes: Vec<u8> = (0..65_539_usize)
+        .map(|i| u8::try_from((i * 31 + 1) & 0xff).unwrap())
+        .collect();
+    let memory_bytes: Vec<u8> = (0..(17 * 1024 * 1024 + 123))
+        .map(|i| u8::try_from((i * 73 + 2) & 0xff).unwrap())
+        .collect();
+    let disk_bytes: Vec<u8> = (0..(5 * 1024 * 1024 + 7))
+        .map(|i| u8::try_from((i * 131 + 3) & 0xff).unwrap())
+        .collect();
+
+    let expected_state: [u8; 32] = Sha256::digest(&state_bytes).into();
+    let expected_memory: [u8; 32] = Sha256::digest(&memory_bytes).into();
+    let expected_disk: [u8; 32] = Sha256::digest(&disk_bytes).into();
+
+    let mut state_src = fixture.source("par-state", &state_bytes);
+    let mut memory_src = fixture.source("par-memory", &memory_bytes);
+    let mut disk_src = fixture.source("par-disk", &disk_bytes);
+
+    let mut stage = store.begin(key).unwrap();
+    let measured = stage
+        .copy_artifacts_observing(
+            &mut [
+                (
+                    &mut state_src,
+                    fixture.owner,
+                    SnapshotArtifact::State,
+                    state_bytes.len() as u64,
+                ),
+                (
+                    &mut memory_src,
+                    fixture.owner,
+                    SnapshotArtifact::Memory,
+                    memory_bytes.len() as u64,
+                ),
+                (
+                    &mut disk_src,
+                    fixture.owner,
+                    SnapshotArtifact::Disk(0),
+                    disk_bytes.len() as u64,
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(measured.len(), 3);
+    assert_eq!(measured[0].sha256, expected_state);
+    assert_eq!(measured[1].sha256, expected_memory);
+    assert_eq!(measured[2].sha256, expected_disk);
+    assert_eq!(measured[0].length, state_bytes.len() as u64);
+    assert_eq!(measured[1].length, memory_bytes.len() as u64);
+    assert_eq!(measured[2].length, disk_bytes.len() as u64);
+
+    stage.publish(b"parallel manifest", &measured).unwrap();
+
+    // Cold open on a fresh SnapshotStore exercises parallel uncached bundle hashing too.
+    let cold_store = fixture.open();
+    let opened = cold_store
+        .open_bundle(
+            key,
+            BundleReadLimits {
+                state_bytes: state_bytes.len() as u64,
+                memory_bytes: memory_bytes.len() as u64,
+                disk_bytes: disk_bytes.len() as u64,
+            },
+        )
+        .unwrap();
+    assert_eq!(opened.measurements(), measured);
+}
+
+#[test]
+fn parallel_multi_artifact_observer_relays_all_events_and_digests() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let key_obs = [42; 32];
+    let obs_state_bytes = vec![0xA1; 1024];
+    let obs_mem_bytes = vec![0xB2; COPY_BUFFER_BYTES + 100];
+    let obs_disk_bytes = vec![0xC3; COPY_BUFFER_BYTES + 200];
+    let mut obs_state = fixture.source("obs-state", &obs_state_bytes);
+    let mut obs_mem = fixture.source("obs-mem", &obs_mem_bytes);
+    let mut obs_disk = fixture.source("obs-disk", &obs_disk_bytes);
+    let mut stage_obs = store.begin(key_obs).unwrap();
+    let mut synced = Vec::new();
+    let mut max_measured = [0_u64; 3];
+    let obs_measured = stage_obs
+        .copy_artifacts_observing(
+            &mut [
+                (
+                    &mut obs_state,
+                    fixture.owner,
+                    SnapshotArtifact::State,
+                    obs_state_bytes.len() as u64,
+                ),
+                (
+                    &mut obs_mem,
+                    fixture.owner,
+                    SnapshotArtifact::Memory,
+                    obs_mem_bytes.len() as u64,
+                ),
+                (
+                    &mut obs_disk,
+                    fixture.owner,
+                    SnapshotArtifact::Disk(0),
+                    obs_disk_bytes.len() as u64,
+                ),
+            ],
+            Some(&mut |artifact, event| {
+                let idx = match artifact {
+                    SnapshotArtifact::State => 0,
+                    SnapshotArtifact::Memory => 1,
+                    SnapshotArtifact::Disk(0) => 2,
+                    SnapshotArtifact::Disk(_) => unreachable!(),
+                };
+                match event {
+                    SnapshotArtifactEvent::Measuring { measured_bytes, .. } => {
+                        max_measured[idx] = max_measured[idx].max(measured_bytes);
+                    }
+                    SnapshotArtifactEvent::Synced => synced.push(artifact),
+                    _ => {}
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        synced,
+        [
+            SnapshotArtifact::State,
+            SnapshotArtifact::Memory,
+            SnapshotArtifact::Disk(0)
+        ]
+    );
+    assert_eq!(
+        max_measured,
+        [
+            obs_state_bytes.len() as u64,
+            obs_mem_bytes.len() as u64,
+            obs_disk_bytes.len() as u64
+        ]
+    );
+    assert_eq!(
+        obs_measured[0].sha256,
+        <[u8; 32]>::from(Sha256::digest(&obs_state_bytes))
+    );
+    assert_eq!(
+        obs_measured[1].sha256,
+        <[u8; 32]>::from(Sha256::digest(&obs_mem_bytes))
+    );
+    assert_eq!(
+        obs_measured[2].sha256,
+        <[u8; 32]>::from(Sha256::digest(&obs_disk_bytes))
+    );
+}

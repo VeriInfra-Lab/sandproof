@@ -52,10 +52,37 @@ pub(super) fn setup(fixture: &Engine, proxy: &reply_loss::ReplyLoss) -> SharedBu
     )
 }
 
+pub(super) fn setup_with_health_check_ttl(
+    fixture: &Engine,
+    proxy: &reply_loss::ReplyLoss,
+    ttl: std::time::Duration,
+) -> SharedBusinessAuthority {
+    setup_with_options(
+        fixture,
+        proxy.address,
+        envelope().center.bounds().operations_per_sandbox,
+        ttl,
+    )
+}
+
 pub(super) fn setup_with_operation_limit(
     fixture: &Engine,
     address: SocketAddrV4,
     operations_per_sandbox: u16,
+) -> SharedBusinessAuthority {
+    setup_with_options(
+        fixture,
+        address,
+        operations_per_sandbox,
+        sandproof_center_store::DEFAULT_HEALTH_CHECK_TTL,
+    )
+}
+
+fn setup_with_options(
+    fixture: &Engine,
+    address: SocketAddrV4,
+    operations_per_sandbox: u16,
+    health_check_ttl: std::time::Duration,
 ) -> SharedBusinessAuthority {
     let mut state = envelope();
     let mut bounds = state.center.bounds().clone();
@@ -85,7 +112,9 @@ pub(super) fn setup_with_operation_limit(
     .unwrap();
     let (ledger, _) = RedisLedger::initialize(
         engine::endpoint(address),
-        Engine::config(state.required_block_bytes()),
+        Engine::config(state.required_block_bytes())
+            .with_health_check_ttl(health_check_ttl)
+            .unwrap(),
         fixture.lease(),
         &state,
     )

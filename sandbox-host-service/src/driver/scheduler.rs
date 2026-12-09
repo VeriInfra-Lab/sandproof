@@ -226,6 +226,12 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 result = workers.join_next(), if !workers.is_empty() => {
                     if let Some(result) = result { let _ = result.map_err(|_| ApplicationError::OutcomeUnknown)??; }
                 }
+                () = self.wakeup.notified() => {
+                    match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
+                        Ok(_) | Err(ApplicationError::Busy) => {},
+                        Err(error) => return Err(error),
+                    }
+                }
                 _ = ticks.tick() => {
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
                         Ok(_) | Err(ApplicationError::Busy) => {},

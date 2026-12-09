@@ -341,7 +341,11 @@ async fn public_query(router: &axum::Router, session: &SessionId) -> (u16, serde
 async fn assert_unloaded_query_fault(lost_reply: bool) {
     let fixture = Engine::new();
     let proxy = reply_loss::ReplyLoss::new(fixture.address);
-    let authority = lifecycle_public::setup(&fixture, &proxy);
+    let authority = if lost_reply {
+        lifecycle_public::setup(&fixture, &proxy)
+    } else {
+        lifecycle_public::setup_with_health_check_ttl(&fixture, &proxy, Duration::ZERO)
+    };
     let (app, host, _) = application(&authority);
     let (session, _, observation) = accept_unload(&app);
     *host.unloaded.lock().unwrap() = Some(observation.clone());
@@ -1083,4 +1087,38 @@ fn unload_host_unknown_is_not_relabelled_as_a_readonly_deadline() {
     );
     assert_eq!(host.observation_budgets.lock().unwrap().len(), 1);
     assert_eq!(app.snapshot().unwrap(), before);
+}
+
+
+#[tokio::test]
+async fn transitional_lifecycle_write_and_query_trigger_nonblocking_wakeup() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let authority = lifecycle_public::setup(&fixture, &proxy);
+    let (app, host, _) = application(&authority);
+    let (session, _, observation) = accept_unload(&app);
+
+    // Accepting unload armed the lifecycle wakeup immediately.
+    tokio::time::timeout(Duration::from_millis(50), app.lifecycle_wakeup().notified())
+        .await
+        .expect("unload acceptance should wake lifecycle loop");
+
+    // Querying while still Unloading triggers a non-blocking wakeup.
+    let pending = app.query_lifecycle("8", &session).unwrap();
+    assert_eq!(pending.phase, PublicSessionPhase::Unloading);
+    tokio::time::timeout(Duration::from_millis(50), app.lifecycle_wakeup().notified())
+        .await
+        .expect("transitional Unloading query should wake lifecycle loop");
+
+    // Once settled to Unloaded, querying no longer triggers spurious wakeups.
+    *host.unloaded.lock().unwrap() = Some(observation);
+    app.reconcile_once().unwrap();
+    let settled = app.query_lifecycle("8", &session).unwrap();
+    assert_eq!(settled.phase, PublicSessionPhase::Unloaded);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), app.lifecycle_wakeup().notified())
+            .await
+            .is_err(),
+        "settled Unloaded query must not wake lifecycle loop"
+    );
 }

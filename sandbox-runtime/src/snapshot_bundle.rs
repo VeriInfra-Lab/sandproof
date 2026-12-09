@@ -7,10 +7,12 @@ use crate::RuntimeError;
 use rustix::fs::{self, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
+    sync::Mutex,
 };
 
 /// Measurements carried once by the exact live capture worker over its bound
@@ -49,15 +51,15 @@ pub(super) struct OriginalFile {
     pub(super) measurement: SnapshotFileMeasurement,
 }
 
-/// One recently verified bundle per protected store. No file descriptors or
-/// durable authority are retained. Reopening the deployment starts empty.
+pub(crate) const BUNDLE_CACHE_CAPACITY: usize = 64;
+
 #[derive(Clone)]
-pub(crate) struct BundleMeasurements {
+pub(super) struct CachedBundle {
     pub(super) directory_key: [u8; 32],
     pub(super) files: Vec<(FileStamp, SnapshotFileMeasurement)>,
 }
 
-impl BundleMeasurements {
+impl CachedBundle {
     fn find(
         &self,
         artifact: SnapshotArtifact,
@@ -67,6 +69,133 @@ impl BundleMeasurements {
             .iter()
             .find(|(previous, measurement)| previous == stamp && measurement.artifact == artifact)
             .map(|(_, measurement)| measurement.clone())
+    }
+}
+
+/// Bounded LRU(64) cache of recently verified bundles per protected store.
+/// No file descriptors or durable authority are retained. Reopening the
+/// deployment starts empty.
+#[derive(Clone)]
+pub(crate) struct BundleMeasurements {
+    pub(super) directory_key: [u8; 32],
+    entries: VecDeque<CachedBundle>,
+    epoch: u64,
+    failed_epochs: VecDeque<([u8; 32], u64)>,
+}
+
+impl BundleMeasurements {
+    fn new() -> Self {
+        Self {
+            directory_key: [0_u8; 32],
+            entries: VecDeque::with_capacity(BUNDLE_CACHE_CAPACITY),
+            epoch: 0,
+            failed_epochs: VecDeque::with_capacity(BUNDLE_CACHE_CAPACITY),
+        }
+    }
+
+    fn sync_mru_key(&mut self) {
+        self.directory_key = self
+            .entries
+            .back()
+            .map_or([0_u8; 32], |entry| entry.directory_key);
+    }
+
+    fn insert_mru(
+        &mut self,
+        directory_key: [u8; 32],
+        files: Vec<(FileStamp, SnapshotFileMeasurement)>,
+    ) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.directory_key == directory_key)
+        {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= BUNDLE_CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(CachedBundle {
+            directory_key,
+            files,
+        });
+        self.directory_key = directory_key;
+    }
+
+    fn take_for_open(
+        slot: &Mutex<Option<Self>>,
+        directory_key: [u8; 32],
+        source: Measurements<'_>,
+    ) -> Result<(Option<CachedBundle>, u64), RuntimeError> {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| invalid("bundle verification cache unavailable"))?;
+        let Some(cache) = guard.as_mut() else {
+            return Ok((None, 0));
+        };
+        let removed = cache
+            .entries
+            .iter()
+            .position(|entry| entry.directory_key == directory_key)
+            .and_then(|pos| cache.entries.remove(pos));
+        cache.sync_mru_key();
+        let start_epoch = cache.epoch;
+        let usable = if matches!(source, Measurements::Cache) {
+            removed
+        } else {
+            None
+        };
+        Ok((usable, start_epoch))
+    }
+
+    fn record_failure(slot: &Mutex<Option<Self>>, directory_key: [u8; 32]) {
+        let Ok(mut guard) = slot.lock() else {
+            return;
+        };
+        let cache = guard.get_or_insert_with(Self::new);
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|entry| entry.directory_key == directory_key)
+        {
+            cache.entries.remove(pos);
+        }
+        cache.epoch = cache.epoch.saturating_add(1);
+        let failure_epoch = cache.epoch;
+        if let Some(pos) = cache
+            .failed_epochs
+            .iter()
+            .position(|(key, _)| *key == directory_key)
+        {
+            cache.failed_epochs.remove(pos);
+        }
+        if cache.failed_epochs.len() >= BUNDLE_CACHE_CAPACITY {
+            cache.failed_epochs.pop_front();
+        }
+        cache.failed_epochs.push_back((directory_key, failure_epoch));
+        cache.sync_mru_key();
+    }
+
+    pub(super) fn record_success(
+        slot: &Mutex<Option<Self>>,
+        directory_key: [u8; 32],
+        files: Vec<(FileStamp, SnapshotFileMeasurement)>,
+        start_epoch: Option<u64>,
+    ) -> Result<(), RuntimeError> {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| invalid("bundle verification cache unavailable"))?;
+        let cache = guard.get_or_insert_with(Self::new);
+        if let Some(start) = start_epoch
+            && cache
+                .failed_epochs
+                .iter()
+                .any(|(key, failed_at)| *key == directory_key && *failed_at > start)
+        {
+            return Ok(());
+        }
+        cache.insert_mru(directory_key, files);
+        Ok(())
     }
 }
 
@@ -153,33 +282,92 @@ fn measure(
     artifact: SnapshotArtifact,
 ) -> Result<(SnapshotFileMeasurement, FileStamp), RuntimeError> {
     let before = FileStamp::from_metadata(&file.metadata()?);
-    file.seek(SeekFrom::Start(0))?;
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(super::COPY_BUFFER_BYTES)
-        .map_err(|_| invalid("bundle read buffer allocation"))?;
-    buffer.resize(super::COPY_BUFFER_BYTES, 0_u8);
-    let mut remaining = before.length;
-    let mut hash = Sha256::new();
-    while remaining > 0 {
-        let count = usize::try_from(remaining.min(buffer.len() as u64))
-            .map_err(|_| invalid("bundle block size"))?;
-        file.read_exact(&mut buffer[..count])?;
-        hash.update(&buffer[..count]);
-        remaining -= count as u64;
-    }
-    let mut extra = [0_u8; 1];
-    if file.read(&mut extra)? != 0 || before != FileStamp::from_metadata(&file.metadata()?) {
-        return Err(invalid("sealed source changed during read"));
-    }
+    let sha256 = super::hash_file_streaming(
+        file,
+        &before,
+        "sealed source changed during read",
+        "sealed source changed during read",
+        None,
+        |_| Ok(()),
+    )?;
     Ok((
         SnapshotFileMeasurement {
             artifact,
             length: before.length,
-            sha256: hash.finalize().into(),
+            sha256,
         },
         before,
     ))
+}
+
+fn measure_uncached_entries(
+    opened_files: &mut [(SnapshotArtifact, File)],
+    resolved: &mut [Option<(SnapshotFileMeasurement, FileStamp)>],
+    measure_batch: impl FnOnce(
+        &mut [(SnapshotArtifact, &mut File)],
+    )
+        -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let uncached_indices: Vec<usize> = resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| item.is_none().then_some(idx))
+        .collect();
+    if uncached_indices.is_empty() {
+        return Ok(());
+    }
+    let mut batch: Vec<(SnapshotArtifact, &mut File)> = Vec::with_capacity(uncached_indices.len());
+    let mut iter_files = opened_files.iter_mut();
+    let mut cursor = 0;
+    for &target_idx in &uncached_indices {
+        while cursor < target_idx {
+            let _ = iter_files.next();
+            cursor += 1;
+        }
+        let (artifact, file) = iter_files
+            .next()
+            .ok_or_else(|| invalid("missing uncached bundle file"))?;
+        cursor += 1;
+        batch.push((*artifact, file));
+    }
+    let measured = measure_batch(&mut batch)?;
+    if measured.len() != uncached_indices.len() {
+        return Err(invalid("unexpected bundle measurement count"));
+    }
+    for (idx, item) in uncached_indices.into_iter().zip(measured) {
+        resolved[idx] = Some(item);
+    }
+    Ok(())
+}
+
+fn measure_uncached_parallel(
+    items: &mut [(SnapshotArtifact, &mut File)],
+) -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError> {
+    if items.len() <= 1 {
+        return items
+            .iter_mut()
+            .map(|(artifact, file)| measure(file, *artifact))
+            .collect();
+    }
+    let results: Vec<Result<(SnapshotFileMeasurement, FileStamp), RuntimeError>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .iter_mut()
+                .map(|(artifact, file)| {
+                    let artifact = *artifact;
+                    scope.spawn(move || measure(file, artifact))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(invalid("bundle measurement worker panicked")))
+                })
+                .collect()
+        });
+    results.into_iter().collect()
 }
 
 impl SnapshotStore {
@@ -192,7 +380,12 @@ impl SnapshotStore {
         directory_key: [u8; 32],
         limits: BundleReadLimits,
     ) -> Result<SnapshotBundle, RuntimeError> {
-        self.open_bundle_measuring(directory_key, limits, Measurements::Cache, measure)
+        self.open_bundle_with_batch(
+            directory_key,
+            limits,
+            Measurements::Cache,
+            measure_uncached_parallel,
+        )
     }
 
     pub(crate) fn open_bundle_after_capture(
@@ -201,9 +394,25 @@ impl SnapshotStore {
         limits: BundleReadLimits,
         handoff: Option<&LiveCaptureHandoff>,
     ) -> Result<SnapshotBundle, RuntimeError> {
-        self.open_bundle_after_capture_measuring(directory_key, limits, handoff, measure)
+        if let Some(handoff) = handoff
+            && let Ok(bundle) = self.open_bundle_with_batch(
+                directory_key,
+                limits,
+                Measurements::Live(handoff),
+                measure_uncached_parallel,
+            )
+        {
+            return Ok(bundle);
+        }
+        self.open_bundle_with_batch(
+            directory_key,
+            limits,
+            Measurements::Fresh,
+            measure_uncached_parallel,
+        )
     }
 
+    #[cfg(test)]
     fn open_bundle_after_capture_measuring(
         &self,
         directory_key: [u8; 32],
@@ -231,6 +440,7 @@ impl SnapshotStore {
         self.open_bundle_measuring(directory_key, limits, Measurements::Fresh, measure_file)
     }
 
+    #[cfg(test)]
     fn open_bundle_measuring(
         &self,
         directory_key: [u8; 32],
@@ -242,17 +452,69 @@ impl SnapshotStore {
         )
             -> Result<(SnapshotFileMeasurement, FileStamp), RuntimeError>,
     ) -> Result<SnapshotBundle, RuntimeError> {
-        // One verification owns the cache until all checks finish. Consume the
-        // previous entry first: every error leaves it invalid, and an older
-        // concurrent open cannot reinstall a result after another open failed.
-        // This store-local lock is never the controller's application lock.
-        let mut cache = self
-            .verified_bundle
-            .lock()
-            .map_err(|_| invalid("bundle verification cache unavailable"))?;
-        let cached = cache.take().filter(|cached| {
-            matches!(source, Measurements::Cache) && cached.directory_key == directory_key
-        });
+        self.open_bundle_with_batch(directory_key, limits, source, |items| {
+            items
+                .iter_mut()
+                .map(|(artifact, file)| measure_file(file, *artifact))
+                .collect()
+        })
+    }
+
+    fn open_bundle_with_batch(
+        &self,
+        directory_key: [u8; 32],
+        limits: BundleReadLimits,
+        source: Measurements<'_>,
+        measure_batch: impl FnOnce(
+            &mut [(SnapshotArtifact, &mut File)],
+        )
+            -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError>,
+    ) -> Result<SnapshotBundle, RuntimeError> {
+        // Consume any cached entry for this key before dropping the lock so
+        // every error leaves this key invalidated and an older concurrent open
+        // cannot reinstall a result after another open failed.
+        let (cached, start_epoch) =
+            BundleMeasurements::take_for_open(&self.verified_bundle, directory_key, source)?;
+        let result = self.open_bundle_inner(
+            directory_key,
+            limits,
+            source,
+            cached.as_ref(),
+            measure_batch,
+        );
+        match result {
+            Ok(opened) => {
+                let files = opened
+                    .files
+                    .iter()
+                    .map(|entry| (entry.stamp.clone(), entry.measurement.clone()))
+                    .collect();
+                BundleMeasurements::record_success(
+                    &self.verified_bundle,
+                    directory_key,
+                    files,
+                    Some(start_epoch),
+                )?;
+                Ok(opened)
+            }
+            Err(error) => {
+                BundleMeasurements::record_failure(&self.verified_bundle, directory_key);
+                Err(error)
+            }
+        }
+    }
+
+    fn open_bundle_inner(
+        &self,
+        directory_key: [u8; 32],
+        limits: BundleReadLimits,
+        source: Measurements<'_>,
+        cached: Option<&CachedBundle>,
+        measure_batch: impl FnOnce(
+            &mut [(SnapshotArtifact, &mut File)],
+        )
+            -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError>,
+    ) -> Result<SnapshotBundle, RuntimeError> {
         let name = key_name("capture-", &directory_key);
         let directory = File::from(
             fs::openat(
@@ -278,42 +540,55 @@ impl SnapshotStore {
         {
             return Err(invalid("live capture directory or manifest changed"));
         }
-        let mut files = Vec::new();
-        for (artifact, limit) in [
+        let specs = [
             (SnapshotArtifact::State, limits.state_bytes),
             (SnapshotArtifact::Memory, limits.memory_bytes),
             (SnapshotArtifact::Disk(0), limits.disk_bytes),
-        ] {
-            let mut file = original_file(&directory, &artifact.relative_path(), self.owner, limit)?;
+        ];
+        let mut opened_files = Vec::with_capacity(specs.len());
+        let mut resolved: Vec<Option<(SnapshotFileMeasurement, FileStamp)>> =
+            Vec::with_capacity(specs.len());
+        for (index, (artifact, limit)) in specs.into_iter().enumerate() {
+            let file = original_file(&directory, &artifact.relative_path(), self.owner, limit)?;
             let stamp = FileStamp::from_metadata(&file.metadata()?);
-            let (measurement, stamp) = if let Measurements::Live(handoff) = source {
-                let (original, sha256) = &handoff.files[files.len()];
+            let known = if let Measurements::Live(handoff) = source {
+                let (original, sha256) = &handoff.files[index];
                 if *original != stamp {
                     return Err(invalid("live capture material file changed"));
                 }
-                (
+                Some((
                     SnapshotFileMeasurement {
                         artifact,
                         length: stamp.length,
                         sha256: *sha256,
                     },
                     stamp,
-                )
+                ))
             } else {
-                match cached
-                    .as_ref()
+                cached
                     .and_then(|entry| entry.find(artifact, &stamp))
-                {
-                    Some(measurement) => (measurement, stamp),
-                    None => measure_file(&mut file, artifact)?,
-                }
+                    .map(|measurement| (measurement, stamp))
             };
-            files.push(OriginalFile {
-                file,
-                stamp,
-                measurement,
-            });
+            opened_files.push((artifact, file));
+            resolved.push(known);
         }
+
+        measure_uncached_entries(&mut opened_files, &mut resolved, measure_batch)?;
+
+        let files: Vec<OriginalFile> = opened_files
+            .into_iter()
+            .zip(resolved)
+            .map(|((_, file), item)| {
+                let (measurement, stamp) =
+                    item.ok_or_else(|| invalid("missing bundle measurement"))?;
+                Ok(OriginalFile {
+                    file,
+                    stamp,
+                    measurement,
+                })
+            })
+            .collect::<Result<_, RuntimeError>>()?;
+
         let opened = SnapshotBundle {
             parent: self.directory.try_clone()?,
             directory,
@@ -330,14 +605,6 @@ impl SnapshotStore {
         {
             return Err(invalid("live capture directory changed during open"));
         }
-        *cache = Some(BundleMeasurements {
-            directory_key,
-            files: opened
-                .files
-                .iter()
-                .map(|entry| (entry.stamp.clone(), entry.measurement.clone()))
-                .collect(),
-        });
         Ok(opened)
     }
 }

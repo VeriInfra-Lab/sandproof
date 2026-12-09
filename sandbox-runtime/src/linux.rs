@@ -1820,7 +1820,27 @@ fn copy_private_kernel(
         .create_new(true)
         .mode(0o600)
         .open(destination)?;
-    if io::copy(&mut input, &mut output)? != original.len() {
+    let cloned = if original.len() > 0 {
+        match rustix::fs::ioctl_ficlone(&output, &input) {
+            Ok(()) => true,
+            Err(
+                rustix::io::Errno::XDEV
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::NOSYS,
+            ) => false,
+            Err(error) => return Err(errno_to_io(error).into()),
+        }
+    } else {
+        false
+    };
+    if cloned {
+        if output.metadata()?.len() != original.len()
+            || FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?)
+        {
+            return Err(RuntimeError::IdentityMismatch("kernel length changed"));
+        }
+    } else if io::copy(&mut input, &mut output)? != original.len() {
         return Err(RuntimeError::IdentityMismatch("kernel length changed"));
     }
     // Jailer has already dropped Firecracker's credentials. Do not inherit the
@@ -1949,9 +1969,9 @@ pub(crate) fn read_trusted_record<T: DeserializeOwned>(path: &Path) -> Result<T,
     if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
         return Err(RuntimeError::IdentityMismatch("record type or permissions"));
     }
-    // Recovery may see a published target whose writer died before syncing
-    // the rename. Stabilize its directory before treating it as authority.
-    File::open(path.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
+    if path.parent().is_none() {
+        return Err(RuntimeError::InvalidId);
+    }
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 

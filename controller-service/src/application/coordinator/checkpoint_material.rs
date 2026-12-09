@@ -10,7 +10,44 @@ use sandproof_protocol::{
     internal::NodeIdentity,
     lifecycle::{AuthenticatedCenterContext, ContentDigest, LifecycleAccessIdentity},
 };
-use std::{io::Read, num::NonZeroU64, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, PoisonError},
+};
+
+type CheckpointStageKey = (PathBuf, [u8; 32]);
+
+static ACTIVE_CHECKPOINT_STAGES: LazyLock<Mutex<BTreeSet<CheckpointStageKey>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+struct ActiveCheckpointStage {
+    key: CheckpointStageKey,
+}
+
+impl ActiveCheckpointStage {
+    fn acquire(root: &Path, digest: ContentDigest) -> Result<Self, ApplicationError> {
+        let key = (root.to_path_buf(), *digest.as_bytes());
+        let mut active = ACTIVE_CHECKPOINT_STAGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(key.clone()) {
+            return Err(ApplicationError::Busy);
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for ActiveCheckpointStage {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_CHECKPOINT_STAGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.key);
+    }
+}
 
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Retire terminal replay rows after the registered center closes its
@@ -89,6 +126,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
     /// capture driver. The caller holds the original VM/worker gate and a
     /// finite I/O deadline until all reads and syncs finish.
     ///
+    /// Releases `self.inner.lock()` across multi-GB vsock streaming, SHA-256
+    /// hashing, disk writes, and `sync_all()` so other sandboxes are not stalled.
+    ///
     /// # Errors
     /// Keeps the original responsibility if bytes, identity or storage fail.
     pub fn receive_checkpoint_materials<R: Read>(
@@ -99,17 +139,71 @@ impl<H: ControllerHost> ControllerApplication<H> {
         plan: &HostCheckpointMaterialPlan,
         connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
     ) -> Result<HostCheckpointAdoption, ApplicationError> {
-        self.with_checkpoint_journal(context, &plan.source.node, |journal| {
-            journal
+        if &plan.source.node != context.expected_node()
+            || plan.source.node.deployment_id != context.center().deployment
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        // Phase 1: short lock to validate parent/plan and register in-flight stage guard.
+        let (digest, _stage_guard) = {
+            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            if !inner
+                .journal
+                .checkpoint_material_node_is_current(&plan.source.node)
+            {
+                return Err(ApplicationError::Conflict);
+            }
+            inner
+                .journal
                 .require_checkpoint_capture_parent(plan, parent, context, self.clock.now_ms()?)
                 .map_err(map_journal)?;
-            journal
-                .stage_checkpoint_material_streams(root, plan, connect)
-                .map_err(map_journal)?;
-            journal
-                .adopt_checkpoint_materials(root, plan)
-                .map_err(map_journal)
-        })
+            match inner
+                .journal
+                .prepare_checkpoint_material_stage(root, plan)
+                .map_err(map_journal)?
+            {
+                Ok(digest) => (digest, ActiveCheckpointStage::acquire(root, digest)?),
+                Err(_) => {
+                    return inner
+                        .journal
+                        .adopt_checkpoint_materials(root, plan)
+                        .map_err(map_journal);
+                }
+            }
+        };
+
+        // Phase 2: unlocked heavy streaming, SHA-256 hashing, disk write, and sync.
+        let staged =
+            ControllerJournal::stage_checkpoint_material_files(root, digest, &plan.files, connect);
+
+        // Phase 3: short lock to re-validate, commit seal, and adopt materials.
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        if !inner
+            .journal
+            .checkpoint_material_node_is_current(&plan.source.node)
+        {
+            ControllerJournal::discard_staged_checkpoint_material_result(root, digest, &staged);
+            return Err(ApplicationError::Conflict);
+        }
+        if staged.is_ok()
+            && let Err(error) = inner.journal.require_checkpoint_capture_parent(
+                plan,
+                parent,
+                context,
+                self.clock.now_ms()?,
+            )
+        {
+            ControllerJournal::discard_staged_checkpoint_material_result(root, digest, &staged);
+            return Err(map_journal(error));
+        }
+        inner
+            .journal
+            .finish_checkpoint_material_stage(root, plan, digest, staged)
+            .map_err(map_journal)?;
+        inner
+            .journal
+            .adopt_checkpoint_materials(root, plan)
+            .map_err(map_journal)
     }
 
     /// Reconcile the original save without obtaining new guest streams.
@@ -906,5 +1000,263 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 )
                 .map_err(map_journal)
         })
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::tests_support::lifecycle_application::{
+        self as v3,
+        fixture::{State, TestEpoch},
+    };
+    use crate::{
+        CheckpointMaterialFile, CheckpointMaterialKind, CheckpointMaterialSource,
+        CheckpointMaterialTarget, HostCheckpointMaterialLimits, HostCheckpointMaterialPlan,
+    };
+    use sandproof_protocol::lifecycle::{LifecycleOperation, OperationKey};
+    use sha2::{Digest, Sha256};
+    use std::io;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    fn digest(bytes: &[u8]) -> ContentDigest {
+        ContentDigest::from_sha256(Sha256::digest(bytes).into())
+    }
+
+    fn running_app(
+        dir: &Path,
+    ) -> (
+        ControllerApplication<v3::fixture::TestHost>,
+        AuthenticatedCenterContext,
+        LifecycleAccessIdentity,
+        PathBuf,
+    ) {
+        let root = dir.canonicalize().unwrap().join("materials");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let db = dir.join("controller.db");
+        let state = Arc::new(Mutex::new(State {
+            epoch: TestEpoch::Matching,
+            source: Some(crate::capture::SourceProcessIdentity {
+                pid: 1234,
+                start_time_ticks: 5678,
+                boot_id: "fixture-boot".into(),
+            }),
+            ..State::default()
+        }));
+        let app = v3::application(&db, state, true);
+        app.record_lifecycle_intent(&v3::request(), &v3::context())
+            .unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        v3::advance(&app).unwrap();
+        app.configure_checkpoint_materials(
+            &root,
+            HostCheckpointMaterialLimits {
+                max_checkpoints: 4,
+                max_bytes: 1_048_576,
+            },
+        )
+        .unwrap();
+        let req = v3::request();
+        let LifecycleOperation::Create {
+            target_incarnation, ..
+        } = req.request.operation
+        else {
+            unreachable!();
+        };
+        let parent = LifecycleAccessIdentity {
+            protocol_version: req.request.binding.protocol_version,
+            center: req.center,
+            node: req.request.binding.node,
+            session: req.request.binding.session,
+            operation: req.request.binding.key,
+            accepted_version: req.accepted_version,
+            incarnation: target_incarnation,
+        };
+        (app, v3::context(), parent, root)
+    }
+
+    fn plan_for(
+        parent: &LifecycleAccessIdentity,
+        id: &str,
+        sequence: u64,
+        payload: &[u8],
+    ) -> HostCheckpointMaterialPlan {
+        HostCheckpointMaterialPlan {
+            operation: OperationKey {
+                deployment: parent.operation.deployment.clone(),
+                owner: parent.operation.owner.clone(),
+                window: parent.operation.window,
+                sequence: sequence.try_into().unwrap(),
+            },
+            accepted_request: format!(r#"{{"checkpoint":"{id}","sequence":{sequence}}}"#)
+                .into_bytes(),
+            checkpoint: id.try_into().unwrap(),
+            source: CheckpointMaterialSource {
+                node: parent.node.clone(),
+                session: parent.session.clone(),
+                target: CheckpointMaterialTarget::Root,
+                incarnation: parent.incarnation,
+                generation: NonZeroU64::new(1).unwrap(),
+                capture: sequence.try_into().unwrap(),
+                writer: "original-writer".try_into().unwrap(),
+            },
+            template_revision: "template-revision".try_into().unwrap(),
+            template: digest(b"template"),
+            scope: "workspace".try_into().unwrap(),
+            tool: digest(b"tool"),
+            whole_root_material: None,
+            logical_parent: None,
+            physical_parents: vec![],
+            files: vec![
+                CheckpointMaterialFile {
+                    name: "process".try_into().unwrap(),
+                    kind: CheckpointMaterialKind::ProcessImage,
+                    bytes: NonZeroU64::new(payload.len() as u64).unwrap(),
+                    sha256: digest(payload),
+                },
+                CheckpointMaterialFile {
+                    name: "layer".try_into().unwrap(),
+                    kind: CheckpointMaterialKind::FileLayer,
+                    bytes: NonZeroU64::new(payload.len() as u64).unwrap(),
+                    sha256: digest(payload),
+                },
+            ],
+        }
+    }
+
+    struct BlockingReader {
+        data: Vec<u8>,
+        offset: usize,
+        entered: Option<mpsc::Sender<()>>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Read for BlockingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+                self.release
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "test timeout"))?;
+            }
+            let remaining = &self.data[self.offset..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn receive_checkpoint_materials_releases_lock_during_slow_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, context, parent, root) = running_app(dir.path());
+        let payload = b"checkpoint-memory-image-bytes".to_vec();
+        let plan1 = plan_for(&parent, "cp-1", 10, &payload);
+        let plan2 = plan_for(&parent, "cp-2", 11, b"unrelated-plan");
+        assert_eq!(
+            app.reserve_checkpoint_materials(&context, &parent, &root, &plan1)
+                .unwrap(),
+            HostCheckpointMaterialReservation::Accepted
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let reader_payload = payload.clone();
+        std::thread::scope(|scope| {
+            let receiver = scope.spawn(|| {
+                let mut blocking = Some(BlockingReader {
+                    data: reader_payload.clone(),
+                    offset: 0,
+                    entered: Some(entered_tx),
+                    release: release_rx,
+                });
+                app.receive_checkpoint_materials(&context, &parent, &root, &plan1, |index, _| {
+                    if index == 0 {
+                        Ok(Box::new(
+                            blocking.take().ok_or(JournalError::InvalidHostEvidence)?,
+                        ) as Box<dyn Read>)
+                    } else {
+                        Ok(Box::new(io::Cursor::new(reader_payload.clone())) as Box<dyn Read>)
+                    }
+                })
+            });
+
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // While receiver is blocked inside Read::read, unrelated operations
+            // must acquire ControllerApplication immediately without stalling.
+            assert!(app.pending_workflows().unwrap().is_empty());
+            assert_eq!(
+                app.reconcile_checkpoint_materials(&context, &root, &plan1)
+                    .unwrap(),
+                Some(HostCheckpointMaterialStatus::Reserved)
+            );
+            assert_eq!(
+                app.reserve_checkpoint_materials(&context, &parent, &root, &plan2)
+                    .unwrap(),
+                HostCheckpointMaterialReservation::Accepted
+            );
+            // Concurrent duplicate receive on the same plan fails fast with Busy.
+            let dup = app.receive_checkpoint_materials(&context, &parent, &root, &plan1, |_, _| {
+                Ok(io::Cursor::new(payload.clone()))
+            });
+            assert_eq!(dup, Err(ApplicationError::Busy));
+
+            release_tx.send(()).unwrap();
+            let adoption = receiver.join().unwrap().unwrap();
+            assert_eq!(adoption.checkpoint, plan1.checkpoint);
+        });
+    }
+
+    #[test]
+    fn receive_checkpoint_materials_cleans_guard_after_failure_or_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, context, parent, root) = running_app(dir.path());
+        let payload = b"retryable-payload".to_vec();
+        let plan = plan_for(&parent, "cp-retry", 12, &payload);
+        assert_eq!(
+            app.reserve_checkpoint_materials(&context, &parent, &root, &plan)
+                .unwrap(),
+            HostCheckpointMaterialReservation::Accepted
+        );
+
+        // Stream failure releases the in-flight guard cleanly.
+        let err = app
+            .receive_checkpoint_materials::<io::Cursor<Vec<u8>>>(
+                &context,
+                &parent,
+                &root,
+                &plan,
+                |_, _| Err(JournalError::InvalidHostEvidence),
+            )
+            .unwrap_err();
+        assert_eq!(err, ApplicationError::Busy);
+
+        // Panic during connect releases the guard without poisoning ControllerApplication.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = app.receive_checkpoint_materials::<io::Cursor<Vec<u8>>>(
+                &context,
+                &parent,
+                &root,
+                &plan,
+                |_, _| panic!("simulated transport panic"),
+            );
+        }));
+        assert!(panicked.is_err());
+
+        // Subsequent retry succeeds cleanly.
+        let adoption = app
+            .receive_checkpoint_materials(&context, &parent, &root, &plan, |_, _| {
+                Ok(io::Cursor::new(payload.clone()))
+            })
+            .unwrap();
+        assert_eq!(adoption.checkpoint, plan.checkpoint);
     }
 }

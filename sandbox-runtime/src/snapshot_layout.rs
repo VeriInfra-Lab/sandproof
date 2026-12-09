@@ -294,7 +294,6 @@ impl SnapshotLayout {
             Ok(_) => return Err(error("layout has unresolved initialization work")),
             Err(value) => return Err(errno(value)),
         }
-        parent.sync_all()?;
         Ok(Self {
             path: path.to_owned(),
             parent,

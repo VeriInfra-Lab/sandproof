@@ -30,6 +30,10 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     pub(crate) lifecycle_observation_policy: Option<crate::NodeObservationPolicy>,
     /// Execution-only budget, never an authoritative pending-work queue.
     pub(crate) lifecycle_dispatch_slots: Arc<tokio::sync::Semaphore>,
+    lifecycle_wakeup: Arc<tokio::sync::Notify>,
+    branch_wakeup: Arc<tokio::sync::Notify>,
+    checkpoint_wakeup: Arc<tokio::sync::Notify>,
+    material_wakeup: Arc<tokio::sync::Notify>,
 }
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
     /// Protected assembly supplies one authority, immutable token key, and the
@@ -55,7 +59,47 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             whole_machine_branch_lifecycle: Vec::new(),
             lifecycle_observation_policy: None,
             lifecycle_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            lifecycle_wakeup: Arc::new(tokio::sync::Notify::new()),
+            branch_wakeup: Arc::new(tokio::sync::Notify::new()),
+            checkpoint_wakeup: Arc::new(tokio::sync::Notify::new()),
+            material_wakeup: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    #[must_use]
+    pub const fn lifecycle_wakeup(&self) -> &Arc<tokio::sync::Notify> {
+        &self.lifecycle_wakeup
+    }
+
+    #[must_use]
+    pub const fn branch_wakeup(&self) -> &Arc<tokio::sync::Notify> {
+        &self.branch_wakeup
+    }
+
+    #[must_use]
+    pub const fn checkpoint_wakeup(&self) -> &Arc<tokio::sync::Notify> {
+        &self.checkpoint_wakeup
+    }
+
+    #[must_use]
+    pub const fn material_wakeup(&self) -> &Arc<tokio::sync::Notify> {
+        &self.material_wakeup
+    }
+
+    pub fn wake_lifecycle(&self) {
+        self.lifecycle_wakeup.notify_one();
+    }
+
+    pub fn wake_branches(&self) {
+        self.branch_wakeup.notify_one();
+    }
+
+    pub fn wake_checkpoints(&self) {
+        self.checkpoint_wakeup.notify_one();
+    }
+
+    pub fn wake_material(&self) {
+        self.material_wakeup.notify_one();
     }
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -214,6 +258,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 DiagnosticFailure::Port(*error),
             );
         })?;
+        self.wake_lifecycle();
         self.wait_current_session(&request)
     }
     /// # Errors
@@ -245,6 +290,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .renew_current(&tenant, &sandbox, duration, true, now)
                 .map_err(authority_error)?
         };
+        self.wake_lifecycle();
         self.wait_current_session_before(&request, deadline)
     }
     /// # Errors
@@ -259,6 +305,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .map_err(|_| PortError::Busy)?
                 .destroy_current(&tenant, &sandbox)
                 .map_err(authority_error)?;
+            self.wake_lifecycle();
             return Ok(());
         }
         let deadline = self.reply_deadline()?;
@@ -280,6 +327,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 )
                 .map_err(authority_error)?
         };
+        self.wake_lifecycle();
         self.wait_current_session_before(&request, deadline)
             .map(|_| ())
     }
@@ -289,11 +337,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         let tenant = tenant_id(tenant)?;
         let sandbox: SandboxId = sandbox.try_into().map_err(|_| PortError::NotFound)?;
         if sandbox.as_str().starts_with("branch-") {
-            return self
+            let res = self
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
                 .revoke_training_branch(&tenant, &sandbox);
+            if res.is_ok() {
+                self.wake_branches();
+            }
+            return res;
         }
         let request = {
             let mut authority = self
@@ -304,6 +356,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .destroy_current(&tenant, &sandbox)
                 .map_err(authority_error)?
         };
+        self.wake_lifecycle();
         self.wait_current_terminal(&request)
     }
     pub(crate) fn reply_deadline(&self) -> Result<Instant, PortError> {
@@ -323,11 +376,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
     /// # Errors
     /// Unknown nodes and uncertain authority writes remain fenced.
     pub fn begin_drain(&self, node: &NodeIdentity) -> Result<(), PortError> {
-        self.authority
+        let res = self
+            .authority
             .lock()
             .map_err(|_| PortError::Busy)?
             .begin_drain(node)
-            .map_err(authority_error)
+            .map_err(authority_error);
+        if res.is_ok() {
+            self.wake_lifecycle();
+        }
+        res
     }
     /// Commit a close responsibility through the full business authority before
     /// detached dispatch in reconciliation. This is NOT a close acknowledgement.
@@ -337,11 +395,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self,
         terminal: &sandproof_protocol::lifecycle::TerminalLifecycleObservation,
     ) -> Result<sandproof_protocol::lifecycle::LifecycleWindowClose, PortError> {
-        self.authority
+        let res = self
+            .authority
             .lock()
             .map_err(|_| PortError::Busy)?
             .begin_close(terminal, self.now()?)
-            .map_err(authority_error)
+            .map_err(authority_error);
+        if res.is_ok() {
+            self.wake_lifecycle();
+        }
+        res
     }
     /// Retire only individual histories with exact durable terminal
     /// confirmations. A live sibling never needs to stop. Template/build

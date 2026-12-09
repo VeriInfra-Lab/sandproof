@@ -405,3 +405,37 @@ fn restore_execution_requires_paused_but_readonly_probe_can_observe_after_activa
         );
     }
 }
+
+#[test]
+fn restore_readiness_probes_once_and_skips_duplicate_after_initialization() {
+    let verified = Cell::new(true);
+    verify_restore_guest_readiness_once(&verified, || {
+        panic!("initialized activation must not issue a duplicate guest file probe")
+    })
+    .unwrap();
+
+    let observe_only_verified = Cell::new(false);
+    let probes = Cell::new(0);
+    assert!(
+        verify_restore_guest_readiness_once(&observe_only_verified, || {
+            probes.set(probes.get() + 1);
+            Ok("503".into())
+        })
+        .is_err()
+    );
+    assert!(!observe_only_verified.get());
+    assert_eq!(probes.get(), 1);
+
+    verify_restore_guest_readiness_once(&observe_only_verified, || {
+        probes.set(probes.get() + 1);
+        Ok("200".into())
+    })
+    .unwrap();
+    assert!(observe_only_verified.get());
+    assert_eq!(probes.get(), 2);
+
+    verify_restore_guest_readiness_once(&observe_only_verified, || {
+        panic!("second confirmation in same call must reuse verified readiness")
+    })
+    .unwrap();
+}

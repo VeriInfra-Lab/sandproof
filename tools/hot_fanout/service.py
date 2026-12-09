@@ -1,10 +1,12 @@
 """Bounded local transport for the privileged fan-out guest adapter."""
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
 import socket
 import re
+import select
 import stat
 import struct
 import time
@@ -92,8 +94,8 @@ def _material_exchange(owner, connection, message):
     deadline = time.monotonic() + TRANSFER_SECONDS
     if reading:
         ordinal = message["ordinal"]
-        with owner.export_materials(plan) as export:
-            if type(ordinal) is not int or not 0 <= ordinal < len(export.readers):
+        with owner.export_materials(plan, ordinal=ordinal) as export:
+            if type(ordinal) is not int or not 0 <= ordinal < len(export.readers) or export.readers[ordinal] is None:
                 raise ValueError("invalid material ordinal")
             connection.settimeout(_remaining(deadline))
             _write_frame(connection, {"status": "stream", "plan": plan.wire(),
@@ -140,19 +142,15 @@ def _capture_failure_exchange(owner, connection, message):
     _write_frame(connection, reply)
 
 
-def _reply(owner, connection, receive, send, checkpoint=None):
-    connection.settimeout(1)
+def _reply_message(owner, connection, message, send, checkpoint=None, *, framed=False):
     try:
         try:
-            message = receive(connection)
-            if message is None:
-                return
-            if (checkpoint is not None and receive is _read_frame and type(message) is dict
+            if (checkpoint is not None and framed and type(message) is dict
                     and type(message.get("operation")) is str and message["operation"] in CAPTURE_FAILURE_WIRE
                     and message.get("version") == IMPORT_FRAMED_VERSION):
                 _capture_failure_exchange(checkpoint, connection, message)
                 return
-            if (checkpoint is not None and receive is _read_frame and type(message) is dict
+            if (checkpoint is not None and framed and type(message) is dict
                     and message.get("operation") in ("checkpoint_material_read", "checkpoint_material_import")):
                 try:
                     _material_exchange(checkpoint, connection, message)
@@ -170,6 +168,22 @@ def _reply(owner, connection, receive, send, checkpoint=None):
         # Disconnect, timeout, or a filesystem error is an inconclusive
         # exchange. The caller can observe the original batch identity.
         return
+
+
+def _reply(owner, connection, receive, send, checkpoint=None):
+    connection.settimeout(1)
+    try:
+        try:
+            message = receive(connection)
+            if message is None:
+                return
+        except (ValueError, RecursionError):
+            connection.settimeout(1)
+            send(connection, {"status": "rejected"})
+            return
+    except OSError:
+        return
+    _reply_message(owner, connection, message, send, checkpoint, framed=receive is _read_frame)
 
 
 def _remaining(deadline):
@@ -204,18 +218,61 @@ def _write_frame(connection, value):
     connection.sendall(len(payload).to_bytes(4, "big") + payload)
 
 
-def serve_vsock(owner, *, checkpoint=None, after_listen=None):
+def _serve_vsock_connection(owner, connection, checkpoint):
+    with connection:
+        _reply(owner, connection, _read_frame, _write_frame, checkpoint)
+
+
+def _serve_vsock_message(owner, connection, message, checkpoint):
+    with connection:
+        _reply_message(owner, connection, message, _write_frame, checkpoint, framed=True)
+
+
+def serve_vsock(owner, *, checkpoint=None, after_listen=None, max_workers=16):
     """Serve host-originated requests only on Firecracker's VM-private channel."""
-    with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener:
+    with (socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as listener,
+          ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="vsock-worker") as executor):
         listener.bind((socket.VMADDR_CID_ANY, CONTROL_PORT))
-        listener.listen(16)
+        listener.listen(max(16, max_workers))
         if after_listen is not None:
             after_listen()
         while True:
             connection, peer = listener.accept()
-            with connection:
-                if peer[0] == socket.VMADDR_CID_HOST:
-                    _reply(owner, connection, _read_frame, _write_frame, checkpoint)
+            if peer[0] != socket.VMADDR_CID_HOST:
+                connection.close()
+                continue
+            try:
+                readable = bool(select.select([connection], [], [], 0)[0])
+            except (OSError, TypeError, ValueError):
+                readable = False
+            if not readable:
+                try:
+                    executor.submit(_serve_vsock_connection, owner, connection, checkpoint)
+                except BaseException:
+                    connection.close()
+                    raise
+                continue
+            try:
+                connection.settimeout(1)
+                try:
+                    message = _read_frame(connection)
+                except (ValueError, RecursionError):
+                    connection.settimeout(1)
+                    _write_frame(connection, {"status": "rejected"})
+                    connection.close()
+                    continue
+            except OSError:
+                connection.close()
+                continue
+            if (checkpoint is not None and type(message) is dict
+                    and message.get("operation") in ("checkpoint_material_read", "checkpoint_material_import")):
+                try:
+                    executor.submit(_serve_vsock_message, owner, connection, message, checkpoint)
+                except BaseException:
+                    connection.close()
+                    raise
+            else:
+                _serve_vsock_message(owner, connection, message, checkpoint)
 
 
 def _firecracker_exchange(connection, request, deadline):

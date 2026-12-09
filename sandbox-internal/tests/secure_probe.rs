@@ -661,3 +661,102 @@ fn invalid_trust_pins_addresses_and_budgets_are_rejected_before_io() {
         assert!(RegisteredEndpoint::new(address.parse().unwrap(), name.into(), node()).is_err());
     }
 }
+
+
+#[tokio::test]
+async fn keep_alive_pool_reuses_mtls_connection_and_preserves_peer_verification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let certs = certificates();
+    let running = start(&certs, limits()).await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let target_addr = running.address;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_counter = Arc::clone(&accepted);
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+            accepted_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(target_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let probe_client = client(&certs, proxy_addr);
+    for _ in 0..8 {
+        let response = probe_client.probe(&request()).await.unwrap();
+        response.validate_for(&request()).unwrap();
+        assert_eq!(probe_client.active_calls(), 0);
+        assert_eq!(probe_client.pooled_connections(), 1);
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    // Peer identity verification still rejects mismatched server pins before pooling.
+    let bad_tls = ClientTls::new(
+        certs.center.material(),
+        vec![certs.ca.der().clone()],
+        vec![certs.other.pin()],
+    )
+    .unwrap();
+    let bad_client = InternalClient::new(
+        bad_tls,
+        RegisteredEndpoint::new(proxy_addr, "host.test".into(), node()).unwrap(),
+        limits(),
+    );
+    assert!(bad_client.probe(&request()).await.is_err());
+    assert_eq!(bad_client.pooled_connections(), 0);
+
+    drop(probe_client);
+    proxy_task.abort();
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn keep_alive_pool_evicts_expired_idle_connections_and_drops_failed_connections() {
+    let certs = certificates();
+    let test_limits = Limits::new(2, Duration::from_secs(1), Duration::from_secs(2)).unwrap();
+    let running = start(&certs, test_limits).await;
+    let tls = ClientTls::new(
+        certs.center.material(),
+        vec![certs.ca.der().clone()],
+        vec![certs.host.pin()],
+    )
+    .unwrap();
+    let probe_client = InternalClient::new(
+        tls,
+        RegisteredEndpoint::new(running.address, "host.test".into(), node()).unwrap(),
+        test_limits,
+    );
+
+    assert!(probe_client.probe(&request()).await.is_ok());
+    assert_eq!(probe_client.pooled_connections(), 1);
+    assert_eq!(running.server.active_connections(), 1);
+
+    // Advance past both client pool idle TTL and server keep-alive header timeout.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    assert_eq!(probe_client.pooled_connections(), 0);
+    wait_for_active(&running.server, 0).await;
+
+    // A fresh request re-establishes and pools a healthy connection.
+    assert!(probe_client.probe(&request()).await.is_ok());
+    assert_eq!(probe_client.pooled_connections(), 1);
+
+    // A rejected response (HTTP error) drops the connection rather than pooling it.
+    let bad_response = peer_response(Bytes::from_static(b"rejected"));
+    let (bad_addr, bad_task) = start_response_peer(&certs, bad_response).await;
+    let err_client = client(&certs, bad_addr);
+    assert!(err_client.probe(&request()).await.is_err());
+    assert_eq!(err_client.pooled_connections(), 0);
+    timeout(Duration::from_secs(5), bad_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(probe_client);
+    running.stop().await;
+}

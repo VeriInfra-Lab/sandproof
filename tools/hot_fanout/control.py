@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from threading import RLock
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
@@ -94,6 +95,7 @@ class GuestFanout:
         self.max_branches = max_branches
         self.max_batches = max_batches
         self.ports = ports
+        self._thread_lock = RLock()
         private_directory(self.state)
         self._lock = os.open(self.state / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
@@ -155,6 +157,10 @@ class GuestFanout:
         return branch_ids, ports, count
 
     def start(self, value):
+        with self._thread_lock:
+            return self._start_locked(value)
+
+    def _start_locked(self, value):
         plan = Plan.parse(value, self.max_branches, self.ports)
         identity = hashlib.sha256(json.dumps(asdict(plan), sort_keys=True).encode()).hexdigest()
         row = self._load(plan.batch_id)
@@ -191,17 +197,19 @@ class GuestFanout:
         return self._observe(row)
 
     def probe(self):
-        if self._lock is None or not self.backend.checkpoint_available():
-            return {"status": "unavailable"}
-        return {"status": "checkpoint_ready", "checkpoint_id": self.checkpoint_id,
-                "max_branches": self.max_branches}
+        with self._thread_lock:
+            if self._lock is None or not self.backend.checkpoint_available():
+                return {"status": "unavailable"}
+            return {"status": "checkpoint_ready", "checkpoint_id": self.checkpoint_id,
+                    "max_branches": self.max_branches}
 
     def observe(self, batch_id):
-        row = self._load(batch_id)
-        if row is None:
-            _, _, count = self._occupied()
-            return self._absent_with_full_history(batch_id, count, unknown="lost")
-        return self._observe(row)
+        with self._thread_lock:
+            row = self._load(batch_id)
+            if row is None:
+                _, _, count = self._occupied()
+                return self._absent_with_full_history(batch_id, count, unknown="lost")
+            return self._observe(row)
 
     def _observe(self, row):
         phase = row["phase"]
@@ -231,6 +239,10 @@ class GuestFanout:
         return self._public(row, "ready", [branch for _, branch in active])
 
     def release(self, batch_id, branch_id=None):
+        with self._thread_lock:
+            return self._release_locked(batch_id, branch_id)
+
+    def _release_locked(self, batch_id, branch_id=None):
         row = self._load(batch_id)
         if row is None:
             if branch_id is not None:
