@@ -301,14 +301,7 @@ impl Runtime {
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(
-            paused,
-            layout,
-            directory_key,
-            limits,
-            DigestScheme::LinearSha256,
-            None,
-        )
+        self.capture_full_cloning(paused, layout, directory_key, limits, None, None)
     }
 
     /// Capture full snapshot using an explicit [`DigestScheme`] (such as [`DigestScheme::Merkle4M`]).
@@ -322,7 +315,7 @@ impl Runtime {
         limits: FullCaptureLimits,
         scheme: DigestScheme,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, scheme, None)
+        self.capture_full_cloning(paused, layout, directory_key, limits, Some(scheme), None)
     }
 
     /// Observe clone/target-measurement/sync boundaries in controlled debug builds.
@@ -339,14 +332,7 @@ impl Runtime {
         limits: FullCaptureLimits,
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(
-            paused,
-            layout,
-            directory_key,
-            limits,
-            DigestScheme::LinearSha256,
-            Some(observe),
-        )
+        self.capture_full_cloning(paused, layout, directory_key, limits, None, Some(observe))
     }
 
     /// Observe clone/target-measurement/sync boundaries with an explicit [`DigestScheme`].
@@ -362,7 +348,7 @@ impl Runtime {
         scheme: DigestScheme,
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, scheme, Some(observe))
+        self.capture_full_cloning(paused, layout, directory_key, limits, Some(scheme), Some(observe))
     }
 
     fn capture_full_cloning(
@@ -371,7 +357,7 @@ impl Runtime {
         layout: &SnapshotLayout,
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
-        scheme: DigestScheme,
+        scheme: Option<DigestScheme>,
         observe: Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
         if limits.state_bytes == 0
@@ -381,9 +367,10 @@ impl Runtime {
         {
             return Err(error("full capture budgets or timeout"));
         }
-        let store = layout
-            .store_for_runtime(&self.config.chroot_base)?
-            .with_digest_scheme(scheme);
+        let mut store = layout.store_for_runtime(&self.config.chroot_base)?;
+        if let Some(explicit) = scheme {
+            store = store.with_digest_scheme(explicit);
+        }
         self.verify_original_capture(paused, true)?;
         let mut stage = store.begin(directory_key)?;
         let mut capture_name = "full-".to_owned();
