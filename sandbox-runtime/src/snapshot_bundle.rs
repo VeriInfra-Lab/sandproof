@@ -100,6 +100,17 @@ impl BundleMeasurements {
             .map_or([0_u8; 32], |entry| entry.directory_key);
     }
 
+    pub(super) fn evict_key(&mut self, directory_key: [u8; 32]) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.directory_key == directory_key)
+        {
+            self.entries.remove(pos);
+        }
+        self.sync_mru_key();
+    }
+
     fn insert_mru(
         &mut self,
         directory_key: [u8; 32],

@@ -300,11 +300,8 @@ impl SnapshotStore {
             .verified_bundle
             .lock()
             .map_err(|_| invalid("bundle verification cache unavailable"))?;
-        if cached
-            .as_ref()
-            .is_some_and(|entry| entry.directory_key == plan.key)
-        {
-            *cached = None;
+        if let Some(cache) = cached.as_mut() {
+            cache.evict_key(plan.key);
         }
         drop(cached);
         RetiredDirectory::retire(
