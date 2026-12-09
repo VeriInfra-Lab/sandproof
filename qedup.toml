@@ -13,6 +13,7 @@ prover = "lean4"
 [stacks.rust_lean.options]
 rust_toolchain = "1.97.0"
 lake_project = "proofs"
+auto_stdlib_external = true
 
 [stacks.pure_lean]
 frontend = "pure-lean"
