@@ -56,7 +56,7 @@ def start_script(branchd_socket=None):
 set -eu
 mkdir -m 0700 /run/sandproof-hot-lower
 mount -t ext4 -o loop,ro,noload,nodev,nosuid {PLATFORM}/lower.ext4 /run/sandproof-hot-lower
-/bin/sh -c '{BRANCHD_GUEST} --control-socket {branchd_socket} </dev/null >/run/sandproof-branchd.log 2>&1 & :'
+/bin/sh -c '{BRANCHD_GUEST} --bind-host 0.0.0.0 --control-socket {branchd_socket} </dev/null >/run/sandproof-branchd.log 2>&1 & :'
 i=0
 while [ ! -S {branchd_socket} ]; do
     i=$((i + 1))
