@@ -19,6 +19,13 @@ use std::{
     time::Duration,
 };
 
+#[path = "snapshot_restore/balloon.rs"]
+pub mod balloon;
+#[path = "snapshot_restore/template_create.rs"]
+pub mod template_create;
+#[path = "snapshot_restore/uffd.rs"]
+pub mod uffd;
+
 /// Physical state of the same candidate. Exited does not permit replaying its
 /// source: the controller's irreversible execution marker decides state loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +110,10 @@ fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
 fn load_request(track_dirty_pages: bool) -> serde_json::Value {
     // Fixed Firecracker 1.16.1 interface. No request-controlled file paths,
     // implicit auto-resume, UFFD handler or network remapping.
-    json!({
-        "snapshot_path": "/restore/restore-state.bin",
-        "mem_backend": {"backend_type":"File", "backend_path":"/restore/restore-memory.bin"},
-        "track_dirty_pages": track_dirty_pages,
-        "resume_vm": false,
-        "network_overrides": [],
-        "clock_realtime": false,
-    })
+    serde_json::to_value(uffd::SnapshotLoadRequest::default_paused_file(
+        track_dirty_pages,
+    ))
+    .expect("fixed SnapshotLoadRequest always serializes")
 }
 
 // Keep the actual state-dependent resume decision shared with the interruption
@@ -268,11 +271,7 @@ impl Runtime {
         );
         self.stage_restore_kernel(id, &root, protected_boot_plan.is_some())?;
         let backing = self.stage_restore_backing(&root, layout, bundle)?;
-        let diff_parent = if track_dirty_pages {
-            Some(self.restored_memory_backing(&backing)?)
-        } else {
-            None
-        };
+        let diff_parent = self.prepare_restore_memory_backing(&backing, track_dirty_pages)?;
         root.sync_all()?;
         bundle.clone_for_restore(
             &root,
@@ -335,6 +334,29 @@ impl Runtime {
             matches_entry(root, OsStr::new("vmlinux"), &kernel)?;
         }
         Ok(())
+    }
+
+    fn prepare_restore_memory_backing(
+        &self,
+        backing: &File,
+        track_dirty_pages: bool,
+    ) -> Result<Option<(File, FileStamp)>, RuntimeError> {
+        if track_dirty_pages {
+            let (memory, stamp) = self.restored_memory_backing(backing)?;
+            uffd::advise_lazy_file_backing(&memory)?;
+            return Ok(Some((memory, stamp)));
+        }
+        let memory = File::from(
+            fs::openat(
+                backing,
+                "restore-memory.bin",
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        uffd::advise_lazy_file_backing(&memory)?;
+        Ok(None)
     }
 
     fn stage_restore_backing(

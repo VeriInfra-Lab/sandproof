@@ -71,6 +71,21 @@ fn confirm_restore_authorization(
     Ok(running)
 }
 
+fn confirm_running_credential_once(
+    original: &LoadedSnapshotObservation,
+    observe: impl FnOnce() -> NodeResult<LoadedSnapshotObservation>,
+    credential_is_current: impl FnOnce() -> NodeResult<bool>,
+) -> NodeResult<LoadedSnapshotObservation> {
+    let running = observe()?;
+    if running.process != original.process
+        || running.state != LoadedSnapshotState::Running
+        || !credential_is_current()?
+    {
+        return Err("restore candidate or credential changed after activation".into());
+    }
+    Ok(running)
+}
+
 // A published parent's observation is never a branch installation receipt.
 fn finish_restore_activation_observation(
     observe_parent_only: bool,
@@ -740,6 +755,16 @@ impl LinuxWorker {
         }
         let file_access_verified = std::cell::Cell::new(false);
         let confirm = || {
+            // When activation already verified guest file access and no branch
+            // listener is active, avoid a redundant back-to-back observe()
+            // roundtrip with no service check in between.
+            if !observe_only && listener.is_none() && file_access_verified.get() {
+                return confirm_running_credential_once(
+                    &before,
+                    || context.observe(),
+                    || Ok(self.secret(context.sandbox, context.generation)? == secret),
+                );
+            }
             confirm_restore_authorization(
                 &before,
                 || context.observe(),
@@ -863,3 +888,43 @@ mod activation_tests;
 #[cfg(test)]
 #[path = "restore_prepare_observation_tests.rs"]
 mod prepare_observation_tests;
+
+#[cfg(test)]
+mod restore_perf_tests {
+    use super::*;
+    use sandbox_runtime::RuntimeProcessIdentity;
+    use std::cell::Cell;
+
+    #[test]
+    fn single_observe_credential_confirm_avoids_duplicate_vmm_roundtrip() {
+        let running = LoadedSnapshotObservation {
+            process: RuntimeProcessIdentity {
+                pid: 42,
+                start_time_ticks: 99,
+                boot_id: "00000000-0000-0000-0000-000000000001".into(),
+            },
+            state: LoadedSnapshotState::Running,
+        };
+        let calls = Cell::new(0);
+        let confirmed = confirm_running_credential_once(
+            &running,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(running.clone())
+            },
+            || Ok(true),
+        )
+        .unwrap();
+        assert_eq!(confirmed, running);
+        assert_eq!(calls.get(), 1);
+
+        // Rotated credential or exited candidate still fails closed.
+        assert!(
+            confirm_running_credential_once(&running, || Ok(running.clone()), || Ok(false))
+                .is_err()
+        );
+        let mut exited = running.clone();
+        exited.state = LoadedSnapshotState::Exited;
+        assert!(confirm_running_credential_once(&running, || Ok(exited), || Ok(true)).is_err());
+    }
+}
