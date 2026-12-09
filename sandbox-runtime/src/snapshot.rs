@@ -301,7 +301,7 @@ impl Runtime {
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, &mut |_, _| Ok(()))
+        self.capture_full_cloning(paused, layout, directory_key, limits, None)
     }
 
     /// Observe clone/target-measurement/sync boundaries in controlled debug builds.
@@ -318,7 +318,7 @@ impl Runtime {
         limits: FullCaptureLimits,
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, observe)
+        self.capture_full_cloning(paused, layout, directory_key, limits, Some(observe))
     }
 
     fn capture_full_cloning(
@@ -327,7 +327,7 @@ impl Runtime {
         layout: &SnapshotLayout,
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
-        observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        observe: Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
         if limits.state_bytes == 0
             || limits.disk_bytes == 0
@@ -381,25 +381,27 @@ impl Runtime {
         // This profile is exactly the drive configured by stage_and_boot, never
         // a guest-supplied path. Later profiles must enumerate every drive.
         let mut disk = source_at(&paused.original.root, "rootfs.ext4", self.config.vm_uid)?;
-        stage.copy_artifact_observing(
-            &mut state_file,
-            self.config.vm_uid,
-            SnapshotArtifact::State,
-            limits.state_bytes,
-            observe,
-        )?;
-        stage.copy_artifact_observing(
-            &mut memory,
-            self.config.vm_uid,
-            SnapshotArtifact::Memory,
-            memory_bytes,
-            observe,
-        )?;
-        stage.copy_artifact_observing(
-            &mut disk,
-            self.config.vm_uid,
-            SnapshotArtifact::Disk(0),
-            limits.disk_bytes,
+        stage.copy_artifacts_observing(
+            &mut [
+                (
+                    &mut state_file,
+                    self.config.vm_uid,
+                    SnapshotArtifact::State,
+                    limits.state_bytes,
+                ),
+                (
+                    &mut memory,
+                    self.config.vm_uid,
+                    SnapshotArtifact::Memory,
+                    memory_bytes,
+                ),
+                (
+                    &mut disk,
+                    self.config.vm_uid,
+                    SnapshotArtifact::Disk(0),
+                    limits.disk_bytes,
+                ),
+            ],
             observe,
         )?;
         if let Some(diff) = &diff {

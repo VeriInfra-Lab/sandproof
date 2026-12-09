@@ -3,7 +3,10 @@ use super::*;
 use crate::linux::{PROCESS_TEST_LOCK, RuntimeConfig};
 use std::{
     fs,
+    io::Read,
+    os::unix::process::ExitStatusExt,
     process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 const ID: &str = "original-stop-test";
@@ -242,4 +245,46 @@ fn readonly_configuration_refuses_wrong_or_missing_source_without_effects() {
     assert_eq!(fs::read(&canary).unwrap(), b"unchanged");
     assert!(!runtime.root_path(ID).exists());
     assert!(child.0.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn sigterm_ignoring_process_stops_promptly_via_sigkill_without_5s_cliff() {
+    let _serial = PROCESS_TEST_LOCK.lock().unwrap();
+    let mut raw = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap '' TERM; printf ready; IFS= read -r finish",
+            "stop-fixture",
+            "--id",
+            ID,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = [0_u8; 5];
+    raw.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready");
+    let source = RuntimeProcessIdentity::capture(raw.id()).unwrap();
+    let mut child = OwnedTestProcess(raw);
+    let (_temp, runtime) = fixture(&source);
+
+    let started = Instant::now();
+    let stopped = runtime.stop_original_vm(ID, &source).unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "expected fast SIGKILL escalation (<250ms), took {elapsed:?}"
+    );
+    assert_eq!(stopped.state, VmState::Stopped);
+    assert_eq!(stopped.pid, source.pid);
+    assert_eq!(stopped.start_time_ticks, source.start_time_ticks);
+    let status = child.0.wait().unwrap();
+    assert_eq!(status.signal(), Some(9));
+    assert_eq!(
+        runtime.observe_original_stopped(ID, &source).unwrap(),
+        stopped
+    );
 }

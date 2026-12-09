@@ -4,6 +4,11 @@ use super::{
     Signal, VmState, errno_to_io, pidfd_send_signal, validate_id, verified_process,
     wait_pidfd_exit,
 };
+use std::time::Duration;
+
+// Paused Firecracker v1.16.1 ignores SIGTERM; give cooperative processes a
+// short grace window before escalating to SIGKILL instead of burning STOP_TIMEOUT.
+const TERM_GRACE: Duration = Duration::from_millis(50);
 
 fn require_source(
     record: &ProcessRecord,
@@ -26,8 +31,14 @@ fn require_source(
 pub(super) fn stop_record(record: &ProcessRecord) -> Result<Observation, RuntimeError> {
     if let Some(pidfd) = verified_process(record)? {
         pidfd_send_signal(&pidfd, Signal::TERM).map_err(errno_to_io)?;
-        if !wait_pidfd_exit(&pidfd, STOP_TIMEOUT)? {
-            pidfd_send_signal(&pidfd, Signal::KILL).map_err(errno_to_io)?;
+        if !wait_pidfd_exit(&pidfd, TERM_GRACE)? {
+            match pidfd_send_signal(&pidfd, Signal::KILL) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::SRCH) if wait_pidfd_exit(&pidfd, Duration::ZERO)? => {
+                    return Ok(exited(record));
+                }
+                Err(error) => return Err(errno_to_io(error).into()),
+            }
             if !wait_pidfd_exit(&pidfd, STOP_TIMEOUT)? {
                 return Err(RuntimeError::TimedOut("exact VM process exit"));
             }

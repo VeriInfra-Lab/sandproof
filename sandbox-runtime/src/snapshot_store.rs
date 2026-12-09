@@ -22,9 +22,14 @@ use std::{
     ffi::OsStr,
     fs::{File, Metadata, Permissions},
     io::{self, Read, Seek, SeekFrom, Write},
+    num::NonZeroU64,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 #[path = "snapshot_bundle.rs"]
@@ -44,7 +49,8 @@ pub use bundle::{BundleReadLimits, LiveCaptureHandoff, SnapshotBundle};
 pub use material_retirement::CaptureStoreRetirement;
 
 const MAX_MANIFEST_BYTES: usize = 1_048_576;
-const COPY_BUFFER_BYTES: usize = 65_536;
+const COPY_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const FADVISE_DONTNEED_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A physical artifact role, not an authorization or logical manifest digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,44 +182,91 @@ fn os_error(error: rustix::io::Errno) -> RuntimeError {
     RuntimeError::Io(io::Error::from(error))
 }
 
-fn measure_clone_observing(
+fn fadvise_dontneed(file: &File, start: u64, end: u64) {
+    if let Some(len) = NonZeroU64::new(end.saturating_sub(start)) {
+        let _ = rustix::fs::fadvise(file, start, Some(len), rustix::fs::Advice::DontNeed);
+    }
+}
+
+pub(super) fn hash_file_streaming(
     file: &mut File,
-    cloned: &FileStamp,
-    artifact: SnapshotArtifact,
-    observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+    expected_stamp: &FileStamp,
+    before_message: &'static str,
+    during_message: &'static str,
+    abort: Option<&AtomicBool>,
+    mut on_chunk: impl FnMut(u64) -> Result<(), RuntimeError>,
 ) -> Result<[u8; 32], RuntimeError> {
-    if *cloned != FileStamp::from_metadata(&file.metadata()?) {
-        return Err(invalid("snapshot clone changed before measurement"));
+    if *expected_stamp != FileStamp::from_metadata(&file.metadata()?) {
+        return Err(invalid(before_message));
     }
     file.seek(SeekFrom::Start(0))?;
+    // Best-effort hints to enable sequential readahead and avoid evicting host
+    // page cache while hashing multi-GiB snapshot artifacts; ignore unsupported FS errors.
+    let _ = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Sequential);
     let mut digest = Sha256::new();
+    let buffer_len = usize::try_from(expected_stamp.length.min(COPY_BUFFER_BYTES as u64))
+        .map_err(|_| invalid("snapshot measurement block length"))?;
     let mut buffer = Vec::new();
-    buffer.try_reserve_exact(COPY_BUFFER_BYTES).map_err(|_| {
-        RuntimeError::Io(io::Error::other(
-            "snapshot measurement buffer allocation failed",
-        ))
-    })?;
-    buffer.resize(COPY_BUFFER_BYTES, 0_u8);
-    let mut remaining = cloned.length;
+    if buffer_len > 0 {
+        buffer.try_reserve_exact(buffer_len).map_err(|_| {
+            RuntimeError::Io(io::Error::other(
+                "snapshot measurement buffer allocation failed",
+            ))
+        })?;
+        buffer.resize(buffer_len, 0_u8);
+    }
+    let mut remaining = expected_stamp.length;
+    let mut measured: u64 = 0;
+    let mut window_start: u64 = 0;
     while remaining > 0 {
+        if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(invalid("snapshot measurement aborted by sibling failure"));
+        }
         let count = usize::try_from(remaining.min(buffer.len() as u64))
             .map_err(|_| invalid("snapshot measurement block length"))?;
         file.read_exact(&mut buffer[..count])?;
         digest.update(&buffer[..count]);
         remaining -= count as u64;
-        observe(
-            artifact,
-            SnapshotArtifactEvent::Measuring {
-                measured_bytes: cloned.length - remaining,
-                total_bytes: cloned.length,
-            },
-        )?;
+        measured += count as u64;
+        if measured - window_start >= FADVISE_DONTNEED_WINDOW_BYTES {
+            fadvise_dontneed(file, window_start, measured);
+            window_start = measured;
+        }
+        on_chunk(measured)?;
+    }
+    if expected_stamp.length >= FADVISE_DONTNEED_WINDOW_BYTES && measured > window_start {
+        fadvise_dontneed(file, window_start, measured);
     }
     let mut extra = [0_u8; 1];
-    if file.read(&mut extra)? != 0 || *cloned != FileStamp::from_metadata(&file.metadata()?) {
-        return Err(invalid("snapshot clone changed during measurement"));
+    if file.read(&mut extra)? != 0 || *expected_stamp != FileStamp::from_metadata(&file.metadata()?) {
+        return Err(invalid(during_message));
     }
     Ok(digest.finalize().into())
+}
+
+fn measure_clone_observing(
+    file: &mut File,
+    cloned: &FileStamp,
+    artifact: SnapshotArtifact,
+    abort: Option<&AtomicBool>,
+    observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+) -> Result<[u8; 32], RuntimeError> {
+    hash_file_streaming(
+        file,
+        cloned,
+        "snapshot clone changed before measurement",
+        "snapshot clone changed during measurement",
+        abort,
+        |measured_bytes| {
+            observe(
+                artifact,
+                SnapshotArtifactEvent::Measuring {
+                    measured_bytes,
+                    total_bytes: cloned.length,
+                },
+            )
+        },
+    )
 }
 
 fn file_facts(metadata: &Metadata) -> SnapshotFileFacts {
@@ -384,6 +437,140 @@ impl SnapshotStore {
     }
 }
 
+struct PreparedClone<'a> {
+    source: &'a mut File,
+    before: FileStamp,
+    original_len: u64,
+    artifact: SnapshotArtifact,
+    name: String,
+    destination: File,
+    cloned: FileStamp,
+}
+
+fn measure_clones_concurrently(
+    prepared: &mut [PreparedClone<'_>],
+    observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+) -> Result<Vec<[u8; 32]>, RuntimeError> {
+    if prepared.len() <= 1 {
+        return prepared
+            .iter_mut()
+            .map(|item| {
+                measure_clone_observing(
+                    &mut item.destination,
+                    &item.cloned,
+                    item.artifact,
+                    None,
+                    &mut |artifact, event| {
+                        if let Some(cb) = observe.as_deref_mut() {
+                            cb(artifact, event)?;
+                        }
+                        Ok(())
+                    },
+                )
+            })
+            .collect();
+    }
+    let abort = AtomicBool::new(false);
+    match observe.as_deref_mut() {
+        None => measure_clones_unobserved(prepared, &abort),
+        Some(cb) => measure_clones_observed(prepared, &abort, cb),
+    }
+}
+
+fn measure_clones_unobserved(
+    prepared: &mut [PreparedClone<'_>],
+    abort: &AtomicBool,
+) -> Result<Vec<[u8; 32]>, RuntimeError> {
+    let results: Vec<Result<[u8; 32], RuntimeError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter_mut()
+            .map(|item| {
+                scope.spawn(move || {
+                    let res = measure_clone_observing(
+                        &mut item.destination,
+                        &item.cloned,
+                        item.artifact,
+                        Some(abort),
+                        &mut |_, _| Ok(()),
+                    );
+                    if res.is_err() {
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    res
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(invalid("snapshot measurement worker panicked")))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
+fn measure_clones_observed(
+    prepared: &mut [PreparedClone<'_>],
+    abort: &AtomicBool,
+    cb: &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+) -> Result<Vec<[u8; 32]>, RuntimeError> {
+    type EventMsg = (
+        SnapshotArtifact,
+        SnapshotArtifactEvent,
+        mpsc::SyncSender<Result<(), RuntimeError>>,
+    );
+    let (event_tx, event_rx) = mpsc::channel::<EventMsg>();
+    let results: Vec<Result<[u8; 32], RuntimeError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter_mut()
+            .map(|item| {
+                let tx = event_tx.clone();
+                scope.spawn(move || {
+                    let res = measure_clone_observing(
+                        &mut item.destination,
+                        &item.cloned,
+                        item.artifact,
+                        Some(abort),
+                        &mut |artifact, event| {
+                            let (reply_tx, reply_rx) = mpsc::sync_channel(0);
+                            if tx.send((artifact, event, reply_tx)).is_err() {
+                                return Err(invalid("snapshot measurement observer closed"));
+                            }
+                            reply_rx.recv().unwrap_or_else(|_| {
+                                Err(invalid("snapshot measurement observer disconnected"))
+                            })
+                        },
+                    );
+                    if res.is_err() {
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    res
+                })
+            })
+            .collect();
+        drop(event_tx);
+        while let Ok((artifact, event, reply_tx)) = event_rx.recv() {
+            let res = cb(artifact, event);
+            if res.is_err() {
+                abort.store(true, Ordering::Relaxed);
+            }
+            let _ = reply_tx.send(res);
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(invalid("snapshot measurement worker panicked")))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
 impl SnapshotStage {
     #[must_use]
     pub fn directory_key(&self) -> &[u8; 32] {
@@ -422,21 +609,74 @@ impl SnapshotStage {
         max_length: u64,
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<SnapshotFileMeasurement, RuntimeError> {
-        if self
-            .copied
-            .iter()
-            .any(|entry| entry.measurement.artifact == artifact)
-        {
-            return Err(invalid("duplicate snapshot artifact"));
+        let mut results = self.copy_artifacts_observing(
+            &mut [(source, source_owner, artifact, max_length)],
+            Some(observe),
+        )?;
+        results
+            .pop()
+            .ok_or_else(|| invalid("missing copied snapshot measurement"))
+    }
+
+    /// Clone and measure one or more independent snapshot artifacts. When multiple
+    /// artifacts are provided, SHA-256 measurement runs concurrently across files via
+    /// `std::thread::scope` while preserving all size, `FileStamp`, and error checks.
+    pub(crate) fn copy_artifacts_observing(
+        &mut self,
+        sources: &mut [(&mut File, u32, SnapshotArtifact, u64)],
+        mut observe: Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+    ) -> Result<Vec<SnapshotFileMeasurement>, RuntimeError> {
+        for (index, (_, _, artifact, _)) in sources.iter().enumerate() {
+            if self
+                .copied
+                .iter()
+                .any(|entry| entry.measurement.artifact == *artifact)
+                || sources[..index]
+                    .iter()
+                    .any(|(_, _, previous, _)| previous == artifact)
+            {
+                return Err(invalid("duplicate snapshot artifact"));
+            }
         }
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
+
+        let mut prepared = Vec::with_capacity(sources.len());
+        for (source, source_owner, artifact, max_length) in sources.iter_mut() {
+            prepared.push(self.prepare_clone_for_artifact(
+                source,
+                *source_owner,
+                *artifact,
+                *max_length,
+                &mut observe,
+            )?);
+        }
+
+        let digests = measure_clones_concurrently(&mut prepared, &mut observe)?;
+
+        let mut measurements = Vec::with_capacity(prepared.len());
+        for (item, digest) in prepared.into_iter().zip(digests) {
+            let measurement =
+                self.finalize_cloned_artifact(item, digest, &mut observe)?;
+            measurements.push(measurement);
+        }
+        Ok(measurements)
+    }
+
+    fn prepare_clone_for_artifact<'a>(
+        &self,
+        source: &'a mut File,
+        source_owner: u32,
+        artifact: SnapshotArtifact,
+        max_length: u64,
+        observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+    ) -> Result<PreparedClone<'a>, RuntimeError> {
         let original = source.metadata()?;
         if !accepts(file_facts(&original), source_owner, max_length) {
             return Err(invalid("snapshot source ownership, type or length"));
         }
         let before = FileStamp::from_metadata(&original);
         let name = artifact.relative_path();
-        let mut destination = File::from(
+        let destination = File::from(
             openat(
                 &self.directory,
                 name.as_str(),
@@ -449,46 +689,72 @@ impl SnapshotStage {
             return Err(invalid("snapshot clone destination owner"));
         }
         matches_entry(&self.directory, OsStr::new(&name), &destination)?;
-        observe(artifact, SnapshotArtifactEvent::BeforeClone)?;
+        if let Some(cb) = observe.as_deref_mut() {
+            cb(artifact, SnapshotArtifactEvent::BeforeClone)?;
+        }
         if before != FileStamp::from_metadata(&source.metadata()?) {
             return Err(invalid("snapshot source changed before FICLONE"));
         }
         clone_whole_file(source, &destination)?;
         let cloned = FileStamp::from_metadata(&destination.metadata()?);
-        observe(artifact, SnapshotArtifactEvent::Cloned)?;
+        if let Some(cb) = observe.as_deref_mut() {
+            cb(artifact, SnapshotArtifactEvent::Cloned)?;
+        }
         if before != FileStamp::from_metadata(&source.metadata()?) {
             return Err(invalid("snapshot source changed before measurement"));
         }
-        let digest = measure_clone_observing(&mut destination, &cloned, artifact, observe)?;
-        observe(artifact, SnapshotArtifactEvent::BeforeSync)?;
-        if cloned != FileStamp::from_metadata(&destination.metadata()?)
-            || before != FileStamp::from_metadata(&source.metadata()?)
+        Ok(PreparedClone {
+            source,
+            before,
+            original_len: original.len(),
+            artifact,
+            name,
+            destination,
+            cloned,
+        })
+    }
+
+    fn finalize_cloned_artifact(
+        &mut self,
+        item: PreparedClone<'_>,
+        digest: [u8; 32],
+        observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+    ) -> Result<SnapshotFileMeasurement, RuntimeError> {
+        if let Some(cb) = observe.as_deref_mut() {
+            cb(item.artifact, SnapshotArtifactEvent::BeforeSync)?;
+        }
+        if item.cloned != FileStamp::from_metadata(&item.destination.metadata()?)
+            || item.before != FileStamp::from_metadata(&item.source.metadata()?)
         {
             return Err(invalid("snapshot source or clone changed before sync"));
         }
-        destination.set_permissions(Permissions::from_mode(0o400))?;
-        destination.sync_all()?;
-        let metadata = destination.metadata()?;
-        if !accepts(file_facts(&metadata), self.owner, original.len())
-            || metadata.len() != original.len()
+        item.destination
+            .set_permissions(Permissions::from_mode(0o400))?;
+        item.destination.sync_all()?;
+        let metadata = item.destination.metadata()?;
+        if !accepts(file_facts(&metadata), self.owner, item.original_len)
+            || metadata.len() != item.original_len
         {
             return Err(invalid("snapshot destination identity or length"));
         }
-        matches_entry(&self.directory, OsStr::new(&name), &destination)?;
-        observe(artifact, SnapshotArtifactEvent::Synced)?;
-        if FileStamp::from_metadata(&metadata) != FileStamp::from_metadata(&destination.metadata()?)
-            || before != FileStamp::from_metadata(&source.metadata()?)
+        matches_entry(&self.directory, OsStr::new(&item.name), &item.destination)?;
+        if let Some(cb) = observe.as_deref_mut() {
+            cb(item.artifact, SnapshotArtifactEvent::Synced)?;
+        }
+        if FileStamp::from_metadata(&metadata)
+            != FileStamp::from_metadata(&item.destination.metadata()?)
+            || item.before != FileStamp::from_metadata(&item.source.metadata()?)
         {
             return Err(invalid("snapshot source or clone changed after sync"));
         }
-        matches_entry(&self.directory, OsStr::new(&name), &destination)?;
+        matches_entry(&self.directory, OsStr::new(&item.name), &item.destination)?;
         let measurement = SnapshotFileMeasurement {
-            artifact,
-            length: original.len(),
+            artifact: item.artifact,
+            length: item.original_len,
             sha256: digest,
         };
         self.copied.push(CopiedFile {
-            file: destination,
+            file: item.destination,
             stamp: FileStamp::from_metadata(&metadata),
             measurement: measurement.clone(),
         });
@@ -562,26 +828,25 @@ impl SnapshotStage {
         .map_err(os_error)?;
         self.parent.sync_all()?;
         matches_entry(&self.parent, OsStr::new(&final_name), &self.directory)?;
-        *self
-            .verified_bundle
-            .lock()
-            .map_err(|_| invalid("bundle verification cache unavailable"))? =
-            Some(bundle::BundleMeasurements {
-                directory_key: self.directory_key,
-                files: self
-                    .copied
-                    .iter()
-                    .filter(|entry| {
-                        matches!(
-                            entry.measurement.artifact,
-                            SnapshotArtifact::State
-                                | SnapshotArtifact::Memory
-                                | SnapshotArtifact::Disk(0)
-                        )
-                    })
-                    .map(|entry| (entry.stamp.clone(), entry.measurement.clone()))
-                    .collect(),
-            });
+        let files = self
+            .copied
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.measurement.artifact,
+                    SnapshotArtifact::State
+                        | SnapshotArtifact::Memory
+                        | SnapshotArtifact::Disk(0)
+                )
+            })
+            .map(|entry| (entry.stamp.clone(), entry.measurement.clone()))
+            .collect();
+        bundle::BundleMeasurements::record_success(
+            &self.verified_bundle,
+            self.directory_key,
+            files,
+            None,
+        )?;
         Ok(PublishedSnapshotFiles {
             directory_key: self.directory_key,
             files: expected.to_vec(),
