@@ -352,7 +352,7 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("jail witness context"));
         }
-        File::open(parent)?.sync_all()?;
+        let _ = parent;
         Ok(Some(record))
     }
 

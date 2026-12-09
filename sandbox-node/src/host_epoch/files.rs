@@ -3,10 +3,12 @@ use rustix::fs::{self as rfs, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,8 +69,8 @@ impl CheckedFile {
         sandbox_runtime::check_trusted_path(path)?;
         Self::read_owned(path, 0, Kind::Payload)
     }
-    fn read_owned(path: &Path, owner: u32, kind: Kind) -> Result<Self> {
-        let mut file = File::from(
+    fn open_checked(path: &Path, owner: u32, kind: Kind) -> Result<(File, Stamp)> {
+        let file = File::from(
             rfs::open(
                 path,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -87,35 +89,50 @@ impl CheckedFile {
             return Err(error("bootstrap file owner/type/mode/links/length differ"));
         }
         let stamp = Stamp::read(&metadata);
+        Ok((file, stamp))
+    }
+
+    fn read_and_hash(
+        file: &mut File,
+        expected_len: u64,
+        collect_bytes: bool,
+    ) -> Result<(Vec<u8>, [u8; 32])> {
         let mut hasher = Sha256::new();
         let mut bytes = Vec::new();
         let mut length = 0_u64;
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            let maximum = usize::try_from((metadata.len() - length + 1).min(buffer.len() as u64))
+            let maximum = usize::try_from((expected_len - length + 1).min(buffer.len() as u64))
                 .map_err(|_| error("bootstrap read size"))?;
             let count = file.read(&mut buffer[..maximum])?;
             if count == 0 {
                 break;
             }
             length += count as u64;
-            if length > metadata.len() {
+            if length > expected_len {
                 return Err(error("bootstrap file grew during read"));
             }
             hasher.update(&buffer[..count]);
-            if matches!(kind, Kind::Payload) {
+            if collect_bytes {
                 bytes.extend_from_slice(&buffer[..count]);
             }
         }
-        if length != metadata.len() {
+        if length != expected_len {
             return Err(error("bootstrap file truncated during read"));
         }
+        Ok((bytes, hasher.finalize().into()))
+    }
+
+    fn read_owned(path: &Path, owner: u32, kind: Kind) -> Result<Self> {
+        let (mut file, stamp) = Self::open_checked(path, owner, kind)?;
+        let (bytes, sha256) =
+            Self::read_and_hash(&mut file, stamp.length, matches!(kind, Kind::Payload))?;
         let result = Self {
             file,
             path: path.into(),
             stamp,
             bytes,
-            sha256: hasher.finalize().into(),
+            sha256,
         };
         result.recheck()?;
         Ok(result)
@@ -242,18 +259,75 @@ impl ToolIdentity {
         self.sha256
     }
 }
+#[derive(Clone)]
+struct CachedToolDigest {
+    stamp: Stamp,
+    sha256: [u8; 32],
+}
+
+fn tool_digest_cache() -> &'static Mutex<HashMap<PathBuf, CachedToolDigest>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedToolDigest>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TOOL_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_TOOL_CACHE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
+    let (mut file, stamp) = CheckedFile::open_checked(path, owner, Kind::Executable)?;
+    let cached_sha256 = {
+        let cache = tool_digest_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(path)
+            .filter(|entry| entry.stamp == stamp)
+            .map(|entry| entry.sha256)
+    };
+    let sha256 = if let Some(digest) = cached_sha256 {
+        if Stamp::read(&file.metadata()?) != stamp || Stamp::read(&fs::symlink_metadata(path)?) != stamp
+        {
+            return Err(error("bootstrap file changed or replaced"));
+        }
+        #[cfg(test)]
+        TEST_TOOL_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+        digest
+    } else {
+        let (_, digest) = CheckedFile::read_and_hash(&mut file, stamp.length, false)?;
+        if Stamp::read(&file.metadata()?) != stamp || Stamp::read(&fs::symlink_metadata(path)?) != stamp
+        {
+            return Err(error("bootstrap file changed or replaced"));
+        }
+        #[cfg(test)]
+        TEST_TOOL_CACHE_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
+        let mut cache = tool_digest_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            path.to_path_buf(),
+            CachedToolDigest {
+                stamp: stamp.clone(),
+                sha256: digest,
+            },
+        );
+        digest
+    };
+    Ok(ToolIdentity {
+        device: stamp.device,
+        inode: stamp.inode,
+        length: stamp.length,
+        mode: stamp.mode & 0o7777,
+        group: stamp.group,
+        sha256,
+    })
+}
+
 pub(super) fn tool(path: &Path) -> Result<ToolIdentity> {
     sandbox_runtime::check_trusted_path(path)?;
-    let file = CheckedFile::read_owned(path, 0, Kind::Executable)?;
-    file.recheck()?;
-    Ok(ToolIdentity {
-        device: file.stamp.device,
-        inode: file.stamp.inode,
-        length: file.stamp.length,
-        mode: file.stamp.mode & 0o7777,
-        group: file.stamp.group,
-        sha256: file.sha256,
-    })
+    tool_for_owner(path, 0)
 }
 
 /// Fixed kernel paths only; callers never select these from an API request.
@@ -415,5 +489,69 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, b"changed bytes").unwrap();
         assert!(held.recheck().is_err());
+    }
+
+    #[test]
+    fn tool_cache_hits_when_stat_unchanged_and_invalidates_on_file_change() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("firecracker");
+        let first_bytes = b"synthetic firecracker binary v1";
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)
+            .unwrap()
+            .write_all(first_bytes)
+            .unwrap();
+        let owner = fs::symlink_metadata(&path).unwrap().uid();
+
+        let hits_before = TEST_TOOL_CACHE_HITS.with(std::cell::Cell::get);
+        let hashes_before = TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get);
+
+        let first = tool_for_owner(&path, owner).unwrap();
+        assert_eq!(first.digest(), <[u8; 32]>::from(Sha256::digest(first_bytes)));
+        assert_eq!(
+            TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
+            hashes_before + 1
+        );
+
+        let second = tool_for_owner(&path, owner).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            TEST_TOOL_CACHE_HITS.with(std::cell::Cell::get),
+            hits_before + 1
+        );
+        assert_eq!(
+            TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
+            hashes_before + 1
+        );
+
+        // Replace with a new inode + bytes of the exact same length to prove
+        // inode/mtime/ctime change invalidates the cached digest.
+        let replacement = root.path().join("firecracker.new");
+        let second_bytes = b"synthetic firecracker binary v2";
+        assert_eq!(first_bytes.len(), second_bytes.len());
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&replacement)
+            .unwrap()
+            .write_all(second_bytes)
+            .unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let third = tool_for_owner(&path, owner).unwrap();
+        assert_eq!(third.digest(), <[u8; 32]>::from(Sha256::digest(second_bytes)));
+        assert_ne!(third.digest(), first.digest());
+        assert_eq!(
+            TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
+            hashes_before + 2
+        );
+
+        // Mode change to non-executable or group-writable is still rejected.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o720)).unwrap();
+        assert!(tool_for_owner(&path, owner).is_err());
     }
 }

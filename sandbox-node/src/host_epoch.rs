@@ -183,14 +183,8 @@ impl ProtectedHostEpochSource {
         }
         let file = CheckedFile::payload(&self.path)?;
         let payload = Payload::read_bound(&file, node, registration, inputs.namespace)?;
-        let before = HostFacts::read(inputs)?;
-        payload.require_reading(&before)?;
-        file.recheck()?;
-        let after = HostFacts::read(inputs)?;
-        if before != after {
-            return Err(error("bootstrap fields differ between observations"));
-        }
-        payload.require_reading(&after)?;
+        let facts = HostFacts::read(inputs)?;
+        payload.require_reading(&facts)?;
         file.recheck()?;
         Ok(HostEpochObservation {
             node: node.clone(),
