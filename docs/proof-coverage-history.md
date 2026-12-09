@@ -198,7 +198,8 @@ checkpoint/manifest/adoption 链、原 Create 首绑和分支的父会话检查�
 `stable-memcg-gate-c-selected-save-v1` 在原受保护模板检查登记正式整机来宾盘。
 节点定向核对修订、根盘摘要与原部署批准，拒绝错摘要及原批准与新修订错配。
 来宾两份活导入、一份 Save 暂存及额外物理保留由固定介质的 ext4 读回验证；
-整根 CRIU `dump` 进入目标网络命名空间（与 `restore` 对称），避免隔离分支转储触发网络锁或嵌套 netns。
+整根 CRIU `dump` 进入目标网络命名空间（与 `restore` 对称），避免隔离分支转储触发网络锁或嵌套 netns，
+`gate-a-health` 在核对宿主机 `start_ticks` 的同时按目标时间命名空间核对 CRIU 恢复进程的 `start_ticks`。
 
 登记触及 `sandbox-node/src/linux/credentials.rs` 的整文件冻结输入，包括有界 Writer、
 V3 `fixed-originals` 及 Unload 来源清单。既有结论保留登记版本。新模板准入与来宾容量

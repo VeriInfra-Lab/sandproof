@@ -68,7 +68,7 @@ const MEMCG_WHOLE_ROOT_GATE_C_V3_ROOTFS_SHA256: &str =
 
 const MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_REVISION: &str = "stable-memcg-gate-c-selected-save-v1";
 const MEMCG_WHOLE_ROOT_GATE_C_SELECTED_SAVE_ROOTFS_SHA256: &str =
-    "a7634fd96f9e2d36c4edbeb3d5f32bf89f7952ed6b0b2dc1c4ba7388d0615257";
+    "55c6972fdc7e529e74cc43b8e2dc8da0df46208c51475845810c92e6419aee7a";
 
 const MEMCG_WHOLE_ROOT_FORK4_REVISION: &str = "stable-memcg-b-only-v7-fork4-v1";
 const MEMCG_WHOLE_ROOT_FORK4_ROOTFS_SHA256: &str =
