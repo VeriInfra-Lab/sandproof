@@ -1021,6 +1021,38 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("network namespace handle"));
         }
+        self.require_netns_empty(id, &metadata, gate)?;
+        if let Some(held) = gate {
+            helper_gate::helper_output(
+                Some(held),
+                self.config.host_slot.as_ref(),
+                "delete namespace",
+                "/usr/bin/ip",
+                &["netns", "delete", id],
+                None,
+            )?;
+        } else {
+            self.run_ip("delete namespace", &["netns", "delete", id])?;
+        }
+        self.cleanup_uplink_after_namespace_with_gate(id, gate)
+    }
+
+    fn require_netns_empty(
+        &self,
+        id: &str,
+        namespace_metadata: &fs::Metadata,
+        gate: Option<&RuntimeHelperGuard>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(has_processes) =
+            netns_has_processes_via_proc(namespace_metadata.dev(), namespace_metadata.ino())
+        {
+            if has_processes {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "namespace still contains a process or cannot be checked",
+                ));
+            }
+            return Ok(());
+        }
         let pids = if let Some(held) = gate {
             helper_gate::helper_output(
                 Some(held),
@@ -1042,19 +1074,7 @@ impl Runtime {
                 "namespace still contains a process or cannot be checked",
             ));
         }
-        if let Some(held) = gate {
-            helper_gate::helper_output(
-                Some(held),
-                self.config.host_slot.as_ref(),
-                "delete namespace",
-                "/usr/bin/ip",
-                &["netns", "delete", id],
-                None,
-            )?;
-        } else {
-            self.run_ip("delete namespace", &["netns", "delete", id])?;
-        }
-        self.cleanup_uplink_after_namespace_with_gate(id, gate)
+        Ok(())
     }
 
     /// Read-only check of the exact namespace handle and its guest-facing
@@ -1254,16 +1274,7 @@ impl Runtime {
                 },
             )?;
         }
-        let pids = self.read_host_helper(
-            "list namespace processes",
-            "/usr/bin/ip",
-            &["netns", "pids", id],
-        )?;
-        if !pids.is_empty() {
-            return Err(RuntimeError::InvalidConfiguration(
-                "namespace still contains a process or cannot be checked",
-            ));
-        }
+        self.require_netns_empty(id, &metadata, None)?;
         self.run_ip("delete aborted namespace", &["netns", "delete", id])?;
         self.cleanup_uplink_after_namespace(id)
     }
@@ -1953,6 +1964,34 @@ pub(crate) fn write_new_record<T: Serialize>(path: &Path, value: &T) -> Result<(
         .map_err(|error| RuntimeError::Io(error.error))?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+fn netns_has_processes_via_proc(expected_dev: u64, expected_ino: u64) -> Option<bool> {
+    let proc_dir = fs::read_dir("/proc").ok()?;
+    let is_root = rustix::process::geteuid().as_raw() == 0;
+    for entry in proc_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        match fs::metadata(entry.path().join("ns/net")) {
+            Ok(meta) => {
+                if meta.dev() == expected_dev && meta.ino() == expected_ino {
+                    return Some(true);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => {}
+            Err(_) => return None,
+        }
+    }
+    Some(false)
 }
 
 fn path_present(path: &Path) -> Result<bool, RuntimeError> {
