@@ -442,7 +442,7 @@ impl LinuxWorker {
         let item = cleanup.item();
         if !slot
             .helper_gate
-            .branch_route_drained(&slot, item.member.target.port)?
+            .branch_route_drained(&slot, item.member.effective_port())?
         {
             return Err("revoked branch relay has not drained".into());
         }

@@ -202,7 +202,7 @@ class BranchListeners:
         self.effects = LinuxRestoreEffects(None, checkpoint.candidate_lookup)
         private_directory(self.data)
 
-    def launch(self, plan, receipt, port, token):
+    def launch(self, plan, receipt, port, token, *, frozen_leaves=None):
         candidate = self.checkpoint.candidate_lookup(plan)
         if candidate is None or self.effects.candidate_state(plan, receipt) != "T":
             raise ValueError("original historical process is no longer stopped")
@@ -229,14 +229,20 @@ class BranchListeners:
                     or not worker.current()):
                 raise ValueError("original whole-root worker changed")
             return self._start(plan, receipt, candidate, port, token, netns, pidns,
-                               whole_root_fds=(mountns, root))
+                               whole_root_fds=(mountns, root), frozen_leaves=frozen_leaves)
 
-    def _start(self, plan, receipt, candidate, port, token, netns, pidns, *, whole_root_fds=None):
+    def _start(self, plan, receipt, candidate, port, token, netns, pidns, *,
+               whole_root_fds=None, frozen_leaves=None):
         if (os.fstat(pidns).st_ino != candidate.init.pid_namespace
                 or self.effects.candidate_state(plan, receipt) != "T"):
             raise ValueError("candidate namespaces changed")
         reusable = self.reusable and whole_root_fds is not None and plan.target.kind == "branch"
-        if reusable:
+        if frozen_leaves is not None:
+            if (not reusable or self._source_leaves(candidate.scope) != frozen_leaves
+                    or _pids(candidate.scope / "worker") != {_process(receipt["process"]).pid}
+                    or _pids(candidate.scope / "sdk")):
+                raise ValueError("frozen branch source leaves changed")
+        elif reusable:
             self._prepare_source_leaves(plan, receipt, candidate)
         slot = self.data / plan.candidate_id
         native = self.native
@@ -389,10 +395,17 @@ class BranchListeners:
             raise OSError("original branch keeper cannot be verified")
         scope = candidate.scope.stat()
         matches = _whole_root_matches if plan.scope == WHOLE_ROOT_SCOPE else _workspace_matches
+        leaves = row["binding"].get("source_leaves")
+        if leaves is None:
+            worker_present = worker.pid in _pids(candidate.scope)
+        else:
+            worker_present = (plan.scope == WHOLE_ROOT_SCOPE
+                              and leaves == self._source_leaves(candidate.scope)
+                              and _pids(candidate.scope / "worker") == {worker.pid})
         if ({"device": scope.st_dev, "inode": scope.st_ino} != receipt["scope"]
                 or not matches(keeper, candidate.merged)
                 or not matches(worker, candidate.merged)
-                or worker.pid not in _pids(candidate.scope)):
+                or not worker_present):
             raise OSError("original branch worker or scope cannot be verified")
         return candidate, keeper, worker
 
@@ -442,11 +455,11 @@ class BranchListeners:
         for name in ("relay", "envd"):
             process = _process(row["binding"][name])
             _signal_exact(process, signal.SIGKILL,
-                          lambda: _frozen(candidate.scope) and process.pid in _pids(candidate.scope))
+                          lambda: _frozen(candidate.scope) and process.pid in candidate_members(candidate.scope))
         launcher = _process(row["binding"]["launcher"])
         if launcher.current():
             _signal_exact(launcher, signal.SIGKILL,
-                          lambda: _frozen(candidate.scope) and launcher.pid in _pids(candidate.scope))
+                          lambda: _frozen(candidate.scope) and launcher.pid in candidate_members(candidate.scope))
         for child in (_process(row["binding"]["relay"]), launcher):
             try:
                 os.waitpid(child.pid, os.WNOHANG)
@@ -462,7 +475,9 @@ class BranchListeners:
         _write_control(candidate.scope / "cgroup.freeze", b"0")
         _wait(lambda: not _frozen(candidate.scope)
               and self.effects.candidate_state(plan, row["prepared"]) == "T")
-        binding = self.launch(plan, row["prepared"], port, token)
+        frozen_leaves = row["binding"].get("source_leaves")
+        binding = (self.launch(plan, row["prepared"], port, token, frozen_leaves=frozen_leaves)
+                   if frozen_leaves is not None else self.launch(plan, row["prepared"], port, token))
         old_status = _status(port, "GET", "/files?path=%2Fetc%2Fpasswd", 0.25, token=row["token"])
         if old_status not in (401, 403):
             raise OSError("old credential revocation is unconfirmed")
@@ -492,11 +507,14 @@ class BranchListeners:
 
 
 class HistoricalForkGuest:
-    def __init__(self, owner, listeners, *, wait_for_tools=None, registry=None):
+    def __init__(self, owner, listeners, *, wait_for_tools=None, registry=None, whole_vm_registrations=False):
         self.owner = owner
         self.listeners = listeners
         self.wait_for_tools = wait_for_tools
+        if whole_vm_registrations and registry is None:
+            raise ValueError("whole-VM registration requires a protected registry")
         self.registry = registry
+        self.whole_vm_registrations = whole_vm_registrations
         self.directory = owner.state / "fork"
         self.prepare_failures = owner.state / "fork-prepare-failures"
         private_directory(self.directory)
@@ -618,9 +636,16 @@ class HistoricalForkGuest:
             self.owner._reserve(plan)
         self.owner._write(path, {"plan": plan.wire(), "phase": "fork_prepare_failed"})
 
+    def _retire_whole_vm_registration(self, plan, row):
+        if (self.whole_vm_registrations and "binding" in row
+                and self.registry._selected(plan.target) is not None):
+            self.registry.close_whole_vm_source(plan, row["binding"]["envd"])
+
     def _discard(self, request, plan):
         path = self._path(plan)
         row = self.owner._row(path, plan)
+        if row is not None and "whole_vm_selected" in row and row["phase"] != "released":
+            return {"version": VERSION, "plan": plan.wire(), "status": "unknown"}
         if row is not None and row.get("installed_runtime") == list(self.owner.runtime):
             return self.retire_frozen(plan)
         self.owner._check_plan(plan)
@@ -632,6 +657,7 @@ class HistoricalForkGuest:
             if not self.listeners.clean(plan):
                 return {**result, "status": "unknown"}
             if row is not None and row["phase"] != "released":
+                self._retire_whole_vm_registration(plan, row)
                 row["phase"] = "released"
                 row.pop("token", None)
                 self._store(path, row)
@@ -653,6 +679,7 @@ class HistoricalForkGuest:
             self.owner._write(operation, {"phase": "discarding", "plan": plan.wire()})
             if self.owner.backend.discard(plan) is not True or not self.listeners.clean(plan):
                 return reply
+            self._retire_whole_vm_registration(plan, row)
             self.owner._write(operation, {"phase": "discarded", "plan": plan.wire()})
             row["phase"] = "released"
             self._store(path, row)
@@ -746,6 +773,9 @@ class HistoricalForkGuest:
 
     def _observe_ready(self, plan, row, reply):
         try:
+            if self.whole_vm_registrations:
+                self.registry.require_whole_vm_source(
+                    plan, row["prepared"], row["binding"], row["original"]["port"])
             if self.listeners.ready(plan, row["prepared"], row["original"]["port"],
                                     row["token"], row["binding"]):
                 return dict(reply, status="routed", listener=row["binding"]["envd"])
@@ -759,7 +789,7 @@ class HistoricalForkGuest:
         selected = [row for row in rows if row["original"]["batch_id"] == batch_id]
         return sorted(selected, key=lambda row: row["original"]["ordinal"])
 
-    def branch_control(self, message):
+    def branch_control(self, message, *, selected=None):
         """Use the original SDK route's Observe and Release on this guest."""
         with self.owner.requests:
             if message.get("operation") not in ("observe", "release"):
@@ -776,8 +806,12 @@ class HistoricalForkGuest:
                 if len(matches) != 1:
                     raise ValueError("historical release changes the original branch")
                 plan = Plan.parse(matches[0]["plan"])
-                self._discard({"operation": "checkpoint_discard", "version": VERSION,
-                               "plan": plan.wire()}, plan)
+                if "whole_vm_selected" in matches[0]:
+                    if selected is None or selected(matches[0], release=True) is None:
+                        return {"status": "pending", "batch_id": batch_id}
+                else:
+                    self._discard({"operation": "checkpoint_discard", "version": VERSION,
+                                   "plan": plan.wire()}, plan)
                 rows = self._batch(batch_id)
             elif message.keys() != {"operation", "batch_id"}:
                 raise ValueError("invalid historical branch observation")
@@ -786,6 +820,10 @@ class HistoricalForkGuest:
                 plan = Plan.parse(row["plan"])
                 if row["phase"] == "released":
                     released.append(plan.candidate_id)
+                elif "whole_vm_selected" in row:
+                    port = None if selected is None else selected(row, release=False)
+                    if port is not None:
+                        active.append({"branch_id": plan.candidate_id, "port": port})
                 elif row["phase"] == "ready" and self._observe_ready(plan, row, {})["status"] == "routed":
                     active.append({"branch_id": plan.candidate_id, "port": row["original"]["port"]})
             if len(active) + len(released) != rows[0]["original"]["count"]:

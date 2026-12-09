@@ -69,7 +69,7 @@ StandardError=null
 
 
 def _isolated_gate_a(disk, scratch, *, historical=False, restore_resources=False,
-                     root_bytes=None, import_slots=2):
+                     root_bytes=None, import_slots=2, capture_slots=0):
     account = [row.split(":") for row in debugfs(disk, "cat /etc/passwd").splitlines()
                if row.startswith("ubuntu:")]
     if len(account) != 1 or account[0][2:4] != ["1000", "1000"]:
@@ -119,8 +119,8 @@ Restart=no
         if root_bytes is not None:
             material_bytes = root_bytes + config["volume_bytes"]
             config.update(scope=whole_root.SCOPE, root_volume_bytes=root_bytes,
-                          max_bytes=import_slots * material_bytes)
-            if import_slots == 4:
+                          max_bytes=(import_slots + capture_slots) * material_bytes)
+            if import_slots == 4 or capture_slots:
                 config["staging_runtime_reserve_bytes"] = material_bytes
             config["slots"][0].update(workspace=str(whole_root.MERGED),
                                       work_cgroup=str(whole_root.WORKERS), sdk_cgroup=str(whole_root.SDK))
@@ -134,10 +134,10 @@ Restart=no
             (unit, WORKER_UNIT, 0o444)]
 
 
-def _whole_root_staging_capacity(disk, import_slots):
+def _whole_root_staging_capacity(disk, import_slots, *, capture_slots=0):
     profile = json.loads(debugfs(disk, "cat " + PRODUCT_CONFIG + "/workspace.json"))
     reserve = profile["root_volume_bytes"] + profile["volume_bytes"]
-    expected = import_slots * reserve
+    expected = (import_slots + capture_slots) * reserve
     if profile["max_bytes"] != expected or profile.get("staging_runtime_reserve_bytes") != reserve:
         raise ValueError("whole-root import staging differs from the protected profile")
 
@@ -151,8 +151,11 @@ def _whole_root_staging_capacity(disk, import_slots):
     available = (fields["Free blocks"] - fields["Reserved block count"]) * fields["Block size"]
     if fields["Block size"] <= 0 or available < expected + reserve:
         raise ValueError("whole-root ext4 cannot stage its approved imports and runtime reserve")
-    return {"import_slots": import_slots, "max_bytes": expected,
-            "runtime_reserve_bytes": reserve, "sealed_available_bytes": available}
+    staging = {"import_slots": import_slots, "max_bytes": expected,
+               "runtime_reserve_bytes": reserve, "sealed_available_bytes": available}
+    if capture_slots:
+        staging["capture_slots"] = capture_slots
+    return staging
 
 
 def _whole_root_template(args, directory, locked_base_sha256, envd_sha256):
@@ -288,7 +291,7 @@ def _kernel_candidate(args):
     return raw, receipt["artifacts"]
 
 
-def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel):
+def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel, whole_vm_branch_restore=False):
     if whole_vm and not historical_fork:
         raise ValueError("whole-VM control requires the isolated B/C product profile")
     extras = ", historical_fork=True, historical_envd='/usr/local/bin/envd'" if historical_fork else ""
@@ -296,6 +299,8 @@ def _guest_bootstrap(*, historical_fork, whole_vm, standard_kernel):
         extras += ", require_deltafs=False"
     if whole_vm:
         extras += ", whole_vm=True"
+    if whole_vm_branch_restore:
+        extras += ", whole_vm_branch_restore=True"
     return WORKLOAD.replace(
         "workload=on_branch)",
         "workload=on_branch, workspace=startup_workspace(CHECKPOINT),\n"
@@ -323,11 +328,21 @@ def build(args):
             or (not args.isolated_whole_root
                 and (args.whole_root_template is not None or args.whole_root_volume_mib is not None))):
         raise ValueError("whole-root trial requires its protected BC template and explicit disk geometry")
+    whole_vm_branch_restore = getattr(args, "isolated_whole_vm_branch_restore", False)
+    if whole_vm_branch_restore and not (
+        args.isolated_whole_vm and args.isolated_whole_root and args.isolated_restore_resources
+        and args.memory_mib >= 2048
+    ):
+        raise ValueError("whole-VM branch Restore requires the isolated whole-root product and 2048 MiB")
     freeze_evidence = getattr(args, "isolated_restore_freeze_evidence", False)
     if freeze_evidence and (not args.isolated_whole_root or not args.isolated_restore_resources
                             or args.isolated_whole_vm):
         raise ValueError("Restore freeze evidence requires an independent protected B-only guest")
+    branch_save_staging = getattr(args, "isolated_branch_save_staging", False)
+    if branch_save_staging and (not whole_vm_branch_restore or args.isolated_fork4_staging):
+        raise ValueError("branch Save staging requires the protected whole-VM branch Restore image")
     import_slots = 4 if args.isolated_fork4_staging else 2
+    capture_slots = int(branch_save_staging)
     if args.isolated_fork4_staging and (not args.isolated_whole_root or args.max_branches != 4):
         raise ValueError("four-import staging requires a protected four-branch whole-root image")
     pilot = json.loads(LOCK.read_bytes())
@@ -345,6 +360,7 @@ def build(args):
     bootstrap = _guest_bootstrap(
         historical_fork=args.isolated_bc,
         whole_vm=args.isolated_whole_vm,
+        whole_vm_branch_restore=whole_vm_branch_restore,
         standard_kernel=kernel_candidate is not None,
     )
     output = safe_path(args.output)
@@ -425,7 +441,8 @@ Restart=no
         if args.isolated_gate_a or args.isolated_bc:
             items.extend(_isolated_gate_a(disk, root, historical=args.isolated_bc,
                                           restore_resources=args.isolated_restore_resources,
-                                          root_bytes=root_bytes, import_slots=import_slots))
+                                          root_bytes=root_bytes, import_slots=import_slots,
+                                          capture_slots=capture_slots))
         elif args.profile is not None:
             if not args.profile_sha256 or not 0 < args.profile.stat().st_size <= 32 * 1024:
                 raise ValueError("protected workspace profile requires a pinned bounded file")
@@ -456,8 +473,8 @@ Restart=no
         if digest(readback) != lock["envd"]["sha256"]:
             raise ValueError("product changed the stock envd")
         _command("/usr/sbin/e2fsck", "-fn", disk)
-        staging = (_whole_root_staging_capacity(disk, import_slots)
-                   if args.isolated_fork4_staging else None)
+        staging = (_whole_root_staging_capacity(disk, import_slots, capture_slots=capture_slots)
+                   if args.isolated_fork4_staging or branch_save_staging else None)
         disk.chmod(0o400)
         disk.rename(output / disk.name)
         kernel.rename(output / kernel.name)
@@ -496,6 +513,8 @@ Restart=no
         payload["whole_root"]["material_staging"] = staging
     if args.isolated_whole_vm:
         payload["isolated_whole_vm"] = True
+    if whole_vm_branch_restore:
+        payload["isolated_whole_vm_branch_restore"] = True
     receipt.write_text(json.dumps(payload, indent=2) + "\n")
     manifest.chmod(0o400)
     receipt.chmod(0o400)
@@ -523,6 +542,8 @@ def main():
     parser.add_argument("--isolated-whole-root", action="store_true")
     parser.add_argument("--isolated-fork4-staging", action="store_true",
                         help="seal room for four imports in a protected whole-root file system")
+    parser.add_argument("--isolated-branch-save-staging", action="store_true",
+                        help="seal room for two live imports and one protected branch Save")
     parser.add_argument("--whole-root-volume-mib", type=int)
     parser.add_argument("--whole-root-template", type=Path)
     parser.add_argument("--whole-root-template-sha256")
@@ -531,6 +552,8 @@ def main():
     parser.add_argument("--whole-root-offline-debs", type=Path)
     parser.add_argument("--isolated-whole-vm", action="store_true",
                         help="enable whole-VM control only for an independent Stage C trial")
+    parser.add_argument("--isolated-whole-vm-branch-restore", action="store_true",
+                        help="enable protected branch Save and Restore in the isolated whole-VM profile")
     print(build(parser.parse_args()))
 
 
