@@ -144,14 +144,51 @@ class RestoreResources:
             raise ValueError("restore allocation is not a private regular file")
         return info
 
+    def _material_imported(self, plan):
+        backend = getattr(self.owner, "backend", None)
+        materials = getattr(backend, "materials", None)
+        if materials is None:
+            return False
+        try:
+            return materials.imported(plan).prepare == plan
+        except (OSError, ValueError):
+            return False
+
     def _disk_ready(self, plan, row):
         if row["disk_root"] != self.disk_identity:
             return False
         with os.fdopen(os.open(self._file(plan), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = self._disk(stream.fileno())
-            return ([info.st_dev, info.st_ino] == row["disk"]
-                    and info.st_size == row["disk_bytes"]
-                    and info.st_blocks * 512 >= row["disk_bytes"])
+            if [info.st_dev, info.st_ino] != row["disk"]:
+                return False
+            if info.st_size == row["disk_bytes"] and info.st_blocks * 512 >= row["disk_bytes"]:
+                return True
+            return info.st_size == 0 and self._material_imported(plan)
+
+    def release_hold_for_import(self, plan):
+        row = self.owner._row(self._path(plan), plan)
+        if row is None or row["phase"] != "reserved" or row["disk_bytes"] <= 0:
+            return
+        with os.fdopen(os.open(self._file(plan), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), "r+b") as stream:
+            info = self._disk(stream.fileno())
+            if [info.st_dev, info.st_ino] == row["disk"] and info.st_size > 0:
+                os.ftruncate(stream.fileno(), 0)
+                os.fsync(stream.fileno())
+
+    def restore_hold_if_needed(self, plan):
+        row = self.owner._row(self._path(plan), plan)
+        if row is None or row["phase"] != "reserved" or row["disk_bytes"] <= 0:
+            return
+        if self._material_imported(plan):
+            return
+        try:
+            with os.fdopen(os.open(self._file(plan), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), "r+b") as stream:
+                info = self._disk(stream.fileno())
+                if [info.st_dev, info.st_ino] == row["disk"] and info.st_size == 0:
+                    os.posix_fallocate(stream.fileno(), 0, row["disk_bytes"])
+                    os.fsync(stream.fileno())
+        except OSError:
+            pass
 
     def _reserve(self, plan, source, original, scope):
         records = [json.loads(path.read_bytes()) for path in self.directory.glob("*.json")]
@@ -167,7 +204,9 @@ class RestoreResources:
         memory = self.cgroups.memory_bytes
         mem_held = sum(row["memory_bytes"] for row in active)
         disk_held = sum(row["disk_bytes"] for row in active)
-        disk = plan.max_material_bytes
+        materials = getattr(getattr(self.owner, "backend", None), "materials", None)
+        has_cas = getattr(materials, "has_verified_cas", None)
+        disk = 0 if (has_cas is not None and has_cas(plan)) else plan.max_material_bytes
         if (disk > self.max_disk_bytes - disk_held
                 or memory > sample["limit"] - sample["current"] - mem_held - sample.get("source_headroom", 0)):
             row = dict(original, scope=scope, phase="rejected")
@@ -182,7 +221,8 @@ class RestoreResources:
             info = self._disk(fd)
             row["disk"] = [info.st_dev, info.st_ino]
             self._store(plan, row)
-            os.posix_fallocate(fd, 0, disk)
+            if disk > 0:
+                os.posix_fallocate(fd, 0, disk)
             os.fsync(fd)
         sync_directory(self.disk_root)
         if not self._disk_ready(plan, row):

@@ -596,7 +596,7 @@ class LinuxCheckpoint:
                             _criu(source.init, "dump", images, logs, "-t", worker.pid, "--leave-stopped",
                                   *whole_root.criu_mount_options(),
                                   "--external", f"pid[{source.init.pid_namespace}]:{whole_root.CRIU_PID_LABEL}",
-                                  "--log-file", "dump.log", "-v4",
+                                  "--log-file", "dump.log", "-v1",
                                   root_view=source.merged)
                         except CheckpointToolExit as error:
                             failure = CaptureFailure("criu-dump", error, tool="criu")
@@ -681,10 +681,10 @@ class LinuxCheckpoint:
                 "checkpoint_id": plan.checkpoint_id, "files": records,
                 "source_observation": observed}
 
-    def export_materials(self, plan):
+    def export_materials(self, plan, ordinal=None):
         if self.observe(plan) is None:
             raise ValueError("capture has no completion receipt")
-        return self.materials.export(plan)
+        return self.materials.export(plan, ordinal=ordinal)
 
     def retire_capture(self, plan):
         if plan.kind != "capture" or self.capture_mode != "stable":

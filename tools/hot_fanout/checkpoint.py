@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
+import inspect
 import json
 import os
 from pathlib import Path
@@ -174,6 +175,7 @@ class CheckpointGuest:
         self.scope = None if scope is None else _public_id(scope)
         self.bindings = []
         self.requests = RLock()
+        self._import_locks = {}
         private_directory(self.state)
         self.lock = os.open(self.state / "owner.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
@@ -349,12 +351,19 @@ class CheckpointGuest:
         return {"version": VERSION, "status": "bound", "binding": binding}
 
     @contextmanager
-    def export_materials(self, plan):
+    def export_materials(self, plan, ordinal=None):
         with self.requests:
-            with self._export_materials(plan) as export:
-                yield export
+            manager = self._export_materials(plan, ordinal=ordinal)
+            export = manager.__enter__()
+        try:
+            yield export
+        except BaseException as exc:
+            if not manager.__exit__(type(exc), exc, exc.__traceback__):
+                raise
+        else:
+            manager.__exit__(None, None, None)
 
-    def _export_materials(self, plan):
+    def _export_materials(self, plan, ordinal=None):
         """Open the exact captured bytes under the authenticated guest owner."""
         self._check_plan(plan)
         if self.lock is None or plan.kind != "capture":
@@ -363,6 +372,16 @@ class CheckpointGuest:
         row = json.loads(path.read_bytes())
         if row != {"plan": plan.wire(), "phase": "started"}:
             raise ValueError("export does not match the original capture")
+        if ordinal is None:
+            return self.backend.export_materials(plan)
+        try:
+            signature = inspect.signature(self.backend.export_materials)
+        except (ValueError, TypeError):
+            return self.backend.export_materials(plan, ordinal=ordinal)
+        if ("ordinal" in signature.parameters
+                or any(param.kind == inspect.Parameter.VAR_KEYWORD
+                       for param in signature.parameters.values())):
+            return self.backend.export_materials(plan, ordinal=ordinal)
         return self.backend.export_materials(plan)
 
     def _retire_capture(self, request):
@@ -459,27 +478,33 @@ class CheckpointGuest:
 
     def import_materials(self, plan, host_manifest, original_operation, original_source, readers):
         with self.requests:
-            return self._import_materials(plan, host_manifest, original_operation, original_source, readers)
-
-    def _import_materials(self, plan, host_manifest, original_operation, original_source, readers):
-        """Stage adopted bytes received from the authenticated host adapter."""
-        self._check_plan(plan)
-        if self.lock is None or plan.kind != "prepare":
-            raise ValueError("import requires the original destination owner")
-        path = self.state / (plan.operation_id + ".json")
-        row = self._row(path, plan)
-        if row is None or row["phase"] == "importing":
-            if not self.backend.available():
-                raise ValueError("checkpoint material import unavailable")
-        if row is None:
-            self._reserve(plan)
-            row = {"plan": plan.wire(), "phase": "importing"}
-            self._write(path, row)
-        if row["phase"] not in {"importing", "imported", "started"}:
-            raise ValueError("import differs from the original candidate or is fenced")
-        self.backend.import_materials(plan, host_manifest, original_operation, original_source, readers)
-        if row["phase"] == "importing":
-            self._write(path, {"plan": plan.wire(), "phase": "imported"})
+            self._check_plan(plan)
+            if self.lock is None or plan.kind != "prepare":
+                raise ValueError("import requires the original destination owner")
+            op_lock = self._import_locks.setdefault(plan.operation_id, RLock())
+        with op_lock:
+            with self.requests:
+                self._check_plan(plan)
+                if self.lock is None or plan.kind != "prepare":
+                    raise ValueError("import requires the original destination owner")
+                path = self.state / (plan.operation_id + ".json")
+                row = self._row(path, plan)
+                if row is None or row["phase"] == "importing":
+                    if not self.backend.available():
+                        raise ValueError("checkpoint material import unavailable")
+                if row is None:
+                    self._reserve(plan)
+                    row = {"plan": plan.wire(), "phase": "importing"}
+                    self._write(path, row)
+                if row["phase"] not in {"importing", "imported", "started"}:
+                    raise ValueError("import differs from the original candidate or is fenced")
+            self.backend.import_materials(plan, host_manifest, original_operation, original_source, readers)
+            with self.requests:
+                if self.lock is None:
+                    raise OSError("checkpoint journal is closed")
+                current = self._row(path, plan)
+                if current is not None and current["phase"] == "importing":
+                    self._write(path, {"plan": plan.wire(), "phase": "imported"})
 
     def _observe_import(self, plan):
         if plan.kind != "prepare":

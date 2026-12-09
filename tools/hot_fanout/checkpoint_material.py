@@ -77,6 +77,33 @@ def _hash_stream(source, length, output=None):
     return digest.digest()
 
 
+def _stat_stamp(info):
+    return [
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        stat.S_IMODE(info.st_mode),
+    ]
+
+
+def _verify_stamp(stream, row, stamp, *, message):
+    info = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o400
+            or info.st_size != row["bytes"]):
+        raise ValueError(message)
+    if stamp is not None:
+        if _stat_stamp(info) != stamp:
+            raise ValueError(message)
+    else:
+        if _hash_stream(stream, row["bytes"]) != bytes(row["sha256"]):
+            raise ValueError(message)
+        stream.seek(0)
+
+
 @dataclass(frozen=True)
 class Export:
     """Offer in line 3's ordinal order, with open files valid for this context."""
@@ -253,51 +280,139 @@ class CheckpointMaterials:
         self.volume_sizes = volume_sizes
         self.encode = encode
         self.lock = Lock()
+        self._pending_bytes = 0
+        self._staging_ops = set()
+        self._active_cas = {}
+        self._cas_locks = {}
 
-    def _check_budget(self, plan, lengths):
+    @staticmethod
+    def _cas_key(plan):
+        return hashlib.sha256(f"{plan.checkpoint_id}\0{plan.material_sha256}".encode()).hexdigest()
+
+    def _cas_lock(self, cas_key):
+        with self.lock:
+            return self._cas_locks.setdefault(cas_key, Lock())
+
+    def _enter_cas(self, cas_key):
+        with self.lock:
+            self._active_cas[cas_key] = self._active_cas.get(cas_key, 0) + 1
+
+    def _exit_cas(self, cas_key):
+        with self.lock:
+            remaining = self._active_cas.get(cas_key, 0) - 1
+            if remaining <= 0:
+                self._active_cas.pop(cas_key, None)
+            else:
+                self._active_cas[cas_key] = remaining
+
+    def _consumed_bytes_locked(self):
+        seen_inodes = set()
+        consumed = self._pending_bytes
+        for entry in self.root.iterdir():
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if entry.name == ".shared":
+                for cas_entry in entry.iterdir():
+                    if cas_entry.is_dir() and not cas_entry.is_symlink() and not cas_entry.name.startswith(".stage-cas-"):
+                        for item in cas_entry.glob("*.ext4"):
+                            info = item.stat(follow_symlinks=False)
+                            key = (info.st_dev, info.st_ino)
+                            if key not in seen_inodes:
+                                seen_inodes.add(key)
+                                consumed += info.st_size
+            elif not entry.name.startswith(".stage-"):
+                for item in entry.glob("*.ext4"):
+                    info = item.stat(follow_symlinks=False)
+                    key = (info.st_dev, info.st_ino)
+                    if key not in seen_inodes:
+                        seen_inodes.add(key)
+                        consumed += info.st_size
+        return consumed
+
+    def _check_budget(self, plan, lengths, *, disk_needed=None):
         budget = min(plan.max_material_bytes, self.max_bytes)
-        consumed = sum(item.stat().st_size for row in self.root.iterdir()
-                       for item in row.glob("*.ext4"))
-        needed = 0
+        consumed = self._consumed_bytes_locked()
+        total = 0
         if not 2 <= len(lengths) <= MAX_FILES:
             raise ValueError("invalid material volume count")
         for size in lengths:
-            if type(size) is not int or not 0 < size <= budget - needed:
+            if type(size) is not int or not 0 < size <= budget - total:
                 raise ValueError("material volume exceeds reserved budget")
-            needed += size
+            total += size
+        needed = total if disk_needed is None else disk_needed
         if needed > self.max_bytes - consumed:
             raise ValueError("material staging capacity unavailable")
-        if self.runtime_reserve_bytes:
+        if self.runtime_reserve_bytes and needed > 0:
             usage = os.statvfs(self.root)
             if usage.f_bavail * usage.f_frsize < needed + self.runtime_reserve_bytes:
                 raise ValueError("material staging would consume the protected runtime reserve")
+        return needed
 
     def require_capacity(self, plan, roots):
         with self.lock:
             self._check_budget(plan, tuple(self.volume_sizes(plan, roots)))
 
     @contextmanager
-    def _stage(self, plan, lengths):
+    def _stage(self, plan, lengths, *, disk_needed=None):
         with self.lock:
-            self._check_budget(plan, lengths)
+            reserved = self._check_budget(plan, lengths, disk_needed=disk_needed)
             destination = self.root / plan.operation_id
-            if destination.exists() or destination.is_symlink():
+            if destination.exists() or destination.is_symlink() or plan.operation_id in self._staging_ops:
                 raise ValueError("material operation already has a volume set")
+            self._staging_ops.add(plan.operation_id)
+            self._pending_bytes += reserved
+        released = False
+        try:
             with tempfile.TemporaryDirectory(prefix=".stage-", dir=self.root) as directory:
                 stage = Path(directory)
                 yield stage
-                sync_directory(stage)
-                stage.rename(destination)
-                sync_directory(self.root)
+                with self.lock:
+                    if destination.exists() or destination.is_symlink():
+                        raise ValueError("material operation already has a volume set")
+                    sync_directory(stage)
+                    stage.rename(destination)
+                    sync_directory(self.root)
+                    self._pending_bytes -= reserved
+                    self._staging_ops.discard(plan.operation_id)
+                    released = True
+        finally:
+            if not released:
+                with self.lock:
+                    self._pending_bytes -= reserved
+                    self._staging_ops.discard(plan.operation_id)
 
     @staticmethod
-    def _seal(stage, plan, records):
+    def _seal(stage, plan, records, *, stamps=None, cas_key=None):
+        payload = {"plan": plan.wire(), "files": records}
+        if stamps is not None:
+            payload["stamps"] = stamps
+        if cas_key is not None:
+            payload["cas_key"] = cas_key
         with (stage / "manifest.json").open("x", encoding="utf-8") as stream:
-            json.dump({"plan": plan.wire(), "files": records}, stream, separators=(",", ":"))
+            json.dump(payload, stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
 
-    def _load(self, plan):
+    @staticmethod
+    def _seal_cas(cas_stage, plan, records, stamps):
+        payload = {
+            "checkpoint_id": plan.checkpoint_id,
+            "material_sha256": plan.material_sha256,
+            "files": records,
+            "stamps": stamps,
+        }
+        with (cas_stage / "manifest.json").open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    @staticmethod
+    def _valid_stamps(stamps, count):
+        return (type(stamps) is list and len(stamps) == count
+                and all(type(row) is list and len(row) == 6
+                        and all(type(item) is int for item in row) for row in stamps))
+
+    def _load_manifest(self, plan):
         slot = self.root / plan.operation_id
         with _open_regular(slot / "manifest.json") as stream:
             raw = stream.read(MAX_HOST_PLAN_BYTES + 1)
@@ -308,7 +423,44 @@ class CheckpointMaterials:
             raise ValueError("staged material belongs to a different plan")
         records = record["files"]
         _size(records, min(plan.max_material_bytes, self.max_bytes))
+        stamps = record.get("stamps")
+        if stamps is not None and not self._valid_stamps(stamps, len(records)):
+            raise ValueError("invalid material stamps")
+        cas_key = record.get("cas_key")
+        if cas_key is not None and (
+            type(cas_key) is not str or len(cas_key) != 64
+            or not all(ch in "0123456789abcdef" for ch in cas_key)
+        ):
+            raise ValueError("invalid content-addressed material reference")
+        return slot, records, stamps, cas_key
+
+    def _load(self, plan):
+        slot, records, _, _ = self._load_manifest(plan)
         return slot, records
+
+    def _load_cas(self, cas_slot, plan, expected_records=None):
+        with _open_regular(cas_slot / "manifest.json") as stream:
+            raw = stream.read(MAX_HOST_PLAN_BYTES + 1)
+        if len(raw) > MAX_HOST_PLAN_BYTES:
+            raise ValueError("content-addressed manifest exceeds bound")
+        record = _decode(raw)
+        if (type(record) is not dict
+                or record.get("checkpoint_id") != plan.checkpoint_id
+                or record.get("material_sha256") != plan.material_sha256):
+            raise ValueError("content-addressed material belongs to another checkpoint")
+        records = record.get("files")
+        _size(records, min(plan.max_material_bytes, self.max_bytes))
+        if expected_records is not None and records != expected_records:
+            raise ValueError("content-addressed material manifest differs from adoption")
+        stamps = record.get("stamps")
+        if not self._valid_stamps(stamps, len(records)):
+            raise ValueError("content-addressed material lacks valid stamps")
+        return records, stamps
+
+    def _volume_dir(self, slot, cas_key):
+        if cas_key is None:
+            return slot
+        return self.root / ".shared" / cas_key
 
     def capture(self, plan, roots):
         if plan.kind != "capture":
@@ -319,6 +471,7 @@ class CheckpointMaterials:
         if len(lengths) != len(roots):
             raise ValueError("material root and volume count mismatch")
         records = []
+        stamps = []
         with self._stage(plan, lengths) as stage:
             for index, (root, length) in enumerate(zip(roots, lengths, strict=True)):
                 volume = stage / (_label(index) + ".ext4")
@@ -333,66 +486,130 @@ class CheckpointMaterials:
                         os.fchmod(stream.fileno(), 0o400)
                         digest = _hash_stream(stream, length)
                         os.fsync(stream.fileno())
+                        stamps.append(_stat_stamp(os.fstat(stream.fileno())))
                 except OSError as error:
                     phase = "sync-process-material" if index == 0 else "sync-root-material"
                     raise CaptureFailure(phase, error) from error
                 records.append(_record(index, length, digest))
-            self._seal(stage, plan, records)
+            self._seal(stage, plan, records, stamps=stamps)
         return records
 
     @contextmanager
-    def export(self, plan):
+    def export(self, plan, ordinal=None):
         if plan.kind != "capture":
             raise ValueError("export requires the original capture")
-        slot, records = self._load(plan)
+        slot, records, stamps, _ = self._load_manifest(plan)
+        if ordinal is not None and (type(ordinal) is not int or not 0 <= ordinal < len(records)):
+            raise ValueError("invalid material ordinal")
         with ExitStack() as stack:
-            readers = tuple(stack.enter_context(_open_regular(slot / (row["name"] + ".ext4")))
-                            for row in records)
-            for reader, row in zip(readers, records, strict=True):
-                if _hash_stream(reader, row["bytes"]) != bytes(row["sha256"]):
-                    raise ValueError("sealed capture bytes changed")
-                reader.seek(0)
+            if ordinal is not None:
+                row = records[ordinal]
+                reader = stack.enter_context(_open_regular(slot / (row["name"] + ".ext4")))
+                _verify_stamp(reader, row, None if stamps is None else stamps[ordinal],
+                              message="sealed capture bytes changed")
+                readers = tuple(reader if index == ordinal else None for index in range(len(records)))
+            else:
+                readers = tuple(stack.enter_context(_open_regular(slot / (row["name"] + ".ext4")))
+                                for row in records)
+                for index, (reader, row) in enumerate(zip(readers, records, strict=True)):
+                    _verify_stamp(reader, row, None if stamps is None else stamps[index],
+                                  message="sealed capture bytes changed")
             yield Export(plan, records, readers)
+
+    def has_verified_cas(self, plan):
+        if plan.kind != "prepare":
+            return False
+        cas_slot = self.root / ".shared" / self._cas_key(plan)
+        if not cas_slot.is_dir():
+            return False
+        try:
+            records, stamps = self._load_cas(cas_slot, plan)
+            self._verify_volumes(cas_slot, records, stamps)
+            return True
+        except (OSError, ValueError):
+            return False
 
     def import_adopted(self, plan, host_manifest, original_operation, original_source, readers):
         records = _host_records(plan, host_manifest, original_operation, original_source)
         if len(readers) != len(records):
             raise ValueError("import stream count differs from manifest")
         if (self.root / plan.operation_id).exists():
-            slot, saved = self._load(plan)
+            slot, saved, stamps, cas_key = self._load_manifest(plan)
             if saved != records:
                 raise ValueError("original material manifest changed")
-            self._verify_volumes(slot, saved)
+            if cas_key is not None:
+                cas_slot = self.root / ".shared" / cas_key
+                cas_records, cas_stamps = self._load_cas(cas_slot, plan, saved)
+                self._verify_volumes(cas_slot, cas_records, cas_stamps)
+            else:
+                self._verify_volumes(slot, saved, stamps)
             return
-        with self._stage(plan, [row["bytes"] for row in records]) as stage:
-            for reader, row in zip(readers, records, strict=True):
-                with (stage / (row["name"] + ".ext4")).open("xb") as output:
-                    if _hash_stream(reader, row["bytes"], output) != bytes(row["sha256"]):
-                        raise ValueError("imported material digest differs from adoption")
-                    output.flush()
-                    os.fchmod(output.fileno(), 0o400)
-                    os.fsync(output.fileno())
-            self._seal(stage, plan, records)
+        cas_key = self._cas_key(plan)
+        with self._cas_lock(cas_key):
+            self._enter_cas(cas_key)
+            try:
+                if (self.root / plan.operation_id).exists():
+                    slot, saved, stamps, existing_cas = self._load_manifest(plan)
+                    if saved != records:
+                        raise ValueError("original material manifest changed")
+                    volume_dir = self._volume_dir(slot, existing_cas)
+                    self._verify_volumes(volume_dir, saved, stamps)
+                    return
+                cas_dir = self.root / ".shared"
+                cas_slot = cas_dir / cas_key
+                if cas_slot.exists():
+                    cas_records, cas_stamps = self._load_cas(cas_slot, plan, records)
+                    self._verify_volumes(cas_slot, cas_records, cas_stamps)
+                    with self._stage(plan, [row["bytes"] for row in records], disk_needed=0) as stage:
+                        self._seal(stage, plan, records, stamps=cas_stamps, cas_key=cas_key)
+                    return
+                lengths = [row["bytes"] for row in records]
+                with self._stage(plan, lengths) as stage:
+                    private_directory(cas_dir)
+                    with tempfile.TemporaryDirectory(prefix=".stage-cas-", dir=cas_dir) as cas_tmp:
+                        cas_stage = Path(cas_tmp)
+                        stamps = []
+                        for reader, row in zip(readers, records, strict=True):
+                            with (cas_stage / (row["name"] + ".ext4")).open("xb") as output:
+                                if _hash_stream(reader, row["bytes"], output) != bytes(row["sha256"]):
+                                    raise ValueError("imported material digest differs from adoption")
+                                output.flush()
+                                os.fchmod(output.fileno(), 0o400)
+                                os.fsync(output.fileno())
+                                stamps.append(_stat_stamp(os.fstat(output.fileno())))
+                        self._seal_cas(cas_stage, plan, records, stamps)
+                        sync_directory(cas_stage)
+                        self._seal(stage, plan, records, stamps=stamps, cas_key=cas_key)
+                        with self.lock:
+                            if cas_slot.exists():
+                                raise ValueError("content-addressed material slot already exists")
+                            cas_stage.rename(cas_slot)
+                            sync_directory(cas_dir)
+            finally:
+                self._exit_cas(cas_key)
 
     @staticmethod
-    def _verify_volumes(slot, records):
+    def _verify_volumes(slot, records, stamps=None):
         volumes = tuple(slot / (row["name"] + ".ext4") for row in records)
-        for volume, row in zip(volumes, records, strict=True):
+        for index, (volume, row) in enumerate(zip(volumes, records, strict=True)):
             with _open_regular(volume) as stream:
-                if _hash_stream(stream, row["bytes"]) != bytes(row["sha256"]):
-                    raise ValueError("staged import volume changed")
+                _verify_stamp(stream, row, None if stamps is None else stamps[index],
+                              message="staged import volume changed")
         return volumes
 
     def imported(self, plan, *, verify=True):
         if plan.kind != "prepare":
             raise ValueError("material import requires the original prepare")
-        slot, records = self._load(plan)
+        slot, records, stamps, cas_key = self._load_manifest(plan)
+        volume_dir = self._volume_dir(slot, cas_key)
         if verify:
-            volumes = self._verify_volumes(slot, records)
+            if cas_key is not None:
+                cas_records, cas_stamps = self._load_cas(volume_dir, plan, records)
+                volumes = self._verify_volumes(volume_dir, cas_records, cas_stamps)
+            else:
+                volumes = self._verify_volumes(volume_dir, records, stamps)
         else:
-            # The sealed manifest supplies object identities for mount
-            # observation only. Candidate preparation always rehashes bytes.
-            volumes = tuple(slot / (row["name"] + ".ext4") for row in records)
+            volumes = tuple(volume_dir / (row["name"] + ".ext4") for row in records)
         process, *layers = volumes
         return Import(plan, process, tuple(layers), tuple(row["bytes"] for row in records))
 
@@ -412,17 +629,55 @@ class CheckpointMaterials:
             raise ValueError("only an adopted capture can be retired here")
         self._retire(plan)
 
+    def _gc_unreferenced_cas_locked(self):
+        cas_dir = self.root / ".shared"
+        if not cas_dir.is_dir():
+            return
+        referenced = set(self._active_cas.keys())
+        for entry in self.root.iterdir():
+            if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
+                continue
+            manifest = entry / "manifest.json"
+            if not manifest.is_file():
+                continue
+            try:
+                with _open_regular(manifest) as stream:
+                    raw = stream.read(MAX_HOST_PLAN_BYTES + 1)
+                if len(raw) <= MAX_HOST_PLAN_BYTES:
+                    cas_key = _decode(raw).get("cas_key")
+                    if type(cas_key) is str:
+                        referenced.add(cas_key)
+            except (OSError, ValueError):
+                pass
+        for cas_entry in list(cas_dir.iterdir()):
+            if cas_entry.name.startswith(".retire-cas-"):
+                shutil.rmtree(cas_entry)
+                sync_directory(cas_dir)
+                continue
+            if cas_entry.name.startswith(".stage-cas-") or not cas_entry.is_dir() or cas_entry.is_symlink():
+                continue
+            if cas_entry.name not in referenced:
+                retiring = cas_dir / (".retire-cas-" + cas_entry.name)
+                cas_entry.rename(retiring)
+                sync_directory(cas_dir)
+                shutil.rmtree(retiring)
+                sync_directory(cas_dir)
+        if not any(cas_dir.iterdir()):
+            cas_dir.rmdir()
+            sync_directory(self.root)
+
     def _retire(self, plan):
         with self.lock:
             slot = self.root / plan.operation_id
             if slot.exists():
-                self._load(plan)
+                self._load_manifest(plan)
                 slot.rename(self.root / (".retire-" + plan.operation_id))
                 sync_directory(self.root)
             retiring = self.root / (".retire-" + plan.operation_id)
             if retiring.exists():
                 shutil.rmtree(retiring)
                 sync_directory(self.root)
+            self._gc_unreferenced_cas_locked()
 
 
 def _mount_occupancy(root, volume, expected_bytes, mountinfo, devices):

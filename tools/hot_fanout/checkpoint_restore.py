@@ -185,15 +185,24 @@ class RestoreGuest:
                 return True
         return False
 
-    def export_materials(self, plan):
-        return self.owner.export_materials(plan)
+    def export_materials(self, plan, *args, **kwargs):
+        return self.owner.export_materials(plan, *args, **kwargs)
 
     def import_materials(self, plan, *args):
+        resources = self.product[0] if self.product is not None else None
         with self.owner.requests:
             row = self._load(plan)
             if row is not None:
                 self._require_frozen(row)
+            if resources is not None:
+                resources.release_hold_for_import(plan)
+        try:
             return self.owner.import_materials(plan, *args)
+        except BaseException:
+            if resources is not None:
+                with self.owner.requests:
+                    resources.restore_hold_if_needed(plan)
+            raise
 
     def dispatch(self, request, *, prepare_failure=None):
         from .checkpoint_restore_resources import OPERATIONS as RESOURCE_OPERATIONS

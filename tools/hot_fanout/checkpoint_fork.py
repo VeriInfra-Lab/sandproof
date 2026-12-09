@@ -520,30 +520,40 @@ class HistoricalForkGuest:
 
     def import_materials(self, plan, *args):
         with self.owner.requests:
-            if not self._historical_plan(plan):
-                return self.owner.import_materials(plan, *args)
+            historical = self._historical_plan(plan)
+            if historical:
+                if self.owner.lock is None:
+                    raise OSError("historical preparation owner is closed")
+                self.owner._check_plan(plan)
+                path = self.owner.state / (plan.operation_id + ".json")
+                row = self.owner._row(path, plan)
+                if row is not None and row["phase"] == "fork_prepare_failed":
+                    raise ValueError("original historical preparation is fenced")
+                need_probe = row is None or row["phase"] == "importing"
+        if not historical:
+            return self.owner.import_materials(plan, *args)
+        if need_probe and self.wait_for_tools is not None and not self.wait_for_tools():
+            raise TimeoutError("original historical tools probe is still running")
+        with self.owner.requests:
             if self.owner.lock is None:
                 raise OSError("historical preparation owner is closed")
-            self.owner._check_plan(plan)
-            path = self.owner.state / (plan.operation_id + ".json")
             row = self.owner._row(path, plan)
             if row is not None and row["phase"] == "fork_prepare_failed":
                 raise ValueError("original historical preparation is fenced")
             if row is None or row["phase"] == "importing":
-                if self.wait_for_tools is not None and not self.wait_for_tools():
-                    raise TimeoutError("original historical tools probe is still running")
                 if not self.owner.backend.available():
                     self._record_prepare_failure(plan, PrepareFailure("import_capability"))
                     self._fence_preparation(path, plan, row)
                     raise ValueError("original historical import unavailable")
-            try:
-                return self.owner.import_materials(plan, *args)
-            except (OSError, ValueError, RuntimeError) as error:
+        try:
+            return self.owner.import_materials(plan, *args)
+        except (OSError, ValueError, RuntimeError) as error:
+            with self.owner.requests:
                 current = self.owner._row(path, plan)
                 if current is not None and current["phase"] == "importing":
                     self._record_prepare_failure(plan, PrepareFailure("import_material", error))
                     self._fence_preparation(path, plan, current)
-                raise
+            raise
 
     def dispatch(self, request):
         with self.owner.requests:
