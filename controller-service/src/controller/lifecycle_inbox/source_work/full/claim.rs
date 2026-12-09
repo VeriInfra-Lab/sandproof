@@ -1,5 +1,34 @@
 use super::{JournalError, MAX_FULL, WorkAction, codec, core, matches_action, save};
 
+/// Pure stop/cleanup protection guard extracted from `claim`.
+#[must_use]
+pub(crate) fn permits_protected_dispatch(
+    command: &core::Command,
+    unfinished_capture: bool,
+    terminal_stop: bool,
+) -> bool {
+    let protected = matches!(
+        command,
+        core::Command::StopVm { .. }
+            | core::Command::CleanupVm { .. }
+            | core::Command::CleanupSlot { .. }
+    );
+    !(protected && unfinished_capture && !terminal_stop)
+}
+
+/// Pure post-end capture dispatch guard extracted from `claim`.
+#[must_use]
+pub(crate) fn permits_capture_after_end(
+    command: &core::Command,
+    completed: Option<sandproof_protocol::lifecycle::ContentDigest>,
+    end: Option<&super::end::CaptureEndRecord>,
+) -> bool {
+    let commit_after_end = matches!(command, core::Command::CommitSnapshot { .. })
+        && completed.is_some()
+        && matches!(end, Some(super::end::CaptureEndRecord::WorkerEnded { .. }));
+    end.is_none() || commit_after_end
+}
+
 // Invoked in the original dispatch transaction before the ready->dispatched CAS.
 pub(in crate::controller) fn claim(
     connection: &rusqlite::Connection,
@@ -41,13 +70,7 @@ pub(in crate::controller) fn claim(
                 .as_ref()
                 .is_some_and(|capture| capture.action.is_some() && capture.end.is_none())
     });
-    let protected = matches!(
-        action.command.command(),
-        core::Command::StopVm { .. }
-            | core::Command::CleanupVm { .. }
-            | core::Command::CleanupSlot { .. }
-    );
-    if protected && unfinished && !terminal_stop {
+    if !permits_protected_dispatch(action.command.command(), unfinished, terminal_stop) {
         // Stop of the exact terminal original source may precede writer drain.
         // Cleanup still requires actual saved end, even after successful Full.
         return Ok(false);
@@ -72,15 +95,11 @@ pub(in crate::controller) fn claim(
     let capture = record.capture.as_ref().ok_or(JournalError::Conflict)?;
     // A returned request closes the writer, not the remaining business work.
     // The original successful Seal still has its one native Commit to perform.
-    let commit_after_end = matches!(
+    if !permits_capture_after_end(
         action.command.command(),
-        core::Command::CommitSnapshot { .. }
-    ) && capture.completed.is_some()
-        && matches!(
-            capture.end,
-            Some(super::end::CaptureEndRecord::WorkerEnded { .. })
-        );
-    if capture.end.is_some() && !commit_after_end {
+        capture.completed,
+        capture.end.as_ref(),
+    ) {
         return Ok(false);
     }
     if matches!(action.command.command(), core::Command::SealSnapshot { .. }) {
