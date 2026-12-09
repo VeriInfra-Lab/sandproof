@@ -25,6 +25,20 @@ fn query_lock_error(stage: DiagnosticStage) -> PortError {
 }
 
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
+    /// Run one lifecycle background round and report whether any pending
+    /// lifecycle operations remain to be reconciled.
+    pub fn lifecycle_background_round_has_pending(
+        &self,
+        refresh: impl FnOnce() -> Result<(), PortError>,
+    ) -> bool {
+        self.lifecycle_background_round(refresh);
+        self.authority
+            .lock()
+            .ok()
+            .and_then(|mut auth| crate::AuthorityPort::lifecycle_dispatch_batch(&mut *auth).ok())
+            .is_some_and(|pending| !pending.is_empty())
+    }
+
     /// # Errors
     /// No caller chooses another owner or resets the persisted window frontier.
     pub fn lifecycle_request_window(

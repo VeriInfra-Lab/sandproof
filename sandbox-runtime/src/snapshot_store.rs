@@ -14,7 +14,7 @@ use crate::{
     snapshot_policy::{SnapshotFileFacts, accepts},
 };
 use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, statat,
+    AtFlags, Mode, OFlags, RenameFlags, mkdirat, open, openat, renameat_with, statat, syncfs,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -453,8 +453,6 @@ impl SnapshotStore {
             return Err(invalid("snapshot stage owner"));
         }
         matches_entry(&self.directory, OsStr::new(&stage_name), &directory)?;
-        directory.sync_all()?;
-        self.directory.sync_all()?;
         Ok(SnapshotStage {
             parent: self.directory.try_clone()?,
             directory,
@@ -608,6 +606,26 @@ fn measure_clones_observed(
     results.into_iter().collect()
 }
 
+
+fn sync_stage_before_publish(
+    directory: &File,
+    manifest: &File,
+    copied: &[CopiedFile],
+) -> Result<(), RuntimeError> {
+    match syncfs(directory) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            for entry in copied {
+                entry.file.sync_all()?;
+            }
+            manifest.sync_all()?;
+            directory.sync_all()?;
+            Ok(())
+        }
+        Err(error) => Err(os_error(error)),
+    }
+}
+
 impl SnapshotStage {
     /// Override the digest scheme used by subsequent `copy_artifact*` calls on this stage.
     #[must_use]
@@ -701,10 +719,11 @@ impl SnapshotStage {
 
         let digests = measure_clones_concurrently(&mut prepared, self.digest_scheme, &mut observe)?;
 
+        let defer_sync = observe.is_none() && prepared.len() > 1;
         let mut measurements = Vec::with_capacity(prepared.len());
         for (item, digest) in prepared.into_iter().zip(digests) {
             let measurement =
-                self.finalize_cloned_artifact(item, digest, &mut observe)?;
+                self.finalize_cloned_artifact(item, digest, !defer_sync, &mut observe)?;
             measurements.push(measurement);
         }
         Ok(measurements)
@@ -766,6 +785,7 @@ impl SnapshotStage {
         &mut self,
         item: PreparedClone<'_>,
         digest: [u8; 32],
+        sync_now: bool,
         observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
     ) -> Result<SnapshotFileMeasurement, RuntimeError> {
         if let Some(cb) = observe.as_deref_mut() {
@@ -778,7 +798,9 @@ impl SnapshotStage {
         }
         item.destination
             .set_permissions(Permissions::from_mode(0o400))?;
-        item.destination.sync_all()?;
+        if sync_now {
+            item.destination.sync_all()?;
+        }
         let metadata = item.destination.metadata()?;
         if !accepts(file_facts(&metadata), self.owner, item.original_len)
             || metadata.len() != item.original_len
@@ -859,11 +881,10 @@ impl SnapshotStage {
         );
         file.write_all(manifest)?;
         file.set_permissions(Permissions::from_mode(0o400))?;
-        file.sync_all()?;
         matches_entry(&self.directory, OsStr::new("manifest.json"), &file)?;
         self.directory
             .set_permissions(Permissions::from_mode(0o500))?;
-        self.directory.sync_all()?;
+        sync_stage_before_publish(&self.directory, &file, &self.copied)?;
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;
         let final_name = key_name("capture-", &self.directory_key);
         renameat_with(

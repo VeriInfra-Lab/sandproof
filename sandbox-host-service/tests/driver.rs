@@ -465,3 +465,61 @@ async fn record_lifecycle_wakes_run_driver_without_waiting_for_fallback_interval
         CreateReadiness::Observed(_)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_false_worker_retries_quickly_without_waiting_for_fallback_interval() {
+    struct CountingTemplates {
+        calls: AtomicI64,
+        ready_tx: Mutex<Option<tokio::sync::oneshot::Sender<std::time::Instant>>>,
+    }
+    impl TemplateSource for CountingTemplates {
+        fn bound(&self, binding: &CreateBinding) -> Result<InternalTemplate, ApplicationError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Err(ApplicationError::Busy);
+            }
+            if let Some(tx) = self.ready_tx.lock().unwrap().take() {
+                let _ = tx.send(std::time::Instant::now());
+            }
+            Templates.bound(binding)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = state();
+    let app = application(
+        &dir.path().join("db"),
+        state.clone(),
+        Arc::new(local::TestClock(AtomicI64::new(10))),
+    );
+    let host = HostLifecycle::new(app.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let templates = Arc::new(CountingTemplates {
+        calls: AtomicI64::new(0),
+        ready_tx: Mutex::new(Some(tx)),
+    });
+    let mut cfg = config();
+    cfg.interval = Duration::from_secs(5);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let driver_host = host.clone();
+    let task = tokio::spawn(async move { driver_host.run_driver(cfg, templates, shutdown).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let create = current::request();
+    let started = std::time::Instant::now();
+    host.record_lifecycle(create.clone(), current::context())
+        .await
+        .unwrap();
+    let retried_at = tokio::time::timeout(Duration::from_millis(300), rx)
+        .await
+        .expect("run_driver did not retry Some(false) within 300ms")
+        .unwrap();
+    let retry_latency = retried_at.saturating_duration_since(started);
+    assert!(
+        retry_latency < Duration::from_millis(200),
+        "retry latency was {retry_latency:?} instead of <200ms"
+    );
+
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
