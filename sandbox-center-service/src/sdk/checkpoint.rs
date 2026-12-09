@@ -60,42 +60,89 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
         request: Request,
     ) -> Result<Acceptance, PortError> {
         let owner = tenant_id(owner)?;
+        let result = self.submit_checkpoint_inner(&owner, &request);
+        if result.is_ok() {
+            self.application.wake_checkpoints();
+        }
+        result
+    }
+
+    fn checkpoint_operation(
+        &self,
+        owner: &str,
+        window: RequestWindowId,
+        sequence: RequestSequence,
+    ) -> Result<OperationView, PortError> {
+        let owner = tenant_id(owner)?;
+        let view = self
+            .application
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .query_checkpoint_operation(&owner, window, sequence, self.application.now()?)?;
+        if matches!(
+            view.outcome,
+            sandproof_protocol::checkpoint::Outcome::Pending {}
+                | sandproof_protocol::checkpoint::Outcome::Reconciling {}
+                | sandproof_protocol::checkpoint::Outcome::CleaningUp {}
+        ) {
+            self.application.wake_checkpoints();
+        }
+        Ok(view)
+    }
+
+    fn checkpoint(&self, owner: &str, checkpoint: CheckpointId) -> Result<Checkpoint, PortError> {
+        let owner = tenant_id(owner)?;
+        self.application
+            .authority
+            .lock()
+            .map_err(|_| PortError::OutcomeUnknown)?
+            .query_checkpoint(&owner, &checkpoint, self.application.now()?)
+    }
+}
+
+impl<H: HostPort, T: TemplateProvider> CenterCheckpointPort<H, T> {
+    fn submit_checkpoint_inner(
+        &self,
+        owner: &sandproof_protocol::TenantId,
+        request: &Request,
+    ) -> Result<Acceptance, PortError> {
         if (matches!(&request.action, Action::Close { .. }) && !self.policy.allow_conditional_close)
-            || (matches!(&request.action, Action::Restore { .. }) && !self.policy.allow_restore)
+            || (matches!(request.action, Action::Restore { .. }) && !self.policy.allow_restore)
         {
             return self
                 .application
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .replay_checkpoint_recovery(&owner, &request, self.application.now()?);
+                .replay_checkpoint_recovery(owner, request, self.application.now()?);
         }
-        if matches!(&request.action, Action::Close { .. }) {
+        if matches!(request.action, Action::Close { .. }) {
             return self
                 .application
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_checkpoint_branch_close(&owner, &request, self.application.now()?);
+                .accept_checkpoint_branch_close(owner, request, self.application.now()?);
         }
-        if matches!(&request.action, Action::Delete { .. }) {
+        if matches!(request.action, Action::Delete { .. }) {
             return self
                 .application
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .logically_delete_checkpoint(&owner, &request, self.application.now()?);
+                .logically_delete_checkpoint(owner, request, self.application.now()?);
         }
-        if matches!(&request.action, Action::Restore { .. }) {
+        if matches!(request.action, Action::Restore { .. }) {
             return self
                 .application
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_checkpoint_restore(&owner, &request, self.application.now()?);
+                .accept_checkpoint_restore(owner, request, self.application.now()?);
         }
         if matches!(
-            &request.action,
+            request.action,
             Action::Fork {
                 source: sandproof_protocol::checkpoint::ForkSource::Checkpoint { .. },
                 ..
@@ -127,7 +174,7 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_historical_fork(&owner, &request, &provision, self.application.now()?);
+                .accept_historical_fork(owner, request, &provision, self.application.now()?);
         }
         if !matches!(request.action, Action::Checkpoint { .. }) {
             return Err(PortError::Conflict);
@@ -154,34 +201,13 @@ impl<H: HostPort, T: TemplateProvider> CheckpointPort for CenterCheckpointPort<H
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_checkpoint_save_for_writer(
-                &owner,
-                &request,
+                owner,
+                request,
                 allocation,
                 self.policy.writer_revision.as_ref(),
                 self.application.now()?,
             )
     }
 
-    fn checkpoint_operation(
-        &self,
-        owner: &str,
-        window: RequestWindowId,
-        sequence: RequestSequence,
-    ) -> Result<OperationView, PortError> {
-        let owner = tenant_id(owner)?;
-        self.application
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .query_checkpoint_operation(&owner, window, sequence, self.application.now()?)
-    }
-
-    fn checkpoint(&self, owner: &str, checkpoint: CheckpointId) -> Result<Checkpoint, PortError> {
-        let owner = tenant_id(owner)?;
-        self.application
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .query_checkpoint(&owner, &checkpoint, self.application.now()?)
-    }
 }
+

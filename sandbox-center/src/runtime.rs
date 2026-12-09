@@ -233,6 +233,7 @@ async fn coordinate_branches(
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    let wakeup = Arc::clone(application.branch_wakeup());
     let mut cursor = 0;
     while !*shutdown.borrow() {
         let deadline = tokio::time::Instant::now() + interval;
@@ -241,7 +242,9 @@ async fn coordinate_branches(
             .branch_background_round(&admission, &mut cursor)
             .await;
         tokio::select! {
+            biased;
             () = wait_shutdown(&mut shutdown) => break,
+            () = wakeup.notified() => {}
             () = tokio::time::sleep_until(deadline) => {}
         }
     }
@@ -254,6 +257,7 @@ async fn coordinate_checkpoints(
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    let wakeup = Arc::clone(application.checkpoint_wakeup());
     let mut cursor = 0;
     while !*shutdown.borrow() {
         let deadline = tokio::time::Instant::now() + interval;
@@ -261,7 +265,9 @@ async fn coordinate_checkpoints(
             .checkpoint_background_round(&admission, &mut cursor)
             .await;
         tokio::select! {
+            biased;
             () = wait_shutdown(&mut shutdown) => break,
+            () = wakeup.notified() => {}
             () = tokio::time::sleep_until(deadline) => {}
         }
     }
@@ -324,19 +330,26 @@ async fn coordinate(
     interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    let wakeup = Arc::clone(application.lifecycle_wakeup());
     while !*shutdown.borrow() {
         let app = Arc::clone(&application);
         let observation = observation.clone();
-        let keep_running = observation_round(&admission, interval, shutdown, move || {
-            app.lifecycle_background_round(|| {
-                observation::refresh(
-                    &observation.authority,
-                    &observation.hosts,
-                    observation.policy,
-                    &observation.handle,
-                )
-            });
-        })
+        let keep_running = observation_round_with_wakeup(
+            &admission,
+            interval,
+            shutdown,
+            Some(&wakeup),
+            move || {
+                app.lifecycle_background_round(|| {
+                    observation::refresh(
+                        &observation.authority,
+                        &observation.hosts,
+                        observation.policy,
+                        &observation.handle,
+                    )
+                });
+            },
+        )
         .await?;
         if !keep_running {
             break;
@@ -345,10 +358,21 @@ async fn coordinate(
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn observation_round(
     admission: &RequestAdmission,
     interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
+    work: impl FnOnce() + Send + 'static,
+) -> Result<bool, &'static str> {
+    observation_round_with_wakeup(admission, interval, shutdown, None, work).await
+}
+
+async fn observation_round_with_wakeup(
+    admission: &RequestAdmission,
+    interval: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+    wakeup: Option<&tokio::sync::Notify>,
     work: impl FnOnce() + Send + 'static,
 ) -> Result<bool, &'static str> {
     // The configured scan interval starts with the round, not after its I/O.
@@ -357,9 +381,16 @@ async fn observation_round(
     // an overdue round proceeds once, without queuing missed intervals.
     let next = tokio::time::Instant::now() + interval;
     blocking_round(admission, RequestClass::Background, work).await?;
+    let woken = async {
+        match wakeup {
+            Some(notify) => notify.notified().await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         biased;
         () = wait_shutdown(shutdown) => Ok(false),
+        () = woken => Ok(true),
         () = tokio::time::sleep_until(next) => Ok(true),
     }
 }
@@ -376,6 +407,7 @@ async fn coordinate_material(
     interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    let wakeup = Arc::clone(application.material_wakeup());
     while !*shutdown.borrow() {
         let app = Arc::clone(&application);
         let templates = templates.clone();
@@ -390,7 +422,9 @@ async fn coordinate_material(
         })
         .await?;
         tokio::select! {
+            biased;
             () = wait_shutdown(shutdown) => break,
+            () = wakeup.notified() => {},
             () = tokio::time::sleep(interval) => {},
         }
     }
@@ -534,5 +568,33 @@ mod tests {
         assert!(admission.try_acquire(RequestClass::Control).is_some());
         release.send(()).unwrap();
         completion.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notify_wakeup_completes_observation_round_without_waiting_for_fallback_timer() {
+        let admission = Arc::new(RequestAdmission::default());
+        let (_shutdown, mut receiver) = watch::channel(false);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let trigger = Arc::clone(&notify);
+        let started = std::time::Instant::now();
+        let task = tokio::spawn(async move {
+            observation_round_with_wakeup(
+                &admission,
+                Duration::from_secs(5),
+                &mut receiver,
+                Some(&notify),
+                || {},
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        trigger.notify_one();
+        assert!(task.await.unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "wakeup took {:?} instead of <50ms",
+            started.elapsed()
+        );
     }
 }

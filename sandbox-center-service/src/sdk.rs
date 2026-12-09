@@ -64,7 +64,9 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> ControllerPort for Cent
         tenant: &str,
         candidate: &str,
     ) -> Result<PublicationView, PortError> {
-        self.0.templates.publish(self.0.as_ref(), tenant, candidate)
+        let view = self.0.templates.publish(self.0.as_ref(), tenant, candidate)?;
+        self.0.wake_material();
+        Ok(view)
     }
     fn publication(&self, tenant: &str, candidate: &str) -> Result<PublicationView, PortError> {
         self.0.templates.publication(tenant, candidate)
@@ -116,11 +118,14 @@ impl<H: HostPort, T: TemplateProvider> sandproof_api::branching::BranchingPort
             write!(id, "{byte:02x}").map_err(|_| PortError::Busy)?;
         }
         let batch = id.try_into().map_err(|_| PortError::Busy)?;
-        self.0
+        let batch = self
+            .0
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
-            .reserve_branch_batch(&owner, parent, request, batch, self.0.now()?)
+            .reserve_branch_batch(&owner, parent, request, batch, self.0.now()?)?;
+        self.0.wake_branches();
+        Ok(batch)
     }
 
     fn branch_batch(
@@ -130,11 +135,20 @@ impl<H: HostPort, T: TemplateProvider> sandproof_api::branching::BranchingPort
         window: sandproof_protocol::lifecycle::RequestWindowId,
         sequence: sandproof_protocol::lifecycle::RequestSequence,
     ) -> Result<PublicBranchBatch, PortError> {
+        use sandproof_controller_service::application::branching::PublicBranchBatchResult;
         let owner = crate::application::tenant_id(owner)?;
-        self.0
+        let batch = self
+            .0
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
-            .query_branch_batch(&owner, &parent, window, sequence)
+            .query_branch_batch(&owner, &parent, window, sequence)?;
+        if matches!(
+            batch.result,
+            PublicBranchBatchResult::Pending {} | PublicBranchBatchResult::CleaningUp {}
+        ) {
+            self.0.wake_branches();
+        }
+        Ok(batch)
     }
 }

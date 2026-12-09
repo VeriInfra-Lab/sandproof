@@ -255,6 +255,7 @@ impl InternalClient {
                 .try_acquire_owned()
                 .map_err(|_| TransportError::Overloaded)?,
         );
+        self.trim_pool_for_new_connection().await;
         let connection_deadline = max_deadline.min(Instant::now() + self.limits.request_timeout);
         let (mut sender, connection) = timeout_at(connection_deadline, self.data_connection())
             .await

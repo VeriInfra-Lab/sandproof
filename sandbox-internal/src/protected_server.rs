@@ -95,26 +95,56 @@ impl<H: ProtectedHttp> ProtectedServer<H> {
                     tasks.spawn(async move {
                         let _permit = permit;
                         let (streaming, mut stream_status) = watch::channel(false);
+                        let (req_deadline_tx, mut req_deadline_rx) =
+                            watch::channel(Some(tokio::time::Instant::now() + limits.request_timeout));
                         let work = async {
                             let stream = timeout(limits.handshake_timeout, TlsAcceptor::from(Arc::clone(&tls.config)).accept(socket)).await
                                 .map_err(|_| TransportError::Deadline)?.map_err(|_| TransportError::Authentication)?;
                             let peer = tls.peer_pin(stream.get_ref().1.peer_certificates())?;
                             if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1") { return Err(TransportError::Authentication); }
+                            let first_request = Arc::new(std::sync::atomic::AtomicBool::new(true));
                             let service = service_fn(move |request| {
                                 let handler = Arc::clone(&handler);
                                 let streaming = streaming.clone();
-                                async move { handler.respond(peer, request, streaming).await }
+                                let req_deadline_tx = req_deadline_tx.clone();
+                                let first_request = Arc::clone(&first_request);
+                                async move {
+                                    if !first_request.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                        let _ = req_deadline_tx
+                                            .send(Some(tokio::time::Instant::now() + limits.request_timeout));
+                                    }
+                                    let response = handler.respond(peer, request, streaming).await;
+                                    let _ = req_deadline_tx.send(None);
+                                    response
+                                }
                             });
-                            http1::Builder::new().keep_alive(false).max_headers(HTTP_MAX_HEADERS).max_buf_size(HTTP_HEADER_BUFFER_BYTES)
-                                .timer(TokioTimer::new()).header_read_timeout(limits.request_timeout)
-                                .serve_connection(TokioIo::new(WriteIdle::new(stream, Some(limits.request_timeout))), service).await
+                            let idle_timeout = limits.request_timeout.min(std::time::Duration::from_mins(1));
+                            http1::Builder::new()
+                                .keep_alive(true)
+                                .max_headers(HTTP_MAX_HEADERS)
+                                .max_buf_size(HTTP_HEADER_BUFFER_BYTES)
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(idle_timeout)
+                                .serve_connection(TokioIo::new(WriteIdle::new(stream, Some(limits.request_timeout))), service)
+                                .await
                                 .map_err(|_| TransportError::Communication)
                         };
                         tokio::pin!(work);
-                        tokio::select! {
-                            result = &mut work => result,
-                            Ok(()) = stream_status.changed() => work.await,
-                            () = tokio::time::sleep(limits.request_timeout) => Err(TransportError::Deadline),
+                        loop {
+                            let current_deadline = *req_deadline_rx.borrow_and_update();
+                            let sleep_fut = async {
+                                match current_deadline {
+                                    Some(at) => tokio::time::sleep_until(at).await,
+                                    None => std::future::pending().await,
+                                }
+                            };
+                            tokio::select! {
+                                biased;
+                                result = &mut work => break result,
+                                Ok(()) = stream_status.changed() => break work.await,
+                                Ok(()) = req_deadline_rx.changed() => {},
+                                () = sleep_fut => break Err(TransportError::Deadline),
+                            }
                         }
                     });
                 }
