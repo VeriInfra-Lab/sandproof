@@ -10,6 +10,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod accounts;
+#[cfg(target_os = "linux")]
+pub mod branch_ns;
 pub mod artifact;
 pub mod build_info;
 pub mod file_protocol;

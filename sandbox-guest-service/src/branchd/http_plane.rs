@@ -1,0 +1,841 @@
+//! Branch-scoped E2B SDK compatible HTTP/1 & `ConnectRPC` data plane.
+//!
+//! Every request is gated on `branch.is_active()` and constant-time token
+//! verification (`subtle::ConstantTimeEq`), and all file/command operations
+//! stay strictly contained inside the branch's `root_path` / namespace.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::os::unix::process::ExitStatusExt as _;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes, to_bytes};
+use axum::http::{HeaderValue, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use sandproof_guest_core::Channel;
+use sandproof_guest_runtime::branch_ns::{
+    BranchExecSpec, BranchPathError, build_branch_command, signal_branch_process,
+};
+use sandproof_guest_runtime::file_mime::{SNIFF_BYTES, basename, detect as sniff_mime, extension};
+use sandproof_guest_runtime::file_protocol::{
+    Request as FsRequest, Response as FsResponse, decode_request as decode_fs_request,
+    encode_response as encode_fs_response,
+};
+use sandproof_guest_runtime::file_query::{self, Limits as QueryLimits};
+use sandproof_guest_runtime::multipart::{
+    Decoder as MultipartDecoder, Event as MultipartEvent, Limits as MultipartLimits,
+    boundary_detailed,
+};
+use sandproof_guest_runtime::protocol::{
+    End, Event, ProcessConfig, ProcessInfo, Request as ProcessRequest, Response as ProcessResponse,
+    StartRequest, decode_request as decode_process_request, encode_event,
+    encode_response as encode_process_response, encode_stream_end,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
+
+use super::registry::{ActiveCommand, BranchHandle};
+
+const MAX_INIT_BODY: usize = 64 * 1024;
+const MAX_RPC_BODY: usize = 1024 * 1024;
+const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
+const MAX_DOWNLOAD_READ: usize = 64 * 1024 * 1024;
+const MAX_CONNECT_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_LIST_ENTRIES: usize = 4096;
+const MULTIPART_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Dispatch a single HTTP request scoped to `branch`.
+pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    }
+
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+
+    if method == Method::GET && path == "/health" {
+        return health_response();
+    }
+    if method == Method::POST && path == "/init" {
+        return handle_init(&branch, request).await;
+    }
+
+    if !branch.verify_headers(request.headers()) {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
+    }
+
+    if let Err(err) = crate::basic_auth::explicit_user(request.headers(), 256, 4096) {
+        let status = match err {
+            crate::basic_auth::Error::Unauthenticated => StatusCode::UNAUTHORIZED,
+            crate::basic_auth::Error::ResourceExhausted => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+        };
+        return error_response(status, "invalid authorization header", false);
+    }
+
+    match (method, path.as_str()) {
+        (Method::GET | Method::HEAD, "/files") => handle_file_download(&branch, request).await,
+        (Method::POST, "/files") => handle_file_upload(&branch, request).await,
+        (Method::POST, p) if p.starts_with("/filesystem.Filesystem/") => {
+            handle_filesystem_rpc(&branch, p, request).await
+        }
+        (Method::POST, "/process.Process/Start") => handle_process_start(&branch, request).await,
+        (Method::POST, "/exec") => handle_json_exec(&branch, request).await,
+        (Method::POST, "/process.Process/List") => handle_process_list(&branch, request).await,
+        (Method::POST, "/process.Process/SendSignal") => {
+            handle_process_signal(&branch, request).await
+        }
+        _ => error_response(StatusCode::NOT_FOUND, "route not found", false),
+    }
+}
+
+fn health_response() -> Response {
+    let mut response = (
+        StatusCode::NO_CONTENT,
+        [("cache-control", "no-store")],
+    )
+        .into_response();
+    if let Ok(version) = HeaderValue::from_str(env!("CARGO_PKG_VERSION")) {
+        response
+            .headers_mut()
+            .insert("x-sandproof-guest-version", version);
+    }
+    response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BranchInitPayload {
+    access_token: Option<String>,
+    default_user: Option<String>,
+    default_workdir: Option<String>,
+    env_vars: Option<BTreeMap<String, String>>,
+}
+
+async fn handle_init(branch: &BranchHandle, request: Request<Body>) -> Response {
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_INIT_BODY).await else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid init body", false);
+    };
+    let Ok(payload) = serde_json::from_slice::<BranchInitPayload>(&bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid init JSON", false);
+    };
+    let Some(token) = payload.access_token.as_deref() else {
+        return error_response(StatusCode::UNAUTHORIZED, "missing access token", false);
+    };
+    if !branch.verify_raw_token(token) {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
+    }
+    if let Ok(mut rt) = branch.runtime.write() {
+        if let Some(user) = payload.default_user.filter(|u| !u.is_empty() && !u.contains('\0')) {
+            rt.default_user = user;
+        }
+        if let Some(workdir) = payload.default_workdir.filter(|w| !w.is_empty() && !w.contains('\0'))
+        {
+            rt.default_workdir = Some(workdir);
+        }
+        if let Some(envs) = payload.env_vars {
+            for (k, v) in envs {
+                if !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0') {
+                    rt.env_vars.insert(k, v);
+                }
+            }
+        }
+    }
+    (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response()
+}
+
+fn parse_files_query(request: &Request<Body>) -> Result<file_query::TextQuery, Box<Response>> {
+    let raw = request.uri().query().unwrap_or("").as_bytes();
+    let parsed = file_query::parse(
+        raw,
+        QueryLimits {
+            raw_bytes: 16 * 1024,
+            fields: 32,
+        },
+    )
+    .map_err(|_| Box::new(error_response(StatusCode::BAD_REQUEST, "invalid query parameters", false)))?;
+    parsed
+        .into_text()
+        .map_err(|_| Box::new(error_response(StatusCode::BAD_REQUEST, "non-UTF8 query parameter", false)))
+}
+
+async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> Response {
+    let is_head = *request.method() == Method::HEAD;
+    let query = match parse_files_query(&request) {
+        Ok(q) => q,
+        Err(resp) => return *resp,
+    };
+    let Some(guest_path) = query.path.filter(|p| !p.is_empty()) else {
+        return error_response(StatusCode::BAD_REQUEST, "missing path query parameter", false);
+    };
+    let default_workdir = branch
+        .runtime
+        .read()
+        .ok()
+        .and_then(|rt| rt.default_workdir.clone());
+    let root = branch.root.clone();
+    let mime_catalog = Arc::clone(&branch.mime);
+
+    let result = tokio::task::spawn_blocking(move || {
+        let (mut file, canonical_guest) =
+            root.open_file_read(&guest_path, default_workdir.as_deref())?;
+        let meta = file
+            .metadata()
+            .map_err(|e| BranchPathError::Io(e.kind()))?;
+        let file_len = meta.len();
+        if file_len > MAX_DOWNLOAD_READ as u64 {
+            return Err(BranchPathError::ResourceExhausted);
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+        if is_head {
+            let mut sniff_buf = [0u8; SNIFF_BYTES];
+            let n = file.read(&mut sniff_buf).unwrap_or(0);
+            buf.extend_from_slice(&sniff_buf[..n]);
+        } else {
+            file.read_to_end(&mut buf)
+                .map_err(|e| BranchPathError::Io(e.kind()))?;
+        }
+
+        let ext = extension(&canonical_guest);
+        let content_type = mime_catalog
+            .lookup(ext)
+            .ok()
+            .flatten()
+            .map_or_else(|| sniff_mime(&buf).to_owned(), ToOwned::to_owned);
+        if is_head {
+            buf.clear();
+        }
+        Ok((buf, file_len, content_type))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((body, file_len, content_type))) => {
+            let mut resp = Response::new(Body::from(body));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(ct) = HeaderValue::from_str(&content_type) {
+                resp.headers_mut().insert("content-type", ct);
+            }
+            if let Ok(cl) = HeaderValue::from_str(&file_len.to_string()) {
+                resp.headers_mut().insert("content-length", cl);
+            }
+            resp
+        }
+        Ok(Err(err)) => map_branch_path_error(err),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "file worker panicked", false),
+    }
+}
+
+#[derive(Serialize)]
+struct UploadedEntry {
+    name: String,
+    path: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Response {
+    let query = match parse_files_query(&request) {
+        Ok(q) => q,
+        Err(resp) => return *resp,
+    };
+    let query_path = query.path.filter(|p| !p.is_empty());
+    let content_type = request
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let Ok(body_bytes) = to_bytes(request.into_body(), MAX_UPLOAD_BODY).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "upload body too large", false);
+    };
+
+    let default_workdir = branch
+        .runtime
+        .read()
+        .ok()
+        .and_then(|rt| rt.default_workdir.clone());
+    let root = branch.root.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(ct) = content_type.as_deref()
+            && ct.to_ascii_lowercase().starts_with("multipart/")
+        {
+            let boundary = boundary_detailed(ct, 1024).map_err(|_| BranchPathError::InvalidPath)?;
+            return upload_multipart(&root, &boundary, &body_bytes, query_path.as_deref(), default_workdir.as_deref());
+        }
+        let Some(target) = query_path else {
+            return Err(BranchPathError::InvalidPath);
+        };
+        let (mut file, canonical) = root.create_file_write(&target, default_workdir.as_deref())?;
+        file.write_all(&body_bytes)
+            .map_err(|e| BranchPathError::Io(e.kind()))?;
+        file.flush().map_err(|e| BranchPathError::Io(e.kind()))?;
+        Ok(vec![UploadedEntry {
+            name: String::from_utf8_lossy(basename(canonical.as_bytes())).into_owned(),
+            path: canonical,
+            kind: "file",
+        }])
+    })
+    .await;
+
+    match result {
+        Ok(Ok(entries)) => json_response(StatusCode::OK, &entries),
+        Ok(Err(err)) => map_branch_path_error(err),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "upload worker panicked", false),
+    }
+}
+
+fn upload_multipart(
+    root: &sandproof_guest_runtime::branch_ns::ContainedRoot,
+    boundary: &str,
+    body: &[u8],
+    query_path: Option<&str>,
+    default_workdir: Option<&str>,
+) -> Result<Vec<UploadedEntry>, BranchPathError> {
+    let mut decoder = MultipartDecoder::new(
+        boundary,
+        MultipartLimits {
+            chunk_bytes: MULTIPART_CHUNK_BYTES,
+            boundary_bytes: 256,
+            header_bytes: 16 * 1024,
+            header_count: 64,
+            line_bytes: 8 * 1024,
+            parts: 256,
+            total_bytes: MAX_UPLOAD_BODY as u64,
+        },
+    )
+    .map_err(|_| BranchPathError::InvalidPath)?;
+
+    let mut entries = Vec::new();
+    let mut current_file: Option<(std::fs::File, String)> = None;
+    let mut offset = 0usize;
+
+    loop {
+        while let Some(event) = decoder.next_event().map_err(|_| BranchPathError::InvalidPath)? {
+            match event {
+                MultipartEvent::Part(part) => {
+                    let target = query_path
+                        .map(ToOwned::to_owned)
+                        .or(part.filename)
+                        .or(part.name)
+                        .filter(|s| !s.is_empty());
+                    if let Some(path) = target {
+                        current_file = Some(root.create_file_write(&path, default_workdir)?);
+                    } else {
+                        current_file = None;
+                    }
+                }
+                MultipartEvent::Data(chunk) => {
+                    if let Some((file, _)) = current_file.as_mut() {
+                        file.write_all(&chunk)
+                            .map_err(|e| BranchPathError::Io(e.kind()))?;
+                    }
+                }
+                MultipartEvent::PartEnd => {
+                    if let Some((mut file, canonical)) = current_file.take() {
+                        file.flush().map_err(|e| BranchPathError::Io(e.kind()))?;
+                        entries.push(UploadedEntry {
+                            name: String::from_utf8_lossy(basename(canonical.as_bytes()))
+                                .into_owned(),
+                            path: canonical,
+                            kind: "file",
+                        });
+                    }
+                }
+                MultipartEvent::End => return Ok(entries),
+            }
+        }
+        if offset < body.len() {
+            let end = (offset + MULTIPART_CHUNK_BYTES).min(body.len());
+            decoder
+                .feed(&body[offset..end])
+                .map_err(|_| BranchPathError::InvalidPath)?;
+            offset = end;
+        } else {
+            decoder.end_input();
+        }
+    }
+}
+
+async fn handle_filesystem_rpc(
+    branch: &BranchHandle,
+    path: &str,
+    request: Request<Body>,
+) -> Response {
+    let method = path.strip_prefix("/filesystem.Filesystem/").unwrap_or("");
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "RPC body too large", false);
+    };
+    let req = match decode_fs_request(method, &bytes, MAX_RPC_BODY) {
+        Ok(req) => req,
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, err.code(), false);
+        }
+    };
+    let root = branch.root.clone();
+    let default_workdir = branch
+        .runtime
+        .read()
+        .ok()
+        .and_then(|rt| rt.default_workdir.clone());
+
+    let res = tokio::task::spawn_blocking(move || match req {
+        FsRequest::Stat(p) => {
+            let entry = root.stat_entry(&p, default_workdir.as_deref())?;
+            encode_fs_response(FsResponse::Entry(&entry), MAX_RPC_BODY)
+                .map_err(|_| BranchPathError::ResourceExhausted)
+        }
+        FsRequest::MakeDir(p) => {
+            let entry = root.make_dir(&p, default_workdir.as_deref())?;
+            encode_fs_response(FsResponse::Entry(&entry), MAX_RPC_BODY)
+                .map_err(|_| BranchPathError::ResourceExhausted)
+        }
+        FsRequest::ListDir { path, depth } => {
+            let entries = root.list_dir(&path, default_workdir.as_deref(), depth, MAX_LIST_ENTRIES)?;
+            encode_fs_response(FsResponse::Entries(&entries), MAX_RPC_BODY)
+                .map_err(|_| BranchPathError::ResourceExhausted)
+        }
+        FsRequest::Remove(p) => {
+            root.remove_path(&p, default_workdir.as_deref())?;
+            encode_fs_response(FsResponse::Empty, MAX_RPC_BODY)
+                .map_err(|_| BranchPathError::ResourceExhausted)
+        }
+        FsRequest::Move { .. } => Err(BranchPathError::InvalidPath),
+    })
+    .await;
+
+    match res {
+        Ok(Ok(json_bytes)) => (
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            json_bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => map_branch_path_error(err),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "fs rpc panicked", false),
+    }
+}
+
+async fn handle_process_start(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+    let is_connect = request
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/connect+"));
+
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+    };
+
+    if !is_connect {
+        return execute_json_start(branch, &bytes).await;
+    }
+
+    let start_req = match decode_process_request("Start", &bytes, MAX_RPC_BODY) {
+        Ok(ProcessRequest::Start(req)) => req,
+        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "unexpected RPC payload", false),
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.code(), false),
+    };
+
+    let (mut cmd, active_meta) = match prepare_exec_command(branch, &start_req) {
+        Ok(pair) => pair,
+        Err(resp) => return *resp,
+    };
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("spawn failed: {err}"),
+                false,
+            );
+        }
+    };
+    let pid = child.id().unwrap_or(0);
+    if pid != 0
+        && let Ok(mut map) = branch.commands.lock()
+    {
+        map.insert(
+            pid,
+            ActiveCommand {
+                pid,
+                tag: start_req.tag.clone(),
+                cmd: active_meta.cmd,
+                args: active_meta.args,
+                cwd: active_meta.cwd,
+                envs: active_meta.envs,
+            },
+        );
+    }
+
+    let rx = spawn_connect_stream(Arc::clone(branch), child, pid);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (
+        StatusCode::OK,
+        [("content-type", "application/connect+json")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+fn spawn_connect_stream(
+    branch_cleanup: Arc<BranchHandle>,
+    mut child: tokio::process::Child,
+    pid: u32,
+) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+
+    tokio::spawn(async move {
+        if let Ok(frame) = encode_event(Event::Start(pid), MAX_CONNECT_FRAME_BYTES) {
+            let _ = tx.send(Ok(Bytes::from(frame))).await;
+        }
+
+        let (out_tx, mut out_rx) = mpsc::channel::<(Channel, Vec<u8>)>(32);
+        if let Some(pipe) = stdout {
+            forward_pipe(pipe, Channel::Stdout, out_tx.clone());
+        }
+        if let Some(pipe) = stderr {
+            forward_pipe(pipe, Channel::Stderr, out_tx.clone());
+        }
+        drop(out_tx);
+
+        while let Some((channel, chunk)) = out_rx.recv().await {
+            if let Ok(frame) = encode_event(Event::Output(channel, &chunk), MAX_CONNECT_FRAME_BYTES)
+                && tx.send(Ok(Bytes::from(frame))).await.is_err()
+            {
+                break;
+            }
+        }
+
+        let exit = child.wait().await;
+        if pid != 0
+            && let Ok(mut map) = branch_cleanup.commands.lock()
+        {
+            map.remove(&pid);
+        }
+
+        if let Ok(frame) = encode_exit_event(&exit) {
+            let _ = tx.send(Ok(Bytes::from(frame))).await;
+        }
+        if let Ok(trailer) = encode_stream_end(None, MAX_CONNECT_FRAME_BYTES) {
+            let _ = tx.send(Ok(Bytes::from(trailer))).await;
+        }
+    });
+    rx
+}
+
+fn forward_pipe<R: AsyncReadExt + Unpin + Send + 'static>(
+    mut pipe: R,
+    channel: Channel,
+    out_tx: mpsc::Sender<(Channel, Vec<u8>)>,
+) {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = pipe.read(&mut buf).await {
+            if n == 0 || out_tx.send((channel, buf[..n].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn encode_exit_event(
+    exit: &std::io::Result<std::process::ExitStatus>,
+) -> Result<Vec<u8>, sandproof_guest_runtime::protocol::ProtocolError> {
+    match exit {
+        Ok(status) => {
+            let code = status.code().unwrap_or(-1);
+            let exited = status.code().is_some();
+            let status_str = if let Some(sig) = status.signal() {
+                format!("signal {sig}")
+            } else {
+                format!("exit status {code}")
+            };
+            let error_str = (code != 0).then_some(status_str.as_str());
+            encode_event(
+                Event::End(End {
+                    exit_code: code,
+                    exited,
+                    status: &status_str,
+                    error: error_str,
+                }),
+                MAX_CONNECT_FRAME_BYTES,
+            )
+        }
+        Err(_) => encode_event(
+            Event::End(End {
+                exit_code: -1,
+                exited: false,
+                status: "wait failed",
+                error: Some("wait failed"),
+            }),
+            MAX_CONNECT_FRAME_BYTES,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonExecRequest {
+    cmd: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    envs: BTreeMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonExecResponse {
+    pid: u32,
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+async fn handle_json_exec(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+    };
+    let Ok(req) = serde_json::from_slice::<JsonExecRequest>(&bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid exec JSON", false);
+    };
+    let start_req = StartRequest {
+        process: Some(ProcessConfig {
+            cmd: req.cmd,
+            args: req.args,
+            envs: req.envs,
+            cwd: req.cwd,
+        }),
+        pty: None,
+        tag: None,
+        stdin: Some(false),
+    };
+    run_unary_exec(branch, &start_req).await
+}
+
+async fn execute_json_start(branch: &Arc<BranchHandle>, bytes: &[u8]) -> Response {
+    let Ok(start_req) = serde_json::from_slice::<StartRequest>(bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid Start JSON", false);
+    };
+    run_unary_exec(branch, &start_req).await
+}
+
+async fn run_unary_exec(branch: &Arc<BranchHandle>, start_req: &StartRequest) -> Response {
+    let (mut cmd, _) = match prepare_exec_command(branch, start_req) {
+        Ok(pair) => pair,
+        Err(resp) => return *resp,
+    };
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("spawn failed: {err}"),
+                false,
+            );
+        }
+    };
+    let pid = child.id().unwrap_or(0);
+    match child.wait_with_output().await {
+        Ok(output) => {
+            let code = output.status.code().unwrap_or(-1);
+            json_response(
+                StatusCode::OK,
+                &JsonExecResponse {
+                    pid,
+                    exit_code: code,
+                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                },
+            )
+        }
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("exec wait failed: {err}"),
+            false,
+        ),
+    }
+}
+
+struct PreparedMeta {
+    cmd: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    envs: BTreeMap<String, String>,
+}
+
+fn prepare_exec_command(
+    branch: &BranchHandle,
+    start_req: &StartRequest,
+) -> Result<(tokio::process::Command, PreparedMeta), Box<Response>> {
+    let proc_cfg = start_req
+        .process
+        .as_ref()
+        .ok_or_else(|| Box::new(error_response(StatusCode::BAD_REQUEST, "missing process config", false)))?;
+    if proc_cfg.cmd.is_empty() {
+        return Err(Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            "empty process cmd",
+            false,
+        )));
+    }
+
+    let (default_workdir, mut envs) = branch.runtime.read().map_or_else(
+        |_| (None, BTreeMap::new()),
+        |rt| (rt.default_workdir.clone(), rt.env_vars.clone()),
+    );
+    for (k, v) in &proc_cfg.envs {
+        envs.insert(k.clone(), v.clone());
+    }
+
+    let spec = BranchExecSpec {
+        cmd: proc_cfg.cmd.clone(),
+        args: proc_cfg.args.clone(),
+        envs: envs.clone(),
+        cwd: proc_cfg.cwd.clone(),
+        default_workdir,
+        root_path: branch.root.path().to_path_buf(),
+        keeper_pid: branch.keeper_pid,
+        cgroup_path: branch.cgroup_path.clone(),
+    };
+    let command = build_branch_command(&spec).map_err(|err| Box::new(map_branch_path_error(err)))?;
+    Ok((
+        command,
+        PreparedMeta {
+            cmd: proc_cfg.cmd.clone(),
+            args: proc_cfg.args.clone(),
+            cwd: proc_cfg.cwd.clone(),
+            envs,
+        },
+    ))
+}
+
+async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> Response {
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+    };
+    if let Err(err) = decode_process_request("List", &bytes, MAX_RPC_BODY) {
+        return error_response(StatusCode::BAD_REQUEST, err.code(), false);
+    }
+
+    let snapshot: Vec<ActiveCommand> = branch
+        .commands
+        .lock()
+        .map_or_else(|_| Vec::new(), |map| map.values().cloned().collect());
+    let configs: Vec<ProcessConfig> = snapshot
+        .iter()
+        .map(|item| ProcessConfig {
+            cmd: item.cmd.clone(),
+            args: item.args.clone(),
+            envs: item.envs.clone(),
+            cwd: item.cwd.clone(),
+        })
+        .collect();
+    let infos: Vec<ProcessInfo<'_>> = snapshot
+        .iter()
+        .zip(configs.iter())
+        .map(|(item, cfg)| ProcessInfo {
+            config: Some(cfg),
+            pid: item.pid,
+            tag: item.tag.as_deref(),
+        })
+        .collect();
+
+    match encode_process_response(ProcessResponse::List(&infos), MAX_RPC_BODY) {
+        Ok(encoded) => (
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            encoded,
+        )
+            .into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.code(), false),
+    }
+}
+
+async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) -> Response {
+    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+    };
+    let (selector, signal) = match decode_process_request("SendSignal", &bytes, MAX_RPC_BODY) {
+        Ok(ProcessRequest::SendSignal { process, signal }) => (process, signal),
+        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "unexpected request", false),
+        Err(err) => return error_response(StatusCode::BAD_REQUEST, err.code(), false),
+    };
+
+    let target_pid = {
+        let Ok(map) = branch.commands.lock() else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned", false);
+        };
+        match selector {
+            Some(sandproof_guest_runtime::protocol::Selector::Pid(pid)) => {
+                map.contains_key(&pid).then_some(pid)
+            }
+            Some(sandproof_guest_runtime::protocol::Selector::Tag(tag)) => map
+                .values()
+                .find(|entry| entry.tag.as_deref() == Some(tag.as_str()))
+                .map(|entry| entry.pid),
+            _ => None,
+        }
+    };
+    let Some(pid) = target_pid else {
+        return error_response(StatusCode::NOT_FOUND, "process not found in branch", false);
+    };
+    if let Err(err) = signal_branch_process(pid, signal) {
+        return map_branch_path_error(err);
+    }
+    match encode_process_response(ProcessResponse::Empty, MAX_RPC_BODY) {
+        Ok(encoded) => (
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            encoded,
+        )
+            .into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err.code(), false),
+    }
+}
+
+fn map_branch_path_error(err: BranchPathError) -> Response {
+    let (status, msg) = match err {
+        BranchPathError::Traversal => (StatusCode::FORBIDDEN, "path escapes branch root"),
+        BranchPathError::NotFound => (StatusCode::NOT_FOUND, "path not found"),
+        BranchPathError::AlreadyExists => (StatusCode::CONFLICT, "path already exists"),
+        BranchPathError::IsDirectory => (StatusCode::BAD_REQUEST, "path is a directory"),
+        BranchPathError::NotDirectory => (StatusCode::BAD_REQUEST, "not a directory"),
+        BranchPathError::PermissionDenied => (StatusCode::FORBIDDEN, "permission denied"),
+        BranchPathError::ResourceExhausted => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "resource limit exceeded")
+        }
+        BranchPathError::InvalidPath
+        | BranchPathError::InvalidRoot
+        | BranchPathError::SymlinkLoop => (StatusCode::BAD_REQUEST, "invalid path"),
+        BranchPathError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "filesystem I/O error"),
+    };
+    error_response(status, msg, false)
+}
+
+fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(body) => (status, [("content-type", "application/json")], body).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "JSON encode failed", false),
+    }
+}
+
+fn error_response(status: StatusCode, message: &str, close: bool) -> Response {
+    let body = serde_json::json!({
+        "code": status.as_u16(),
+        "message": message,
+    });
+    let mut resp = json_response(status, &body);
+    if close {
+        resp.headers_mut()
+            .insert("connection", HeaderValue::from_static("close"));
+    }
+    resp
+}

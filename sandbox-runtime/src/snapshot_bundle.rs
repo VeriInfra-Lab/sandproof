@@ -1,7 +1,7 @@
 //! Read-only reopening of an original published bundle, not restore authority.
 use super::{
-    FileStamp, SnapshotArtifact, SnapshotFileMeasurement, SnapshotStore, accepts, clone_whole_file,
-    file_facts, invalid, key_name, matches_entry, os_error,
+    DigestScheme, FileStamp, SnapshotArtifact, SnapshotFileMeasurement, SnapshotStore, accepts,
+    clone_whole_file, file_facts, invalid, key_name, matches_entry, merkle, os_error,
 };
 use crate::RuntimeError;
 use rustix::fs::{self, Mode, OFlags};
@@ -288,19 +288,38 @@ fn read_manifest(directory: &File, owner: u32) -> Result<(File, FileStamp, Vec<u
     Ok((manifest_file, manifest_stamp, manifest))
 }
 
+#[cfg(test)]
 fn measure(
     file: &mut File,
     artifact: SnapshotArtifact,
 ) -> Result<(SnapshotFileMeasurement, FileStamp), RuntimeError> {
+    measure_with_scheme(file, artifact, DigestScheme::LinearSha256)
+}
+
+fn measure_with_scheme(
+    file: &mut File,
+    artifact: SnapshotArtifact,
+    scheme: DigestScheme,
+) -> Result<(SnapshotFileMeasurement, FileStamp), RuntimeError> {
     let before = FileStamp::from_metadata(&file.metadata()?);
-    let sha256 = super::hash_file_streaming(
-        file,
-        &before,
-        "sealed source changed during read",
-        "sealed source changed during read",
-        None,
-        |_| Ok(()),
-    )?;
+    let sha256 = match scheme {
+        DigestScheme::LinearSha256 => super::hash_file_streaming(
+            file,
+            &before,
+            "sealed source changed during read",
+            "sealed source changed during read",
+            None,
+            |_| Ok(()),
+        )?,
+        DigestScheme::Merkle4M => merkle::hash_file_merkle_stamped(
+            file,
+            &before,
+            "sealed source changed during read",
+            "sealed source changed during read",
+            None,
+            None,
+        )?,
+    };
     Ok((
         SnapshotFileMeasurement {
             artifact,
@@ -351,13 +370,14 @@ fn measure_uncached_entries(
     Ok(())
 }
 
-fn measure_uncached_parallel(
+fn measure_uncached_parallel_with_scheme(
     items: &mut [(SnapshotArtifact, &mut File)],
+    scheme: DigestScheme,
 ) -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError> {
     if items.len() <= 1 {
         return items
             .iter_mut()
-            .map(|(artifact, file)| measure(file, *artifact))
+            .map(|(artifact, file)| measure_with_scheme(file, *artifact, scheme))
             .collect();
     }
     let results: Vec<Result<(SnapshotFileMeasurement, FileStamp), RuntimeError>> =
@@ -366,7 +386,7 @@ fn measure_uncached_parallel(
                 .iter_mut()
                 .map(|(artifact, file)| {
                     let artifact = *artifact;
-                    scope.spawn(move || measure(file, artifact))
+                    scope.spawn(move || measure_with_scheme(file, artifact, scheme))
                 })
                 .collect();
             handles
@@ -391,12 +411,21 @@ impl SnapshotStore {
         directory_key: [u8; 32],
         limits: BundleReadLimits,
     ) -> Result<SnapshotBundle, RuntimeError> {
-        self.open_bundle_with_batch(
-            directory_key,
-            limits,
-            Measurements::Cache,
-            measure_uncached_parallel,
-        )
+        self.open_bundle_with_scheme(directory_key, limits, self.digest_scheme)
+    }
+
+    /// Reopen one existing original key using an explicit `DigestScheme` for uncached verification.
+    /// # Errors
+    /// Rejects links, extra/missing files, mode changes and changed identities.
+    pub fn open_bundle_with_scheme(
+        &self,
+        directory_key: [u8; 32],
+        limits: BundleReadLimits,
+        scheme: DigestScheme,
+    ) -> Result<SnapshotBundle, RuntimeError> {
+        self.open_bundle_with_batch(directory_key, limits, Measurements::Cache, |items| {
+            measure_uncached_parallel_with_scheme(items, scheme)
+        })
     }
 
     pub(crate) fn open_bundle_after_capture(
@@ -405,22 +434,20 @@ impl SnapshotStore {
         limits: BundleReadLimits,
         handoff: Option<&LiveCaptureHandoff>,
     ) -> Result<SnapshotBundle, RuntimeError> {
+        let scheme = self.digest_scheme;
         if let Some(handoff) = handoff
             && let Ok(bundle) = self.open_bundle_with_batch(
                 directory_key,
                 limits,
                 Measurements::Live(handoff),
-                measure_uncached_parallel,
+                |items| measure_uncached_parallel_with_scheme(items, scheme),
             )
         {
             return Ok(bundle);
         }
-        self.open_bundle_with_batch(
-            directory_key,
-            limits,
-            Measurements::Fresh,
-            measure_uncached_parallel,
-        )
+        self.open_bundle_with_batch(directory_key, limits, Measurements::Fresh, |items| {
+            measure_uncached_parallel_with_scheme(items, scheme)
+        })
     }
 
     #[cfg(test)]

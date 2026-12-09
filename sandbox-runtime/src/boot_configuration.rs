@@ -3,6 +3,7 @@
 //! `VmmConfig::from` omits custom CPU/logger/metrics state even when configured;
 //! their null fields cannot prove absence. The original protected launch path
 //! and exclusive API writer condition remain necessary.
+pub(crate) use super::super::snapshot_restore::balloon::BalloonConfig;
 use super::{BootPlan, Vsock};
 use crate::RuntimeError;
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct FullConfiguration {
-    balloon: (),
+    balloon: VisibleBalloon,
     drives: Vec<BlockDevice>,
     boot_source: BootSource,
     cpu_config: (),
@@ -23,6 +24,13 @@ struct FullConfiguration {
     entropy: (),
     pmem: Vec<()>,
     memory_hotplug: (),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum VisibleBalloon {
+    Absent(()),
+    Enabled(BalloonConfig),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -95,6 +103,15 @@ impl BootPlan {
         bytes: &[u8],
         track_dirty_pages: bool,
     ) -> Result<(), RuntimeError> {
+        self.check_full_configuration_with_balloon(bytes, track_dirty_pages, None)
+    }
+
+    pub(crate) fn check_full_configuration_with_balloon(
+        &self,
+        bytes: &[u8],
+        track_dirty_pages: bool,
+        expected_balloon: Option<&BalloonConfig>,
+    ) -> Result<(), RuntimeError> {
         if bytes.is_empty() || bytes.len() > 1_048_576 {
             return Err(RuntimeError::Protocol(
                 "source configuration response budget",
@@ -102,7 +119,9 @@ impl BootPlan {
         }
         let actual: FullConfiguration = serde_json::from_slice(bytes)?;
         let expected = FullConfiguration {
-            balloon: (),
+            balloon: expected_balloon
+                .cloned()
+                .map_or(VisibleBalloon::Absent(()), VisibleBalloon::Enabled),
             drives: vec![BlockDevice {
                 drive_id: self.root_drive.drive_id.clone(),
                 partuuid: (),
@@ -168,3 +187,136 @@ impl BootPlan {
 #[cfg(test)]
 #[path = "boot_configuration_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod balloon_tests {
+    use super::*;
+    use crate::RuntimeConfig;
+    use serde_json::{Value, json};
+
+    fn test_config() -> RuntimeConfig {
+        RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
+            workcheckpoint_kernel: None,
+            guest_instance_id: "guest-instance".into(),
+            console_policy: None,
+            host_slot: None,
+            jailer: "/fixed/jailer".into(),
+            firecracker: "/fixed/firecracker".into(),
+            chroot_base: "/fixed/v".into(),
+            kernel: "/original/kernel".into(),
+            rootfs: "/original/rootfs".into(),
+            vm_uid: 64001,
+            vm_gid: 64001,
+            vcpu_count: 2,
+            memory_mib: 2048,
+            host_resources: None,
+            private_netns: None,
+            access_token_hash: None,
+        }
+    }
+
+    fn base_wire(balloon: &Value) -> Value {
+        json!({
+            "balloon": balloon.clone(),
+            "boot-source": {
+                "kernel_image_path": "/vmlinux",
+                "initrd_path": null,
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"
+            },
+            "cpu-config": null,
+            "drives": [{
+                "drive_id": "rootfs",
+                "partuuid": null,
+                "is_root_device": true,
+                "cache_type": "Unsafe",
+                "is_read_only": false,
+                "path_on_host": "/rootfs.ext4",
+                "rate_limiter": null,
+                "io_engine": "Sync",
+                "socket": null
+            }],
+            "entropy": null,
+            "logger": null,
+            "machine-config": {
+                "vcpu_count": 2,
+                "mem_size_mib": 2048,
+                "smt": false,
+                "cpu_template": null,
+                "track_dirty_pages": false,
+                "huge_pages": "None"
+            },
+            "memory-hotplug": null,
+            "metrics": null,
+            "mmds-config": null,
+            "network-interfaces": [],
+            "pmem": [],
+            "vsock": null
+        })
+    }
+
+    #[test]
+    fn visible_balloon_accepts_null_and_enabled_object_and_rejects_mismatch() {
+        let plan = BootPlan::for_runtime(&test_config());
+        let null_bytes = serde_json::to_vec(&base_wire(&Value::Null)).unwrap();
+        assert!(plan.check_full_configuration(&null_bytes, false).is_ok());
+
+        let balloon = BalloonConfig {
+            amount_mib: 1536,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 1,
+        };
+        assert!(
+            plan.check_full_configuration_with_balloon(&null_bytes, false, Some(&balloon))
+                .is_err()
+        );
+
+        let enabled_bytes = serde_json::to_vec(&base_wire(&json!({
+            "amount_mib": 1536,
+            "deflate_on_oom": true,
+            "stats_polling_interval_s": 1
+        })))
+        .unwrap();
+        assert!(
+            plan.check_full_configuration(&enabled_bytes, false)
+                .is_err()
+        );
+        assert!(
+            plan.check_full_configuration_with_balloon(&enabled_bytes, false, Some(&balloon))
+                .is_ok()
+        );
+
+        // Omitted stats_polling_interval_s defaults to 0.
+        let default_interval_bytes = serde_json::to_vec(&base_wire(&json!({
+            "amount_mib": 1536,
+            "deflate_on_oom": true
+        })))
+        .unwrap();
+        let balloon_default = BalloonConfig {
+            amount_mib: 1536,
+            deflate_on_oom: true,
+            stats_polling_interval_s: 0,
+        };
+        assert!(
+            plan.check_full_configuration_with_balloon(
+                &default_interval_bytes,
+                false,
+                Some(&balloon_default)
+            )
+            .is_ok()
+        );
+
+        // Unknown fields and mismatched values must fail closed.
+        let extra_field = serde_json::to_vec(&base_wire(&json!({
+            "amount_mib": 1536,
+            "deflate_on_oom": true,
+            "stats_polling_interval_s": 1,
+            "extra": 1
+        })))
+        .unwrap();
+        assert!(
+            plan.check_full_configuration_with_balloon(&extra_field, false, Some(&balloon))
+                .is_err()
+        );
+    }
+}

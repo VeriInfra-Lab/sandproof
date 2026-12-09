@@ -42,6 +42,9 @@ mod completion;
 pub(crate) use completion::MAX_COMPLETION_BYTES;
 #[path = "snapshot_material_retirement.rs"]
 pub(crate) mod material_retirement;
+#[path = "snapshot_store/merkle.rs"]
+pub mod merkle;
+pub use merkle::DigestScheme;
 #[path = "snapshot_retirement.rs"]
 mod retirement;
 pub(crate) use bundle::BundleMeasurements;
@@ -136,6 +139,7 @@ pub struct SnapshotStore {
     path: PathBuf,
     directory: File,
     owner: u32,
+    digest_scheme: DigestScheme,
     pub(crate) verified_bundle: Arc<Mutex<Option<bundle::BundleMeasurements>>>,
 }
 
@@ -146,6 +150,7 @@ pub struct SnapshotStage {
     directory_key: [u8; 32],
     stage_name: String,
     owner: u32,
+    digest_scheme: DigestScheme,
     copied: Vec<CopiedFile>,
     verified_bundle: Arc<Mutex<Option<bundle::BundleMeasurements>>>,
 }
@@ -248,25 +253,37 @@ fn measure_clone_observing(
     file: &mut File,
     cloned: &FileStamp,
     artifact: SnapshotArtifact,
+    scheme: DigestScheme,
     abort: Option<&AtomicBool>,
     observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
 ) -> Result<[u8; 32], RuntimeError> {
-    hash_file_streaming(
-        file,
-        cloned,
-        "snapshot clone changed before measurement",
-        "snapshot clone changed during measurement",
-        abort,
-        |measured_bytes| {
-            observe(
-                artifact,
-                SnapshotArtifactEvent::Measuring {
-                    measured_bytes,
-                    total_bytes: cloned.length,
-                },
-            )
-        },
-    )
+    let mut on_chunk = |measured_bytes| {
+        observe(
+            artifact,
+            SnapshotArtifactEvent::Measuring {
+                measured_bytes,
+                total_bytes: cloned.length,
+            },
+        )
+    };
+    match scheme {
+        DigestScheme::LinearSha256 => hash_file_streaming(
+            file,
+            cloned,
+            "snapshot clone changed before measurement",
+            "snapshot clone changed during measurement",
+            abort,
+            on_chunk,
+        ),
+        DigestScheme::Merkle4M => merkle::hash_file_merkle_stamped(
+            file,
+            cloned,
+            "snapshot clone changed before measurement",
+            "snapshot clone changed during measurement",
+            abort,
+            Some(&mut on_chunk),
+        ),
+    }
 }
 
 fn file_facts(metadata: &Metadata) -> SnapshotFileFacts {
@@ -358,8 +375,20 @@ impl SnapshotStore {
             path,
             directory,
             owner,
+            digest_scheme: DigestScheme::LinearSha256,
             verified_bundle,
         }
+    }
+    /// Configure the digest scheme used when measuring new clones and verifying uncached bundles.
+    #[must_use]
+    pub const fn with_digest_scheme(mut self, scheme: DigestScheme) -> Self {
+        self.digest_scheme = scheme;
+        self
+    }
+    /// Current digest scheme configured on this store handle.
+    #[must_use]
+    pub const fn digest_scheme(&self) -> DigestScheme {
+        self.digest_scheme
     }
     /// Open a root-owned protected store through checked ancestor descriptors.
     /// # Errors
@@ -376,6 +405,7 @@ impl SnapshotStore {
             path: path.to_owned(),
             directory: open_store(path, owner)?,
             owner,
+            digest_scheme: DigestScheme::LinearSha256,
             verified_bundle: Arc::default(),
         })
     }
@@ -431,6 +461,7 @@ impl SnapshotStore {
             directory_key,
             stage_name,
             owner: self.owner,
+            digest_scheme: self.digest_scheme,
             copied: Vec::new(),
             verified_bundle: Arc::clone(&self.verified_bundle),
         })
@@ -449,6 +480,7 @@ struct PreparedClone<'a> {
 
 fn measure_clones_concurrently(
     prepared: &mut [PreparedClone<'_>],
+    scheme: DigestScheme,
     observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
 ) -> Result<Vec<[u8; 32]>, RuntimeError> {
     if prepared.len() <= 1 {
@@ -459,6 +491,7 @@ fn measure_clones_concurrently(
                     &mut item.destination,
                     &item.cloned,
                     item.artifact,
+                    scheme,
                     None,
                     &mut |artifact, event| {
                         if let Some(cb) = observe.as_deref_mut() {
@@ -472,13 +505,14 @@ fn measure_clones_concurrently(
     }
     let abort = AtomicBool::new(false);
     match observe.as_deref_mut() {
-        None => measure_clones_unobserved(prepared, &abort),
-        Some(cb) => measure_clones_observed(prepared, &abort, cb),
+        None => measure_clones_unobserved(prepared, scheme, &abort),
+        Some(cb) => measure_clones_observed(prepared, scheme, &abort, cb),
     }
 }
 
 fn measure_clones_unobserved(
     prepared: &mut [PreparedClone<'_>],
+    scheme: DigestScheme,
     abort: &AtomicBool,
 ) -> Result<Vec<[u8; 32]>, RuntimeError> {
     let results: Vec<Result<[u8; 32], RuntimeError>> = std::thread::scope(|scope| {
@@ -490,6 +524,7 @@ fn measure_clones_unobserved(
                         &mut item.destination,
                         &item.cloned,
                         item.artifact,
+                        scheme,
                         Some(abort),
                         &mut |_, _| Ok(()),
                     );
@@ -514,6 +549,7 @@ fn measure_clones_unobserved(
 
 fn measure_clones_observed(
     prepared: &mut [PreparedClone<'_>],
+    scheme: DigestScheme,
     abort: &AtomicBool,
     cb: &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
 ) -> Result<Vec<[u8; 32]>, RuntimeError> {
@@ -533,6 +569,7 @@ fn measure_clones_observed(
                         &mut item.destination,
                         &item.cloned,
                         item.artifact,
+                        scheme,
                         Some(abort),
                         &mut |artifact, event| {
                             let (reply_tx, reply_rx) = mpsc::sync_channel(0);
@@ -572,6 +609,17 @@ fn measure_clones_observed(
 }
 
 impl SnapshotStage {
+    /// Override the digest scheme used by subsequent `copy_artifact*` calls on this stage.
+    #[must_use]
+    pub const fn with_digest_scheme(mut self, scheme: DigestScheme) -> Self {
+        self.digest_scheme = scheme;
+        self
+    }
+    /// Current digest scheme configured on this stage.
+    #[must_use]
+    pub const fn digest_scheme(&self) -> DigestScheme {
+        self.digest_scheme
+    }
     #[must_use]
     pub fn directory_key(&self) -> &[u8; 32] {
         &self.directory_key
@@ -651,7 +699,7 @@ impl SnapshotStage {
             )?);
         }
 
-        let digests = measure_clones_concurrently(&mut prepared, &mut observe)?;
+        let digests = measure_clones_concurrently(&mut prepared, self.digest_scheme, &mut observe)?;
 
         let mut measurements = Vec::with_capacity(prepared.len());
         for (item, digest) in prepared.into_iter().zip(digests) {

@@ -13,7 +13,7 @@ import subprocess
 
 from .checkpoint import CaptureFailure, Plan, Target, VERSION, _generation, _public_id, _runtime
 from .checkpoint_linux import Process, Source, _pids, _wait, _workspace_matches, source_matches
-from . import whole_root
+from . import btrfs_delta, whole_root
 from .control import identifier, private_directory, sync_directory
 from .linux import _decode, _owns_tcp_listener, _write_control
 
@@ -97,9 +97,18 @@ class WorkspaceRegistry:
         if (type(profile) is not dict
                 or not required <= profile.keys() <= required | {"max_capture_history", "capture_scratch",
                                                                  "restore_resources", "root_volume_bytes",
-                                                                 "staging_runtime_reserve_bytes"}
+                                                                 "staging_runtime_reserve_bytes",
+                                                                 "capture_mode", "btrfs_root"}
                 or type(profile["slots"]) is not list or not 1 <= len(profile["slots"]) <= 64):
             raise ValueError("invalid protected workspace profile")
+        capture_mode = profile.get("capture_mode", "stable")
+        if capture_mode not in ("stable", "delta", "btrfs_delta"):
+            raise ValueError("invalid protected workspace capture_mode")
+        if "btrfs_root" in profile and (
+            type(profile["btrfs_root"]) is not str
+            or not Path(profile["btrfs_root"]).is_absolute()
+        ):
+            raise ValueError("invalid protected workspace btrfs_root")
         _public_id(profile["scope"])
         if (type(profile["max_plans"]) is not int or not 1 <= profile["max_plans"] <= 4096
                 or type(profile["volume_bytes"]) is not int or type(profile["max_bytes"]) is not int
@@ -118,6 +127,7 @@ class WorkspaceRegistry:
                 or not restore["disk_bytes"] <= profile["max_bytes"]):
             raise ValueError("invalid protected original Restore budget")
         self.profile = profile
+        self.capture_mode = capture_mode
         self.whole_root = profile["scope"] == whole_root.SCOPE
         self.tools_available = None
         if self.whole_root:
@@ -223,7 +233,12 @@ class WorkspaceRegistry:
 
     def _source(self, init, worker, work, merged):
         if self.whole_root:
-            return Source(init, worker, work, merged, (whole_root.LOWER,), whole_root.ROOT / "upper", "/")
+            return Source(init, worker, work, merged, (whole_root.LOWER,), whole_root.upper_dir(), "/")
+        if self.capture_mode == "btrfs_delta" and "btrfs_root" in self.profile:
+            branch_subvol = Path(self.profile["btrfs_root"]) / f"branch-{merged.name}"
+            branch_upper = branch_subvol / "upper"
+            if (branch_subvol / btrfs_delta.BRANCH_MARKER).exists() and branch_upper.is_dir():
+                return Source(init, worker, work, merged, (), branch_upper)
         return Source(init, worker, work, merged, (), merged)
 
     @staticmethod
@@ -464,6 +479,11 @@ class WorkspaceRegistry:
         if type(size) is not int or size <= 0:
             raise ValueError("invalid workspace volume geometry")
         if self.whole_root:
+            if getattr(self, "capture_mode", "stable") == "btrfs_delta":
+                return [size] + [
+                    max(4096, os.path.getsize(root) if Path(root).is_file() else size)
+                    for root in roots[1:]
+                ]
             if len(roots) != 2:
                 raise ValueError("whole-root standard capture requires exactly two volumes")
             return [size, self.profile["root_volume_bytes"]]

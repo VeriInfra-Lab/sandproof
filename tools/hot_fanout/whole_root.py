@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 
+from . import btrfs_delta
 from .control import private_directory, sync_directory
 from .linux import (CLONE_NEWNS, CLONE_NEWPID, MS_NODEV, MS_NOSUID,
                     MS_PRIVATE, MS_REC, WHOLE_ROOT_SCOPE, _checked, _enter_root, _mount, _mount_root_overlay,
@@ -29,6 +30,7 @@ BASE_IMAGE = Path("/opt/sandproof-hot-fanout/whole-root.ext4")
 LOWER = ROOT / "base"
 MERGED = ROOT / "root"
 KEEPER = ROOT / "keeper.json"
+UPPER_SUBVOL = ROOT / "branch-source"
 WORKERS = Path("/sys/fs/cgroup/sandproof-whole-root-work")
 SDK = Path("/sys/fs/cgroup/sandproof-whole-root-sdk")
 ENVD = "/usr/local/bin/envd"
@@ -203,9 +205,28 @@ def _init(libc, ready):
         signal.pause()
 
 
-def start(template_digest, *, acceptance_probe=False):
+def upper_dir():
+    """Return the active whole-root upper directory (Btrfs subvolume upper or legacy upper)."""
+    branch_upper = UPPER_SUBVOL / "upper"
+    if (UPPER_SUBVOL / btrfs_delta.BRANCH_MARKER).exists() and branch_upper.is_dir():
+        return branch_upper
+    return ROOT / "upper"
+
+
+def _mount_btrfs_root_overlay(libc, merged, lowers, branch, *, flags=0):
+    options = (f"lowerdir={':'.join(map(str, lowers))},upperdir={branch.upper},"
+               f"workdir={branch.work},index=off,metacopy=off,redirect_dir=off")
+    if len(os.fsencode(options)) >= os.sysconf("SC_PAGE_SIZE"):
+        raise ValueError("whole-root overlay paths exceed kernel option limit")
+    _mount(libc, "overlay", merged, "overlay", flags=flags, options=options)
+    return merged
+
+
+def start(template_digest, *, acceptance_probe=False, capture_mode="stable"):
     from .checkpoint_linux import Process
 
+    if capture_mode not in ("stable", "btrfs_delta"):
+        raise ValueError("invalid whole-root capture mode")
     ROOT.mkdir(mode=0o700)
     private_directory(ROOT)
     with BASE_IMAGE.open("rb") as source:
@@ -216,15 +237,24 @@ def start(template_digest, *, acceptance_probe=False):
                     str(BASE_IMAGE), str(LOWER)], check=True, timeout=15)
     validate_lower()
     libc = ctypes.CDLL(None, use_errno=True)
-    for name in ("upper", "work", "root"):
-        (ROOT / name).mkdir(mode=0o700)
-    upper = ROOT / "upper"
+    if capture_mode == "btrfs_delta":
+        branch = btrfs_delta.init_branch_upper(ROOT, "source")
+        MERGED.mkdir(mode=0o700)
+        upper = branch.upper
+    else:
+        for name in ("upper", "work", "root"):
+            (ROOT / name).mkdir(mode=0o700)
+        upper = ROOT / "upper"
+        branch = None
     lower_info = LOWER.stat()
     os.chown(upper, lower_info.st_uid, lower_info.st_gid)
     upper.chmod(lower_info.st_mode & 0o7777)
     for attribute in os.listxattr(LOWER):
         os.setxattr(upper, attribute, os.getxattr(LOWER, attribute))
-    _mount_root_overlay(libc, ROOT, (LOWER,), flags=MS_NODEV | MS_NOSUID)
+    if branch is not None:
+        _mount_btrfs_root_overlay(libc, MERGED, (LOWER,), branch, flags=MS_NODEV | MS_NOSUID)
+    else:
+        _mount_root_overlay(libc, ROOT, (LOWER,), flags=MS_NODEV | MS_NOSUID)
     if acceptance_probe:
         _install_probe_files()
     for scope in (WORKERS, SDK):
@@ -403,3 +433,15 @@ def write_root_volume(source, output, length):
                 "seal-root", str(output), directory, str(source)]
         seal_tool("root-copy", argv)
     seal_tool("root-e2fsck", ["/usr/sbin/e2fsck", "-fn", str(output)])
+
+
+def write_btrfs_delta_volume(snap_ro, output, *, parent_snap_ro=None, mode="tar_zstd"):
+    """Pack an immutable Btrfs upper/ snapshot into a compact delta archive."""
+    from .checkpoint import CaptureFailure
+
+    try:
+        return btrfs_delta.pack_delta_archive(
+            snap_ro, output, parent_snap_ro=parent_snap_ro, mode=mode
+        )
+    except (OSError, ValueError) as error:
+        raise CaptureFailure("pack-btrfs-delta", error, tool="btrfs-delta") from error

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import asdict, dataclass
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ import time
 from .checkpoint import CaptureFailure, PrepareFailure, PreparationToolFailed
 from .checkpoint_restore_detail import RestoreDetail, wrap as wrap_restore_detail
 from .control import private_directory, sync_directory
-from . import whole_root
+from . import btrfs_delta, whole_root
 from .linux import MS_NODEV, MS_NOEXEC, MS_NOSUID, OVERLAY_PATH, _checked, _mount
 
 CRIU = "/usr/lib/sandproof-checkpoint/criu"
@@ -401,6 +402,30 @@ def _read_receipt(slot):
         return None
 
 
+def _btrfs_delta_records(images_dir, delta_archive, delta_mode, *, snap_ro, parent_snap_ro=None):
+    images_digest = hashlib.sha256()
+    images_bytes = 0
+    for item in sorted(p for p in Path(images_dir).rglob("*") if p.is_file()):
+        rel = item.relative_to(images_dir).as_posix().encode("utf-8")
+        images_digest.update(rel + b"\0")
+        with item.open("rb") as stream:
+            file_digest = hashlib.file_digest(stream, "sha256").digest()
+        size = item.stat().st_size
+        images_bytes += size
+        images_digest.update(f"{size}:".encode("ascii") + file_digest)
+    with Path(delta_archive).open("rb") as stream:
+        delta_digest = hashlib.file_digest(stream, "sha256").digest()
+    delta_bytes = Path(delta_archive).stat().st_size
+    return [
+        {"name": "process", "kind": "process_image_dir", "bytes": images_bytes,
+         "sha256": list(images_digest.digest())},
+        {"name": "layer-00", "kind": f"btrfs_delta_{delta_mode}", "bytes": delta_bytes,
+         "sha256": list(delta_digest), "archive": Path(delta_archive).name,
+         "snap_ro": str(snap_ro),
+         "parent_snap_ro": None if parent_snap_ro is None else str(parent_snap_ro)},
+    ]
+
+
 def _sync_filesystem(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -424,7 +449,8 @@ class LinuxCheckpoint:
     def __init__(self, paths, *, capability, capture_boundary, materials, material_mounts,
                  candidate_scope, candidate_lookup, candidate_retire, prove_continuity=None,
                  capture_mode="stable", candidate_absent=None, capture_source=None,
-                 capture_scratch=None, capture_capability_failure=None, cleanup_continuity=None):
+                 capture_scratch=None, capture_capability_failure=None, cleanup_continuity=None,
+                 btrfs_archive_mode="tar_zstd"):
         self.paths = Path(paths)
         private_directory(self.paths)
         self.capability = capability
@@ -439,9 +465,13 @@ class LinuxCheckpoint:
         self.capture_scratch = capture_scratch
         self.capture_capability_failure = capture_capability_failure
         self.cleanup_continuity = cleanup_continuity
-        if capture_mode not in ("stable", "delta"):
+        if capture_mode not in ("stable", "delta", "btrfs_delta"):
             raise ValueError("invalid protected capture mode")
+        if btrfs_archive_mode not in btrfs_delta.MODES:
+            raise ValueError("invalid btrfs delta archive mode")
         self.capture_mode = capture_mode
+        self.btrfs_archive_mode = btrfs_archive_mode
+        self._btrfs_last_snaps = {}
         self.prove_continuity = prove_continuity
 
     def available(self):
@@ -459,15 +489,16 @@ class LinuxCheckpoint:
             return CaptureFailure("capture-capability", RuntimeError("protected checkpoint capability unavailable"))
         if self.capture_scratch is not None and (self.paths / ".scratch").exists():
             return CaptureFailure("capture-scratch-occupied", RuntimeError("capture scratch requires reconciliation"))
-        if self.capture_mode != "stable" or self.capture_source is None:
+        if self.capture_mode not in ("stable", "btrfs_delta") or self.capture_source is None:
             return None
         stage = "capture-source-preflight"
         try:
             source = self.capture_source(plan)
             if plan.scope == whole_root.SCOPE and (source.workspace != "/" or not source_matches(source)):
                 return CaptureFailure(stage, ValueError("original whole-root source not current"))
-            stage = "capture-material-capacity"
-            self.materials.require_capacity(plan, (self.paths / plan.operation_id / "images", source.merged))
+            if self.capture_mode == "stable":
+                stage = "capture-material-capacity"
+                self.materials.require_capacity(plan, (self.paths / plan.operation_id / "images", source.merged))
         except (OSError, ValueError) as error:
             return CaptureFailure(stage, error)
         return None
@@ -542,7 +573,7 @@ class LinuxCheckpoint:
         with self.capture_boundary(plan) as source:
             progress["stage"] = "source-identity"
             whole = source.workspace == "/"
-            if whole != (plan.scope == whole_root.SCOPE) or (whole and self.capture_mode != "stable"):
+            if whole != (plan.scope == whole_root.SCOPE) or (whole and self.capture_mode not in ("stable", "btrfs_delta")):
                 raise ValueError("checkpoint scope does not match the selected root view")
             worker = source.worker
             if not source_matches(source):
@@ -615,6 +646,15 @@ class LinuxCheckpoint:
                         _delta_checkpoint(source.merged, source.lowers, slot / "upper", slot / "work")
                         _sync_filesystem(source.upper)
                         roots = (images, source.upper, *source.lowers)
+                    elif self.capture_mode == "btrfs_delta":
+                        progress["stage"] = "btrfs-snapshot"
+                        if whole:
+                            whole_root.validate_view(source.init, source.merged)
+                        else:
+                            _require_workspace_tree(source)
+                        snap_ro = btrfs_delta.snapshot_slot_path(slot, source.upper, plan.operation_id)
+                        btrfs_delta.snapshot_upper_ro(source.upper, snap_ro)
+                        observations["after_snapshot"] = _worker_observation(source, poll)
                     else:
                         progress["stage"] = "seal-stable-root" if whole else "seal-stable-workspace"
                         if whole:
@@ -638,6 +678,28 @@ class LinuxCheckpoint:
                 if self.capture_mode == "delta":
                     progress["stage"] = "seal-delta-material"
                     records = self.materials.capture(plan, roots)
+                    observations["after_seal"] = _worker_observation(source, poll)
+                elif self.capture_mode == "btrfs_delta":
+                    progress["stage"] = "pack-btrfs-delta"
+                    if images.parent != slot:
+                        shutil.copytree(images, slot / "images")
+                        images = slot / "images"
+                    ext = btrfs_delta.archive_extension(self.btrfs_archive_mode)
+                    delta_archive = slot / f"delta{ext}"
+                    snap_key = (plan.target.kind, plan.target.target_id)
+                    parent_snap = (
+                        self._btrfs_last_snaps.get(snap_key)
+                        if self.btrfs_archive_mode == "btrfs_send_zstd"
+                        else None
+                    )
+                    btrfs_delta.pack_delta_archive(
+                        snap_ro, delta_archive, parent_snap_ro=parent_snap, mode=self.btrfs_archive_mode
+                    )
+                    records = _btrfs_delta_records(
+                        images, delta_archive, self.btrfs_archive_mode,
+                        snap_ro=snap_ro, parent_snap_ro=parent_snap,
+                    )
+                    self._btrfs_last_snaps[snap_key] = snap_ro
                     observations["after_seal"] = _worker_observation(source, poll)
 
                 def ran_or_exited():
@@ -677,9 +739,15 @@ class LinuxCheckpoint:
         if (observed["current"] is not True or observed["exclusive_cgroup"] is not True
                 or observed["pidfd_exit_ready"] or observed["state"] not in ("R", "S")):
             raise OSError("checkpoint source continuation is no longer confirmed")
-        return {"workspace": source.workspace, "process": asdict(worker),
-                "checkpoint_id": plan.checkpoint_id, "files": records,
-                "source_observation": observed}
+        receipt = {"workspace": source.workspace, "process": asdict(worker),
+                   "checkpoint_id": plan.checkpoint_id, "files": records,
+                   "source_observation": observed}
+        if self.capture_mode == "btrfs_delta":
+            receipt["capture_mode"] = "btrfs_delta"
+            receipt["delta_mode"] = self.btrfs_archive_mode
+            receipt["delta_archive"] = delta_archive.name
+            receipt["snap_ro"] = str(snap_ro)
+        return receipt
 
     def export_materials(self, plan, ordinal=None):
         if self.observe(plan) is None:
@@ -687,7 +755,7 @@ class LinuxCheckpoint:
         return self.materials.export(plan, ordinal=ordinal)
 
     def retire_capture(self, plan):
-        if plan.kind != "capture" or self.capture_mode != "stable":
+        if plan.kind != "capture" or self.capture_mode not in ("stable", "btrfs_delta"):
             return False
         slot = self.paths / plan.operation_id
         # Neither a delta upper nor a foreign mount belongs to stable capture
@@ -703,14 +771,21 @@ class LinuxCheckpoint:
                 target = line.split(None, 5)[4]
                 if target == str(slot) or target.startswith(str(slot) + "/"):
                     return False
-        self.materials.retire_capture(plan)
+        if self.capture_mode == "btrfs_delta":
+            receipt = _read_receipt(slot) if slot.exists() else None
+            if isinstance(receipt, dict) and receipt.get("snap_ro"):
+                btrfs_delta.delete_subvolume(receipt["snap_ro"], missing_ok=True)
+            if (slot / "snap-ro").exists():
+                btrfs_delta.delete_subvolume(slot / "snap-ro", missing_ok=True)
+        if self.materials is not None:
+            self.materials.retire_capture(plan)
         if slot.exists():
             shutil.rmtree(slot)
         sync_directory(self.paths)
         return True
 
     def capture_cleanup_continuity(self, plan, receipt):
-        if self.capture_mode != "stable" or self.capture_source is None or self.cleanup_continuity is None:
+        if self.capture_mode not in ("stable", "btrfs_delta") or self.capture_source is None or self.cleanup_continuity is None:
             return False
         try:
             source = self.capture_source(plan)
