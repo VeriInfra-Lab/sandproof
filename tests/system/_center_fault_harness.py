@@ -200,7 +200,8 @@ class Harness:
             port=free_loopback_port(),job_count=2,shared_template=True,
             extra_credentials=[dict(tenant=2,secret=self.foreign_key)],
             checkpoint_tail_inputs=args.checkpoint_tail_inputs,
-            activation_ceiling_bytes=getattr(args,'activation_ceiling_bytes',MAX_ACTIVATION_BYTES))
+            activation_ceiling_bytes=getattr(args,'activation_ceiling_bytes',MAX_ACTIVATION_BYTES),
+            result_retention_ms=10_000)
         self.native = self.services.native_pools[0]
         profile = self.native['bounded_host']['physical_storage']
         control=self.services.layout['host_controls'][0]
@@ -398,8 +399,14 @@ class Harness:
             assert_budget(pending,self.native)
             if pending['counts']['sandboxes']!=0:
                 return None
-            center,host=self.center(),self.host()
-            return (center,host) if (center['sandboxes']==[] and host['operations']==[] and host['native']==[]) else None
+            center=self.center()
+            if center['sandboxes']!=[]:
+                # Let center/host run uninterrupted for a full scan cycle before
+                # polling again; do not stop host-0 while center still retains rows.
+                time.sleep(5.0)
+                return None
+            host=self.host()
+            return (center,host) if (host['operations']==[] and host['native']==[]) else None
         center,host=wait_for(empty,self.args.wait_seconds,'both original retained histories independently retire')
         check_no_resources(self.root,self.native['namespace'],self.args.firecracker,self.args.uid_base,
             [value['physical'] for value in self.known.values()],native=self.native)
