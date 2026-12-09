@@ -407,7 +407,8 @@ impl SnapshotLayout {
             self.store.try_clone()?,
             self.owner,
             Arc::clone(&self.verified_bundle),
-        );
+        )
+        .with_digest_scheme(crate::snapshot_store::DigestScheme::Merkle4M);
         // Cheap path rejection is additional; the layout's producer/original
         // identities provide the sibling relation, not this lexical predicate.
         store.require_separate_from(path)?;
