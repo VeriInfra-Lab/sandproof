@@ -1,2 +1,23 @@
-proof_root = "verification/qedup"
-rust_toolchain = "nightly-2026-08-18"
+schema_version = 2
+proof_root = "proofs"
+default_stack = "rust_lean"
+
+[cache]
+backend = "local"
+
+[stacks.rust_lean]
+frontend = "rust-cargo"
+bridge = "charon-aeneas"
+prover = "lean4"
+
+[stacks.rust_lean.options]
+rust_toolchain = "1.97.0"
+lake_project = "proofs"
+
+[stacks.pure_lean]
+frontend = "pure-lean"
+bridge = "identity"
+prover = "lean4"
+
+[stacks.pure_lean.options]
+lake_project = "proofs"
