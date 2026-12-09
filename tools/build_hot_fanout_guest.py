@@ -23,6 +23,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 PLATFORM = "/opt/sandproof-hot-fanout"
 UNIT = "/etc/systemd/system/sandproof-hot-fanout.service"
 LINK = "/etc/systemd/system/multi-user.target.wants/sandproof-hot-fanout.service"
+BRANCHD_GUEST = "/usr/local/bin/sandproof-branchd"
+BRANCHD_SOCKET = "/run/sandproof-branchd.sock"
 MIB = 1024 * 1024
 PARTIAL_START = "partial-start"
 PARTIAL_START_EVIDENCE = "/run/sandproof-hot-fanout/partial-start.json"
@@ -43,6 +45,24 @@ START = f"""#!/bin/sh
 set -eu
 mkdir -m 0700 /run/sandproof-hot-lower
 mount -t ext4 -o loop,ro,noload,nodev,nosuid {PLATFORM}/lower.ext4 /run/sandproof-hot-lower
+exec /usr/bin/python3 -I -B {PLATFORM}/checkpoint.pyz
+"""
+
+
+def start_script(branchd_socket=None):
+    if branchd_socket is None:
+        return START
+    return f"""#!/bin/sh
+set -eu
+mkdir -m 0700 /run/sandproof-hot-lower
+mount -t ext4 -o loop,ro,noload,nodev,nosuid {PLATFORM}/lower.ext4 /run/sandproof-hot-lower
+/bin/sh -c '{BRANCHD_GUEST} --control-socket {branchd_socket} </dev/null >/run/sandproof-branchd.log 2>&1 & :'
+i=0
+while [ ! -S {branchd_socket} ]; do
+    i=$((i + 1))
+    [ "$i" -lt 500 ] || exit 1
+    sleep 0.01
+done
 exec /usr/bin/python3 -I -B {PLATFORM}/checkpoint.pyz
 """
 
@@ -105,12 +125,19 @@ def expected_memory_mark(checkpoint):
     return hashlib.shake_256(("sandproof-fanout-fixture:" + checkpoint).encode()).hexdigest(16)
 
 
-def install_archive(path, checkpoint, branch_cap, batch_cap, *, fault_case=None):
+def install_archive(path, checkpoint, branch_cap, batch_cap, *, fault_case=None, branchd_socket=None):
     prefix = f"CHECKPOINT = {checkpoint!r}\nBRANCHES = {branch_cap}\nBATCHES = {batch_cap}\n"
     if fault_case == PARTIAL_START:
         prefix += f"PARTIAL_START_EVIDENCE = {PARTIAL_START_EVIDENCE!r}\n" + PARTIAL_START_WORKLOAD
+    workload_src = WORKLOAD
+    if branchd_socket is not None:
+        prefix += f"BRANCHD_SOCKET = {branchd_socket!r}\n"
+        workload_src = workload_src.replace(
+            "workload=on_branch)",
+            "workload=on_branch, branchd_socket=BRANCHD_SOCKET)",
+        )
     with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("__main__.py", prefix + WORKLOAD)
+        archive.writestr("__main__.py", prefix + workload_src)
         archive.write(PROJECT / "tools/__init__.py", "tools/__init__.py")
         for filename in ("__init__.py", "control.py", "linux.py", "service.py", "prepared.py", "DELTABOX-LICENSE"):
             archive.write(PROJECT / "tools/hot_fanout" / filename, f"tools/hot_fanout/{filename}")
@@ -169,6 +196,12 @@ def build(args):
         verified_copy(args.base, lower, {"sha256": args.base_sha256, "bytes": profile["image"]["bytes"]})
         command("/usr/sbin/e2fsck", "-fn", str(lower))
         verify_image(lower, work, profile)
+        branchd_bin = getattr(args, "branchd", None)
+        branchd_socket = BRANCHD_SOCKET if branchd_bin is not None else None
+        if branchd_bin is not None:
+            put_file(lower, branchd_bin, BRANCHD_GUEST, 0o755)
+            command("/usr/sbin/e2fsck", "-fn", str(lower))
+        lower_digest = digest(lower) if branchd_bin is not None else args.base_sha256
 
         disk = work / "rootfs.ext4"
         command("/usr/bin/cp", "--sparse=always", "--reflink=auto", str(lower), str(disk))
@@ -180,9 +213,10 @@ def build(args):
             debugfs(disk, "mkdir /opt", writable=True)
         debugfs(disk, f"mkdir {PLATFORM}", writable=True)
         start, unit, payload = work / "start", work / "unit", work / "checkpoint.pyz"
-        start.write_text(START)
+        start.write_text(start_script(branchd_socket))
         unit.write_text(SERVICE)
-        install_archive(payload, args.checkpoint, args.max_branches, args.max_batches, fault_case=args.fault_case)
+        install_archive(payload, args.checkpoint, args.max_branches, args.max_batches,
+                        fault_case=args.fault_case, branchd_socket=branchd_socket)
         for source, destination, mode in (
             (start, PLATFORM + "/start", 0o500),
             (unit, UNIT, 0o444),
@@ -215,7 +249,7 @@ def build(args):
     # TemplateBinding::canonical_digest serializes this exact struct order.
     # Cache projection to a different owner or paths yields a different local pin.
     pin = list(hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).digest())
-    ready = {"binding": binding, "lower_sha256": args.base_sha256,
+    ready = {"binding": binding, "lower_sha256": lower_digest,
              "envd_sha256": profile["envd"]["sha256"],
              "expected_inherited_mark": expected_memory_mark(args.checkpoint),
              "native_hot_fanout": {"template": {"descriptor_digest": pin, "checkpoint_id": args.checkpoint,
@@ -247,6 +281,8 @@ def main():
     parser.add_argument("--host-memory-mib", type=int, required=True)
     parser.add_argument("--fault-case", choices=(PARTIAL_START,),
                         help="build a separate checkpoint fixture for one explicit failure")
+    parser.add_argument("--branchd", type=Path, default=None,
+                        help="optional sandproof-branchd binary for single-daemon branch mode")
     print(build(parser.parse_args()))
 
 

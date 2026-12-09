@@ -232,6 +232,7 @@ def serve_prepared_checkpoint(
     historical_fork=False,
     historical_envd=None,
     require_deltafs=True,
+    branchd_socket=None,
 ):
     """Called from the administrator-installed template at its first safe point.
 
@@ -259,7 +260,7 @@ def serve_prepared_checkpoint(
     CGROUP.mkdir()
     backend = LinuxGuest(WORK / "branches", CGROUP, lowers, envd,
                          default_user=default_user, default_workdir=default_workdir,
-                         envd_sha256=envd_sha256)
+                         envd_sha256=envd_sha256, branchd_socket=branchd_socket)
     context = (nullcontext((None, None, None)) if workspace is None else
                prepared_workspace(**workspace, native=backend, historical_envd=historical_envd,
                                   require_deltafs=require_deltafs, reuse_historical=not whole_vm))

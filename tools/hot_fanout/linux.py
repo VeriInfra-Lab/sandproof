@@ -21,6 +21,7 @@ import signal
 import sys
 import socket
 import stat
+import struct
 import time
 
 from .control import identifier, private_directory
@@ -267,10 +268,27 @@ def _enter_branch(slot, lowers, envd, last_cap, port, branch_id, workload):
     _checked(libc.unshare(CLONE_NEWPID), "create fan-out PID namespace")
     init = os.fork()
     if init != 0:
-        os.close(envd)
+        if envd is not None:
+            os.close(envd)
         os._exit(max(0, _wait_exit(init)))
     _root(libc, slot, lowers, last_cap)
-    environment = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}
+    environment = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG": "C.UTF-8",
+    }
+    if envd is None:
+        os.environ.clear()
+        os.environ.update(environment)
+        if workload is not None:
+            workload(branch_id)
+        try:
+            os.execve(
+                "/usr/local/bin/sandproof-branchd",
+                ["sandproof-branchd", "--keeper"],
+                environment,
+            )
+        finally:
+            os._exit(127)
     envd_pid = os.fork()
     if envd_pid == 0:
         try:
@@ -411,18 +429,80 @@ def pin_envd(path, expected_sha256=ENVD_SHA256):
         os.close(envd)
         raise
 
+def _branchd_call(socket_path, payload, timeout):
+    deadline = time.monotonic() + max(0.05, timeout)
+    data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    frame = struct.pack(">I", len(data)) + data
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(max(0.05, deadline - time.monotonic()))
+        connection.connect(os.fspath(socket_path))
+        connection.sendall(frame)
+        header = bytearray()
+        while len(header) < 4:
+            connection.settimeout(max(0.05, deadline - time.monotonic()))
+            chunk = connection.recv(4 - len(header))
+            if not chunk:
+                raise OSError("branchd control socket closed while reading length")
+            header.extend(chunk)
+        (response_len,) = struct.unpack(">I", header)
+        if not 1 <= response_len <= 1024 * 1024:
+            raise ValueError("invalid branchd control response length")
+        body = bytearray()
+        while len(body) < response_len:
+            connection.settimeout(max(0.05, deadline - time.monotonic()))
+            chunk = connection.recv(response_len - len(body))
+            if not chunk:
+                raise OSError("branchd control socket closed while reading payload")
+            body.extend(chunk)
+    reply = json.loads(body)
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        message = reply.get("error") if isinstance(reply, dict) else None
+        raise RuntimeError(message or "branchd control request failed")
+    return reply
+
+
+def _find_keeper_pid(cgroup, host_mnt_ns):
+    try:
+        pids = (cgroup / "cgroup.procs").read_text().split()
+    except FileNotFoundError:
+        return None
+    for pid in pids:
+        try:
+            if os.readlink(f"/proc/{pid}/ns/mnt") == host_mnt_ns:
+                continue
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if (cmdline.startswith(b"sandproof-branchd\x00--keeper")
+                or cmdline.startswith(b"/usr/local/bin/sandproof-branchd\x00--keeper")):
+            return int(pid)
+    return None
+
+
 class LinuxGuest:
     """Bind one pre-prepared live donor and frozen root layers to the guest gate."""
 
-    def __init__(self, data, cgroups, lowers, envd, *, startup_timeout=10, cleanup_timeout=5,
-                 default_user="user", default_workdir="/home/user", envd_sha256=ENVD_SHA256):
+    def __init__(self, data, cgroups, lowers, envd=None, *, startup_timeout=10, cleanup_timeout=5,
+                 default_user="user", default_workdir="/home/user", envd_sha256=ENVD_SHA256,
+                 branchd_socket=None):
         self.data = Path(data)
         self.cgroups = Path(cgroups)
         self.lowers = tuple(Path(lower) for lower in lowers)
-        self.envd = Path(envd)
-        if not isinstance(envd_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", envd_sha256):
-            raise ValueError("fan-out requires a sealed envd digest")
-        self.envd_sha256 = envd_sha256
+        if branchd_socket is not None:
+            socket_path = Path(branchd_socket)
+            if not socket_path.is_absolute():
+                raise ValueError("branchd control socket must be an absolute path")
+            self.branchd_socket = socket_path
+            self.envd = Path(envd) if envd is not None else None
+            self.envd_sha256 = envd_sha256
+        else:
+            self.branchd_socket = None
+            if envd is None:
+                raise ValueError("fan-out requires envd or branchd_socket")
+            self.envd = Path(envd)
+            if not isinstance(envd_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", envd_sha256):
+                raise ValueError("fan-out requires a sealed envd digest")
+            self.envd_sha256 = envd_sha256
         self.startup_timeout = startup_timeout
         self.cleanup_timeout = cleanup_timeout
         self.default_user = default_user
@@ -457,7 +537,7 @@ class LinuxGuest:
             if int(fd.name) > 2 and int(fd.name) not in manager_fds:
                 raise ValueError("fan-out checkpoint requires closed nonstandard descriptors")
 
-        envd = pin_envd(self.envd, self.envd_sha256)
+        envd = None if self.branchd_socket is not None else pin_envd(self.envd, self.envd_sha256)
         try:
             manager, donor = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             try:
@@ -478,7 +558,8 @@ class LinuxGuest:
             manager.settimeout(self.startup_timeout)
             self.channel = manager
         finally:
-            os.close(envd)
+            if envd is not None:
+                os.close(envd)
 
     def checkpoint_available(self):
         if self.channel is None:
@@ -556,6 +637,9 @@ class LinuxGuest:
         self._ready(plan, deadline)
 
     def _ready(self, plan, deadline):
+        if self.branchd_socket is not None:
+            self._ready_branchd(plan, deadline)
+            return
         remaining = dict(enumerate(plan.branches))
         while remaining and time.monotonic() < deadline:
             for ordinal, branch in list(remaining.items()):
@@ -585,8 +669,60 @@ class LinuxGuest:
         if remaining:
             raise TimeoutError("batch envd readiness deadline exceeded")
 
+    def _ready_branchd(self, plan, deadline):
+        host_mnt_ns = os.readlink("/proc/self/ns/mnt")
+        remaining = dict(enumerate(plan.branches))
+        while remaining and time.monotonic() < deadline:
+            for ordinal, branch in list(remaining.items()):
+                _, cgroup = self._paths(plan.batch_id, ordinal)
+                keeper_pid = _find_keeper_pid(cgroup, host_mnt_ns)
+                if keeper_pid is None:
+                    continue
+                timeout = min(0.5, max(0.05, deadline - time.monotonic()))
+                _branchd_call(self.branchd_socket, {
+                    "op": "register_branch",
+                    "branch_id": branch.branch_id,
+                    "port": branch.port,
+                    "root_path": f"/proc/{keeper_pid}/root",
+                    "keeper_pid": keeper_pid,
+                    "cgroup_path": str(cgroup),
+                    "auth_token": branch.access_token,
+                    "default_user": self.default_user,
+                    "default_workdir": self.default_workdir,
+                }, timeout)
+                try:
+                    ready = (
+                        _status(branch.port, "GET", "/health", timeout) == 204
+                        and _status(branch.port, "GET", "/files?path=%2Fetc%2Fpasswd", timeout,
+                                    token=branch.access_token) == 200
+                    )
+                except (OSError, http.client.HTTPException):
+                    ready = False
+                if not ready:
+                    raise RuntimeError("branch branchd initialization did not complete")
+                del remaining[ordinal]
+            if remaining:
+                time.sleep(min(0.002, max(0, deadline - time.monotonic())))
+        if remaining:
+            raise TimeoutError("batch branchd readiness deadline exceeded")
+
     def present(self, batch_id, ordinal, port):
         _, cgroup = self._paths(batch_id, ordinal)
+        if self.branchd_socket is not None:
+            try:
+                pids = set((cgroup / "cgroup.procs").read_text().split())
+            except FileNotFoundError:
+                if cgroup.exists():
+                    raise
+                return False
+            reply = _branchd_call(self.branchd_socket, {"op": "list_branches"}, 2.0)
+            for entry in reply.get("branches") or ():
+                if (entry.get("cgroup_path") == str(cgroup)
+                        and entry.get("port") == port
+                        and entry.get("active")):
+                    keeper_pid = entry.get("keeper_pid")
+                    return keeper_pid is not None and str(keeper_pid) in pids
+            return False
         try:
             return _owns_tcp_listener(cgroup, port, observe=True)
         except FileNotFoundError:
@@ -601,6 +737,15 @@ class LinuxGuest:
 
     def release(self, batch_id, ordinal):
         slot, cgroup = self._paths(batch_id, ordinal)
+        if self.branchd_socket is not None:
+            reply = _branchd_call(self.branchd_socket, {"op": "list_branches"}, self.cleanup_timeout)
+            for entry in reply.get("branches") or ():
+                if entry.get("cgroup_path") == str(cgroup):
+                    _branchd_call(
+                        self.branchd_socket,
+                        {"op": "unregister_branch", "branch_id": entry["branch_id"]},
+                        self.cleanup_timeout,
+                    )
         if cgroup.exists():
             _write_control(cgroup / "cgroup.kill", b"1")
             deadline = time.monotonic() + self.cleanup_timeout
