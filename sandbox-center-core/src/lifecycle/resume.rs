@@ -115,6 +115,74 @@ fn applied_renewal_after_origin(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeObservationDecision {
+    MarkStateLost,
+    RecordRunning,
+    KeepExisting,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn permits_resume_admission(
+    phase: SessionPhase,
+    terminating: bool,
+    has_unloaded_source: bool,
+    sampled_at_ms: u64,
+    end_at_ms: u64,
+    max_end_at_ms: u64,
+    now_ms: u64,
+    node_reachable: bool,
+    op_count: usize,
+    ops_limit: usize,
+) -> Result<(), DecisionError> {
+    if phase != SessionPhase::Unloaded || terminating || !has_unloaded_source {
+        return Err(DecisionError::Conflict);
+    }
+    if now_ms < sampled_at_ms || now_ms >= end_at_ms || now_ms >= max_end_at_ms {
+        return Err(DecisionError::Stale);
+    }
+    if !node_reachable {
+        return Err(DecisionError::Unavailable);
+    }
+    if op_count >= ops_limit {
+        return Err(DecisionError::Capacity);
+    }
+    Ok(())
+}
+
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn decide_resume_observation(
+    terminating: bool,
+    current_matches: bool,
+    origin_matches: bool,
+    is_state_lost: bool,
+    lost_origin_ok: bool,
+    current_resume_state_lost: bool,
+    facts_match: bool,
+    has_saved_running: bool,
+    saved_lifetime_matches: bool,
+) -> Result<ResumeObservationDecision, DecisionError> {
+    if terminating || !current_matches || !origin_matches {
+        return Err(DecisionError::Stale);
+    }
+    if is_state_lost {
+        if !lost_origin_ok {
+            return Err(DecisionError::Unavailable);
+        }
+        return Ok(ResumeObservationDecision::MarkStateLost);
+    }
+    if current_resume_state_lost || !facts_match {
+        return Err(DecisionError::Conflict);
+    }
+    if has_saved_running {
+        if !saved_lifetime_matches {
+            return Err(DecisionError::Conflict);
+        }
+        return Ok(ResumeObservationDecision::KeepExisting);
+    }
+    Ok(ResumeObservationDecision::RecordRunning)
+}
+
 impl CenterState {
     pub(super) fn accept_lifecycle_resume(
         &self,
@@ -133,22 +201,22 @@ impl CenterState {
             .as_ref()
             .and_then(|o| o.outcome.unloaded())
             .ok_or(DecisionError::Conflict)?;
-        if now_ms
-            < prior
-                .acceptance_time
-                .sampled_at_ms()
-                .ok_or(DecisionError::Invalid)?
-            || now_ms >= source.end_at_ms
-            || now_ms >= source.max_end_at_ms
-        {
-            return Err(DecisionError::Stale);
-        }
-        if !self.node_is_reachable(&prior.intent.request.binding.node, now_ms) {
-            return Err(DecisionError::Unavailable);
-        }
-        if previous.operations.len() >= usize::from(self.bounds.operations_per_sandbox) - 1 {
-            return Err(DecisionError::Capacity);
-        }
+        let sampled_at_ms = prior
+            .acceptance_time
+            .sampled_at_ms()
+            .ok_or(DecisionError::Invalid)?;
+        permits_resume_admission(
+            previous.phase(),
+            previous.terminating(),
+            true,
+            sampled_at_ms,
+            source.end_at_ms,
+            source.max_end_at_ms,
+            now_ms,
+            self.node_is_reachable(&prior.intent.request.binding.node, now_ms),
+            previous.operations.len(),
+            usize::from(self.bounds.operations_per_sandbox) - 1,
+        )?;
         let target_incarnation = source
             .source_incarnation
             .checked_next()
@@ -226,9 +294,17 @@ impl CenterState {
             CurrentResumeReadiness::StateLost => {
                 // The wire guard cannot establish this journal's immutable
                 // OriginalContinued result. Never infer it from an Unload key.
-                if !lost_origin_valid(&session.operations) {
-                    return Err(DecisionError::Unavailable);
-                }
+                let _ = decide_resume_observation(
+                    false,
+                    true,
+                    true,
+                    true,
+                    lost_origin_valid(&session.operations),
+                    current.resume_state_lost,
+                    false,
+                    false,
+                    false,
+                )?;
                 target.resume_state_lost = true;
             }
             CurrentResumeReadiness::Observed { facts } => {
@@ -257,19 +333,29 @@ impl CenterState {
                     } else {
                         facts.matches_resumed(origin, source)
                     };
-                if current.resume_state_lost || !matches {
-                    return Err(DecisionError::Conflict);
-                }
-                if let Some(saved) = current.running() {
-                    if saved.started_at_ms != facts.started_at_ms
-                        || saved.end_at_ms != facts.end_at_ms
-                        || saved.max_end_at_ms != facts.max_end_at_ms
-                        || saved.startup_deadline_ms != facts.startup_deadline_ms
-                    {
-                        return Err(DecisionError::Conflict);
+                let saved = current.running();
+                let saved_matches = saved.is_some_and(|s| {
+                    s.started_at_ms == facts.started_at_ms
+                        && s.end_at_ms == facts.end_at_ms
+                        && s.max_end_at_ms == facts.max_end_at_ms
+                        && s.startup_deadline_ms == facts.startup_deadline_ms
+                });
+                match decide_resume_observation(
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                    current.resume_state_lost,
+                    matches,
+                    saved.is_some(),
+                    saved_matches,
+                )? {
+                    ResumeObservationDecision::RecordRunning => {
+                        target.running = Some(facts.clone());
                     }
-                } else {
-                    target.running = Some(facts.clone());
+                    ResumeObservationDecision::KeepExisting
+                    | ResumeObservationDecision::MarkStateLost => {}
                 }
             }
             _ => return Err(DecisionError::Unavailable),
