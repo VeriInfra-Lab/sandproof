@@ -270,6 +270,35 @@ pub(in crate::controller) fn save_branch_install<E: crate::HostEvidence>(
     }
 }
 
+/// Pure write-once `MayHaveExecuted` decision extracted from `claim_activation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationClaimDecision {
+    Reject,
+    AllowExisting,
+    RecordNew,
+}
+
+#[must_use]
+pub(super) fn decide_activation_claim(
+    claim: &RestoreClaim,
+    action: &WorkAction<core::EffectId>,
+) -> ActivationClaimDecision {
+    if !claim.material_use {
+        return ActivationClaimDecision::Reject;
+    }
+    if !matches!(action.command.command(), core::Command::ActivateVm { .. }) {
+        return ActivationClaimDecision::AllowExisting;
+    }
+    if let Some(original) = &claim.activation {
+        return if original == action {
+            ActivationClaimDecision::AllowExisting
+        } else {
+            ActivationClaimDecision::Reject
+        };
+    }
+    ActivationClaimDecision::RecordNew
+}
+
 /// Runs inside the original ready-to-dispatched transaction. A commit failure
 /// can leave the marker saved; it never clears it or grants a different action.
 pub(in crate::controller) fn claim_activation(
@@ -297,18 +326,15 @@ pub(in crate::controller) fn claim_activation(
     };
     let record = &mut sources.records[index];
     let claim = record.restore.as_mut().ok_or(JournalError::CorruptStore)?;
-    if !claim.material_use {
-        return Ok(false);
+    match decide_activation_claim(claim, action) {
+        ActivationClaimDecision::Reject => Ok(false),
+        ActivationClaimDecision::AllowExisting => Ok(true),
+        ActivationClaimDecision::RecordNew => {
+            claim.activation = Some(action.clone());
+            codec::save(connection, &sources, sources.max_sessions)?;
+            Ok(true)
+        }
     }
-    if !matches!(action.command.command(), core::Command::ActivateVm { .. }) {
-        return Ok(true);
-    }
-    if let Some(original) = &claim.activation {
-        return Ok(original == action);
-    }
-    claim.activation = Some(action.clone());
-    codec::save(connection, &sources, sources.max_sessions)?;
-    Ok(true)
 }
 
 fn admitted_source_generation(
@@ -664,14 +690,13 @@ impl ControllerJournal {
                 Err(JournalError::Conflict)
             };
         }
-        if sources.records[index].retirement.is_some() {
-            return Err(JournalError::Conflict);
-        }
-        if !state.current
-            || state.terminal
-            || inbox.sessions[s].incarnation != Some(source_incarnation)
-            || source_incarnation.checked_next().ok() != Some(target_incarnation)
-        {
+        if !permits_new_restore_record(
+            &sources.records[index],
+            &state,
+            inbox.sessions[s].incarnation,
+            source_incarnation,
+            target_incarnation,
+        ) {
             return Err(JournalError::Conflict);
         }
         let generation = admitted_source_generation(
@@ -920,6 +945,43 @@ impl ControllerJournal {
     }
 }
 
+/// Pure mutual-exclusion & lineage admission guard for creating a new restore claim.
+#[must_use]
+pub(super) fn permits_new_restore_record(
+    record: &SourceWorkRecord,
+    state: &super::super::LifecycleWorkState,
+    session_incarnation: Option<sandproof_protocol::lifecycle::IncarnationId>,
+    source_incarnation: sandproof_protocol::lifecycle::IncarnationId,
+    target_incarnation: sandproof_protocol::lifecycle::IncarnationId,
+) -> bool {
+    record.retirement.is_none()
+        && state.current
+        && !state.terminal
+        && session_incarnation == Some(source_incarnation)
+        && source_incarnation.checked_next().ok() == Some(target_incarnation)
+}
+
+/// Pure `MayHaveExecuted` & phase guard extracted from `permits_resume_input`.
+#[must_use]
+pub(super) fn permits_resume_claim(
+    claim: &RestoreClaim,
+    request: &core::ResumeRequest,
+    row: &core::SandboxRecord,
+    target_snapshot: Option<core::RestoreSource>,
+) -> bool {
+    claim.local.sandbox == request.sandbox
+        && claim.local.operation == request.operation
+        && request.actor == core::Actor::Tenant(claim.local.owner)
+        && row.owner == claim.local.owner
+        && !row.terminal
+        && row.generation.checked_add(1) == Some(claim.generation)
+        && row.phase == core::Phase::Paused
+        && claim.material_use
+        && claim.activation.is_none()
+        && target_snapshot.is_some()
+        && target_snapshot == row.durable_snapshot
+}
+
 /// The generic local request entry cannot manufacture a restore source. Its
 /// exact durable claim must already be part of this same SQL transaction.
 pub(in crate::controller) fn permits_resume_input(
@@ -935,26 +997,15 @@ pub(in crate::controller) fn permits_resume_input(
     };
     Ok(sources.records.iter().any(|record| {
         record.restore.as_ref().is_some_and(|claim| {
-            claim.local.sandbox == request.sandbox
-                && claim.local.operation == request.operation
-                && request.actor == core::Actor::Tenant(claim.local.owner)
-                && row.owner == claim.local.owner
-                && !row.terminal
-                && row.generation.checked_add(1) == Some(claim.generation)
-                && row.phase == core::Phase::Paused
-                && claim.material_use
-                && claim.activation.is_none()
-                && record.capture.as_ref().is_some_and(|capture| {
-                    world
-                        .operation_plan(core::OperationKey {
-                            sandbox: request.sandbox,
-                            operation: capture.operation,
-                        })
-                        .is_some_and(|plan| {
-                            plan.target_snapshot.is_some()
-                                && plan.target_snapshot == row.durable_snapshot
-                        })
-                })
+            let target_snapshot = record.capture.as_ref().and_then(|capture| {
+                world
+                    .operation_plan(core::OperationKey {
+                        sandbox: request.sandbox,
+                        operation: capture.operation,
+                    })
+                    .and_then(|plan| plan.target_snapshot)
+            });
+            permits_resume_claim(claim, request, row, target_snapshot)
         })
     }))
 }

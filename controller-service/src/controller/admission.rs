@@ -260,51 +260,69 @@ pub(super) fn accounted(
     })
 }
 
+/// Pure error domain for `compute_running_lifetime` (mapped 1-to-1 to `JournalError`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifetimeError {
+    CorruptStore,
+    UnsupportedInput,
+}
+
 // Initial readiness starts the usable Create lease. Resume spends the same
 // original remaining lifetime; it cannot refresh any of its four timestamps.
-fn running_lifetime(
+pub(crate) fn compute_running_lifetime(
     kind: core::OperationKind,
     lifetime: Lifetime,
     now_ms: i64,
-) -> Result<Option<Lifetime>, JournalError> {
-    let origin = lifetime.started_at_ms.ok_or(JournalError::CorruptStore)?;
+) -> Result<Option<Lifetime>, LifetimeError> {
+    let origin = lifetime.started_at_ms.ok_or(LifetimeError::CorruptStore)?;
     if now_ms < 0 || now_ms < origin {
-        return Err(JournalError::UnsupportedInput);
+        return Err(LifetimeError::UnsupportedInput);
     }
     match kind {
         core::OperationKind::Resume => {
             if now_ms >= lifetime.deadline_ms || now_ms >= lifetime.max_deadline_ms {
-                return Err(JournalError::UnsupportedInput);
+                return Err(LifetimeError::UnsupportedInput);
             }
             Ok(None)
         }
         core::OperationKind::Create => {
             if now_ms >= lifetime.startup_deadline_ms {
-                return Err(JournalError::UnsupportedInput);
+                return Err(LifetimeError::UnsupportedInput);
             }
             let duration = lifetime
                 .deadline_ms
                 .checked_sub(origin)
-                .ok_or(JournalError::CorruptStore)?;
+                .ok_or(LifetimeError::CorruptStore)?;
             let maximum = lifetime
                 .max_deadline_ms
                 .checked_sub(origin)
-                .ok_or(JournalError::CorruptStore)?;
+                .ok_or(LifetimeError::CorruptStore)?;
             Ok(Some(Lifetime {
                 started_at_ms: Some(now_ms),
                 deadline_ms: now_ms
                     .checked_add(duration)
-                    .ok_or(JournalError::UnsupportedInput)?,
+                    .ok_or(LifetimeError::UnsupportedInput)?,
                 max_deadline_ms: now_ms
                     .checked_add(maximum)
-                    .ok_or(JournalError::UnsupportedInput)?,
+                    .ok_or(LifetimeError::UnsupportedInput)?,
                 ..lifetime
             }))
         }
         core::OperationKind::Pause | core::OperationKind::Kill => {
-            Err(JournalError::UnsupportedInput)
+            Err(LifetimeError::UnsupportedInput)
         }
     }
+}
+
+fn running_lifetime(
+    kind: core::OperationKind,
+    lifetime: Lifetime,
+    now_ms: i64,
+) -> Result<Option<Lifetime>, JournalError> {
+    compute_running_lifetime(kind, lifetime, now_ms).map_err(|err| match err {
+        LifetimeError::CorruptStore => JournalError::CorruptStore,
+        LifetimeError::UnsupportedInput => JournalError::UnsupportedInput,
+    })
 }
 
 impl ControllerJournal {

@@ -25,7 +25,7 @@
 | **V2** `sandbox-center-store`（#634） | W0-1 已登记 `RedisBoundary` 外部契约；待 W3-4~W3-5（#1276–#1277）抽取 `codec` / `RedisLedger` / `CenterAuthority` | **核心 P0**：单包络提交未知写围栏与重启耐久重确认 |
 | **V3** 协议与收件（#635） | 资产最厚（3,400+ 定理 + 金库 `#1229`/`#1148`/`#1128`），W0-1 已回收金库 `#991` 单调血统模型至 `proofs/Models/RestoreLineage.lean` | **核心 P0**：在 W2-4（#1272）收口收件血统与寿命不变性 |
 | **V4** `controller-core`（#636） | **Wave 1 核心已收口（22 条 `L3:KernelProved`）**：`reduce_slot`（8 条，W0-1/W1-3）、`PauseContinue` 失败保活与 M1 对照（4 条，W1-1 `#1265`）、`Resume` 准入与 `begin_resume`（5 条，W1-2 `#1266`）、`PauseCommit` `CaptureHandoff`/`commit_snapshot`/`stop_vm` 停机许可守卫（5 条，W1-4 `#1268`） | **头号 P0（核心已落地）**：剩余 `validate_terminal_cleanup`（Aeneas `Iterator::find` 限制）后续按需跟进 |
-| **V5** `controller-service`（#637） | W0-1 已登记 `DeltaBoxNoOp`（4 处回调）与 `SqliteBoundary` 契约；待 W2-1~W2-4（#1269–#1272）补齐同步守卫 | **核心 P0**：抽取 `MayHaveExecuted`、材料退休与 pin 互斥守卫 + 反例 M2/M3 |
+| **V5** `controller-service`（#637） | **Wave 2 核心已收口（19 条 `L3:KernelProved`）**：`RestoreClaim` 写一次激活屏障 / 重载禁令 / 退役互斥（6 条，W2-1 `#1269`）、`Retirement` release 完备性 / witness 写一次 / Settled 不可变 / M3 pin 闭包门禁 / `SuccessorAdopted`（6 条，W2-2 `#1270`）、`FullCapture` 非终态停机保护 / CaptureEnd 后禁令 / unloaded 门禁（4 条，W2-3 `#1271`）、`InboxAdmission` Resume 永不续期 lifetime / 过期拒绝（3 条，W2-4 `#1272`）；已登记 `DeltaBoxNoOp`（4 处）与 `SqliteBoundary` 契约 | **核心 P0（同步守卫已落地）**：6 处纯决策保行为微拆分 + 0 公理 `proofs/External/SandproofControllerService/` 外部覆盖，待 Wave 4 接入 V9 系统组合 |
 | **V6** 宿主与执行（#638） | 仅 `snapshot_policy::accepts`（6 定理）；W0-1 已在 `proofs/Contracts/HostExecution/ScContracts.lean` 形式化登记 `S-C1..S-C6` | 显式外部合同 `S-C1..S-C6` + KVM 实测，底层 syscall/FD 延后 |
 | **V7 / V8** 公开 API / 数据网关（#639/#640） | 仅 `DataDrain` / `Tunnel` / JSON 叶子；HTTP 与全异步网关未抽取 | 延后；仅保留 `DataDrain` 与显式鉴权/排空前置合同 |
 | **V9** 系统组合（#641） | W0-1 已在 `proofs/Models/LifecycleKernel.lean` 落地抽象 `KernelState` 与 `LC-G1/G2/G3` 归纳保持（L3）；真实跨模块总装见 W4-1~W4-3（#1278–#1280） | **最终交付**：零 `sorry` 顶层 `LC-G1 ∧ LC-G2 ∧ LC-G3` 组合主定理 |
@@ -38,7 +38,15 @@
   - `model:restore_lineage`（`proofs/Models/RestoreLineage.lean`，回收自金库 `#991`）：`RestoreLineageMonotone`、`RestoreLineageUnique`；
   - `unit:center_core`（`proofs/Units/CenterCore/`，抽取自 `sandproof_center_core::lifecycle::next_lifecycle_version`）：`next_lifecycle_version_stale`、`next_lifecycle_version_exhausted`、`next_lifecycle_version_increments`；
   - `unit:controller_core`（`proofs/Units/ControllerCore/`，抽取自 `sandbox_controller_core::maintenance::slots::reduce_slot`）：`slots_bind_requires_free`、`slots_bind_rejects_stale_vm`、`slots_confirm_requires_releasing`。
-- **已显式登记的 16 条 `@[qedup.boundary]` 契约**（`proofs/Contracts/`）：V6 `S-C1..S-C6`（6 条）、DeltaBox 内核模式 no-op（4 条）、V1 方法 B `is_valid`/`allocate_session`（2 条）、V2 Redis 边界（3 条）、V5 SQLite 边界（1 条）。上述边界在 `qedup bounds` 透明可见，当前为 Wave 0 局部单元与抽象模型证明，尚不构成完整系统总装证明。
+- **已显式登记的 16 条 `@[qedup.boundary]` 契约**（`proofs/Contracts/`）：V6 `S-C1..S-C6`（6 条）、DeltaBox 内核模式 no-op（4 条）、V1 方法 B `is_valid`/`allocate_session`（2 条）、V2 Redis 边界（3 条）、V5 SQLite 边界（1 条）。上述边界在 `qedup bounds` 透明可见，当前为 Wave 0–2 局部单元与抽象模型证明，尚不构成完整系统总装证明。
+
+#### Wave 1–2（`#1265`–`#1272`）单元 L3 增量进展（`ning` 冷启动 L3 审计通过，共 **49/49 `L3:KernelProved`**）
+
+- **Wave 1（V4 `controller-core`，PR #1282 / #1283，+19 条 `L3:KernelProved`）**：`Maintenance`（5 条）、`PauseContinue`（4 条）、`Resume`（5 条）、`PauseCommit`（5 条）。
+- **Wave 2（V5 `controller-service`，W2-1~W2-4 `#1269`–`#1272`，+19 条 `L3:KernelProved`）**：
+  - 6 处保行为 Rust 纯决策微拆分（`admission.rs`、`restore.rs`、`retirement/release.rs`、`retirement/closure.rs`、`full/claim.rs`、`full/unloaded.rs`），`check-v03-core.sh` 全 5 核 crate 测试通过（`controller-service` 481/481）；
+  - 0 公理跨 crate 外部定义：`proofs/External/SandproofControllerService/{TypesExternal,FunsExternal}.lean`；
+  - 4 个并行单元证明：`RestoreClaim`（6 条）、`Retirement`（6 条）、`FullCapture`（4 条）、`InboxAdmission`（3 条），冷态 `qedup bounds` 全部 **49/49 `L3:KernelProved`**，0 `sorry`、0 自定义公理。
 
 ---
 

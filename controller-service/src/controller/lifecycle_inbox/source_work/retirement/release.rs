@@ -4,18 +4,41 @@ use super::{JournalError, MaterialReleaseFacts, SourceWorkRecord, codec, core};
 use crate::controller::{HostReleaseWitness, allocators, checkpoint};
 use rusqlite::Connection;
 
+/// Pure write-once release-witness transition extracted from `keep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepWitnessDecision {
+    RecordNew,
+    KeepUnchanged,
+    Conflict,
+}
+
+#[must_use]
+pub(crate) fn decide_keep_witness(
+    saved: Option<HostReleaseWitness>,
+    witness: HostReleaseWitness,
+) -> KeepWitnessDecision {
+    if let Some(original) = saved {
+        if original == witness {
+            KeepWitnessDecision::KeepUnchanged
+        } else {
+            KeepWitnessDecision::Conflict
+        }
+    } else {
+        KeepWitnessDecision::RecordNew
+    }
+}
+
 fn keep(
     saved: &mut Option<HostReleaseWitness>,
     witness: HostReleaseWitness,
 ) -> Result<bool, JournalError> {
-    if let Some(original) = saved {
-        if *original != witness {
-            return Err(JournalError::CorruptStore);
+    match decide_keep_witness(*saved, witness) {
+        KeepWitnessDecision::Conflict => Err(JournalError::CorruptStore),
+        KeepWitnessDecision::KeepUnchanged => Ok(false),
+        KeepWitnessDecision::RecordNew => {
+            *saved = Some(witness);
+            Ok(true)
         }
-        Ok(false)
-    } else {
-        *saved = Some(witness);
-        Ok(true)
     }
 }
 
