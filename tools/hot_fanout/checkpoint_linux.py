@@ -326,7 +326,9 @@ def _criu(init, action, images, work, *options, scope=None, observer=None, root_
             if root_view is None:
                 namespaces = (("mnt", "mount"), ("pid", "pid"), ("net", "net"))
             else:
-                namespaces = (("net", "net"),) if action == "restore" else ()
+                # Enter the target's netns on both dump and restore so isolated-netns
+                # branch dumps keep netns external (no iptables lock or nested netns).
+                namespaces = (("net", "net"),)
             for kind, option in namespaces:
                 fd = os.open(f"ns/{kind}", os.O_RDONLY, dir_fd=directory)
                 fds.append(fd)

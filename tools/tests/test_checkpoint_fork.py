@@ -742,6 +742,20 @@ class RestoreDetailCommandTests(unittest.TestCase):
                              {"proc", "sys", "dev", "dev-pts", "dev-shm", "run"})
             self.assertTrue(any("localize_restore_mounts" in entry for entry in argv))
 
+    def test_whole_root_dump_enters_target_network_namespace(self):
+        keeper = Process.read(os.getpid())
+        with tempfile.TemporaryDirectory() as scratch, patch(
+                "tools.hot_fanout.checkpoint_linux._run_tool") as run:
+            work = Path(scratch)
+            _criu(keeper, "dump", work / "images", work, "-t", keeper.pid, "--leave-stopped",
+                  root_view=Path("/"))
+            argv, = run.call_args.args
+            fds = run.call_args.kwargs["fds"]
+            self.assertEqual(len(fds), 1)
+            self.assertEqual(argv[:3], ["/usr/bin/nsenter", f"--net=/proc/self/fd/{fds[0]}", "--"])
+            self.assertFalse(any(item.startswith(("--mount=", "--pid=")) for item in argv))
+            self.assertIn("dump", argv)
+
     def test_cgroup_exec_and_archive_error_stages_are_distinct(self):
         fake_nsenter = [sys.executable, "-c",
                         "import os,sys; args=sys.argv[2:]; os.execv(args[0], args)", "--"]
