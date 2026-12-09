@@ -13,7 +13,7 @@
 | 设计总览 | [形式化验证设计](formal-verification-design.md) | 最终目标与边界、V0–V9责任、性质索引和推进顺序 | A/B/C |
 | 规范 | [状态机说明](state-machine.md) | 既有本地模型的状态、步骤、安全性质与抽象边界 | A/B |
 | 证明 | [覆盖与剩余义务](proof-coverage.md) | 当前 v0.3 内核基线、适用范围与未完成证明（[历史覆盖流水](proof-coverage-history.md)） | 改动对应模块的人 |
-| 证明 | [证明操作流程](proof-workflow.md) | 目标读取、隔离试验、完整验收与 `qedup` v1.0 渐进接入做法（[QEDup 试点说明](../verification/qedup/README.md)） | 证明开发者 |
+| 证明 | [证明操作流程](proof-workflow.md) | 目标读取、隔离试验、完整验收与 `qedup` v1.0 四空间接入做法（配置见 [qedup.toml](../qedup.toml)） | 证明开发者 |
 | 工程 | [CI 运行环境](ci.md) | 普通隔离执行环境、通用宿主要求及私有运维配置 | CI 维护者 |
 | 工程 | [整根来宾离线构建](whole-root-guest-build.md) | 固定来宾镜像的输入、离线入口和封存读回 | 来宾构建维护者 |
 | 评测工具 | [Terminal-Bench 评测](../benchmarks/README.md) | 2.0/2.1 的独立版本锁与工具入口；验收判据和两题晋升范围链接至测试清单 | C |

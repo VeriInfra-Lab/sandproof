@@ -8,5 +8,7 @@ __pycache__/
 .tools/
 /artifacts/
 .lake/
+.qedup/
+proofs/lake-manifest.json
 target/
 .venv/
