@@ -224,7 +224,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 biased;
                 changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break } }
                 result = workers.join_next(), if !workers.is_empty() => {
-                    if let Some(result) = result { let _ = result.map_err(|_| ApplicationError::OutcomeUnknown)??; }
+                    if let Some(result) = result {
+                        if matches!(result.map_err(|_| ApplicationError::OutcomeUnknown)??, Some(true)) {
+                            self.wake_driver();
+                        }
+                    }
                 }
                 () = self.wakeup.notified() => {
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
