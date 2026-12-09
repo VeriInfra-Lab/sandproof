@@ -24,7 +24,7 @@
 | **V1** `sandbox-center-core`（#633） | **W0-1（#1264）已落地首批 `qedup` L3 单元**（`next_lifecycle_version` 3 条性质）；其余转移见 W3-1~W3-3（#1273–#1275） | **核心 P0**：方法 B `--opaque` 抽穿 `accept_lifecycle` / `replay` / 观测并最终消解 `is_valid` |
 | **V2** `sandbox-center-store`（#634） | W0-1 已登记 `RedisBoundary` 外部契约；待 W3-4~W3-5（#1276–#1277）抽取 `codec` / `RedisLedger` / `CenterAuthority` | **核心 P0**：单包络提交未知写围栏与重启耐久重确认 |
 | **V3** 协议与收件（#635） | 资产最厚（3,400+ 定理 + 金库 `#1229`/`#1148`/`#1128`），W0-1 已回收金库 `#991` 单调血统模型至 `proofs/Models/RestoreLineage.lean` | **核心 P0**：在 W2-4（#1272）收口收件血统与寿命不变性 |
-| **V4** `controller-core`（#636） | **W0-1（#1264）+ W1-3（#1267）已落地 8 条 `reduce_slot` L3 性质**（完整 `Occupied`/`Releasing`/`Free` 槽位单调状态机）；Pause 失败继续、Resume 与 Pause 迁入见 W1-1/W1-2/W1-4（#1265/#1266/#1268） | **头号 P0**：补齐失败继续、Resume 激活、终态清理、Pause 迁入与反例 M1 |
+| **V4** `controller-core`（#636） | **Wave 1 核心已收口（22 条 `L3:KernelProved`）**：`reduce_slot`（8 条，W0-1/W1-3）、`PauseContinue` 失败保活与 M1 对照（4 条，W1-1 `#1265`）、`Resume` 准入与 `begin_resume`（5 条，W1-2 `#1266`）、`PauseCommit` `CaptureHandoff`/`commit_snapshot`/`stop_vm` 停机许可守卫（5 条，W1-4 `#1268`） | **头号 P0（核心已落地）**：剩余 `validate_terminal_cleanup`（Aeneas `Iterator::find` 限制）后续按需跟进 |
 | **V5** `controller-service`（#637） | W0-1 已登记 `DeltaBoxNoOp`（4 处回调）与 `SqliteBoundary` 契约；待 W2-1~W2-4（#1269–#1272）补齐同步守卫 | **核心 P0**：抽取 `MayHaveExecuted`、材料退休与 pin 互斥守卫 + 反例 M2/M3 |
 | **V6** 宿主与执行（#638） | 仅 `snapshot_policy::accepts`（6 定理）；W0-1 已在 `proofs/Contracts/HostExecution/ScContracts.lean` 形式化登记 `S-C1..S-C6` | 显式外部合同 `S-C1..S-C6` + KVM 实测，底层 syscall/FD 延后 |
 | **V7 / V8** 公开 API / 数据网关（#639/#640） | 仅 `DataDrain` / `Tunnel` / JSON 叶子；HTTP 与全异步网关未抽取 | 延后；仅保留 `DataDrain` 与显式鉴权/排空前置合同 |
