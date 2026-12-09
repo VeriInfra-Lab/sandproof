@@ -126,6 +126,13 @@ fn successor_matches(
             capture.material_bytes,
             plan,
             operation,
+            true,
+        )
+        && successor_capture_eligible(
+            capture.completed,
+            capture.material_bytes,
+            plan,
+            operation,
             full::material_writer_closed(successor, world)?,
         ))
 }
@@ -148,6 +155,15 @@ pub(super) fn eligible(
     if row.terminal && row.phase == core::Phase::Destroyed {
         let terminal_ok =
             core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_ok();
+        if !permits_terminal_retirement(
+            &record.material_release,
+            record.restore.is_some(),
+            row,
+            terminal_ok,
+            true,
+        ) {
+            return Ok(None);
+        }
         let pins_ok = checkpoint::material_retirement_pins_closed(connection, world, sandbox)?;
         if !permits_terminal_retirement(
             &record.material_release,

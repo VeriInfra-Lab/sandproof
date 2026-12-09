@@ -1,6 +1,7 @@
 -- Repository-level concrete external function definitions for `sandproof_center_core`.
 -- Axiom-free definitions for Rust stdlib combinators and cross-crate `sandproof_protocol` accessors.
 import Aeneas
+import Extracted.SandboxControllerCore.FunsExternal
 import Extracted.SandproofCenterCore.Types
 open Aeneas Aeneas.Std Result ControlFlow Error
 open Extracted.SandproofCenterCore
@@ -17,10 +18,6 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 
 noncomputable section
-
-@[rust_fun "core::cmp::impls::{core::cmp::PartialEq<bool, bool>}::ne"]
-def Bool.Insts.CoreCmpPartialEqBool.ne (a b : Bool) : Result Bool :=
-  ok (a != b)
 
 @[rust_fun
   "core::convert::num::{core::convert::TryFrom<u64, u128, core::num::error::TryFromIntError>}::try_from"]

@@ -1,7 +1,8 @@
 -- Repository-level concrete external type definitions for `sandproof_controller_service`.
--- Axiom-free representations of opaque cross-crate types imported from `sandproof_protocol`,
--- `sandbox_controller_core`, and `core::num::nonzero`.
+-- Reuses shared `sandproof_protocol` opaque types from `Extracted.SandproofCenterCore.TypesExternal`
+-- so multi-crate V9 composition modules can import all 4 crates in one Lean environment.
 import Aeneas
+import Extracted.SandproofCenterCore.TypesExternal
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
 set_option linter.hashCommand false
@@ -48,58 +49,8 @@ structure sandbox_controller_core.capture.CaptureHandoff where
   unload_source : Bool
   deriving DecidableEq
 
-@[rust_type "sandproof_protocol::lifecycle::identity::RequestSequence"]
-structure sandproof_protocol.lifecycle.identity.RequestSequence where
-  val : Std.U64
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::identity::RequestWindowId"]
-structure sandproof_protocol.lifecycle.identity.RequestWindowId where
-  val : Std.U64
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::DeploymentId"]
-structure sandproof_protocol.DeploymentId where
-  val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::TenantId"]
-structure sandproof_protocol.TenantId where
-  val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::digest::ContentDigest"]
-structure sandproof_protocol.lifecycle.digest.ContentDigest where
-  val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::identity::IncarnationId"]
-structure sandproof_protocol.lifecycle.identity.IncarnationId where
-  val : Std.U64
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::identity::SessionId"]
-structure sandproof_protocol.lifecycle.identity.SessionId where
-  val : String
-  deriving DecidableEq
-
 @[rust_type "sandproof_protocol::SandboxId"]
 structure sandproof_protocol.SandboxId where
-  val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::ResourceId"]
-structure sandproof_protocol.ResourceId where
-  val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::internal::PositiveCounter"]
-structure sandproof_protocol.internal.PositiveCounter where
-  val : Std.U64
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::NodeId"]
-structure sandproof_protocol.NodeId where
   val : String
   deriving DecidableEq
 
@@ -111,19 +62,4 @@ structure sandproof_protocol.OperationId where
 @[rust_type "sandproof_protocol::LogicalActionId"]
 structure sandproof_protocol.LogicalActionId where
   val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::authority::CenterId"]
-structure sandproof_protocol.lifecycle.authority.CenterId where
-  val : String
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::identity::CaptureId"]
-structure sandproof_protocol.lifecycle.identity.CaptureId where
-  val : Std.U64
-  deriving DecidableEq
-
-@[rust_type "sandproof_protocol::lifecycle::identity::RetentionWindowId"]
-structure sandproof_protocol.lifecycle.identity.RetentionWindowId where
-  val : Std.U64
   deriving DecidableEq
