@@ -80,6 +80,22 @@ impl ContainedRoot {
     /// Returns `BranchPathError::InvalidRoot` if the path does not exist or is
     /// not a directory.
     pub fn open(root_path: &Path) -> Result<Self, BranchPathError> {
+        if let Some(proc_root) = normalize_proc_pid_root(root_path) {
+            // `/proc/<pid>/root` is a Linux magic symlink into `<pid>`'s mount
+            // namespace. Calling `fs::canonicalize()` collapses it to `"/"` (the
+            // host VM root!). Opening it directly without `OFlags::NOFOLLOW`
+            // validates the target namespace root while preserving full
+            // `openat(..., OFlags::NOFOLLOW)` containment inside that branch.
+            let _root_fd = open(
+                &proc_root,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| BranchPathError::InvalidRoot)?;
+            return Ok(Self {
+                canonical_root: proc_root,
+            });
+        }
         let canonical =
             std::fs::canonicalize(root_path).map_err(|_| BranchPathError::InvalidRoot)?;
         let meta = std::fs::metadata(&canonical).map_err(|_| BranchPathError::InvalidRoot)?;
@@ -665,6 +681,36 @@ pub struct BranchExecSpec {
     pub cgroup_path: Option<PathBuf>,
 }
 
+fn normalize_proc_pid_root(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut comps = path.components();
+    match (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    ) {
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(proc_seg)),
+            Some(Component::Normal(pid_seg)),
+            Some(Component::Normal(root_seg)),
+            None,
+        ) if proc_seg == "proc" && root_seg == "root" => {
+            let pid_str = pid_seg.to_str()?;
+            if pid_str.is_empty()
+                || !pid_str.bytes().all(|b| b.is_ascii_digit())
+                || pid_str.parse::<u32>().ok().is_none_or(|p| p == 0)
+            {
+                return None;
+            }
+            Some(PathBuf::from(format!("/proc/{pid_str}/root")))
+        }
+        _ => None,
+    }
+}
+
 /// Build a `tokio::process::Command` scoped to the branch's namespace (via
 /// `/usr/bin/nsenter` when `keeper_pid` is set) or strictly contained inside
 /// `root_path` (for unprivileged/non-namespace tests).
@@ -672,6 +718,18 @@ pub struct BranchExecSpec {
 /// # Errors
 /// Rejects empty commands, NUL bytes, invalid `keeper_pid`, or traversal `cwd`.
 pub fn build_branch_command(spec: &BranchExecSpec) -> Result<Command, BranchPathError> {
+    build_branch_command_with_user(spec, None)
+}
+
+/// Build a `tokio::process::Command` scoped to the branch's namespace with an
+/// optional `(uid, gid)` credential override passed to `nsenter`.
+///
+/// # Errors
+/// Rejects empty commands, NUL bytes, invalid `keeper_pid`, or traversal `cwd`.
+pub fn build_branch_command_with_user(
+    spec: &BranchExecSpec,
+    uid_gid: Option<(u32, u32)>,
+) -> Result<Command, BranchPathError> {
     if spec.cmd.is_empty() || spec.cmd.contains('\0') {
         return Err(BranchPathError::InvalidPath);
     }
@@ -698,6 +756,10 @@ pub fn build_branch_command(spec: &BranchExecSpec) -> Result<Command, BranchPath
             .arg("--ipc")
             .arg("--uts")
             .arg("--cgroup");
+        if let Some((uid, gid)) = uid_gid {
+            cmd.arg(format!("--setuid={uid}"));
+            cmd.arg(format!("--setgid={gid}"));
+        }
         if let Some(cwd) = spec.cwd.as_deref().or(spec.default_workdir.as_deref()) {
             let guest_cwd = normalize_guest_path(cwd, spec.default_workdir.as_deref())?;
             cmd.arg(format!("--wd={guest_cwd}"));
@@ -926,5 +988,54 @@ mod tests {
             build_branch_command(&bad_spec).unwrap_err(),
             BranchPathError::Traversal
         );
+    }
+
+    #[test]
+    fn contained_root_preserves_proc_pid_root_without_canonicalize() {
+        let pid = std::process::id();
+        let proc_root_str = format!("/proc/{pid}/root");
+        let proc_root_with_slash = format!("/proc/{pid}/root/");
+
+        let root = ContainedRoot::open(Path::new(&proc_root_str)).unwrap();
+        assert_eq!(root.path(), Path::new(&proc_root_str));
+
+        let root_slash = ContainedRoot::open(Path::new(&proc_root_with_slash)).unwrap();
+        assert_eq!(root_slash.path(), Path::new(&proc_root_str));
+
+        // Traversal is still blocked inside `/proc/<pid>/root`.
+        assert_eq!(
+            root.open_file_read("/../../etc/passwd", None).unwrap_err(),
+            BranchPathError::Traversal
+        );
+
+        // Read/write through `/proc/<pid>/root` into a temp directory works via `openat`.
+        let tmp = tempfile::tempdir().unwrap();
+        let file_guest_path = tmp.path().join("via-proc-root.txt");
+        let (mut wf, canonical) = root
+            .create_file_write(file_guest_path.to_str().unwrap(), None)
+            .unwrap();
+        assert_eq!(canonical, file_guest_path.to_str().unwrap());
+        wf.write_all(b"proc-root-ok").unwrap();
+        drop(wf);
+
+        let (mut rf, _) = root
+            .open_file_read(file_guest_path.to_str().unwrap(), None)
+            .unwrap();
+        let mut content = String::new();
+        rf.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "proc-root-ok");
+
+        // Non-existent PID or PID 0 fails with InvalidRoot.
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/999999999/root")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/0/root")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        // Non-digit `/proc/self/root` is not treated as `/proc/<digits>/root` and canonicalizes to `/`.
+        let self_root = ContainedRoot::open(Path::new("/proc/self/root")).unwrap();
+        assert_eq!(self_root.path(), Path::new("/"));
     }
 }

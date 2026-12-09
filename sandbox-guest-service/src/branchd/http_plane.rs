@@ -14,7 +14,8 @@ use axum::http::{HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sandproof_guest_core::Channel;
 use sandproof_guest_runtime::branch_ns::{
-    BranchExecSpec, BranchPathError, build_branch_command, signal_branch_process,
+    BranchExecSpec, BranchPathError, ContainedRoot, build_branch_command_with_user,
+    signal_branch_process,
 };
 use sandproof_guest_runtime::file_mime::{SNIFF_BYTES, basename, detect as sniff_mime, extension};
 use sandproof_guest_runtime::file_protocol::{
@@ -65,13 +66,18 @@ pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Respon
         return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
     }
 
-    if let Err(err) = crate::basic_auth::explicit_user(request.headers(), 256, 4096) {
-        let status = match err {
-            crate::basic_auth::Error::Unauthenticated => StatusCode::UNAUTHORIZED,
-            crate::basic_auth::Error::ResourceExhausted => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-        };
-        return error_response(status, "invalid authorization header", false);
-    }
+    let explicit_user = match crate::basic_auth::explicit_user(request.headers(), 256, 4096) {
+        Ok(user) => user,
+        Err(err) => {
+            let status = match err {
+                crate::basic_auth::Error::Unauthenticated => StatusCode::UNAUTHORIZED,
+                crate::basic_auth::Error::ResourceExhausted => {
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+                }
+            };
+            return error_response(status, "invalid authorization header", false);
+        }
+    };
 
     match (method, path.as_str()) {
         (Method::GET | Method::HEAD, "/files") => handle_file_download(&branch, request).await,
@@ -79,8 +85,12 @@ pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Respon
         (Method::POST, p) if p.starts_with("/filesystem.Filesystem/") => {
             handle_filesystem_rpc(&branch, p, request).await
         }
-        (Method::POST, "/process.Process/Start") => handle_process_start(&branch, request).await,
-        (Method::POST, "/exec") => handle_json_exec(&branch, request).await,
+        (Method::POST, "/process.Process/Start") => {
+            handle_process_start(&branch, request, explicit_user.as_deref()).await
+        }
+        (Method::POST, "/exec") => {
+            handle_json_exec(&branch, request, explicit_user.as_deref()).await
+        }
         (Method::POST, "/process.Process/List") => handle_process_list(&branch, request).await,
         (Method::POST, "/process.Process/SendSignal") => {
             handle_process_signal(&branch, request).await
@@ -416,19 +426,36 @@ async fn handle_filesystem_rpc(
     }
 }
 
-async fn handle_process_start(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
-    let is_connect = request
+async fn handle_process_start(
+    branch: &Arc<BranchHandle>,
+    request: Request<Body>,
+    explicit_user: Option<&str>,
+) -> Response {
+    let content_type = request
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/connect+"));
+        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    if content_type.as_deref() == Some("application/connect+proto") {
+        return error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "binary protobuf connect+proto is not supported; use connect+json",
+            false,
+        );
+    }
+    let is_connect = content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("application/connect+"));
+    let Ok(keepalive_period) = crate::command_keepalive::bounded_period(request.headers()) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid keepalive ping interval", false);
+    };
 
     let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
         return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
     };
 
     if !is_connect {
-        return execute_json_start(branch, &bytes).await;
+        return execute_json_start(branch, &bytes, explicit_user).await;
     }
 
     let start_req = match decode_process_request("Start", &bytes, MAX_RPC_BODY) {
@@ -437,7 +464,7 @@ async fn handle_process_start(branch: &Arc<BranchHandle>, request: Request<Body>
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err.code(), false),
     };
 
-    let (mut cmd, active_meta) = match prepare_exec_command(branch, &start_req) {
+    let (mut cmd, active_meta) = match prepare_exec_command(branch, &start_req, explicit_user) {
         Ok(pair) => pair,
         Err(resp) => return *resp,
     };
@@ -469,7 +496,7 @@ async fn handle_process_start(branch: &Arc<BranchHandle>, request: Request<Body>
         );
     }
 
-    let rx = spawn_connect_stream(Arc::clone(branch), child, pid);
+    let rx = spawn_connect_stream(Arc::clone(branch), child, pid, keepalive_period);
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
@@ -485,6 +512,7 @@ fn spawn_connect_stream(
     branch_cleanup: Arc<BranchHandle>,
     mut child: tokio::process::Child,
     pid: u32,
+    keepalive_period: std::time::Duration,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -504,15 +532,47 @@ fn spawn_connect_stream(
         }
         drop(out_tx);
 
-        while let Some((channel, chunk)) = out_rx.recv().await {
-            if let Ok(frame) = encode_event(Event::Output(channel, &chunk), MAX_CONNECT_FRAME_BYTES)
-                && tx.send(Ok(Bytes::from(frame))).await.is_err()
-            {
-                break;
+        let mut keepalive = tokio::time::interval(keepalive_period);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe = out_rx.recv() => {
+                    let Some((channel, chunk)) = maybe else {
+                        break;
+                    };
+                    if let Ok(frame) = encode_event(Event::Output(channel, &chunk), MAX_CONNECT_FRAME_BYTES)
+                        && tx.send(Ok(Bytes::from(frame))).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if let Ok(frame) = encode_event(Event::KeepAlive, MAX_CONNECT_FRAME_BYTES)
+                        && tx.send(Ok(Bytes::from(frame))).await.is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
 
-        let exit = child.wait().await;
+        let mut wait_fut = std::pin::pin!(child.wait());
+        let exit = loop {
+            tokio::select! {
+                biased;
+                res = &mut wait_fut => break res,
+                _ = keepalive.tick() => {
+                    if let Ok(frame) = encode_event(Event::KeepAlive, MAX_CONNECT_FRAME_BYTES)
+                        && tx.send(Ok(Bytes::from(frame))).await.is_err()
+                    {
+                        break wait_fut.await;
+                    }
+                }
+            }
+        };
         if pid != 0
             && let Ok(mut map) = branch_cleanup.commands.lock()
         {
@@ -599,7 +659,11 @@ struct JsonExecResponse {
     stderr: String,
 }
 
-async fn handle_json_exec(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+async fn handle_json_exec(
+    branch: &Arc<BranchHandle>,
+    request: Request<Body>,
+    explicit_user: Option<&str>,
+) -> Response {
     let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
         return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
     };
@@ -617,18 +681,26 @@ async fn handle_json_exec(branch: &Arc<BranchHandle>, request: Request<Body>) ->
         tag: None,
         stdin: Some(false),
     };
-    run_unary_exec(branch, &start_req).await
+    run_unary_exec(branch, &start_req, explicit_user).await
 }
 
-async fn execute_json_start(branch: &Arc<BranchHandle>, bytes: &[u8]) -> Response {
+async fn execute_json_start(
+    branch: &Arc<BranchHandle>,
+    bytes: &[u8],
+    explicit_user: Option<&str>,
+) -> Response {
     let Ok(start_req) = serde_json::from_slice::<StartRequest>(bytes) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid Start JSON", false);
     };
-    run_unary_exec(branch, &start_req).await
+    run_unary_exec(branch, &start_req, explicit_user).await
 }
 
-async fn run_unary_exec(branch: &Arc<BranchHandle>, start_req: &StartRequest) -> Response {
-    let (mut cmd, _) = match prepare_exec_command(branch, start_req) {
+async fn run_unary_exec(
+    branch: &Arc<BranchHandle>,
+    start_req: &StartRequest,
+    explicit_user: Option<&str>,
+) -> Response {
+    let (mut cmd, _) = match prepare_exec_command(branch, start_req, explicit_user) {
         Ok(pair) => pair,
         Err(resp) => return *resp,
     };
@@ -671,9 +743,39 @@ struct PreparedMeta {
     envs: BTreeMap<String, String>,
 }
 
+const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn resolve_passwd_user(root: &ContainedRoot, username: &str) -> Result<Option<(u32, u32, String)>, BranchPathError> {
+    let mut file = match root.open_file_read("/etc/passwd", None) {
+        Ok((f, _)) => f,
+        Err(BranchPathError::NotFound) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| BranchPathError::Io(e.kind()))?;
+    for line in raw.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        if name != username {
+            continue;
+        }
+        let _pw = fields.next();
+        let Some(uid_str) = fields.next() else { continue };
+        let Some(gid_str) = fields.next() else { continue };
+        let _gecos = fields.next();
+        let home = fields.next().unwrap_or("/").to_owned();
+        if let (Ok(uid), Ok(gid)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>()) {
+            return Ok(Some((uid, gid, home)));
+        }
+    }
+    Err(BranchPathError::InvalidPath)
+}
+
 fn prepare_exec_command(
     branch: &BranchHandle,
     start_req: &StartRequest,
+    explicit_user: Option<&str>,
 ) -> Result<(tokio::process::Command, PreparedMeta), Box<Response>> {
     let proc_cfg = start_req
         .process
@@ -687,10 +789,42 @@ fn prepare_exec_command(
         )));
     }
 
-    let (default_workdir, mut envs) = branch.runtime.read().map_or_else(
-        |_| (None, BTreeMap::new()),
-        |rt| (rt.default_workdir.clone(), rt.env_vars.clone()),
+    let (default_user, default_workdir, mut envs) = branch.runtime.read().map_or_else(
+        |_| ("root".to_owned(), None, BTreeMap::new()),
+        |rt| (rt.default_user.clone(), rt.default_workdir.clone(), rt.env_vars.clone()),
     );
+    let effective_user = explicit_user
+        .filter(|u| !u.is_empty())
+        .unwrap_or(default_user.as_str())
+        .to_owned();
+
+    let uid_gid = if effective_user == "root" {
+        envs.entry("HOME".into()).or_insert_with(|| "/root".into());
+        envs.entry("USER".into()).or_insert_with(|| "root".into());
+        None
+    } else if branch.keeper_pid.is_some() {
+        match resolve_passwd_user(&branch.root, &effective_user) {
+            Ok(Some((uid, gid, home))) => {
+                envs.entry("HOME".into()).or_insert(home);
+                envs.entry("USER".into()).or_insert_with(|| effective_user.clone());
+                envs.entry("LOGNAME".into()).or_insert(effective_user);
+                (uid != 0 || gid != 0).then_some((uid, gid))
+            }
+            Ok(None) => None,
+            Err(_) => {
+                return Err(Box::new(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "unknown branch user",
+                    false,
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    envs.entry("PATH".into())
+        .or_insert_with(|| DEFAULT_GUEST_PATH.into());
     for (k, v) in &proc_cfg.envs {
         envs.insert(k.clone(), v.clone());
     }
@@ -705,7 +839,8 @@ fn prepare_exec_command(
         keeper_pid: branch.keeper_pid,
         cgroup_path: branch.cgroup_path.clone(),
     };
-    let command = build_branch_command(&spec).map_err(|err| Box::new(map_branch_path_error(err)))?;
+    let command = build_branch_command_with_user(&spec, uid_gid)
+        .map_err(|err| Box::new(map_branch_path_error(err)))?;
     Ok((
         command,
         PreparedMeta {

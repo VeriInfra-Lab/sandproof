@@ -16,6 +16,10 @@ from benchmarks.sosp_eval import (
     run_benchmark,
 )
 from benchmarks.sosp_eval.report import main as report_main
+from benchmarks.sosp_eval.run_msra_baselines import (
+    _parse_docker_size_bytes,
+    build_published_reference_payloads,
+)
 
 
 class SospEvalReportTests(unittest.TestCase):
@@ -205,6 +209,78 @@ class SospEvalReportTests(unittest.TestCase):
         self.assertTrue((out_dir / "sosp_eval.csv").is_file())
         self.assertTrue((out_dir / "sosp_eval.tex").is_file())
 
+
+    def test_distinguishes_same_machine_vs_published_reference_and_diff_cycles(self) -> None:
+        diff_cycles_json = {
+            "mode": "diff",
+            "candidate": "258e0203f05dc28da517df8ca192c8a9f3cf92a0",
+            "passed": True,
+            "cycles": [
+                {
+                    "cycle": 0,
+                    "capture_kind": "Full",
+                    "first_sdk_command_seconds": 0.31,
+                    "pause_public": 19.44,
+                    "resume_to_first_sdk_command_seconds": 5.00,
+                    "standalone_memory_bytes": 2147483648,
+                    "capture_io": {"sampled_peak_volume_growth_bytes": 2147651584},
+                    "continuity": {"ram_nonce_preserved": True, "original_guest_process": True},
+                },
+                {
+                    "cycle": 1,
+                    "capture_kind": "Diff",
+                    "first_sdk_command_seconds": 0.22,
+                    "pause_public": 11.84,
+                    "resume_to_first_sdk_command_seconds": 6.07,
+                    "standalone_memory_bytes": 2147483648,
+                    "capture_io": {"sampled_peak_volume_growth_bytes": 103251968},
+                    "continuity": {"ram_nonce_preserved": True, "original_guest_process": True},
+                },
+                {
+                    "cycle": 2,
+                    "capture_kind": "Diff",
+                    "first_sdk_command_seconds": 0.39,
+                    "pause_public": 11.70,
+                    "resume_to_first_sdk_command_seconds": 5.30,
+                    "standalone_memory_bytes": 2147483648,
+                    "capture_io": {"sampled_peak_volume_growth_bytes": 102739968},
+                    "continuity": {"ram_nonce_preserved": True, "original_guest_process": True},
+                },
+            ],
+        }
+        m2_dict_branches = {
+            "requested_branches": 2,
+            "batch_public_ready_seconds": 0.50,
+            "all_sdk_ready_seconds": 1.20,
+            "branches": [
+                {"branch": "b0", "seconds": {"connect": 0.03, "first_command": 0.25}},
+                {"branch": "b1", "seconds": {"connect": 0.04, "first_command": 0.28}},
+            ],
+            "passed": True,
+        }
+        refs = build_published_reference_payloads()
+        rows = []
+        for payload in (diff_cycles_json, m2_dict_branches, *refs):
+            rows.extend(parse_result_payload(payload))
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0].source, "measured_same_machine")
+        self.assertAlmostEqual(rows[0].pause_save_p50_ms or 0.0, 11700.0, places=1)
+        self.assertEqual(rows[0].crash_recovery_loss_bytes, 0)
+        self.assertAlmostEqual(rows[1].create_p50_ms or 0.0, 250.0, places=1)
+        self.assertEqual(rows[2].source, "published_reference")
+        self.assertEqual(rows[3].source, "published_reference")
+
+        md = render_markdown(rows)
+        self.assertIn("| Same-Machine |", md)
+        self.assertIn("| Published Ref. |", md)
+
+        tex = render_latex(rows)
+        self.assertIn("Published Reference Baselines", tex)
+        self.assertIn("Same-Machine", tex)
+        self.assertIn("Pub. Ref.", tex)
+
+        self.assertEqual(_parse_docker_size_bytes("4.19MB (virtual 69.5MB)"), 4190000)
+        self.assertEqual(_parse_docker_size_bytes("0B (virtual 65.3MB)"), 0)
 
 if __name__ == "__main__":
     unittest.main()

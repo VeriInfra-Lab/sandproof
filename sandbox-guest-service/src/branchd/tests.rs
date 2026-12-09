@@ -378,3 +378,147 @@ async fn branchd_registers_and_serves_64_branches_concurrently() {
     assert_eq!(client.list_branches().await.unwrap().len(), 64);
     server.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn branchd_sdk_251_files_and_proc_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("branchd-sdk251-files.sock");
+    let server = BranchdServer::start(DaemonConfig::with_control_socket(sock.clone())).unwrap();
+    let mut client = ControlClient::connect(&sock).await.unwrap();
+
+    let proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
+    let branch = client
+        .register_branch(RegisterBranchRequest {
+            branch_id: "branch-proc-root".into(),
+            port: 0,
+            bind_host: None,
+            root_path: proc_root.clone(),
+            keeper_pid: None,
+            cgroup_path: None,
+            auth_token: "sdk-251-token".into(),
+            default_user: Some("root".into()),
+            default_workdir: None,
+            env_vars: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(branch.root_path, proc_root);
+
+    let (status, _) = http_exchange(branch.port, "GET", "/health", &[], b"").await;
+    assert_eq!(status, 204);
+
+    let target_file = tmp.path().join("sdk-marker.txt");
+    let target_str = target_file.to_str().unwrap();
+    let multipart_body = concat!(
+        "--SDKBOUND\r\n",
+        "Content-Disposition: form-data; name=\"file\"; filename=\"ignored\"\r\n",
+        "Content-Type: application/octet-stream\r\n\r\n",
+        "sdk-251-content\r\n",
+        "--SDKBOUND--\r\n"
+    );
+    let (status, upload_resp) = http_exchange(
+        branch.port,
+        "POST",
+        &format!("/files?path={target_str}&username=root"),
+        &[
+            ("X-Access-Token", "sdk-251-token"),
+            ("Authorization", "Basic cm9vdDo="),
+            ("Content-Type", "multipart/form-data; boundary=SDKBOUND"),
+        ],
+        multipart_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let uploaded: serde_json::Value = serde_json::from_slice(&upload_resp).unwrap();
+    assert_eq!(uploaded[0]["path"], target_str);
+    assert_eq!(uploaded[0]["type"], "file");
+
+    let (status, body) = http_exchange(
+        branch.port,
+        "GET",
+        &format!("/files?path={target_str}&username=root"),
+        &[("X-Access-Token", "sdk-251-token")],
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"sdk-251-content");
+
+    let stat_req = serde_json::to_vec(&serde_json::json!({"path": target_str})).unwrap();
+    let (status, stat_body) = http_exchange(
+        branch.port,
+        "POST",
+        "/filesystem.Filesystem/Stat",
+        &[
+            ("X-Access-Token", "sdk-251-token"),
+            ("Content-Type", "application/json"),
+            ("Connect-Protocol-Version", "1"),
+        ],
+        &stat_req,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let stat_val: serde_json::Value = serde_json::from_slice(&stat_body).unwrap();
+    assert_eq!(stat_val["entry"]["path"], target_str);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn branchd_sdk_251_connect_json_exec_and_proto_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("branchd-sdk251-exec.sock");
+    let root = tmp.path().join("branch_root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("msg.txt"), b"sdk-251-exec").unwrap();
+
+    let server = BranchdServer::start(DaemonConfig::with_control_socket(sock.clone())).unwrap();
+    let mut client = ControlClient::connect(&sock).await.unwrap();
+    let branch = register_test_branch(&mut client, "branch-exec", root, "sdk-251-token").await;
+
+    let start_json = br#"{"process":{"cmd":"/bin/sh","args":["-c","cat msg.txt"]},"stdin":false}"#;
+    let (status, body) = http_exchange(
+        branch.port,
+        "POST",
+        "/process.Process/Start",
+        &[
+            ("X-Access-Token", "sdk-251-token"),
+            ("Authorization", "Basic cm9vdDo="),
+            ("Content-Type", "application/connect+json"),
+            ("Connect-Protocol-Version", "1"),
+            ("Keepalive-Ping-Interval", "50"),
+        ],
+        &connect_frame(start_json),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let frames = decode_connect_frames(&body);
+    let mut stdout_collected = Vec::new();
+    for (flags, payload) in &frames {
+        if *flags == 0 {
+            let val: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            if let Some(b64) = val["event"]["data"]["stdout"].as_str() {
+                use base64::Engine;
+                stdout_collected.extend_from_slice(
+                    &base64::engine::general_purpose::STANDARD.decode(b64).unwrap(),
+                );
+            }
+        }
+    }
+    assert_eq!(stdout_collected, b"sdk-251-exec");
+
+    let (status, _) = http_exchange(
+        branch.port,
+        "POST",
+        "/process.Process/Start",
+        &[
+            ("X-Access-Token", "sdk-251-token"),
+            ("Content-Type", "application/connect+proto"),
+        ],
+        &connect_frame(b"\x0a\x00"),
+    )
+    .await;
+    assert_eq!(status, 415);
+
+    server.shutdown().await;
+}
