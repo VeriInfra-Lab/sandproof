@@ -860,6 +860,12 @@ impl Runtime {
         self.cleanup_for_owner_with_gate(id, 0, Some(gate))
     }
 
+    /// Whether this runtime configuration manages a private network namespace.
+    #[must_use]
+    pub const fn has_private_netns(&self) -> bool {
+        self.config.private_netns.is_some()
+    }
+
     fn cleanup_for_owner(&self, id: &str, owner: u32) -> Result<(), RuntimeError> {
         self.cleanup_for_owner_with_gate(id, owner, None)
     }
@@ -1447,7 +1453,6 @@ impl Runtime {
                 RuntimeError::Io(error)
             }
         })?;
-        File::open(self.config.chroot_base.join(".claims").join(id))?.sync_all()?;
         let record: ProcessRecord = serde_json::from_reader(file)?;
         if record.resource_id != id || record.pid == 0 || record.start_time_ticks == 0 {
             return Err(RuntimeError::IdentityMismatch("record fields"));
@@ -1987,6 +1992,8 @@ fn netns_has_processes_via_proc(expected_dev: u64, expected_ino: u64) -> Option<
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::SRCH) => {}
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => {}
             Err(_) => return None,
         }
@@ -2744,6 +2751,60 @@ mod console_policy_tests {
         );
         assert!(serde_json::from_str::<ConsolePolicy>("\"file\"").is_err());
         assert!(serde_json::from_str::<ConsolePolicy>("\"bounded_tail\"").is_err());
+    }
+}
+
+#[cfg(test)]
+mod p3_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn has_private_netns_and_read_record_without_claim_dir_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "vm-p3-read";
+        let claim = dir.path().join(".claims").join(id);
+        fs::create_dir_all(&claim).unwrap();
+        let record = ProcessRecord {
+            resource_id: id.into(),
+            pid: 12345,
+            start_time_ticks: 67890,
+            boot_id: "11111111-2222-4333-8444-555555555555".into(),
+            launch_cpu_domain: vec![0],
+        };
+        write_new_record(&claim.join("record.json"), &record).unwrap();
+
+        let base_cfg = RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
+            workcheckpoint_kernel: None,
+            guest_instance_id: "guest".into(),
+            console_policy: Some(ConsolePolicy::Discard),
+            host_slot: None,
+            jailer: PathBuf::from("/usr/bin/true"),
+            firecracker: PathBuf::from("/usr/bin/firecracker"),
+            chroot_base: dir.path().to_path_buf(),
+            kernel: PathBuf::new(),
+            rootfs: PathBuf::new(),
+            vm_uid: 10001,
+            vm_gid: 10001,
+            vcpu_count: 1,
+            memory_mib: 128,
+            host_resources: None,
+            private_netns: None,
+            access_token_hash: None,
+        };
+        let rt_no_net = Runtime {
+            config: base_cfg.clone(),
+        };
+        assert!(!rt_no_net.has_private_netns());
+        assert_eq!(rt_no_net.read_record(id).unwrap(), record);
+
+        let rt_net = Runtime {
+            config: RuntimeConfig {
+                private_netns: Some(PathBuf::from(format!("/run/netns/{id}"))),
+                ..base_cfg
+            },
+        };
+        assert!(rt_net.has_private_netns());
     }
 }
 

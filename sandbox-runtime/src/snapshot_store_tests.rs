@@ -1409,3 +1409,49 @@ fn merkle_4m_store_stage_and_cold_bundle_open_round_trip() {
         .unwrap();
     assert_eq!(opened.measurements(), measured);
 }
+
+#[test]
+fn unobserved_batch_copy_and_syncfs_publish_preserve_permissions_and_cold_reopen() {
+    let fixture = Fixture::new();
+    let store = fixture.open().with_digest_scheme(DigestScheme::Merkle4M);
+    let key = [88; 32];
+    let mut state_src = fixture.source("batch-state.bin", b"state-payload");
+    let mut mem_src = fixture.source("batch-mem.bin", &vec![0x5A; 131_072]);
+    let mut disk_src = fixture.source("batch-disk.img", &vec![0xA5; 262_144]);
+
+    let mut stage = store.begin(key).unwrap();
+    let measured = stage
+        .copy_artifacts_observing(
+            &mut [
+                (&mut state_src, fixture.owner, SnapshotArtifact::State, 1024),
+                (&mut mem_src, fixture.owner, SnapshotArtifact::Memory, 262_144),
+                (&mut disk_src, fixture.owner, SnapshotArtifact::Disk(0), 524_288),
+            ],
+            None,
+        )
+        .unwrap();
+    stage.publish(b"batch manifest", &measured).unwrap();
+
+    let bundle_dir = fixture.store.join(key_name("capture-", &key));
+    assert_eq!(bundle_dir.metadata().unwrap().mode() & 0o777, 0o500);
+    for name in ["manifest.json", "state.bin", "memory.bin", "disk-0.img"] {
+        assert_eq!(
+            bundle_dir.join(name).metadata().unwrap().mode() & 0o777,
+            0o400
+        );
+    }
+
+    let cold = fixture.open().with_digest_scheme(DigestScheme::Merkle4M);
+    let opened = cold
+        .open_bundle(
+            key,
+            BundleReadLimits {
+                state_bytes: 1024,
+                memory_bytes: 262_144,
+                disk_bytes: 524_288,
+            },
+        )
+        .unwrap();
+    assert_eq!(opened.manifest_bytes(), b"batch manifest");
+    assert_eq!(opened.measurements(), measured);
+}

@@ -106,7 +106,7 @@ impl LinuxWorker {
             .join(&name);
         require_absent(&jail)?;
         require_absent(Path::new(&format!("/run/netns/{name}")))?;
-        if !runtime.uplink_resources_absent(&name)? {
+        if !(mutated && runtime.has_private_netns() || runtime.uplink_resources_absent(&name)?) {
             return Err("Unload cleanup uplink remains".into());
         }
         self.require_fence(sandbox, epoch, false)?;

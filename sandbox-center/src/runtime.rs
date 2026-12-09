@@ -323,6 +323,24 @@ struct ObservationWork {
     handle: tokio::runtime::Handle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoundOutcome {
+    Shutdown,
+    Woken,
+    Timer,
+}
+
+const FAST_RECONCILE_INTERVAL: Duration = Duration::from_millis(75);
+const FAST_RECONCILE_WINDOW: Duration = Duration::from_secs(15);
+
+fn should_refresh_observation(
+    last_refresh: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    interval: Duration,
+) -> bool {
+    last_refresh.is_none_or(|prev| now.saturating_duration_since(prev) >= interval)
+}
+
 async fn coordinate(
     application: Arc<Application>,
     observation: ObservationWork,
@@ -330,29 +348,72 @@ async fn coordinate(
     interval: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), &'static str> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let wakeup = Arc::clone(application.lifecycle_wakeup());
+    let mut last_refresh: Option<tokio::time::Instant> = None;
+    let mut fast_until: Option<tokio::time::Instant> = None;
     while !*shutdown.borrow() {
+        let now = tokio::time::Instant::now();
+        let do_refresh = should_refresh_observation(last_refresh, now, interval);
+        if do_refresh {
+            last_refresh = Some(now);
+        }
+        let round_interval = if fast_until.is_some_and(|deadline| now < deadline) {
+            interval.min(FAST_RECONCILE_INTERVAL)
+        } else {
+            fast_until = None;
+            interval
+        };
         let app = Arc::clone(&application);
         let observation = observation.clone();
-        let keep_running = observation_round_with_wakeup(
+        let has_pending = Arc::new(AtomicBool::new(false));
+        let has_pending_flag = Arc::clone(&has_pending);
+        let check_pending = fast_until.is_some();
+        let outcome = observation_round_outcome(
             &admission,
-            interval,
+            round_interval,
             shutdown,
             Some(&wakeup),
             move || {
-                app.lifecycle_background_round(|| {
-                    observation::refresh(
-                        &observation.authority,
-                        &observation.hosts,
-                        observation.policy,
-                        &observation.handle,
-                    )
-                });
+                let pending = if do_refresh {
+                    if check_pending {
+                        app.lifecycle_background_round_has_pending(|| {
+                            observation::refresh(
+                                &observation.authority,
+                                &observation.hosts,
+                                observation.policy,
+                                &observation.handle,
+                            )
+                        })
+                    } else {
+                        app.lifecycle_background_round(|| {
+                            observation::refresh(
+                                &observation.authority,
+                                &observation.hosts,
+                                observation.policy,
+                                &observation.handle,
+                            )
+                        });
+                        false
+                    }
+                } else {
+                    app.lifecycle_background_round_has_pending(|| Ok(()))
+                };
+                has_pending_flag.store(pending, Ordering::Relaxed);
             },
         )
         .await?;
-        if !keep_running {
-            break;
+        match outcome {
+            RoundOutcome::Shutdown => break,
+            RoundOutcome::Woken => {
+                fast_until = Some(tokio::time::Instant::now() + FAST_RECONCILE_WINDOW);
+            }
+            RoundOutcome::Timer => {
+                if !has_pending.load(Ordering::Relaxed) {
+                    fast_until = None;
+                }
+            }
         }
     }
     Ok(())
@@ -375,6 +436,19 @@ async fn observation_round_with_wakeup(
     wakeup: Option<&tokio::sync::Notify>,
     work: impl FnOnce() + Send + 'static,
 ) -> Result<bool, &'static str> {
+    Ok(
+        observation_round_outcome(admission, interval, shutdown, wakeup, work).await?
+            != RoundOutcome::Shutdown,
+    )
+}
+
+async fn observation_round_outcome(
+    admission: &RequestAdmission,
+    interval: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+    wakeup: Option<&tokio::sync::Notify>,
+    work: impl FnOnce() + Send + 'static,
+) -> Result<RoundOutcome, &'static str> {
     // The configured scan interval starts with the round, not after its I/O.
     // A slow original status call must not consume most of its health window
     // and then wait another full interval. There is only one actual worker:
@@ -389,9 +463,9 @@ async fn observation_round_with_wakeup(
     };
     tokio::select! {
         biased;
-        () = wait_shutdown(shutdown) => Ok(false),
-        () = woken => Ok(true),
-        () = tokio::time::sleep_until(next) => Ok(true),
+        () = wait_shutdown(shutdown) => Ok(RoundOutcome::Shutdown),
+        () = woken => Ok(RoundOutcome::Woken),
+        () = tokio::time::sleep_until(next) => Ok(RoundOutcome::Timer),
     }
 }
 
@@ -596,5 +670,52 @@ mod tests {
             "wakeup took {:?} instead of <50ms",
             started.elapsed()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_refresh_observation_skips_early_wakeup_and_refreshes_after_interval() {
+        let interval = Duration::from_secs(1);
+        let t0 = tokio::time::Instant::now();
+        assert!(should_refresh_observation(None, t0, interval));
+        assert!(!should_refresh_observation(
+            Some(t0),
+            t0 + Duration::from_millis(75),
+            interval
+        ));
+        assert!(!should_refresh_observation(
+            Some(t0),
+            t0 + Duration::from_millis(999),
+            interval
+        ));
+        assert!(should_refresh_observation(Some(t0), t0 + interval, interval));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn observation_round_outcome_distinguishes_woken_and_timer() {
+        let admission = Arc::new(RequestAdmission::default());
+        let (_shutdown, mut receiver) = watch::channel(false);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        notify.notify_one();
+        let outcome = observation_round_outcome(
+            &admission,
+            Duration::from_secs(5),
+            &mut receiver,
+            Some(&notify),
+            || {},
+        )
+        .await
+        .unwrap();
+        assert!(outcome == RoundOutcome::Woken);
+
+        let timer_outcome = observation_round_outcome(
+            &admission,
+            Duration::from_millis(10),
+            &mut receiver,
+            Some(&notify),
+            || {},
+        )
+        .await
+        .unwrap();
+        assert!(timer_outcome == RoundOutcome::Timer);
     }
 }
