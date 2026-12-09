@@ -1,6 +1,7 @@
 -- Repository-level concrete external function definitions for `sandproof_controller_service`.
 -- Axiom-free definitions for Rust stdlib combinators and cross-crate derived `PartialEq` / pure accessors.
 import Aeneas
+import Extracted.SandboxControllerCore.FunsExternal
 import Extracted.SandproofControllerService.Types
 open Aeneas Aeneas.Std Result ControlFlow Error
 open Extracted.SandproofControllerService
@@ -18,15 +19,6 @@ set_option maxRecDepth 2048
 
 noncomputable section
 
-@[rust_fun "core::option::{core::option::Option<@T>}::is_some_and"]
-def core.option.Option.is_some_and
-  {T : Type} {T1 : Type} (opsfunctionFnOnceT1TupleTBoolInst :
-  core.ops.function.FnOnce T1 T Bool)
-  (opt : Option T) (f : T1) : Result Bool :=
-  match opt with
-  | none => ok false
-  | some x => opsfunctionFnOnceT1TupleTBoolInst.call_once f x
-
 @[rust_fun "core::option::{core::option::Option<@T>}::map"]
 def core.option.Option.map
   {T : Type} {U : Type} {F : Type} (opsfunctionFnOnceFTupleTUInst :
@@ -37,16 +29,6 @@ def core.option.Option.map
   | some x => do
     let y ← opsfunctionFnOnceFTupleTUInst.call_once f x
     ok (some y)
-
-@[rust_fun
-  "core::option::{core::cmp::PartialEq<core::option::Option<@T>, core::option::Option<@T>>}::eq"]
-def core.option.Option.Insts.CoreCmpPartialEqOption.eq
-  {T : Type} (cmpPartialEqInst : core.cmp.PartialEq T T)
-  (a b : Option T) : Result Bool :=
-  match a, b with
-  | none, none => ok true
-  | some x, some y => cmpPartialEqInst.eq x y
-  | _, _ => ok false
 
 @[rust_fun "core::result::{core::result::Result<@T, @E>}::ok"]
 def core.result.Result.ok
