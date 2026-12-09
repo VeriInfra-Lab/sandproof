@@ -3,6 +3,7 @@
 # Local developer shortcut only — does NOT replace Linux full checks (scripts/check-function.sh)
 # or promotion E2E acceptance.
 set -euo pipefail
+umask 077
 
 PROJECT_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
@@ -22,7 +23,7 @@ export CARGO_PROFILE_DEV_DEBUG=1
 export CARGO_PROFILE_TEST_DEBUG=1
 
 "${CARGO_CMD[@]}" fmt --all -- --check
-"${CARGO_CMD[@]}" clippy "${KERNEL_PACKAGES[@]}" --lib --tests --locked -- -D warnings
+"${CARGO_CMD[@]}" clippy "${KERNEL_PACKAGES[@]}" --lib --bins --locked -- -D warnings
 "${CARGO_CMD[@]}" test "${KERNEL_PACKAGES[@]}" --lib --locked --no-fail-fast
 
 echo "v0.3 kernel local checks passed (5 crates: protocol, center-core, center-store, controller-core, controller-service)."

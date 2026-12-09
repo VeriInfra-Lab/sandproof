@@ -112,7 +112,7 @@ jobs:
   pr-title:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: [self-hosted, Linux, X64, sandproof-ci-title]
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -120,6 +120,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            tools
       - name: Read the original promotion PR for the queue commit
         if: github.event_name == 'merge_group'
         env:
@@ -135,7 +137,7 @@ jobs:
   pr-policy:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: [self-hosted, Linux, X64, sandproof-ci-policy]
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -143,6 +145,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            tools
       - name: Read the original promotion PR for the queue commit
         if: github.event_name == 'merge_group'
         env:
