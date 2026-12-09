@@ -6,9 +6,27 @@ struct BoundedWriter {
     limit: usize,
 }
 
+pub(crate) fn bounded_write_permits(current_len: usize, incoming_len: usize, limit: usize) -> bool {
+    incoming_len <= limit.saturating_sub(current_len)
+}
+
+pub(crate) fn decode_frame_bounds_ok(len: usize, limit: usize) -> bool {
+    len > 0 && len <= limit
+}
+
+pub(crate) fn encode_preconditions(profile_ok: bool, state_valid: bool) -> Result<(), StoreError> {
+    if !profile_ok {
+        return Err(StoreError::UnsupportedProfile);
+    }
+    if !state_valid {
+        return Err(StoreError::InvalidState);
+    }
+    Ok(())
+}
+
 impl Write for BoundedWriter {
     fn write(&mut self, value: &[u8]) -> io::Result<usize> {
-        if value.len() > self.limit.saturating_sub(self.bytes.len()) {
+        if !bounded_write_permits(self.bytes.len(), value.len(), self.limit) {
             return Err(io::Error::other("center block capacity exhausted"));
         }
         self.bytes.extend_from_slice(value);
@@ -22,9 +40,7 @@ impl Write for BoundedWriter {
 
 pub(crate) fn encode<T: ControlState>(state: &T, limit: usize) -> Result<Vec<u8>, StoreError> {
     state.check_supported_profiles()?;
-    if !state.is_valid() {
-        return Err(StoreError::InvalidState);
-    }
+    encode_preconditions(true, state.is_valid())?;
     let mut writer = BoundedWriter {
         bytes: Vec::new(),
         limit,
@@ -42,7 +58,7 @@ pub(crate) fn encode<T: ControlState>(state: &T, limit: usize) -> Result<Vec<u8>
 }
 
 pub(crate) fn decode<T: ControlState>(value: &[u8], limit: usize) -> Result<T, StoreError> {
-    if value.is_empty() || value.len() > limit {
+    if !decode_frame_bounds_ok(value.len(), limit) {
         return Err(StoreError::InvalidRecord);
     }
     let state: T = serde_json::from_slice(value).map_err(|_| StoreError::InvalidRecord)?;

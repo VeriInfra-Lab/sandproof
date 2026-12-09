@@ -14,6 +14,38 @@ fn same_lifetime(left: &CurrentReadyFacts, right: &CurrentReadyFacts) -> bool {
         && left.startup_deadline_ms == right.startup_deadline_ms
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalObservationDecision {
+    NoOp,
+    StartRetention,
+    RecordTerminal,
+}
+
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn decide_terminal_observation(
+    matches_request: bool,
+    is_pending: bool,
+    is_cleaned: bool,
+    retention_started: bool,
+    acceptance_times_ok: bool,
+    recorded_at_ms: u64,
+    now_ms: u64,
+) -> Result<TerminalObservationDecision, DecisionError> {
+    if !matches_request {
+        return Err(DecisionError::Stale);
+    }
+    if is_pending {
+        return Ok(TerminalObservationDecision::NoOp);
+    }
+    if is_cleaned {
+        if retention_started || !acceptance_times_ok || now_ms < recorded_at_ms {
+            return Ok(TerminalObservationDecision::NoOp);
+        }
+        return Ok(TerminalObservationDecision::StartRetention);
+    }
+    Ok(TerminalObservationDecision::RecordTerminal)
+}
+
 impl CenterState {
     /// Save the exact pre-admission refusal and its original termination
     /// responsibility together. Reservations remain until real Cleaned.
@@ -162,34 +194,45 @@ impl CenterState {
         let index = self.index(&binding.key.owner, binding.session.as_protocol_id())?;
         let record = &self.sandboxes[index];
         let current = record.operations.last().ok_or(DecisionError::Invalid)?;
-        if !result.matches_request(current.intent()) {
-            return Err(DecisionError::Stale);
-        }
-        if result.status == TerminalStatus::Pending {
-            return Ok(self.clone());
-        }
-        if record.phase() == SessionPhase::Cleaned {
+        let matches_request = result.matches_request(current.intent());
+        let is_pending = result.status == TerminalStatus::Pending;
+        let is_cleaned = record.phase() == SessionPhase::Cleaned;
+        let (retention_started, recorded_at_ms) = if is_cleaned {
             let retained = current.terminal.as_ref().ok_or(DecisionError::Invalid)?;
-            if retained.retention_started_at_ms.is_some()
-                || !record.acceptance_times_not_after(now_ms)
-                || now_ms < retained.recorded_at_ms
-            {
-                return Ok(self.clone());
+            (
+                retained.retention_started_at_ms.is_some(),
+                retained.recorded_at_ms,
+            )
+        } else {
+            (false, 0)
+        };
+        match decide_terminal_observation(
+            matches_request,
+            is_pending,
+            is_cleaned,
+            retention_started,
+            record.acceptance_times_not_after(now_ms),
+            recorded_at_ms,
+            now_ms,
+        )? {
+            TerminalObservationDecision::NoOp => return Ok(self.clone()),
+            TerminalObservationDecision::StartRetention => {
+                let mut next = self.clone();
+                let saved = next.sandboxes[index]
+                    .operations
+                    .last_mut()
+                    .ok_or(DecisionError::Invalid)?
+                    .terminal
+                    .as_mut()
+                    .ok_or(DecisionError::Invalid)?;
+                saved.retention_started_at_ms = Some(now_ms);
+                saved.retain_until_ms = now_ms.checked_add(self.bounds.result_retention_ms);
+                if !next.is_valid() {
+                    return Err(DecisionError::Invalid);
+                }
+                return Ok(next);
             }
-            let mut next = self.clone();
-            let saved = next.sandboxes[index]
-                .operations
-                .last_mut()
-                .ok_or(DecisionError::Invalid)?
-                .terminal
-                .as_mut()
-                .ok_or(DecisionError::Invalid)?;
-            saved.retention_started_at_ms = Some(now_ms);
-            saved.retain_until_ms = now_ms.checked_add(self.bounds.result_retention_ms);
-            if !next.is_valid() {
-                return Err(DecisionError::Invalid);
-            }
-            return Ok(next);
+            TerminalObservationDecision::RecordTerminal => {}
         }
         let mut next = self.clone();
         // Preserve a real completed fact even if a clock fault makes safe

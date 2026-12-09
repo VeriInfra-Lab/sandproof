@@ -226,10 +226,70 @@ impl LifecycleOperationRecord {
         &self,
         submission: &LifecycleSubmission,
     ) -> Result<AcceptedLifecycleIntent, DecisionError> {
-        if self.submission != *submission {
-            return Err(DecisionError::Conflict);
+        replay_operation(self, submission)
+    }
+}
+
+pub(crate) fn replay_operation(
+    record: &LifecycleOperationRecord,
+    submission: &LifecycleSubmission,
+) -> Result<AcceptedLifecycleIntent, DecisionError> {
+    if record.submission != *submission {
+        return Err(DecisionError::Conflict);
+    }
+    Ok(record.intent.clone())
+}
+
+pub(crate) fn sandbox_operation_index(
+    operations: &[LifecycleOperationRecord],
+    key: &OperationKey,
+) -> Option<usize> {
+    let mut index = 0;
+    while index < operations.len() {
+        if operations[index].intent.request.binding.key == *key {
+            return Some(index);
         }
-        Ok(self.intent.clone())
+        index += 1;
+    }
+    None
+}
+
+pub(crate) fn sandbox_phase_of(
+    last: Option<&LifecycleOperationRecord>,
+    released: bool,
+) -> SessionPhase {
+    let Some(operation) = last else {
+        return SessionPhase::Creating;
+    };
+    if operation.resume_state_lost {
+        return SessionPhase::StateLost;
+    }
+    match &operation.intent.request.operation {
+        LifecycleOperation::Create { .. }
+        | LifecycleOperation::Renew { .. }
+        | LifecycleOperation::Resume { .. }
+            if operation.running.is_some() =>
+        {
+            SessionPhase::Running
+        }
+        LifecycleOperation::Create { .. } => SessionPhase::Creating,
+        LifecycleOperation::Renew { .. } => SessionPhase::Renewing,
+        LifecycleOperation::Destroy {} if released => SessionPhase::Cleaned,
+        LifecycleOperation::Destroy {} => SessionPhase::Terminating,
+        LifecycleOperation::Unload { .. } if operation.running().is_some() => SessionPhase::Running,
+        LifecycleOperation::Unload { .. }
+            if matches!(
+                operation.unloaded.as_ref(),
+                Some(o) if matches!(
+                    o.outcome,
+                    sandproof_protocol::lifecycle::UnloadOutcome::Unloaded { .. }
+                )
+            ) =>
+        {
+            SessionPhase::Unloaded
+        }
+        LifecycleOperation::Unload { .. } => SessionPhase::Unloading,
+        LifecycleOperation::Resume { .. } => SessionPhase::Resuming,
     }
 }
 impl Sandbox {
@@ -239,15 +299,7 @@ impl Sandbox {
     }
     /// Resolve the same first match before borrowing its returned row.
     fn operation_index(&self, key: &OperationKey) -> Option<usize> {
-        let mut index = 0;
-        let mut found = None;
-        while found.is_none() && index < self.operations.len() {
-            if self.operations[index].intent.request.binding.key == *key {
-                found = Some(index);
-            }
-            index += 1;
-        }
-        found
+        sandbox_operation_index(&self.operations, key)
     }
     #[must_use]
     pub fn operations(&self) -> &[LifecycleOperationRecord] {
@@ -267,39 +319,7 @@ impl Sandbox {
     }
     #[must_use]
     pub fn phase(&self) -> SessionPhase {
-        let Some(operation) = self.operations.last() else {
-            return SessionPhase::Creating;
-        };
-        if operation.resume_state_lost {
-            return SessionPhase::StateLost;
-        }
-        match &operation.intent.request.operation {
-            LifecycleOperation::Create { .. }
-            | LifecycleOperation::Renew { .. }
-            | LifecycleOperation::Resume { .. }
-                if operation.running.is_some() =>
-            {
-                SessionPhase::Running
-            }
-            LifecycleOperation::Create { .. } => SessionPhase::Creating,
-            LifecycleOperation::Renew { .. } => SessionPhase::Renewing,
-            LifecycleOperation::Destroy {} if self.released() => SessionPhase::Cleaned,
-            LifecycleOperation::Destroy {} => SessionPhase::Terminating,
-            LifecycleOperation::Unload { .. } if operation.running().is_some() => {
-                SessionPhase::Running
-            }
-            LifecycleOperation::Unload { .. }
-                if operation
-                    .unloaded
-                    .as_ref()
-                    .and_then(|o| o.outcome.unloaded())
-                    .is_some() =>
-            {
-                SessionPhase::Unloaded
-            }
-            LifecycleOperation::Unload { .. } => SessionPhase::Unloading,
-            LifecycleOperation::Resume { .. } => SessionPhase::Resuming,
-        }
+        sandbox_phase_of(self.operations.last(), self.released())
     }
     #[must_use]
     pub fn current_version(&self) -> Option<u64> {
@@ -457,7 +477,10 @@ pub fn next_lifecycle_version(expected: u64, current: u64) -> Result<u64, Decisi
 pub(crate) fn normalized_renewal_end(now_ms: u64, seconds: u64, maximum_ms: u64) -> u64 {
     let requested = u128::from(now_ms) + u128::from(seconds) * 1000;
     // The minimum is at most the original U64 maximum, so narrowing is exact.
-    u64::try_from(requested.min(u128::from(maximum_ms))).expect("bounded by original U64 maximum")
+    match u64::try_from(requested.min(u128::from(maximum_ms))) {
+        Ok(value) => value,
+        Err(_) => maximum_ms,
+    }
 }
 
 impl CenterState {

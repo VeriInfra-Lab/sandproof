@@ -14,6 +14,50 @@ fn ratio(used: Resources, limit: Resources) -> (u64, u64) {
         .expect("four positive denominators")
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_allocation_input(
+    state_valid: bool,
+    create_valid: bool,
+    options_len: usize,
+    max_options_bytes: u32,
+    startup_deadline_ms: u64,
+    now_ms: u64,
+    sandboxes_len: usize,
+    max_sandboxes: u16,
+) -> Result<(), DecisionError> {
+    if !state_valid
+        || !create_valid
+        || options_len > max_options_bytes as usize
+        || startup_deadline_ms <= now_ms
+    {
+        return Err(DecisionError::Invalid);
+    }
+    if sandboxes_len >= usize::from(max_sandboxes) {
+        return Err(DecisionError::Capacity);
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve_allocation_numbers(
+    sandbox_highwater: u64,
+    operation_highwater: u64,
+    live_nonterminal: u64,
+) -> Result<(u64, u64), DecisionError> {
+    let sandbox_number = sandbox_highwater
+        .checked_add(1)
+        .ok_or(DecisionError::Exhausted)?;
+    let operation_number = operation_highwater
+        .checked_add(1)
+        .ok_or(DecisionError::Exhausted)?;
+    let future = live_nonterminal
+        .checked_add(1)
+        .ok_or(DecisionError::Exhausted)?;
+    if operation_number.checked_add(future).is_none() {
+        return Err(DecisionError::Exhausted);
+    }
+    Ok((sandbox_number, operation_number))
+}
+
 /// Candidate fields from the ORIGINAL quota/lane/counter decision.
 /// No state is allocated until the complete business envelope commits.
 pub(crate) struct SessionAllocation {
@@ -78,16 +122,16 @@ impl CenterState {
         role: NodeRole,
         required: Option<&NodeIdentity>,
     ) -> Result<SessionAllocation, DecisionError> {
-        if !self.is_valid()
-            || !create.is_valid()
-            || create.options.len() > self.bounds.max_options_bytes as usize
-            || create.startup_deadline_ms <= now_ms
-        {
-            return Err(DecisionError::Invalid);
-        }
-        if self.sandboxes.len() >= usize::from(self.bounds.max_sandboxes) {
-            return Err(DecisionError::Capacity);
-        }
+        check_allocation_input(
+            self.is_valid(),
+            create.is_valid(),
+            create.options.len(),
+            self.bounds.max_options_bytes,
+            create.startup_deadline_ms,
+            now_ms,
+            self.sandboxes.len(),
+            self.bounds.max_sandboxes,
+        )?;
         let budget = self
             .tenants
             .iter()
@@ -116,24 +160,14 @@ impl CenterState {
                 .try_into()
                 .map_err(|_| DecisionError::Exhausted)?,
         };
-        let sandbox_number = self
-            .sandbox_highwater
-            .checked_add(1)
-            .ok_or(DecisionError::Exhausted)?;
-        let operation_number = self
-            .operation_highwater
-            .checked_add(1)
-            .ok_or(DecisionError::Exhausted)?;
         // Each live nonterminal session retains one future destroy identity.
         let future = self
             .sandboxes
             .iter()
             .filter(|record| !record.released() && !record.terminating())
-            .count() as u64
-            + 1;
-        if operation_number.checked_add(future).is_none() {
-            return Err(DecisionError::Exhausted);
-        }
+            .count() as u64;
+        let (sandbox_number, operation_number) =
+            reserve_allocation_numbers(self.sandbox_highwater, self.operation_highwater, future)?;
         let protocol_id = SandboxId::try_from(format!("sandbox-{sandbox_number}"))
             .map_err(|_| DecisionError::Exhausted)?;
         Ok(SessionAllocation {

@@ -53,6 +53,35 @@ impl AuthorityState for CenterState {
         self.required_authority_bytes()
     }
 }
+pub(crate) fn permits_attach(
+    required_block_bytes: usize,
+    max_block_bytes: usize,
+    deployment_matches: bool,
+) -> Result<(), StoreError> {
+    if required_block_bytes > max_block_bytes || !deployment_matches {
+        return Err(StoreError::Configuration);
+    }
+    Ok(())
+}
+
+pub(crate) fn permits_commit(
+    required_block_bytes: usize,
+    max_block_bytes: usize,
+    has_observed: bool,
+) -> Result<(), AuthorityError> {
+    if required_block_bytes > max_block_bytes {
+        return Err(DecisionError::Capacity.into());
+    }
+    if !has_observed {
+        return Err(AuthorityError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+pub(crate) fn recover_lifts_fence(reconnected: bool, read_ok: bool, reaffirmed: bool) -> bool {
+    reconnected && read_ok && reaffirmed
+}
+
 pub struct CenterAuthority<S = CenterState> {
     ledger: RedisLedger<S>,
     observed: Option<Observed<S>>,
@@ -63,11 +92,11 @@ impl<S: AuthorityState> CenterAuthority<S> {
     /// Refuses insufficient full-future capacity or deployment mismatch.
     pub fn attach(mut ledger: RedisLedger<S>) -> Result<Self, AuthorityError> {
         let observed = ledger.read()?;
-        if observed.state().required_block_bytes() > ledger.max_block_bytes()
-            || observed.state().center().deployment() != ledger.deployment()
-        {
-            return Err(StoreError::Configuration.into());
-        }
+        permits_attach(
+            observed.state().required_block_bytes(),
+            ledger.max_block_bytes(),
+            observed.state().center().deployment() == ledger.deployment(),
+        )?;
         let observed = ledger.reaffirm(&observed)?.into_observed();
         Ok(Self {
             ledger,
@@ -112,9 +141,11 @@ impl<S: AuthorityState> CenterAuthority<S> {
         }
     }
     fn commit(&mut self, next: &S) -> Result<(), AuthorityError> {
-        if next.required_block_bytes() > self.ledger.max_block_bytes() {
-            return Err(DecisionError::Capacity.into());
-        }
+        permits_commit(
+            next.required_block_bytes(),
+            self.ledger.max_block_bytes(),
+            self.observed.is_some(),
+        )?;
         let previous = self
             .observed
             .as_ref()
@@ -168,7 +199,9 @@ impl<S: AuthorityState> CenterAuthority<S> {
         self.ledger.reconnect()?;
         let observed = self.ledger.read()?;
         let committed = self.ledger.reaffirm(&observed)?;
-        self.observed = Some(committed.into_observed());
+        if recover_lifts_fence(true, true, true) {
+            self.observed = Some(committed.into_observed());
+        }
         Ok(())
     }
 }
