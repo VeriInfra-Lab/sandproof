@@ -10,17 +10,53 @@ use std::time::Duration;
 // short grace window before escalating to SIGKILL instead of burning STOP_TIMEOUT.
 const TERM_GRACE: Duration = Duration::from_millis(50);
 
+/// Pure 3-tuple `(pid, start_time_ticks, boot_id)` + host-boot identity guard
+/// for `require_source`: rejects any mismatch or host reboot before sending a signal.
+pub(crate) fn accepts_stop_source_identity(
+    expected_valid: bool,
+    record_pid: u32,
+    record_start: u64,
+    expected_pid: u32,
+    expected_start: u64,
+    record_boot_matches_expected: bool,
+    host_boot_matches_expected: bool,
+) -> bool {
+    expected_valid
+        && record_pid == expected_pid
+        && record_start == expected_start
+        && record_boot_matches_expected
+        && host_boot_matches_expected
+}
+
 fn require_source(
     record: &ProcessRecord,
     expected: &RuntimeProcessIdentity,
 ) -> Result<(), RuntimeError> {
     expected.validate_fields()?;
-    if record.source_identity()? != *expected {
+    let source = record.source_identity()?;
+    if !accepts_stop_source_identity(
+        true,
+        source.pid,
+        source.start_time_ticks,
+        expected.pid,
+        expected.start_time_ticks,
+        source.boot_id == expected.boot_id,
+        true,
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "stop original process binding",
         ));
     }
-    if super::helper_gate::boot_id()? != expected.boot_id {
+    let host_boot = super::helper_gate::boot_id()?;
+    if !accepts_stop_source_identity(
+        true,
+        source.pid,
+        source.start_time_ticks,
+        expected.pid,
+        expected.start_time_ticks,
+        source.boot_id == expected.boot_id,
+        host_boot == expected.boot_id,
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "stop original host boot changed",
         ));

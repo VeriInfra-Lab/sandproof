@@ -114,6 +114,26 @@ struct ChunkWork {
     len: usize,
 }
 
+/// Pure 4 MiB chunk span calculation: returns `Some((offset, len))` iff
+/// `index * CHUNK_BYTES_U64 < file_len` without `u64` overflow, with `0 < len <= CHUNK_BYTES_U64`
+/// and `offset + len <= file_len`.
+#[allow(clippy::question_mark)]
+pub(crate) fn merkle_chunk_span(file_len: u64, index: u64) -> Option<(u64, u64)> {
+    let Some(offset) = index.checked_mul(CHUNK_BYTES_U64) else {
+        return None;
+    };
+    if offset >= file_len {
+        return None;
+    }
+    let remaining = file_len - offset;
+    let len = if remaining < CHUNK_BYTES_U64 {
+        remaining
+    } else {
+        CHUNK_BYTES_U64
+    };
+    Some((offset, len))
+}
+
 fn build_work_chunks(
     extents: &[(u64, u64)],
     file_len: u64,
@@ -131,11 +151,12 @@ fn build_work_chunks(
             .map_err(|_| invalid("merkle chunk index overflow"))?;
         let begin = first.max(next_chunk);
         for index in begin..=last {
-            let offset = u64::try_from(index)
-                .map_err(|_| invalid("merkle chunk offset overflow"))?
-                * CHUNK_BYTES_U64;
-            let len = usize::try_from((file_len - offset).min(CHUNK_BYTES_U64))
-                .map_err(|_| invalid("merkle chunk length overflow"))?;
+            let idx_u64 =
+                u64::try_from(index).map_err(|_| invalid("merkle chunk offset overflow"))?;
+            let (offset, len_u64) = merkle_chunk_span(file_len, idx_u64)
+                .ok_or_else(|| invalid("merkle chunk offset overflow"))?;
+            let len =
+                usize::try_from(len_u64).map_err(|_| invalid("merkle chunk length overflow"))?;
             work.push(ChunkWork { index, offset, len });
             work_bytes +=
                 u64::try_from(len).map_err(|_| invalid("merkle chunk byte count overflow"))?;
@@ -488,11 +509,17 @@ pub(crate) fn hash_file_merkle_stamped(
     abort: Option<&AtomicBool>,
     on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
 ) -> Result<[u8; 32], RuntimeError> {
-    if *expected_stamp != FileStamp::from_metadata(&file.metadata()?) {
+    if !crate::snapshot_policy::accepts_stamped_measurement(
+        *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
+        0,
+    ) {
         return Err(invalid(before_message));
     }
     let digest = hash_file_merkle_4m(file, expected_stamp.length, abort, on_progress)?;
-    if *expected_stamp != FileStamp::from_metadata(&file.metadata()?) {
+    if !crate::snapshot_policy::accepts_stamped_measurement(
+        *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
+        0,
+    ) {
         return Err(invalid(during_message));
     }
     Ok(digest)

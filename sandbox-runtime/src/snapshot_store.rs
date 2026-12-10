@@ -243,8 +243,12 @@ pub(super) fn hash_file_streaming(
         fadvise_dontneed(file, window_start, measured);
     }
     let mut extra = [0_u8; 1];
-    if file.read(&mut extra)? != 0 || *expected_stamp != FileStamp::from_metadata(&file.metadata()?)
-    {
+    let extra_read = file.read(&mut extra)?;
+    if extra_read != 0 {
+        return Err(invalid(during_message));
+    }
+    let stamp_matches = *expected_stamp == FileStamp::from_metadata(&file.metadata()?);
+    if !crate::snapshot_policy::accepts_stamped_measurement(stamp_matches, extra_read) {
         return Err(invalid(during_message));
     }
     Ok(digest.finalize().into())
@@ -298,14 +302,13 @@ fn file_facts(metadata: &Metadata) -> SnapshotFileFacts {
 }
 
 fn trusted_directory(metadata: &Metadata, owner: u32, private: bool) -> bool {
-    let group_other_permissions = metadata.mode() & 0o077;
-    let trusted_owner = metadata.uid() == 0 || metadata.uid() == owner;
-    let writes =
-        metadata.mode() & 0o022 == 0 || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0);
-    metadata.is_dir()
-        && trusted_owner
-        && writes
-        && (!private || (metadata.uid() == owner && group_other_permissions == 0))
+    crate::snapshot_policy::accepts_trusted_directory(
+        metadata.is_dir(),
+        metadata.uid(),
+        metadata.mode(),
+        owner,
+        private,
+    )
 }
 
 pub(crate) fn open_store(path: &Path, owner: u32) -> Result<File, RuntimeError> {
@@ -849,22 +852,27 @@ impl SnapshotStage {
         manifest: &[u8],
         expected: &[SnapshotFileMeasurement],
     ) -> Result<PublishedSnapshotFiles, RuntimeError> {
-        if manifest.is_empty()
-            || manifest.len() > MAX_MANIFEST_BYTES
-            || expected != self.measurements()
-        {
-            return Err(invalid("snapshot manifest or file measurements"));
-        }
-        if !expected
+        let measurements_match = expected == self.measurements();
+        let has_state = expected
             .iter()
-            .any(|entry| entry.artifact == SnapshotArtifact::State)
-            || !expected
-                .iter()
-                .any(|entry| entry.artifact == SnapshotArtifact::Memory)
-            || !expected
-                .iter()
-                .any(|entry| matches!(entry.artifact, SnapshotArtifact::Disk(_)))
-        {
+            .any(|entry| entry.artifact == SnapshotArtifact::State);
+        let has_memory = expected
+            .iter()
+            .any(|entry| entry.artifact == SnapshotArtifact::Memory);
+        let has_disk = expected
+            .iter()
+            .any(|entry| matches!(entry.artifact, SnapshotArtifact::Disk(_)));
+        if !crate::snapshot_policy::accepts_publish_requirements(
+            manifest.len(),
+            MAX_MANIFEST_BYTES,
+            measurements_match,
+            has_state,
+            has_memory,
+            has_disk,
+        ) {
+            if manifest.is_empty() || manifest.len() > MAX_MANIFEST_BYTES || !measurements_match {
+                return Err(invalid("snapshot manifest or file measurements"));
+            }
             return Err(invalid("incomplete full snapshot files"));
         }
         matches_entry(&self.parent, OsStr::new(&self.stage_name), &self.directory)?;

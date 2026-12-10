@@ -1,6 +1,6 @@
 //! Read-only reopening of an original published bundle, not restore authority.
 use super::{
-    DigestScheme, FileStamp, SnapshotArtifact, SnapshotFileMeasurement, SnapshotStore, accepts,
+    DigestScheme, FileStamp, SnapshotArtifact, SnapshotFileMeasurement, SnapshotStore,
     clone_whole_file, file_facts, invalid, key_name, matches_entry, merkle, os_error,
 };
 use crate::RuntimeError;
@@ -199,12 +199,13 @@ impl BundleMeasurements {
             .lock()
             .map_err(|_| invalid("bundle verification cache unavailable"))?;
         let cache = guard.get_or_insert_with(Self::new);
-        if let Some(start) = start_epoch
-            && cache
-                .failed_epochs
-                .iter()
-                .any(|(key, failed_at)| *key == directory_key && *failed_at > start)
-        {
+        let latest_failed = cache
+            .failed_epochs
+            .iter()
+            .filter(|(key, _)| *key == directory_key)
+            .map(|(_, failed_at)| *failed_at)
+            .max();
+        if !crate::snapshot_policy::cache_epoch_permits_install(start_epoch, latest_failed) {
             return Ok(());
         }
         cache.insert_mru(directory_key, files);
@@ -260,7 +261,7 @@ pub(super) fn original_file(
         .map_err(os_error)?,
     );
     let metadata = file.metadata()?;
-    if !accepts(file_facts(&metadata), owner, limit) || metadata.mode() & 0o777 != 0o400 {
+    if !crate::snapshot_policy::accepts_sealed_file(file_facts(&metadata), owner, limit) {
         return Err(invalid("sealed source type, owner, links, length or mode"));
     }
     matches_entry(directory, OsStr::new(name), &file)?;
@@ -565,17 +566,23 @@ impl SnapshotStore {
             .map_err(os_error)?,
         );
         let metadata = directory.metadata()?;
-        if metadata.uid() != self.owner || metadata.mode() & 0o777 != 0o500 {
+        if !crate::snapshot_policy::accepts_sealed_bundle_dir(
+            metadata.uid(),
+            metadata.mode(),
+            self.owner,
+        ) {
             return Err(invalid("sealed bundle directory owner or mode"));
         }
         matches_entry(&self.directory, OsStr::new(&name), &directory)?;
         names_only(&directory)?;
         let (manifest_file, manifest_stamp, manifest) = read_manifest(&directory, self.owner)?;
         if let Measurements::Live(handoff) = source
-            && (handoff.directory_key != directory_key
-                || handoff.directory != FileStamp::from_metadata(&metadata)
-                || handoff.manifest != manifest_stamp
-                || handoff.manifest_sha256 != <[u8; 32]>::from(Sha256::digest(&manifest)))
+            && !crate::snapshot_policy::accepts_live_handoff_header(
+                handoff.directory_key == directory_key,
+                handoff.directory == FileStamp::from_metadata(&metadata),
+                handoff.manifest == manifest_stamp,
+                handoff.manifest_sha256 == <[u8; 32]>::from(Sha256::digest(&manifest)),
+            )
         {
             return Err(invalid("live capture directory or manifest changed"));
         }

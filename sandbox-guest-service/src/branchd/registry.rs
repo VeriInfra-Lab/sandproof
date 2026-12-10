@@ -104,6 +104,49 @@ pub struct BranchHandle {
     pub mime: Arc<Catalog>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderTokenCount {
+    Missing,
+    SingleValid,
+    DuplicateOrInvalid,
+}
+
+/// Pure printable-ASCII byte predicate (`33..=126`) for branch access tokens.
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn valid_token_byte(byte: u8) -> bool {
+    byte >= 33 && byte <= 126
+}
+
+/// Pure length guard for branch access tokens (`1..=MAX_TOKEN_BYTES`).
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn valid_token_len(len: usize) -> bool {
+    len >= 1 && len <= MAX_TOKEN_BYTES
+}
+
+/// Pure `branch_id` representation guard: non-empty, `<= 256` bytes, no NUL or `/`.
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn valid_branch_id_meta(len: usize, has_nul_or_slash: bool) -> bool {
+    len >= 1 && len <= 256 && !has_nul_or_slash
+}
+
+/// Pure `keeper_pid` guard: rejects `Some(0)`.
+pub(crate) fn valid_keeper_pid(keeper_pid: Option<u32>) -> bool {
+    !matches!(keeper_pid, Some(0))
+}
+
+/// Pure header auth guard: requires exactly one valid UTF-8 `X-Access-Token` header,
+/// valid token syntax, and constant-time SHA-512 digest match.
+pub(crate) fn permits_header_auth(
+    count: HeaderTokenCount,
+    token_syntax_ok: bool,
+    digest_matched: bool,
+) -> bool {
+    match count {
+        HeaderTokenCount::SingleValid => token_syntax_ok && digest_matched,
+        HeaderTokenCount::Missing | HeaderTokenCount::DuplicateOrInvalid => false,
+    }
+}
+
 impl BranchHandle {
     /// Returns `true` only while this branch has not been unregistered.
     #[must_use]
@@ -117,31 +160,33 @@ impl BranchHandle {
     pub fn verify_headers(&self, headers: &HeaderMap) -> bool {
         let mut values = headers.get_all("x-access-token").iter();
         let Some(first) = values.next() else {
-            return false;
+            return permits_header_auth(HeaderTokenCount::Missing, false, false);
         };
         if values.next().is_some() {
-            return false;
+            return permits_header_auth(HeaderTokenCount::DuplicateOrInvalid, false, false);
         }
         let Ok(token) = first.to_str() else {
-            return false;
+            return permits_header_auth(HeaderTokenCount::DuplicateOrInvalid, false, false);
         };
-        self.verify_raw_token(token)
+        permits_header_auth(
+            HeaderTokenCount::SingleValid,
+            true,
+            self.verify_raw_token(token),
+        )
     }
 
     /// Constant-time verification of a raw token string against the branch's
     /// SHA-512 token digest.
     #[must_use]
     pub fn verify_raw_token(&self, token: &str) -> bool {
-        if token.is_empty()
-            || token.len() > MAX_TOKEN_BYTES
-            || !token.bytes().all(|byte| (33..=126).contains(&byte))
-        {
+        let syntax_ok = valid_token_len(token.len()) && token.bytes().all(valid_token_byte);
+        if !syntax_ok {
             return false;
         }
         let mut digest: [u8; 64] = Sha512::digest(token.as_bytes()).into();
         let matched = bool::from(self.auth_token_sha512.ct_eq(&digest));
         digest.zeroize();
-        matched
+        permits_header_auth(HeaderTokenCount::SingleValid, syntax_ok, matched)
     }
 
     #[must_use]
@@ -362,19 +407,15 @@ impl BranchRegistry {
 }
 
 fn validate_register_request(req: &mut RegisterBranchRequest) -> Result<(), RegistryError> {
-    if req.branch_id.is_empty() || req.branch_id.len() > 256 || req.branch_id.contains(['\0', '/'])
-    {
+    if !valid_branch_id_meta(req.branch_id.len(), req.branch_id.contains(['\0', '/'])) {
         req.auth_token.zeroize();
         return Err(RegistryError::InvalidArgument("invalid branch_id".into()));
     }
-    if req.auth_token.is_empty()
-        || req.auth_token.len() > MAX_TOKEN_BYTES
-        || !req.auth_token.bytes().all(|b| (33..=126).contains(&b))
-    {
+    if !valid_token_len(req.auth_token.len()) || !req.auth_token.bytes().all(valid_token_byte) {
         req.auth_token.zeroize();
         return Err(RegistryError::InvalidArgument("invalid auth_token".into()));
     }
-    if req.keeper_pid == Some(0) {
+    if !valid_keeper_pid(req.keeper_pid) {
         req.auth_token.zeroize();
         return Err(RegistryError::InvalidArgument("invalid keeper_pid".into()));
     }

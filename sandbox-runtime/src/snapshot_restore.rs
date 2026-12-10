@@ -78,15 +78,101 @@ fn invalid(message: &'static str) -> RuntimeError {
     RuntimeError::IdentityMismatch(message)
 }
 
+/// Pure boot-plan compatibility guard for `require_snapshot_boot_plan`.
+pub(crate) fn restore_boot_plan_valid(
+    legacy_mmio: bool,
+    protected_matches_expected_legacy: bool,
+    protected_is_none: bool,
+) -> bool {
+    if legacy_mmio {
+        protected_matches_expected_legacy
+    } else {
+        protected_is_none
+    }
+}
+
+/// Pure version/id/config/digest/boot-plan guard for `RestoreIntent::require`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn restore_intent_valid(
+    version: u32,
+    same_resource_id: bool,
+    same_config: bool,
+    same_manifest_sha256: bool,
+    same_work_sha256: bool,
+    boot_plan_ok: bool,
+) -> bool {
+    version == 1
+        && same_resource_id
+        && same_config
+        && same_manifest_sha256
+        && same_work_sha256
+        && boot_plan_ok
+}
+
+/// Pure loaded-record binding check (`tracked_restore_parent` & `observe_loaded_snapshot`).
+pub(crate) fn loaded_record_matches(same_intent_sha256: bool, same_process: bool) -> bool {
+    same_intent_sha256 && same_process
+}
+
+/// Pure restore API timeout guard (`1s <= timeout <= 300s`).
+pub(crate) fn restore_timeout_valid(secs: u64, nanos: u32) -> bool {
+    if secs < 1 {
+        return false;
+    }
+    secs < 300 || (secs == 300 && nanos == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationStep {
+    SendResume,
+    AlreadyRunning,
+}
+
+/// Pure pre-activation transition decision for `activate_loaded_snapshot` /
+/// `activate_same_loaded_candidate`: rejects foreign process or exited candidate,
+/// resumes `Paused`, and avoids redundant resume on already `Running`.
+pub(crate) fn decide_activation_step(
+    before_state: LoadedSnapshotState,
+    same_expected_process: bool,
+) -> Option<ActivationStep> {
+    if !same_expected_process {
+        return None;
+    }
+    match before_state {
+        LoadedSnapshotState::Paused => Some(ActivationStep::SendResume),
+        LoadedSnapshotState::Running => Some(ActivationStep::AlreadyRunning),
+        LoadedSnapshotState::Exited => None,
+    }
+}
+
+/// Pure post-activation confirmation guard: must observe the exact same process in `Running`.
+pub(crate) fn accepts_activation_outcome(
+    same_process: bool,
+    after_state: LoadedSnapshotState,
+) -> bool {
+    same_process && after_state == LoadedSnapshotState::Running
+}
+
+/// Pure invariant for Firecracker snapshot load requests: never auto-resumes or remaps network.
+pub(crate) fn load_request_paused_only(
+    resume_vm: bool,
+    clock_realtime: bool,
+    network_overrides_empty: bool,
+) -> bool {
+    !resume_vm && !clock_realtime && network_overrides_empty
+}
+
 pub(super) fn require_snapshot_boot_plan(
     config: &RuntimeConfig,
     protected: Option<[u8; 32]>,
 ) -> Result<(), RuntimeError> {
-    if config.workcheckpoint_legacy_mmio {
-        if protected == Some(BootPlan::for_runtime(config).digest()?) {
-            return Ok(());
-        }
-    } else if protected.is_none() {
+    let ok = if config.workcheckpoint_legacy_mmio {
+        let expected = BootPlan::for_runtime(config).digest()?;
+        restore_boot_plan_valid(true, protected == Some(expected), protected.is_none())
+    } else {
+        restore_boot_plan_valid(false, false, protected.is_none())
+    };
+    if ok {
         return Ok(());
     }
     Err(invalid("restore requested boot plan differs"))
@@ -123,13 +209,22 @@ fn load_request_with_backend(
     track_dirty_pages: bool,
     mem_backend: &uffd::MemBackend,
 ) -> Result<Vec<u8>, RuntimeError> {
-    uffd::SnapshotLoadRequest::new(
+    let request = uffd::SnapshotLoadRequest::new(
         "/restore/restore-state.bin",
         mem_backend.clone(),
         track_dirty_pages,
         false,
-    )?
-    .to_json_bytes()
+    )?;
+    if !load_request_paused_only(
+        request.resume_vm,
+        request.clock_realtime,
+        request.network_overrides.is_empty(),
+    ) {
+        return Err(invalid(
+            "snapshot load must remain paused without network remap",
+        ));
+    }
+    request.to_json_bytes()
 }
 
 #[cfg(test)]
@@ -149,13 +244,13 @@ fn activate_same_loaded_candidate(
     resume: impl FnOnce() -> Result<(), RuntimeError>,
     observe: impl FnOnce() -> Result<LoadedSnapshotObservation, RuntimeError>,
 ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-    match before.state {
-        LoadedSnapshotState::Paused => resume()?,
-        LoadedSnapshotState::Running => {}
-        LoadedSnapshotState::Exited => return Err(invalid("restore candidate exited")),
+    match decide_activation_step(before.state, true) {
+        Some(ActivationStep::SendResume) => resume()?,
+        Some(ActivationStep::AlreadyRunning) => {}
+        None => return Err(invalid("restore candidate exited")),
     }
     let after = observe()?;
-    if after.process != before.process || after.state != LoadedSnapshotState::Running {
+    if !accepts_activation_outcome(after.process == before.process, after.state) {
         return Err(invalid(
             "restore activation not observed on original candidate",
         ));
@@ -174,12 +269,14 @@ impl RestoreIntent {
         manifest: [u8; 32],
         work: [u8; 32],
     ) -> Result<(), RuntimeError> {
-        if self.version != 1
-            || self.resource_id != id
-            || self.config != runtime.config
-            || self.manifest_sha256 != manifest
-            || self.work_sha256 != work
-        {
+        if !restore_intent_valid(
+            self.version,
+            self.resource_id == id,
+            self.config == runtime.config,
+            self.manifest_sha256 == manifest,
+            self.work_sha256 == work,
+            true,
+        ) {
             return Err(invalid("restore candidate intent differs"));
         }
         require_snapshot_boot_plan(&runtime.config, self.protected_boot_plan)
@@ -215,7 +312,10 @@ impl Runtime {
     ) -> Result<Option<FileStamp>, RuntimeError> {
         match read_trusted_record::<LoadedRecord>(&claim.join("restore-loaded.json")) {
             Ok(loaded)
-                if loaded.intent_sha256 == intent.digest()? && loaded.process == *process =>
+                if loaded_record_matches(
+                    loaded.intent_sha256 == intent.digest()?,
+                    loaded.process == *process,
+                ) =>
             {
                 Ok(loaded.diff_parent)
             }
@@ -311,7 +411,7 @@ impl Runtime {
             protected_boot_plan,
         } = options;
         require_snapshot_boot_plan(&self.config, protected_boot_plan)?;
-        if timeout < Duration::from_secs(1) || timeout > Duration::from_mins(5) {
+        if !restore_timeout_valid(timeout.as_secs(), timeout.subsec_nanos()) {
             return Err(invalid("restore API timeout"));
         }
         validate_id(id)?;
@@ -541,7 +641,7 @@ impl Runtime {
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let _gate = self.acquire_helper_gate()?;
         let before = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
-        if before.process != *expected || before.state == LoadedSnapshotState::Exited {
+        if decide_activation_step(before.state, before.process == *expected).is_none() {
             return Err(invalid(
                 "restore activation original candidate differs or exited",
             ));

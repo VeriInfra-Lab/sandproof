@@ -28,7 +28,12 @@ impl RestoredDataPins {
     }
 
     pub(super) fn drained(&self) -> bool {
-        *self.revoked.borrow() && self.revoked.receiver_count() == 0 && self.drain.drained()
+        crate::application::data_drain::pin_drained(
+            *self.revoked.borrow(),
+            self.revoked.receiver_count(),
+            self.drain.strong_count(),
+            self.drain.is_unknown(),
+        )
     }
 
     fn new(route: RestoreRouteIdentity) -> Self {

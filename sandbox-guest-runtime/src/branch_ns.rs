@@ -424,12 +424,100 @@ impl ContainedRoot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SegmentKind {
+    EmptyOrDot,
+    ParentDotDot,
+    Normal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathStepOutcome {
+    Continue { next_depth: usize },
+    RejectTraversal,
+    RejectInvalidPath,
+    RejectResourceExhausted,
+    RejectSymlinkLoop,
+}
+
+/// Pure branch-root containment depth step used by `normalize_guest_segments` and
+/// `resolve_parent`: `..` at depth 0 is strictly `RejectTraversal` (never escapes `root_fd`).
+pub(crate) fn step_containment_depth(current_depth: usize, seg: SegmentKind) -> PathStepOutcome {
+    match seg {
+        SegmentKind::EmptyOrDot => PathStepOutcome::Continue {
+            next_depth: current_depth,
+        },
+        SegmentKind::ParentDotDot => {
+            if current_depth == 0 {
+                PathStepOutcome::RejectTraversal
+            } else {
+                PathStepOutcome::Continue {
+                    next_depth: current_depth - 1,
+                }
+            }
+        }
+        SegmentKind::Normal => match current_depth.checked_add(1) {
+            Some(next) => PathStepOutcome::Continue { next_depth: next },
+            None => PathStepOutcome::RejectResourceExhausted,
+        },
+    }
+}
+
+/// Pure symlink redirection guard used by `resolve_parent` + `requeue_symlink_target`:
+/// enforces `MAX_SYMLINK_DEPTH (40)`, rejects empty/NUL targets, and resets absolute symlink
+/// targets to `next_depth = 0` (re-anchored inside the branch's `root_fd`, never host `/`).
+pub(crate) fn step_symlink_redirect(
+    current_depth: usize,
+    symlinks_followed: usize,
+    target_is_empty_or_nul: bool,
+    target_is_absolute: bool,
+) -> PathStepOutcome {
+    if symlinks_followed >= MAX_SYMLINK_DEPTH {
+        return PathStepOutcome::RejectSymlinkLoop;
+    }
+    if target_is_empty_or_nul {
+        return PathStepOutcome::RejectInvalidPath;
+    }
+    let next_depth = if target_is_absolute { 0 } else { current_depth };
+    PathStepOutcome::Continue { next_depth }
+}
+
+/// Pure guest-path metadata guard (`1..=MAX_PATH_BYTES`, no NUL byte).
+pub(crate) fn accepts_guest_path_meta(len: usize, has_nul: bool) -> PathStepOutcome {
+    if len == 0 || has_nul {
+        return PathStepOutcome::RejectInvalidPath;
+    }
+    if len > MAX_PATH_BYTES {
+        return PathStepOutcome::RejectResourceExhausted;
+    }
+    PathStepOutcome::Continue { next_depth: 0 }
+}
+
+/// Pure `/proc/<pid>/root` namespace-root guard: requires exact 3-segment `/proc/<pid>/root`
+/// with valid ASCII digits parsing to a nonzero `u32` PID.
+pub(crate) fn accepts_proc_pid_root_meta(
+    exact_three_segments: bool,
+    is_proc_and_root: bool,
+    pid_digits_ok: bool,
+    pid: u32,
+) -> bool {
+    exact_three_segments && is_proc_and_root && pid_digits_ok && pid != 0
+}
+
 fn requeue_symlink_target(
     target: &str,
     stack: &mut Vec<(OwnedFd, String)>,
     pending: &mut VecDeque<String>,
 ) -> Result<(), BranchPathError> {
-    if target.is_empty() || target.contains('\0') {
+    if matches!(
+        step_symlink_redirect(
+            stack.len(),
+            0,
+            target.is_empty() || target.contains('\0'),
+            target.starts_with('/'),
+        ),
+        PathStepOutcome::RejectInvalidPath
+    ) {
         return Err(BranchPathError::InvalidPath);
     }
     if target.starts_with('/') {
@@ -477,11 +565,10 @@ pub fn normalize_guest_segments(
     guest_path: &str,
     default_workdir: Option<&str>,
 ) -> Result<Vec<String>, BranchPathError> {
-    if guest_path.is_empty() || guest_path.contains('\0') {
-        return Err(BranchPathError::InvalidPath);
-    }
-    if guest_path.len() > MAX_PATH_BYTES {
-        return Err(BranchPathError::ResourceExhausted);
+    match accepts_guest_path_meta(guest_path.len(), guest_path.contains('\0')) {
+        PathStepOutcome::RejectInvalidPath => return Err(BranchPathError::InvalidPath),
+        PathStepOutcome::RejectResourceExhausted => return Err(BranchPathError::ResourceExhausted),
+        _ => {}
     }
     let mut segments: Vec<String> = Vec::new();
     let tail = if guest_path.starts_with('/') {
@@ -515,13 +602,27 @@ pub fn normalize_guest_segments(
 
     for seg in tail.split('/') {
         match seg {
-            "" | "." => {}
+            "" | "." => {
+                let _ = step_containment_depth(segments.len(), SegmentKind::EmptyOrDot);
+            }
             ".." => {
-                if segments.pop().is_none() {
+                if matches!(
+                    step_containment_depth(segments.len(), SegmentKind::ParentDotDot),
+                    PathStepOutcome::RejectTraversal
+                ) {
                     return Err(BranchPathError::Traversal);
                 }
+                let _ = segments.pop();
             }
-            _ => segments.push(seg.to_owned()),
+            _ => {
+                if !matches!(
+                    step_containment_depth(segments.len(), SegmentKind::Normal),
+                    PathStepOutcome::Continue { .. }
+                ) {
+                    return Err(BranchPathError::ResourceExhausted);
+                }
+                segments.push(seg.to_owned());
+            }
         }
     }
     Ok(segments)
@@ -703,10 +804,9 @@ fn normalize_proc_pid_root(path: &Path) -> Option<PathBuf> {
             None,
         ) if proc_seg == "proc" && root_seg == "root" => {
             let pid_str = pid_seg.to_str()?;
-            if pid_str.is_empty()
-                || !pid_str.bytes().all(|b| b.is_ascii_digit())
-                || pid_str.parse::<u32>().ok().is_none_or(|p| p == 0)
-            {
+            let digits_ok = !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
+            let parsed = pid_str.parse::<u32>().unwrap_or(0);
+            if !accepts_proc_pid_root_meta(true, true, digits_ok, parsed) {
                 return None;
             }
             Some(PathBuf::from(format!("/proc/{pid_str}/root")))

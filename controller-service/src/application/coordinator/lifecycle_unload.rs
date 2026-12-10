@@ -486,6 +486,44 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnloadDrainDecision {
+    SkipNotPausing,
+    BlockBusy,
+    ProceedToFreeze,
+}
+
+/// Pure two-phase pre-freeze drain gate used by `prepare_unload_drain`:
+/// in `Phase::Pausing`, `ProceedToFreeze` is permitted iff all local watch channels are
+/// revoked with zero receivers, the local `DataLease` has no live pin (`strong_count == 1`),
+/// all branch data pins are drained, the host data gate reports drained, and after re-locking
+/// the host slot context is unchanged and branch data pins remain drained.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_pre_freeze_drain(
+    phase: core::Phase,
+    all_watch_revoked_and_empty: bool,
+    lease_strong_count: Option<usize>,
+    all_branch_pins_drained: bool,
+    host_gate_drained: bool,
+    context_unchanged_after_host: bool,
+    branch_pins_still_drained: bool,
+) -> UnloadDrainDecision {
+    if phase != core::Phase::Pausing {
+        return UnloadDrainDecision::SkipNotPausing;
+    }
+    let lease_dropped = match lease_strong_count {
+        Some(sc) => crate::application::data_drain::lease_routes_dropped(sc),
+        None => true,
+    };
+    if !all_watch_revoked_and_empty || !lease_dropped || !all_branch_pins_drained {
+        return UnloadDrainDecision::BlockBusy;
+    }
+    if !host_gate_drained || !context_unchanged_after_host || !branch_pins_still_drained {
+        return UnloadDrainDecision::BlockBusy;
+    }
+    UnloadDrainDecision::ProceedToFreeze
+}
+
 impl<H: ControllerHost> ControllerApplication<H> {
     pub(super) fn prepare_unload_drain(
         &self,
@@ -495,18 +533,35 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let context = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
-            if world
-                .sandbox_record(sandbox)
-                .is_none_or(|r| r.phase != core::Phase::Pausing)
+            let Some(record) = world.sandbox_record(sandbox) else {
+                return Ok(());
+            };
+            if decide_pre_freeze_drain(record.phase, true, None, true, true, true, true)
+                == UnloadDrainDecision::SkipNotPausing
             {
                 return Ok(());
             }
             inner.revoke_data(sandbox);
-            if !super::execution::local_routes_dropped(&inner, sandbox)
-                || inner
-                    .branch_data_pins
-                    .get(&sandbox.0)
-                    .is_some_and(|branches| branches.values().any(|pins| !pins.drained()))
+            let watches_dropped = super::execution::watches_revoked_and_empty(&inner, sandbox);
+            let lease_sc = inner
+                .data_drains
+                .get(&sandbox.0)
+                .map(crate::application::DataLease::strong_count);
+            let branches_drained = inner
+                .branch_data_pins
+                .get(&sandbox.0)
+                .is_none_or(|branches| {
+                    branches.values().all(super::branching::BranchPins::drained)
+                });
+            if decide_pre_freeze_drain(
+                record.phase,
+                watches_dropped,
+                lease_sc,
+                branches_drained,
+                true,
+                true,
+                true,
+            ) != UnloadDrainDecision::ProceedToFreeze
             {
                 return Err(ApplicationError::Busy);
             }
@@ -516,19 +571,38 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .map_err(map_journal)?
                 .ok_or(ApplicationError::OutcomeUnknown)?
         };
-        if !host.data_gate_drained(&context)? {
+        let host_drained = host.data_gate_drained(&context)?;
+        if decide_pre_freeze_drain(
+            core::Phase::Pausing,
+            true,
+            None,
+            true,
+            host_drained,
+            true,
+            true,
+        ) != UnloadDrainDecision::ProceedToFreeze
+        {
             return Err(ApplicationError::Busy);
         }
         let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
         if inner.branch_data_pins.contains_key(&sandbox.0) {
-            if inner
+            let ctx_same = inner
                 .journal
                 .host_slot_context(sandbox)
                 .map_err(map_journal)?
-                != Some(context)
-                || !inner.branch_data_pins[&sandbox.0]
-                    .values()
-                    .all(super::branching::BranchPins::drained)
+                == Some(context);
+            let branches_still_drained = inner.branch_data_pins[&sandbox.0]
+                .values()
+                .all(super::branching::BranchPins::drained);
+            if decide_pre_freeze_drain(
+                core::Phase::Pausing,
+                true,
+                None,
+                true,
+                true,
+                ctx_same,
+                branches_still_drained,
+            ) != UnloadDrainDecision::ProceedToFreeze
             {
                 return Err(ApplicationError::Busy);
             }

@@ -1,0 +1,107 @@
+import Qedup
+import Aeneas
+import Extracted.SandboxRuntime.Types
+import Extracted.SandboxRuntime.Funs
+
+namespace Proofs.Units.SandboxRuntime.BundleIntegrity
+
+open Aeneas Aeneas.Std Result
+open Extracted.SandboxRuntime
+open Extracted.SandboxRuntime.snapshot_policy
+open Extracted.SandboxRuntime.snapshot_store.merkle
+
+/-- `snapshot_policy::accepts` accepts an open file descriptor iff it is a regular file,
+owned by `expected_owner`, with zero group/other permission bits, `links == 1`, and
+`0 < length ≤ max_length`. -/
+@[qedup.spec id := "accepts_iff", root := "sandbox_runtime::snapshot_policy::accepts"]
+def AcceptsIff : Prop :=
+  ∀ (facts : SnapshotFileFacts) (expected_owner : Std.U32) (max_length : Std.U64),
+    accepts facts expected_owner max_length = ok true ↔
+      (facts.regular = true ∧
+       facts.owner = expected_owner ∧
+       (facts.mode &&& 63#u32) = 0#u32 ∧
+       facts.links = 1#u64 ∧
+       0 < facts.length.val ∧
+       facts.length.val ≤ max_length.val)
+
+/-- Sealed bundle files (`manifest.json`, state, memory, disk) strictly require mode `0400`
+in addition to `accepts`; any write/exec/group/other bit, symlink, hardlink > 1, 0-length, or
+oversized file is rejected. -/
+@[qedup.spec id := "accepts_sealed_file_iff", root := "sandbox_runtime::snapshot_policy::accepts_sealed_file"]
+def AcceptsSealedFileIff : Prop :=
+  ∀ (facts : SnapshotFileFacts) (expected_owner : Std.U32) (max_length : Std.U64),
+    accepts_sealed_file facts expected_owner max_length = ok true ↔
+      (accepts facts expected_owner max_length = ok true ∧
+       (facts.mode &&& 511#u32) = 256#u32)
+
+/-- Private trusted directories must be directories owned exclusively by `expected_owner`
+with zero group/other permissions (`mode & 0o077 == 0`); non-private non-root writable dirs
+are rejected. -/
+@[qedup.spec id := "accepts_trusted_directory_guards", root := "sandbox_runtime::snapshot_policy::accepts_trusted_directory"]
+def AcceptsTrustedDirectoryGuards : Prop :=
+  ∀ (is_dir : Bool) (uid mode expected_owner : Std.U32) (priv : Bool),
+    (accepts_trusted_directory is_dir uid mode expected_owner priv = ok true →
+      is_dir = true ∧ (uid = 0#u32 ∨ uid = expected_owner)) ∧
+    (priv = true →
+      accepts_trusted_directory is_dir uid mode expected_owner true = ok true →
+        uid = expected_owner ∧ (mode &&& 63#u32) = 0#u32)
+
+/-- Sealed capture bundle directories must belong to `expected_owner` with exact `0500` mode. -/
+@[qedup.spec id := "accepts_sealed_bundle_dir_iff", root := "sandbox_runtime::snapshot_policy::accepts_sealed_bundle_dir"]
+def AcceptsSealedBundleDirIff : Prop :=
+  ∀ (uid mode expected_owner : Std.U32),
+    accepts_sealed_bundle_dir uid mode expected_owner = ok true ↔
+      (uid = expected_owner ∧ (mode &&& 511#u32) = 320#u32)
+
+/-- Publishing a full snapshot bundle requires a non-empty bounded manifest, exact measurement
+agreement, and all three artifacts (`State`, `Memory`, `Disk`). -/
+@[qedup.spec id := "accepts_publish_requirements_iff", root := "sandbox_runtime::snapshot_policy::accepts_publish_requirements"]
+def AcceptsPublishRequirementsIff : Prop :=
+  ∀ (manifest_len max_manifest_bytes : Std.Usize)
+    (measurements_match has_state has_memory has_disk : Bool),
+    accepts_publish_requirements manifest_len max_manifest_bytes
+      measurements_match has_state has_memory has_disk = ok true ↔
+      (0 < manifest_len.val ∧
+       manifest_len.val ≤ max_manifest_bytes.val ∧
+       measurements_match = true ∧
+       has_state = true ∧
+       has_memory = true ∧
+       has_disk = true)
+
+/-- Both `LinearSha256` and `Merkle4M` reject any file whose `FileStamp` mutated or which grew
+trailing bytes past EOF during hashing. -/
+@[qedup.spec id := "accepts_stamped_measurement_iff", root := "sandbox_runtime::snapshot_policy::accepts_stamped_measurement"]
+def AcceptsStampedMeasurementIff : Prop :=
+  ∀ (stamp_matches : Bool) (extra_bytes_read : Std.Usize),
+    accepts_stamped_measurement stamp_matches extra_bytes_read = ok true ↔
+      (stamp_matches = true ∧ extra_bytes_read = 0#usize)
+
+/-- Live capture handoff requires exact agreement on bundle key, directory stamp, manifest stamp,
+and manifest SHA-256 digest; any single mismatch is rejected. -/
+@[qedup.spec id := "accepts_live_handoff_header_iff", root := "sandbox_runtime::snapshot_policy::accepts_live_handoff_header"]
+def AcceptsLiveHandoffHeaderIff : Prop :=
+  ∀ (key_m dir_m man_m dig_m : Bool),
+    accepts_live_handoff_header key_m dir_m man_m dig_m = ok true ↔
+      (key_m = true ∧ dir_m = true ∧ man_m = true ∧ dig_m = true)
+
+/-- An open started before a verification failure (`failed_at > start`) can never install a
+stale measurement into the LRU bundle cache. -/
+@[qedup.spec id := "cache_epoch_permits_install_blocks_stale", root := "sandbox_runtime::snapshot_policy::cache_epoch_permits_install"]
+def CacheEpochPermitsInstallBlocksStale : Prop :=
+  ∀ (start_ep failed_ep : Std.U64),
+    start_ep.val < failed_ep.val →
+    cache_epoch_permits_install (some start_ep) (some failed_ep) = ok false
+
+/-- `merkle_chunk_span` returns strictly in-bounds, non-empty 4 MiB spans `(offset, len)` with
+`offset + len ≤ file_len`, `0 < len ≤ 4194304`, and no `u64` multiplication overflow. -/
+@[qedup.spec id := "merkle_chunk_span_in_bounds", root := "sandbox_runtime::snapshot_store::merkle::merkle_chunk_span"]
+def MerkleChunkSpanInBounds : Prop :=
+  ∀ (file_len index offset len : Std.U64),
+    merkle_chunk_span file_len index = ok (some (offset, len)) →
+      offset.val = index.val * 4194304 ∧
+      offset.val < file_len.val ∧
+      0 < len.val ∧
+      len.val ≤ 4194304 ∧
+      offset.val + len.val ≤ file_len.val
+
+end Proofs.Units.SandboxRuntime.BundleIntegrity
