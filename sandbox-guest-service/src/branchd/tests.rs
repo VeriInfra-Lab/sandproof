@@ -108,6 +108,7 @@ fn decode_connect_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn branchd_files_isolation_and_multipart() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("branchd-files.sock");

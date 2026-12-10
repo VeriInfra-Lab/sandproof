@@ -19,7 +19,8 @@ use std::{
 
 const TOOL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-static TOOL_DIGEST_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, [u8; 32])>>> = OnceLock::new();
+type ToolDigestCache = Mutex<HashMap<PathBuf, (Stamp, [u8; 32])>>;
+static TOOL_DIGEST_CACHE: OnceLock<ToolDigestCache> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,7 +133,7 @@ impl Tool {
             digest
         } else {
             let mut hash = Sha256::new();
-            let mut buffer = [0_u8; 65536];
+            let mut buffer = vec![0_u8; 65536];
             let mut bytes = 0_u64;
             loop {
                 let count = file.read(&mut buffer)?;
