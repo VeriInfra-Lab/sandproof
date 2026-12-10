@@ -1010,8 +1010,8 @@ mod tests {
             BranchPathError::Traversal
         );
 
-        // Read/write through `/proc/<pid>/root` into a temp directory works via `openat`.
-        let tmp = tempfile::tempdir().unwrap();
+        // Read/write through `/proc/<pid>/root` into `/tmp` (world-traversable even under PrivateTmp/0711 RUNNER_TEMP).
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let file_guest_path = tmp.path().join("via-proc-root.txt");
         let (mut wf, canonical) = root
             .create_file_write(file_guest_path.to_str().unwrap(), None)
