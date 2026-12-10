@@ -1,4 +1,4 @@
-use crate::{CenterState, NodeMode};
+use crate::{Bounds, CenterState, NodeMode};
 use sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION;
 use std::collections::BTreeSet;
 
@@ -7,26 +7,63 @@ use std::collections::BTreeSet;
 pub fn number(value: &str, prefix: &str, highwater: u64) -> Option<u64> {
     sandproof_protocol::parse_allocated_number(value, prefix, highwater)
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_center_bounds(
+    b: &Bounds,
+    platform_positive: bool,
+    nodes_len: usize,
+    tenants_len: usize,
+    sandboxes_len: usize,
+    required_bytes: usize,
+    operation_highwater: u64,
+    future_live: u64,
+) -> bool {
+    if b.max_nodes < 1
+        || b.max_nodes > 256
+        || b.max_templates_per_node < 1
+        || b.max_templates_per_node > 1024
+        || b.max_sandboxes < 1
+        || b.max_sandboxes > 4096
+        || b.operations_per_sandbox < 3
+        || b.operations_per_sandbox > 128
+        || b.max_options_bytes < 1
+        || b.max_options_bytes > 65536
+        || b.result_retention_ms == 0
+        || !platform_positive
+        || nodes_len == 0
+        || nodes_len > usize::from(b.max_nodes)
+        || tenants_len == 0
+        || tenants_len > usize::from(b.max_sandboxes)
+        || sandboxes_len > usize::from(b.max_sandboxes)
+        || required_bytes > 16 * 1024 * 1024
+    {
+        return false;
+    }
+    operation_highwater.checked_add(future_live).is_some()
+}
+
 impl CenterState {
     /// Full recovery validation. History/identity/lifetime checks are performed
     /// by `valid_lifecycle` on the SINGLE canonical table, not removed.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let b = &self.bounds;
-        if !(1..=256).contains(&b.max_nodes)
-            || !(1..=1024).contains(&b.max_templates_per_node)
-            || !(1..=4096).contains(&b.max_sandboxes)
-            || !(3..=128).contains(&b.operations_per_sandbox)
-            || !(1..=65536).contains(&b.max_options_bytes)
-            || b.result_retention_ms == 0
-            || !b.platform.positive()
-            || self.nodes.is_empty()
-            || self.nodes.len() > usize::from(b.max_nodes)
-            || self.tenants.is_empty()
-            || self.tenants.len() > usize::from(b.max_sandboxes)
-            || self.sandboxes.len() > usize::from(b.max_sandboxes)
-            || self.required_authority_bytes() > 16 * 1024 * 1024
-            || !self.valid_lanes()
+        let future = self
+            .sandboxes
+            .iter()
+            .filter(|s| !s.released() && !s.terminating())
+            .count() as u64;
+        if !check_center_bounds(
+            b,
+            b.platform.positive(),
+            self.nodes.len(),
+            self.tenants.len(),
+            self.sandboxes.len(),
+            self.required_authority_bytes(),
+            self.operation_highwater,
+            future,
+        ) || !self.valid_lanes()
             || !self.valid_nodes()
             || !self.valid_tenants()
             || self
@@ -35,12 +72,7 @@ impl CenterState {
         {
             return false;
         }
-        let future = self
-            .sandboxes
-            .iter()
-            .filter(|s| !s.released() && !s.terminating())
-            .count() as u64;
-        self.operation_highwater.checked_add(future).is_some() && self.valid_lifecycle()
+        self.valid_lifecycle()
     }
     fn valid_nodes(&self) -> bool {
         let mut nodes = BTreeSet::new();

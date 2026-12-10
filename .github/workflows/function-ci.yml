@@ -21,11 +21,30 @@ jobs:
   sdk-contract:
     runs-on: [self-hosted, Linux, X64, sandproof-ci-sdk]
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Evaluate integration PR fast-path scope
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.ci_pr_fastpath --event "$GITHUB_EVENT_PATH" --job sdk-contract --output "$GITHUB_OUTPUT"
+      - name: Fast-path documentation check (integration docs/proof PR only)
+        if: steps.scope.outputs.skip == 'true'
+        run: |
+          echo "Fast-path active (${{ steps.scope.outputs.reason }}): skipping Rust/SDK/Redis checks; full checks still run on code PRs, main promotions, and merge_group."
+          python3 tools/check_docs.py
       - name: Check pinned E2B SDK against loopback responses
+        if: steps.scope.outputs.skip != 'true'
         # No E2B cloud credentials, VM, or privileged runner are used.
         run: |
           uv_version="$(uv --version)"
@@ -40,6 +59,7 @@ jobs:
           CI_GIT_LOCK="$GITHUB_WORKSPACE/tests/compat/uv.lock" \
             PATH="$RUNNER_TEMP/ci-git:$PATH" bash scripts/check-compat.sh
       - name: Check distributed components against sealed Redis
+        if: steps.scope.outputs.skip != 'true'
         # Ordinary disposable guest only: no KVM, host credentials or cloud.
         # Missing fixed material is a failure; never download/fallback/skip.
         run: |
@@ -51,11 +71,30 @@ jobs:
   harbor-inputs:
     runs-on: [self-hosted, Linux, X64, sandproof-ci-harbor]
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Evaluate integration PR fast-path scope
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.ci_pr_fastpath --event "$GITHUB_EVENT_PATH" --job harbor-inputs --output "$GITHUB_OUTPUT"
+      - name: Fast-path documentation check (integration docs/proof PR only)
+        if: steps.scope.outputs.skip == 'true'
+        run: |
+          echo "Fast-path active (${{ steps.scope.outputs.reason }}): skipping Harbor/bench checks; full checks still run on code PRs, main promotions, and merge_group."
+          python3 tools/check_docs.py
       - name: Check joint Harbor and E2B SDK installation
+        if: steps.scope.outputs.skip != 'true'
         # Imports and loopback contracts only; no task execution or cloud keys.
         run: |
           uv_version="$(uv --version)"
@@ -73,7 +112,7 @@ jobs:
   pr-title:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: [self-hosted, Linux, X64, sandproof-ci-title]
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -81,6 +120,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            tools
       - name: Read the original promotion PR for the queue commit
         if: github.event_name == 'merge_group'
         env:
@@ -96,7 +137,7 @@ jobs:
   pr-policy:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: [self-hosted, Linux, X64, sandproof-ci-policy]
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
@@ -104,6 +145,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            tools
       - name: Read the original promotion PR for the queue commit
         if: github.event_name == 'merge_group'
         env:

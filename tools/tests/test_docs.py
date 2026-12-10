@@ -52,6 +52,26 @@ class DocumentationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             self.assertTrue(validate(Path(temp), []))
 
+    def test_valid_and_missing_fragment_anchors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = self.setup_documents(
+                root,
+                index='[topic](topic.md#custom-id)',
+                topic='<a id="custom-id"></a>\n# 标题 A\n[ok](#标题-a) [self](#custom-id)',
+            )
+            self.assertEqual(validate(root, files), [])
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = self.setup_documents(
+                root,
+                index='[topic](topic.md)',
+                topic='# Heading\n[broken](topic.md#does-not-exist)',
+            )
+            errors = validate(root, files)
+            self.assertTrue(any("missing anchor target" in error for error in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

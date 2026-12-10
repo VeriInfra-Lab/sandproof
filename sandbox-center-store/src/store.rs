@@ -13,6 +13,48 @@ use diagnostics::{Failure, Phase};
 const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_HEALTH_CHECK_TTL: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CasWriteOutcome {
+    Committed,
+    StoreErr(StoreError),
+    FenceUnknown,
+}
+
+pub(crate) fn permits_commit_start(write_fenced: bool) -> Result<(), StoreError> {
+    if write_fenced {
+        return Err(StoreError::WriteFenced);
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_cas_response(
+    query_result: Option<i64>,
+    post_health_ok: bool,
+) -> CasWriteOutcome {
+    match query_result {
+        Some(0) => {
+            if post_health_ok {
+                CasWriteOutcome::Committed
+            } else {
+                CasWriteOutcome::FenceUnknown
+            }
+        }
+        Some(1) => CasWriteOutcome::StoreErr(StoreError::Missing),
+        Some(2) => CasWriteOutcome::StoreErr(StoreError::AlreadyInitialized),
+        Some(3) => CasWriteOutcome::StoreErr(StoreError::InvalidRecord),
+        Some(4) => CasWriteOutcome::StoreErr(StoreError::Conflict),
+        _ => CasWriteOutcome::FenceUnknown,
+    }
+}
+
+pub(crate) fn next_write_fence(previous_fenced: bool, outcome: CasWriteOutcome) -> bool {
+    match outcome {
+        CasWriteOutcome::Committed => false,
+        CasWriteOutcome::FenceUnknown => true,
+        CasWriteOutcome::StoreErr(_) => previous_fenced,
+    }
+}
+
 /// Supplied only by protected center assembly. Remote Redis is not supported by
 /// this initial adapter: only a literal IPv4 loopback address plus ACL, without
 /// URL/DNS, sentinel or failover. The co-located host is a trusted boundary.
@@ -322,9 +364,7 @@ impl<T: ControlState> RedisLedger<T> {
     /// Refuses while write-fenced; CAS conflicts do not mutate the record.
     /// Any write transport/error/late health failure is `OutcomeUnknown`.
     pub fn commit(&mut self, expected: &Observed<T>, next: &T) -> Result<Committed<T>, StoreError> {
-        if self.write_fenced {
-            return Err(StoreError::WriteFenced);
-        }
+        permits_commit_start(self.write_fenced)?;
         let deadline = self.deadline();
         self.replace(
             expected,
@@ -380,31 +420,29 @@ impl<T: ControlState> RedisLedger<T> {
             .arg(&encoded)
             .arg(self.config.max_block_bytes)
             .arg(expected.map_or(&[][..], |value| value.encoded.as_slice()));
-        let result: i64 = match self.query(&mut command, deadline, Phase::Cas) {
-            Ok(value) => value,
-            Err(_) => return self.fence_unknown(),
+        let query_code = self.query::<i64>(&mut command, deadline, Phase::Cas).ok();
+        let post_health_ok = if query_code == Some(0) {
+            self.check_health(deadline).is_ok()
+        } else {
+            false
         };
-        match result {
-            0 => {}
-            1 => return Err(StoreError::Missing),
-            2 => return Err(StoreError::AlreadyInitialized),
-            3 => {
-                self.last_healthy_at = None;
-                return Err(StoreError::InvalidRecord);
+        let outcome = classify_cas_response(query_code, post_health_ok);
+        self.write_fenced = next_write_fence(self.write_fenced, outcome);
+        match outcome {
+            CasWriteOutcome::Committed => Ok(Committed(Observed {
+                deployment: self.config.deployment.clone(),
+                revision,
+                state,
+                encoded,
+            })),
+            CasWriteOutcome::StoreErr(error) => {
+                if error == StoreError::InvalidRecord {
+                    self.last_healthy_at = None;
+                }
+                Err(error)
             }
-            4 => return Err(StoreError::Conflict),
-            _ => return self.fence_unknown(),
+            CasWriteOutcome::FenceUnknown => self.fence_unknown(),
         }
-        if self.check_health(deadline).is_err() {
-            return self.fence_unknown();
-        }
-        self.write_fenced = false;
-        Ok(Committed(Observed {
-            deployment: self.config.deployment.clone(),
-            revision,
-            state,
-            encoded,
-        }))
     }
 
     fn fence_unknown<R>(&mut self) -> Result<R, StoreError> {

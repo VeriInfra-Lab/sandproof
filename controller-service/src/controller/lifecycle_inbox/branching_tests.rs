@@ -295,6 +295,25 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
             &process,
         )
     };
+    let observe_roster = |journal: &mut ControllerJournal| {
+        let tx = crate::controller::transaction::WorldTransaction::begin(
+            &mut journal.journal.connection,
+            &journal.committed_world,
+        )?;
+        let mut unload = unload_parent(&parent);
+        unload.request.binding.key.sequence = 15.try_into().unwrap();
+        crate::controller::branching::observe_branch_snapshot(
+            &tx,
+            &unload,
+            carrier.sandbox(),
+            carrier.vm(),
+            carrier.generation(),
+        )
+    };
+    let before = observe_roster(&mut journal).unwrap();
+    assert_eq!(before.members().len(), 2);
+    assert_eq!(before.members()[0].target.port.get(), 31_001);
+    assert_eq!(before.members()[1].target.port.get(), 31_002);
     journal
         .bind_checkpoint_restore_fence(
             &root,
@@ -311,6 +330,12 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
         .confirm_checkpoint_sdk_route(&root, &binding, &route)
         .unwrap();
     assert!(read(&journal, &route.execution).is_err());
+    // The replacement's port differs from both original Fork ports. While the
+    // old source has no retirement receipt the two listeners are not a roster.
+    assert!(matches!(
+        observe_roster(&mut journal),
+        Err(JournalError::Conflict)
+    ));
     let evidence = ContentDigest::from_sha256([10; 32]);
     let mut changed = route.clone();
     changed.listener = ContentDigest::from_sha256([11; 32]);
@@ -344,6 +369,36 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
     assert_eq!(assignment.port(), port);
     assert!(assignment.credential() == "c".repeat(64));
 
+    let roster = observe_roster(&mut journal).unwrap();
+    assert_eq!(roster.members()[0].target, targets[0]);
+    assert_eq!(roster.members()[0].restored.as_ref(), Some(&route));
+    assert_eq!(roster.members()[0].effective_port(), port.nonzero());
+    assert_eq!(roster.members()[1].target, targets[1]);
+    assert!(roster.members()[1].restored.is_none());
+    let canonical = |members| {
+        crate::application::branching::BranchSnapshot::from_observation(roster.unload(), members)
+    };
+    let mut forged = roster.members().to_vec();
+    forged[0].restored.as_mut().unwrap().port = targets[0].port;
+    assert!(canonical(forged).is_none());
+    let mut forged = roster.members().to_vec();
+    forged[0].restored.as_mut().unwrap().execution.target = TargetId::Branch {
+        branch: targets[1].sandbox.clone(),
+    };
+    assert!(canonical(forged).is_none());
+    let mut forged = roster.members().to_vec();
+    forged[0].restored.as_mut().unwrap().execution.generation = 3.try_into().unwrap();
+    let forged = canonical(forged).unwrap();
+    assert!(matches!(
+        journal.record_lifecycle_with_roster(
+            roster.unload(),
+            &context,
+            Some(&forged),
+            &mut NeverCrash
+        ),
+        Err(JournalError::Conflict)
+    ));
+
     let mut wrong = route.execution.clone();
     wrong.generation = 1.try_into().unwrap();
     assert!(read(&journal, &wrong).is_err());
@@ -371,6 +426,10 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
     journal
         .bind_checkpoint_restore_fence(&root, &second_binding, Some(hold), None)
         .unwrap();
+    assert!(matches!(
+        observe_roster(&mut journal),
+        Err(JournalError::Conflict)
+    ));
     assert!(
         journal
             .checkpoint_restored_ingress_closed(&route.operation)
@@ -427,6 +486,9 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
             .checkpoint_restored_ingress_closed(&second_route.operation)
             .unwrap()
     );
+    let roster = observe_roster(&mut journal).unwrap();
+    assert_eq!(roster.members()[0].restored.as_ref(), Some(&second_route));
+    assert_eq!(roster.members()[1].target, targets[1]);
 }
 
 #[test]

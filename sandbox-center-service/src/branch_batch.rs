@@ -2,6 +2,7 @@
 //! before dispatch or publication. Guest observations require trusted transport
 //! and a current parent check at the caller.
 mod frozen;
+mod restored;
 pub(crate) use frozen::{FrozenBranches, ResumeInstall};
 use sandproof_controller_service::application::branching::{
     BranchAccessSelector, BranchBatchIdentity, BranchControlAction, BranchRelayPort,
@@ -11,6 +12,7 @@ use sandproof_controller_service::application::branching::{
 };
 use sandproof_protocol::{
     ResourceId, SandboxId, TenantId,
+    checkpoint::restore::RestoreRouteIdentity,
     lifecycle::{ContentDigest, IncarnationId, LifecycleOperation, OperationKey, SessionId},
 };
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,10 @@ pub(crate) struct BranchBatchRecord {
     parent_exit: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checkpoint_closes: Vec<CheckpointClose>,
+    // Current bindings confirmed by a whole-machine Resume. The original
+    // allocation and the Restore activation receipt remain immutable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resumed_restores: Vec<RestoreRouteIdentity>,
 }
 
 impl BranchBatchRecord {
@@ -92,6 +98,7 @@ impl BranchBatchRecord {
             state: State::Pending {},
             parent_exit: None,
             checkpoint_closes: Vec::new(),
+            resumed_restores: Vec::new(),
         })
     }
 
@@ -159,6 +166,7 @@ impl BranchBatchRecord {
             return Err(BatchError::WrongPhase);
         };
         self.state = State::Failed { reason };
+        self.resumed_restores.clear();
         Ok(())
     }
 
@@ -181,6 +189,7 @@ impl BranchBatchRecord {
             return Err(BatchError::WrongPhase);
         }
         *branch = BranchPhase::Released;
+        self.forget_resumed_restore(sandbox);
         Ok(())
     }
 
@@ -311,6 +320,7 @@ impl BranchBatchRecord {
                 .is_none_or(|source| *source.as_bytes() != [0; 32])
             && valid_ready_targets(&self.plan, &self.plan, self.request.count)
             && self.closes_valid()
+            && self.resumed_restores_valid()
             && match &self.state {
                 State::Ready { branches } => branches.len() == self.plan.len(),
                 _ => true,
@@ -415,11 +425,24 @@ impl BranchBatchLedger {
         let branch_records =
             usize::from(self.limits.max_batches).saturating_mul(max_members * 384 + 2048);
         // Charge room for the full frozen membership at the acceptance CAS.
-        branch_records.saturating_add(
-            self.frozen
-                .len()
-                .saturating_mul(max_members * 2048 + 10 * 1024),
-        )
+        let routes = self
+            .batches
+            .iter()
+            .map(|batch| batch.resumed_restores.len())
+            .sum::<usize>();
+        let frozen_routes = self
+            .frozen
+            .iter()
+            .flat_map(|row| row.snapshot.members())
+            .filter(|member| member.restored.is_some())
+            .count();
+        branch_records
+            .saturating_add((routes + frozen_routes).saturating_mul(2048))
+            .saturating_add(
+                self.frozen
+                    .len()
+                    .saturating_mul(max_members * 2048 + 10 * 1024),
+            )
     }
 
     pub(crate) fn new(
@@ -456,10 +479,13 @@ impl BranchBatchLedger {
     pub(crate) fn holds_port(&self, parent: &SessionId, port: u16) -> bool {
         self.batches.iter().any(|batch| {
             &batch.identity.parent == parent
-                && batch
-                    .plan
-                    .iter()
-                    .any(|target| target.port.get() == port && batch.holds(target))
+                && batch.plan.iter().any(|target| {
+                    batch.holds(target)
+                        && (target.port.get() == port
+                            || batch
+                                .resumed_restore(&target.sandbox)
+                                .is_some_and(|route| route.port.get() == port))
+                })
         })
     }
 
@@ -618,6 +644,7 @@ impl BranchBatchLedger {
                     batch.state = State::Failed {
                         reason: BranchStartFailure::ParentEnded,
                     };
+                    batch.resumed_restores.clear();
                 }
             }
         }
@@ -653,6 +680,7 @@ impl BranchBatchLedger {
                             branch: target.sandbox.clone(),
                         },
                         target: target.clone(),
+                        restored: None,
                     }),
                 }
             }
@@ -1201,6 +1229,102 @@ mod checkpoint_close_tests {
         Action, PROTOCOL_VERSION, Request, TargetExecution, TargetId, TargetPrecondition,
     };
     use std::num::NonZeroU64;
+
+    #[test]
+    fn original_close_replays_only_the_incarnation_accepted_before_sibling_resume() {
+        let limits = BranchBatchLimits {
+            max_batches: 1,
+            max_branches_per_vm: 2,
+            first_port: BranchRelayPort::FIRST,
+        };
+        let mut ledger = BranchBatchLedger::new(limits, vec!["base".try_into().unwrap()]).unwrap();
+        let operation = OperationKey {
+            deployment: "test".try_into().unwrap(),
+            owner: "1".try_into().unwrap(),
+            window: 1.try_into().unwrap(),
+            sequence: 1.try_into().unwrap(),
+        };
+        let identity = BranchBatchIdentity {
+            parent: "sandbox-1".try_into().unwrap(),
+            incarnation: 1.try_into().unwrap(),
+            checkpoint: "b".try_into().unwrap(),
+            batch: "fork-1".try_into().unwrap(),
+        };
+        let targets = (0..2)
+            .map(|index| BranchTarget {
+                sandbox: format!("branch-{index}").as_str().try_into().unwrap(),
+                port: (limits.first_port + index).try_into().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        ledger
+            .start(
+                operation.clone(),
+                identity.clone(),
+                PublicBranchBatchRequest {
+                    window: operation.window,
+                    sequence: operation.sequence,
+                    expected_version: 1,
+                    checkpoint: identity.checkpoint.clone(),
+                    count: 2.try_into().unwrap(),
+                },
+                targets.clone(),
+            )
+            .unwrap();
+        let batch = ledger.find_mut(&operation).unwrap();
+        batch.publish(&identity, &targets).unwrap();
+        let key = OperationKey {
+            sequence: 2.try_into().unwrap(),
+            ..operation.clone()
+        };
+        let expected = TargetPrecondition {
+            execution: TargetExecution {
+                target: TargetId::Branch {
+                    branch: targets[0].sandbox.clone(),
+                },
+                session: identity.parent.clone(),
+                incarnation: identity.incarnation,
+                generation: 2.try_into().unwrap(),
+            },
+            version: 2,
+        };
+        batch
+            .close_checkpoint_branch(&key, &targets[0].sandbox, &expected, 100)
+            .unwrap();
+        batch
+            .confirm_release(&identity, &targets[0].sandbox)
+            .unwrap();
+        // The same ledger keeps the still-active sibling across parent Resume.
+        batch.preserve_legacy_close_incarnations();
+        batch.original_incarnation = Some(identity.incarnation);
+        batch.identity.incarnation = 2.try_into().unwrap();
+        assert!(ledger.is_valid());
+
+        let original = Request {
+            protocol_version: PROTOCOL_VERSION,
+            window: key.window,
+            sequence: key.sequence,
+            action: Action::Close {
+                expected: expected.clone(),
+            },
+        };
+        assert_eq!(
+            ledger.replay_checkpoint_close(&key, &original, 10),
+            Ok(true)
+        );
+        let mut changed = expected;
+        changed.execution.incarnation = 2.try_into().unwrap();
+        assert_eq!(
+            ledger.replay_checkpoint_close(
+                &key,
+                &Request {
+                    action: Action::Close { expected: changed },
+                    ..original
+                },
+                10
+            ),
+            Err(sandproof_center_core::DecisionError::Conflict)
+        );
+    }
 
     #[test]
     fn close_results_use_the_original_batch_bound_and_survive_its_old_window() {

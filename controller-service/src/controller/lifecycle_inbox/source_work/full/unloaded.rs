@@ -5,6 +5,23 @@ use sandproof_protocol::lifecycle::{
     AcceptedLifecycleIntent, AuthenticatedCenterContext, LifecycleOperation, UnloadedFacts,
 };
 
+/// Pure unloaded-row completeness guard extracted from `lifecycle_unloaded`.
+#[must_use]
+pub(crate) fn row_ready_for_unloaded(
+    row: &core::SandboxRecord,
+    operation: core::OperationId,
+    plan: &core::OperationPlan,
+) -> bool {
+    !row.terminal
+        && row.phase == core::Phase::Paused
+        && row.current_vm.is_none()
+        && row.current_operation.is_some_and(|op| op.id == operation)
+        && row.durable_snapshot == plan.target_snapshot
+        && plan
+            .capture
+            .is_some_and(core::capture::CaptureHandoff::may_stop_original)
+}
+
 impl ControllerJournal {
     /// No observed helper exit, absent VM row or terminal input implies Unloaded.
     /// # Errors
@@ -50,17 +67,7 @@ impl ControllerJournal {
         let plan = world
             .operation_plan(key)
             .ok_or(JournalError::CorruptStore)?;
-        if row.terminal
-            || row.phase != core::Phase::Paused
-            || row.current_vm.is_some()
-            || row
-                .current_operation
-                .is_none_or(|op| op.id != key.operation)
-            || row.durable_snapshot != plan.target_snapshot
-            || !plan
-                .capture
-                .is_some_and(core::capture::CaptureHandoff::may_stop_original)
-        {
+        if !row_ready_for_unloaded(row, key.operation, plan) {
             return Ok(None);
         }
         let resources = world.resource_index(key.sandbox);

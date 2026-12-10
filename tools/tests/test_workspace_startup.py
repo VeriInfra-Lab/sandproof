@@ -26,6 +26,48 @@ from tools.tests.test_checkpoint_guest import Effects, SAMPLES
 
 
 class WorkspaceStartupTests(unittest.TestCase):
+    def test_whole_vm_rebind_requires_the_rotated_sdk_network_namespace(self):
+        from tools.hot_fanout import workspace_registry as module
+
+        original = object.__new__(WorkspaceRegistry)
+        keeper = Process(41, 42, 43)
+        sdk = Process(51, 52, 43)
+        plan = Mock(target="selected-branch")
+        plan.wire.return_value = {"operation_id": "prepare-selected"}
+        old = {"pid": 21, "start_ticks": 22, "pid_namespace": 43}
+        new = {"pid": sdk.pid, "start_ticks": sdk.start_ticks, "pid_namespace": sdk.pid_namespace}
+        row = {"keeper": {"pid": keeper.pid, "start_ticks": keeper.start_ticks,
+                          "pid_namespace": keeper.pid_namespace},
+               "phase": "available", "plan": plan.wire(), "sdk": old}
+        entry = SimpleNamespace(source=object(), sdk=sdk, gate=Path("/synthetic/cgroup"),
+                                port=31000, retirement_keeper=keeper)
+        original._selected = Mock(return_value=row)
+        original._selected_entry = Mock(return_value=entry)
+        original._selected_key = Mock(return_value="selected")
+        original._sdk_matches = Mock(return_value=True)
+        original._save = Mock()
+
+        with (patch.object(Process, "current", return_value=True),
+              patch.object(module, "_pids", return_value={sdk.pid}),
+              patch.object(module, "source_matches", return_value=True),
+              patch.object(module, "_owns_tcp_listener") as listener):
+            listener.side_effect = lambda _gate, _port, **opts: opts.get("network_pid") == sdk.pid
+            original.rebind_whole_vm_sdk(plan, old, {"envd": new})
+            listener.assert_called_once_with(entry.gate, entry.port, observe=True, network_pid=sdk.pid)
+            original._save.assert_called_once_with("selected", dict(row, sdk=new))
+
+            original._save.reset_mock()
+            original._selected.return_value = dict(row, sdk=new)
+            original.rebind_whole_vm_sdk(plan, old, {"envd": new})
+            original._save.assert_not_called()
+
+            original._selected.return_value = row
+            listener.side_effect = None
+            listener.return_value = False
+            with self.assertRaisesRegex(ValueError, "rotated selected source is not current"):
+                original.rebind_whole_vm_sdk(plan, old, {"envd": new})
+            original._save.assert_not_called()
+
     def test_whole_root_builder_requires_explicit_four_import_staging(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(product, "debugfs", return_value="ubuntu:x:1000:1000:\n")):
@@ -42,6 +84,55 @@ class WorkspaceStartupTests(unittest.TestCase):
                     self.assertEqual(config["max_bytes"], expected)
                     self.assertEqual(config.get("staging_runtime_reserve_bytes"),
                                      root_bytes + process_bytes if slots == 4 else None)
+
+    def test_branch_save_keeps_both_original_imports_under_exact_whole_root_geometry(self):
+        from tools.hot_fanout.checkpoint_material import CheckpointMaterials
+
+        mib = 1024**2
+        material_bytes = 1600 * mib
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(product, "debugfs", return_value="ubuntu:x:1000:1000:\n")):
+            scratch = Path(directory)
+            [(profile, _, _), *_] = product._isolated_gate_a(
+                scratch / "disk", scratch, historical=True, restore_resources=True,
+                root_bytes=1536 * mib, capture_slots=1)
+            current = json.loads(profile.read_bytes())
+            self.assertEqual(current["restore_resources"]["disk_bytes"], material_bytes)
+            self.assertEqual(current["restore_resources"]["pool_memory_bytes"], 512 * mib)
+            self.assertEqual(current["max_bytes"], 3 * material_bytes)
+            self.assertEqual(current["staging_runtime_reserve_bytes"], material_bytes)
+            old = dict(current, max_bytes=2 * material_bytes)
+            del old["staging_runtime_reserve_bytes"]
+            old_registry = WorkspaceRegistry(scratch / "old", old)
+            new_registry = WorkspaceRegistry(scratch / "new", current)
+            backing = scratch / "material"
+            old_staging = CheckpointMaterials(backing, max_bytes=old["max_bytes"],
+                                             volume_sizes=old_registry.volume_sizes)
+            new_staging = CheckpointMaterials(
+                backing, max_bytes=current["max_bytes"], volume_sizes=new_registry.volume_sizes,
+                runtime_reserve_bytes=current["staging_runtime_reserve_bytes"])
+            roots = (backing / "capture-images", backing / "merged")
+            plan = SimpleNamespace(max_material_bytes=material_bytes)
+            old_staging.require_capacity(plan, roots)
+            for label in ("left", "right"):
+                mount_backing = backing / label
+                mount_backing.mkdir(mode=0o700)
+                for name, size in zip(("process", "layer-00"), old_registry.volume_sizes(plan, roots)):
+                    with (mount_backing / f"{name}.ext4").open("xb") as stream:
+                        stream.truncate(size)
+            with patch("tools.hot_fanout.checkpoint_material.os.statvfs") as stat:
+                with self.assertRaisesRegex(ValueError, "staging capacity unavailable"):
+                    old_staging.require_capacity(plan, roots)
+                stat.assert_not_called()
+                available = 2 * material_bytes
+                stat.return_value = SimpleNamespace(f_bavail=available, f_frsize=1)
+                new_staging.require_capacity(plan, roots)
+                with self.assertRaisesRegex(ValueError, "volume exceeds reserved budget"):
+                    new_staging.require_capacity(SimpleNamespace(max_material_bytes=material_bytes - 1), roots)
+                stat.return_value = SimpleNamespace(f_bavail=available - 1, f_frsize=1)
+                with self.assertRaisesRegex(ValueError, "protected runtime reserve"):
+                    new_staging.require_capacity(plan, roots)
+                self.assertEqual({slot.name for slot in backing.iterdir()}, {"left", "right"})
 
     @unittest.skipUnless(Path("/usr/sbin/mke2fs").is_file()
                          and Path("/usr/sbin/debugfs").is_file(), "requires e2fsprogs")
@@ -73,6 +164,17 @@ class WorkspaceStartupTests(unittest.TestCase):
                         self.assertEqual(result["runtime_reserve_bytes"], 8 * 1024**2)
                         self.assertGreaterEqual(result["sealed_available_bytes"],
                                                 result["max_bytes"] + result["runtime_reserve_bytes"])
+                        profile.write_text(json.dumps({
+                            "root_volume_bytes": 7 * 1024**2,
+                            "volume_bytes": 1024**2,
+                            "max_bytes": 24 * 1024**2,
+                            "staging_runtime_reserve_bytes": 8 * 1024**2,
+                        }))
+                        product.debugfs(disk, "rm " + product.PRODUCT_CONFIG + "/workspace.json", writable=True)
+                        product.put_file(disk, profile, product.PRODUCT_CONFIG + "/workspace.json", 0o400)
+                        branch_save = product._whole_root_staging_capacity(disk, 2, capture_slots=1)
+                        self.assertEqual((branch_save["import_slots"], branch_save["capture_slots"]), (2, 1))
+                        self.assertEqual(branch_save["max_bytes"], 24 * 1024**2)
                     else:
                         with self.assertRaisesRegex(ValueError, "cannot stage"):
                             product._whole_root_staging_capacity(disk, 4)
@@ -482,6 +584,25 @@ class WorkspaceStartupTests(unittest.TestCase):
                 finally:
                     if child.poll() is None:
                         child.terminate()
+
+    def test_gate_a_health_reads_start_ticks_in_worker_time_namespace(self):
+        proc = Path("/proc/99999")
+        fake_stat = "99999 (python3) S " + " ".join(["0"] * 18 + ["1224", "0"]) + "\n"
+        with (patch.object(Path, "exists", return_value=True),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=1, st_ino=1)),
+              patch.object(os.path, "samestat", return_value=False),
+              patch.object(gate_a_health.subprocess, "check_output", return_value=fake_stat) as check_output):
+            self.assertEqual(gate_a_health._worker_start_ticks(proc, 2129), 1224)
+            check_output.assert_called_once()
+            argv = check_output.call_args.args[0]
+            self.assertEqual(argv[:4], ["/usr/bin/nsenter", "--time=/proc/99999/ns/time", "--", "/bin/cat"])
+            self.assertEqual(argv[4], "/proc/99999/stat")
+        with (patch.object(Path, "exists", return_value=True),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_dev=1, st_ino=1)),
+              patch.object(os.path, "samestat", return_value=True),
+              patch.object(gate_a_health.subprocess, "check_output") as check_output):
+            self.assertEqual(gate_a_health._worker_start_ticks(proc, 2129), 2129)
+            check_output.assert_not_called()
 
     @unittest.skipUnless(Path("/proc/self/net/tcp").is_file(), "requires Linux TCP observations")
     def test_sdk_drain_rejects_a_real_live_connection_with_the_original_listener(self):

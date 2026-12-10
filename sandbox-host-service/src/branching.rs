@@ -107,12 +107,11 @@ enum GuestObservation {
 }
 
 impl GuestObservation {
-    fn from_wire(bytes: &[u8], request: &BranchControlRequest) -> Option<Self> {
+    fn from_wire(bytes: &[u8], batch: &ResourceId, effective: &[BranchTarget]) -> Option<Self> {
         if bytes.len() > GUEST_CONTROL_BODY_BYTES {
             return None;
         }
         let reply: GuestReply = serde_json::from_slice(bytes).ok()?;
-        let batch = &request.batch.batch;
         Some(match reply {
             GuestReply::Pending { batch_id } | GuestReply::Lost { batch_id }
                 if &batch_id == batch =>
@@ -129,7 +128,7 @@ impl GuestObservation {
             } if &batch_id == batch && !branches.is_empty() => {
                 let retired: HashSet<_> = released.iter().collect();
                 if retired.len() != released.len()
-                    || request.targets.len() != branches.len() + retired.len()
+                    || effective.len() != branches.len() + retired.len()
                 {
                     return None;
                 }
@@ -140,8 +139,7 @@ impl GuestObservation {
                         port: entry.port,
                     })
                     .collect();
-                if !request
-                    .targets
+                if !effective
                     .iter()
                     .filter(|target| !retired.contains(&target.sandbox))
                     .eq(active.iter())
@@ -283,7 +281,10 @@ fn drive<H: ControllerHost, B>(
     .map_err(|_| ApplicationError::Invalid)?;
     let observation = match exchange(control.driver(), BranchProviderRequest::Guest(&encoded)) {
         Ok(BranchProviderReply::Guest(bytes)) => {
-            GuestObservation::from_wire(&bytes, request).unwrap_or(GuestObservation::Inconclusive)
+            let effective =
+                app.host_branch_effective_targets(parent, context, &key, &request.targets)?;
+            GuestObservation::from_wire(&bytes, batch_id, &effective)
+                .unwrap_or(GuestObservation::Inconclusive)
         }
         Err(ApplicationError::OutcomeUnknown) => {
             return probe_exited_parent(app, &control, request, context, &mut exchange);
