@@ -733,7 +733,14 @@ impl SnapshotBundle {
         if destination.metadata()?.len() != original.measurement.length {
             return Err(invalid("restore clone length differs"));
         }
-        self.verify_unchanged()?;
+        if FileStamp::from_metadata(&original.file.metadata()?) != original.stamp {
+            return Err(invalid("original bundle file changed"));
+        }
+        matches_entry(
+            &self.directory,
+            OsStr::new(&original.measurement.artifact.relative_path()),
+            &original.file,
+        )?;
         fs::fchown(
             &destination,
             Some(rustix::process::Uid::from_raw(uid)),
@@ -746,9 +753,7 @@ impl SnapshotBundle {
             0o400
         };
         destination.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        destination.sync_all()?;
         matches_entry(destination_root, OsStr::new(name), &destination)?;
-        destination_root.sync_all()?;
         Ok(())
     }
 

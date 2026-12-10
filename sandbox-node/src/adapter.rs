@@ -14,7 +14,44 @@ use sandproof_controller_service::{
     templates::TemplateBinding,
 };
 use sandproof_protocol::{ResourceId, WorkAction, WorkReceipt};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+fn step_timing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SANDPROOF_STEP_TIMING").is_some())
+}
+
+const fn command_variant_name(command: &core::Command) -> &'static str {
+    match command {
+        core::Command::InstallFence { .. } => "InstallFence",
+        core::Command::PrepareVm { .. } => "PrepareVm",
+        core::Command::ConfigureNetwork { .. } => "ConfigureNetwork",
+        core::Command::ActivateVm { .. } => "ActivateVm",
+        core::Command::FreezeVm { .. } => "FreezeVm",
+        core::Command::ApplyFilePolicy { .. } => "ApplyFilePolicy",
+        core::Command::SealSnapshot { .. } => "SealSnapshot",
+        core::Command::CommitSnapshot { .. } => "CommitSnapshot",
+        core::Command::StopVm { .. } => "StopVm",
+        core::Command::AbortPrepare { .. } => "AbortPrepare",
+        core::Command::CleanupVm { .. } => "CleanupVm",
+        core::Command::CleanupSlot { .. } => "CleanupSlot",
+    }
+}
+
+fn time_command<T>(command: &core::Command, run: impl FnOnce() -> T) -> T {
+    if !step_timing_enabled() {
+        return run();
+    }
+    let started = Instant::now();
+    let result = run();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    eprintln!(
+        "[sandproof-step-timing] cmd={} elapsed_ms={elapsed_ms:.3}",
+        command_variant_name(command),
+    );
+    result
+}
 #[cfg(debug_assertions)]
 pub(crate) mod faults;
 
@@ -489,10 +526,12 @@ impl WorkExecution for NodeHost {
         work: &sandproof_controller_service::capture::OriginalContinueWorkRequest,
         permit: &sandproof_controller_service::capture::OriginalContinuePermit,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
-        restore_action_receipt(
-            action,
-            self.original_continue_observation(action, work, Some(permit), false),
-        )
+        time_command(action.command.command(), || {
+            restore_action_receipt(
+                action,
+                self.original_continue_observation(action, work, Some(permit), false),
+            )
+        })
     }
 
     fn execute_lifecycle_restore_action(
@@ -501,10 +540,12 @@ impl WorkExecution for NodeHost {
         work: &sandproof_controller_service::capture::RestoreWorkRequest,
         activation: Option<&sandproof_controller_service::capture::RestoreActivationPermit>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
-        restore_action_receipt(
-            action,
-            self.restore_action_observation(action, work, activation, false),
-        )
+        time_command(action.command.command(), || {
+            restore_action_receipt(
+                action,
+                self.restore_action_observation(action, work, activation, false),
+            )
+        })
     }
 
     fn execute_lifecycle_capture_action(
@@ -515,10 +556,12 @@ impl WorkExecution for NodeHost {
         worker: Option<&sandproof_controller_service::capture::CaptureWorkerBinding>,
         committed: Option<&sandproof_controller_service::capture::CommittedCaptureExpectation>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
-        capture_action_receipt(
-            action,
-            self.capture_action_observation(action, full, source, worker, committed, false),
-        )
+        time_command(action.command.command(), || {
+            capture_action_receipt(
+                action,
+                self.capture_action_observation(action, full, source, worker, committed, false),
+            )
+        })
     }
 
     fn propose_lifecycle_full(
@@ -579,12 +622,14 @@ impl WorkExecution for NodeHost {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
-        #[cfg(debug_assertions)]
-        faults::before_execute(action);
-        let result = self.worker.execute(action);
-        #[cfg(debug_assertions)]
-        faults::after_execute(action, &result);
-        result
+        time_command(action.command.command(), || {
+            #[cfg(debug_assertions)]
+            faults::before_execute(action);
+            let result = self.worker.execute(action);
+            #[cfg(debug_assertions)]
+            faults::after_execute(action, &result);
+            result
+        })
     }
 }
 
@@ -1482,12 +1527,21 @@ impl sandproof_controller_service::capture::PreparedFullCapture<HostObservation>
         }
         #[cfg(debug_assertions)]
         let original_action = permit.action().clone();
+        let command = step_timing_enabled().then(|| permit.action().command.command().clone());
+        let started = command.as_ref().map(|_| Instant::now());
         let result = self.worker.execute_prepared_full_capture(
             &self.provider,
             &self.profile,
             self.prepared,
             permit,
         );
+        if let (Some(command), Some(started)) = (command.as_ref(), started) {
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            eprintln!(
+                "[sandproof-step-timing] cmd={} elapsed_ms={elapsed_ms:.3}",
+                command_variant_name(command),
+            );
+        }
         #[cfg(debug_assertions)]
         if let sandproof_controller_service::capture::FullCaptureResult::Captured(receipt) = &result
         {
