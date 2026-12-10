@@ -453,7 +453,7 @@ async fn branchd_registers_and_serves_64_branches_concurrently() {
 
 #[tokio::test]
 async fn branchd_sdk_251_files_and_proc_root() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let sock = tmp.path().join("branchd-sdk251-files.sock");
     let server = BranchdServer::start(DaemonConfig::with_control_socket(sock.clone())).unwrap();
     let mut client = ControlClient::connect(&sock).await.unwrap();
@@ -537,7 +537,7 @@ async fn branchd_sdk_251_files_and_proc_root() {
 
 #[tokio::test]
 async fn branchd_sdk_251_connect_json_exec_and_proto_rejection() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let sock = tmp.path().join("branchd-sdk251-exec.sock");
     let root = tmp.path().join("branch_root");
     std::fs::create_dir_all(&root).unwrap();
