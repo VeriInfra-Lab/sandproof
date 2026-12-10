@@ -49,7 +49,7 @@
   - 10 处保行为 Rust 纯决策微拆分（`center-core` 6 文件 + `center-store` 4 文件），`check-v03-core.sh` 全 5 核 crate 测试通过；
   - 0 公理外部定义：`proofs/External/SandproofCenterCore/{TypesExternal,FunsExternal}.lean`（`center-store` 零外部依赖）；
   - 5 个并行单元证明：`CenterCore/Leaf`（6 条）、`CenterCore/Transitions`（7 条）、`CenterCore/ValidityProof`（4 条）、`CenterStore/Ledger`（6 条）、`CenterStore/Authority`（4 条）。
-- **Wave 4（V9 跨模块系统组合，W4-1~W4-3 `#1278`–`#1280`，+9 条 `L3:KernelProved`）**：
+- **Wave 4（V9 跨模块系统组合，PR #1286，W4-1~W4-3 `#1278`–`#1280`，+9 条 `L3:KernelProved`）**：
   - **跨 crate 零碰撞组合与外部 DAG 去重**：4 个核心 crate（`SandboxControllerCore`、`SandproofControllerService`、`SandproofCenterCore`、`SandproofCenterStore`）联合导入同一 Lean 4 证明模块，0 公理、0 冲突；
   - **W2/W3 调用点等价审计**：复核全部 16 处 Rust 保行为微拆分，发现并修复 `controller-service/src/controller/lifecycle_inbox/source_work/retirement/closure.rs` 中 2 处 `?` 短路求值顺序偏差（未修改已证纯函数，`check-v03-core.sh` 5 核 crate 全绿）；
   - **5 份 V9 顶层系统组合证明（`proofs/Properties/`）**：
@@ -58,7 +58,7 @@
     - `MaterialRetentionSafety.lean`（W4-2 `#1279`）：`V9MaterialRetentionSafety`（`LC-G3`）、`V9CounterexampleM3Rejected`、`V9LcG4HistoricalUnloadPreservesActiveConnection`（`#1122`）；
     - `SystemCompositionV9.lean`（W4-3 `#1280`）：`V9SystemCompositionMaster`（`own_L3` / `eff_L3`，0 未解边界）；
     - `EndToEndTcbEnvelope.lean`（W4-3 `#1280`）：`V9EndToEndWithTcbBoundaries`（`own_L3` / `eff_L0`，显式暴露全部 14 条外部 TCB 边界：V6 `S-C1..S-C6` 6 条 + `DeltaBoxNoOp` 4 条 + `RedisBoundary` 3 条 + `SqliteBoundary` 1 条）；
-  - **全量冷态审计结论**：`ning` `qedup verify --full --pin`（含 Tier-0 Rust 边界测试 `sandproof-center-core/lib`、`sandproof-center-store/lib`、`sandproof-controller-service/lib`）全部通过，**85/85 `own_L3`**（**84/84 纯控制面 `eff_L3`**，0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`）。上述结果证明的是 v0.3 最小验证内核的同步控制面决策与跨模块状态机组合，完整部署系统仍依赖 14 条显式 TCB 边界契约与 `msra` 受控 KVM E2E 验收。
+  - **全量冷态审计结论**：`ning` `slot-1`（`qedup` `b5d5e1e`）对干净候选 `e5656bac`（PR #1286 合入 `integration` `6e2bf793`）执行 `qedup verify --full --pin`（含 Tier-0 Rust 边界测试 `sandproof-center-core/lib`、`sandproof-center-store/lib`、`sandproof-controller-service/lib`）**24/24 单元全部 `checked` 通过**、`gaps: []`，钉住清单 `b37ab8165bab1ee391abe3de528287b376e0cc536327d40b3f0debee8c98f4ec`；`qedup bounds` 为 **85/85 `own_L3`**（**84/84 纯控制面 `eff_L3`**，0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`）。上述结果证明的是 v0.3 最小验证内核的同步控制面决策与跨模块状态机组合，完整部署系统仍依赖 14 条显式 TCB 边界契约与 `msra` 受控 KVM E2E 验收。
 
 ---
 
