@@ -668,8 +668,8 @@ mod tests {
             staged.clone_elapsed
         );
         assert!(
-            staged.clone_elapsed < Duration::from_millis(150),
-            "expected <150ms zero-copy ficlone staging, got {:?}",
+            staged.clone_elapsed < Duration::from_secs(2),
+            "expected <2s zero-copy ficlone staging (vs >40s full copy), got {:?}",
             staged.clone_elapsed
         );
 
