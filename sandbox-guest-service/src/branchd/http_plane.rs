@@ -46,9 +46,65 @@ const MAX_CONNECT_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 4096;
 const MULTIPART_CHUNK_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteKind {
+    Health,
+    Init,
+    Protected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthDecision {
+    Allow,
+    AllowHealth,
+    RejectUnauthorized { close: bool },
+}
+
+/// Pure HTTP auth & inactive-branch 401 gate for `branchd::http_plane::handle` / `handle_init`:
+/// - Unregistered/released branches (`branch_active = false`) ALWAYS return 401 (`close = true`)
+///   on every route (even `/health` or with a previously valid token).
+/// - `Init` requires a valid body token; all `Protected` routes require a valid header token.
+pub(crate) fn decide_http_auth(
+    branch_active: bool,
+    route: RouteKind,
+    header_token_ok: bool,
+    init_body_token_ok: bool,
+) -> AuthDecision {
+    if !branch_active {
+        return AuthDecision::RejectUnauthorized { close: true };
+    }
+    match route {
+        RouteKind::Health => AuthDecision::AllowHealth,
+        RouteKind::Init => {
+            if init_body_token_ok {
+                AuthDecision::Allow
+            } else {
+                AuthDecision::RejectUnauthorized { close: false }
+            }
+        }
+        RouteKind::Protected => {
+            if header_token_ok {
+                AuthDecision::Allow
+            } else {
+                AuthDecision::RejectUnauthorized { close: false }
+            }
+        }
+    }
+}
+
+/// Pure cross-branch process signal isolation guard: only active branches may signal PIDs
+/// registered in their own `branch.commands` table.
+pub(crate) fn permits_branch_signal(branch_active: bool, pid_in_branch_table: bool) -> bool {
+    branch_active && pid_in_branch_table
+}
+
 /// Dispatch a single HTTP request scoped to `branch`.
 pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Response {
-    if !branch.is_active() {
+    let active = branch.is_active();
+    if matches!(
+        decide_http_auth(active, RouteKind::Health, false, false),
+        AuthDecision::RejectUnauthorized { .. }
+    ) {
         return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
     }
 
@@ -62,7 +118,13 @@ pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Respon
         return handle_init(&branch, request).await;
     }
 
-    if !branch.verify_headers(request.headers()) {
+    if decide_http_auth(
+        active,
+        RouteKind::Protected,
+        branch.verify_headers(request.headers()),
+        false,
+    ) != AuthDecision::Allow
+    {
         return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
     }
 
@@ -128,7 +190,13 @@ async fn handle_init(branch: &BranchHandle, request: Request<Body>) -> Response 
     let Some(token) = payload.access_token.as_deref() else {
         return error_response(StatusCode::UNAUTHORIZED, "missing access token", false);
     };
-    if !branch.verify_raw_token(token) {
+    if decide_http_auth(
+        branch.is_active(),
+        RouteKind::Init,
+        false,
+        branch.verify_raw_token(token),
+    ) != AuthDecision::Allow
+    {
         return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
     }
     if let Ok(mut rt) = branch.runtime.write() {
@@ -998,8 +1066,12 @@ async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) ->
         }
     };
     let Some(pid) = target_pid else {
+        let _ = permits_branch_signal(branch.is_active(), false);
         return error_response(StatusCode::NOT_FOUND, "process not found in branch", false);
     };
+    if !permits_branch_signal(branch.is_active(), true) {
+        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    }
     if let Err(err) = signal_branch_process(pid, signal) {
         return map_branch_path_error(err);
     }
