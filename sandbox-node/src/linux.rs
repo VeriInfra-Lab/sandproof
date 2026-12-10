@@ -143,6 +143,11 @@ pub struct NodeConfig {
     /// restores without this setting continue to use Full.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enable_memory_diff: bool,
+    /// Opt-in pre-warmed base template snapshot directory (`base-state.bin`,
+    /// `base-mem.bin`, `base-rootfs.ext4`) enabling fast `TemplateSnapshotCreate`
+    /// via XFS `ioctl_ficlone` + Firecracker `/snapshot/load`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_snapshot_dir: Option<PathBuf>,
 }
 
 impl NodeConfig {
@@ -171,6 +176,13 @@ impl NodeConfig {
                 }))
         {
             return Err("invalid protected hot fan-out template pin".into());
+        }
+        if self
+            .template_snapshot_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.is_absolute())
+        {
+            return Err("template_snapshot_dir must be an absolute path".into());
         }
         if self.bounded_host.physical_storage.is_none()
             || self.bounded_host.console_policy
@@ -897,6 +909,82 @@ mod tests {
                 .collect::<NodeResult<Vec<_>>>()
                 .is_err()
         );
+    }
+
+    fn sample_node_config() -> super::NodeConfig {
+        use sandbox_controller_core::maintenance::{MaintenanceLimits, windows::WindowLimits};
+        use sandproof_controller_service::{BoundedHostConfig, ConsolePolicy};
+        use std::path::{Path, PathBuf};
+
+        super::NodeConfig {
+            namespace: "0123456789abcdef".into(),
+            state_dir: PathBuf::from("/host/node"),
+            jailer: PathBuf::from("/usr/bin/jailer"),
+            firecracker: PathBuf::from("/usr/bin/firecracker"),
+            chroot_base: PathBuf::from("/host/jail"),
+            kernel: PathBuf::from("/images/kernel"),
+            rootfs: PathBuf::from("/images/rootfs"),
+            bounded_host: BoundedHostConfig {
+                physical_storage: Some(super::test_support::physical_profile(
+                    "0123456789abcdef",
+                    Path::new("/host/node"),
+                    Path::new("/host/jail"),
+                    2,
+                )),
+                console_policy: Some(ConsolePolicy::Discard),
+                maintenance: MaintenanceLimits {
+                    max_host_slots: 2,
+                    max_retained_results: 16,
+                    windows: WindowLimits::new(2, 1000).unwrap(),
+                },
+                uid_base: 10_000,
+                uplink_base: 100,
+                max_data_routes_per_slot: 4,
+                max_data_routes_global: 5,
+                data_route_control_reserve: 1,
+            },
+            vcpu_count: 1,
+            memory_mib: 128,
+            host_resources: None,
+            file_policy_digest: super::core::PolicyDigest(1),
+            hot_fanout_template: None,
+            retained_hot_fanout_templates: Vec::new(),
+            enable_memory_diff: false,
+            template_snapshot_dir: None,
+        }
+    }
+
+    #[test]
+    fn template_snapshot_dir_json_defaults_to_none_and_round_trips() {
+        let base = sample_node_config();
+        let encoded = serde_json::to_value(&base).unwrap();
+        assert!(encoded.get("template_snapshot_dir").is_none());
+        let decoded: super::NodeConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.template_snapshot_dir, None);
+
+        let mut with_dir = base;
+        with_dir.template_snapshot_dir =
+            Some(std::path::PathBuf::from("/var/lib/sandproof/template-snap"));
+        let json = serde_json::to_string(&with_dir).unwrap();
+        let round_trip: super::NodeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            round_trip.template_snapshot_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/sandproof/template-snap"))
+        );
+    }
+
+    #[test]
+    fn validate_deployment_requires_absolute_template_snapshot_dir() {
+        let mut config = sample_node_config();
+        assert!(config.validate_deployment().is_ok());
+
+        config.template_snapshot_dir =
+            Some(std::path::PathBuf::from("/var/lib/sandproof/template-snap"));
+        assert!(config.validate_deployment().is_ok());
+
+        config.template_snapshot_dir = Some(std::path::PathBuf::from("relative/template-snap"));
+        let err = config.validate_deployment().unwrap_err();
+        assert!(err.to_string().contains("absolute"));
     }
 }
 

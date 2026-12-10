@@ -295,28 +295,34 @@ impl LinuxWorker {
                 self.write_node_json(&self.slot_path(*slot), &binding)?;
                 let runtime = self.runtime(*sandbox, *vm)?;
                 let name = self.vm_name(*vm);
-                let observation = if hot_parent.is_some() {
-                    let template = template.ok_or("missing sealed hot fan-out template")?;
-                    runtime.launch_hot_fanout_verified(&name, |disk| {
-                        self.verify_cold_rootfs(&template.rootfs, disk)
-                    })?
-                } else {
-                    runtime.launch_verified(&name, |disk| match template {
-                        Some(template) => self.verify_cold_rootfs(&template.rootfs, disk),
-                        None => Ok(()),
-                    })?
-                };
-                if observation.state != VmState::VmmRunning
-                    || observation.pid == 0
-                    || observation.start_time_ticks == 0
-                {
-                    return Err("VM has not entered running state".into());
-                }
-                ObservedResult::Prepared {
-                    pid: observation.pid,
-                    start_ticks: observation.start_time_ticks,
-                    boot_id: self.source_boot_id(*sandbox, *vm, &observation)?,
-                }
+                prepare_vm_launch(
+                    hot_parent,
+                    self.config.template_snapshot_dir.as_deref(),
+                    self.config.enable_memory_diff,
+                    || {
+                        let template = template.ok_or("missing sealed hot fan-out template")?;
+                        Ok(runtime.launch_hot_fanout_verified(&name, |disk| {
+                            self.verify_cold_rootfs(&template.rootfs, disk)
+                        })?)
+                    },
+                    |template_dir, track_dirty_pages| {
+                        Ok(runtime.create_from_template_snapshot(
+                            &name,
+                            template_dir,
+                            None,
+                            track_dirty_pages,
+                            true,
+                            Duration::from_secs(30),
+                        )?)
+                    },
+                    || {
+                        Ok(runtime.launch_verified(&name, |disk| match template {
+                            Some(template) => self.verify_cold_rootfs(&template.rootfs, disk),
+                            None => Ok(()),
+                        })?)
+                    },
+                    |observation| self.source_boot_id(*sandbox, *vm, observation),
+                )?
             }
             core::Command::AbortPrepare {
                 sandbox,
@@ -811,6 +817,52 @@ impl LinuxWorker {
     }
 }
 
+fn prepare_vm_launch(
+    hot_parent: Option<&HotFanoutTemplate>,
+    template_snapshot_dir: Option<&std::path::Path>,
+    enable_memory_diff: bool,
+    launch_hot_fanout: impl FnOnce() -> NodeResult<Observation>,
+    launch_template_snapshot: impl FnOnce(
+        &std::path::Path,
+        bool,
+    ) -> NodeResult<sandbox_runtime::LoadedSnapshotObservation>,
+    launch_cold: impl FnOnce() -> NodeResult<Observation>,
+    source_boot_id: impl FnOnce(&Observation) -> NodeResult<String>,
+) -> NodeResult<ObservedResult> {
+    if hot_parent.is_none()
+        && let Some(template_dir) = template_snapshot_dir
+    {
+        let loaded = launch_template_snapshot(template_dir, enable_memory_diff)?;
+        if loaded.state != sandbox_runtime::LoadedSnapshotState::Running
+            || loaded.process.pid == 0
+            || loaded.process.start_time_ticks == 0
+        {
+            return Err("VM has not entered running state".into());
+        }
+        return Ok(ObservedResult::Prepared {
+            pid: loaded.process.pid,
+            start_ticks: loaded.process.start_time_ticks,
+            boot_id: loaded.process.boot_id,
+        });
+    }
+    let observation = if hot_parent.is_some() {
+        launch_hot_fanout()?
+    } else {
+        launch_cold()?
+    };
+    if observation.state != VmState::VmmRunning
+        || observation.pid == 0
+        || observation.start_time_ticks == 0
+    {
+        return Err("VM has not entered running state".into());
+    }
+    Ok(ObservedResult::Prepared {
+        pid: observation.pid,
+        start_ticks: observation.start_time_ticks,
+        boot_id: source_boot_id(&observation)?,
+    })
+}
+
 #[cfg(test)]
 mod hot_checkpoint_tests {
     use super::*;
@@ -1058,6 +1110,168 @@ mod hot_checkpoint_tests {
                 panic!("no probe may start after the accepted deadline");
             })
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod template_snapshot_prepare_tests {
+    use super::*;
+    use sandbox_runtime::{LoadedSnapshotObservation, LoadedSnapshotState, RuntimeProcessIdentity};
+    use std::path::Path;
+
+    fn running_observation() -> Observation {
+        Observation {
+            resource_id: "vm-0123456789abcdef-1".into(),
+            state: VmState::VmmRunning,
+            pid: 101,
+            start_time_ticks: 202,
+        }
+    }
+
+    fn loaded_running() -> LoadedSnapshotObservation {
+        LoadedSnapshotObservation {
+            process: RuntimeProcessIdentity {
+                pid: 303,
+                start_time_ticks: 404,
+                boot_id: "00000000-0000-0000-0000-000000000002".into(),
+            },
+            state: LoadedSnapshotState::Running,
+        }
+    }
+
+    #[test]
+    fn template_snapshot_dir_selects_fast_create_with_enable_memory_diff() {
+        let template_dir = Path::new("/var/lib/sandproof/template-snap");
+        for track_dirty in [false, true] {
+            let mut captured_dir = None;
+            let mut captured_dirty = None;
+            let result = prepare_vm_launch(
+                None,
+                Some(template_dir),
+                track_dirty,
+                || panic!("hot fan-out must not run"),
+                |dir, dirty| {
+                    captured_dir = Some(dir.to_path_buf());
+                    captured_dirty = Some(dirty);
+                    Ok(loaded_running())
+                },
+                || panic!("cold boot must not run when template_snapshot_dir is set"),
+                |_| panic!("template snapshot uses loaded.process.boot_id directly"),
+            )
+            .unwrap();
+            assert_eq!(captured_dir.as_deref(), Some(template_dir));
+            assert_eq!(captured_dirty, Some(track_dirty));
+            assert_eq!(
+                result,
+                ObservedResult::Prepared {
+                    pid: 303,
+                    start_ticks: 404,
+                    boot_id: "00000000-0000-0000-0000-000000000002".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn template_snapshot_failure_or_non_running_state_does_not_fall_back_to_cold_boot() {
+        let untrusted = tempfile::tempdir().unwrap();
+        let err = prepare_vm_launch(
+            None,
+            Some(untrusted.path()),
+            true,
+            || panic!("hot fan-out must not run"),
+            |dir, _| Ok(check_trusted_path(dir).map(|()| loaded_running())?),
+            || panic!("cold boot must never run as fallback when template_snapshot_dir fails"),
+            |_| panic!("source_boot_id must not run"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink") || err.to_string().contains("non-root"));
+
+        for bad in [
+            LoadedSnapshotObservation {
+                state: LoadedSnapshotState::Paused,
+                ..loaded_running()
+            },
+            LoadedSnapshotObservation {
+                state: LoadedSnapshotState::Exited,
+                ..loaded_running()
+            },
+            LoadedSnapshotObservation {
+                process: RuntimeProcessIdentity {
+                    pid: 0,
+                    ..loaded_running().process
+                },
+                ..loaded_running()
+            },
+            LoadedSnapshotObservation {
+                process: RuntimeProcessIdentity {
+                    start_time_ticks: 0,
+                    ..loaded_running().process
+                },
+                ..loaded_running()
+            },
+        ] {
+            assert!(
+                prepare_vm_launch(
+                    None,
+                    Some(Path::new("/var/lib/sandproof/template-snap")),
+                    true,
+                    || panic!("hot fan-out must not run"),
+                    |_, _| Ok(bad),
+                    || panic!("cold boot must not run"),
+                    |_| panic!("source_boot_id must not run"),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn none_template_snapshot_dir_uses_cold_boot_and_hot_parent_takes_precedence() {
+        let cold = prepare_vm_launch(
+            None,
+            None,
+            false,
+            || panic!("hot fan-out must not run"),
+            |_, _| panic!("template snapshot must not run when template_snapshot_dir is None"),
+            || Ok(running_observation()),
+            |_| Ok("boot-cold".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            cold,
+            ObservedResult::Prepared {
+                pid: 101,
+                start_ticks: 202,
+                boot_id: "boot-cold".into(),
+            }
+        );
+
+        let pin = HotFanoutTemplate {
+            descriptor_digest: [7; 32],
+            checkpoint_id: "warm-0".into(),
+            max_branches: 4,
+            checkpoint_bootstrap: false,
+            checkpoint_scope: None,
+        };
+        let hot = prepare_vm_launch(
+            Some(&pin),
+            Some(Path::new("/var/lib/sandproof/template-snap")),
+            true,
+            || Ok(running_observation()),
+            |_, _| panic!("template snapshot must not run when hot_parent is present"),
+            || panic!("cold boot must not run when hot_parent is present"),
+            |_| Ok("boot-hot".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            hot,
+            ObservedResult::Prepared {
+                pid: 101,
+                start_ticks: 202,
+                boot_id: "boot-hot".into(),
+            }
         );
     }
 }
