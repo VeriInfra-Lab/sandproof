@@ -171,8 +171,9 @@ fn source_at(parent: &File, name: &str, owner: u32) -> Result<File, RuntimeError
     }
     // Newly generated files live in the original private capture directory.
     // Tightening their mode does not reopen or substitute the original inode.
+    // SnapshotStage::copy_artifacts immediately FICLONEs them on the same XFS
+    // filesystem and SnapshotStage::publish syncs the stage before rename.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.sync_all()?;
     Ok(file)
 }
 
@@ -396,8 +397,6 @@ impl Runtime {
             Some(Gid::from_raw(self.config.vm_gid)),
         )
         .map_err(errno)?;
-        directory.sync_all()?;
-        paused.original.root.sync_all()?;
         if let Some(diff) = &diff {
             diff.require_unchanged_lineage(&paused.original.root, &directory)?;
         }
