@@ -3,6 +3,7 @@ import Proofs.Models.LifecycleKernel
 import Proofs.Properties.PauseContinueSafety
 import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
+import Proofs.Properties.HostRuntimeSafety
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
 
@@ -25,6 +26,7 @@ open Proofs.Models.LifecycleKernel
 open Proofs.Properties.PauseContinueSafety
 open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
+open Proofs.Properties.HostRuntimeSafety
 open Proofs.Units.CenterCore
 open Proofs.Units.CenterCore.ValidityProof
 
@@ -39,6 +41,7 @@ open Proofs.Units.CenterCore.ValidityProof
     "prop:material_retention_safety#v9_material_retention_safety",
     "prop:material_retention_safety#v9_counterexample_m3_rejected",
     "prop:material_retention_safety#v9_lc_g4_historical_unload_preserves_active_connection",
+    "prop:host_runtime_safety#v9_host_runtime_safety",
     "unit:center_core#next_lifecycle_version_stale",
     "unit:center_core#next_lifecycle_version_exhausted",
     "unit:center_core#next_lifecycle_version_increments",
@@ -57,6 +60,7 @@ def V9SystemCompositionMaster : Prop :=
   V9MaterialRetentionSafety ∧
   V9CounterexampleM3Rejected ∧
   V9LcG4HistoricalUnloadPreservesActiveConnection ∧
+  V9HostRuntimeSafety ∧
   NextLifecycleVersionStale ∧
   NextLifecycleVersionExhausted ∧
   NextLifecycleVersionIncrements ∧
@@ -75,6 +79,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_material_retention_safety_ok,
    v9_counterexample_m3_rejected_ok,
    v9_lc_g4_historical_unload_preserves_active_connection_ok,
+   v9_host_runtime_safety_ok,
    next_lifecycle_version_stale_ok,
    next_lifecycle_version_exhausted_ok,
    next_lifecycle_version_increments_ok,

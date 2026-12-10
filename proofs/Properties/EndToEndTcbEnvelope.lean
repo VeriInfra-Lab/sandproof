@@ -34,9 +34,9 @@ over all 14 TCB external boundary contracts so `qedup bounds` reports the comple
 def V9EndToEndWithTcbBoundaries : Prop :=
   ∀ {S W : Type}
     {captureSnapshot : Nat → Nat → Prop} [Sc1FreezeCaptureContract captureSnapshot]
-    {bundleDigest : Nat → Nat} [Sc2ImmutableBundleContract bundleDigest]
+    {sealedDigest : Nat → Nat → Prop} [Sc2ImmutableBundleContract sealedDigest]
     {loadedExecuting : Nat → Bool} [Sc3LoadPausedInactiveContract loadedExecuting]
-    {stopReceipt : Nat → Bool} [Sc4ExactStopContract stopReceipt]
+    {stopReceipt : Nat → Bool → Prop} [Sc4ExactStopContract stopReceipt]
     {deleteMaterial : Nat → Bool → Prop} [Sc5SafeDeletionContract deleteMaterial]
     {activated : Nat → Nat → Prop} [Sc6SingleActivationContract activated]
     {cas : S → Nat → Nat → S → Bool} [RedisCasAtomicContract S cas]
@@ -51,6 +51,8 @@ def V9EndToEndWithTcbBoundaries : Prop :=
       [DeltaBoxBoundedSaveExitNoOpContract dbSave],
     V9SystemCompositionMaster ∧
     (∀ s s', KernelSafe s → KernelStep s s' → KernelSafe s') ∧
+    (∀ cap d1 d2, sealedDigest cap d1 → sealedDigest cap d2 → d1 = d2) ∧
+    (∀ vm exited, stopReceipt vm exited → exited = true) ∧
     (∀ ver, committed ver → durableAfterRestart ver) ∧
     (∀ cap vm1 vm2, activated cap vm1 → activated cap vm2 → vm1 = vm2) ∧
     (∀ cap pinsClosed, deleteMaterial cap pinsClosed → pinsClosed = true) ∧
@@ -58,14 +60,16 @@ def V9EndToEndWithTcbBoundaries : Prop :=
 
 @[qedup.proof of := V9EndToEndWithTcbBoundaries]
 theorem v9_end_to_end_with_tcb_boundaries_ok : V9EndToEndWithTcbBoundaries := by
-  intro S W captureSnapshot _ bundleDigest _ loadedExecuting _ stopReceipt _
+  intro S W captureSnapshot _ sealedDigest _ loadedExecuting _ stopReceipt _
     deleteMaterial _ activated _ cas _ committed durableAfterRestart _
     holdsLease _ sqliteCommit sqlitePersisted _ dbRec dbWin dbRet dbSave _ _ _ _
-  refine ⟨v9_system_composition_master_ok, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨v9_system_composition_master_ok, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro s s' hSafe hStep
     exact ⟨lc_g1_state_continuity_ok s s' hSafe hStep,
            lc_g2_unique_execution_ok s s' hSafe hStep,
            lc_g3_safe_material_retention_ok s s' hSafe hStep⟩
+  · exact Sc2ImmutableBundleContract.digest_deterministic
+  · exact Sc4ExactStopContract.stopped_implies_exited
   · exact RedisDurabilityContract.committed_survives_restart
   · exact Sc6SingleActivationContract.unique_vm_per_activation
   · exact Sc5SafeDeletionContract.no_live_readers_on_delete

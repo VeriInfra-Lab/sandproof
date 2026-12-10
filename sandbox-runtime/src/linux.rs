@@ -2110,6 +2110,34 @@ fn parse_proc_stat(stat: &str) -> Result<ProcStatus, RuntimeError> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObservedProcessDisposition {
+    SignalTarget,
+    AlreadyExitedOrReused,
+    CmdlineMismatch,
+}
+
+/// Pure anti-PID-reuse & zombie/cmdline guard used by `verified_process`:
+/// never signals a reused PID (`observed_start != record_start`), zombie/dead task
+/// (`'Z'`/`'X'`), or a task whose command line does not carry `--id`.
+pub(crate) fn classify_verified_process(
+    record_start: u64,
+    observed_start: u64,
+    proc_state: u8,
+    cmdline_matches_id: bool,
+) -> ObservedProcessDisposition {
+    if observed_start != record_start {
+        return ObservedProcessDisposition::AlreadyExitedOrReused;
+    }
+    if proc_state == b'Z' || proc_state == b'X' {
+        return ObservedProcessDisposition::AlreadyExitedOrReused;
+    }
+    if !cmdline_matches_id {
+        return ObservedProcessDisposition::CmdlineMismatch;
+    }
+    ObservedProcessDisposition::SignalTarget
+}
+
 fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedFd>, RuntimeError> {
     if !record.source_identity()?.is_alive()? {
         return Ok(None);
@@ -2126,12 +2154,15 @@ fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedF
     let Some(status) = read_proc(record.pid)? else {
         return Ok(None);
     };
-    // A reused PID proves the recorded process exited. Keep the pidfd bound
-    // to the original task and never signal the replacement.
-    if status.start_time_ticks != record.start_time_ticks {
-        return Ok(None);
-    }
-    if status.state == 'Z' || status.state == 'X' {
+    let state_byte = u8::try_from(u32::from(status.state)).unwrap_or(0);
+    // Short-circuit before reading /proc/<pid>/cmdline when PID was reused or exited.
+    if classify_verified_process(
+        record.start_time_ticks,
+        status.start_time_ticks,
+        state_byte,
+        true,
+    ) == ObservedProcessDisposition::AlreadyExitedOrReused
+    {
         return Ok(None);
     }
     let cmdline = fs::read(format!("/proc/{}/cmdline", record.pid))?;
@@ -2143,10 +2174,19 @@ fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedF
     let id_pair = args
         .windows(2)
         .any(|part| part[0] == b"--id" && part[1] == record.resource_id.as_bytes());
-    if !args.contains(&exact_id.as_bytes()) && !id_pair {
-        return Err(RuntimeError::IdentityMismatch("process command line"));
+    let cmdline_matches_id = args.contains(&exact_id.as_bytes()) || id_pair;
+    match classify_verified_process(
+        record.start_time_ticks,
+        status.start_time_ticks,
+        state_byte,
+        cmdline_matches_id,
+    ) {
+        ObservedProcessDisposition::SignalTarget => Ok(Some(pidfd)),
+        ObservedProcessDisposition::AlreadyExitedOrReused => Ok(None),
+        ObservedProcessDisposition::CmdlineMismatch => {
+            Err(RuntimeError::IdentityMismatch("process command line"))
+        }
     }
-    Ok(Some(pidfd))
 }
 
 fn errno_to_io(error: rustix::io::Errno) -> io::Error {
