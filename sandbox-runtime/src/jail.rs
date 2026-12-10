@@ -238,6 +238,7 @@ fn unlink_directory(
     parent: &File,
     name: &std::ffi::CStr,
     expected: &DirectoryIdentity,
+    sync_parent: bool,
 ) -> Result<(), RuntimeError> {
     let opened =
         directory_at(parent, name)?.ok_or(RuntimeError::IdentityMismatch("directory vanished"))?;
@@ -247,7 +248,9 @@ fn unlink_directory(
         ));
     }
     rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR).map_err(io::Error::from)?;
-    parent.sync_all()?;
+    if sync_parent {
+        parent.sync_all()?;
+    }
     Ok(())
 }
 
@@ -274,13 +277,12 @@ fn empty_directory(directory: &File, device: u64, depth: u16) -> Result<(), Runt
                 .ok_or(RuntimeError::IdentityMismatch("jail child vanished"))?;
             let identity = DirectoryIdentity::capture(&child)?;
             empty_directory(&child, device, depth + 1)?;
-            unlink_directory(directory, name, &identity)?;
+            unlink_directory(directory, name, &identity, false)?;
         } else {
             rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty())
                 .map_err(io::Error::from)?;
         }
     }
-    directory.sync_all()?;
     Ok(())
 }
 
@@ -352,7 +354,7 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("jail witness context"));
         }
-        File::open(parent)?.sync_all()?;
+        let _ = parent;
         Ok(Some(record))
     }
 
@@ -607,9 +609,9 @@ impl Runtime {
             if !unlaunched {
                 empty_directory(root, record.jail.device, 0)?;
             }
-            unlink_directory(&directory, c"root", &record.root)?;
+            unlink_directory(&directory, c"root", &record.root, false)?;
         }
-        unlink_directory(&parent, &name, &record.jail)?;
+        unlink_directory(&parent, &name, &record.jail, true)?;
         // Keep jail.json unchanged: a cleanup retry must reject a replacement.
         Ok(())
     }

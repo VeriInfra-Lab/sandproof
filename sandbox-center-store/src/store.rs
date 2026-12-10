@@ -11,6 +11,7 @@ pub(crate) mod diagnostics;
 use diagnostics::{Failure, Phase};
 
 const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_HEALTH_CHECK_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CasWriteOutcome {
@@ -95,6 +96,7 @@ pub struct StoreConfig {
     max_block_bytes: usize,
     redis_memory_bytes: u64,
     operation_timeout: Duration,
+    health_check_ttl: Duration,
 }
 
 impl StoreConfig {
@@ -122,7 +124,20 @@ impl StoreConfig {
             max_block_bytes,
             redis_memory_bytes,
             operation_timeout,
+            health_check_ttl: DEFAULT_HEALTH_CHECK_TTL,
         })
+    }
+
+    /// Override the steady-state health-check cache TTL (bounded to at most 1 minute).
+    /// Startup/connect and reconnect/error recovery always run a full check.
+    /// # Errors
+    /// Rejects TTL values exceeding 1 minute.
+    pub fn with_health_check_ttl(mut self, ttl: Duration) -> Result<Self, StoreError> {
+        if ttl > Duration::from_mins(1) {
+            return Err(StoreError::Configuration);
+        }
+        self.health_check_ttl = ttl;
+        Ok(self)
     }
 
     fn key(&self) -> String {
@@ -178,6 +193,8 @@ pub struct RedisLedger<T> {
     _lease: WriterLease,
     connection: Option<Connection>,
     write_fenced: bool,
+    last_healthy_at: Option<Instant>,
+    health_check_count: u64,
     _state: std::marker::PhantomData<T>,
 }
 
@@ -189,6 +206,10 @@ impl<T: ControlState> RedisLedger<T> {
     #[must_use]
     pub const fn deployment(&self) -> &DeploymentId {
         &self.config.deployment
+    }
+    #[must_use]
+    pub const fn health_check_count(&self) -> u64 {
+        self.health_check_count
     }
 
     /// Explicit provisioning only; never called by ordinary startup/recovery.
@@ -238,6 +259,8 @@ impl<T: ControlState> RedisLedger<T> {
             _lease: lease,
             connection: None,
             write_fenced: false,
+            last_healthy_at: None,
+            health_check_count: 0,
             _state: std::marker::PhantomData,
         };
         ledger.reconnect()?;
@@ -249,6 +272,7 @@ impl<T: ControlState> RedisLedger<T> {
     /// Rejects unavailable or unhealthy storage without automatic retry.
     pub fn reconnect(&mut self) -> Result<(), StoreError> {
         self.connection = None;
+        self.last_healthy_at = None;
         let deadline = self.deadline();
         // redis-rs applies connect_timeout to TCP, but NOT to UnixStream::connect.
         // Literal loopback therefore avoids an unbounded local socket connect.
@@ -306,9 +330,15 @@ impl<T: ControlState> RedisLedger<T> {
         let code: i64 = redis::from_redis_value(first).map_err(|_| StoreError::InvalidRecord)?;
         match code {
             1 if length == 1 => return Err(StoreError::Missing),
-            3 if length == 1 => return Err(StoreError::InvalidRecord),
+            3 if length == 1 => {
+                self.last_healthy_at = None;
+                return Err(StoreError::InvalidRecord);
+            }
             0 if length == 3 => {}
-            _ => return Err(StoreError::InvalidRecord),
+            _ => {
+                self.last_healthy_at = None;
+                return Err(StoreError::InvalidRecord);
+            }
         }
         let raw: String =
             redis::from_redis_value(response.next().ok_or(StoreError::InvalidRecord)?)
@@ -405,7 +435,12 @@ impl<T: ControlState> RedisLedger<T> {
                 state,
                 encoded,
             })),
-            CasWriteOutcome::StoreErr(error) => Err(error),
+            CasWriteOutcome::StoreErr(error) => {
+                if error == StoreError::InvalidRecord {
+                    self.last_healthy_at = None;
+                }
+                Err(error)
+            }
             CasWriteOutcome::FenceUnknown => self.fence_unknown(),
         }
     }
@@ -413,6 +448,7 @@ impl<T: ControlState> RedisLedger<T> {
     fn fence_unknown<R>(&mut self) -> Result<R, StoreError> {
         self.write_fenced = true;
         self.connection = None;
+        self.last_healthy_at = None;
         Err(StoreError::OutcomeUnknown)
     }
 
@@ -458,12 +494,22 @@ impl<T: ControlState> RedisLedger<T> {
         // Never reuse a timed-out protocol stream with a possibly pending reply.
         if result.is_err() {
             self.connection = None;
+            self.last_healthy_at = None;
             diagnostics::emit(phase, failure, started.elapsed(), remaining);
         }
         result
     }
 
     fn check_health(&mut self, deadline: Instant) -> Result<(), StoreError> {
+        if !self.config.health_check_ttl.is_zero()
+            && self
+                .last_healthy_at
+                .is_some_and(|at| at.elapsed() < self.config.health_check_ttl)
+        {
+            return Ok(());
+        }
+        self.last_healthy_at = None;
+        self.health_check_count = self.health_check_count.saturating_add(1);
         let info: String = self.query(
             redis::cmd("INFO").arg("server"),
             deadline,
@@ -530,6 +576,7 @@ impl<T: ControlState> RedisLedger<T> {
                 return Err(StoreError::Unavailable);
             }
         }
+        self.last_healthy_at = Some(Instant::now());
         Ok(())
     }
 }

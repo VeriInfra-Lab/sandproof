@@ -216,17 +216,56 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         let mut ticks = tokio::time::interval(config.interval);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut workers = JoinSet::new();
+        let mut retry_at: Option<tokio::time::Instant> = None;
+        let short_retry = config.interval.min(std::time::Duration::from_millis(25));
         loop {
             if *shutdown.borrow() {
                 break;
             }
+            let retry_sleep = async {
+                match retry_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break } }
                 result = workers.join_next(), if !workers.is_empty() => {
-                    if let Some(result) = result { let _ = result.map_err(|_| ApplicationError::OutcomeUnknown)??; }
+                    if let Some(result) = result {
+                        match result.map_err(|_| ApplicationError::OutcomeUnknown)?? {
+                            Some(true) => {
+                                retry_at = None;
+                                self.wake_driver();
+                            }
+                            Some(false) if short_retry < config.interval && retry_at.is_none() => {
+                                retry_at = Some(tokio::time::Instant::now() + short_retry);
+                            }
+                            Some(false) | None => {}
+                        }
+                    }
+                }
+                () = self.wakeup.notified() => {
+                    retry_at = None;
+                    match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
+                        Ok(report) => {
+                            if report.scanned == 0 {
+                                retry_at = None;
+                            }
+                        }
+                        Err(ApplicationError::Busy) => {},
+                        Err(error) => return Err(error),
+                    }
+                }
+                () = retry_sleep, if retry_at.is_some() => {
+                    retry_at = None;
+                    match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
+                        Ok(_) | Err(ApplicationError::Busy) => {},
+                        Err(error) => return Err(error),
+                    }
                 }
                 _ = ticks.tick() => {
+                    retry_at = None;
                     match self.schedule(&config, Arc::clone(&templates), &mut workers).await {
                         Ok(_) | Err(ApplicationError::Busy) => {},
                         Err(error) => return Err(error),

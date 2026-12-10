@@ -288,6 +288,75 @@ class ProductRestore(unittest.TestCase):
         self.assertFalse(list(self.resources.disk_root.iterdir()))
         self.assertEqual(self.resources.dispatch(self.allocation(RESERVE))["status"], "unknown")
 
+    def test_l2_2_import_releases_hold_blocks_and_cas_hit_skips_duplicate_fallocate(self):
+        import hashlib
+        import io
+        from tools.hot_fanout.checkpoint_material import CheckpointMaterials
+
+        blobs = (b"process-image-bytes", b"layer-00-bytes")
+        records = [
+            {"name": "process", "kind": "process_image", "bytes": len(blobs[0]),
+             "sha256": list(hashlib.sha256(blobs[0]).digest())},
+            {"name": "layer-00", "kind": "file_layer", "bytes": len(blobs[1]),
+             "sha256": list(hashlib.sha256(blobs[1]).digest())},
+        ]
+        op = {"deployment": "demo", "owner": "owner", "window": 1, "sequence": 2}
+        src = {"incarnation": 3, "session": "training", "target": {"kind": "root"},
+               "generation": 3, "capture": 5, "writer": "capture-worker"}
+        manifest = json.dumps({
+            "operation": op, "source": src, "checkpoint": "saved", "scope": "scope",
+            "physical_parents": [], "files": records,
+        }, separators=(",", ":")).encode()
+        plan = Plan.parse({
+            **self.plan.wire(),
+            "material_sha256": hashlib.sha256(manifest).hexdigest(),
+        })
+        materials = CheckpointMaterials(
+            self.root / "materials", max_bytes=1048576,
+            volume_sizes=lambda _p, roots: [len(b) for b in roots],
+            encode=lambda blob, out, _n: out.write_bytes(blob),
+        )
+        self.owner.backend = SimpleNamespace(
+            available=lambda: True,
+            materials=materials,
+            import_materials=materials.import_adopted,
+        )
+        self.restore.product = self.resources, self.routes, None
+        reserve_req = {"operation": RESERVE, "version": 1, "plan": plan.wire(),
+                       "source": asdict(self.source), "process": asdict(self.c)}
+        observe_req = dict(reserve_req, operation=OBSERVE)
+        held = self.resources.dispatch(reserve_req)
+        self.assertEqual(held["status"], "reserved")
+        hold_file = self.resources._file(plan)
+        self.assertGreaterEqual(hold_file.stat().st_blocks * 512, plan.max_material_bytes)
+
+        # Importing materials truncates the .hold file to 0 so peak disk is not doubled.
+        self.restore.import_materials(plan, manifest, op, src, [io.BytesIO(b) for b in blobs])
+        self.assertEqual(hold_file.stat().st_size, 0)
+        self.assertEqual(self.resources.dispatch(observe_req), held)
+
+        # Release original plan cleans up its hold while CAS material remains on disk.
+        self.restore._store(plan, dict(
+            phase="source_continuing", scope=self.witnesses.scope, prepared=self.prepared,
+            plan=plan.wire(), source=asdict(self.source), process=asdict(self.c),
+        ))
+        self.resources.release(plan)
+        self.assertFalse(hold_file.exists())
+
+        # A subsequent plan with the same (checkpoint_id, material_sha256) skips fallocate.
+        sibling = Plan.parse({
+            **plan.wire(),
+            "operation_id": "restore-sibling",
+            "candidate_id": "b-sibling",
+            "target": asdict(Target("session", "session", "session", 3)),
+        })
+        sibling_req = {"operation": RESERVE, "version": 1, "plan": sibling.wire(),
+                       "source": asdict(self.source), "process": asdict(self.c)}
+        with patch("os.posix_fallocate", side_effect=AssertionError("CAS hit must not fallocate")):
+            sib_held = self.resources.dispatch(sibling_req)
+        self.assertEqual(sib_held["status"], "reserved")
+        self.assertEqual(self.resources._file(sibling).stat().st_size, 0)
+
     def test_c_route_checks_original_process_and_real_http_auth_after_continue(self):
         import http.server
         import threading

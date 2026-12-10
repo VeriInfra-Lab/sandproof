@@ -397,20 +397,19 @@ impl PhysicalStorageProfile {
         )
     }
 
-    /// Largest immediate operation; all simultaneous writers still share their
-    /// original bounded quotas in `peak_bytes`, not this headroom calculation.
+    /// Single-operation transient headroom not already reserved inside `peak_bytes()`.
+    /// `peak_bytes()` already reserves every pool's full `rootfs_budget_bytes`,
+    /// `cleanup_reserve_bytes`, `filesystem_overhead_bytes`, `public_build`, and
+    /// cache `artifact_bytes`; do not double-count them at activation.
     /// # Errors
     /// Unrepresentable requirements are unsupported.
     pub fn new_work_headroom_bytes(&self) -> Result<u64, JournalError> {
-        let mut largest = self.cleanup_headroom_bytes()?;
+        let mut largest = 0_u64;
         for pool in &self.pools {
-            largest = largest.max(self.create_headroom_bytes(pool, pool.rootfs_budget_bytes)?);
+            largest = largest.max(add(pool.kernel_copy_bytes, pool.runtime_copy_bytes)?);
         }
         for cache in &self.host_template_caches {
-            largest = largest.max(self.cache_headroom_bytes(cache)?);
-        }
-        if self.public_build.is_some() {
-            largest = largest.max(self.publication_headroom_bytes()?);
+            largest = largest.max(cache.metadata_bytes);
         }
         Ok(largest)
     }
@@ -697,7 +696,8 @@ mod tests {
         foreign.namespace = "2123456789abcdef".into();
         assert!(profile.create_headroom_bytes(&foreign, 100).is_err());
         assert_eq!(profile.publication_headroom_bytes().unwrap(), 1650);
-        assert_eq!(profile.activation_bytes().unwrap(), 5500);
+        assert_eq!(profile.new_work_headroom_bytes().unwrap(), 50);
+        assert_eq!(profile.activation_bytes().unwrap(), 3900);
         // Existing static service material is still fully charged to growth,
         // but a create does not need another copy of that service's storage.
         profile.service_data.push(PhysicalServiceData {
@@ -707,7 +707,7 @@ mod tests {
             inode_budget: 4,
             on_demand_capture: false,
         });
-        assert_eq!(profile.activation_bytes().unwrap(), 9500);
+        assert_eq!(profile.activation_bytes().unwrap(), 7900);
         assert_eq!(
             profile
                 .create_headroom_bytes(&profile.pools[0], 100)
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(profile.peak_bytes().unwrap(), 3850 + extra);
         assert_eq!(
             profile.activation_bytes().unwrap(),
-            3850 + extra + 450 + 1000 + cache.metadata_bytes
+            3850 + extra + cache.metadata_bytes
         );
         for field in ["temporary", "metadata", "inode", "overlap", "namespace"] {
             let mut changed = profile.clone();
@@ -863,11 +863,57 @@ mod tests {
         profile.filesystem_overhead_inodes += 4;
         profile.validate().unwrap();
         assert_eq!(profile.peak_bytes().unwrap(), 3850 + 4096);
-        assert_eq!(profile.activation_bytes().unwrap(), 3850 + 4096 + 1650);
+        assert_eq!(profile.activation_bytes().unwrap(), 3850 + 4096 + 50);
         profile.service_data[0].root = "/host/registry/nested".into();
         assert!(profile.validate().is_err());
         profile.service_data[0].root = "/host/center-service".into();
         profile.service_data[0].peak_bytes = 0;
         assert!(profile.validate().is_err());
+    }
+    #[test]
+    fn four_slot_pool_activation_avoids_double_counting_rootfs_and_cleanup_reserves() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let profile = PhysicalStorageProfile {
+            version: 1,
+            coordination_file: "/host/physical-profile".into(),
+            pools: vec![PhysicalPool {
+                role: PoolRole::Runtime,
+                namespace: "0123456789abcdef".into(),
+                database: "/host/db/controller.db".into(),
+                node_state_dir: "/host/state".into(),
+                chroot_base: "/host/jails".into(),
+                rootfs_budget_bytes: 40 * GIB,
+                max_host_slots: 4,
+                kernel_copy_bytes: 64 * MIB,
+                runtime_copy_bytes: 16 * MIB,
+                cleanup_reserve_bytes: 9_498_001_408,
+                host_metadata_bytes: 805_306_368,
+                host_metadata_inodes: 2048,
+                jail_inodes_per_slot: 12,
+            }],
+            public_build: None,
+            host_template_caches: vec![],
+            service_data: vec![],
+            filesystem_overhead_bytes: 32 * MIB,
+            filesystem_overhead_inodes: 4096,
+        };
+        profile.validate().unwrap();
+        let peak = profile.peak_bytes().unwrap();
+        let headroom = profile.new_work_headroom_bytes().unwrap();
+        let activation = profile.activation_bytes().unwrap();
+        assert_eq!(headroom, 80 * MIB);
+        assert_eq!(activation, peak + 80 * MIB);
+        let double_counted_before =
+            profile.cleanup_headroom_bytes().unwrap() + profile.pools[0].rootfs_budget_bytes;
+        assert!(double_counted_before > 48 * GIB);
+        // Activation still covers full pool create headroom and leaves transient headroom at peak.
+        assert!(
+            activation
+                >= profile
+                    .create_headroom_bytes(&profile.pools[0], profile.pools[0].rootfs_budget_bytes)
+                    .unwrap()
+        );
+        assert_eq!(activation - peak, headroom);
     }
 }

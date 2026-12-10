@@ -620,3 +620,331 @@ class Ext4MaterialTests(unittest.TestCase):
             self.assertIn(b"Links: 2", inspect("stat /source"))
             self.assertRegex(inspect("stat /source"), rb"User:\s+" + str(os.geteuid()).encode() + rb"\s")
             self.assertIn(b"material", inspect("ea_get /source user.checkpoint"))
+
+
+class OptimizationSliceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.capture = Plan.parse(SAMPLES[1]["request"]["plan"])
+        self.blobs = (b"CRIU process image", b"frozen upper layer", b"initial lower layer")
+        self.materials = CheckpointMaterials(
+            self.root / "store",
+            max_bytes=sum(len(blob) for blob in self.blobs),
+            volume_sizes=lambda _plan, roots: [len(blob) for blob in roots],
+            encode=lambda root, output, _length: output.write_bytes(root),
+        )
+        self.records = self.materials.capture(self.capture, self.blobs)
+        manifest_data = {
+            "operation": OP,
+            "source": SOURCE,
+            "checkpoint": self.capture.checkpoint_id,
+            "scope": self.capture.scope,
+            "physical_parents": [],
+            "files": self.records,
+        }
+        self.manifest = json.dumps(manifest_data, separators=(",", ":")).encode()
+        self.manifest_sha = hashlib.sha256(self.manifest).hexdigest()
+
+    def _prepare_plan(self, idx):
+        base = dict(SAMPLES[2]["request"]["plan"], material_sha256=self.manifest_sha)
+        base["operation_id"] = f"prepare-op-{idx}"
+        base["candidate_id"] = f"branch-{idx}"
+        return Plan.parse(base)
+
+    def test_l2_1_export_ordinal_does_not_rehash_or_open_other_ordinals(self):
+        from tools.hot_fanout import checkpoint_material
+
+        opened = []
+        real_open_regular = checkpoint_material._open_regular
+
+        def tracking_open(path):
+            opened.append(Path(path).name)
+            return real_open_regular(path)
+
+        with (patch.object(checkpoint_material, "_hash_stream", wraps=checkpoint_material._hash_stream) as hasher,
+              patch.object(checkpoint_material, "_open_regular", side_effect=tracking_open)):
+            for ordinal, expected in enumerate(self.blobs):
+                opened.clear()
+                with self.materials.export(self.capture, ordinal=ordinal) as export:
+                    self.assertEqual(export.files, self.records)
+                    self.assertEqual(export.readers[ordinal].read(), expected)
+                    for other in range(len(self.blobs)):
+                        if other != ordinal:
+                            self.assertIsNone(export.readers[other])
+                expected_name = f"{self.records[ordinal]['name']}.ext4"
+                self.assertEqual(opened, ["manifest.json", expected_name])
+            self.assertEqual(hasher.call_count, 0)
+
+        # Verify tampering with ordinal 1 fails ordinal 1 export while ordinal 0 remains readable.
+        target = self.materials.root / self.capture.operation_id / f"{self.records[1]['name']}.ext4"
+        target.chmod(0o600)
+        target.write_bytes(b"tampered")
+        with self.assertRaises(ValueError):
+            with self.materials.export(self.capture, ordinal=1):
+                pass
+        with self.materials.export(self.capture, ordinal=0) as export:
+            self.assertEqual(export.readers[0].read(), self.blobs[0])
+
+    def test_l2_1_service_material_read_streams_each_ordinal_without_rehashing(self):
+        from tools.hot_fanout import checkpoint_material
+
+        class Backend:
+            def __init__(self, store):
+                self.store = store
+
+            def available(self):
+                return True
+
+            def execute(self, plan):
+                pass
+
+            def observe(self, plan):
+                return {"files": self.store._load(plan)[1]}
+
+            def export_materials(self, plan, ordinal=None):
+                return self.store.export(plan, ordinal=ordinal)
+
+        backend = Backend(self.materials)
+        with (CheckpointGuest(self.root / "journal", "vm-c", 9, backend, max_plans=8) as owner,
+              patch.object(checkpoint_material, "_hash_stream", wraps=checkpoint_material._hash_stream) as hasher):
+            owner.dispatch(SAMPLES[1]["request"])
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                for ordinal, expected in enumerate(self.blobs):
+                    client, server = socket.socketpair()
+
+                    def serve(sock=server):
+                        with sock:
+                            _reply(None, sock, _read_frame, _write_frame, owner)
+
+                    future = executor.submit(serve)
+                    with client:
+                        client.settimeout(5)
+                        _write_frame(client, {
+                            "operation": "checkpoint_material_read",
+                            "version": 1,
+                            "plan": self.capture.wire(),
+                            "ordinal": ordinal,
+                        })
+                        response = _read_frame(client)
+                        with client.makefile("rb") as body:
+                            data = body.read()
+                    future.result(timeout=5)
+                    self.assertEqual(response["file"], self.records[ordinal])
+                    self.assertEqual(data, expected)
+            self.assertEqual(hasher.call_count, 0)
+
+    def _import_store(self, name="dest"):
+        return CheckpointMaterials(
+            self.root / name,
+            max_bytes=sum(len(blob) for blob in self.blobs),
+            volume_sizes=lambda _plan, roots: [len(blob) for blob in roots],
+            encode=lambda root, output, _length: output.write_bytes(root),
+        )
+
+    def test_l2_2_cas_deduplicates_imports_skips_rehash_and_refcounts_retire(self):
+        from tools.hot_fanout import checkpoint_material
+
+        dest = self._import_store("dest-cas")
+        plans = [self._prepare_plan(i) for i in range(3)]
+        with patch.object(checkpoint_material, "_hash_stream", wraps=checkpoint_material._hash_stream) as hasher:
+            # First import writes once and hashes each blob once.
+            dest.import_adopted(
+                plans[0], self.manifest, OP, SOURCE, [io.BytesIO(blob) for blob in self.blobs]
+            )
+            self.assertEqual(hasher.call_count, len(self.blobs))
+
+            # Sibling plans fit within 1x max_bytes and incur 0 hash calls and 0 disk writes.
+            for plan in plans[1:]:
+                dest.import_adopted(
+                    plan, self.manifest, OP, SOURCE, [io.BytesIO(blob) for blob in self.blobs]
+                )
+            self.assertEqual(hasher.call_count, len(self.blobs))
+
+            # imported(..., verify=True) uses sealed stamps instead of re-hashing every byte.
+            imports = [dest.imported(plan) for plan in plans]
+            self.assertEqual(hasher.call_count, len(self.blobs))
+
+        self.assertEqual(imports[0].volumes, imports[1].volumes)
+        self.assertEqual(imports[1].volumes, imports[2].volumes)
+        self.assertTrue(all(path.exists() for path in imports[0].volumes))
+
+        # Retire plans 0 and 1: shared backing files remain valid for plan 2.
+        dest.retire_import(plans[0])
+        self.assertTrue(dest.import_absent(plans[0]))
+        self.assertTrue(imports[2].process.exists())
+        self.assertEqual(dest.imported(plans[2]).volumes, imports[2].volumes)
+
+        dest.retire_import(plans[1])
+        self.assertTrue(dest.import_absent(plans[1]))
+        self.assertTrue(imports[2].process.exists())
+
+        # Retiring the final holder cleans up the shared CAS slot and .shared directory.
+        dest.retire_import(plans[2])
+        self.assertTrue(dest.import_absent(plans[2]))
+        self.assertFalse(imports[2].process.exists())
+        self.assertEqual(list(dest.root.iterdir()), [])
+
+    def test_l2_2_cas_detects_tampering_across_shared_holders(self):
+        dest = self._import_store("dest-tamper")
+        plans = [self._prepare_plan(i) for i in range(2)]
+        for plan in plans:
+            dest.import_adopted(
+                plan, self.manifest, OP, SOURCE, [io.BytesIO(blob) for blob in self.blobs]
+            )
+        shared_process = dest.imported(plans[0]).process
+        shared_process.chmod(0o600)
+        shared_process.write_bytes(b"corrupted")
+        for plan in plans:
+            with self.assertRaises(ValueError):
+                dest.imported(plan)
+
+    def test_l0_4_concurrent_serve_vsock_handles_control_rpc_while_streaming_blocked(self):
+        import queue
+        import threading
+        from tools.hot_fanout import service
+        from tools.hot_fanout.control import GuestFanout
+
+        stream_started = threading.Event()
+        allow_finish = threading.Event()
+
+        class BlockedReader:
+            def __init__(self, data):
+                self.data = data
+                self.done = False
+
+            def read(self, _size):
+                if self.done:
+                    return b""
+                stream_started.set()
+                allow_finish.wait(timeout=5)
+                self.done = True
+                return self.data
+
+            def close(self):
+                pass
+
+        class ConcurrentBackend:
+            def __init__(self, store, blobs):
+                self.store = store
+                self.blobs = blobs
+
+            def available(self):
+                return True
+
+            def execute(self, plan):
+                pass
+
+            def observe(self, plan):
+                return {"files": self.store._load(plan)[1]}
+
+            def export_materials(self, plan, ordinal=None):
+                if ordinal == 0:
+                    from contextlib import contextmanager
+
+                    @contextmanager
+                    def blocked():
+                        yield SimpleNamespace(
+                            files=self.store._load(plan)[1],
+                            readers=(BlockedReader(self.blobs[0]), None, None),
+                        )
+
+                    return blocked()
+                return self.store.export(plan, ordinal=ordinal)
+
+        backend = ConcurrentBackend(self.materials, self.blobs)
+        fanout_backend = SimpleNamespace(checkpoint_available=lambda: True)
+
+        accept_queue = queue.Queue()
+        listening = threading.Event()
+
+        class FakeListener:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def bind(self, _addr):
+                pass
+
+            def listen(self, _backlog):
+                pass
+
+            def accept(self):
+                item = accept_queue.get()
+                if item is None:
+                    raise OSError("stop")
+                return item
+
+        real_socket = socket.socket
+        real_socketpair = socket.socketpair
+        with (GuestFanout(self.root / "fanout", self.capture.checkpoint_id, fanout_backend,
+                          max_branches=4, max_batches=4, ports=range(31000, 31010)) as fanout,
+              CheckpointGuest(self.root / "journal", "vm-c", 9, backend, max_plans=8) as owner):
+            owner.dispatch(SAMPLES[1]["request"])
+            with patch.object(
+                service.socket, "socket",
+                side_effect=lambda family, kind, *a, **kw: (
+                    FakeListener() if family == socket.AF_VSOCK else real_socket(family, kind, *a, **kw)
+                ),
+            ):
+                def run_server():
+                    try:
+                        service.serve_vsock(fanout, checkpoint=owner, after_listen=listening.set)
+                    except OSError:
+                        pass
+
+                server_thread = threading.Thread(target=run_server, daemon=True)
+                server_thread.start()
+                self.assertTrue(listening.wait(timeout=2))
+
+                # 1. Start a blocked streaming read on connection 1.
+                c1, s1 = real_socketpair()
+                accept_queue.put((s1, (socket.VMADDR_CID_HOST, 101)))
+                c1.settimeout(5)
+                _write_frame(c1, {
+                    "operation": "checkpoint_material_read",
+                    "version": 1,
+                    "plan": self.capture.wire(),
+                    "ordinal": 0,
+                })
+                header = _read_frame(c1)
+                self.assertEqual(header["status"], "stream")
+                self.assertTrue(stream_started.wait(timeout=2))
+
+                # 2. While connection 1 is blocked mid-stream, lightweight control RPCs must respond immediately.
+                c2, s2 = real_socketpair()
+                accept_queue.put((s2, (socket.VMADDR_CID_HOST, 102)))
+                with c2:
+                    c2.settimeout(1.0)
+                    _write_frame(c2, {
+                        "operation": "checkpoint_probe",
+                        "version": 1,
+                        "runtime": {"runtime_id": "vm-c", "generation": 9},
+                    })
+                    probe_reply = _read_frame(c2)
+                    self.assertEqual(probe_reply["status"], "available")
+
+                c3, s3 = real_socketpair()
+                accept_queue.put((s3, (socket.VMADDR_CID_HOST, 103)))
+                with c3:
+                    c3.settimeout(1.0)
+                    _write_frame(c3, {"operation": "probe"})
+                    fanout_reply = _read_frame(c3)
+                    self.assertEqual(fanout_reply["status"], "checkpoint_ready")
+
+                # 3. Unblock connection 1 and verify it completes cleanly.
+                allow_finish.set()
+                with c1, c1.makefile("rb") as body:
+                    self.assertEqual(body.read(), self.blobs[0])
+
+                accept_queue.put(None)
+                server_thread.join(timeout=3)
+                self.assertFalse(server_thread.is_alive())
+
+    def test_criu_dump_uses_v1_and_preserves_failure_detail_capture(self):
+        source_text = Path(linux.__file__).read_text()
+        self.assertIn('"--log-file", "dump.log", "-v1",', source_text)
+        self.assertNotIn('"-v4"', source_text)

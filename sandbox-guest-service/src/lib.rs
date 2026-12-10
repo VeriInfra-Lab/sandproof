@@ -38,6 +38,8 @@ pub mod upload_response;
 #[cfg(any(target_os = "linux", test))]
 mod basic_auth;
 #[cfg(target_os = "linux")]
+pub mod branchd;
+#[cfg(target_os = "linux")]
 pub mod command;
 #[cfg(target_os = "linux")]
 pub mod command_http;

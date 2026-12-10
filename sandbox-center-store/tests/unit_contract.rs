@@ -33,7 +33,18 @@ fn configuration_has_checked_bytes_time_identity_and_credentials() {
             Err(StoreError::Configuration)
         ));
     }
-    assert!(StoreConfig::new(deployment(), 1024, 64 << 20, Duration::from_secs(1)).is_ok());
+    let valid = StoreConfig::new(deployment(), 1024, 64 << 20, Duration::from_secs(1)).unwrap();
+    assert!(
+        valid
+            .clone()
+            .with_health_check_ttl(Duration::from_secs(5))
+            .is_ok()
+    );
+    assert!(valid.clone().with_health_check_ttl(Duration::ZERO).is_ok());
+    assert!(matches!(
+        valid.with_health_check_ttl(Duration::from_secs(61)),
+        Err(StoreError::Configuration)
+    ));
     for (address, user, password) in [
         ("192.0.2.1:6379", "user", "fixture"),
         ("127.0.0.1:0", "user", "fixture"),

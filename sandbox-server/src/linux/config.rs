@@ -187,6 +187,7 @@ pub(super) fn node_configuration(
         vcpu_count: config.vcpu_count,
         memory_mib: config.memory_mib,
         enable_memory_diff: config.enable_memory_diff,
+        template_snapshot_dir: None,
         host_resources: config.host_resources.clone(),
         file_policy_digest: core::PolicyDigest(config.file_policy_digest),
         hot_fanout_template: config.hot_fanout.as_ref().map(|hot| hot.template.clone()),

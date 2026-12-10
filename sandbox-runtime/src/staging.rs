@@ -101,10 +101,7 @@ fn write_staged_record<T: Serialize>(
         .mode(0o600)
         .open(&stage)
     {
-        Ok(file) => {
-            File::open(parent)?.sync_all()?;
-            file
-        }
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let descriptor = rustix::fs::open(
                 &stage,

@@ -11,6 +11,8 @@
 #[cfg(target_os = "linux")]
 pub mod accounts;
 pub mod artifact;
+#[cfg(target_os = "linux")]
+pub mod branch_ns;
 pub mod build_info;
 pub mod file_protocol;
 #[cfg(target_os = "linux")]

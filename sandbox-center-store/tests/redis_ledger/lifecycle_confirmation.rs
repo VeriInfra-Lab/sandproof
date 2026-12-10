@@ -347,7 +347,11 @@ fn seven_updates_keep_unknown_commit_and_recover_exact_original_result() {
 fn seven_noops_reject_unhealthy_storage_and_do_not_clear_fence_when_it_returns() {
     for case in cases() {
         let fixture = Engine::new();
-        let mut authority = center_authority_with_state(&fixture, fixture.address, &case.after);
+        let config = Engine::config(case.after.required_authority_bytes())
+            .with_health_check_ttl(Duration::ZERO)
+            .unwrap();
+        let mut authority =
+            center_authority_with_config(&fixture, fixture.address, config, &case.after);
         let before = revision(&fixture);
         let _: () = redis::cmd("CONFIG")
             .arg("SET")

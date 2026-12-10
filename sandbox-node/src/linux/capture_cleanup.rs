@@ -83,15 +83,16 @@ impl LinuxWorker {
         )?;
         // The original journal dispatch separately checks Registered, completed
         // Full and this exact current native Stop/Cleanup action authority.
-        super::full_capture::observe_committed_capture(profile, committed)?;
+        let checked = super::full_capture::observe_committed_capture(profile, committed)?;
         let runtime = self.runtime(sandbox, vm)?;
         let original = crate::source_observation::expected_source(source)?;
         let name = self.vm_name(vm);
         runtime.observe_original_stopped(&name, &original)?;
-        if vm_cleanup && !observe_only {
+        let mutated = vm_cleanup && !observe_only;
+        if mutated {
             runtime.cleanup_under_gate(&name, &gate)?;
+            runtime.observe_original_stopped(&name, &original)?;
         }
-        runtime.observe_original_stopped(&name, &original)?;
         runtime.require_cgroup_absent(&name)?;
         let jail = self
             .config
@@ -105,19 +106,21 @@ impl LinuxWorker {
             .join(&name);
         require_absent(&jail)?;
         require_absent(Path::new(&format!("/run/netns/{name}")))?;
-        if !runtime.uplink_resources_absent(&name)? {
+        if !(mutated && runtime.has_private_netns() || runtime.uplink_resources_absent(&name)?) {
             return Err("Unload cleanup uplink remains".into());
         }
         self.require_fence(sandbox, epoch, false)?;
         if self.original_source_context(&source.resource)? != context {
             return Err("Unload cleanup original context changed after observation".into());
         }
-        super::full_capture::observe_committed_capture(profile, committed)?;
-        provider.observe_original(
-            &source.node,
-            &source.host_bootstrap,
-            self.host_bootstrap_inputs(),
-        )?;
+        if mutated {
+            checked.bundle().verify_unchanged()?;
+            provider.observe_original(
+                &source.node,
+                &source.host_bootstrap,
+                self.host_bootstrap_inputs(),
+            )?;
+        }
         Ok(HostObservation {
             resource: action.identity.resource.clone(),
             command: action.command.command().clone(),

@@ -187,6 +187,22 @@ impl From<JournalError> for StageError {
     }
 }
 
+struct StageDirGuard<'a> {
+    root: &'a Path,
+    path: PathBuf,
+    directory: Inode,
+    created: Vec<Inode>,
+    armed: bool,
+}
+
+impl Drop for StageDirGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = discard_staging(self.root, &self.path, self.directory, &self.created);
+        }
+    }
+}
+
 pub(super) fn stage<R: Read>(
     root: &Path,
     digest: ContentDigest,
@@ -210,7 +226,13 @@ pub(super) fn stage<R: Read>(
         return Err(failure);
     }
     let directory = Inode::read_private_directory(&path)?;
-    let mut created = Vec::with_capacity(plan.len());
+    let mut guard = StageDirGuard {
+        root,
+        path,
+        directory,
+        created: Vec::with_capacity(plan.len()),
+        armed: true,
+    };
     let result = (|| {
         let mut files = Vec::with_capacity(plan.len());
         let mut buffer = vec![0; 64 * 1024];
@@ -220,17 +242,22 @@ pub(super) fn stage<R: Read>(
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(path.join(index.to_string()))
+                .open(guard.path.join(index.to_string()))
                 .map_err(StageError::output)?;
-            created.push(Inode::from_metadata(&copy.metadata()?));
+            guard.created.push(Inode::from_metadata(&copy.metadata()?));
             files.push(copy_one(&mut source, &copy, expected, &mut buffer)?);
         }
-        File::open(&path)?.sync_all().map_err(StageError::output)?;
+        File::open(&guard.path)?
+            .sync_all()
+            .map_err(StageError::output)?;
         File::open(root)?.sync_all().map_err(StageError::output)?;
         Ok(Seal { directory, files })
     })();
     if result.is_err() {
-        discard_staging(root, &path, directory, &created)?;
+        guard.armed = false;
+        discard_staging(root, &guard.path, directory, &guard.created)?;
+    } else {
+        guard.armed = false;
     }
     result
 }
@@ -241,6 +268,18 @@ fn require_unused_staging(root: &Path, digest: ContentDigest) -> Result<(), Jour
             return Err(JournalError::Conflict);
         }
     }
+    Ok(())
+}
+
+fn remove_staged_entries(root: &Path, path: &Path, count: usize) -> Result<(), JournalError> {
+    // This process created every entry and still has the only write
+    // authority for this root. Never remove an unsealed directory from
+    // a previous attempt or an entry with unknown ownership.
+    for index in 0..count {
+        fs::remove_file(path.join(index.to_string()))?;
+    }
+    fs::remove_dir(path)?;
+    File::open(root)?.sync_all()?;
     Ok(())
 }
 
@@ -261,15 +300,27 @@ fn discard_staging(
             return Err(JournalError::InvalidHostEvidence);
         }
     }
-    // This process created every entry and still has the only write
-    // authority for this root. Never remove an unsealed directory from
-    // a previous attempt or an entry with unknown ownership.
-    for index in 0..created.len() {
-        fs::remove_file(path.join(index.to_string()))?;
+    remove_staged_entries(root, path, created.len())
+}
+
+pub(super) fn discard_sealed(
+    root: &Path,
+    digest: ContentDigest,
+    seal: &Seal,
+) -> Result<(), JournalError> {
+    let path = directory(root, digest, "stage-");
+    if Inode::read_private_directory(&path)? != seal.directory
+        || entry_count(&path, seal.files.len())? != seal.files.len()
+    {
+        return Err(JournalError::InvalidHostEvidence);
     }
-    fs::remove_dir(path)?;
-    File::open(root)?.sync_all()?;
-    Ok(())
+    for (index, expected) in seal.files.iter().enumerate() {
+        let meta = path.join(index.to_string()).symlink_metadata()?;
+        if &FileIdentity::read(&meta)? != expected {
+            return Err(JournalError::InvalidHostEvidence);
+        }
+    }
+    remove_staged_entries(root, &path, seal.files.len())
 }
 
 fn entry_count(path: &Path, max: usize) -> Result<usize, JournalError> {

@@ -744,32 +744,81 @@ impl ControllerJournal {
         })
     }
 
-    /// Open and consume one original export connection at a time.
-    ///
-    /// # Errors
-    /// Keeps the original plan charged on an uncertain failure. A proven host
-    /// space failure retains its replay identity and releases its material charge.
-    pub fn stage_checkpoint_material_streams<R: Read>(
-        &mut self,
+    /// Validate the pending material plan and return `Ok(digest)` when
+    /// unlocked streaming is required, or `Err(status)` if already sealed/adopted.
+    pub(crate) fn prepare_checkpoint_material_stage(
+        &self,
         root: &Path,
         plan: &HostCheckpointMaterialPlan,
-        connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
-    ) -> Result<HostCheckpointMaterialStatus, JournalError> {
+    ) -> Result<Result<ContentDigest, HostCheckpointMaterialStatus>, JournalError> {
         self.world()?;
         bound_root(&self.journal.connection, root)?;
         let saved = load_exact(&self.journal.connection, plan)?.ok_or(JournalError::Conflict)?;
         if saved.seal.is_some() {
-            return Ok(saved.status());
+            return Ok(Err(saved.status()));
         }
         version::resolve(&self.journal.connection, plan)?;
-        let seal = match files::stage(root, saved.digest, &plan.files, connect) {
-            Ok(seal) => seal,
-            Err(files::StageError::Unknown(error)) => return Err(error),
+        Ok(Ok(saved.digest))
+    }
+
+    /// Stream and sync all material files outside `ControllerApplication.inner.lock()`.
+    pub(crate) fn stage_checkpoint_material_files<R: Read>(
+        root: &Path,
+        digest: ContentDigest,
+        files: &[CheckpointMaterialFile],
+        connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
+    ) -> Result<StagedCheckpointSeal, CheckpointStageError> {
+        match files::stage(root, digest, files, connect) {
+            Ok(seal) => Ok(StagedCheckpointSeal(seal)),
             Err(files::StageError::OutputSpace(error)) => {
-                self.finish_material_space_failure(root, plan, saved.digest)?;
+                Err(CheckpointStageError::OutputSpace(error))
+            }
+            Err(files::StageError::Unknown(error)) => Err(CheckpointStageError::Unknown(error)),
+        }
+    }
+
+    /// Discard an unused staged directory if Phase 3 validation fails before commit.
+    pub(crate) fn discard_staged_checkpoint_material_result(
+        root: &Path,
+        digest: ContentDigest,
+        staged: &Result<StagedCheckpointSeal, CheckpointStageError>,
+    ) {
+        if let Ok(StagedCheckpointSeal(seal)) = staged {
+            let _ = files::discard_sealed(root, digest, seal);
+        }
+    }
+
+    /// Commit a staged seal (or record an output-space failure) after unlocked I/O.
+    pub(crate) fn finish_checkpoint_material_stage(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        digest: ContentDigest,
+        staged: Result<StagedCheckpointSeal, CheckpointStageError>,
+    ) -> Result<HostCheckpointMaterialStatus, JournalError> {
+        let seal = match staged {
+            Ok(StagedCheckpointSeal(seal)) => seal,
+            Err(CheckpointStageError::Unknown(error)) => return Err(error),
+            Err(CheckpointStageError::OutputSpace(error)) => {
+                self.finish_material_space_failure(root, plan, digest)?;
                 return Err(error.into());
             }
         };
+        let precheck = (|| -> Result<(), JournalError> {
+            self.world()?;
+            bound_root(&self.journal.connection, root)?;
+            let saved =
+                load_exact(&self.journal.connection, plan)?.ok_or(JournalError::Conflict)?;
+            if saved.seal.is_some() || saved.digest != digest {
+                return Err(JournalError::Conflict);
+            }
+            version::resolve(&self.journal.connection, plan)?;
+            Ok(())
+        })();
+        if let Err(error) = precheck {
+            let _ = files::discard_sealed(root, digest, &seal);
+            return Err(error);
+        }
         #[cfg(test)]
         tests::exit_at("data_synced");
         let encoded = seal.encode()?;
@@ -783,6 +832,25 @@ impl ControllerJournal {
         }
         tx.commit()?;
         Ok(HostCheckpointMaterialStatus::Sealed)
+    }
+
+    /// Open and consume one original export connection at a time.
+    ///
+    /// # Errors
+    /// Keeps the original plan charged on an uncertain failure. A proven host
+    /// space failure retains its replay identity and releases its material charge.
+    pub fn stage_checkpoint_material_streams<R: Read>(
+        &mut self,
+        root: &Path,
+        plan: &HostCheckpointMaterialPlan,
+        connect: impl FnMut(usize, &CheckpointMaterialFile) -> Result<R, JournalError>,
+    ) -> Result<HostCheckpointMaterialStatus, JournalError> {
+        let digest = match self.prepare_checkpoint_material_stage(root, plan)? {
+            Ok(digest) => digest,
+            Err(status) => return Ok(status),
+        };
+        let staged = Self::stage_checkpoint_material_files(root, digest, &plan.files, connect);
+        self.finish_checkpoint_material_stage(root, plan, digest, staged)
     }
 
     fn finish_material_space_failure(
@@ -876,6 +944,13 @@ impl ControllerJournal {
         let files = files::open_published(root, saved.digest, &seal)?;
         Ok((saved.plan, files))
     }
+}
+
+pub(crate) struct StagedCheckpointSeal(files::Seal);
+
+pub(crate) enum CheckpointStageError {
+    OutputSpace(std::io::Error),
+    Unknown(JournalError),
 }
 
 // Preparation, its dispatch permit, SDK state and rollback have the reader

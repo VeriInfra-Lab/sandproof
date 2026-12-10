@@ -131,10 +131,21 @@ fn remove_file(path: &Path, expected: Option<&OwnedFile>, owner: u32) -> NodeRes
     Ok(())
 }
 
-fn clean_stage(target: &Path, expected: &Identity, owner: u32) -> NodeResult<()> {
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn sync_handle(file: &File) -> NodeResult<()> {
+    #[cfg(test)]
+    TEST_SYNC_COUNT.with(|count| count.set(count.get() + 1));
+    file.sync_all()?;
+    Ok(())
+}
+
+fn clean_stage_entries(target: &Path, expected: &Identity, owner: u32) -> NodeResult<bool> {
     let Some(stage) = inspect_stage(target, expected, owner)? else {
-        File::open(target.parent().ok_or("stage parent")?)?.sync_all()?;
-        return Ok(());
+        return Ok(false);
     };
     let directory = path(target)?;
     remove_file(&directory.join("payload"), stage.payload.as_ref(), owner)?;
@@ -143,13 +154,17 @@ fn clean_stage(target: &Path, expected: &Identity, owner: u32) -> NodeResult<()>
         stage.identity.as_ref(),
         owner,
     )?;
-    File::open(&directory)?.sync_all()?;
     let metadata = fs::symlink_metadata(&directory)?;
     if (metadata.dev(), metadata.ino()) != stage.directory || metadata.uid() != owner {
         return Err("stage directory changed during recovery".into());
     }
     fs::remove_dir(&directory)?;
-    File::open(target.parent().ok_or("stage parent")?)?.sync_all()?;
+    Ok(true)
+}
+
+fn clean_stage(target: &Path, expected: &Identity, owner: u32) -> NodeResult<()> {
+    let _ = clean_stage_entries(target, expected, owner)?;
+    sync_handle(&File::open(target.parent().ok_or("stage parent")?)?)?;
     Ok(())
 }
 
@@ -167,15 +182,22 @@ pub(super) fn cleanup(config: &NodeConfig, target: &Path) -> NodeResult<()> {
     clean_stage(target, &identity(config, target)?, 0)
 }
 
-fn create_file(path: &Path, bytes: &[u8]) -> NodeResult<()> {
+fn create_file_with_sync(path: &Path, bytes: &[u8], sync: bool) -> NodeResult<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if sync {
+        sync_handle(&file)?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+fn create_file(path: &Path, bytes: &[u8]) -> NodeResult<()> {
+    create_file_with_sync(path, bytes, false)
 }
 
 fn write_owned(
@@ -192,23 +214,25 @@ fn write_owned(
     if identity_bytes.len() > MAX_PAYLOAD {
         return Err("node stage identity exceeds staged byte limit".into());
     }
-    clean_stage(target, expected, owner)?;
+    let parent = target.parent().ok_or("stage parent")?;
+    let _ = clean_stage_entries(target, expected, owner)?;
     let directory = path(target)?;
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
-    File::open(target.parent().ok_or("stage parent")?)?.sync_all()?;
-    create_file(&directory.join("identity.json"), &identity_bytes)?;
-    File::open(&directory)?.sync_all()?;
-    create_file(&directory.join("payload"), bytes)?;
-    File::open(&directory)?.sync_all()?;
+    create_file_with_sync(&directory.join("identity.json"), &identity_bytes, false)?;
+    let payload_path = directory.join("payload");
+    create_file_with_sync(&payload_path, bytes, true)?;
     if replace {
-        fs::rename(directory.join("payload"), target)?;
+        fs::rename(&payload_path, target)?;
     } else {
         // The target is published atomically and can never clobber a previous
         // identity. A crash leaves at most another link to the same inode.
-        fs::hard_link(directory.join("payload"), target)?;
+        fs::hard_link(&payload_path, target)?;
+        fs::remove_file(&payload_path)?;
     }
-    File::open(target.parent().ok_or("stage parent")?)?.sync_all()?;
-    clean_stage(target, expected, owner)
+    fs::remove_file(directory.join("identity.json"))?;
+    fs::remove_dir(&directory)?;
+    sync_handle(&File::open(parent)?)?;
+    Ok(())
 }
 
 pub(super) fn write(
@@ -320,5 +344,24 @@ mod tests {
         assert_eq!(fs::read(payload).unwrap(), b"old");
         let absent = directory.path().join("absent.json");
         clean_stage(&absent, &expected(&absent), owner()).unwrap();
+    }
+
+    #[test]
+    fn write_owned_uses_two_syncs_and_preserves_atomic_durability() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("record.json");
+        let identity = expected(&target);
+
+        TEST_SYNC_COUNT.with(|count| count.set(0));
+        write_owned(&target, b"initial-payload", false, &identity, owner()).unwrap();
+        assert_eq!(TEST_SYNC_COUNT.with(std::cell::Cell::get), 2);
+        assert_eq!(fs::read(&target).unwrap(), b"initial-payload");
+        assert!(!path(&target).unwrap().exists());
+
+        TEST_SYNC_COUNT.with(|count| count.set(0));
+        write_owned(&target, b"replaced-payload", true, &identity, owner()).unwrap();
+        assert_eq!(TEST_SYNC_COUNT.with(std::cell::Cell::get), 2);
+        assert_eq!(fs::read(&target).unwrap(), b"replaced-payload");
+        assert!(!path(&target).unwrap().exists());
     }
 }

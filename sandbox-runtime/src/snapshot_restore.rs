@@ -19,6 +19,13 @@ use std::{
     time::Duration,
 };
 
+#[path = "snapshot_restore/balloon.rs"]
+pub mod balloon;
+#[path = "snapshot_restore/template_create.rs"]
+pub mod template_create;
+#[path = "snapshot_restore/uffd.rs"]
+pub mod uffd;
+
 /// Physical state of the same candidate. Exited does not permit replaying its
 /// source: the controller's irreversible execution marker decides state loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,17 +107,39 @@ fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+pub(super) fn sync_restore_staging(root: &File, backing: &File) -> Result<(), RuntimeError> {
+    match fs::syncfs(root) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            backing.sync_all()?;
+            root.sync_all()?;
+            Ok(())
+        }
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+fn load_request_with_backend(
+    track_dirty_pages: bool,
+    mem_backend: &uffd::MemBackend,
+) -> Result<Vec<u8>, RuntimeError> {
+    uffd::SnapshotLoadRequest::new(
+        "/restore/restore-state.bin",
+        mem_backend.clone(),
+        track_dirty_pages,
+        false,
+    )?
+    .to_json_bytes()
+}
+
+#[cfg(test)]
 fn load_request(track_dirty_pages: bool) -> serde_json::Value {
     // Fixed Firecracker 1.16.1 interface. No request-controlled file paths,
     // implicit auto-resume, UFFD handler or network remapping.
-    json!({
-        "snapshot_path": "/restore/restore-state.bin",
-        "mem_backend": {"backend_type":"File", "backend_path":"/restore/restore-memory.bin"},
-        "track_dirty_pages": track_dirty_pages,
-        "resume_vm": false,
-        "network_overrides": [],
-        "clock_realtime": false,
-    })
+    serde_json::to_value(uffd::SnapshotLoadRequest::default_paused_file(
+        track_dirty_pages,
+    ))
+    .expect("fixed SnapshotLoadRequest always serializes")
 }
 
 // Keep the actual state-dependent resume decision shared with the interruption
@@ -215,6 +244,67 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.load_paused_snapshot_inner(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            &uffd::MemBackend::default_restore_file(),
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Issue a single paused snapshot load backed by a host `userfaultfd` pager
+    /// listening on `uffd_uds_path` inside the jailer chroot.
+    ///
+    /// `prepare_uffd` is invoked with `(jail_root, restore_memory_path)` after
+    /// private backing files are cloned and synced, immediately before
+    /// `PUT /snapshot/load`.
+    /// # Errors
+    /// Every error preserves the claim, source and partial private materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paused_snapshot_with_uffd(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        uffd_uds_path: &str,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mem_backend = uffd::MemBackend::Uffd {
+            uds_path: uffd_uds_path.to_owned(),
+        };
+        mem_backend.validate()?;
+        self.load_paused_snapshot_inner(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            &mem_backend,
+            prepare_uffd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_paused_snapshot_inner(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        mem_backend: &uffd::MemBackend,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        mem_backend.validate()?;
         let SnapshotRestoreOptions {
             timeout,
             track_dirty_pages,
@@ -268,30 +358,27 @@ impl Runtime {
         );
         self.stage_restore_kernel(id, &root, protected_boot_plan.is_some())?;
         let backing = self.stage_restore_backing(&root, layout, bundle)?;
-        let diff_parent = if track_dirty_pages {
-            Some(self.restored_memory_backing(&backing)?)
-        } else {
-            None
-        };
-        root.sync_all()?;
+        let diff_parent =
+            self.prepare_restore_memory_backing(&backing, track_dirty_pages, mem_backend)?;
         bundle.clone_for_restore(
             &root,
             SnapshotArtifact::Disk(0),
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
+        sync_restore_staging(&root, &backing)?;
+        let jail_root_path = self.root_path(id);
+        prepare_uffd(
+            &jail_root_path,
+            &jail_root_path.join("restore").join("restore-memory.bin"),
+        )?;
         self.require_launch_jail(id, 0)?;
         bundle.verify_unchanged()?;
         if track_dirty_pages || protected_boot_plan.is_some() {
             require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
         }
-        self.api_with_timeout(
-            id,
-            "PUT",
-            "/snapshot/load",
-            Some(&serde_json::to_vec(&load_request(track_dirty_pages))?),
-            timeout,
-        )?;
+        let load_bytes = load_request_with_backend(track_dirty_pages, mem_backend)?;
+        self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), timeout)?;
         let observed = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
         if observed.state != LoadedSnapshotState::Paused {
             return Err(invalid("load did not leave exact candidate paused"));
@@ -337,6 +424,35 @@ impl Runtime {
         Ok(())
     }
 
+    fn prepare_restore_memory_backing(
+        &self,
+        backing: &File,
+        track_dirty_pages: bool,
+        mem_backend: &uffd::MemBackend,
+    ) -> Result<Option<(File, FileStamp)>, RuntimeError> {
+        let use_file_backend = matches!(mem_backend, uffd::MemBackend::File { .. });
+        if track_dirty_pages {
+            let (memory, stamp) = self.restored_memory_backing(backing)?;
+            if use_file_backend {
+                uffd::advise_lazy_file_backing(&memory)?;
+            }
+            return Ok(Some((memory, stamp)));
+        }
+        if use_file_backend {
+            let memory = File::from(
+                fs::openat(
+                    backing,
+                    "restore-memory.bin",
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            uffd::advise_lazy_file_backing(&memory)?;
+        }
+        Ok(None)
+    }
+
     fn stage_restore_backing(
         &self,
         root: &File,
@@ -367,7 +483,6 @@ impl Runtime {
         )
         .map_err(std::io::Error::from)?;
         backing.set_permissions(std::fs::Permissions::from_mode(0o500))?;
-        backing.sync_all()?;
         Ok(backing)
     }
 
@@ -594,5 +709,32 @@ mod tests {
         assert_eq!(request["track_dirty_pages"], false);
         assert_eq!(load_request(true)["track_dirty_pages"], true);
         assert_eq!(request["clock_realtime"], false);
+
+        let uffd_bytes = load_request_with_backend(
+            true,
+            &uffd::MemBackend::Uffd {
+                uds_path: "/restore/uffd.sock".into(),
+            },
+        )
+        .unwrap();
+        let uffd_req: serde_json::Value = serde_json::from_slice(&uffd_bytes).unwrap();
+        assert_eq!(uffd_req["mem_backend"]["backend_type"], "Uffd");
+        assert_eq!(
+            uffd_req["mem_backend"]["backend_path"],
+            "/restore/uffd.sock"
+        );
+        assert_eq!(uffd_req["track_dirty_pages"], true);
+        assert_eq!(uffd_req["resume_vm"], false);
+    }
+
+    #[test]
+    fn sync_restore_staging_uses_syncfs_on_staged_jail_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("restore");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("restore-state.bin"), b"state").unwrap();
+        let root_fd = File::open(dir.path()).unwrap();
+        let backing_fd = File::open(&sub).unwrap();
+        sync_restore_staging(&root_fd, &backing_fd).unwrap();
     }
 }

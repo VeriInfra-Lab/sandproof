@@ -24,6 +24,7 @@ fn worker(path: &Path) -> LinuxWorker {
         memory_mib: 128,
         host_resources: None,
         enable_memory_diff: false,
+        template_snapshot_dir: None,
         file_policy_digest: core::PolicyDigest(1),
         hot_fanout_template: None,
         retained_hot_fanout_templates: Vec::new(),
