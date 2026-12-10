@@ -141,6 +141,7 @@ impl SnapshotLoadRequest {
     /// Standard `/snapshot/load` payload for `/restore/restore-state.bin` using
     /// the `File` backend with `resume_vm: false`.
     #[must_use]
+    #[allow(dead_code)]
     pub fn default_paused_file(track_dirty_pages: bool) -> Self {
         Self {
             snapshot_path: "/restore/restore-state.bin".into(),
@@ -181,6 +182,8 @@ pub struct GuestRegionUffdMapping {
     pub offset: u64,
     #[serde(default)]
     pub page_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size_kib: Option<u64>,
 }
 
 /// Parsed UFFD handshake from Firecracker: validated guest memory mappings
@@ -210,7 +213,17 @@ pub(crate) fn parse_uffd_mappings(
     }
     let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(mappings.len());
     for region in &mappings {
-        let page_size = region.page_size.unwrap_or(MIN_PAGE_SIZE);
+        if matches!(region.page_size_kib, Some(0)) {
+            return Err(RuntimeError::Protocol("invalid UFFD region page_size_kib"));
+        }
+        let page_size = match (region.page_size, region.page_size_kib) {
+            (Some(ps), _) => ps,
+            (None, Some(kib)) if kib >= MIN_PAGE_SIZE => kib,
+            (None, Some(kib)) => kib
+                .checked_mul(1024)
+                .ok_or(RuntimeError::Protocol("UFFD region page_size_kib overflow"))?,
+            (None, None) => MIN_PAGE_SIZE,
+        };
         if page_size < MIN_PAGE_SIZE || !page_size.is_power_of_two() {
             return Err(RuntimeError::Protocol("invalid UFFD region page size"));
         }
@@ -383,12 +396,14 @@ mod tests {
                 size: 512 * 1024 * 1024,
                 offset: 0,
                 page_size: Some(4096),
+                page_size_kib: Some(4096),
             },
             GuestRegionUffdMapping {
                 base_host_virt_addr: 0x7f00_4000_0000,
                 size: 256 * 1024 * 1024,
                 offset: 512 * 1024 * 1024,
                 page_size: Some(4096),
+                page_size_kib: None,
             },
         ])
         .unwrap();
@@ -412,16 +427,25 @@ mod tests {
                 size: 8192,
                 offset: 0,
                 page_size: None,
+                page_size_kib: None,
             },
             GuestRegionUffdMapping {
                 base_host_virt_addr: 0x2000,
                 size: 4096,
                 offset: 8192,
                 page_size: None,
+                page_size_kib: None,
             },
         ])
         .unwrap();
         assert!(parse_uffd_mappings(&overlapping).is_err());
+
+        // Exact Firecracker 1.16.1 handshake JSON includes page_size_kib.
+        let fc116_json = br#"[{"base_host_virt_addr":126424935563264,"size":134217728,"offset":0,"page_size":4096,"page_size_kib":4096}]"#;
+        let parsed = parse_uffd_mappings(fc116_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].page_size, Some(4096));
+        assert_eq!(parsed[0].page_size_kib, Some(4096));
     }
 
     #[test]
