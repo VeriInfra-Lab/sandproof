@@ -322,8 +322,7 @@ pub(crate) fn stage_template_snapshot_files(
     // Sync the staged directory metadata once; the ephemeral sandbox jail is
     // discardable on crash before `/snapshot/load` completes.
     drop((state_file, memory_file, disk_file));
-    backing_dir.sync_all()?;
-    jail_root.sync_all()?;
+    super::sync_restore_staging(jail_root, &backing_dir)?;
 
     if FileStamp::from_metadata(&base_state.metadata()?) != base_state_stamp
         || FileStamp::from_metadata(&base_mem.metadata()?) != base_mem_stamp
@@ -383,11 +382,91 @@ impl Runtime {
         self.create_from_template_snapshot_with_spec(id, &spec, layout)
     }
 
+    /// Fast-create a sandbox from a Base Template Snapshot using a host
+    /// `userfaultfd` pager listening on `uffd_uds_path` inside the jail chroot.
+    ///
+    /// `prepare_uffd` receives `(jail_root, restore_memory_path)` after private
+    /// XFS `ficlone` staging and sync, right before `PUT /snapshot/load`.
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, cloning, UFFD setup, or load fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_template_snapshot_with_uffd(
+        &self,
+        id: &str,
+        template_dir: &Path,
+        layout: Option<&SnapshotLayout>,
+        uffd_uds_path: &str,
+        track_dirty_pages: bool,
+        resume_vm: bool,
+        timeout: Duration,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mut spec =
+            TemplateSnapshotSpec::for_fast_create(template_dir, self.config.memory_mib, timeout);
+        spec.mem_backend = MemBackend::Uffd {
+            uds_path: uffd_uds_path.to_owned(),
+        };
+        spec.track_dirty_pages = track_dirty_pages;
+        spec.resume_vm = resume_vm;
+        self.create_from_template_snapshot_inner(id, &spec, layout, prepare_uffd)
+    }
+
     pub(crate) fn create_from_template_snapshot_with_spec(
         &self,
         id: &str,
         spec: &TemplateSnapshotSpec,
         layout: Option<&SnapshotLayout>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.create_from_template_snapshot_inner(id, spec, layout, |_, _| Ok(()))
+    }
+
+    fn load_and_activate_template_snapshot(
+        &self,
+        id: &str,
+        creator: &TemplateSnapshotCreate,
+        spec: &TemplateSnapshotSpec,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let jail_root_path = self.root_path(id);
+        prepare_uffd(
+            &jail_root_path,
+            &jail_root_path.join("restore").join(RESTORE_MEMORY_FILE),
+        )?;
+        self.require_launch_jail(id, 0)?;
+        if spec.track_dirty_pages {
+            require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
+        }
+        let defer_resume_for_mmds = spec.resume_vm && self.config.access_token_hash.is_some();
+        let mut load_request = creator.build_load_request()?;
+        if defer_resume_for_mmds {
+            load_request.resume_vm = false;
+        }
+        let load_bytes = load_request.to_json_bytes()?;
+        self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), spec.timeout)?;
+
+        if defer_resume_for_mmds {
+            self.configure_access_metadata(id)?;
+        }
+        if let Some(balloon_mib) = spec.balloon_amount_mib {
+            self.patch_balloon(id, balloon_mib)?;
+        }
+        if defer_resume_for_mmds {
+            self.api(
+                id,
+                "PATCH",
+                "/vm",
+                Some(&serde_json::to_vec(&serde_json::json!({"state":"Resumed"}))?),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_from_template_snapshot_inner(
+        &self,
+        id: &str,
+        spec: &TemplateSnapshotSpec,
+        layout: Option<&SnapshotLayout>,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let creator = TemplateSnapshotCreate::new(spec.clone())?;
         validate_id(id)?;
@@ -435,16 +514,7 @@ impl Runtime {
             None
         };
 
-        self.require_launch_jail(id, 0)?;
-        if spec.track_dirty_pages {
-            require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
-        }
-        let load_bytes = creator.build_load_request()?.to_json_bytes()?;
-        self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), spec.timeout)?;
-
-        if let Some(balloon_mib) = spec.balloon_amount_mib {
-            self.patch_balloon(id, balloon_mib)?;
-        }
+        self.load_and_activate_template_snapshot(id, &creator, spec, prepare_uffd)?;
 
         let work_sha256 = template_binding_digest(&spec.template_dir, &staged);
         let intent = RestoreIntent {
