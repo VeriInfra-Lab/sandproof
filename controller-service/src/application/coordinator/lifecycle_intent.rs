@@ -170,30 +170,91 @@ enum PreparedCurrentAdmission {
     },
 }
 
-enum DataRevocation {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataRevocation {
     None,
     Sandbox(sandbox_controller_core::SandboxId),
     All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleOpAccessEffect {
+    KeepsAccess,
+    EndsAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordCommitOutcome {
+    Committed {
+        current: bool,
+        sandbox: Option<sandbox_controller_core::SandboxId>,
+    },
+    CommitUncertain,
+    Rejected,
+}
+
+/// Pure revocation dispatch decision for lifecycle record commits (`Unload`/`Destroy` vs others).
+pub(crate) fn decide_data_revocation(
+    effect: LifecycleOpAccessEffect,
+    outcome: RecordCommitOutcome,
+) -> DataRevocation {
+    match effect {
+        LifecycleOpAccessEffect::KeepsAccess => DataRevocation::None,
+        LifecycleOpAccessEffect::EndsAccess => match outcome {
+            RecordCommitOutcome::Committed { current, sandbox } => {
+                if current {
+                    match sandbox {
+                        Some(id) => DataRevocation::Sandbox(id),
+                        None => DataRevocation::None,
+                    }
+                } else {
+                    DataRevocation::None
+                }
+            }
+            RecordCommitOutcome::CommitUncertain => DataRevocation::All,
+            RecordCommitOutcome::Rejected => DataRevocation::None,
+        },
+    }
+}
+
+/// Pure revocation guard for `apply_lifecycle_renew` when a shortening hits or precedes `now_ms`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn renew_requires_revocation(
+    committed_current: bool,
+    effective_end_ms: i64,
+    now_ms: i64,
+    commit_uncertain: bool,
+    before_current: bool,
+    before_terminal: bool,
+    shortening_to_expired: bool,
+) -> bool {
+    if committed_current && effective_end_ms <= now_ms {
+        return true;
+    }
+    commit_uncertain && before_current && !before_terminal && shortening_to_expired
 }
 
 fn data_revocation(
     operation: &LifecycleOperation,
     result: &Result<LifecycleWorkState, JournalError>,
 ) -> DataRevocation {
-    if !matches!(
+    let effect = if matches!(
         operation,
         LifecycleOperation::Destroy {} | LifecycleOperation::Unload { .. }
     ) {
-        return DataRevocation::None;
-    }
-    match result {
-        Ok(state) if state.current => match state.local {
-            Some(local) => DataRevocation::Sandbox(local.sandbox),
-            None => DataRevocation::None,
+        LifecycleOpAccessEffect::EndsAccess
+    } else {
+        LifecycleOpAccessEffect::KeepsAccess
+    };
+    let outcome = match result {
+        Ok(state) => RecordCommitOutcome::Committed {
+            current: state.current,
+            sandbox: state.local.map(|local| local.sandbox),
         },
-        Err(JournalError::CommitUncertain(_)) => DataRevocation::All,
-        _ => DataRevocation::None,
-    }
+        Err(JournalError::CommitUncertain(_)) => RecordCommitOutcome::CommitUncertain,
+        Err(_) => RecordCommitOutcome::Rejected,
+    };
+    decide_data_revocation(effect, outcome)
 }
 
 impl<H: ControllerHost> ControllerApplication<H> {
@@ -312,14 +373,38 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let result = inner
             .journal
             .apply_lifecycle_renew(intent, context, now_ms, &mut NeverCrash);
+        let shortening_to_expired = matches!(
+            intent.request.operation,
+            LifecycleOperation::Renew {
+                end_at_ms,
+                extend_only: false,
+                ..
+            } if end_at_ms <= now_ms
+        );
         let revoke = match &result {
-            Ok((state, effective_end)) if state.current && *effective_end <= now_ms => state.local,
+            Ok((state, effective_end))
+                if renew_requires_revocation(
+                    state.current,
+                    *effective_end,
+                    now_ms,
+                    false,
+                    false,
+                    false,
+                    false,
+                ) =>
+            {
+                state.local
+            }
             Err(crate::AdmissionError::Journal(JournalError::CommitUncertain(_)))
-                if before.current
-                    && !before.terminal
-                    && matches!(intent.request.operation,
-                        LifecycleOperation::Renew { end_at_ms, extend_only: false, .. }
-                            if end_at_ms <= now_ms) =>
+                if renew_requires_revocation(
+                    false,
+                    0,
+                    now_ms,
+                    true,
+                    before.current,
+                    before.terminal,
+                    shortening_to_expired,
+                ) =>
             {
                 before.local
             }

@@ -477,6 +477,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 
     // The caller owns ActiveSandbox. All checks remain against original state;
     // no local boolean is accepted as proof of physical release.
+    #[allow(clippy::too_many_lines)]
     fn release_current_slot(
         &self,
         sandbox: core::SandboxId,
@@ -503,18 +504,33 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 return Ok(true);
             };
             inner.revoke_data(sandbox);
-            if !local_routes_dropped(&inner, sandbox)
-                || inner
-                    .journal
-                    .host_slot_release_pinned(sandbox)
-                    .map_err(map_journal)?
-            {
-                return Ok(false);
-            }
-            let known_exit = inner
+            let watches_dropped = watches_revoked_and_empty(&inner, sandbox);
+            let lease_sc = inner
                 .data_drains
                 .get(&sandbox.0)
-                .is_none_or(DataLease::drained);
+                .map(DataLease::strong_count);
+            let lease_unk = inner
+                .data_drains
+                .get(&sandbox.0)
+                .is_some_and(DataLease::is_unknown);
+            let release_pinned = inner
+                .journal
+                .host_slot_release_pinned(sandbox)
+                .map_err(map_journal)?;
+            if !permits_slot_release_drain(
+                true,
+                watches_dropped,
+                lease_sc,
+                false,
+                true,
+                release_pinned,
+            ) {
+                return Ok(false);
+            }
+            let known_exit = match lease_sc {
+                Some(sc) => crate::application::data_drain::lease_drained(sc, lease_unk),
+                None => true,
+            };
             (context, known_exit)
         };
         let (context, known_exit) = candidate;
@@ -587,7 +603,36 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 }
 
-pub(super) fn local_routes_dropped<H: ControllerHost>(
+/// Pure slot-release drain guard: requires reclaimed resources, revoked/empty local watches,
+/// dropped local lease pins, unpinned release, and either a known clean lease exit or explicit
+/// host-side route-drain confirmation.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn permits_slot_release_drain(
+    resources_reclaimed: bool,
+    all_watch_revoked_and_empty: bool,
+    lease_strong_count: Option<usize>,
+    lease_unknown: bool,
+    host_routes_drained: bool,
+    release_pinned: bool,
+) -> bool {
+    if !resources_reclaimed || !all_watch_revoked_and_empty || release_pinned {
+        return false;
+    }
+    let routes_dropped = match lease_strong_count {
+        Some(sc) => crate::application::data_drain::lease_routes_dropped(sc),
+        None => true,
+    };
+    if !routes_dropped {
+        return false;
+    }
+    let known_exit = match lease_strong_count {
+        Some(sc) => crate::application::data_drain::lease_drained(sc, lease_unknown),
+        None => true,
+    };
+    known_exit || host_routes_drained
+}
+
+pub(super) fn watches_revoked_and_empty<H: ControllerHost>(
     inner: &Inner<H>,
     sandbox: core::SandboxId,
 ) -> bool {
@@ -599,6 +644,13 @@ pub(super) fn local_routes_dropped<H: ControllerHost>(
                 .iter()
                 .all(|sender| *sender.borrow() && sender.receiver_count() == 0)
         })
+}
+
+pub(super) fn local_routes_dropped<H: ControllerHost>(
+    inner: &Inner<H>,
+    sandbox: core::SandboxId,
+) -> bool {
+    watches_revoked_and_empty(inner, sandbox)
         && inner
             .data_drains
             .get(&sandbox.0)
