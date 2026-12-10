@@ -217,9 +217,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut workers = JoinSet::new();
         let mut retry_at: Option<tokio::time::Instant> = None;
-        let short_retry = config
-            .interval
-            .min(std::time::Duration::from_millis(25));
+        let short_retry = config.interval.min(std::time::Duration::from_millis(25));
         loop {
             if *shutdown.borrow() {
                 break;

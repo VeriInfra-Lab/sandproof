@@ -270,12 +270,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             )?;
             let readers = reader.as_ref().map(std::slice::from_ref);
             let prepared = match prepare_checkpoint_exchange(
-                &mut inner,
-                root,
-                &binding,
-                evidence,
-                readers,
-                historical,
+                &mut inner, root, &binding, evidence, readers, historical,
             )? {
                 Ok(prepared) => prepared,
                 Err(witness) => {
@@ -293,14 +288,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 }
             };
             (
-                carrier,
-                process,
-                branch,
-                driver,
-                generation,
-                prepared,
-                prep_guard,
-                gate,
+                carrier, process, branch, driver, generation, prepared, prep_guard, gate,
             )
         };
 
@@ -475,7 +463,6 @@ fn prepare_checkpoint_exchange<H: ControllerHost>(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

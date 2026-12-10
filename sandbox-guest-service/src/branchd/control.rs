@@ -290,26 +290,32 @@ impl ControlClient {
     ///
     /// # Errors
     /// Returns an I/O error if transport or daemon registration fails.
-    pub async fn register_branch(&mut self, req: RegisterBranchRequest) -> io::Result<BranchSummary> {
+    pub async fn register_branch(
+        &mut self,
+        req: RegisterBranchRequest,
+    ) -> io::Result<BranchSummary> {
         let resp = self
-            .exchange_raw(&serde_json::to_vec(&serde_json::json!({
-                "op": "register_branch",
-                "branch_id": req.branch_id,
-                "port": req.port,
-                "bind_host": req.bind_host,
-                "root_path": req.root_path,
-                "keeper_pid": req.keeper_pid,
-                "cgroup_path": req.cgroup_path,
-                "auth_token": req.auth_token,
-                "default_user": req.default_user,
-                "default_workdir": req.default_workdir,
-                "env_vars": req.env_vars,
-            }))
-            .map_err(io::Error::other)?)
+            .exchange_raw(
+                &serde_json::to_vec(&serde_json::json!({
+                    "op": "register_branch",
+                    "branch_id": req.branch_id,
+                    "port": req.port,
+                    "bind_host": req.bind_host,
+                    "root_path": req.root_path,
+                    "keeper_pid": req.keeper_pid,
+                    "cgroup_path": req.cgroup_path,
+                    "auth_token": req.auth_token,
+                    "default_user": req.default_user,
+                    "default_workdir": req.default_workdir,
+                    "env_vars": req.env_vars,
+                }))
+                .map_err(io::Error::other)?,
+            )
             .await?;
         if !resp.ok {
             return Err(io::Error::other(
-                resp.error.unwrap_or_else(|| "register_branch failed".into()),
+                resp.error
+                    .unwrap_or_else(|| "register_branch failed".into()),
             ));
         }
         resp.branch
@@ -322,15 +328,18 @@ impl ControlClient {
     /// Returns an I/O error if transport or daemon call fails.
     pub async fn unregister_branch(&mut self, branch_id: &str) -> io::Result<bool> {
         let resp = self
-            .exchange_raw(&serde_json::to_vec(&serde_json::json!({
-                "op": "unregister_branch",
-                "branch_id": branch_id,
-            }))
-            .map_err(io::Error::other)?)
+            .exchange_raw(
+                &serde_json::to_vec(&serde_json::json!({
+                    "op": "unregister_branch",
+                    "branch_id": branch_id,
+                }))
+                .map_err(io::Error::other)?,
+            )
             .await?;
         if !resp.ok {
             return Err(io::Error::other(
-                resp.error.unwrap_or_else(|| "unregister_branch failed".into()),
+                resp.error
+                    .unwrap_or_else(|| "unregister_branch failed".into()),
             ));
         }
         Ok(resp.removed.unwrap_or(false))
@@ -341,9 +350,7 @@ impl ControlClient {
     /// # Errors
     /// Returns an I/O error if transport or daemon call fails.
     pub async fn list_branches(&mut self) -> io::Result<Vec<BranchSummary>> {
-        let resp = self
-            .exchange_raw(br#"{"op":"list_branches"}"#)
-            .await?;
+        let resp = self.exchange_raw(br#"{"op":"list_branches"}"#).await?;
         if !resp.ok {
             return Err(io::Error::other(
                 resp.error.unwrap_or_else(|| "list_branches failed".into()),

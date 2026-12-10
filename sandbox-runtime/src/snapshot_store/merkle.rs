@@ -137,8 +137,8 @@ fn build_work_chunks(
             let len = usize::try_from((file_len - offset).min(CHUNK_BYTES_U64))
                 .map_err(|_| invalid("merkle chunk length overflow"))?;
             work.push(ChunkWork { index, offset, len });
-            work_bytes += u64::try_from(len)
-                .map_err(|_| invalid("merkle chunk byte count overflow"))?;
+            work_bytes +=
+                u64::try_from(len).map_err(|_| invalid("merkle chunk byte count overflow"))?;
         }
         next_chunk = next_chunk.max(last + 1);
     }
@@ -171,9 +171,7 @@ fn allocate_chunk_buffer(max_len: usize) -> Result<Vec<u8>, RuntimeError> {
     let mut buffer = Vec::new();
     if max_len > 0 {
         buffer.try_reserve_exact(max_len).map_err(|_| {
-            RuntimeError::Io(io::Error::other(
-                "snapshot merkle buffer allocation failed",
-            ))
+            RuntimeError::Io(io::Error::other("snapshot merkle buffer allocation failed"))
         })?;
         buffer.resize(max_len, 0_u8);
     }
@@ -209,15 +207,14 @@ fn hash_worker_loop(
         let digest: [u8; 32] = Sha256::digest(&buffer[..item.len]).into();
         if drop_cache {
             let end = item.offset.saturating_add(
-                u64::try_from(item.len)
-                    .map_err(|_| invalid("merkle chunk length overflow"))?,
+                u64::try_from(item.len).map_err(|_| invalid("merkle chunk length overflow"))?,
             );
             fadvise_dontneed(file, item.offset, end);
         }
         results.push((item.index, digest));
         if let Some(tx) = progress_tx {
-            let item_bytes = u64::try_from(item.len)
-                .map_err(|_| invalid("merkle chunk byte count overflow"))?;
+            let item_bytes =
+                u64::try_from(item.len).map_err(|_| invalid("merkle chunk byte count overflow"))?;
             let total = completed_bytes.fetch_add(item_bytes, Ordering::Relaxed) + item_bytes;
             let _ = tx.send(total);
         }
@@ -620,7 +617,10 @@ mod tests {
         file.seek(std::io::SeekFrom::Start(4 * 1024 * 1024 + 150))
             .unwrap();
         file.write_all(&[0x5A]).unwrap();
-        assert_eq!(hash_file_merkle_4m(&file, len, None, None).unwrap(), baseline);
+        assert_eq!(
+            hash_file_merkle_4m(&file, len, None, None).unwrap(),
+            baseline
+        );
 
         file.seek(std::io::SeekFrom::Start(20 * 1024 * 1024 + 13))
             .unwrap();
@@ -685,18 +685,31 @@ mod tests {
             "expected 10 GiB sparse (367 MiB allocated) Merkle hash < {max_ms}ms, got {elapsed:?}"
         );
 
-        file.seek(std::io::SeekFrom::Start(5 * 1024 * 1024 * 1024 + 500 * 1024 * 1024))
-            .unwrap();
+        file.seek(std::io::SeekFrom::Start(
+            5 * 1024 * 1024 * 1024 + 500 * 1024 * 1024,
+        ))
+        .unwrap();
         file.write_all(&[0x7F]).unwrap();
-        assert_ne!(hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(), root);
+        assert_ne!(
+            hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(),
+            root
+        );
 
-        file.seek(std::io::SeekFrom::Start(5 * 1024 * 1024 * 1024 + 500 * 1024 * 1024))
-            .unwrap();
+        file.seek(std::io::SeekFrom::Start(
+            5 * 1024 * 1024 * 1024 + 500 * 1024 * 1024,
+        ))
+        .unwrap();
         file.write_all(&[0x00]).unwrap();
-        assert_eq!(hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(), root);
+        assert_eq!(
+            hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(),
+            root
+        );
 
         file.seek(std::io::SeekFrom::Start(1234)).unwrap();
         file.write_all(&[0x3D]).unwrap();
-        assert_ne!(hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(), root);
+        assert_ne!(
+            hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(),
+            root
+        );
     }
 }

@@ -378,13 +378,7 @@ impl Runtime {
             require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
         }
         let load_bytes = load_request_with_backend(track_dirty_pages, mem_backend)?;
-        self.api_with_timeout(
-            id,
-            "PUT",
-            "/snapshot/load",
-            Some(&load_bytes),
-            timeout,
-        )?;
+        self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), timeout)?;
         let observed = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
         if observed.state != LoadedSnapshotState::Paused {
             return Err(invalid("load did not leave exact candidate paused"));
@@ -725,7 +719,10 @@ mod tests {
         .unwrap();
         let uffd_req: serde_json::Value = serde_json::from_slice(&uffd_bytes).unwrap();
         assert_eq!(uffd_req["mem_backend"]["backend_type"], "Uffd");
-        assert_eq!(uffd_req["mem_backend"]["backend_path"], "/restore/uffd.sock");
+        assert_eq!(
+            uffd_req["mem_backend"]["backend_path"],
+            "/restore/uffd.sock"
+        );
         assert_eq!(uffd_req["track_dirty_pages"], true);
         assert_eq!(uffd_req["resume_vm"], false);
     }

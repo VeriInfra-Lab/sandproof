@@ -110,7 +110,12 @@ fn center_authority_with_state(
     address: SocketAddrV4,
     state: &CenterState,
 ) -> CenterAuthority {
-    center_authority_with_config(fixture, address, Engine::config(state.required_authority_bytes()), state)
+    center_authority_with_config(
+        fixture,
+        address,
+        Engine::config(state.required_authority_bytes()),
+        state,
+    )
 }
 
 fn center_authority_with_config(
@@ -119,13 +124,8 @@ fn center_authority_with_config(
     config: StoreConfig,
     state: &CenterState,
 ) -> CenterAuthority {
-    let (ledger, _) = RedisLedger::initialize(
-        endpoint(address),
-        config,
-        fixture.lease(),
-        state,
-    )
-    .unwrap();
+    let (ledger, _) =
+        RedisLedger::initialize(endpoint(address), config, fixture.lease(), state).unwrap();
     CenterAuthority::attach(ledger).unwrap()
 }
 
@@ -656,7 +656,6 @@ fn stalled_real_engine_has_finite_operation_deadline_and_no_automatic_reconnect(
     ledger.reconnect().unwrap();
     assert_eq!(ledger.read().unwrap().state(), &state(1));
 }
-
 
 #[test]
 fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconnect() {

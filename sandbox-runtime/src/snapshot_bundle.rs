@@ -183,7 +183,9 @@ impl BundleMeasurements {
         if cache.failed_epochs.len() >= BUNDLE_CACHE_CAPACITY {
             cache.failed_epochs.pop_front();
         }
-        cache.failed_epochs.push_back((directory_key, failure_epoch));
+        cache
+            .failed_epochs
+            .push_back((directory_key, failure_epoch));
         cache.sync_mru_key();
     }
 
@@ -335,8 +337,7 @@ fn measure_uncached_entries(
     resolved: &mut [Option<(SnapshotFileMeasurement, FileStamp)>],
     measure_batch: impl FnOnce(
         &mut [(SnapshotArtifact, &mut File)],
-    )
-        -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError>,
+    ) -> Result<Vec<(SnapshotFileMeasurement, FileStamp)>, RuntimeError>,
 ) -> Result<(), RuntimeError> {
     let uncached_indices: Vec<usize> = resolved
         .iter()

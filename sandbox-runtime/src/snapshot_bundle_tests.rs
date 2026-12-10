@@ -827,15 +827,17 @@ fn lru64_promotes_mru_and_evicts_least_recently_used_at_capacity_64() {
 
     let (evicted, _) =
         BundleMeasurements::take_for_open(&slot, keys[1], Measurements::Cache).unwrap();
-    assert!(evicted.is_none(), "LRU entry keys[1] should have been evicted");
+    assert!(
+        evicted.is_none(),
+        "LRU entry keys[1] should have been evicted"
+    );
 
     let (promoted, _) =
         BundleMeasurements::take_for_open(&slot, keys[0], Measurements::Cache).unwrap();
     assert!(promoted.is_some(), "MRU-promoted keys[0] must stay cached");
 
     for &key in &keys[2..65] {
-        let (hit, _) =
-            BundleMeasurements::take_for_open(&slot, key, Measurements::Cache).unwrap();
+        let (hit, _) = BundleMeasurements::take_for_open(&slot, key, Measurements::Cache).unwrap();
         assert!(hit.is_some(), "non-LRU entry must remain cached");
     }
 }

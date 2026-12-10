@@ -1089,7 +1089,6 @@ fn unload_host_unknown_is_not_relabelled_as_a_readonly_deadline() {
     assert_eq!(app.snapshot().unwrap(), before);
 }
 
-
 #[tokio::test]
 async fn transitional_lifecycle_write_and_query_trigger_nonblocking_wakeup() {
     let fixture = Engine::new();

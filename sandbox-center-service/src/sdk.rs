@@ -64,7 +64,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> ControllerPort for Cent
         tenant: &str,
         candidate: &str,
     ) -> Result<PublicationView, PortError> {
-        let view = self.0.templates.publish(self.0.as_ref(), tenant, candidate)?;
+        let view = self
+            .0
+            .templates
+            .publish(self.0.as_ref(), tenant, candidate)?;
         self.0.wake_material();
         Ok(view)
     }

@@ -100,11 +100,7 @@ pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Respon
 }
 
 fn health_response() -> Response {
-    let mut response = (
-        StatusCode::NO_CONTENT,
-        [("cache-control", "no-store")],
-    )
-        .into_response();
+    let mut response = (StatusCode::NO_CONTENT, [("cache-control", "no-store")]).into_response();
     if let Ok(version) = HeaderValue::from_str(env!("CARGO_PKG_VERSION")) {
         response
             .headers_mut()
@@ -136,10 +132,15 @@ async fn handle_init(branch: &BranchHandle, request: Request<Body>) -> Response 
         return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
     }
     if let Ok(mut rt) = branch.runtime.write() {
-        if let Some(user) = payload.default_user.filter(|u| !u.is_empty() && !u.contains('\0')) {
+        if let Some(user) = payload
+            .default_user
+            .filter(|u| !u.is_empty() && !u.contains('\0'))
+        {
             rt.default_user = user;
         }
-        if let Some(workdir) = payload.default_workdir.filter(|w| !w.is_empty() && !w.contains('\0'))
+        if let Some(workdir) = payload
+            .default_workdir
+            .filter(|w| !w.is_empty() && !w.contains('\0'))
         {
             rt.default_workdir = Some(workdir);
         }
@@ -163,10 +164,20 @@ fn parse_files_query(request: &Request<Body>) -> Result<file_query::TextQuery, B
             fields: 32,
         },
     )
-    .map_err(|_| Box::new(error_response(StatusCode::BAD_REQUEST, "invalid query parameters", false)))?;
-    parsed
-        .into_text()
-        .map_err(|_| Box::new(error_response(StatusCode::BAD_REQUEST, "non-UTF8 query parameter", false)))
+    .map_err(|_| {
+        Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid query parameters",
+            false,
+        ))
+    })?;
+    parsed.into_text().map_err(|_| {
+        Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            "non-UTF8 query parameter",
+            false,
+        ))
+    })
 }
 
 async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> Response {
@@ -176,7 +187,11 @@ async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> 
         Err(resp) => return *resp,
     };
     let Some(guest_path) = query.path.filter(|p| !p.is_empty()) else {
-        return error_response(StatusCode::BAD_REQUEST, "missing path query parameter", false);
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing path query parameter",
+            false,
+        );
     };
     let default_workdir = branch
         .runtime
@@ -189,9 +204,7 @@ async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> 
     let result = tokio::task::spawn_blocking(move || {
         let (mut file, canonical_guest) =
             root.open_file_read(&guest_path, default_workdir.as_deref())?;
-        let meta = file
-            .metadata()
-            .map_err(|e| BranchPathError::Io(e.kind()))?;
+        let meta = file.metadata().map_err(|e| BranchPathError::Io(e.kind()))?;
         let file_len = meta.len();
         if file_len > MAX_DOWNLOAD_READ as u64 {
             return Err(BranchPathError::ResourceExhausted);
@@ -232,7 +245,11 @@ async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> 
             resp
         }
         Ok(Err(err)) => map_branch_path_error(err),
-        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "file worker panicked", false),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "file worker panicked",
+            false,
+        ),
     }
 }
 
@@ -256,7 +273,11 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
     let Ok(body_bytes) = to_bytes(request.into_body(), MAX_UPLOAD_BODY).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "upload body too large", false);
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "upload body too large",
+            false,
+        );
     };
 
     let default_workdir = branch
@@ -271,7 +292,13 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
             && ct.to_ascii_lowercase().starts_with("multipart/")
         {
             let boundary = boundary_detailed(ct, 1024).map_err(|_| BranchPathError::InvalidPath)?;
-            return upload_multipart(&root, &boundary, &body_bytes, query_path.as_deref(), default_workdir.as_deref());
+            return upload_multipart(
+                &root,
+                &boundary,
+                &body_bytes,
+                query_path.as_deref(),
+                default_workdir.as_deref(),
+            );
         }
         let Some(target) = query_path else {
             return Err(BranchPathError::InvalidPath);
@@ -291,7 +318,11 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
     match result {
         Ok(Ok(entries)) => json_response(StatusCode::OK, &entries),
         Ok(Err(err)) => map_branch_path_error(err),
-        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "upload worker panicked", false),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upload worker panicked",
+            false,
+        ),
     }
 }
 
@@ -321,7 +352,10 @@ fn upload_multipart(
     let mut offset = 0usize;
 
     loop {
-        while let Some(event) = decoder.next_event().map_err(|_| BranchPathError::InvalidPath)? {
+        while let Some(event) = decoder
+            .next_event()
+            .map_err(|_| BranchPathError::InvalidPath)?
+        {
             match event {
                 MultipartEvent::Part(part) => {
                     let target = query_path
@@ -401,7 +435,8 @@ async fn handle_filesystem_rpc(
                 .map_err(|_| BranchPathError::ResourceExhausted)
         }
         FsRequest::ListDir { path, depth } => {
-            let entries = root.list_dir(&path, default_workdir.as_deref(), depth, MAX_LIST_ENTRIES)?;
+            let entries =
+                root.list_dir(&path, default_workdir.as_deref(), depth, MAX_LIST_ENTRIES)?;
             encode_fs_response(FsResponse::Entries(&entries), MAX_RPC_BODY)
                 .map_err(|_| BranchPathError::ResourceExhausted)
         }
@@ -435,7 +470,13 @@ async fn handle_process_start(
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+        .map(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
     if content_type.as_deref() == Some("application/connect+proto") {
         return error_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -447,11 +488,19 @@ async fn handle_process_start(
         .as_deref()
         .is_some_and(|ct| ct.starts_with("application/connect+"));
     let Ok(keepalive_period) = crate::command_keepalive::bounded_period(request.headers()) else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid keepalive ping interval", false);
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid keepalive ping interval",
+            false,
+        );
     };
 
     let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+            false,
+        );
     };
 
     if !is_connect {
@@ -665,7 +714,11 @@ async fn handle_json_exec(
     explicit_user: Option<&str>,
 ) -> Response {
     let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+            false,
+        );
     };
     let Ok(req) = serde_json::from_slice::<JsonExecRequest>(&bytes) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid exec JSON", false);
@@ -745,7 +798,10 @@ struct PreparedMeta {
 
 const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-fn resolve_passwd_user(root: &ContainedRoot, username: &str) -> Result<Option<(u32, u32, String)>, BranchPathError> {
+fn resolve_passwd_user(
+    root: &ContainedRoot,
+    username: &str,
+) -> Result<Option<(u32, u32, String)>, BranchPathError> {
     let mut file = match root.open_file_read("/etc/passwd", None) {
         Ok((f, _)) => f,
         Err(BranchPathError::NotFound) => return Ok(None),
@@ -761,8 +817,12 @@ fn resolve_passwd_user(root: &ContainedRoot, username: &str) -> Result<Option<(u
             continue;
         }
         let _pw = fields.next();
-        let Some(uid_str) = fields.next() else { continue };
-        let Some(gid_str) = fields.next() else { continue };
+        let Some(uid_str) = fields.next() else {
+            continue;
+        };
+        let Some(gid_str) = fields.next() else {
+            continue;
+        };
         let _gecos = fields.next();
         let home = fields.next().unwrap_or("/").to_owned();
         if let (Ok(uid), Ok(gid)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>()) {
@@ -777,10 +837,13 @@ fn prepare_exec_command(
     start_req: &StartRequest,
     explicit_user: Option<&str>,
 ) -> Result<(tokio::process::Command, PreparedMeta), Box<Response>> {
-    let proc_cfg = start_req
-        .process
-        .as_ref()
-        .ok_or_else(|| Box::new(error_response(StatusCode::BAD_REQUEST, "missing process config", false)))?;
+    let proc_cfg = start_req.process.as_ref().ok_or_else(|| {
+        Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            "missing process config",
+            false,
+        ))
+    })?;
     if proc_cfg.cmd.is_empty() {
         return Err(Box::new(error_response(
             StatusCode::BAD_REQUEST,
@@ -791,7 +854,13 @@ fn prepare_exec_command(
 
     let (default_user, default_workdir, mut envs) = branch.runtime.read().map_or_else(
         |_| ("root".to_owned(), None, BTreeMap::new()),
-        |rt| (rt.default_user.clone(), rt.default_workdir.clone(), rt.env_vars.clone()),
+        |rt| {
+            (
+                rt.default_user.clone(),
+                rt.default_workdir.clone(),
+                rt.env_vars.clone(),
+            )
+        },
     );
     let effective_user = explicit_user
         .filter(|u| !u.is_empty())
@@ -806,7 +875,8 @@ fn prepare_exec_command(
         match resolve_passwd_user(&branch.root, &effective_user) {
             Ok(Some((uid, gid, home))) => {
                 envs.entry("HOME".into()).or_insert(home);
-                envs.entry("USER".into()).or_insert_with(|| effective_user.clone());
+                envs.entry("USER".into())
+                    .or_insert_with(|| effective_user.clone());
                 envs.entry("LOGNAME".into()).or_insert(effective_user);
                 (uid != 0 || gid != 0).then_some((uid, gid))
             }
@@ -854,7 +924,11 @@ fn prepare_exec_command(
 
 async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> Response {
     let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+            false,
+        );
     };
     if let Err(err) = decode_process_request("List", &bytes, MAX_RPC_BODY) {
         return error_response(StatusCode::BAD_REQUEST, err.code(), false);
@@ -896,7 +970,11 @@ async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> R
 
 async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) -> Response {
     let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", false);
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+            false,
+        );
     };
     let (selector, signal) = match decode_process_request("SendSignal", &bytes, MAX_RPC_BODY) {
         Ok(ProcessRequest::SendSignal { process, signal }) => (process, signal),
@@ -958,7 +1036,11 @@ fn map_branch_path_error(err: BranchPathError) -> Response {
 fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
     match serde_json::to_vec(value) {
         Ok(body) => (status, [("content-type", "application/json")], body).into_response(),
-        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "JSON encode failed", false),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "JSON encode failed",
+            false,
+        ),
     }
 }
 

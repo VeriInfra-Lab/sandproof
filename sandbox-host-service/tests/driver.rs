@@ -408,7 +408,6 @@ async fn explicit_shutdown_never_implicitly_creates_or_destroys_instances() {
     assert_eq!(host.active_work(), 0);
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_lifecycle_wakes_run_driver_without_waiting_for_fallback_interval() {
     struct NotifyTemplates(Mutex<Option<tokio::sync::oneshot::Sender<std::time::Instant>>>);
@@ -435,9 +434,7 @@ async fn record_lifecycle_wakes_run_driver_without_waiting_for_fallback_interval
     cfg.interval = Duration::from_secs(5);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let driver_host = host.clone();
-    let task = tokio::spawn(async move {
-        driver_host.run_driver(cfg, templates, shutdown).await
-    });
+    let task = tokio::spawn(async move { driver_host.run_driver(cfg, templates, shutdown).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(state.lock().unwrap().actions.is_empty());
 

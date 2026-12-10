@@ -143,9 +143,7 @@ impl ContainedRoot {
         )
         .map_err(BranchPathError::from_errno)?;
         let file = File::from(fd);
-        let meta = file
-            .metadata()
-            .map_err(|e| BranchPathError::Io(e.kind()))?;
+        let meta = file.metadata().map_err(|e| BranchPathError::Io(e.kind()))?;
         if meta.is_dir() {
             return Err(BranchPathError::IsDirectory);
         }
@@ -266,7 +264,13 @@ impl ContainedRoot {
         };
         let effective_depth = if depth == 0 { 1 } else { depth };
         let mut out = Vec::new();
-        list_dir_recursive(&dir_fd, &canonical_guest, effective_depth, max_entries, &mut out)?;
+        list_dir_recursive(
+            &dir_fd,
+            &canonical_guest,
+            effective_depth,
+            max_entries,
+            &mut out,
+        )?;
         Ok(out)
     }
 
@@ -596,8 +600,8 @@ fn list_dir_recursive(
         let Ok(name) = std::str::from_utf8(name_bytes) else {
             continue;
         };
-        let st = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(BranchPathError::from_errno)?;
+        let st =
+            statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(BranchPathError::from_errno)?;
         let child_guest = if dir_guest_path == "/" {
             format!("/{name}")
         } else {
@@ -792,9 +796,7 @@ pub fn build_branch_command_with_user(
 #[must_use]
 pub fn keeper_main(exit_on_stdin_eof: bool) -> ExitCode {
     let stdin_fd = std::io::stdin();
-    if exit_on_stdin_eof
-        && let Ok(flags) = fcntl_getfl(&stdin_fd)
-    {
+    if exit_on_stdin_eof && let Ok(flags) = fcntl_getfl(&stdin_fd) {
         let _ = fcntl_setfl(&stdin_fd, flags | OFlags::NONBLOCK);
     }
     let mut eof_buf = [0u8; 16];
@@ -807,7 +809,7 @@ pub fn keeper_main(exit_on_stdin_eof: bool) -> ExitCode {
                         reap_zombies();
                         return ExitCode::SUCCESS;
                     }
-                    Ok(_) => {},
+                    Ok(_) => {}
                     Err(Errno::AGAIN | Errno::INTR) => break,
                     Err(_) => {
                         reap_zombies();

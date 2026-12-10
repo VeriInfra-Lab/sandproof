@@ -276,7 +276,8 @@ impl BranchRegistry {
             mime: Arc::clone(&self.mime),
         });
 
-        let (shutdown_tx, task) = spawn_branch_listener(transport, tcp_listener, Arc::clone(&handle));
+        let (shutdown_tx, task) =
+            spawn_branch_listener(transport, tcp_listener, Arc::clone(&handle));
 
         let summary = handle.summary();
         {
@@ -361,9 +362,7 @@ impl BranchRegistry {
 }
 
 fn validate_register_request(req: &mut RegisterBranchRequest) -> Result<(), RegistryError> {
-    if req.branch_id.is_empty()
-        || req.branch_id.len() > 256
-        || req.branch_id.contains(['\0', '/'])
+    if req.branch_id.is_empty() || req.branch_id.len() > 256 || req.branch_id.contains(['\0', '/'])
     {
         req.auth_token.zeroize();
         return Err(RegistryError::InvalidArgument("invalid branch_id".into()));
@@ -382,7 +381,10 @@ fn validate_register_request(req: &mut RegisterBranchRequest) -> Result<(), Regi
     Ok(())
 }
 
-fn bind_branch_listener(bind_host: IpAddr, port: u16) -> Result<(TcpListener, SocketAddr), RegistryError> {
+fn bind_branch_listener(
+    bind_host: IpAddr,
+    port: u16,
+) -> Result<(TcpListener, SocketAddr), RegistryError> {
     let std_listener = std::net::TcpListener::bind(SocketAddr::new(bind_host, port))
         .map_err(|err| RegistryError::BindFailed(format!("tcp bind failed: {err}")))?;
     std_listener

@@ -34,7 +34,12 @@ fn configuration_has_checked_bytes_time_identity_and_credentials() {
         ));
     }
     let valid = StoreConfig::new(deployment(), 1024, 64 << 20, Duration::from_secs(1)).unwrap();
-    assert!(valid.clone().with_health_check_ttl(Duration::from_secs(5)).is_ok());
+    assert!(
+        valid
+            .clone()
+            .with_health_check_ttl(Duration::from_secs(5))
+            .is_ok()
+    );
     assert!(valid.clone().with_health_check_ttl(Duration::ZERO).is_ok());
     assert!(matches!(
         valid.with_health_check_ttl(Duration::from_secs(61)),

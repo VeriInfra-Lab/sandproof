@@ -153,13 +153,10 @@ impl InternalClient {
 
     #[must_use]
     pub fn pooled_connections(&self) -> usize {
-        self.pool
-            .idle
-            .lock()
-            .map_or(0, |mut guard| {
-                ConnectionPool::evict_expired(&mut guard, Instant::now(), self.pool.idle_timeout);
-                guard.len()
-            })
+        self.pool.idle.lock().map_or(0, |mut guard| {
+            ConnectionPool::evict_expired(&mut guard, Instant::now(), self.pool.idle_timeout);
+            guard.len()
+        })
     }
 
     /// The exact protected endpoint identity, never a public target selector.
@@ -360,11 +357,7 @@ impl InternalClient {
         loop {
             let entry = {
                 let mut guard = self.pool.idle.lock().ok()?;
-                ConnectionPool::evict_expired(
-                    &mut guard,
-                    Instant::now(),
-                    self.pool.idle_timeout,
-                );
+                ConnectionPool::evict_expired(&mut guard, Instant::now(), self.pool.idle_timeout);
                 guard.pop_back()
             };
             let mut entry = entry?;
@@ -502,7 +495,6 @@ impl InternalClient {
             .map_err(|_| TransportError::Deadline)?
     }
 }
-
 
 async fn is_connection_alive(sender: &mut Http1Sender, connection: &mut Http1Connection) -> bool {
     tokio::select! {

@@ -1003,7 +1003,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,9 +1178,10 @@ mod tests {
                 });
                 app.receive_checkpoint_materials(&context, &parent, &root, &plan1, |index, _| {
                     if index == 0 {
-                        Ok(Box::new(
-                            blocking.take().ok_or(JournalError::InvalidHostEvidence)?,
-                        ) as Box<dyn Read>)
+                        Ok(
+                            Box::new(blocking.take().ok_or(JournalError::InvalidHostEvidence)?)
+                                as Box<dyn Read>,
+                        )
                     } else {
                         Ok(Box::new(io::Cursor::new(reader_payload.clone())) as Box<dyn Read>)
                     }

@@ -136,11 +136,7 @@ pub struct HotFanoutMaterialStream {
 }
 
 impl HotFanoutMaterialStream {
-    pub(crate) fn start(
-        stream: UnixStream,
-        request: &[u8],
-        deadline: Instant,
-    ) -> io::Result<Self> {
+    pub(crate) fn start(stream: UnixStream, request: &[u8], deadline: Instant) -> io::Result<Self> {
         let reader = start_request(stream, request, deadline)?;
         Ok(Self { reader })
     }

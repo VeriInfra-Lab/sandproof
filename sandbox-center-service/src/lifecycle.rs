@@ -469,7 +469,6 @@ fn acceptance(intent: AcceptedLifecycleIntent) -> PublicAcceptance {
     }
 }
 
-
 const fn is_transitional_session_phase(phase: SessionPhase) -> bool {
     matches!(
         phase,

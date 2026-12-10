@@ -243,7 +243,8 @@ pub(super) fn hash_file_streaming(
         fadvise_dontneed(file, window_start, measured);
     }
     let mut extra = [0_u8; 1];
-    if file.read(&mut extra)? != 0 || *expected_stamp != FileStamp::from_metadata(&file.metadata()?) {
+    if file.read(&mut extra)? != 0 || *expected_stamp != FileStamp::from_metadata(&file.metadata()?)
+    {
         return Err(invalid(during_message));
     }
     Ok(digest.finalize().into())
@@ -479,7 +480,9 @@ struct PreparedClone<'a> {
 fn measure_clones_concurrently(
     prepared: &mut [PreparedClone<'_>],
     scheme: DigestScheme,
-    observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+    observe: &mut Option<
+        &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+    >,
 ) -> Result<Vec<[u8; 32]>, RuntimeError> {
     if prepared.len() <= 1 {
         return prepared
@@ -606,7 +609,6 @@ fn measure_clones_observed(
     results.into_iter().collect()
 }
 
-
 fn sync_stage_before_publish(
     directory: &File,
     manifest: &File,
@@ -690,7 +692,9 @@ impl SnapshotStage {
     pub(crate) fn copy_artifacts_observing(
         &mut self,
         sources: &mut [(&mut File, u32, SnapshotArtifact, u64)],
-        mut observe: Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+        mut observe: Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
     ) -> Result<Vec<SnapshotFileMeasurement>, RuntimeError> {
         for (index, (_, _, artifact, _)) in sources.iter().enumerate() {
             if self
@@ -735,7 +739,9 @@ impl SnapshotStage {
         source_owner: u32,
         artifact: SnapshotArtifact,
         max_length: u64,
-        observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+        observe: &mut Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
     ) -> Result<PreparedClone<'a>, RuntimeError> {
         let original = source.metadata()?;
         if !accepts(file_facts(&original), source_owner, max_length) {
@@ -786,7 +792,9 @@ impl SnapshotStage {
         item: PreparedClone<'_>,
         digest: [u8; 32],
         sync_now: bool,
-        observe: &mut Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+        observe: &mut Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
     ) -> Result<SnapshotFileMeasurement, RuntimeError> {
         if let Some(cb) = observe.as_deref_mut() {
             cb(item.artifact, SnapshotArtifactEvent::BeforeSync)?;
@@ -903,9 +911,7 @@ impl SnapshotStage {
             .filter(|entry| {
                 matches!(
                     entry.measurement.artifact,
-                    SnapshotArtifact::State
-                        | SnapshotArtifact::Memory
-                        | SnapshotArtifact::Disk(0)
+                    SnapshotArtifact::State | SnapshotArtifact::Memory | SnapshotArtifact::Disk(0)
                 )
             })
             .map(|entry| (entry.stamp.clone(), entry.measurement.clone()))

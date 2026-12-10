@@ -662,7 +662,6 @@ fn invalid_trust_pins_addresses_and_budgets_are_rejected_before_io() {
     }
 }
 
-
 #[tokio::test]
 async fn keep_alive_pool_reuses_mtls_connection_and_preserves_peer_verification() {
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -25,7 +25,9 @@ pub use store::diagnostics::{
     DiagnosticContext, DiagnosticFlow, DiagnosticScope, DiagnosticStep, diagnostic_context,
 };
 #[cfg(unix)]
-pub use store::{Committed, DEFAULT_HEALTH_CHECK_TTL, Observed, RedisEndpoint, RedisLedger, StoreConfig};
+pub use store::{
+    Committed, DEFAULT_HEALTH_CHECK_TTL, Observed, RedisEndpoint, RedisLedger, StoreConfig,
+};
 #[cfg(unix)]
 pub use writer::WriterLease;
 

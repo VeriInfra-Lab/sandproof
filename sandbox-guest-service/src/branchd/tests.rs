@@ -52,9 +52,10 @@ async fn http_exchange(
         .parse()
         .unwrap();
     let raw_body = &raw[split + 4..];
-    let is_chunked = head
-        .lines()
-        .any(|line| line.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let is_chunked = head.lines().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
     let body = if is_chunked {
         decode_chunked(raw_body)
     } else {
@@ -67,7 +68,12 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let pos = data.windows(2).position(|w| w == b"\r\n").unwrap();
-        let size_str = std::str::from_utf8(&data[..pos]).unwrap().split(';').next().unwrap().trim();
+        let size_str = std::str::from_utf8(&data[..pos])
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
         let size = usize::from_str_radix(size_str, 16).unwrap();
         data = &data[pos + 2..];
         if size == 0 {
@@ -113,23 +119,47 @@ async fn branchd_files_isolation_and_multipart() {
     std::os::unix::fs::symlink("../../branch_b/secret.txt", root_a.join("escape_link")).unwrap();
 
     let server = BranchdServer::start(DaemonConfig::with_control_socket(sock.clone())).unwrap();
-    let mut client = ControlClient::connect_vsock_compat(&sock, 770).await.unwrap();
+    let mut client = ControlClient::connect_vsock_compat(&sock, 770)
+        .await
+        .unwrap();
     let health = client.health().await.unwrap();
     assert!(health.ok);
     assert_eq!(health.active_branches, Some(0));
 
-    let branch_a = register_test_branch(&mut client, "branch-a", root_a.clone(), "token-alpha-123").await;
+    let branch_a =
+        register_test_branch(&mut client, "branch-a", root_a.clone(), "token-alpha-123").await;
     let branch_b = register_test_branch(&mut client, "branch-b", root_b, "token-beta-456").await;
     assert_ne!(branch_a.port, branch_b.port);
     assert_eq!(client.list_branches().await.unwrap().len(), 2);
 
-    assert_eq!(http_exchange(branch_a.port, "GET", "/health", &[], b"").await.0, 204);
     assert_eq!(
-        http_exchange(branch_a.port, "GET", "/files?path=/hello.txt", &[("X-Access-Token", "wrong")], b"").await.0,
+        http_exchange(branch_a.port, "GET", "/health", &[], b"")
+            .await
+            .0,
+        204
+    );
+    assert_eq!(
+        http_exchange(
+            branch_a.port,
+            "GET",
+            "/files?path=/hello.txt",
+            &[("X-Access-Token", "wrong")],
+            b""
+        )
+        .await
+        .0,
         401
     );
     assert_eq!(
-        http_exchange(branch_a.port, "GET", "/files?path=/hello.txt", &[("X-Access-Token", "token-beta-456")], b"").await.0,
+        http_exchange(
+            branch_a.port,
+            "GET",
+            "/files?path=/hello.txt",
+            &[("X-Access-Token", "token-beta-456")],
+            b""
+        )
+        .await
+        .0,
         401
     );
 
@@ -175,18 +205,45 @@ async fn branchd_files_isolation_and_multipart() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(std::fs::read(root_a.join("multi/data.txt")).unwrap(), b"multipart-payload");
+    assert_eq!(
+        std::fs::read(root_a.join("multi/data.txt")).unwrap(),
+        b"multipart-payload"
+    );
 
     assert_eq!(
-        http_exchange(branch_a.port, "GET", "/files?path=../branch_b/secret.txt", &[("X-Access-Token", "token-alpha-123")], b"").await.0,
+        http_exchange(
+            branch_a.port,
+            "GET",
+            "/files?path=../branch_b/secret.txt",
+            &[("X-Access-Token", "token-alpha-123")],
+            b""
+        )
+        .await
+        .0,
         403
     );
     assert_eq!(
-        http_exchange(branch_a.port, "GET", "/files?path=/escape_link", &[("X-Access-Token", "token-alpha-123")], b"").await.0,
+        http_exchange(
+            branch_a.port,
+            "GET",
+            "/files?path=/escape_link",
+            &[("X-Access-Token", "token-alpha-123")],
+            b""
+        )
+        .await
+        .0,
         403
     );
     assert_eq!(
-        http_exchange(branch_b.port, "GET", "/files?path=/app/hello.txt", &[("X-Access-Token", "token-beta-456")], b"").await.0,
+        http_exchange(
+            branch_b.port,
+            "GET",
+            "/files?path=/app/hello.txt",
+            &[("X-Access-Token", "token-beta-456")],
+            b""
+        )
+        .await
+        .0,
         404
     );
 
@@ -194,7 +251,10 @@ async fn branchd_files_isolation_and_multipart() {
         branch_a.port,
         "POST",
         "/filesystem.Filesystem/ListDir",
-        &[("X-Access-Token", "token-alpha-123"), ("Content-Type", "application/json")],
+        &[
+            ("X-Access-Token", "token-alpha-123"),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"path":"/app","depth":1}"#,
     )
     .await;
@@ -244,7 +304,11 @@ async fn branchd_connectrpc_exec_and_revocation() {
             let val: serde_json::Value = serde_json::from_slice(payload).unwrap();
             if let Some(b64) = val["event"]["data"]["stdout"].as_str() {
                 use base64::Engine;
-                stdout_collected.extend_from_slice(&base64::engine::general_purpose::STANDARD.decode(b64).unwrap());
+                stdout_collected.extend_from_slice(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap(),
+                );
             }
         }
     }
@@ -256,7 +320,10 @@ async fn branchd_connectrpc_exec_and_revocation() {
         branch_a.port,
         "POST",
         "/exec",
-        &[("X-Access-Token", "token-alpha-123"), ("Content-Type", "application/json")],
+        &[
+            ("X-Access-Token", "token-alpha-123"),
+            ("Content-Type", "application/json"),
+        ],
         br#"{"cmd":"/bin/cat","args":["msg.txt"]}"#,
     )
     .await;
@@ -268,7 +335,11 @@ async fn branchd_connectrpc_exec_and_revocation() {
     // Revoke Branch A -> port closes immediately while Branch B stays up
     assert!(client.unregister_branch("branch-a").await.unwrap());
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(TcpStream::connect(("127.0.0.1", branch_a.port)).await.is_err());
+    assert!(
+        TcpStream::connect(("127.0.0.1", branch_a.port))
+            .await
+            .is_err()
+    );
 
     let (status, body) = http_exchange(
         branch_b.port,
@@ -378,7 +449,6 @@ async fn branchd_registers_and_serves_64_branches_concurrently() {
     assert_eq!(client.list_branches().await.unwrap().len(), 64);
     server.shutdown().await;
 }
-
 
 #[tokio::test]
 async fn branchd_sdk_251_files_and_proc_root() {
@@ -500,7 +570,9 @@ async fn branchd_sdk_251_connect_json_exec_and_proto_rejection() {
             if let Some(b64) = val["event"]["data"]["stdout"].as_str() {
                 use base64::Engine;
                 stdout_collected.extend_from_slice(
-                    &base64::engine::general_purpose::STANDARD.decode(b64).unwrap(),
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap(),
                 );
             }
         }

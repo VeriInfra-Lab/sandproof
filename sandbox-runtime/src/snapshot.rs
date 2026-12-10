@@ -349,7 +349,14 @@ impl Runtime {
         scheme: DigestScheme,
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, Some(scheme), Some(observe))
+        self.capture_full_cloning(
+            paused,
+            layout,
+            directory_key,
+            limits,
+            Some(scheme),
+            Some(observe),
+        )
     }
 
     fn capture_full_cloning(
@@ -359,7 +366,9 @@ impl Runtime {
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
         scheme: Option<DigestScheme>,
-        observe: Option<&mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>>,
+        observe: Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
         if limits.state_bytes == 0
             || limits.disk_bytes == 0

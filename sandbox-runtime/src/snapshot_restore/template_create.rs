@@ -455,7 +455,9 @@ impl Runtime {
                 id,
                 "PATCH",
                 "/vm",
-                Some(&serde_json::to_vec(&serde_json::json!({"state":"Resumed"}))?),
+                Some(&serde_json::to_vec(
+                    &serde_json::json!({"state":"Resumed"}),
+                )?),
             )?;
         }
         Ok(())

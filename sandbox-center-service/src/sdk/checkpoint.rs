@@ -208,6 +208,4 @@ impl<H: HostPort, T: TemplateProvider> CenterCheckpointPort<H, T> {
                 self.application.now()?,
             )
     }
-
 }
-

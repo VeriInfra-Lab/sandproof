@@ -247,7 +247,9 @@ pub(super) fn stage<R: Read>(
             guard.created.push(Inode::from_metadata(&copy.metadata()?));
             files.push(copy_one(&mut source, &copy, expected, &mut buffer)?);
         }
-        File::open(&guard.path)?.sync_all().map_err(StageError::output)?;
+        File::open(&guard.path)?
+            .sync_all()
+            .map_err(StageError::output)?;
         File::open(root)?.sync_all().map_err(StageError::output)?;
         Ok(Seal { directory, files })
     })();

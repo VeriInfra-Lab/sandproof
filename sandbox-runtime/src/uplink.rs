@@ -367,9 +367,9 @@ fn present_root_tables<'a>(
         .iter()
         .copied()
         .filter(|(family, table)| {
-            entries
-                .iter()
-                .any(|entry| entry["table"]["family"] == *family && entry["table"]["name"] == *table)
+            entries.iter().any(|entry| {
+                entry["table"]["family"] == *family && entry["table"]["name"] == *table
+            })
         })
         .collect())
 }

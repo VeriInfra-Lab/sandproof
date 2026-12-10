@@ -288,7 +288,8 @@ fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
             .map(|entry| entry.sha256)
     };
     let sha256 = if let Some(digest) = cached_sha256 {
-        if Stamp::read(&file.metadata()?) != stamp || Stamp::read(&fs::symlink_metadata(path)?) != stamp
+        if Stamp::read(&file.metadata()?) != stamp
+            || Stamp::read(&fs::symlink_metadata(path)?) != stamp
         {
             return Err(error("bootstrap file changed or replaced"));
         }
@@ -297,7 +298,8 @@ fn tool_for_owner(path: &Path, owner: u32) -> Result<ToolIdentity> {
         digest
     } else {
         let (_, digest) = CheckedFile::read_and_hash(&mut file, stamp.length, false)?;
-        if Stamp::read(&file.metadata()?) != stamp || Stamp::read(&fs::symlink_metadata(path)?) != stamp
+        if Stamp::read(&file.metadata()?) != stamp
+            || Stamp::read(&fs::symlink_metadata(path)?) != stamp
         {
             return Err(error("bootstrap file changed or replaced"));
         }
@@ -510,7 +512,10 @@ mod tests {
         let hashes_before = TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get);
 
         let first = tool_for_owner(&path, owner).unwrap();
-        assert_eq!(first.digest(), <[u8; 32]>::from(Sha256::digest(first_bytes)));
+        assert_eq!(
+            first.digest(),
+            <[u8; 32]>::from(Sha256::digest(first_bytes))
+        );
         assert_eq!(
             TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),
             hashes_before + 1
@@ -543,7 +548,10 @@ mod tests {
         fs::rename(&replacement, &path).unwrap();
 
         let third = tool_for_owner(&path, owner).unwrap();
-        assert_eq!(third.digest(), <[u8; 32]>::from(Sha256::digest(second_bytes)));
+        assert_eq!(
+            third.digest(),
+            <[u8; 32]>::from(Sha256::digest(second_bytes))
+        );
         assert_ne!(third.digest(), first.digest());
         assert_eq!(
             TEST_TOOL_CACHE_HASHES.with(std::cell::Cell::get),

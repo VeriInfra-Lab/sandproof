@@ -807,7 +807,8 @@ impl ControllerJournal {
         let precheck = (|| -> Result<(), JournalError> {
             self.world()?;
             bound_root(&self.journal.connection, root)?;
-            let saved = load_exact(&self.journal.connection, plan)?.ok_or(JournalError::Conflict)?;
+            let saved =
+                load_exact(&self.journal.connection, plan)?.ok_or(JournalError::Conflict)?;
             if saved.seal.is_some() || saved.digest != digest {
                 return Err(JournalError::Conflict);
             }

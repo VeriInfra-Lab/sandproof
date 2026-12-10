@@ -1349,7 +1349,6 @@ fn parallel_multi_artifact_observer_relays_all_events_and_digests() {
     );
 }
 
-
 #[test]
 fn merkle_4m_store_stage_and_cold_bundle_open_round_trip() {
     let fixture = Fixture::new();
@@ -1372,23 +1371,42 @@ fn merkle_4m_store_stage_and_cold_bundle_open_round_trip() {
     disk_file.set_len(disk_len).unwrap();
     disk_file.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
     disk_file.write_all(&vec![0x44; 65_536]).unwrap();
-    disk_file.set_permissions(Permissions::from_mode(0o400)).unwrap();
+    disk_file
+        .set_permissions(Permissions::from_mode(0o400))
+        .unwrap();
     disk_file.sync_all().unwrap();
 
     let mut stage = store.begin(key).unwrap();
     let measured = stage
         .copy_artifacts_observing(
             &mut [
-                (&mut state_src, fixture.owner, SnapshotArtifact::State, state_bytes.len() as u64),
-                (&mut mem_src, fixture.owner, SnapshotArtifact::Memory, memory_bytes.len() as u64),
-                (&mut disk_file, fixture.owner, SnapshotArtifact::Disk(0), disk_len),
+                (
+                    &mut state_src,
+                    fixture.owner,
+                    SnapshotArtifact::State,
+                    state_bytes.len() as u64,
+                ),
+                (
+                    &mut mem_src,
+                    fixture.owner,
+                    SnapshotArtifact::Memory,
+                    memory_bytes.len() as u64,
+                ),
+                (
+                    &mut disk_file,
+                    fixture.owner,
+                    SnapshotArtifact::Disk(0),
+                    disk_len,
+                ),
             ],
             None,
         )
         .unwrap();
 
-    let expected_state = merkle::hash_file_merkle_4m(&state_src, state_bytes.len() as u64, None, None).unwrap();
-    let expected_mem = merkle::hash_file_merkle_4m(&mem_src, memory_bytes.len() as u64, None, None).unwrap();
+    let expected_state =
+        merkle::hash_file_merkle_4m(&state_src, state_bytes.len() as u64, None, None).unwrap();
+    let expected_mem =
+        merkle::hash_file_merkle_4m(&mem_src, memory_bytes.len() as u64, None, None).unwrap();
     let expected_disk = merkle::hash_file_merkle_4m(&disk_file, disk_len, None, None).unwrap();
     assert_eq!(measured[0].sha256, expected_state);
     assert_eq!(measured[1].sha256, expected_mem);
@@ -1424,8 +1442,18 @@ fn unobserved_batch_copy_and_syncfs_publish_preserve_permissions_and_cold_reopen
         .copy_artifacts_observing(
             &mut [
                 (&mut state_src, fixture.owner, SnapshotArtifact::State, 1024),
-                (&mut mem_src, fixture.owner, SnapshotArtifact::Memory, 262_144),
-                (&mut disk_src, fixture.owner, SnapshotArtifact::Disk(0), 524_288),
+                (
+                    &mut mem_src,
+                    fixture.owner,
+                    SnapshotArtifact::Memory,
+                    262_144,
+                ),
+                (
+                    &mut disk_src,
+                    fixture.owner,
+                    SnapshotArtifact::Disk(0),
+                    524_288,
+                ),
             ],
             None,
         )

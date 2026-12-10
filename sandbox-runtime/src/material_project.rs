@@ -119,15 +119,12 @@ impl Tool {
         }
         let stamp = Stamp::read(&meta);
         let cache = TOOL_DIGEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let cached_digest = cache
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .get(&settings.path)
-                    .filter(|(cached_stamp, _)| *cached_stamp == stamp)
-                    .map(|(_, digest)| *digest)
-            });
+        let cached_digest = cache.lock().ok().and_then(|guard| {
+            guard
+                .get(&settings.path)
+                .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                .map(|(_, digest)| *digest)
+        });
         let digest: [u8; 32] = if let Some(digest) = cached_digest {
             if digest != settings.sha256 || Stamp::read(&file.metadata()?) != stamp {
                 return Err(error("material project tool fingerprint"));

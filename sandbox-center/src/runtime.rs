@@ -687,7 +687,11 @@ mod tests {
             t0 + Duration::from_millis(999),
             interval
         ));
-        assert!(should_refresh_observation(Some(t0), t0 + interval, interval));
+        assert!(should_refresh_observation(
+            Some(t0),
+            t0 + interval,
+            interval
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
