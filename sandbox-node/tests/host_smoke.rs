@@ -49,6 +49,7 @@ fn test_config() -> NodeConfig {
             .ok()
             .map(|value| serde_json::from_str(&value).expect("valid host resource configuration")),
         enable_memory_diff: false,
+        template_snapshot_dir: None,
         file_policy_digest: core::PolicyDigest(1),
         hot_fanout_template: None,
         retained_hot_fanout_templates: Vec::new(),
