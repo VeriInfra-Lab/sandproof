@@ -1,4 +1,4 @@
-# Sandproof 文档目录
+# CertiBox 文档目录
 
 [项目入口](../README.md) · [开发、分支与测试规则](../CONTRIBUTING.md)
 
