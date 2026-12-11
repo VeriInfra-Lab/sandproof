@@ -889,6 +889,9 @@ def exercise_with_evidence(args, evidence):
 def parser():
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
+    # Shared KVM hosts running loopback ext4 (/dev/loop) under concurrent I/O
+    # can exceed 1s on a single Redis AOF fsync; stay within product 1..60000ms.
+    parser.set_defaults(redis_operation_timeout_ms=5000)
     parser.add_argument('--run-identity',required=True,help='approved supervisor run SHA256')
     for name in ('firecracker', 'jailer', 'kernel', 'rootfs', 'tools', 'scratch-parent',
                  'cgroup-parent', 'build-cgroup-parent', 'service-cgroup-parent', 'registry', 'source'):
